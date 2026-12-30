@@ -14,19 +14,21 @@ from dataclasses import asdict
 from typing import TYPE_CHECKING, Annotated, Any
 
 from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request, Response
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, StrictBool, ValidationError
 
 from mindroom.api import config_lifecycle, oauth
 from mindroom.api.app_state import app_state
-from mindroom.api.auth import require_connections_user
 from mindroom.api.config_lifecycle import snapshot_oauth_providers
 from mindroom.api.connection_agents import (
     CONNECTIONS_HEADERS,
+    AccountScope,
     EmptyMutation,
     build_connection_agent_target,
     masked_oauth_call,
-    require_connections_same_origin,
+    oauth_account_scope,
+    require_current_account,
 )
+from mindroom.api.connections_api_session import require_connections_api_mutation, require_connections_api_user
 from mindroom.api.egress_status import (
     ADMIN_KEY_REFUSAL,
     AgentKeysScope,
@@ -71,6 +73,7 @@ from mindroom.egress_broker.user_services import (
     consistent_read,
     delete_user_service,
     inactive_user_services,
+    load_authored_user_service,
     load_user_services,
     save_user_service,
     service_source,
@@ -82,10 +85,9 @@ from mindroom.requester_identity import resolve_human_requester_alias
 from mindroom.tool_system.plugins import config_plugins
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Collection
 
     from mindroom.config.agent import AgentConfig
-    from mindroom.config.egress_broker import EgressBrokerConfig
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.egress_broker.secrets import OAuthAccess, OAuthStatus
@@ -109,6 +111,8 @@ __all__ = [
     "list_egress_credentials",
     "put_egress_secret",
     "put_user_service",
+    "put_user_service_enabled",
+    "resolve_egress_oauth_start",
     "router",
     "stop_egress_account_reuse",
 ]
@@ -131,7 +135,7 @@ def _egress_user_accepting(*query_names: str) -> Callable[[Request, Response], A
 
     async def dependency(request: Request, response: Response) -> str:
         response.headers.update(CONNECTIONS_HEADERS)
-        auth_user = await require_connections_user(request)
+        auth_user = await require_connections_api_user(request)
         if set(request.query_params) - set(query_names):
             detail = (
                 f"Only the query parameters {', '.join(query_names)} are accepted"
@@ -152,13 +156,9 @@ def _unprocessable(detail: str) -> HTTPException:
     return HTTPException(422, detail, headers=CONNECTIONS_HEADERS)
 
 
-def _require_egress_same_origin(request: Request) -> None:
-    """Reject a mutation from another origin before any authorization lookup."""
-    require_connections_same_origin(
-        request,
-        config_lifecycle.bind_current_request_snapshot(request).runtime_paths,
-        detail="Egress credential changes require a same-origin request",
-    )
+def _require_egress_mutation(request: Request) -> None:
+    """Require an authenticated bearer or a same-origin browser request before checking the target."""
+    require_connections_api_mutation(request, detail="Egress credential changes require a same-origin request")
 
 
 def _check_agent_eligibility(
@@ -261,6 +261,7 @@ class EgressCredentialService(EgressSourceStatus):
     restrict_only: bool
     read_only_supported: bool
     separate_account: bool
+    account_scope: AccountScope | None
     admin_key: bool
     github_app_repositories: GitHubAppRepositories | None
 
@@ -281,8 +282,8 @@ class EgressCredentialAgent(BaseModel):
     `can_manage` says whether the caller may change them: their own agent, or a shared one they manage. Both are
     known even when the agent has no services yet. `inactive_services` lists the stored entries of the agent's
     scope that the broker ignores, so a user can still remove them: `shadowed` means an administrator's service has
-    the same name now, `invalid` that the entry no longer validates as a service. They count toward the scope's
-    limits.
+    the same name now, `invalid` that the entry no longer validates, and `disabled` that a manager switched it
+    off. They count toward the scope's limits.
 
     `scope` says whose store the services and keys live in: one `user_agent` agent's own, every `user` agent's
     of the caller, everyone's on a `shared` agent, or the global store of an `unscoped` one. `scope_agents` names
@@ -335,6 +336,7 @@ async def egress_services_for_agent(
     manager = get_runtime_credentials_manager(runtime_paths)
     target = build_connection_agent_target(config, runtime_paths, requester_id, agent_name)
     services = await asyncio.to_thread(agent_services, config, manager, target)
+    providers = snapshot_oauth_providers(snapshot)
 
     async def row(name: str, service: EgressService) -> EgressCredentialService:
         oauth_part = await _listed_oauth_status(
@@ -346,6 +348,7 @@ async def egress_services_for_agent(
             offer_client_setup=True,
         )
         sources = await egress_service_status(manager, target, service, name, oauth_part)
+        provider = providers[oauth_part.provider] if oauth_part is not None else None
         return EgressCredentialService(
             name=name,
             display_name=service.display_name or name.replace("_", " ").title(),
@@ -359,6 +362,11 @@ async def egress_services_for_agent(
             restrict_only=service.restrict_only,
             read_only_supported=service.read_only is not None,
             separate_account=service.oauth_separate_account,
+            account_scope=(
+                oauth_account_scope(target.worker_scope, requester_scoped=provider.requester_scoped_credentials)
+                if provider is not None
+                else None
+            ),
             admin_key=service.admin_key,
             github_app_repositories=github_app_repositories(service),
             **asdict(sources),
@@ -517,7 +525,7 @@ def put_egress_secret(
 
     An `admin_key` service's key is a 403 here for everyone (`key_save_refusal`).
     """
-    _require_egress_same_origin(request)
+    _require_egress_mutation(request)
 
     agent, egress_service = _resolve_agent_and_service(request, requester_id, agent_name, service)
     if (refusal := key_save_refusal(egress_service)) is not None:
@@ -538,7 +546,7 @@ def delete_egress_secret(
     requester_id: _EgressUser,
 ) -> None:
     """Delete an egress service secret for one agent; an `admin_key` service's key is a 403 (`_refuse_admin_key`)."""
-    _require_egress_same_origin(request)
+    _require_egress_mutation(request)
 
     agent, egress_service = _resolve_agent_and_service(request, requester_id, agent_name, service)
     _refuse_admin_key(egress_service)
@@ -572,6 +580,9 @@ def _parse_user_service(body: object) -> EgressService:
     if not isinstance(body, dict):
         msg = "A service must be a JSON object"
         raise _unprocessable(msg)
+    if "enabled" in body:
+        msg = "Use the service's /enabled endpoint to enable or disable it"
+        raise _unprocessable(msg)
     if "oauth_on_shared_workers" in body:
         msg = "oauth_on_shared_workers can only be set by an administrator in config.yaml"
         raise _unprocessable(msg)
@@ -586,10 +597,34 @@ def _parse_user_service(body: object) -> EgressService:
         raise _unprocessable("; ".join(messages)) from exc
 
 
-def _require_hosts_within_operator_policy(operator: EgressBrokerConfig, service: EgressService) -> None:
-    """Refuse a service whose rules would apply on hosts that `unmatched_hosts: deny` keeps closed."""
-    if error := user_service_hosts_error(operator, service):
+def _check_service_policy(agent: AgentKeysScope, service: EgressService) -> Collection[str]:
+    """Check host and account policy before saving or re-enabling a service and return the known providers."""
+    if error := user_service_hosts_error(agent.config.egress_broker, service):
         raise _unprocessable(error)
+    providers = config_plugins(agent.config, agent.runtime_paths).oauth_providers
+    provider = providers.get(service.oauth_provider or "")
+    if service.oauth_separate_account and provider is not None and provider.requester_scoped_credentials:
+        # One requester's account of such a provider serves all their agents, and so would a service's own.
+        msg = (
+            f"A service of your own cannot have its own {provider.display_name} account yet, because "
+            f"{provider.display_name} accounts belong to each user, not to one agent; leave oauth_separate_account off"
+        )
+        raise _unprocessable(msg)
+    return providers.keys()
+
+
+def _save_service(agent: AgentKeysScope, name: str, service: EgressService, providers: Collection[str]) -> None:
+    try:
+        save_user_service(
+            agent.manager,
+            agent.target,
+            name,
+            service,
+            config_services=agent.config.egress_broker.services,
+            oauth_providers=providers,
+        )
+    except ValueError as exc:
+        raise _unprocessable(str(exc)) from exc
 
 
 @router.get("/agents/{agent_name}/services/{name}")
@@ -622,34 +657,27 @@ def put_user_service(
 ) -> None:
     """Create or replace one of the scope's own services; with `If-None-Match: *` (the page's Add) only create it.
 
-    The body has the fields of a config service except `oauth_on_shared_workers`. Returns 413 for a body over 16 KiB,
-    409 for the name of a config service, and 422, always with a string detail, for a body that is not a JSON object,
-    an invalid service, a limit (count or size), a placeholder user services may not set, an unknown OAuth provider,
+    Returns 413 for a body over 16 KiB and 409 for a config service name or an edit to a disabled service.
+    Use the `/enabled` route to switch a service on or off. Returns 422 with a string detail for `enabled` or
+    `oauth_on_shared_workers` in the body, a body that is not a JSON object, an invalid service, a limit (count or
+    size), a placeholder user services may not set, an unknown OAuth provider,
     one on a shared or unscoped agent, or one whose rules leave its provider's preset hosts, a service's own account of a
     requester-scoped provider (GitHub, built-in Atlassian), or rules on hosts that `unmatched_hosts: deny` keeps closed.
     An Add of a name the scope already has is a 412, so it never takes over that service's key.
     """
-    _require_egress_same_origin(request)
+    _require_egress_mutation(request)
     agent = _resolve_service_editor(request, requester_id, agent_name)
-    operator = agent.config.egress_broker
-    if name in operator.services:
+    if name in agent.config.egress_broker.services:
         raise HTTPException(409, str(UserServiceConflictError(name)), headers=CONNECTIONS_HEADERS)
     service = _parse_user_service(body)
-    _require_hosts_within_operator_policy(operator, service)
-    providers = config_plugins(agent.config, agent.runtime_paths).oauth_providers
-    provider = providers.get(service.oauth_provider or "")
-    if service.oauth_separate_account and provider is not None and provider.requester_scoped_credentials:
-        # One requester's account of such a provider serves all their agents, and so would a service's own.
-        msg = (
-            f"A service of your own cannot have its own {provider.display_name} account yet, because "
-            f"{provider.display_name} accounts belong to each user, not to one agent; leave oauth_separate_account off"
-        )
-        raise _unprocessable(msg)
+    providers = _check_service_policy(agent, service)
     # No other service write lands between an Add's check of the name, the account cleanup, and the save.
     with consistent_read():
         if if_none_match == "*" and name in stored_user_service_names(agent.manager, agent.target):
             raise HTTPException(412, "You already have a service with this name", headers=CONNECTIONS_HEADERS)
         stored = load_user_services(agent.manager, agent.target).get(name)
+        if stored is not None and not stored.enabled:
+            raise HTTPException(409, "Enable this service before editing it", headers=CONNECTIONS_HEADERS)
         same_own_account = (
             stored is not None and stored.oauth_separate_account and stored.oauth_provider == service.oauth_provider
         )
@@ -657,23 +685,50 @@ def put_user_service(
             # A delete that could not remove an own account, such as one while a config service shadowed the name,
             # left it behind; it goes before the service can use it.
             _remove_account(request, agent, name, service, by=requester_id)
-        try:
-            save_user_service(
-                agent.manager,
-                agent.target,
-                name,
-                service,
-                config_services=operator.services,
-                oauth_providers=providers.keys(),
-            )
-        except ValueError as exc:
-            raise _unprocessable(str(exc)) from exc
+        _save_service(agent, name, service, providers)
     if (
         stored is not None
         and stored.oauth_separate_account
         and (not service.oauth_separate_account or service.oauth_provider != stored.oauth_provider)
     ):
         _remove_account(request, agent, name, stored, by=requester_id)
+
+
+class _ServiceEnabled(EmptyMutation):
+    enabled: StrictBool
+
+
+@router.put("/agents/{agent_name}/services/{name}/enabled", status_code=204)
+def put_user_service_enabled(
+    request: Request,
+    agent_name: str,
+    name: str,
+    body: _ServiceEnabled,
+    requester_id: _EgressUser,
+) -> None:
+    """Switch a service of this scope on or off without replacing its settings, key, or account.
+
+    Returns 409 for a config service name and 422 for an invalid body or stored service, a size limit, or an
+    attempt to enable a service that no longer meets the host or credential policy.
+    """
+    _require_egress_mutation(request)
+    agent = _resolve_service_editor(request, requester_id, agent_name)
+    if name in agent.config.egress_broker.services:
+        raise HTTPException(409, str(UserServiceConflictError(name)), headers=CONNECTIONS_HEADERS)
+    with consistent_read():
+        try:
+            stored = load_authored_user_service(agent.manager, agent.target, name)
+        except ValueError as exc:
+            msg = "The stored service is invalid"
+            raise _unprocessable(msg) from exc
+        if stored is None:
+            raise HTTPException(404, "Service is not a service of your own", headers=CONNECTIONS_HEADERS)
+        _, service = stored
+        if service.enabled == body.enabled:
+            return
+        updated = service.model_copy(update={"enabled": body.enabled})
+        providers = _check_service_policy(agent, updated) if body.enabled else ()
+        _save_service(agent, name, updated, providers)
 
 
 @router.delete("/agents/{agent_name}/services/{name}", status_code=204)
@@ -690,7 +745,7 @@ def delete_user_service_route(
     has since taken keeps the key, which the config service uses, and one that no longer validates takes its key
     with it.
     """
-    _require_egress_same_origin(request)
+    _require_egress_mutation(request)
     agent = _resolve_service_editor(request, requester_id, agent_name)
     operator = agent.config.egress_broker
     own = None if name in operator.services else load_user_services(agent.manager, agent.target).get(name)
@@ -707,6 +762,38 @@ def delete_user_service_route(
 # Accounts
 
 
+class _EgressAccount(EmptyMutation):
+    provider: str
+    scope: AccountScope
+    separate_account: StrictBool
+    agent_scope: EgressAgentScope
+
+
+class _EgressAccountMutation(EmptyMutation):
+    expected_account: _EgressAccount | None = None
+
+
+class _EgressOAuthReuseRequest(OAuthReuseRequest):
+    expected_account: _EgressAccount | None = None
+
+
+def _check_expected_account(
+    expected: _EgressAccount | None,
+    agent: AgentKeysScope,
+    service: EgressService,
+    provider: OAuthProvider,
+) -> None:
+    if expected is not None:
+        scope = agent.target.worker_scope
+        current = _EgressAccount(
+            provider=provider.id,
+            scope=oauth_account_scope(scope, requester_scoped=provider.requester_scoped_credentials),
+            separate_account=service.oauth_separate_account,
+            agent_scope=scope or "unscoped",
+        )
+        require_current_account(expected == current)
+
+
 async def _account_provider(
     request: Request,
     requester_id: str,
@@ -716,7 +803,7 @@ async def _account_provider(
     connecting: bool,
 ) -> tuple[AgentKeysScope, EgressService, OAuthProvider]:
     """Run the account gates in order: same origin, agent and service access, then the provider."""
-    _require_egress_same_origin(request)
+    _require_egress_mutation(request)
     agent, egress_service = await asyncio.to_thread(
         _resolve_agent_and_service,
         request,
@@ -764,28 +851,50 @@ def _set_account_reuse(
     set_oauth_reuse(context, service, provider.id, enabled=enabled, by=by, access=access)
 
 
-@router.post("/agents/{agent_name}/{service}/connect")
-async def connect_egress_account(
+async def resolve_egress_oauth_start(
     request: Request,
+    requester_id: str,
     agent_name: str,
     service: str,
-    requester_id: _EgressUser,
-    _body: EmptyMutation,
-) -> oauth.OAuthConnectResponse:
-    """Start the OAuth flow of a service's provider for one agent's credential scope."""
-    _agent, egress_service, provider = await _account_provider(
+    *,
+    expected_account: _EgressAccount | None = None,
+) -> tuple[OAuthProvider, str | None]:
+    """Resolve the provider and its exact credential service at start and again at Chat completion."""
+    await require_egress_broker_enabled(request)
+    agent, egress_service, provider = await _account_provider(
         request,
         requester_id,
         agent_name,
         service,
         connecting=True,
     )
+    _check_expected_account(expected_account, agent, egress_service, provider)
+    return provider, _account_credential_service(egress_service, provider)
+
+
+@router.post("/agents/{agent_name}/{service}/connect")
+async def connect_egress_account(
+    request: Request,
+    agent_name: str,
+    service: str,
+    requester_id: _EgressUser,
+    body: _EgressAccountMutation,
+) -> oauth.ConnectionsOAuthConnectResponse | oauth.OAuthConnectResponse:
+    """Start the OAuth flow of a service's provider for one agent's credential scope."""
+    provider, credential_service = await resolve_egress_oauth_start(
+        request,
+        requester_id,
+        agent_name,
+        service,
+        expected_account=body.expected_account,
+    )
     return await masked_oauth_call(
         oauth.start_connect(
             request,
             provider.id,
             agent_name=agent_name,
-            credential_service=_account_credential_service(egress_service, provider),
+            credential_service=credential_service,
+            egress_service=service,
             egress_flow=True,
         ),
         "Could not start account connection",
@@ -798,16 +907,17 @@ async def disconnect_egress_account(
     agent_name: str,
     service: str,
     requester_id: _EgressUser,
-    _body: EmptyMutation,
+    body: _EgressAccountMutation,
 ) -> dict[str, str]:
     """Reset the OAuth connection of a service's provider for one agent's credential scope; its opt-in stays."""
-    _agent, egress_service, provider = await _account_provider(
+    agent, egress_service, provider = await _account_provider(
         request,
         requester_id,
         agent_name,
         service,
         connecting=False,
     )
+    _check_expected_account(body.expected_account, agent, egress_service, provider)
     return await masked_oauth_call(
         oauth.reset_connection(
             request,
@@ -830,7 +940,7 @@ async def allow_egress_account_reuse(
     agent_name: str,
     service: str,
     requester_id: _EgressUser,
-    body: OAuthReuseRequest,
+    body: _EgressOAuthReuseRequest,
 ) -> None:
     """Let Agent Keys use the service's connected account for this agent; the body must confirm the approval bypass.
 
@@ -847,6 +957,7 @@ async def allow_egress_account_reuse(
         connecting=False,
     )
     require_access_offered(egress_service, body.access, CONNECTIONS_HEADERS)
+    _check_expected_account(body.expected_account, agent, egress_service, provider)
     await asyncio.to_thread(
         _set_account_reuse,
         agent,

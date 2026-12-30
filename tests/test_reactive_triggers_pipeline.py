@@ -29,15 +29,7 @@ from mindroom.config.judgment import (
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.config.triggers import TriggersConfig
-from mindroom.constants import (
-    ORIGINAL_SENDER_KEY,
-    PER_FIRE_THREAD_ROOT_KEY,
-    SILENT_SCHEDULE_CLEARTEXT_KEY,
-    SILENT_SCHEDULE_EVENT_TYPE,
-    SILENT_SCHEDULE_RUN_CONTENT_KEY,
-    SOURCE_KIND_KEY,
-    SUPPRESS_PUSH_KEY,
-)
+from mindroom.constants import ORIGINAL_SENDER_KEY, PER_FIRE_THREAD_ROOT_KEY, SOURCE_KIND_KEY
 from mindroom.dispatch_source import EXTERNAL_TRIGGER_SOURCE_KIND, REACTIVE_TRIGGER_SOURCE_KIND
 from mindroom.entity_resolution import current_entity_id
 from mindroom.hooks.sender import send_matrix_message
@@ -47,6 +39,13 @@ from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.room_reconciliation import RoomStateSnapshot
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT, TurnSource
 from mindroom.matrix.state import MatrixState
+from mindroom.matrix_content_keys import (
+    REACTIVE_TRIGGER_ID_KEY,
+    SILENT_SCHEDULE_CLEARTEXT_KEY,
+    SILENT_SCHEDULE_EVENT_TYPE,
+    SILENT_SCHEDULE_RUN_CONTENT_KEY,
+    SUPPRESS_PUSH_KEY,
+)
 from mindroom.reactive_triggers import store as trigger_store_module
 from mindroom.reactive_triggers.dispatch import (
     DispatchResult,
@@ -57,7 +56,6 @@ from mindroom.reactive_triggers.dispatch import (
 )
 from mindroom.reactive_triggers.matching import (
     REACTIVE_TRIGGER_DEDUPE_KEY,
-    REACTIVE_TRIGGER_ID_KEY,
     is_reactive_trigger_event_content,
     matches_external_event,
     matches_room_message,
@@ -657,11 +655,12 @@ async def test_evaluate_triage_fails_closed_on_missing_credential_timeout_except
                 input_tokens=None,
                 output_tokens=None,
                 state_bytes=100,
+                retryable=True,
             ),
         ),
     )
     outcome = await evaluate_triage(rule, _room_event(), config=config, runtime_paths=runtime_paths)
-    assert outcome == TriageOutcome(act=False, reason=None, failure="timeout")
+    assert outcome == TriageOutcome(act=False, reason=None, failure="timeout", retryable=True)
 
     # Evaluator raises unexpected exception.
     monkeypatch.setattr(
@@ -1493,10 +1492,18 @@ async def test_dispatch_passes_exact_same_deterministic_transaction_id_on_retry(
 
 
 @pytest.mark.asyncio
-async def test_hook_send_matrix_message_forwards_transaction_id(monkeypatch: pytest.MonkeyPatch) -> None:
-    """mindroom.hooks.sender.send_matrix_message forwards keyword-only transaction_id to send_message_result."""
+@pytest.mark.parametrize("guarded", [False, True])
+async def test_hook_send_matrix_message_forwards_transaction_id(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    guarded: bool,
+) -> None:
+    """Forward the transaction ID and any write guard to the Matrix writer."""
     mock_send_result = AsyncMock(return_value=DeliveredMatrixEvent(event_id="$ok", content_sent={}))
     monkeypatch.setattr("mindroom.matrix.client_delivery.send_message_result", mock_send_result)
+
+    def guard() -> bool:
+        return False
 
     client = AsyncMock()
     delivered = await send_matrix_message(
@@ -1505,6 +1512,7 @@ async def test_hook_send_matrix_message_forwards_transaction_id(monkeypatch: pyt
         {"msgtype": "m.text", "body": "hi"},
         provenance=SYSTEM_OUTPUT,
         transaction_id="rt_deadbeef",
+        **({"write_allowed": guard} if guarded else {}),
     )
     assert delivered is not None
     assert delivered.event_id == "$ok"
@@ -1515,6 +1523,7 @@ async def test_hook_send_matrix_message_forwards_transaction_id(monkeypatch: pyt
         message_type="m.room.message",
         provenance=SYSTEM_OUTPUT,
         transaction_id="rt_deadbeef",
+        write_allowed=guard if guarded else None,
     )
 
 

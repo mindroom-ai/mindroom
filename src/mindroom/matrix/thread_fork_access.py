@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING
@@ -11,7 +12,11 @@ import nio
 from mindroom.constants import ORIGINAL_SENDER_KEY
 from mindroom.contacts.store import is_contact_room
 from mindroom.matrix.client_delivery import cached_room
-from mindroom.matrix.history_visibility import RoomHistoryState, is_valid_history_timestamp
+from mindroom.matrix.history_visibility import (
+    RoomHistoryState,
+    is_valid_history_timestamp,
+    read_authorization_room_state,
+)
 from mindroom.matrix.thread_forks import (
     CrossRoomForkAuthorization,
     CrossRoomForkDecision,
@@ -24,13 +29,13 @@ from mindroom.requester_identity import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Mapping, Sequence
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 
-__all__ = ["authorize_cross_room_fork_access"]
+__all__ = ["RoomAudience", "authorize_cross_room_fork_access", "read_room_audience"]
 
 _SAFE_OUTPUT_HISTORY_VISIBILITIES = frozenset({"shared", "invited", "joined"})
 _DENIED = CrossRoomForkAuthorization(CrossRoomForkDecision.DENIED)
@@ -63,17 +68,18 @@ def _involves_contact_room(runtime_paths: RuntimePaths, hop: CrossRoomForkHop, o
 
 
 @dataclass(frozen=True)
-class _ForkRoomState:
-    """Authorization inputs from one full room-state response."""
+class RoomAudience:
+    """Authorization inputs from one room-state response."""
 
     history: RoomHistoryState
     members: frozenset[str]
     encrypted: bool
 
 
-async def _read_fork_room_state(client: nio.AsyncClient, room_id: str) -> _ForkRoomState | None:
+async def read_room_audience(client: nio.AsyncClient, room_id: str) -> RoomAudience | None:
+    """Load the current joined/invited audience and authoritative encryption state."""
     try:
-        response = await client.room_get_state(room_id)
+        response = await read_authorization_room_state(client, room_id)
         if (
             not isinstance(response, nio.RoomGetStateResponse)
             or response.room_id != room_id
@@ -102,7 +108,42 @@ async def _read_fork_room_state(client: nio.AsyncClient, room_id: str) -> _ForkR
                 if not isinstance(content, dict) or content.get("algorithm") != "m.megolm.v1.aes-sha2":
                     return None
                 encrypted = True
-    return _ForkRoomState(history, frozenset(members), encrypted)
+    return RoomAudience(history, frozenset(members), encrypted)
+
+
+async def _allow_timestamps_for_audience(
+    client: nio.AsyncClient,
+    earliest_timestamp: int,
+    *,
+    parent_room_id: str,
+    parent_state: RoomHistoryState,
+    audience_parent_id_groups: set[frozenset[str]],
+) -> CrossRoomForkDecision:
+    """Require the current broad policy or every audience member's join to predate the segment."""
+    visibility_ts = (
+        parent_state.visibility_event.get("origin_server_ts") if parent_state.visibility_event is not None else None
+    )
+    if (
+        parent_state.visibility in ("shared", "world_readable")
+        and is_valid_history_timestamp(visibility_ts)
+        and visibility_ts < earliest_timestamp
+    ):
+        return CrossRoomForkDecision.ALLOWED
+
+    # Config disallows shared aliases and alias chains, so distinct groups never repeat a membership walk.
+    for accounts in audience_parent_id_groups:
+        for member_id in sorted(accounts):
+            try:
+                history = await parent_state.history_for(client, parent_room_id, member_id)
+            except Exception:  # noqa: S112 - Another equivalent ID can still prove the join.
+                continue
+            since = history.since("joined") if history is not None else None
+            # A same-millisecond join does not prove it came before the original or edit.
+            if since is not None and since < earliest_timestamp:
+                break
+        else:
+            return CrossRoomForkDecision.DENIED
+    return CrossRoomForkDecision.ALLOWED
 
 
 async def _allow_parent_segment_for_audience(
@@ -113,7 +154,7 @@ async def _allow_parent_segment_for_audience(
     parent_state: RoomHistoryState,
     audience_parent_id_groups: set[frozenset[str]],
 ) -> CrossRoomForkDecision:
-    """Require the current broad policy or every audience member's join to predate the segment."""
+    """Apply the audience proof to the oldest original or edit in the prefix."""
     if not segment:
         return CrossRoomForkDecision.ALLOWED
     timestamps: list[int] = []
@@ -128,31 +169,13 @@ async def _allow_parent_segment_for_audience(
         timestamps.append(message.timestamp)
         if edited_timestamp is not None:
             timestamps.append(edited_timestamp)
-    earliest_timestamp = min(timestamps)
-    visibility_ts = (
-        parent_state.visibility_event.get("origin_server_ts") if parent_state.visibility_event is not None else None
+    return await _allow_timestamps_for_audience(
+        client,
+        min(timestamps),
+        parent_room_id=parent_room_id,
+        parent_state=parent_state,
+        audience_parent_id_groups=audience_parent_id_groups,
     )
-    if (
-        parent_state.visibility in ("shared", "world_readable")
-        and is_valid_history_timestamp(visibility_ts)
-        and visibility_ts < earliest_timestamp
-    ):
-        return CrossRoomForkDecision.ALLOWED
-
-    # Config disallows shared aliases and alias chains, so distinct groups never repeat a membership walk.
-    for parent_ids in audience_parent_id_groups:
-        for member_id in sorted(parent_ids):
-            try:
-                room_history = await parent_state.history_for(client, parent_room_id, member_id)
-            except Exception:  # noqa: S112 - Another equivalent ID can still prove the join.
-                continue
-            since = room_history.since("joined") if room_history is not None else None
-            # A same-millisecond join does not prove it came before the original or edit.
-            if since is not None and since < earliest_timestamp:
-                break
-        else:
-            return CrossRoomForkDecision.DENIED
-    return CrossRoomForkDecision.ALLOWED
 
 
 def _required_parent_humans(
@@ -170,20 +193,18 @@ def _required_parent_humans(
     return None if fork_author is None else (requester_id, fork_author)
 
 
-async def _collect_authorized_destination_audience(
+def _collect_authorized_destination_audience(
     client: nio.AsyncClient,
     config: Config,
     runtime_paths: RuntimePaths,
     *,
-    parent_room_id: str,
-    parent_state: _ForkRoomState,
-    destination_room_ids: Iterable[str],
+    parent_state: RoomAudience,
+    destination_states: Mapping[str, RoomAudience | None],
 ) -> set[frozenset[str]] | None:
-    """Validate encryption, visibility, and audience for every destination room."""
+    """Validate visibility and audience for every destination room."""
     parent_joined = parent_state.history.joined_members.keys()
     audience: set[frozenset[str]] = set()
-    for room_id in destination_room_ids:
-        destination = parent_state if room_id == parent_room_id else await _read_fork_room_state(client, room_id)
+    for destination in destination_states.values():
         if (
             destination is None
             or client.user_id not in destination.history.joined_members
@@ -196,12 +217,6 @@ async def _collect_authorized_destination_audience(
                 if not parent_ids:
                     return None
                 audience.add(parent_ids)
-        parent_room = cached_room(client, parent_room_id)
-        if parent_state.encrypted or (parent_room is not None and parent_room.encrypted):
-            # Delivery still trusts the nio cache when populated; a stale clear entry is unsafe.
-            dest_room = cached_room(client, room_id)
-            if not destination.encrypted or (dest_room is not None and not dest_room.encrypted):
-                return None
     return audience
 
 
@@ -229,7 +244,11 @@ async def authorize_cross_room_fork_access(
     ):
         return _DENIED
 
-    parent_state = await _read_fork_room_state(client, hop.parent_room_id)
+    destination_room_ids = dict.fromkeys((hop.target_room_id, effective_output_room_id))
+    room_ids = dict.fromkeys((hop.parent_room_id, *destination_room_ids))
+    snapshots = await asyncio.gather(*(read_room_audience(client, room_id) for room_id in room_ids))
+    room_states = dict(zip(room_ids, snapshots, strict=True))
+    parent_state = room_states[hop.parent_room_id]
     if parent_state is None or client.user_id not in parent_state.history.joined_members:
         return _DENIED
     parent_joined = parent_state.history.joined_members.keys()
@@ -240,15 +259,25 @@ async def authorize_cross_room_fork_access(
     if frozenset() in required_groups:
         return _DENIED
 
-    destination_audience = await _collect_authorized_destination_audience(
+    destination_audience = _collect_authorized_destination_audience(
         client,
         config,
         runtime_paths,
-        parent_room_id=hop.parent_room_id,
         parent_state=parent_state,
-        destination_room_ids=dict.fromkeys((hop.target_room_id, effective_output_room_id)),
+        destination_states={room_id: room_states[room_id] for room_id in destination_room_ids},
     )
-    if destination_audience is None:
+    parent_room = cached_room(client, hop.parent_room_id)
+    encrypted_parent = parent_state.encrypted or (parent_room is not None and parent_room.encrypted)
+    # Delivery still trusts the nio cache when populated; a stale clear entry is unsafe.
+    if destination_audience is None or (
+        encrypted_parent
+        and any(
+            (destination := room_states[room_id]) is None
+            or not destination.encrypted
+            or ((dest_room := cached_room(client, room_id)) is not None and not dest_room.encrypted)
+            for room_id in destination_room_ids
+        )
+    ):
         return _DENIED
     allow_segment = None
     if not parent_state.history.has_initial_visibility:

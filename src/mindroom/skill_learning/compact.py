@@ -66,6 +66,7 @@ __all__ = [
     "AUTO_BACKUP_DIR",
     "CompactedSkill",
     "CompactedSupportFile",
+    "CompactionCancelledError",
     "CompactionResult",
     "SkillChangedError",
     "SkillSize",
@@ -101,6 +102,10 @@ metadata: {{mindroom: {{learned: true}}}}
 
 Leave generous headroom: aim for about 7,500 characters for SKILL.md (cap {MAX_LEARNED_SKILL_MD_CHARS:,}), 8,000 characters per support file (cap {MAX_LEARNED_SUPPORT_FILE_CHARS:,}), and 36,000 UTF-8 bytes overall including preserved opaque assets (cap {MAX_LEARNED_SKILL_TOTAL_BYTES:,}). Follow the remaining support slots and UTF-8 byte budget shown after accounting for opaque assets. Do not return those assets.
 Return UTF-8 text support files at relative POSIX paths. Omitted text support files will be removed; update links accordingly. Summarize the changes briefly."""
+
+
+class CompactionCancelledError(Exception):
+    """Compaction was fenced before inference or publication."""
 
 
 class SkillChangedError(SkillEditError):
@@ -500,19 +505,21 @@ async def plan_compaction(
     identity: ToolExecutionIdentity | None,
     on_usage: Callable[[HelperUsage], Awaitable[None]],
     timeout_seconds: float = DEFAULT_COMPACTION_TIMEOUT_SECONDS,
-    may_retry: Callable[[], bool] = lambda: True,
+    may_dispatch: Callable[[], bool] = lambda: True,
 ) -> tuple[CompactedSkill, dict[str, bytes], SkillSize]:
     """Request and validate a replacement, allowing one repair within the original time budget."""
     clock = asyncio.get_running_loop().time
     deadline = clock() + timeout_seconds
     async with asyncio.timeout_at(deadline):
-        model = registry.build_model_provider(
+        model = await registry.abuild_model_provider(
             config,
             runtime_paths,
             alias,
             execution_identity=identity,
             purpose="memory",
         )
+        if not may_dispatch():
+            raise CompactionCancelledError
 
         async def request(request_prompt: str) -> CompactedSkill | str:
             answer = await complete_prompt(
@@ -529,7 +536,7 @@ async def plan_compaction(
         try:
             return _validate_compaction_plan(draft, name, tree, opaque, opaque_bytes)
         except SkillEditError as exc:
-            if isinstance(exc, SkillChangedError) or not may_retry() or deadline - clock() < _REPAIR_MIN_SECONDS:
+            if isinstance(exc, SkillChangedError) or not may_dispatch() or deadline - clock() < _REPAIR_MIN_SECONDS:
                 raise
             headroom = evidence_budget(config.models[alias].context_window) - len(prompt)
             feedback = _repair_feedback(

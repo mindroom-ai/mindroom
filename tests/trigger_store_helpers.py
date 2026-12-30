@@ -19,7 +19,7 @@ from mindroom.reactive_triggers.models import (
     RoomMessageSourceSpec,
     TriggerTargetSpec,
 )
-from mindroom.thread_tags import RESOLVED_THREAD_TAG, THREAD_TAGS_EVENT_TYPE, _thread_tag_state_key
+from mindroom.thread_tags import RESOLVED_THREAD_TAG, THREAD_TAGS_EVENT_TYPE, thread_tag_state_key
 from tests.access_schema_support import joined_member_state_response
 
 if TYPE_CHECKING:
@@ -39,7 +39,7 @@ def refuse_resolved_tag_write(
     requester: str,
 ) -> None:
     """Report a resolved thread and permission to write it, then refuse the actual Matrix PUT."""
-    key = _thread_tag_state_key(thread_id, RESOLVED_THREAD_TAG)
+    key = thread_tag_state_key(thread_id, RESOLVED_THREAD_TAG)
     record = {"set_by": requester, "set_at": "2026-11-22T12:00:00+00:00"}
     users = {client.user_id: 50, requester: 50}
     powers = {"state_default": 50, "users": users}

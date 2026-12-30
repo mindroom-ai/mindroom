@@ -193,15 +193,25 @@ def _existing_receipt_state(
     return _ExistingReceiptState(status=payload["status"], started_at=payload["started_at"])
 
 
-def _write_started_receipts(
+def _is_silent_schedule_run(envelope: MessageEnvelope) -> bool:
+    """Return whether this message fires a silent schedule, rather than reporting jobs one started."""
+    return (
+        envelope.source_kind == SILENT_SCHEDULE_SOURCE_KIND and envelope.origin.intent is not TurnIntent.JOB_FOLLOW_UP
+    )
+
+
+def _write_receipts(
     *,
     entity_name: str,
     agent_names: tuple[str, ...],
     envelope: MessageEnvelope,
     config: Config,
     runtime_paths: RuntimePaths,
+    status: Literal["started", "completed"],
+    result: Literal["reported", "no_report", "suppressed"] | None,
+    response_text: str | None,
 ) -> None:
-    started_at = _utc_timestamp()
+    now = _utc_timestamp()
     for agent_name in agent_names:
         workspace = _workspace_for_agent(
             agent_name,
@@ -219,54 +229,15 @@ def _write_started_receipts(
             room_id=envelope.room_id,
             thread_id=envelope.target.resolved_thread_id,
             prompt=envelope.body,
-            status="started",
-            result=None,
-            response_text=None,
-            started_at=started_at,
-            completed_at=None,
-        )
-        if existing := _existing_receipt_state(workspace, relative_path, receipt):
-            receipt = replace(receipt, started_at=existing.started_at)
-            if existing.status == "started":
-                continue
-        _atomic_write_receipt(workspace, relative_path, receipt)
-
-
-def _write_completed_receipts(
-    *,
-    entity_name: str,
-    agent_names: tuple[str, ...],
-    envelope: MessageEnvelope,
-    config: Config,
-    runtime_paths: RuntimePaths,
-    result: Literal["reported", "no_report", "suppressed"],
-    response_text: str,
-) -> None:
-    completed_at = _utc_timestamp()
-    for agent_name in agent_names:
-        workspace = _workspace_for_agent(
-            agent_name,
-            entity_name=entity_name,
-            envelope=envelope,
-            config=config,
-            runtime_paths=runtime_paths,
-        )
-        relative_path = _receipt_relative_path(envelope.source_event_id)
-        receipt = _ScheduledRunReceipt(
-            schema_version=_SCHEMA_VERSION,
-            source_event_id=envelope.source_event_id,
-            entity_name=entity_name,
-            agent_name=agent_name,
-            room_id=envelope.room_id,
-            thread_id=envelope.target.resolved_thread_id,
-            prompt=envelope.body,
-            status="completed",
+            status=status,
             result=result,
             response_text=response_text,
-            started_at=completed_at,
-            completed_at=completed_at,
+            started_at=now,
+            completed_at=now if status == "completed" else None,
         )
         if existing := _existing_receipt_state(workspace, relative_path, receipt):
+            if status == "started" and existing.status == "started":
+                continue
             receipt = replace(receipt, started_at=existing.started_at)
         _atomic_write_receipt(workspace, relative_path, receipt)
 
@@ -282,7 +253,7 @@ async def record_silent_schedule_result_if_needed(
     response_text: str,
 ) -> None:
     """Persist the final result only when the response is a silent schedule."""
-    if envelope.source_kind != SILENT_SCHEDULE_SOURCE_KIND or envelope.origin.intent is TurnIntent.JOB_FOLLOW_UP:
+    if not _is_silent_schedule_run(envelope):
         return
     result: Literal["reported", "no_report", "suppressed"] = "reported"
     if suppression_reason == "silent_no_report":
@@ -291,12 +262,13 @@ async def record_silent_schedule_result_if_needed(
         result = "suppressed"
     await run_blocking_until_complete(
         partial(
-            _write_completed_receipts,
+            _write_receipts,
             entity_name=entity_name,
             agent_names=agent_names,
             envelope=envelope,
             config=config,
             runtime_paths=runtime_paths,
+            status="completed",
             result=result,
             response_text=response_text,
         ),
@@ -312,15 +284,18 @@ async def record_silent_schedule_started_if_needed(
     runtime_paths: RuntimePaths,
 ) -> None:
     """Create an idempotent start receipt only for a silent schedule."""
-    if envelope.source_kind != SILENT_SCHEDULE_SOURCE_KIND or envelope.origin.intent is TurnIntent.JOB_FOLLOW_UP:
+    if not _is_silent_schedule_run(envelope):
         return
     await run_blocking_until_complete(
         partial(
-            _write_started_receipts,
+            _write_receipts,
             entity_name=entity_name,
             agent_names=agent_names,
             envelope=envelope,
             config=config,
             runtime_paths=runtime_paths,
+            status="started",
+            result=None,
+            response_text=None,
         ),
     )

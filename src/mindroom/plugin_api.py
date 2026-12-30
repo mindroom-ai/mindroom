@@ -2,20 +2,25 @@
 
 Plugins import MindRoom's entry points and the types they annotate with from here; the modules that own them may
 change between releases.
-`GoogleCloudToolkit` and the `mindroom.memory` helpers stay in their documented modules, because those modules load
-heavier runtime dependencies at import and this one stays free of provider SDKs.
+`GoogleCloudToolkit` and the `mindroom.memory` helpers stay in their documented modules so importing this one
+does not load their heavier runtime dependencies.
 `tests/test_plugin_api.py` pins this surface's names, parameter names and kinds, and the other parts its docstring
 lists, and fails on a change to them until the change is pinned there with `PLUGIN_API_VERSION`, this surface's version.
 """
 
 from __future__ import annotations
 
+import asyncio
+from typing import TYPE_CHECKING
+
 from mindroom.agent_loop.helper import HelperResult, complete_prompt
+from mindroom.ai_policy import refresh_active_ai_policy_scope
 from mindroom.approval.plugin_decisions import (
     ToolApprovalDecisionRefusedError,
     ToolApprovalDecisionResult,
     ToolApprovalDecisionStatus,
     decide_tool_approval,
+    tool_approval_arguments,
 )
 from mindroom.automations.registry import automation
 from mindroom.automations.steps import Ask, AutomationContext, Done
@@ -36,17 +41,23 @@ from mindroom.event_sources import (
     EventSourceEmitter,
     EventSourceFiringStatus,
     EventSourceInactiveError,
+    EventSourceNoticeError,
+    EventSourceNoticeErrorReason,
+    EventSourceNoticeReceipt,
+    EventSourceNoticeState,
     EventSourceReceiptReadError,
     ValidatedSubscription,
 )
 from mindroom.file_access import resolve_agent_file, write_agent_file
 from mindroom.hooks.context import (
+    AfterAnswerContext,
     AfterResponseContext,
     AgentLifecycleContext,
     ApprovalDecidedContext,
     ApprovalDecisionInfo,
     ApprovalRequestedContext,
     ApprovalRequestInfo,
+    BeforeRequestContext,
     BeforeResponseContext,
     CancelledResponseContext,
     CompactionHookContext,
@@ -62,6 +73,8 @@ from mindroom.hooks.context import (
     MessageEnvelope,
     MessageReceivedContext,
     ReactionReceivedContext,
+    RequestMessage,
+    RequestToolCall,
     ResponseDraft,
     ResponseResult,
     RoomMemberJoinedContext,
@@ -109,6 +122,8 @@ from mindroom.hooks.types import (
     EVENT_TOOL_BEFORE_CALL,
     EVENT_TOOL_ENVIRONMENT,
     EVENT_TOOL_RESULT_TRANSFORM,
+    EVENT_TURN_AFTER_ANSWER,
+    EVENT_TURN_BEFORE_REQUEST,
     EVENT_TURN_ENDED,
     EVENT_TURN_PAUSED,
     EVENT_TURN_RESOLVE_PLAN,
@@ -119,6 +134,8 @@ from mindroom.hooks.types import (
     EnrichmentItem,
     HookMatrixAdmin,
     HookMessageSender,
+    HookRoomStateEventsQuerier,
+    HookRoomStateSnapshotQuerier,
     ModelSelectionSource,
     RoomStateEvent,
     TurnAgentMode,
@@ -128,11 +145,35 @@ from mindroom.hooks.types import (
     TurnRerunStatus,
     WorkflowPlan,
 )
+from mindroom.interactive_models import InteractivePrompt
 from mindroom.judgment.observation import JudgmentSummary
-from mindroom.llm.media import Audio, File, Image, Video
-from mindroom.llm.provider import ModelProvider
+from mindroom.llm.errors import ModelStageError
+from mindroom.llm.media import Audio, File, Image, Video, file_text, is_text_mime_type
+from mindroom.llm.messages import Message
+from mindroom.llm.provider import (
+    ModelProvider,
+    ModelRequest,
+    ReasoningDelta,
+    ReasoningReset,
+    StreamEvent,
+    StreamProgress,
+    TextDelta,
+    ToolCallReady,
+    TurnCompleted,
+)
+from mindroom.llm.tool_search import arguments_object
 from mindroom.llm.usage import ProviderCall, TokenCounts
 from mindroom.logging_config import get_logger
+from mindroom.memory.contracts import (
+    MemoryAddResult,
+    MemoryBackendUnavailableError,
+    MemoryCallContext,
+    MemoryCapabilities,
+    MemoryExposure,
+    MemoryPolicyError,
+    MemoryProvider,
+)
+from mindroom.memory.shared import MemoryEntrypointContext, MemoryNotFoundError, MemoryResult, MemorySearchOutcome
 from mindroom.message_target import MessageTarget
 from mindroom.oauth.discovery import OAuthDiscoveryConfig, oauth_runtime_bootstrapper
 from mindroom.oauth.google import google_cloud_oauth_provider
@@ -155,11 +196,17 @@ from mindroom.plugin_worker_services import (
     ensure_worker_service,
     stop_worker_service,
 )
+from mindroom.providers.pipeline.wrapped import ModelStage, RequestProjection
 from mindroom.providers.registry import build_model_provider
 from mindroom.public_fetch import PublicFetchError, PublicFetchResult, fetch_public_url, fetch_public_url_sync
 from mindroom.redaction import redact_sensitive_text
+from mindroom.requester_identity import (
+    canonical_human_requester_id,
+    equivalent_requester_ids,
+    is_access_checked_requester_id,
+    is_platform_administrator,
+)
 from mindroom.requester_identity import is_human_requester_id as is_human_user
-from mindroom.requester_identity import is_platform_administrator
 from mindroom.run_telemetry import RunTelemetry
 from mindroom.tool_system.atlassian_connections import (
     AtlassianConnectionConfig,
@@ -195,12 +242,30 @@ from mindroom.tool_system.runtime_context import (
     ToolRuntimeContext,
     current_execution_identity,
     emit_custom_event,
+    live_runtime_config,
 )
 from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.toolkits import toolkit_functions
-from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, dump_worker_target, load_worker_target
+from mindroom.tool_system.worker_routing import (
+    ResolvedWorkerTarget,
+    ToolExecutionIdentity,
+    dump_worker_target,
+    load_worker_target,
+)
 from mindroom.turn_model import ModelScope, resolve_turn_model
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
+from mindroom.turns.interactive_answers import (
+    InteractiveAnswerRefusedError,
+    InteractiveAnswerResult,
+    InteractiveAnswerStatus,
+    answer_interactive_question,
+)
+from mindroom.workspaces import runs_in_sandbox_runner
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from mindroom.embeddings.base import Embedder, EmbeddingPurpose
 
 __all__ = [
     "ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND",
@@ -231,6 +296,8 @@ __all__ = [
     "EVENT_TOOL_BEFORE_CALL",
     "EVENT_TOOL_ENVIRONMENT",
     "EVENT_TOOL_RESULT_TRANSFORM",
+    "EVENT_TURN_AFTER_ANSWER",
+    "EVENT_TURN_BEFORE_REQUEST",
     "EVENT_TURN_ENDED",
     "EVENT_TURN_PAUSED",
     "EVENT_TURN_RESOLVE_PLAN",
@@ -240,6 +307,7 @@ __all__ = [
     "ROUTER_AGENT_NAME",
     "TRUSTED_INTERNAL_RELAY_SOURCE_KIND",
     "VOICE_PREFIX",
+    "AfterAnswerContext",
     "AfterResponseContext",
     "AgentLifecycleContext",
     "ApprovalAlias",
@@ -252,6 +320,7 @@ __all__ = [
     "AtlassianConnectionConfig",
     "Audio",
     "AutomationContext",
+    "BeforeRequestContext",
     "BeforeResponseContext",
     "BoundTurnRerunner",
     "CancelledResponseContext",
@@ -275,6 +344,10 @@ __all__ = [
     "EventSourceEmitter",
     "EventSourceFiringStatus",
     "EventSourceInactiveError",
+    "EventSourceNoticeError",
+    "EventSourceNoticeErrorReason",
+    "EventSourceNoticeReceipt",
+    "EventSourceNoticeState",
     "EventSourceReceiptReadError",
     "File",
     "FinalResponseDraft",
@@ -286,17 +359,38 @@ __all__ = [
     "HookContext",
     "HookMatrixAdmin",
     "HookMessageSender",
+    "HookRoomStateEventsQuerier",
+    "HookRoomStateSnapshotQuerier",
     "Image",
+    "InteractiveAnswerRefusedError",
+    "InteractiveAnswerResult",
+    "InteractiveAnswerStatus",
+    "InteractivePrompt",
     "JudgmentCompletedContext",
     "JudgmentSummary",
     "ManagedEntity",
+    "MemoryAddResult",
+    "MemoryBackendUnavailableError",
+    "MemoryCallContext",
+    "MemoryCapabilities",
+    "MemoryEntrypointContext",
+    "MemoryExposure",
+    "MemoryNotFoundError",
+    "MemoryPolicyError",
+    "MemoryProvider",
+    "MemoryResult",
+    "MemorySearchOutcome",
+    "Message",
     "MessageEnrichContext",
     "MessageEnvelope",
     "MessageReceivedContext",
     "MessageTarget",
     "ModelProvider",
+    "ModelRequest",
     "ModelScope",
     "ModelSelectionSource",
+    "ModelStage",
+    "ModelStageError",
     "OAuthAccessVerificationContext",
     "OAuthAccessVerificationResult",
     "OAuthConnectionRequired",
@@ -310,6 +404,11 @@ __all__ = [
     "PublicFetchError",
     "PublicFetchResult",
     "ReactionReceivedContext",
+    "ReasoningDelta",
+    "ReasoningReset",
+    "RequestMessage",
+    "RequestProjection",
+    "RequestToolCall",
     "ResolvedWorkerTarget",
     "ResponseDraft",
     "ResponseResult",
@@ -322,7 +421,10 @@ __all__ = [
     "SenderKind",
     "SessionHookContext",
     "SetupType",
+    "StreamEvent",
+    "StreamProgress",
     "SystemEnrichContext",
+    "TextDelta",
     "TokenCounts",
     "ToolAfterCallContext",
     "ToolApprovalDecisionRefusedError",
@@ -331,8 +433,10 @@ __all__ = [
     "ToolBatchCall",
     "ToolBeforeBatchContext",
     "ToolBeforeCallContext",
+    "ToolCallReady",
     "ToolCategory",
     "ToolEnvironmentContext",
+    "ToolExecutionIdentity",
     "ToolExecutionTarget",
     "ToolFileAccess",
     "ToolManagedInitArg",
@@ -344,6 +448,7 @@ __all__ = [
     "Toolkit",
     "TranscriptLine",
     "TurnAgentMode",
+    "TurnCompleted",
     "TurnIntent",
     "TurnLifecycleContext",
     "TurnOrigin",
@@ -360,11 +465,14 @@ __all__ = [
     "WorkerServiceError",
     "WorkerServiceState",
     "WorkflowPlan",
+    "answer_interactive_question",
+    "arguments_object",
     "atlassian_connection_oauth_provider",
     "automation",
     "automation_threads",
     "build_model_provider",
     "build_oauth_connect_instruction",
+    "canonical_human_requester_id",
     "command",
     "complete_prompt",
     "config_plugins",
@@ -373,19 +481,24 @@ __all__ = [
     "current_plugin_context",
     "decide_tool_approval",
     "dump_worker_target",
+    "embed_texts",
     "emit_custom_event",
     "ensure_worker_service",
     "entity_directory",
+    "equivalent_requester_ids",
     "fetch_public_url",
     "fetch_public_url_sync",
+    "file_text",
     "get_logger",
     "get_tool_by_name",
     "get_tool_runtime_context",
     "google_cloud_oauth_provider",
     "google_workspace_oauth_providers",
     "hook",
+    "is_access_checked_requester_id",
     "is_human_user",
     "is_platform_administrator",
+    "is_text_mime_type",
     "load_worker_target",
     "oauth_connect_url",
     "oauth_runtime_bootstrapper",
@@ -403,7 +516,32 @@ __all__ = [
     "shared_room_ids",
     "stop_worker_service",
     "tool",
+    "tool_approval_arguments",
     "toolkit_functions",
     "write_agent_file",
     "write_file_within_root",
 ]
+
+
+async def embed_texts(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    texts: Sequence[str],
+    *,
+    purpose: EmbeddingPurpose,
+) -> list[list[float]]:
+    """Embed texts using the current ``memory.embedder`` in the primary runtime."""
+    if runs_in_sandbox_runner(runtime_paths):
+        msg = "embed_texts only works in the primary runtime; declare the tool with requires_primary_runtime=True."
+        raise RuntimeError(msg)
+
+    def build() -> Embedder:
+        from mindroom.embeddings.factory import create_configured_embedder  # noqa: PLC0415
+
+        # The policy check must see reloads that completed while this call was queued.
+        active = live_runtime_config() or config
+        with refresh_active_ai_policy_scope(active):
+            return create_configured_embedder(active, runtime_paths)
+
+    embedder = await asyncio.to_thread(build)
+    return await embedder.aembed(texts, purpose=purpose)

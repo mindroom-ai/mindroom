@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import stat
 import sys
 import threading
@@ -374,12 +373,26 @@ def test_desktop_setup_logs_in_only_when_needed(
     monkeypatch.setattr(desktop_cli, "desktop_login", login)
     monkeypatch.setattr(desktop_cli, "_claim_pairing", pair)
 
-    result = runner.invoke(desktop_app, _SETUP_ARGS)
+    result = runner.invoke(desktop_app, [*_SETUP_ARGS, "--label", "Travel Mac"])
 
     assert result.exit_code == 0, result.output
     assert login.called is not session_exists
     assert pair.call_args.kwargs["code"] == "short-code"
+    assert pair.call_args.kwargs["label"] == "Travel Mac"
     assert "!desktop confirm short-code VERIFY123" in result.output
+
+
+@pytest.mark.usefixtures("cli_runtime")
+def test_desktop_setup_rejects_invalid_label_before_login(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An invalid label must not start SSO or claim a pairing code."""
+    login = MagicMock()
+    monkeypatch.setattr(desktop_cli, "desktop_login", login)
+
+    result = runner.invoke(desktop_app, [*_SETUP_ARGS, "--label", " PaIr:desk "])
+
+    assert result.exit_code != 0
+    assert "Desktop label cannot start with 'pair:'." in result.stderr
+    login.assert_not_called()
 
 
 @pytest.mark.usefixtures("cli_runtime")
@@ -398,7 +411,9 @@ def test_desktop_setup_rotates_pairing_id_and_access_preserves_it(
     setup = runner.invoke(desktop_app, _SETUP_ARGS)
     assert setup.exit_code == 0, setup.output
     assert "run `mindroom desktop run` to start this connection" in setup.output
-    assert "set up a separate connection under Computer access" in " ".join(setup.output.split())
+    output = " ".join(setup.output.split())
+    assert "MindRoom Chat for Mac on Apple silicon" in output
+    assert "choose Give Mac Access or send `/desktop` in the agent's room" in output
     first = load_native_config(path).controllers[0]
     assert first.pairing_id is not None
 
@@ -693,7 +708,8 @@ def test_desktop_run_refuses_a_saved_browser_without_apps_folders_or_shell(
 
     assert result.exit_code == (0 if shell_enabled else 1), result.output
     assert bridge.await_count == int(shell_enabled)
-    assert ("Choose and save apps, folders, or shell access" in result.output) is not shell_enabled
+    assert ("MindRoom Chat for Mac on Apple silicon" in result.output) is not shell_enabled
+    assert ("mindroom desktop access --shell" in result.output) is not shell_enabled
 
 
 def test_desktop_run_restores_saved_cloudflare_access_mode(
@@ -856,55 +872,6 @@ def _run_offline(
         shell_auto_approve_minutes=shell_auto_approve_minutes,
         deps=deps,
     )
-
-
-@pytest.mark.usefixtures("cli_runtime")
-@pytest.mark.parametrize("select_primary", [True, False], ids=["primary", "secondary"])
-def test_desktop_run_imports_legacy_journal_only_for_saved_primary(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    empty_selected_root: Path,
-    *,
-    select_primary: bool,
-) -> None:
-    """Choosing a saved pin never assigns the primary pin's receipts or watermarks to another pin."""
-    config = replace(_run_config(roots=(empty_selected_root,)), revision=0)
-    primary = config.controllers[0]
-    secondary = replace(primary, controller=replace(primary.controller, device_id="SECONDARY"))
-    config = replace(config, controllers=(primary, secondary))
-    primary_key, secondary_key = (controller_journal_key(entry.controller) for entry in config.controllers)
-    save_native_config(native_config_path(tmp_path), config, expected_revision=0)
-    save_desktop_session(desktop_session_path(runtime_paths(tmp_path)), SAVED_SESSION)
-    journal_path = desktop_journal_path(tmp_path)
-    legacy = journal_path.with_name("command_journal.json")
-    stale = _command("status")
-    receipt = {"request_id": "legacy", "command_fingerprint": "a" * 64, "response": None}
-    watermark = {"session_id": stale.session_id, "sequence": stale.sequence + 1}
-    legacy.write_text(json.dumps({"v": 1, "entries": [receipt], "sequence_high_watermarks": [watermark]}))
-    legacy.chmod(0o600)
-
-    class StopAfterOpen(DesktopBridge):
-        async def run(self) -> None:
-            return
-
-    monkeypatch.setattr("mindroom.desktop.bridge_session.DesktopBridge", StopAfterOpen)
-    monkeypatch.setattr("mindroom.logging_config.setup_logging", lambda **_kwargs: None)
-    run_bridge = desktop_cli._run_bridge
-
-    def imported_keys(args: list[str]) -> set[str]:
-        monkeypatch.setattr(desktop_cli, "_run_bridge", partial(run_bridge, deps=_offline_run_deps(FakeMatrixOwner())))
-        result = runner.invoke(desktop_app, args)
-        assert "A desktop worker stopped unexpectedly" in result.output, (result.output, result.exception)
-        with closing(DesktopCommandJournal.load(journal_path)) as journal:
-            keys = (primary_key, secondary_key)
-            owners = {key for key in keys if journal.get("legacy", key) is not None}
-            assert owners == {key for key in keys if journal.sequence_error(stale, key) is not None}
-            return owners
-
-    args = _RUN_ARGS[:7]
-    args[args.index("--controller-device-id") + 1] = (primary if select_primary else secondary).controller.device_id
-    assert imported_keys(args) == ({primary_key} if select_primary else set())
-    assert imported_keys(["run"]) == {primary_key}
 
 
 @pytest.mark.usefixtures("cli_runtime")

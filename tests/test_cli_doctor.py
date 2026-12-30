@@ -40,6 +40,7 @@ from mindroom.providers.anthropic import messages as claude_messages
 from mindroom.providers.key_checks import _RUNTIME_ENDPOINT_VARIABLES, PROVIDER_KEY_CHECKS, model_uses_probe_endpoint
 from mindroom.providers.key_checks import provider_endpoint_variables as _endpoint_variables
 from mindroom.providers.openai.build import ENDPOINT_VARIABLES
+from tests.memory_plugin_support import write_memory_plugin
 from tests.providers.anthropic_family_support import ROUTE_CONFIGS, provider_for
 from tests.providers.golden_support import Wire
 
@@ -69,7 +70,7 @@ def test_the_vertex_claude_probe_asks_for_one_output_token(tmp_path: Path, monke
         process_env={},
     )
     authored = {"project_id": "test-project", "region": "us-east5", "max_tokens": 4096}
-    model = ModelConfig(provider="vertexai_claude", id="claude-sonnet-5-5", extra_kwargs=authored)
+    model = ModelConfig(provider="vertexai_claude", id="claude-sonnet-5-6", extra_kwargs=authored)
 
     assert _validate_vertexai_claude_connection(model, runtime_paths) == (None, "probe stopped here")
     assert [config.extra_kwargs for config in built] == [{"timeout": 10, **authored, "max_tokens": 1}]
@@ -196,7 +197,7 @@ def test_rejected_vertex_credentials_fail_with_the_reason(tmp_path: Path, monkey
     )
     model = ModelConfig(
         provider="vertexai_claude",
-        id="claude-sonnet-5-5",
+        id="claude-sonnet-5-6",
         extra_kwargs={"project_id": "test-project", "region": "us-east5"},
     )
 
@@ -362,7 +363,7 @@ def test_doctor_checks_each_accepted_provider_spelling_as_the_route_the_runtime_
         models={
             "default": ModelConfig(provider="Ollama", id="qwen3.8:27b", host="http://gpu.example:11434"),
             "small": ModelConfig(provider=" ollama ", id="qwen3.8:27b"),
-            "claude": ModelConfig(provider="VertexAI-Claude", id="claude-sonnet-5-5"),
+            "claude": ModelConfig(provider="VertexAI-Claude", id="claude-sonnet-5-6"),
         },
         router=RouterConfig(model="default"),
     )
@@ -373,7 +374,28 @@ def test_doctor_checks_each_accepted_provider_spelling_as_the_route_the_runtime_
         ("http://gpu.example:11434/api/tags", None),
         ("http://localhost:11434/api/tags", None),
     ]
-    assert vertex_models == ["claude-sonnet-5-5"]
+    assert vertex_models == ["claude-sonnet-5-6"]
+
+
+def test_doctor_skips_bare_vertex_probe_when_a_model_stage_is_selected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A diagnostic must not call the bare adapter when a model stage was selected."""
+    runtime_paths = resolve_primary_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        process_env={"ANTHROPIC_VERTEX_PROJECT_ID": "project", "CLOUD_ML_REGION": "global"},
+    )
+    config = Config(
+        model_stage="plugin:example-stage",
+        models={
+            "default": ModelConfig(provider="vertexai_claude", id="claude-sonnet-5-6"),
+        },
+    )
+    monkeypatch.setattr("mindroom.cli.doctor._validate_vertexai_claude_connection", lambda *_: (True, ""))
+    assert _check_providers(config, runtime_paths) == (0, 0, 1)
+    assert "model stage" in capsys.readouterr().out
 
 
 def test_doctor_checks_the_env_files_ollama_server_for_a_model_without_a_host(
@@ -1925,6 +1947,13 @@ def test_memory_config_probes_embedder_for_knowledge_only_config(
     assert embedder_checks
 
 
+def test_doctor_shows_plugin_memory_without_builtin_probes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A sole plugin selector is visible and requires no built-in probe."""
+    config = Config(memory={"backend": "plugin:notes"})
+    assert _check_memory_config(config, _doctor_runtime_paths(tmp_path)) == (1, 0, 0)
+    assert "Memory backend: plugin:notes" in capsys.readouterr().out
+
+
 def test_memory_config_skips_embedder_without_semantic_consumers(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2094,3 +2123,20 @@ def test_homeserver_check_requires_advertised_sliding_support(
     )
     expected = (1, 0, 0) if advertised is True else (0, 1, 0)
     assert _check_matrix_homeserver(_doctor_runtime_paths(tmp_path), config=config) == expected
+
+
+def test_doctor_reports_invalid_memory_factory_and_keeps_loaded_config(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An invalid selected plugin fails validation without preventing other diagnostics."""
+    write_memory_plugin(tmp_path / "notes", "async def create_memory_backend(settings): pass\n")
+    paths = _doctor_runtime_paths(tmp_path)
+    paths.config_path.write_text("plugins: [./notes]\nmemory: {backend: 'plugin:notes'}\n")
+    config, passed, failed, warnings = _check_config_valid(paths)
+    assert config is not None
+    assert config.memory.backend == "plugin:notes"
+    assert (passed, failed, warnings) == (0, 1, 0)
+    output = capsys.readouterr().out
+    assert "Config invalid:" in output
+    assert "plugin:notes" in output

@@ -20,12 +20,7 @@ from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.database import StoreDatabaseConfig
 from mindroom.config.main import Config
 from mindroom.config.resolution import memory_backend
-from mindroom.constants import (
-    HOOK_SOURCE_RUN_METADATA_KEY,
-    MATRIX_EVENT_ID_METADATA_KEY,
-    TURN_RESTRICTIONS_KEY,
-    resolve_runtime_paths,
-)
+from mindroom.constants import TURN_RESTRICTIONS_KEY, resolve_runtime_paths
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
 from mindroom.durable_write import write_json_file_durable
 from mindroom.history import session_runs
@@ -41,6 +36,7 @@ from mindroom.memory.auto_flush import MemoryAutoFlushService, _MemoryAutoFlushW
 from mindroom.memory.functions import add_agent_memory, append_agent_daily_memory, list_all_agent_memories
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.prompt_message_tags import render_msg_tag
+from mindroom.run_metadata_keys import HOOK_SOURCE_RUN_METADATA_KEY, MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.schema import quote_identifier
@@ -1793,7 +1789,9 @@ async def test_existing_memories_reach_the_extractor(tmp_path: Path, extractor: 
         session_id="session-alice",
     )
     with detached_tool_scope(alice):
-        await add_agent_memory("Alice-authored shared memory", "general", config, runtime_paths_for(config))
+        added = await add_agent_memory("Alice-authored shared memory", "general", config, runtime_paths_for(config))
+        assert added is not None
+        assert added.status == "created"
     append_agent_daily_memory("Shared daily memory", "general", config, runtime_paths_for(config))
     worker = await _started(config)
     session = _thread("t1")
@@ -2220,7 +2218,10 @@ async def test_service_flushes_after_config_publication_even_if_runtime_sync_fai
 
     with (
         patch.object(_MemoryAutoFlushWorker, "run", capture_worker),
-        patch("mindroom.orchestrator.reconcile_knowledge_mode_transition_states", side_effect=OSError("disk error")),
+        patch(
+            "mindroom.orchestration.services.reconcile_knowledge_mode_transition_states",
+            side_effect=OSError("disk error"),
+        ),
     ):
         await service.sync(config)
         try:

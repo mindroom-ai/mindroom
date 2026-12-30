@@ -21,18 +21,18 @@ import structlog
 from mindroom.ai_run_metadata import build_ai_run_metadata_content
 from mindroom.cli import main as cli_main
 from mindroom.config.main import Config
-from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_replay_guard import has_newer_unresponded_in_thread, has_newer_unresponded_journal_thread_event
 from mindroom.event_journal import journal, turn_rows
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.journal_dispatch import JournalCallbacks, JournalDispatcher
-from mindroom.llm.runs import RunStatus
+from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.message_builder import build_matrix_edit_content
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import _RESTART_INTERRUPTED_RESPONSE_NOTE
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.turn_record import RevisionReplay, TurnRecord
 from scripts.testing import fuzz_live_matrix as live_fuzz
 from tests.journal_helpers import admit_room_event
@@ -549,15 +549,11 @@ def _blocking_supersession_final(case: _SupersessionCase) -> dict[str, Any]:
         "msgtype": "m.text",
         "body": "LIVE-FUZZ call=2 END call=2",
         **build_ai_run_metadata_content(
-            prices={},
+            record=RunRecord(run_id="run-new", model=live_fuzz.MODEL_ID, model_provider="openai"),
             config=Config(models={}),
             model_name="default",
-            run_id="run-new",
             session_id="!room:example_$root",
             status=RunStatus.completed,
-            model=live_fuzz.MODEL_ID,
-            model_provider="openai",
-            tool_count=0,
         ),
     }
     final = {

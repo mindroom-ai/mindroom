@@ -43,7 +43,6 @@ from mindroom.tool_system.registry import ToolRegistry
 from mindroom.tool_system.runtime_context import (
     DetachedRequesterContext,
     DetachedToolRuntime,
-    call_progress_sink_scope,
     current_execution_identity,
 )
 from mindroom.tool_system.tool_access import ToolKey, UnknownToolError
@@ -446,7 +445,7 @@ async def test_validation_pause_continuation_and_call_budget(tmp_path: Path) -> 
     assert (events[-1].kind, events[-1].call.is_error) == ("completed", True)
     assert seen == [1]
 
-    for gate in (ToolGate.CONFIRM, ToolGate.DELEGATION):
+    for gate in (ToolGate.CONFIRM,):
         catalog = await _catalog(tmp_path, [_function(action, gate=gate)])
         [waiting] = await _events(catalog, "actions", "action", {"value": 3})
         assert isinstance(waiting, agent_tool_calls.AgentToolCallWaiting)
@@ -464,7 +463,6 @@ async def test_validation_pause_continuation_and_call_budget(tmp_path: Path) -> 
     [
         pytest.param(ToolGate.CONFIRM, (True, None, None), id="confirm"),
         pytest.param(ToolGate.POLICY, (True, "mindroom_policy", None), id="policy"),
-        pytest.param(ToolGate.DELEGATION, (None, None, True), id="delegation"),
     ],
 )
 async def test_a_waiting_cli_call_stores_how_its_function_s_gate_pauses_it(
@@ -559,6 +557,26 @@ async def test_unknown_toolkit_error_does_not_suggest_unchecked_toolkits(tmp_pat
             await catalog.bind(key)
         assert error.value.toolkit == name
         assert str(error.value) == f"No toolkit {name!r}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("declared", [frozenset({"other"}), frozenset({"action", "other"}), None])
+async def test_deferred_names_can_veto_but_never_resolve_an_exact_key(
+    tmp_path: Path,
+    declared: frozenset[str] | None,
+) -> None:
+    """An opaque or colliding declaration is only a veto and never runs a deferred factory."""
+
+    def action() -> str:
+        return "ok"
+
+    catalog = await _catalog(tmp_path, [_toolkit("prepared", action)])
+    catalog.add_deferred(agent_tool_calls.DeferredAgentToolkit("lazy", "Deferred", _never_materialized, declared))
+    metadata = catalog.metadata()
+    assert catalog.exact_key("action") == (ToolKey("prepared", "action") if declared == {"other"} else None)
+    assert catalog.exact_key("other") is None
+    assert catalog.exact_key("actio") is None
+    assert catalog.metadata() == metadata
 
 
 @pytest.mark.asyncio
@@ -1096,7 +1114,6 @@ async def test_exact_native_confirmation_resumes_prepared_call(
 @pytest.mark.parametrize(
     ("paused", "now", "runs"),
     [
-        (ToolGate.POLICY, ToolGate.DELEGATION, False),
         (ToolGate.POLICY, ToolGate.CONFIRM, False),
         (ToolGate.CONFIRM, ToolGate.POLICY, False),
         (ToolGate.POLICY, ToolGate.POLICY, True),
@@ -1709,19 +1726,16 @@ async def test_cli_tool_call_allows_explicit_null_only_for_derived_nullable_opti
 
 
 @pytest.mark.asyncio
-async def test_invalid_shell_call_keeps_named_worker_refusal(tmp_path: Path) -> None:
-    """The shell's named-worker refusal takes precedence over generic validation and marks the call as refused."""
+async def test_ordinary_shell_rejects_stale_worker_argument(tmp_path: Path) -> None:
+    """Stale placement on the everyday function fails validation before execution."""
 
     @passthrough_tool(parameters={"properties": {"command": {"type": "string"}}, "additionalProperties": False})
     def run_shell_command(command: str) -> str:
         pytest.fail(f"Refused command must not run: {command}")
 
     catalog = await _catalog(tmp_path, [_toolkit("shell", run_shell_command)])
-    refused = asyncio.Event()
-    with call_progress_sink_scope(None, on_refused=refused.set):
-        [event] = await _events(catalog, "shell", "run_shell_command", {"command": "unused", "worker": "gpu"})
+    [event] = await _events(catalog, "shell", "run_shell_command", {"command": "unused", "worker": "gpu"})
 
     assert isinstance(event, agent_tool_calls.AgentToolCallStep)
     assert (event.kind, event.call.is_error) == ("completed", True)
-    assert event.call.result == "Named workers are off for this agent; named_workers in its config allows them."
-    assert refused.is_set()
+    assert "worker" in str(event.call.result)

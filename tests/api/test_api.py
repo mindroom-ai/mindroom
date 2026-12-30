@@ -4,13 +4,14 @@ import asyncio
 import copy
 import importlib
 import json
+import os
 import shutil
 import subprocess
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -32,7 +33,6 @@ from pydantic import ValidationError
 from mindroom import constants, frontend_assets
 from mindroom.agent_cli.session import TurnToolRegistry
 from mindroom.api import auth, config_lifecycle, frontend, homeassistant_integration, main
-from mindroom.api import sandbox_runner as sandbox_runner_api
 from mindroom.api import tools as tools_api
 from mindroom.api import workers as workers_api
 from mindroom.api.app_state import app_state as get_app_state
@@ -55,6 +55,7 @@ from mindroom.custom_tools.homeassistant import HomeAssistantTools
 from mindroom.database_runtime import clear_pinned_database_settings, pin_database_settings
 from mindroom.embeddings.health_state import capture_embedder_health_recorder
 from mindroom.event_journal.opening import _record_opened_event_journal
+from mindroom.file_locks import advisory_file_lock, file_lock_is_held
 from mindroom.knowledge_graph.store import record_knowledge_graph_failure
 from mindroom.matrix.decrypt_failure import e2ee_stats
 from mindroom.matrix.health import mark_matrix_sync_loop_started, mark_matrix_sync_success, reset_matrix_sync_health
@@ -69,8 +70,9 @@ from mindroom.tool_system import dependencies as tool_dependencies
 from mindroom.tool_system.plugins import ConfigPlugins, config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_key, resolve_worker_target
+from mindroom.workers import in_use
 from mindroom.workers.backend import WorkerBackend
-from mindroom.workers.in_flight import worker_call_in_flight
+from mindroom.workers.in_use import worker_call_in_flight
 from mindroom.workers.models import WorkerHandle, WorkerMaintenanceResult
 from mindroom.workers.runtime import idle_worker_cleanup_runs, worker_cleanup_interval_seconds
 from tests.api.conftest import (
@@ -86,6 +88,7 @@ from tests.api.conftest import (
     trusted_upstream_jwt_key,
     use_trusted_upstream_runtime,
 )
+from tests.desktop_roster_helpers import disconnect_test_computer, seed_desktop_document
 from tests.matrix_state_helpers import save_matrix_state
 from tests.oauth_test_utils import publish_oauth_credentials
 from tests.runtime_fakes import bind_test_embedded_runtime
@@ -94,16 +97,15 @@ from tests.test_personal_agents_config import _entry as personal_agent_entry
 TEST_WORKER_AUTH = "token"
 
 
-def test_worker_api_modules_share_response_dtos_and_serializer() -> None:
-    """Primary and sandbox worker APIs should share the worker response contract."""
-    for router in (sandbox_runner_api.router, workers_api.router):
-        response_models = {
-            route.name: route.response_model
-            for route in iter_route_contexts(router.routes)
-            if isinstance(route.original_route, APIRoute)
-        }
-        assert response_models["list_workers"] is SandboxWorkerListResponse
-        assert response_models["cleanup_idle_workers"] is SandboxWorkerCleanupResponse
+def test_worker_api_declares_response_models_and_hides_the_auth_token() -> None:
+    """The worker routes declare their response models, and the serializer leaves the auth token out."""
+    response_models = {
+        route.name: route.response_model
+        for route in iter_route_contexts(workers_api.router.routes)
+        if isinstance(route.original_route, APIRoute)
+    }
+    assert response_models["list_workers"] is SandboxWorkerListResponse
+    assert response_models["cleanup_idle_workers"] is SandboxWorkerCleanupResponse
 
     serialized_worker = serialize_sandbox_worker_response(
         WorkerHandle(
@@ -446,6 +448,7 @@ def test_ensure_frontend_dist_dir_builds_repo_checkout(
 
     def _fake_run(command: list[str], *, check: bool, cwd: Path) -> None:
         assert check is True
+        assert file_lock_is_held(frontend_source_dir / ".vite" / "build.lock")
         commands.append((command, cwd))
         if command[1:] == ["run", "build"]:
             frontend_dist_dir.mkdir()
@@ -463,6 +466,71 @@ def test_ensure_frontend_dist_dir_builds_repo_checkout(
         (["/usr/bin/bun", "install", "--frozen-lockfile"], frontend_source_dir),
         (["/usr/bin/bun", "run", "build"], frontend_source_dir),
     ]
+
+
+def test_ensure_frontend_dist_dir_reuses_build_after_waiting(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A runtime waiting for a shared checkout build reuses its assets instead of building again."""
+    (tmp_path / "package.json").write_text("{}")
+    dist = tmp_path / "dist"
+    lock_path = tmp_path / ".vite" / "build.lock"
+    waiting = threading.Event()
+
+    @contextmanager
+    def _signal_lock_attempt(path: Path) -> Iterator[None]:
+        assert path == lock_path
+        waiting.set()
+        with advisory_file_lock(path):
+            yield
+
+    monkeypatch.setattr(frontend_assets, "_PACKAGE_FRONTEND_DIR", tmp_path / "package-assets")
+    monkeypatch.setattr(frontend_assets, "_REPO_FRONTEND_SOURCE_DIR", tmp_path)
+    monkeypatch.setattr(frontend_assets, "_REPO_FRONTEND_DIST_DIR", dist)
+    monkeypatch.setattr(frontend_assets, "_FRONTEND_BUILD_ATTEMPTED", False)
+    monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/bun")
+    monkeypatch.setattr(frontend_assets, "_installed_bun_version", lambda _bun: "1.4.3")
+
+    with (
+        patch.object(frontend_assets, "advisory_file_lock", _signal_lock_attempt),
+        patch.object(subprocess, "run") as run,
+        ThreadPoolExecutor(max_workers=1) as executor,
+    ):
+        with advisory_file_lock(lock_path):
+            result = executor.submit(frontend_assets.ensure_frontend_dist_dir, _runtime_paths(tmp_path))
+            assert waiting.wait(timeout=5), "Runtime did not try to acquire the build lock"
+            dist.mkdir()
+
+        assert result.result(timeout=5) == dist
+        run.assert_not_called()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="The frontend build script uses a POSIX shell")
+def test_frontend_build_publishes_only_after_both_bundles(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Run the package build script without Bun and fail only the Connections build."""
+    package_json = Path(__file__).resolve().parents[2] / "frontend" / "package.json"
+    build = json.loads(package_json.read_text())["scripts"]["build"]
+    (tmp_path / "connections").mkdir()
+    (tmp_path / "tsc").write_text("#!/bin/sh\nexit 0\n")
+    (tmp_path / "vite").write_text(
+        "#!/bin/sh\n"
+        "shift\nout=dist\n"
+        'if [ "$1" = --config ]; then\n'
+        '  [ "$FAIL_CONNECTIONS" != 1 ] || exit 17\n'
+        "  cd connections || exit 1\n  out=../dist/connections\n  shift 2\n"
+        "fi\n"
+        '[ "$1" != --outDir ] || out=$2\n'
+        'mkdir -p "$out" && touch "$out/index.html"\n',
+    )
+    (tmp_path / "tsc").chmod(0o755)
+    (tmp_path / "vite").chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    monkeypatch.setenv("FAIL_CONNECTIONS", "1")
+    assert subprocess.run(["sh", "-c", build], cwd=tmp_path, check=False, timeout=10).returncode == 17
+    assert not (tmp_path / "dist").exists()
+
+    monkeypatch.delenv("FAIL_CONNECTIONS")
+    subprocess.run(["sh", "-c", build], cwd=tmp_path, check=True, timeout=10)
+    assert (tmp_path / "dist" / "index.html").is_file()
+    assert (tmp_path / "dist" / "connections" / "index.html").is_file()
 
 
 def test_ensure_frontend_dist_dir_names_the_bun_version_the_lockfile_needs(
@@ -773,8 +841,12 @@ async def test_worker_cleanup_loop_uses_current_runtime_after_runtime_swap(
         runtime_paths: constants.RuntimePaths,
         *,
         touch_live_workers: Callable[[WorkerBackend], None],
-        held_worker_keys: frozenset[str] = frozenset(),
+        held_worker_keys: frozenset[str],
+        auxiliary_scratch: bool,
+        cancelled: threading.Event | None,
     ) -> int:
+        assert not auxiliary_scratch
+        assert cancelled is None
         assert touch_live_workers is touch_live_workers_of_the_runtime
         assert held_worker_keys == frozenset()
         cleanup_paths.append(runtime_paths.config_path)
@@ -784,11 +856,11 @@ async def test_worker_cleanup_loop_uses_current_runtime_after_runtime_swap(
             stop_event.set()
         return 0
 
-    async def _fake_to_thread(func: Callable[..., int], *args: object, **kwargs: object) -> int:
-        return func(*args, **kwargs)
+    async def _fake_to_thread(func: Callable[..., None], *args: object) -> None:
+        func(*args)
 
     main.initialize_api_app(main.app, first_runtime)
-    monkeypatch.setattr(main, "worker_cleanup_interval_seconds", lambda _runtime_paths: 0.01)
+    monkeypatch.setattr(main, "worker_cleanup_interval_seconds", lambda _runtime_paths, **_kwargs: 0.01)
     monkeypatch.setattr(main, "_cleanup_workers_once", _fake_cleanup)
     monkeypatch.setattr(asyncio, "to_thread", _fake_to_thread)
 
@@ -851,7 +923,7 @@ def test_worker_cleanup_touches_live_script_workers_before_maintenance(
         lambda *_args, **_kwargs: nullcontext(worker_manager),
     )
     monkeypatch.setattr(
-        workers_api,
+        in_use,
         "maintain_workers",
         lambda _backend: actions.append("maintain") or WorkerMaintenanceResult(cleaned=(), reconciled=()),
     )
@@ -873,18 +945,18 @@ def test_worker_cleanup_touches_workers_with_a_call_in_flight_before_maintenance
     worker_manager.cleanup_locator = "local:test"
     worker_manager.touch_worker.side_effect = lambda key: actions.append(f"touch {key}")
     monkeypatch.setattr(
-        workers_api,
+        in_use,
         "maintain_workers",
         lambda _backend: actions.append("maintain") or WorkerMaintenanceResult(cleaned=(), reconciled=()),
     )
 
     with worker_call_in_flight(worker_manager, "agent:busy"):
-        workers_api.maintain_leased_workers(
+        in_use.maintain_leased_workers(
             worker_manager,
             touch_live_workers=lambda _backend: None,
             held_worker_keys=frozenset(),
         )
-    workers_api.maintain_leased_workers(
+    in_use.maintain_leased_workers(
         worker_manager,
         touch_live_workers=lambda _backend: None,
         held_worker_keys=frozenset(),
@@ -1143,6 +1215,30 @@ def test_worker_cleanup_once_skips_when_backend_unavailable(monkeypatch: pytest.
     assert main._cleanup_workers_once(main._app_runtime_paths(main.app), touch_live_workers=lambda _backend: None) == 0
 
 
+def test_auxiliary_cleanup_cancelled_during_lease_does_not_start_maintenance(monkeypatch: pytest.MonkeyPatch) -> None:
+    """If scratch startup returns after shutdown, release its lease without another API operation."""
+    cancelled = threading.Event()
+    manager = MagicMock()
+
+    def lease(_paths: constants.RuntimePaths, *, auxiliary_scratch: bool) -> object:
+        assert auxiliary_scratch
+        cancelled.set()
+        return nullcontext(manager)
+
+    monkeypatch.setattr(main, "lease_configured_primary_worker_manager", lease)
+
+    assert (
+        main._cleanup_workers_once(
+            main._app_runtime_paths(main.app),
+            touch_live_workers=lambda _backend: None,
+            auxiliary_scratch=True,
+            cancelled=cancelled,
+        )
+        == 0
+    )
+    assert not manager.mock_calls
+
+
 def test_worker_cleanup_once_maintains_workers(monkeypatch: pytest.MonkeyPatch) -> None:
     """Background cleanup runs the leased manager's maintenance pass and reports how many workers it cleaned."""
     maintained_managers: list[object] = []
@@ -1256,7 +1352,7 @@ def test_cleanup_workers_endpoint(
     )
     api_app = cast("FastAPI", test_client.app)
     bind_test_embedded_runtime(api_app, script_worker_keepalive=lambda manager: actions.append(("touch", manager)))
-    on_event_loop = calls_on_event_loop(workers_api, "maintain_workers")
+    on_event_loop = calls_on_event_loop(in_use, "maintain_workers")
 
     response = test_client.post("/api/workers/cleanup")
 
@@ -2203,6 +2299,45 @@ def test_get_tools_reports_requester_scoped_github_manual_fallback(test_client: 
     bob_tool = bob_response.json()["tools"][0]
     assert bob_tool["status"] == "requires_config"
     assert bob_tool["manual_auth_configured"] is False
+
+
+def test_get_tools_reports_desktop_available_only_for_a_ready_roster(test_client: TestClient) -> None:
+    """The authenticated requester's last disconnect and invalid rosters do not advertise Desktop as available."""
+    runtime_paths = use_trusted_upstream_runtime(main.app)
+    requester_id = "@alice:example.org"
+    config = _config_with_worker_scope(None, allowed_users=[requester_id])
+    manager = get_runtime_credentials_manager(runtime_paths)
+    scope = {"requester_id": requester_id, "agent_name": "general"}
+    roster = {
+        "v": 2,
+        "legacy_untargeted_ok": False,
+        "devices": [
+            {
+                "device_user_id": requester_id,
+                "device_id": "DESKTOP",
+                "device_ed25519": "desktop-test-key",
+                "pairing_ref": "desktop-ref",
+                "paired_at_ms": 1,
+                "updated_at_ms": 1,
+            },
+        ],
+    }
+    headers = trusted_upstream_headers(matrix_user_id=requester_id)
+
+    def desktop_status() -> str:
+        response = test_client.get("/api/tools/?agent_name=general", headers=headers)
+        assert response.status_code == 200
+        body = response.json()
+        assert body["status_authoritative"] is True
+        return next(tool["status"] for tool in body["tools"] if tool["name"] == "desktop")
+
+    with patch("mindroom.api.config_lifecycle.read_committed_runtime_config", return_value=(config, runtime_paths)):
+        seed_desktop_document(manager, roster, **scope)
+        assert desktop_status() == "available"
+        disconnect_test_computer(manager, **scope)
+        assert desktop_status() == "requires_config"
+        seed_desktop_document(manager, {**roster, "devices": [{}]}, **scope)
+        assert desktop_status() == "requires_config"
 
 
 def test_get_tools_reports_requester_scoped_github_oauth_for_unscoped_agent(test_client: TestClient) -> None:

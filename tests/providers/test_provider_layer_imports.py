@@ -5,8 +5,12 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from typing import TYPE_CHECKING
 
 import pytest
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 OWNED_PROVIDER_MODULES = (
     "mindroom.llm.image_encoding",
@@ -133,6 +137,40 @@ def test_building_a_model_loads_its_sdk_before_its_first_request(provider: str, 
         text=True,
     )
     assert json.loads(completed.stdout.strip().splitlines()[-1]) == [False, True]
+
+
+_OPENAI_FIRST_REQUEST_PROBE = """
+import asyncio, json, sys
+from pathlib import Path
+
+from mindroom.llm.messages import Message
+from mindroom.llm.provider import ModelRequest, complete
+from tests.providers.family_support import FAMILIES
+from tests.providers.golden_support import Wire, pipeline_provider
+
+assert "openai" not in sys.modules
+spec = FAMILIES[sys.argv[1]]
+adapter = spec.adapter(Path(sys.argv[2]), Wire(spec.reply()))
+loaded_after_build = set(sys.modules)
+asyncio.run(complete(pipeline_provider(adapter), ModelRequest(messages=[Message(role="user", content="Hi")])))
+added = sorted(
+    name for name in sys.modules.keys() - loaded_after_build
+    if name.startswith("openai.") or name in {"openai", "mindroom.providers.openai.sdk_client"}
+)
+print(json.dumps(added))
+"""
+
+
+@pytest.mark.parametrize("family", ["openai_responses", "openai_chat"])
+def test_openai_first_request_loads_no_sdk_modules(family: str, tmp_path: Path) -> None:
+    """Building the adapter loads the SDK client and its endpoint before the first request runs on the event loop."""
+    completed = subprocess.run(
+        [sys.executable, "-c", _OPENAI_FIRST_REQUEST_PROBE, family, str(tmp_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert json.loads(completed.stdout.strip().splitlines()[-1]) == []
 
 
 # Reports which provider SDKs are loaded after config load checks the extra_kwargs of one model of every family.

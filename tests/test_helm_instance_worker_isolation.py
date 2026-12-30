@@ -8,6 +8,7 @@ import fcntl
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -2126,6 +2127,18 @@ def test_runtime_chart_default_configmap_source_mounts_config_only_into_the_prim
     assert not any(name.startswith("MINDROOM_KUBERNETES_WORKER_CONFIG_") for name in mindroom_env)
 
 
+@pytest.mark.parametrize("public_url", ["", "https://matrix.example.org"])
+def test_runtime_chart_matrix_homeserver_urls(public_url: str) -> None:
+    """Expose the optional public homeserver separately from the internal URL."""
+    docs = _render_runtime_chart("matrix.homeserverUrl=http://tuwunel:8008", f"matrix.publicHomeserverUrl={public_url}")
+    env = _env_by_name(_container(_resource(docs, "Deployment", "mindroom-runtime"), "mindroom"))
+    assert env["MATRIX_HOMESERVER"]["value"] == "http://tuwunel:8008"
+    if public_url:
+        assert env["MATRIX_PUBLIC_HOMESERVER"]["value"] == public_url
+    else:
+        assert "MATRIX_PUBLIC_HOMESERVER" not in env
+
+
 def test_runtime_chart_mounts_appservice_token_for_passwordless_managed_accounts() -> None:
     """Appservice mode should mount its token as a file and select appservice auth explicitly."""
     docs = _render_chart(
@@ -3517,7 +3530,12 @@ def test_runtime_chart_dedicated_workers_skip_static_runner_storage() -> None:
     ("chart", "host", "port"),
     [("instance", "0.0.0.0", 8765), ("runtime", "127.0.0.1", 18765), ("runtime", "::", 18765)],  # noqa: S104
 )
-def test_static_runner_api_socket_is_private_to_runtime_and_native_sidecar(chart: str, host: str, port: int) -> None:
+def test_static_runner_api_socket_is_private_to_runtime_and_native_sidecar(
+    chart: str,
+    host: str,
+    port: int,
+    tmp_path: Path,
+) -> None:
     """A native sidecar startup probe reserves the external port before the worker can bind it."""
     if chart == "instance":
         deployment = _resource(_render_instance_chart(), "Deployment", "mindroom-demo")
@@ -3537,30 +3555,18 @@ def test_static_runner_api_socket_is_private_to_runtime_and_native_sidecar(chart
     mount = {"name": "api-socket", "mountPath": "/run/mindroom-api"}
     socket_path = "/run/mindroom-api/holder.sock"
     assert holder["restartPolicy"] == "Always"
+    dispatch = holder["command"][4]
+    shell = ["/bin/sh", "-c", dispatch, "_"]
     assert holder["startupProbe"] == {
-        "exec": {
-            "command": [
-                "/app/.venv/bin/python",
-                "-P",
-                "-s",
-                "-m",
-                "mindroom.api.api_socket_holder",
-                "--probe",
-                socket_path,
-            ],
-        },
-        "periodSeconds": 1,
+        "exec": {"command": [*shell, "--probe", socket_path]},
+        "periodSeconds": 2,
         "timeoutSeconds": 5,
         "failureThreshold": 30,
     }
     assert holder["command"] == [
         "tini",
         "--",
-        "/app/.venv/bin/python",
-        "-P",
-        "-s",
-        "-m",
-        "mindroom.api.api_socket_holder",
+        *shell,
         "--listen-host",
         host,
         "--listen-port",
@@ -3568,6 +3574,25 @@ def test_static_runner_api_socket_is_private_to_runtime_and_native_sidecar(chart
         "--control-socket",
         socket_path,
     ]
+    assert holder["resources"]["requests"]["cpu"] == "10m"
+    assert holder["resources"]["limits"]["cpu"] == "200m"
+    assert holder["resources"]["limits"]["memory"] == "128Mi"
+
+    script = tmp_path / "socket_holder_cli.py"
+    python = tmp_path / "python"
+    python.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\"\n", encoding="utf-8")
+    python.chmod(0o700)
+    shell[2] = dispatch.replace("/app/.venv/bin/python", shlex.quote(str(python))).replace(
+        "/app/src/mindroom/api/socket_holder_cli.py",
+        shlex.quote(str(script)),
+    )
+    args = ["--probe", "space and $HOME/holder.sock"]
+    fallback = subprocess.check_output([*shell, *args], text=True, timeout=5)
+    assert fallback.splitlines() == ["-P", "-s", "-m", "mindroom.api.api_socket_holder", *args]
+    script.touch()
+    standalone = subprocess.check_output([*shell, *args], text=True, timeout=5)
+    assert standalone.splitlines() == ["-I", "-S", str(script), *args]
+
     assert holder["image"] == mindroom["image"]
     assert holder["imagePullPolicy"] == mindroom["imagePullPolicy"]
     assert holder["securityContext"] == mindroom["securityContext"]
@@ -4279,3 +4304,106 @@ def test_instance_chart_egress_broker_disabled_by_default() -> None:
         assert {
             name: entry.get("value") for name, entry in env.items() if name.startswith("MINDROOM_EGRESS_BROKER_")
         } == expected
+
+
+@pytest.mark.parametrize("create_secret", [True, False])
+def test_google_oauth_web_secret_is_only_mounted_by_platform_backend(create_secret: bool) -> None:
+    """Hosted tenant and frontend workloads do not receive the platform Google's Web app secret."""
+    chart = _render_chart(
+        Path("cluster/k8s/platform"),
+        f"platformSecrets.create={str(create_secret).lower()}",
+        "googleOAuth.clientId=web-client",
+        "googleOAuth.clientSecret=fixture-secret",
+        "googleOAuth.allowedProviders[0]=google_tasks",
+    )
+    config = next(
+        doc["data"] for doc in chart if doc["kind"] == "ConfigMap" and doc["metadata"]["name"] == "platform-config"
+    )
+    assert config["GOOGLE_OAUTH_CLIENT_ID"] == "web-client"
+    assert config["GOOGLE_OAUTH_ALLOWED_PROVIDERS"] == "google_tasks"
+    assert "fixture-secret" not in str(config)
+    for name in ("platform-frontend", "platform-backend"):
+        deployment = next(doc for doc in chart if doc["kind"] == "Deployment" and doc["metadata"]["name"] == name)
+        assert ("/etc/secrets/google_oauth_client_secret" in str(deployment)) is (name == "platform-backend")
+        assert "fixture-secret" not in str(deployment)
+    assert ("fixture-secret" in str(chart)) is create_secret
+
+
+@pytest.mark.parametrize("hsts_enabled", [True, False])
+def test_google_oauth_callback_ingress_preserves_nginx_annotations(hsts_enabled: bool) -> None:
+    """Only access logging differs for the Google callback location on the API host."""
+    chart = _render_chart(
+        Path("cluster/k8s/platform"),
+        "ingress.proxyReadTimeout=67",
+        "ingress.proxySendTimeout=73",
+        f"ingress.enableConfigurationSnippet={str(hsts_enabled).lower()}",
+    )
+    ingress = _resource(chart, "Ingress", "platform-ingress")
+    callback = _resource(chart, "Ingress", "platform-google-oauth-callback")
+    prefix = "nginx.ingress.kubernetes.io/"
+    shared = {key: value for key, value in ingress["metadata"]["annotations"].items() if key.startswith(prefix)}
+    assert callback["metadata"]["annotations"] == {**shared, f"{prefix}enable-access-log": "false"}
+    assert shared[f"{prefix}proxy-buffer-size"] == "16k"
+    assert shared[f"{prefix}proxy-buffers-number"] == "8"
+    assert shared[f"{prefix}proxy-read-timeout"] == "67"
+    assert shared[f"{prefix}proxy-send-timeout"] == "73"
+    assert shared[f"{prefix}ssl-protocols"] == "TLSv1.2 TLSv1.3"
+    assert shared[f"{prefix}ssl-ciphers"]
+    assert (f"{prefix}configuration-snippet" in shared) is hsts_enabled
+    path = callback["spec"]["rules"][0]["http"]["paths"][0]
+    assert (path["path"], path["pathType"]) == ("/oauth/google/callback", "Exact")
+
+
+def test_hosted_instance_uses_platform_api_for_google_oauth() -> None:
+    """The tenant knows the API URL and existing SSO key, never the shared Google client secret."""
+    chart = _render_chart(Path("cluster/k8s/instance"), "platformDomain=platform.example.org")
+    deployment = next(
+        doc for doc in chart if doc["kind"] == "Deployment" and doc["metadata"]["name"] == "mindroom-demo"
+    )
+    mindroom = _container(deployment, "mindroom")
+    names = _env_by_name(mindroom)
+    assert names["MINDROOM_PLATFORM_GOOGLE_OAUTH_URL"]["value"] == "https://api.platform.example.org/oauth/google"
+    assert names["MINDROOM_PLATFORM_SSO_SECRET"]["valueFrom"]["secretKeyRef"]["key"] == "platform_sso_secret"
+    assert "google_oauth_client_secret" not in str(chart)
+
+
+def test_platform_rejects_google_client_id_without_managed_secret() -> None:
+    """A Helm-managed platform Secret must contain a configured Web client's secret."""
+    result = _run_helm_template(Path("cluster/k8s/platform"), "googleOAuth.clientId=fixture-client")
+    assert result.returncode != 0
+    assert "googleOAuth.clientSecret is required when googleOAuth.clientId is set" in result.stderr
+    external = _render_chart(
+        Path("cluster/k8s/platform"),
+        "googleOAuth.clientId=fixture-client",
+        "platformSecrets.create=false",
+    )
+    deployment = _resource(external, "Deployment", "platform-backend")
+    assert "GOOGLE_OAUTH_CLIENT_SECRET_FILE" in _env_by_name(_container(deployment, "app"))
+
+
+def test_platform_omits_google_secret_for_blank_client_id() -> None:
+    """A whitespace-only ID leaves the integration unconfigured and does not require a secret."""
+    chart = _render_chart(Path("cluster/k8s/platform"), set_string_args=("googleOAuth.clientId=   ",))
+    secret = _resource(chart, "Secret", "platform-secrets")
+    assert "google_oauth_client_secret" not in secret["stringData"]
+    deployment = _resource(chart, "Deployment", "platform-backend")
+    assert "GOOGLE_OAUTH_CLIENT_SECRET_FILE" not in _env_by_name(_container(deployment, "app"))
+
+
+def test_platform_google_oauth_settings_roll_backend_pods() -> None:
+    """Helm rolls the backend for Google OAuth settings it manages, including a secret-only rotation."""
+    args = ("googleOAuth.clientSecret=fixture-secret", "googleOAuth.clientId=fixture-client")
+
+    def pod_template(*overrides: str) -> dict[str, Any]:
+        manifests = _render_chart(Path("cluster/k8s/platform"), *args, *overrides)
+        deployment = _resource(manifests, "Deployment", "platform-backend")
+        return deployment["spec"]["template"]
+
+    original = pod_template()
+    assert original == pod_template()
+    assert original != pod_template("googleOAuth.clientId=other-client")
+    assert original != pod_template("googleOAuth.allowedProviders[0]=google_tasks")
+    rotated = "googleOAuth.clientSecret=rotated-fixture"
+    assert original != pod_template(rotated)
+    external_mode = "platformSecrets.create=false"
+    assert pod_template(external_mode) == pod_template(external_mode, rotated)

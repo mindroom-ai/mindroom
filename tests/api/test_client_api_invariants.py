@@ -10,7 +10,7 @@ from contextlib import ExitStack
 from typing import TYPE_CHECKING
 
 import pytest
-from fastapi import APIRouter, Depends, FastAPI, HTTPException
+from fastapi import FastAPI
 from fastapi.routing import APIRoute, APIWebSocketRoute, iter_route_contexts
 from fastapi.testclient import TestClient
 from starlette.routing import Mount, Route
@@ -18,7 +18,7 @@ from starlette.routing import Mount, Route
 from mindroom.api import main
 from mindroom.api.app_state import app_state
 from mindroom.api.auth import verify_user
-from mindroom.api.client_api import _include_http_only_routes, create_client_api_app
+from mindroom.api.client_api import create_client_api_app
 from mindroom.api.client_sessions import router
 from mindroom.api.composer import ComposerLimiter
 from mindroom.config.access import ResponderAccessConfig
@@ -46,6 +46,7 @@ EXPECTED_CLIENT_API_OPERATIONS = frozenset(
         ("POST", "/api/call-transcripts/v1/calls/{call_id}/pause"),
         ("POST", "/api/call-transcripts/v1/calls/{call_id}/speech"),
         ("GET", "/api/call-transcripts/v1/rooms/{room_id}/call"),
+        ("GET", "/api/call-transcripts/v1/destination"),
         ("GET", "/api/calls/v1/rooms/{room_id}/agents"),
         ("GET", "/api/dictation/v1/status"),
         ("POST", "/api/dictation/v1/transcribe"),
@@ -62,6 +63,18 @@ EXPECTED_CLIENT_API_OPERATIONS = frozenset(
         ("GET", f"{_ROOM}/triggers"),
         ("PATCH", f"{_ROOM}/triggers/{{trigger_id}}"),
         ("DELETE", f"{_ROOM}/triggers/{{trigger_id}}"),
+        ("GET", "/api/personal-status"),
+        ("PUT", "/api/personal-status"),
+        ("DELETE", "/api/personal-status"),
+        ("GET", "/api/reminders"),
+        ("POST", "/api/reminders"),
+        ("PATCH", "/api/reminders/{reminder_id}"),
+        ("DELETE", "/api/reminders/{reminder_id}"),
+        ("GET", "/api/client/agents"),
+        ("GET", "/api/client/codex-usage"),
+        ("GET", "/api/client/codex-usage/available"),
+        ("GET", "/api/audit/agent-actions"),
+        ("GET", "/api/audit/agent-actions/{action_id}"),
         ("GET", "/api/client/triggers"),
         ("GET", f"{_ROOM}/terminals"),
         ("POST", f"{_AGENT}/terminals"),
@@ -71,6 +84,10 @@ EXPECTED_CLIENT_API_OPERATIONS = frozenset(
         ("POST", "/api/github/request"),
     },
 )
+
+
+_PINNED_OPERATIONS = {("POST", f"{_ROOM}/secret-requests/{{request_id}}")}
+_RECALL_OPERATIONS = {("GET", "/api/recall/v1/status"), ("POST", "/api/recall/v1/embed")}
 
 
 def _operations(app: FastAPI) -> set[tuple[str, str]]:
@@ -92,44 +109,62 @@ def test_exact_client_http_surface() -> None:
     client_app = main.client_api_app
     routes = list(iter_route_contexts(client_app.routes))
     http_routes = [route for route in routes if isinstance(route.original_route, APIRoute)]
-    assert len(http_routes) == 28
+    expected = EXPECTED_CLIENT_API_OPERATIONS | _PINNED_OPERATIONS
+    assert len(http_routes) == len(expected)
     assert [route.path for route in routes if isinstance(route.original_route, Mount)] == ["/api/plugins"]
     assert not any(isinstance(route.original_route, APIWebSocketRoute) for route in routes)
+    assert {
+        route.path
+        for route in iter_route_contexts(main.app.routes)
+        if isinstance(route.original_route, APIWebSocketRoute)
+        and route.path is not None
+        and route.path.startswith(("/api/calls/", "/api/rooms/"))
+    } == {
+        "/api/calls/v1/rooms/{room_id}/agents/{agent_user_id}",
+        f"{_WORKSPACE}/changes",
+        f"{_AGENT}/terminals/{{terminal_id}}",
+    }
     assert len(routes) == len(http_routes) + 1
-    assert _operations(client_app) == EXPECTED_CLIENT_API_OPERATIONS <= _operations(main.app)
+    direct_operations = _operations(main.app)
+    assert _operations(client_app) == expected <= direct_operations
+    assert {
+        operation for operation in direct_operations if operation[1].startswith("/api/recall/")
+    } == _RECALL_OPERATIONS
+    assert _operations(client_app).isdisjoint(_RECALL_OPERATIONS)
+    assert not any(path.startswith((f"{_ROOM}/files", "/api/sharing")) for _, path in direct_operations)
     assert not any(_uses_dashboard_auth(route.dependant) for route in http_routes)
     assert app_state(client_app) is app_state(main.app)
     assert re.fullmatch(r"ep_[0-9a-f]{32}", app_state(client_app).boot_epoch)
     assert app_state(create_client_api_app(FastAPI())).boot_epoch != app_state(client_app).boot_epoch
 
 
-def test_http_only_router_keeps_nested_prefixes_route_class_and_dependencies() -> None:
-    """Resolving an HTTP subset must not lose inclusion metadata or accidentally mount a WebSocket."""
+def _dependency_calls(dependant: Dependant) -> tuple[object, ...]:
+    return (dependant.call, *(_dependency_calls(child) for child in dependant.dependencies))
 
-    class MarkedRoute(APIRoute):
-        """Distinguish the route class on the included router from the app default."""
 
-    def guard() -> None:
-        raise HTTPException(403, "Guarded")
-
-    outer = APIRouter(prefix="/outer", dependencies=[Depends(guard)])
-    nested = APIRouter(prefix="/inner", route_class=MarkedRoute)
-
-    @nested.get("/resource")
-    async def resource() -> str:
-        return "ok"
-
-    @nested.websocket("/socket")
-    async def socket() -> None:
-        pass
-
-    outer.include_router(nested, prefix="/nested")
-    app = FastAPI(openapi_url=None)
-    _include_http_only_routes(app, outer)
-    [route] = iter_route_contexts(app.routes)
-    assert type(route.original_route) is MarkedRoute
-    assert route.path == "/outer/nested/inner/resource"
-    assert TestClient(app).get(route.path).json() == {"detail": "Guarded"}
+def test_shared_routes_keep_their_metadata_on_both_surfaces() -> None:
+    """Shared operations keep their resolved metadata; device-pinned answers intentionally differ."""
+    direct_app, matrix_app = main.app, main.client_api_app
+    direct_paths, matrix_paths = direct_app.openapi()["paths"], matrix_app.openapi()["paths"]
+    direct_routes = {
+        (method, route.path): route
+        for route in iter_route_contexts(direct_app.routes)
+        if isinstance(route.original_route, APIRoute)
+        for method in route.methods or ()
+    }
+    for route in iter_route_contexts(matrix_app.routes):
+        if not isinstance(route.original_route, APIRoute) or route.path is None:
+            continue
+        for method in route.methods or ():
+            operation = (method, route.path)
+            if operation not in EXPECTED_CLIENT_API_OPERATIONS:
+                continue
+            direct = direct_routes[operation]
+            assert type(route.original_route) is type(direct.original_route), operation
+            assert route.dependant is not None, operation
+            assert direct.dependant is not None, operation
+            assert _dependency_calls(route.dependant) == _dependency_calls(direct.dependant), operation
+            assert matrix_paths[route.path][method.lower()] == direct_paths[route.path][method.lower()], operation
 
 
 def test_matrix_http_route_contract_cli(tmp_path: Path) -> None:
@@ -141,10 +176,11 @@ def test_matrix_http_route_contract_cli(tmp_path: Path) -> None:
     assert serialized == json.dumps(contract, indent=2, sort_keys=True) + "\n"
     assert contract["version"] == 1
     assert contract["client_api_mounts"] == ["/api/plugins"]
-    client_operations = _operations(main.client_api_app)
+    generic_operations = _operations(main.client_api_app) - _PINNED_OPERATIONS
     for key, expected in (
-        ("client_api_routes", client_operations),
-        ("direct_only_routes", _operations(main.app) - client_operations),
+        ("client_api_routes", generic_operations),
+        ("pinned_device_routes", _PINNED_OPERATIONS),
+        ("direct_only_routes", _operations(main.app) - generic_operations),
     ):
         routes = contract[key]
         assert [route["path"] for route in routes] == sorted({path for _, path in expected})
@@ -168,7 +204,7 @@ def test_matrix_http_contract_subtracts_operations_not_paths() -> None:
 @pytest.mark.parametrize(
     ("method", "path"),
     [
-        ("POST", "/api/rooms/%21r%3Aex/secret-requests/id"),
+        ("GET", "/api/client-sessions/matrix-devices"),
         ("PUT", "/api/github/token"),
         ("DELETE", "/api/github/token"),
         ("GET", "/api/plugins/example/hello"),
@@ -186,7 +222,11 @@ def test_matrix_http_contract_subtracts_operations_not_paths() -> None:
         ("GET", "/api/oauth"),
         ("GET", "/api/health"),
         ("GET", "/api/ready"),
+        ("GET", "/api/recall/v1/status"),
+        ("POST", "/api/recall/v1/embed"),
         ("GET", "/api/client/ping"),
+        ("GET", f"/api/rooms/{ROOM}/files/status"),
+        ("POST", f"/api/rooms/{ROOM}/files/entries"),
         ("GET", "/docs"),
         ("GET", "/openapi.json"),
         ("GET", "/"),
@@ -198,6 +238,17 @@ def test_n12_excluded_routes(method: str, path: str) -> None:
     response = client.request(method, path, follow_redirects=False)
     assert response.status_code == 404
     assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize(
+    ("method", "suffix", "status"),
+    [("GET", "/status", 404), ("POST", "/upload", 405), ("HEAD", "/entries/entry/raw", 404)],
+)
+def test_retired_room_file_routes_are_denied_on_direct_http(method: str, suffix: str, status: int) -> None:
+    """The dashboard fallback cannot expose the retired JSON or raw-transfer routes."""
+    client = matrix_http_client(main.app, matrix_identity(ALICE))
+    response = client.request(method, f"/api/rooms/{ROOM}/files{suffix}", follow_redirects=False)
+    assert response.status_code == status
 
 
 def test_github_token_routes_on_main_still_require_bearer_sessions() -> None:
@@ -237,6 +288,7 @@ def test_scope_identity_rejects_non_instances(forgery: object) -> None:
     )
 
 
+@pytest.mark.usefixtures("fake_plain_member_reads")
 def test_scope_identity_keeps_route_authorization_and_bearer_revocation(tmp_path: Path) -> None:
     """Olm identifies the same Matrix user; membership, per-agent grants and bearer revocation are unchanged."""
     room = _Room(

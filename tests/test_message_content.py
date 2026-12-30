@@ -11,15 +11,7 @@ from nio import crypto
 import mindroom.matrix.message_content as message_content_module
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.constants import (
-    ACTING_REQUESTER_KEY,
-    AGENT_AUTHORED_KEY,
-    ROUTE_REVISION_KEY,
-    STREAM_STATUS_KEY,
-    STREAM_WARMUP_SUFFIX_KEY,
-    TURN_RESTRICTIONS_KEY,
-    RuntimePaths,
-)
+from mindroom.constants import ACTING_REQUESTER_KEY, AGENT_AUTHORED_KEY, TURN_RESTRICTIONS_KEY, RuntimePaths
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.matrix.client_visible_messages import (
     extract_visible_edit_body,
@@ -41,6 +33,7 @@ from mindroom.matrix.visible_body import (
     visible_body_from_event_source,
     visible_content_from_content,
 )
+from mindroom.matrix_content_keys import ROUTE_REVISION_KEY, STREAM_STATUS_KEY, STREAM_WARMUP_SUFFIX_KEY
 from mindroom.tool_system.events import ToolTraceEntry, build_tool_trace_content
 from tests.identity_helpers import persist_entity_accounts
 from tests.matrix_state_helpers import save_matrix_state

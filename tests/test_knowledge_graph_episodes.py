@@ -11,7 +11,7 @@ import pytest
 from mindroom.config.agent import AgentConfig
 from mindroom.config.knowledge_graph import KNOWLEDGE_GRAPH_SOURCE_ID, KnowledgeGraphIngestConfig
 from mindroom.config.main import Config
-from mindroom.constants import HOOK_SOURCE_RUN_METADATA_KEY, TURN_INTENT_RUN_METADATA_KEY, TURN_RESTRICTIONS_KEY
+from mindroom.constants import TURN_RESTRICTIONS_KEY
 from mindroom.delegation.state import DELEGATION_FUNCTIONS
 from mindroom.knowledge.read_protocol import SearchHit
 from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
@@ -27,6 +27,7 @@ from mindroom.knowledge_graph.names import entity_names
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, ToolExecution
 from mindroom.prompt_message_tags import render_msg_tag
+from mindroom.run_metadata_keys import HOOK_SOURCE_RUN_METADATA_KEY, TURN_INTENT_RUN_METADATA_KEY
 from mindroom.session_storage.store import LoggedRun
 from mindroom.tool_system.registry import builtin_tool_registry
 

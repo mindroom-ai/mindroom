@@ -61,7 +61,7 @@ def _context(
     tools = () if no_tools else resolve_agent_tools(config, agent, config_plugins(config, paths).tools).tool_names
     rerun = request.rerun_of_event_id is not None
     pinned = model.overridden or mode is not None
-    ordinary = not (request.edit_regeneration or request.has_media or rerun or request.quiet)
+    ordinary = not (request.edit_regeneration or request.has_media or rerun or request.allows_no_report)
     workflows = ()
     if allow_workflows and ordinary and not pinned and "workflow" in tools and workflow_jobs_enabled(config, paths):
         with suppress(OSError, ValueError):

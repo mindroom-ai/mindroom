@@ -41,6 +41,27 @@ def _config_that_starts_the_owner() -> Config:
     return Config(server_emoji={"enabled": True})
 
 
+@pytest.mark.parametrize(("plugin_flag", "approval_flag"), [(1, True), (True, 1)])
+def test_effective_reload_state_distinguishes_typed_values(plugin_flag: bool | int, approval_flag: bool | int) -> None:
+    """Reload equality must retain types that compare equal in a plain config dump."""
+
+    def config(plugin_value: bool | int, approved_value: bool | int) -> Config:
+        return Config.model_validate(
+            {
+                "plugins": [{"path": "plugins/demo", "settings": {"flag": plugin_value}}],
+                "tool_approval": {
+                    "rules": [{"match": "demo", "action": "require_approval", "arguments": {"flag": approved_value}}],
+                },
+            },
+        )
+
+    original = config(True, True)
+    changed = config(plugin_flag, approval_flag)
+    assert original.effective_reload_state() == config(True, True).effective_reload_state()
+    assert original.runtime_model_dump() == changed.runtime_model_dump()
+    assert original.effective_reload_state() != changed.effective_reload_state()
+
+
 def test_replacement_drain_state_tracks_wait_warning_and_force() -> None:
     """Replacement-drain helpers should model wait, warning, and force transitions."""
     state = _ReplacementDrainState()

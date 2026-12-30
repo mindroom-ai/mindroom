@@ -22,16 +22,24 @@ import httpx2
 import pytest
 
 from mindroom.config.main import Config
-from mindroom.config.models import ModelConfig
+from mindroom.config.models import CompactionConfig, ModelConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import get_runtime_credentials_manager
-from mindroom.llm.errors import PROVIDER_LOGIN_REQUIRED, AuthenticationFailed, ProviderUnavailable
-from mindroom.llm.media import File
+from mindroom.history.storage import set_force_compaction
+from mindroom.llm.errors import (
+    PROVIDER_LOGIN_REQUIRED,
+    AuthenticationFailed,
+    ModelSafeguardRefusal,
+    ProviderUnavailable,
+)
+from mindroom.llm.live_vision import LiveVision
+from mindroom.llm.media import File, Image
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, NativeCompactionReplay, complete
 from mindroom.llm.request_context import bind_request_headers
 from mindroom.llm.request_identity import is_v2_stamp
+from mindroom.llm.usage import MessageMetrics
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY, after_checkpoint_state, native_compaction_route
 from mindroom.providers import registry
 from mindroom.providers.openai import cli_login
@@ -58,9 +66,12 @@ from mindroom.token_counting.counts import count
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from mindroom.usage.limit_store import get_passive_windows
 from mindroom.usage.provider_accounts import discover_accounts
+from tests.fakes.summary_model import summary_model
+from tests.history_helpers import _make_config, seeded_storage
 from tests.providers.golden_support import encoded_response, httpx2_transport
 from tests.providers.openai_family_support import unsigned_jwt
 from tests.providers.test_openai_family_wire import _completed, _item_event, _response, _responses_reply, _text_events
+from tests.support.turn_preparation import prepare_history_for_run_for_test
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -68,6 +79,8 @@ if TYPE_CHECKING:
     from openai import AsyncOpenAI
 
     from mindroom.constants import RuntimePaths
+    from mindroom.llm.provider import ModelProvider
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 _ALICE = "@alice:example.org"
 _ALIAS = "@alice-bridge:example.org"
@@ -82,8 +95,16 @@ def _payload(*, exp: int = 4102444800) -> dict[str, object]:
     return {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": exp})}}
 
 
+def _login_request(*, live: bool) -> ModelRequest:
+    def current() -> Image:
+        return Image(content=b"\xff\xd8\xffsynthetic\xff\xd9", mime_type="image/jpeg")
+
+    return replace(_REQUEST, live_vision=LiveVision("turn", current)) if live else _REQUEST
+
+
 def _encrypted_paths(root: Path, key: bytes = b"a" * 32) -> RuntimePaths:
     return resolve_runtime_paths(
+        config_path=root / "config.yaml",
         storage_path=root,
         process_env={"MINDROOM_CREDENTIALS_ENCRYPTION_KEY": base64.b64encode(key).decode()},
     )
@@ -292,6 +313,8 @@ def test_expired_user_login_without_refresh_token_is_preserved(
         pytest.param(httpx.Response(400, json={"error_code": "refresh_token_expired"}), True, id="error-code"),
         pytest.param(httpx.Response(400, json={"code": "token_revoked"}), True, id="code"),
         pytest.param(httpx.Response(401), True, id="unauthorized"),
+        pytest.param(httpx.Response(403, json={"error": "invalid_grant"}), True, id="forbidden-invalid-grant"),
+        pytest.param(httpx.Response(403), False, id="bare-forbidden"),
         pytest.param(httpx.Response(503, json={"error": "invalid_grant"}), False, id="unavailable"),
     ],
 )
@@ -362,12 +385,14 @@ async def test_user_scope_fails_closed_even_with_host_login(tmp_path: Path, monk
     ],
 )
 @pytest.mark.parametrize("raw_request", [False, True], ids=["extra-headers", "request-params"])
+@pytest.mark.parametrize("live", [False, True], ids=["text", "live-vision"])
 async def test_managed_codex_login_owns_authentication_and_account_routing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     scope: str,
     account_id: str | None,
     raw_request: bool,
+    live: bool,
 ) -> None:
     monkeypatch.setenv(
         "OPENAI_CUSTOM_HEADERS",
@@ -414,6 +439,7 @@ async def test_managed_codex_login_owns_authentication_and_account_routing(
     sent: list[httpx2.Headers] = []
 
     def upstream(request: httpx2.Request) -> httpx.Response:
+        assert (b"input_image" in request.content) is live
         sent.append(request.headers)
         return encoded_response(_responses_reply(*_text_events("Codex answered"), _completed()))
 
@@ -439,7 +465,7 @@ async def test_managed_codex_login_owns_authentication_and_account_routing(
         assert defaults["authorization"] == (f"Bearer {token}" if managed else "Bearer wrong")
         assert defaults.get("chatgpt-account-id") == (account_id if managed else "acct-wrong")
         with bind_request_headers(lambda: bound):
-            turn = await complete(adapter, _REQUEST)
+            turn = await complete(adapter, _login_request(live=live))
         if managed:
             assert adapter._routing_headers().get("chatgpt-account-id") == account_id
             assert turn.message.meta.cache_routing == adapter.cache_route_key
@@ -502,6 +528,111 @@ def _reasoned_output(label: str, text: str) -> list[dict[str, object]]:
             "content": [{"type": "output_text", "text": text, "annotations": []}],
         },
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fallback", "overlap"),
+    [
+        (None, False),
+        ("default", False),
+        ("codex-alias", False),
+        ("codex-provider-synonym", False),
+        ("codex-model-id-alias", False),
+        (None, True),
+    ],
+    ids=["implicit", "authored", "authored-alias", "provider-synonym", "effective-model-id", "provider-overlap"],
+)
+async def test_compaction_fallback_uses_the_active_codex_login(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fallback: str | None,
+    overlap: bool,
+) -> None:
+    config, paths = _make_config(
+        tmp_path,
+        defaults_compaction=CompactionConfig(model="summary", reserve_tokens=500),
+        models={
+            "default": _CODEX.model_copy(update={"context_window": 48_000}),
+            "codex-alias": _CODEX.model_copy(update={"context_window": 48_000}),
+            "codex-provider-synonym": _CODEX.model_copy(update={"provider": "openai_codex", "context_window": 48_000}),
+            "codex-model-id-alias": _CODEX.model_copy(
+                update={"id": f"openai-codex/{_CODEX.id}", "context_window": 48_000},
+            ),
+            "summary": ModelConfig(
+                provider="anthropic",
+                id="summary-model",
+                context_window=48_000,
+                fallbacks=["default"] if overlap else ([fallback] if fallback else []),
+            ),
+        },
+    )
+    _save_account(paths, "personal")
+    identity = build_requester_execution_identity(agent_name="test_agent", runtime_paths=paths, requester_id=_ALICE)
+    refusal = ModelSafeguardRefusal(provider="anthropic", usage=MessageMetrics())
+    unavailable = ProviderUnavailable("Summary model unavailable", provider="Anthropic", status_code=503)
+    primary = (
+        summary_model(unavailable, unavailable, provider="Anthropic", default=None)
+        if overlap
+        else summary_model(refusal, provider="Anthropic")
+    )
+    storage = seeded_storage(config, paths)
+    session = storage.load_session("session-1")
+    assert session is not None
+    set_force_compaction(storage, session=session, forced=True)
+    accounts: list[str] = []
+    build_model = Mock(wraps=registry.build_single_model_provider)
+    monkeypatch.setattr(registry, "build_single_model_provider", build_model)
+
+    def upstream(request: httpx2.Request) -> httpx.Response:
+        accounts.append(request.headers["chatgpt-account-id"])
+        return encoded_response(_responses_reply(*_text_events("Codex summary"), _completed()))
+
+    async with httpx2.AsyncClient(transport=httpx2_transport(upstream)) as client:
+        build_adapter = registry._build_adapter
+
+        def build(
+            model: ModelConfig,
+            config: Config,
+            paths: RuntimePaths,
+            *,
+            execution_identity: ToolExecutionIdentity | None,
+            codex_requester_id: str | None,
+        ) -> ModelProvider:
+            if model.id == "summary-model":
+                return primary
+            return build_adapter(
+                model,
+                config,
+                paths,
+                execution_identity=execution_identity,
+                codex_requester_id=codex_requester_id,
+            )
+
+        def build_openai(model: ModelConfig, runtime: ProviderRuntime) -> ModelProvider:
+            return build_provider(model, replace(runtime, http_client=client))
+
+        monkeypatch.setattr(registry, "_build_adapter", build)
+        monkeypatch.setattr(registry, "build_openai_provider", build_openai)
+        active = registry.build_model_provider(config, paths, "default", execution_identity=identity)
+        assert (await complete(active, _REQUEST)).content == "Codex summary"
+        prepared = await prepare_history_for_run_for_test(
+            agent_name="test_agent",
+            full_prompt="Continue",
+            session_id=session.session_id,
+            config=config,
+            runtime_paths=paths,
+            execution_identity=identity,
+            model=active,
+        )
+
+    assert len(primary.requests) == (2 if overlap else 1)
+    assert prepared.compaction_reply_outcome == "success"
+    assert accounts == ["personal", "personal"]
+    # An authored alias builds its own per-user provider; only the bound alias can reuse the active one.
+    expected_builds = ["summary"] if fallback in {None, "default"} else ["summary", fallback]
+    assert [call.args[2] for call in build_model.call_args_list] == expected_builds
+    assert all(call.kwargs["execution_identity"] is identity for call in build_model.call_args_list)
 
 
 @pytest.mark.asyncio
@@ -1062,11 +1193,14 @@ async def test_runtime_alias_cooldown_and_upstream_rejection_are_user_scoped(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("refreshed_reply", ["accepted", "rejected", "reconnected"])
 @pytest.mark.parametrize("scope", ["user", "shared"])
+@pytest.mark.parametrize("live", [False, True], ids=["text", "live-vision"])
 async def test_official_401_tries_refresh_once_before_forgetting_login(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     refreshed_reply: str,
     scope: str,
+    *,
+    live: bool,
 ) -> None:
     paths = _encrypted_paths(tmp_path)
     manager = get_runtime_credentials_manager(paths)
@@ -1082,6 +1216,7 @@ async def test_official_401_tries_refresh_once_before_forgetting_login(
     sent: list[str] = []
 
     def upstream(request: httpx2.Request) -> httpx.Response:
+        assert (b"input_image" in request.content) is (live and not sent)
         sent.append(request.headers["authorization"])
         if sent[-1] == f"Bearer {fresh}":
             if refreshed_reply == "accepted":
@@ -1109,11 +1244,12 @@ async def test_official_401_tries_refresh_once_before_forgetting_login(
                 http_client=http_client,
             ),
         )
+        request = _login_request(live=live)
         if refreshed_reply == "accepted":
-            assert (await complete(adapter, _REQUEST)).message.content == "Refreshed answer"
+            assert (await complete(adapter, request)).message.content == "Refreshed answer"
         else:
             with pytest.raises(AuthenticationFailed) as error:
-                await complete(adapter, _REQUEST)
+                await complete(adapter, request)
             assert error.value.code == (
                 PROVIDER_LOGIN_REQUIRED if scope == "user" and refreshed_reply == "rejected" else None
             )

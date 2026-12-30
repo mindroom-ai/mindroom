@@ -52,6 +52,7 @@ from mindroom.config.validation import (
     validate_matrix_localpart,
     validate_unique_entries,
 )
+from mindroom.matrix_identifiers import has_agent_username, validate_matrix_user_id
 from mindroom.tool_system.worker_routing import WorkerScope, agent_workspace_relative_path
 
 __all__ = [
@@ -342,6 +343,11 @@ class AgentConfig(BaseModel):
         default_factory=list,
         description="Concrete Matrix user IDs allowed to manage this agent's credentials",
     )
+    desktop_pairing_users: list[str] = Field(
+        default_factory=list,
+        max_length=32,
+        description="Same-server human Matrix IDs allowed new Desktop pairings with this linked agent on mindroom.chat",
+    )
     mcp_gateway_shared_credentials: bool = Field(
         default=False,
         description=(
@@ -407,7 +413,8 @@ class AgentConfig(BaseModel):
     memory_backend: MemoryBackend | None = Field(
         default=None,
         description=(
-            "Memory backend override for this agent ('mem0', 'file', or 'none'); inherits memory.backend when omitted"
+            "Memory backend override for this agent ('mem0', 'file', 'none', or 'plugin:<name>'); "
+            "inherits memory.backend when omitted"
         ),
     )
     memory_search: AgentMemorySearchConfig | None = Field(
@@ -529,10 +536,22 @@ class AgentConfig(BaseModel):
             "Let authorized users SSH from the operator's tailnet to the dedicated worker this agent's shell uses"
         ),
     )
+    # Keep existing timed grant hashes unchanged when thread workers are disabled.
+    thread_workers: bool = Field(
+        default=False,
+        exclude_if=lambda value: value is False,
+        description=(
+            "Use separate compute per conversation thread and normal worker key on Docker or Kubernetes, "
+            "without changing workspace or credential scope; requires idle worker cleanup"
+        ),
+    )
     named_workers: int = Field(
         default=0,
         ge=0,
-        description="How many named workers this agent's shell calls may have at once for one requester on the kubernetes worker backend, for an agent whose workers are per requester and agent; 0 turns them off",
+        description=(
+            "Maximum named shell workers per requester (0 disables them). "
+            "Primary Kubernetes requires user_agent worker scope; auxiliary scratch beside Docker keeps the existing scope."
+        ),
     )
 
     @property
@@ -613,6 +632,21 @@ class AgentConfig(BaseModel):
     def validate_credential_managers(cls, values: list[str]) -> list[str]:
         """Require unique, concrete credential-manager identities."""
         return validate_concrete_matrix_user_ids(values, field_name="credential_managers")
+
+    @field_validator("desktop_pairing_users")
+    @classmethod
+    def validate_desktop_pairing_users(cls, values: list[str]) -> list[str]:
+        """Require distinct, exact human account IDs, not managed bot names or globs."""
+        for value in values:
+            try:
+                if not has_agent_username(value):
+                    validate_matrix_user_id(value)
+                    continue
+            except ValueError:
+                pass
+            msg = "desktop_pairing_users must contain canonical human Matrix user IDs"
+            raise ValueError(msg)
+        return validate_unique_entries(values, field_name="desktop_pairing_users")
 
 
 class TeamConfig(BaseModel):

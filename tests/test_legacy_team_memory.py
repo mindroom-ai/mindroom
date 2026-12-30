@@ -12,7 +12,6 @@ import json
 import math
 import os
 import shutil
-from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -38,6 +37,7 @@ from mindroom.model_defaults import OPENAI_EMBEDDING_DIMENSIONS
 from mindroom.orchestration.storage_preparation import prepare_configured_storage, prepare_runtime_storage
 from mindroom.orchestrator import main
 from mindroom.storage_format import finalize_storage_format
+from tests.memory_test_support import memory_context
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
 
 if TYPE_CHECKING:
@@ -689,19 +689,23 @@ async def test_both_members_find_and_edit_the_merged_team_memories(storage: Path
     """Mem0 reads the moved records as stored, and an edit through one member is what the other member finds."""
     await _migrate(storage)
     config = _config(storage, "mem0")
-    runtime_paths = runtime_paths_for(config)
-    backend = Mem0MemoryBackend(
-        runtime_paths=runtime_paths,
-        create_memory=partial(create_memory_instance, runtime_paths=runtime_paths),
-    )
+    backend = Mem0MemoryBackend(create_memory=create_memory_instance)
     standup = _recorded("general", "The team standup is at 9am")
 
     with patch("mindroom.embeddings.factory.create_configured_embedder", return_value=_RecordedEmbedder()):
         for member in ("general", "calculator"):
-            outcome = await backend.search("The team standup is at 9am", member, config, limit=1)
+            outcome = await backend.search(
+                memory_context(config, member, "search"),
+                "The team standup is at 9am",
+                limit=1,
+            )
             assert [(result["id"], result["user_id"]) for result in outcome.results] == [(standup["id"], _TEAM)]
-        await backend.update(standup["id"], "The team standup is at 10am", "calculator", config)
-        found = await backend.get(standup["id"], "general", config)
+        await backend.update(
+            memory_context(config, "calculator", "update"),
+            standup["id"],
+            "The team standup is at 10am",
+        )
+        found = await backend.get(memory_context(config, "general", "get"), standup["id"])
 
     assert found is not None
     assert found["memory"] == "The team standup is at 10am"
@@ -712,10 +716,10 @@ async def test_both_file_members_find_the_merged_team_entries(storage: Path) -> 
     """Each file member's search reads the one merged team file."""
     await _migrate(storage)
     config = _config(storage, "file")
-    backend = FileMemoryBackend(runtime_paths=runtime_paths_for(config))
+    backend = FileMemoryBackend()
 
     for member in ("general", "calculator"):
-        outcome = await backend.search("standup retro Fridays", member, config, limit=10)
+        outcome = await backend.search(memory_context(config, member, "search"), "standup retro Fridays", limit=10)
         assert sorted(result["memory"] for result in outcome.results if result["user_id"] == _TEAM) == [
             "Retro is the last Thursday.",
             "Standup is at 9am.",

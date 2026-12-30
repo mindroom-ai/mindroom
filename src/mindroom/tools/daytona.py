@@ -27,6 +27,7 @@ from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tool_system.worker_routing import normal_worker_key
 from mindroom.tools.native_helpers import (
     UNSET,
+    NativeStatusError,
     prepare_python_code,
     require_non_blank_text,
     require_non_empty,
@@ -82,6 +83,8 @@ def _resolve_sandbox_path(raw_path: str) -> str:
 
 class _DaytonaTools(Toolkit):
     """Execute code, shell commands, and file operations in a remote Daytona sandbox."""
+
+    audit_failure_type = NativeStatusError
 
     def __init__(
         self,

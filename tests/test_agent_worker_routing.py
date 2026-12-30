@@ -10,6 +10,7 @@ import pytest
 
 from mindroom.agents import create_agent
 from mindroom.config.runtime import validate_config_with_runtime
+from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.message_target import MessageTarget
@@ -24,7 +25,6 @@ from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
 from mindroom.tools import shell as shell_module
-from mindroom.workers.backend import WorkerBackendError
 from tests.agent_tool_helpers import blocking_entrypoint, call_entrypoint, offered_function, run_offered
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.identity_helpers import persist_entity_accounts

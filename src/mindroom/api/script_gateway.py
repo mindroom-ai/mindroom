@@ -33,6 +33,7 @@ from mindroom.script_runs.store import (
 )
 
 if TYPE_CHECKING:
+    import asyncio
     from collections.abc import AsyncIterator
 
     from mindroom.agent_cli.session import TurnToolRegistry
@@ -93,6 +94,7 @@ class _ScriptGatewayBroker(Protocol):
         state: dict[str, object],
         state_changed: bool,
         error: str | None,
+        error_call_id: str | None = None,
     ) -> None:
         """Authenticate a script_check tick and record its final check result."""
         ...
@@ -105,7 +107,8 @@ class ScriptToolCallRequestModel(BaseModel):
 
     run_id: str = Field(min_length=1, max_length=128)
     call_id: str = Field(min_length=1, max_length=128)
-    toolkit_name: str = Field(min_length=1, max_length=128)
+    # Omission selects an exact exposed function; explicit empty or null toolkits stay invalid.
+    toolkit_name: str = Field(default="", min_length=1, max_length=128)
     function_name: str = Field(min_length=1, max_length=128)
     arguments: dict[str, JsonValue] = Field(default_factory=dict)
     structured_shell: bool = Field(default=False, strict=True)
@@ -177,6 +180,7 @@ class ScriptCheckResultRequest(BaseModel):
     state: dict[str, JsonValue] = Field(default_factory=dict)
     state_changed: bool = False
     error: str | None = Field(default=None, max_length=8192)
+    error_call_id: str | None = Field(default=None, min_length=1, max_length=128)
 
     @field_validator("result", "state")
     @classmethod
@@ -330,6 +334,7 @@ async def submit_script_check_result(
             state=cast("dict[str, object]", payload.state),
             state_changed=payload.state_changed,
             error=payload.error,
+            error_call_id=payload.error_call_id,
         )
     except (ScriptBrokerAuthenticationError, ScriptCapabilityError, ScriptRunNotFoundError) as exc:
         raise _unavailable() from exc
@@ -349,6 +354,7 @@ async def serve_script_gateway_listener(
     log_level: str,
     agent_cli_registry: TurnToolRegistry | None,
     workflow_engine: WorkflowEngine | None,
+    stop_event: asyncio.Event | None = None,
 ) -> AsyncIterator[None]:
     """Serve only worker-facing capability routes on `MINDROOM_SCRIPT_GATEWAY_PORT` while the primary API runs.
 
@@ -375,5 +381,6 @@ async def serve_script_gateway_listener(
         log_level=log_level,
         ws="none",
         access_log=True,
+        stop_event=stop_event,
     ):
         yield

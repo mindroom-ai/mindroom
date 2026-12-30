@@ -18,6 +18,7 @@ from cryptography.exceptions import InvalidTag
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.file_locks import advisory_file_lock
 from mindroom.llm.errors import PROVIDER_LOGIN_REQUIRED, AuthenticationFailed, ProviderUnavailable
+from mindroom.model_defaults import uses_official_codex_endpoint
 from mindroom.providers.errors import CliLoginError
 from mindroom.providers.names import provider_route
 from mindroom.providers.openai.cli_login import post_token_refresh, write_private_bytes, write_private_json
@@ -33,9 +34,9 @@ if TYPE_CHECKING:
 
 __all__ = [
     "CODEX_AUTH_ISSUER",
-    "CODEX_BASE_URL",
     "CODEX_CLIENT_ID",
     "SHARED_CODEX_COOLDOWN_SCOPE",
+    "USER_CODEX_CONNECTIONS_DIR",
     "BorrowedCodexLogin",
     "CodexAuthError",
     "CodexLoginStatus",
@@ -60,13 +61,12 @@ __all__ = [
     "shared_login_required_error",
     "user_codex_cooldown_scope",
     "user_codex_home",
+    "user_codex_usage_scope",
     "uses_dashboard_shared_codex",
-    "uses_official_codex_endpoint",
     "without_codex_auth_headers",
     "write_codex_auth",
 ]
 
-CODEX_BASE_URL = "https://chatgpt.com/backend-api/codex"
 CODEX_AUTH_ISSUER = "https://auth.openai.com"
 _CODEX_REFRESH_URL = f"{CODEX_AUTH_ISSUER}/oauth/token"
 CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
@@ -102,14 +102,24 @@ def _user_codex_scope_key(user_id: str) -> str:
     return hashlib.sha256(user_id.strip().encode()).hexdigest()[:32]
 
 
-def user_codex_cooldown_scope(user_id: str | None) -> str:
+def user_codex_usage_scope(user_id: str, connection: str | None) -> str:
+    """Build an opaque attempt-ledger key for a canonical human and their Codex slot."""
+    return _user_codex_scope_key(f"codex-usage\0{user_id}\0{connection or ''}")
+
+
+def user_codex_cooldown_scope(user_id: str | None, connection: str | None = None) -> str:
     """Return the provider cooldown suffix for a personal or anonymous requester."""
-    return f":user:{_user_codex_scope_key(user_id) if user_id is not None else 'anonymous'}"
+    user = _user_codex_scope_key(user_id) if user_id is not None else "anonymous"
+    return f":user:{user}" if connection is None else f":user:{user}:connection:{connection}"
 
 
-def user_codex_home(storage_root: Path, user_id: str) -> Path:
+USER_CODEX_CONNECTIONS_DIR = "connections"
+
+
+def user_codex_home(storage_root: Path, user_id: str, connection: str | None = None) -> Path:
     """Locate the user's Codex login in primary-only storage."""
-    return storage_root / _MANAGED_CODEX_DIR / _user_codex_scope_key(user_id)
+    home = storage_root / _MANAGED_CODEX_DIR / _user_codex_scope_key(user_id)
+    return home if connection is None else home / USER_CODEX_CONNECTIONS_DIR / connection
 
 
 def shared_codex_home(storage_root: Path) -> Path:
@@ -166,13 +176,6 @@ def resolve_shared_codex_home(
             return ResolvedCodexHome(str(home), "dashboard")
     host = (get_secret_from_env("CODEX_HOME", runtime_paths) or "").strip() or None
     return ResolvedCodexHome(host, "host")
-
-
-def uses_official_codex_endpoint(extra: Mapping[str, object]) -> bool:
-    """Check the effective endpoint before letting MindRoom-managed OAuth credentials reach it."""
-    params = extra.get("client_params")
-    endpoint = (params.get("base_url") if isinstance(params, Mapping) else None) or extra.get("base_url")
-    return not endpoint or (isinstance(endpoint, str) and endpoint.rstrip("/") == CODEX_BASE_URL)
 
 
 def is_shared_codex_model(model: ModelConfig) -> bool:
@@ -433,6 +436,7 @@ def borrow_managed_codex_login(
     credentials_manager: CredentialsManager | None,
     user_scoped: bool = False,
     rejected_access_token: str | None = None,
+    expected_owner: str | None = None,
 ) -> BorrowedCodexLogin:
     """Borrow a dashboard or personal login, keeping storage and upstream errors private."""
     try:
@@ -441,6 +445,7 @@ def borrow_managed_codex_login(
             user_scoped=user_scoped,
             rejected_access_token=rejected_access_token,
             credentials_manager=credentials_manager,
+            expected_owner=expected_owner,
         )
     except (CodexAuthError, OSError, ValueError):
         raise (login_required_error() if user_scoped else shared_login_required_error()) from None
@@ -452,13 +457,14 @@ def _borrow_codex_key(
     user_scoped: bool = False,
     rejected_access_token: str | None = None,
     credentials_manager: CredentialsManager | None = None,
+    expected_owner: str | None = None,
 ) -> BorrowedCodexLogin:
     auth_path = _codex_home_path(codex_home=codex_home) / "auth.json"
     if not auth_path.exists():
         msg = f"Codex auth file not found at {auth_path}. Run `codex login` first."
         raise CodexAuthError(msg)
 
-    locked = user_scoped or credentials_manager is not None
+    locked = user_scoped or credentials_manager is not None or expected_owner is not None
     if not locked:
         # Keep the shared CLI's unlocked fast path, which also works with a read-only login directory.
         _, tokens = _read_codex_auth(auth_path)
@@ -467,6 +473,9 @@ def _borrow_codex_key(
 
     with advisory_file_lock(auth_path.with_name(_AUTH_LOCK_NAME)):
         auth, tokens = _read_codex_auth(auth_path, credentials_manager=credentials_manager)
+        if expected_owner is not None and expected_owner != _login_owner_tag(codex_home, auth, tokens):
+            msg = "The Codex login changed before it could be borrowed."
+            raise CodexAuthError(msg)
         access_token = _usable_access_token(tokens)
         if access_token is None or access_token == rejected_access_token:
             _refresh_codex_auth(
@@ -652,7 +661,7 @@ def _refresh_codex_tokens(refresh_token: str) -> dict[str, Any]:
 
 def _refused_refresh(response: httpx.Response) -> CodexAuthError:
     status = response.status_code
-    if status in {400, 401} and (code := _rejected_refresh_code(response.text)) is not None:
+    if status in {400, 401, 403} and (code := _rejected_refresh_code(response.text)) is not None:
         message = f"Codex refresh token is no longer valid ({code}). Run `codex login` again."
         return _CodexRefreshRejectedError(message, status_code=status)
     error = _CodexRefreshRejectedError if status == 401 else CodexAuthError

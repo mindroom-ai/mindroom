@@ -14,7 +14,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from scripts.smoke_helpers import ROOT_DIR, error, getenv_int, log, run_command, validate_port
+from scripts.smoke_helpers import COMPOSE_DOWN_ARGS, ROOT_DIR, error, getenv_int, log, run_command, validate_port
 
 DEPLOY_DIR = ROOT_DIR / "local" / "instances" / "deploy"
 COMPOSE_FILES = [DEPLOY_DIR / "docker-compose.yml", DEPLOY_DIR / "docker-compose.synapse.yml"]
@@ -111,13 +111,13 @@ def expect(condition: bool, message: str) -> None:
 def run_checks(compose: list[str], project_name: str, proxy_token: str) -> None:
     """Check that the runner reaches nothing on the runtime network while the relay still serves MindRoom."""
     wait_for_relay(compose)
-    workers_url = "http://sandbox-relay:8766/api/sandbox-runner/workers"
+    terminals_url = "http://sandbox-relay:8766/api/sandbox-runner/terminal/sessions?owner=smoke"
     expect(
-        exec_python(compose, "mindroom", HTTP_PROBE, workers_url) == "401",
+        exec_python(compose, "mindroom", HTTP_PROBE, terminals_url) == "401",
         "runner rejects relayed calls without the proxy token",
     )
     expect(
-        exec_python(compose, "mindroom", HTTP_PROBE, workers_url, proxy_token) == "200",
+        exec_python(compose, "mindroom", HTTP_PROBE, terminals_url, proxy_token) == "200",
         "runner accepts relayed calls carrying the proxy token",
     )
     relay_forwarding = run_command(
@@ -194,7 +194,7 @@ def main() -> int:
                 run_command([*compose, *args], check=False)
             exit_code = 1
         finally:
-            run_command([*compose, "down", "-v"], check=False, capture_output=True)
+            run_command([*compose, *COMPOSE_DOWN_ARGS], check=False, capture_output=True)
             run_command(["docker", "network", "rm", external_network], check=False, capture_output=True)
         return exit_code
 

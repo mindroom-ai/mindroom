@@ -18,8 +18,8 @@ from mindroom.constants import (
     normalize_worker_dir_part,
     resolve_session_state_root,
 )
-from mindroom.llm.runs import provider_calls_from_dicts
-from mindroom.llm.usage import TOKEN_FIELDS
+from mindroom.llm.runs import decode_provider_calls
+from mindroom.llm.usage import TOKEN_FIELDS, TokenCounts
 from mindroom.private_storage.legacy_private_storage_aliases import is_verified_private_instance_alias
 from mindroom.private_storage.private_instance_identity_store import (
     PrivateInstanceIdentityError,
@@ -32,7 +32,13 @@ from mindroom.session_storage.postgres_backend import get_postgres_backend
 from mindroom.session_storage.schema import LEDGER_TOTALS_VERSION, TableNames
 from mindroom.session_storage.usage_reader import read_postgres_usage, read_stored_usage
 from mindroom.tool_system.worker_routing import build_requester_execution_identity, worker_dir_name
-from mindroom.usage.legacy_usage_storage import current_provider_name
+from mindroom.usage.evidence import (
+    interpret_evidence,
+    model_totals,
+    retained_requests,
+    stored_token_counts,
+    usage_model_key,
+)
 from mindroom.usage.storage import (
     SYSTEM_USAGE_ENTITY,
     SYSTEM_USAGE_STORAGE_NAME,
@@ -40,13 +46,14 @@ from mindroom.usage.storage import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 
     from mindroom.config.main import Config
     from mindroom.llm.usage import ProviderCall
     from mindroom.session_storage.postgres_backend import PostgresBackend, StoreKey
     from mindroom.session_storage.usage_reader import RecordedMeta, StoredSession, StoredUsageRead
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+    from mindroom.usage.evidence import BillableEvidence, ModelKey
     from mindroom.usage.storage import UsageKind
 
 __all__ = [
@@ -55,14 +62,18 @@ __all__ = [
     "UsageRunNode",
     "UsageSessionRow",
     "UsageStorageDiagnostic",
+    "UsageStorageScope",
     "UsageStorageSource",
     "discover_admin_usage_sources",
     "discover_private_usage_sources",
+    "discover_requester_usage_sources",
     "discover_self_usage_sources",
     "iter_usage_storage_rows",
+    "retained_evidence",
+    "retained_model_totals",
 ]
 
-type _UsageStorageScope = Literal["shared_agent", "private_agent", "team", "system"]
+type UsageStorageScope = Literal["shared_agent", "private_agent", "team", "system"]
 type _MetricValue = int | float | str | None
 
 _MAX_STRING_LENGTH = 512
@@ -76,7 +87,7 @@ class UsageStorageSource:
 
     path: Path
     path_label: str
-    scope: _UsageStorageScope
+    scope: UsageStorageScope
     source_agent_id: str | None
     allowed_agent_ids: frozenset[str]
     requester_isolated: bool
@@ -128,8 +139,9 @@ class UsageRunNode:
     kind: UsageKind = "run"
     voice_seconds: float | None = None
     voice_finalized: bool = False
-    # None means provider-attempt detail was absent or malformed; aggregate counters and requests still read.
+    # Keep usable attempts and distinguish a damaged list from an absent one.
     provider_calls: tuple[ProviderCall, ...] | None = field(default=None, kw_only=True)
+    provider_calls_complete: bool = field(default=True, kw_only=True)
 
     @property
     def run_count(self) -> int:
@@ -160,7 +172,7 @@ class UsageStorageDiagnostic:
     path_label: str
     status: Literal["absent", "busy", "corrupt", "unsupported_schema", "partial"]
     detail: str
-    scope: _UsageStorageScope | None = None
+    scope: UsageStorageScope | None = None
 
 
 def discover_self_usage_sources(
@@ -181,7 +193,7 @@ def discover_self_usage_sources(
     names = TableNames(agent_name)
     database = names.database_path(resolved.session_state_root)
     logical_relative = names.database_path(resolved.scope_path)
-    scope: _UsageStorageScope = "private_agent" if resolved.execution.is_private else "shared_agent"
+    scope: UsageStorageScope = "private_agent" if resolved.execution.is_private else "shared_agent"
     settings = session_database_settings(runtime_paths, config)
     if settings.backend == "postgres":
         from psycopg import Error  # noqa: PLC0415 - optional postgres extra
@@ -215,6 +227,7 @@ def discover_private_usage_sources(
     requester_id: str,
     config: Config,
     runtime_paths: RuntimePaths,
+    check_cancelled: Callable[[], None] = lambda: None,
 ) -> tuple[UsageStorageSource | UsageStorageDiagnostic, ...]:
     """Resolve existing private databases for this canonical requester and known aliases only."""
     requester_ids = equivalent_requester_ids(requester_id, config, runtime_paths)
@@ -223,6 +236,7 @@ def discover_private_usage_sources(
         if agent_config.private is None:
             continue
         for user_id in sorted(requester_ids):
+            check_cancelled()
             identity = build_requester_execution_identity(
                 agent_name=agent_name,
                 runtime_paths=runtime_paths,
@@ -249,6 +263,7 @@ def discover_private_usage_sources(
                     sources[diagnostic.path_label] = diagnostic
                 elif source.postgres is not None or source.path.is_file():
                     sources[source.path_label] = source
+    check_cancelled()
     _discard_unowned_postgres_sources(sources, requester_ids)
     return tuple(sources[key] for key in sorted(sources))
 
@@ -285,6 +300,37 @@ def discover_admin_usage_sources(
     runtime_paths: RuntimePaths,
 ) -> tuple[UsageStorageSource | UsageStorageDiagnostic, ...]:
     """Find configured shared agents plus existing private and team databases."""
+    return _discover_usage_sources(config, runtime_paths, include_private=True)
+
+
+def discover_requester_usage_sources(
+    *,
+    requester_id: str,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    check_cancelled: Callable[[], None] = lambda: None,
+) -> tuple[UsageStorageSource | UsageStorageDiagnostic, ...]:
+    """Find shared, team and system databases plus only this requester's private stores and aliases."""
+    shared = _discover_usage_sources(config, runtime_paths, include_private=False, check_cancelled=check_cancelled)
+    check_cancelled()
+    return (
+        *shared,
+        *discover_private_usage_sources(
+            requester_id=requester_id,
+            config=config,
+            runtime_paths=runtime_paths,
+            check_cancelled=check_cancelled,
+        ),
+    )
+
+
+def _discover_usage_sources(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *,
+    include_private: bool,
+    check_cancelled: Callable[[], None] | None = None,
+) -> tuple[UsageStorageSource | UsageStorageDiagnostic, ...]:
     root = _session_root(runtime_paths)
     settings = session_database_settings(runtime_paths, config)
     if settings.backend == "postgres":
@@ -292,16 +338,18 @@ def discover_admin_usage_sources(
 
         try:
             backend = get_postgres_backend(settings, initialize=False)
-            return (
-                ()
-                if backend is None
-                else tuple(sorted(_postgres_sources(backend, root, config), key=lambda item: item.path_label))
-            )
+            if backend is None:
+                return ()
+            if check_cancelled is not None:
+                check_cancelled()
+            postgres_sources = _postgres_sources(backend, root, config, include_private=include_private)
+            return tuple(sorted(postgres_sources, key=lambda item: item.path_label))
         except (Error, OSError):
             return (_discovery_unavailable("admin"),)
     namespace = agent_session_namespace(runtime_paths).relative_to(root)
     sources = _shared_agent_sources(root, namespace, config)
-    sources.extend(_private_agent_sources(root, namespace, config, runtime_paths.storage_root))
+    if include_private:
+        sources.extend(_private_agent_sources(root, namespace, config, runtime_paths.storage_root))
     sources.extend(_team_sources(root, config))
     system_path = _safe_candidate(
         root,
@@ -320,9 +368,15 @@ def discover_admin_usage_sources(
     return tuple(sorted(sources, key=lambda item: item.path_label))
 
 
-def _postgres_sources(backend: PostgresBackend, root: Path, config: Config) -> Iterator[UsageStorageSource]:
+def _postgres_sources(
+    backend: PostgresBackend,
+    root: Path,
+    config: Config,
+    *,
+    include_private: bool,
+) -> Iterator[UsageStorageSource]:
     """Use catalog ownership, with the same configured-agent filter as SQLite discovery."""
-    for key in backend.stores():
+    for key in backend.stores(include_private=include_private):
         scope, name = key.source_class, key.storage_name
         if not _IDENTIFIER.fullmatch(name):
             continue
@@ -522,7 +576,7 @@ def _source(
     *,
     path: Path,
     root: Path,
-    scope: _UsageStorageScope,
+    scope: UsageStorageScope,
     agent_name: str | None,
     config: Config,
     owner_id: str | None = None,
@@ -542,6 +596,7 @@ def iter_usage_storage_rows(
     source: UsageStorageSource,
     *,
     since: float | None = None,
+    check_cancelled: Callable[[], None] | None = None,
 ) -> Iterator[UsageSessionRow | UsageStorageDiagnostic]:
     """Read each session's usage snapshots without writes.
 
@@ -551,7 +606,7 @@ def iter_usage_storage_rows(
     All SQLite reads finish in bounded chunked read transactions and close the database before any row is decoded or
     yielded, so writers in ``DELETE`` journal mode can commit between chunks and caller work never holds a read lock.
     """
-    stored = _load_stored_usage(source, since=since)
+    stored = _load_stored_usage(source, since=since, check_cancelled=check_cancelled)
     if isinstance(stored, UsageStorageDiagnostic):
         yield stored
         return
@@ -568,6 +623,8 @@ def iter_usage_storage_rows(
         yield _source_diagnostic(source, "unsupported_schema", "session owner unavailable")
         return
     for row in rows:
+        if check_cancelled is not None:
+            check_cancelled()
         try:
             yield _extract_row(
                 source,
@@ -585,10 +642,11 @@ def _load_stored_usage(
     source: UsageStorageSource,
     *,
     since: float | None,
+    check_cancelled: Callable[[], None] | None,
 ) -> StoredUsageRead | UsageStorageDiagnostic:
     """Finish one source read before returning rows or a content-free diagnostic."""
     if source.postgres is not None:
-        return _load_postgres_usage(source, since=since)
+        return _load_postgres_usage(source, since=since, check_cancelled=check_cancelled)
     if not source.path.is_file():
         return _source_diagnostic(source, "absent", "database absent")
     if _IDENTIFIER.fullmatch(source.names.sessions) is None:
@@ -606,13 +664,14 @@ def _load_postgres_usage(
     source: UsageStorageSource,
     *,
     since: float | None,
+    check_cancelled: Callable[[], None] | None,
 ) -> StoredUsageRead | UsageStorageDiagnostic:
     from psycopg import Error  # noqa: PLC0415 - optional postgres extra
 
     assert source.store_key is not None
     assert source.postgres is not None
     try:
-        read = read_postgres_usage(source.postgres, source.store_key, since=since)
+        read = read_postgres_usage(source.postgres, source.store_key, since=since, check_cancelled=check_cancelled)
     except (Error, OSError):
         return _source_diagnostic(source, "partial", "database unavailable")
     return read if read is not None else _source_diagnostic(source, "absent", "database absent")
@@ -727,6 +786,7 @@ def _extract_run(
         or not isinstance(voice_finalized, bool)
     ):
         raise ValueError
+    attempts = decode_provider_calls(run)
     return UsageRunNode(
         team_id=_optional_string(run.get("team_id")),
         requester_id=(
@@ -747,7 +807,8 @@ def _extract_run(
         kind=cast("UsageKind", kind),
         voice_seconds=float(voice_seconds) if isinstance(voice_seconds, (int, float)) else None,
         voice_finalized=voice_finalized is True,
-        provider_calls=provider_calls_from_dicts(run.get("provider_calls")),
+        provider_calls=attempts.value or None,
+        provider_calls_complete=attempts.complete,
     )
 
 
@@ -832,7 +893,7 @@ def _optional_string(value: object) -> str | None:
 
 def _stored_provider(value: object) -> str | None:
     provider = _optional_string(value)
-    return current_provider_name(provider) if provider is not None else None
+    return usage_model_key(provider, None)[0] if provider is not None else None
 
 
 def _bounded_string(value: str) -> str:
@@ -841,7 +902,7 @@ def _bounded_string(value: str) -> str:
     return value
 
 
-def _discovery_unavailable(path_label: str, scope: _UsageStorageScope | None = None) -> UsageStorageDiagnostic:
+def _discovery_unavailable(path_label: str, scope: UsageStorageScope | None = None) -> UsageStorageDiagnostic:
     return UsageStorageDiagnostic(path_label, "partial", "source discovery unavailable", scope)
 
 
@@ -860,3 +921,29 @@ def _sqlite_diagnostic(source: UsageStorageSource, error: sqlite3.Error) -> Usag
     if "malformed" in message or "not a database" in message:
         return _source_diagnostic(source, "corrupt", "database corrupt")
     return _source_diagnostic(source, "partial", "database unavailable")
+
+
+def retained_model_totals(run: UsageRunNode, totals: TokenCounts) -> dict[ModelKey, TokenCounts] | None:
+    """Use detailed attribution only when it accounts for the run's token counters."""
+    if run.model_metrics is None:
+        return None
+    if not run.model_metrics:
+        return {usage_model_key(run.model_provider, run.model): totals}
+    try:
+        models = model_totals(
+            (usage_model_key(entry.model_provider, entry.model), stored_token_counts(entry.metrics))
+            for entry in run.model_metrics
+        )
+    except ValueError:
+        return None
+    return models if models and sum(models.values(), TokenCounts()) == totals else None
+
+
+def retained_evidence(run: UsageRunNode, logical: BillableEvidence) -> BillableEvidence:
+    """Reconcile the dates and billable counters of one admitted retained run."""
+    try:
+        rows = ((r.model_provider, r.model, stored_token_counts(r.metrics), r.created_at) for r in run.requests or ())
+        retained = retained_requests(rows, dict(logical.models), independent=run.kind == "memory_extraction")
+    except ValueError:
+        retained = ()
+    return interpret_evidence(logical, run.provider_calls or (), retained)

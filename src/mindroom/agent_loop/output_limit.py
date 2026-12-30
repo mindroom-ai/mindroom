@@ -5,10 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from mindroom.agent_loop.tools import failed_answer
+from mindroom.agent_loop.tools import clear_tool_call_arguments, failed_answer
 from mindroom.llm.errors import ModelOutputLimitError
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
+from mindroom.llm.tool_search import arguments_object
 from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
@@ -33,11 +34,18 @@ _EMPTY_OUTPUT_LIMIT_NOTICE = (
 
 
 def cut_off_tool_answers(message: Message) -> list[Message]:
-    """Answer each call without assuming its arguments were completely generated."""
-    return [
-        failed_answer(call.get("id"), (call.get("function") or {}).get("name"), _CUT_OFF_TOOL_CALL_RESULT)
-        for call in message.tool_calls or ()
-    ]
+    """Answer each call without running it and clear unreadable arguments before it is replayed."""
+    calls = []
+    answers = []
+    for call in message.tool_calls or ():
+        function = call.get("function") or {}
+        arguments = function.get("arguments")
+        malformed = arguments not in (None, "") and arguments_object(arguments) is None
+        calls.append(clear_tool_call_arguments(call) if malformed else call)
+        answers.append(failed_answer(call.get("id"), function.get("name"), _CUT_OFF_TOOL_CALL_RESULT))
+    if calls:
+        message.tool_calls = calls
+    return answers
 
 
 @dataclass(slots=True)

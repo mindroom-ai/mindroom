@@ -18,8 +18,9 @@ import json
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal
 
+from mindroom.llm.errors import ModelSafeguardRefusal
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.llm.messages import media_items, tool_result_view
 from mindroom.llm.provider import (
@@ -35,10 +36,16 @@ from mindroom.llm.request_identity import is_v2_stamp
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.native_compaction import checkpoint_items, native_checkpoint_state, native_replay
 from mindroom.providers.errors import classify_provider_error
+from mindroom.providers.openai.adapter_common import stream_int
 from mindroom.providers.openai.chat_wire import function_definition, sdk_call_kwargs
 from mindroom.providers.openai.codex_auth import codex_installation_metadata, codex_session_headers
 from mindroom.providers.openai.errors import body_retry_after, rejected_download_media
-from mindroom.providers.openai.media import responses_file_part, responses_image_part, responses_video_part
+from mindroom.providers.openai.media import (
+    responses_audio_part,
+    responses_file_part,
+    responses_image_part,
+    responses_video_part,
+)
 from mindroom.providers.openai.response_replay import (
     RESPONSE_OUTPUT_KEY,
     assistant_replay_items,
@@ -54,14 +61,13 @@ from mindroom.providers.wire_options import merge_headers
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from openai.types.responses import Response, ResponseFunctionToolCall, ResponseStreamEvent, ResponseUsage
-
     from mindroom.llm.errors import ProviderError
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelRequest, NativeCompactionReplay, StreamEvent, ToolSpec
     from mindroom.providers.openai.settings import ResponsesSettings
 
 __all__ = [
+    "ResponsesEvent",
     "ResponsesReplay",
     "ResponsesStream",
     "ResponsesTurnParts",
@@ -103,7 +109,7 @@ class ResponsesWire:
 
 def request_store(wire: ResponsesWire, request: ModelRequest) -> bool | None:
     """Return the request's storage setting; native compaction replays self-contained history, never stored."""
-    return False if request.native_compaction is not None else wire.store
+    return False if request.native_compaction is not None or request.live_vision is not None else wire.store
 
 
 # --- Input ----------------------------------------------------------------------------------------------------
@@ -125,6 +131,8 @@ class ResponsesReplay:
     # Messages before this index in ``history`` rebuild from canonical text and calls without encrypted state.
     encrypted_from: int = 0
     encrypted_owner: str | None = None
+    # Maps the in-memory wire parts to canonical File IDs without embedding those IDs in the request body.
+    inline_file_ids: dict[int, str] | None = field(default=None, compare=False, repr=False)
 
 
 def _latest_response(messages: Sequence[Message]) -> tuple[int, Message, str] | None:
@@ -268,33 +276,45 @@ def request_replay(
     )
 
 
-def _prompt_item(message: Message, provider: str) -> dict[str, Any]:
-    """Return a system or user message as a Responses input message with its images, videos, and files."""
+def _prompt_item(
+    message: Message,
+    provider: str,
+    inline_file_ids: dict[int, str] | None,
+) -> dict[str, Any]:
+    """Return a system or user message as a Responses input message with its inline media."""
     item: dict[str, Any] = {"role": "developer" if message.role == "system" else "user"}
-    if message.content is not None:
-        item["content"] = message.content
-    if message.images and isinstance(message.content, str):
-        item["content"] = [
-            {"type": "input_text", "text": message.content},
-            *(part for image in message.images if (part := responses_image_part(image, provider=provider)) is not None),
+    content = message.content
+    # The media pipeline has already omitted the kinds the route does not support.
+    media = [
+        *(
+            part
+            for image in message.images or ()
+            if (part := responses_image_part(image, provider=provider)) is not None
+        ),
+        *(part for clip in message.audio or () if (part := responses_audio_part(clip, provider=provider)) is not None),
+        *(
+            part
+            for video in message.videos or ()
+            if (part := responses_video_part(video, provider=provider)) is not None
+        ),
+    ]
+    for file in message.files or ():
+        if (part := responses_file_part(file, provider=provider)) is not None:
+            media.append(part)
+            if inline_file_ids is not None and "file_data" in part:
+                inline_file_ids[id(part)] = file.id
+    if isinstance(content, list):
+        # Media fallback appends a plain text block; Responses needs input_text for prompt blocks.
+        parts = [
+            {**part, "type": "input_text"} if isinstance(part, dict) and part.get("type") == "text" else part
+            for part in content
         ]
-    if video_parts := [
-        part for video in message.videos or () if (part := responses_video_part(video, provider=provider)) is not None
-    ]:
-        content = item.get("content")
-        # A copy, so the stored message's own content list never takes the video parts.
-        item["content"] = [
-            *(content if isinstance(content, list) else [{"type": "input_text", "text": content or ""}]),
-            *video_parts,
-        ]
-    if message.files:
-        content = item.get("content")
-        # A copy, so the stored message's own content list never takes the file parts.
-        parts: list[Any] = [*content] if isinstance(content, list) else [{"type": "input_text", "text": content or ""}]
-        parts.extend(
-            part for file in message.files if (part := responses_file_part(file, provider=provider)) is not None
-        )
+        parts.extend(media)
         item["content"] = parts
+    elif media or message.files or (message.images and isinstance(content, str)):
+        item["content"] = [{"type": "input_text", "text": content or ""}, *media]
+    elif content is not None:
+        item["content"] = content
     return item
 
 
@@ -326,7 +346,7 @@ def _input_items(replay: ResponsesReplay, provider: str) -> list[Any]:
     items: list[Any] = []
     for index, message in enumerate(canonical[replay.sent_from :], start=replay.sent_from):
         if message.role in {"user", "system"}:
-            items.append(_prompt_item(message, provider))
+            items.append(_prompt_item(message, provider, replay.inline_file_ids))
         elif message.role == "tool":
             result = tool_result_view(message)
             if result.call_id:
@@ -559,16 +579,24 @@ def responses_request_kwargs(
 # --- Responses ------------------------------------------------------------------------------------------------
 
 
-def _usage(usage: ResponseUsage) -> MessageMetrics:
-    input_details, output_details = usage.input_tokens_details, usage.output_tokens_details
+type ResponsesEvent = Mapping[str, Any]
+
+
+def _mapping(value: object) -> Mapping[str, Any] | None:
+    return value if isinstance(value, Mapping) else None
+
+
+def _usage(usage: Mapping[str, Any]) -> MessageMetrics:
+    input_details = _mapping(usage.get("input_tokens_details")) or {}
+    output_details = _mapping(usage.get("output_tokens_details")) or {}
     counts = TokenCounts(
-        input_tokens=usage.input_tokens or 0,
-        output_tokens=usage.output_tokens or 0,
+        input_tokens=stream_int(usage.get("input_tokens")) or 0,
+        output_tokens=stream_int(usage.get("output_tokens")) or 0,
         # The total is the one the provider reports.
-        total_tokens=usage.total_tokens or 0,
-        cache_read_tokens=(input_details.cached_tokens or 0) if input_details else 0,
-        cache_write_tokens=(input_details.cache_write_tokens or 0) if input_details else 0,
-        reasoning_tokens=(output_details.reasoning_tokens or 0) if output_details else 0,
+        total_tokens=stream_int(usage.get("total_tokens")) or 0,
+        cache_read_tokens=stream_int(input_details.get("cached_tokens")) or 0,
+        cache_write_tokens=stream_int(input_details.get("cache_write_tokens")) or 0,
+        reasoning_tokens=stream_int(output_details.get("reasoning_tokens")) or 0,
     )
     return MessageMetrics(tokens=counts)
 
@@ -585,44 +613,57 @@ class ResponsesTurnParts:
     usage: MessageMetrics | None = None
     status: str | None = None
     incomplete_reason: str | None = None
+    refused: bool = False
 
 
-def _function_call(item: ResponseFunctionToolCall, arguments: str) -> dict[str, Any]:
+def _function_call(item: Mapping[str, Any], arguments: str) -> dict[str, Any]:
     """Return a function-call output item as the turn's tool call, with the ``call_`` id its result references.
 
     A call to a tool that a hosted search loaded under a namespace keeps its ``namespace``, which its replay must name.
     """
     call: dict[str, Any] = {
-        "id": item.id,
-        "call_id": item.call_id or item.id,
+        "id": item.get("id"),
+        "call_id": item.get("call_id") or item.get("id"),
         "type": "function",
-        "function": {"name": item.name, "arguments": arguments},
+        "function": {"name": item.get("name"), "arguments": arguments},
     }
-    if item.namespace:
-        call["namespace"] = item.namespace
+    if namespace := item.get("namespace"):
+        call["namespace"] = namespace
     return call
 
 
-def responses_stop_reason(status: str | None, incomplete_reason: str | None, *, tool_calls: bool) -> StopReason | None:
+def responses_stop_reason(parts: ResponsesTurnParts) -> StopReason | None:
     """Map a response's terminal status to the normalized stop vocabulary."""
-    if status == "completed":
-        return "tool_use" if tool_calls else "end"
-    if status == "incomplete":
-        if incomplete_reason == "max_output_tokens":
+    if parts.status == "completed":
+        return "tool_use" if parts.tool_calls else "refusal" if parts.refused else "end"
+    if parts.status == "incomplete":
+        if parts.incomplete_reason == "max_output_tokens":
             return "output_limit"
-        return "content_filter" if incomplete_reason == "content_filter" else "incomplete"
-    return None if status is None else "incomplete"
+        return "content_filter" if parts.incomplete_reason == "content_filter" else "incomplete"
+    return None if parts.status is None else "incomplete"
 
 
-def is_heartbeat_event(event: ResponseStreamEvent) -> bool:
+def is_heartbeat_event(event: object) -> bool:
     """Return whether the decoded frame carries neither response activity nor an error."""
-    # The SDK can decode proxy frames that are not members of ResponseStreamEvent, even without a type.
-    kind = getattr(event, "type", None)
+    if not isinstance(event, Mapping):
+        return True
+    kind = event.get("type")
     return (
         not isinstance(kind, str)
         or kind == "response.keepalive"
         or (kind != "error" and not kind.startswith("response."))
     )
+
+
+def _replay_item(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep SDK replay serialization, which omits model nulls but preserves nulls in opaque JSON schemas."""
+    from openai._models import BaseModel, construct_type  # noqa: PLC0415 - keep the SDK out of module import time
+    from openai.types.responses import ResponseOutputItem  # noqa: PLC0415
+
+    item = construct_type(type_=ResponseOutputItem, value=raw)
+    if isinstance(item, BaseModel):
+        return item.model_dump(mode="json", exclude_none=True)
+    return dict(item) if isinstance(item, Mapping) else dict(raw)
 
 
 @dataclass(slots=True)
@@ -649,77 +690,91 @@ class ResponsesStream:
     ended: bool = False
     _content: list[str] = field(default_factory=list)
     _reasoning: list[str] = field(default_factory=list)
-    _pending_calls: dict[int, tuple[ResponseFunctionToolCall, list[str]]] = field(default_factory=dict)
+    _pending_calls: dict[int, tuple[Mapping[str, Any], list[str]]] = field(default_factory=dict)
     _completed_calls: dict[int, dict[str, Any]] = field(default_factory=dict)
     _items: dict[int, dict[str, Any]] = field(default_factory=dict)
     _reasoning_started_at: float | None = None
-    _summary_part: tuple[str, int] | None = None
+    _summary_part: tuple[str | None, int | None] | None = None
 
-    def _failure(self, event: Any) -> ProviderError:  # noqa: ANN401 - SDK error event
-        flat = event.type == "error"
-        failure = event if flat else event.response.error
-        extra = getattr(failure, "model_extra", None)
+    def _failure(self, event: ResponsesEvent) -> ProviderError:
+        flat = event.get("type") == "error"
+        response = _mapping(event.get("response")) or {}
+        failure = event if flat else _mapping(response.get("error")) or {}
         type_field = "error_type" if flat else "type"  # A flat event's `type` is its discriminant.
-        raw_type = getattr(failure, type_field, None)
-        if not isinstance(raw_type, str):
-            raw_type = (extra or {}).get(type_field)
+        raw_type = failure.get(type_field)
         error_type = raw_type if isinstance(raw_type, str) and raw_type != "error" else None
         normalized = classify_provider_error(
-            getattr(failure, "message", None) or "OpenAI Responses stream failed",
+            failure.get("message") or "OpenAI Responses stream failed",
             provider=self.provider,
-            code=getattr(failure, "code", None),
+            code=failure.get("code"),
             error_type=error_type,
-            retry_after_seconds=body_retry_after(extra),
+            retry_after_seconds=body_retry_after(failure),
         )
+        if isinstance(normalized, ModelSafeguardRefusal) and isinstance(usage := response.get("usage"), Mapping):
+            normalized.usage = _usage(usage)
         normalized.rejected_media = rejected_download_media(normalized, self.sent_messages, error_type=error_type)
         return normalized
 
-    def add(self, event: ResponseStreamEvent) -> list[StreamEvent]:
+    def add(self, event: ResponsesEvent) -> list[StreamEvent]:
         """Fold one event and return the deltas it carried; failure events raise."""
-        current = cast("Any", event)
-        if event.type in {"error", "response.failed"}:
-            raise self._failure(event)
-        events: list[StreamEvent] = []
-        if event.type == "response.output_item.added" and current.item.type not in _MODEL_ITEM_TYPES:
-            events.append(hosted_tool_started(current.item.type))
-        if event.type == "response.output_text.delta":
-            self._content.append(current.delta)
-            events.append(TextDelta(current.delta))
-        elif event.type == "response.output_item.added" and current.item.type == "reasoning":
+        match event.get("type") if isinstance(event, Mapping) else None:
+            case "error" | "response.failed":
+                raise self._failure(event)
+            case "response.refusal.delta":
+                self.parts.refused = True
+            case "response.content_part.added" | "response.content_part.done":
+                self.parts.refused |= (_mapping(event.get("part")) or {}).get("type") == "refusal"
+            case "response.output_item.added" | "response.output_item.done" as kind:
+                return self._output_item(event, done=kind == "response.output_item.done")
+            case "response.output_text.delta" if isinstance(delta := event.get("delta"), str):
+                self._content.append(delta)
+                return [TextDelta(delta)]
+            case "response.reasoning_summary_text.delta" if isinstance(delta := event.get("delta"), str):
+                # Each summary part opens with its own bold title, so a new part starts a new paragraph.
+                part = (event.get("item_id"), event.get("summary_index"))
+                text = delta if part == self._summary_part or not self._reasoning else f"\n\n{delta}"
+                self._summary_part = part
+                self._reasoning.append(text)
+                return [ReasoningDelta(text, started_at=self._reasoning_started_at)]
+            case "response.function_call_arguments.delta":
+                return self._call_delta(event)
+            case str(kind) if kind in _ENDED_EVENT_TYPES and isinstance(response := event.get("response"), Mapping):
+                # The ended response can include calls whose individual done events never arrived.
+                events = self._ready_calls(sorted(self._pending_calls))
+                self._end(response)
+                return events
+        return []
+
+    def _output_item(self, event: ResponsesEvent, *, done: bool) -> list[StreamEvent]:
+        """Track an output item as it starts, or buffer the raw item at completion for possible replay."""
+        if not isinstance(item := event.get("item"), Mapping):
+            return []
+        kind, index = item.get("type"), stream_int(event.get("output_index"))
+        if done:
+            if index is None:
+                return []
+            self._items[index] = dict(item)
+            return self._ready_calls((index,)) or ([StreamProgress(produced_work=True)] if kind == "reasoning" else [])
+        if kind == "reasoning":
             # Its summary streams seconds after the model began reasoning, so the summary's deltas carry this start.
             self._reasoning_started_at = time.monotonic()
-        elif event.type == "response.reasoning_summary_text.delta":
-            # Each summary part opens with its own bold title, so a new part starts a new paragraph.
-            part = (current.item_id, current.summary_index)
-            text = current.delta if part == self._summary_part or not self._reasoning else f"\n\n{current.delta}"
-            self._summary_part = part
-            self._reasoning.append(text)
-            events.append(ReasoningDelta(text, started_at=self._reasoning_started_at))
-        elif event.type == "response.output_item.added" and event.item.type == "function_call":
-            item = event.item
-            arguments = item.arguments
-            self._pending_calls[event.output_index] = (item, [arguments] if arguments else [])
-            key = (item.id or event.output_index) if arguments else None
-            events.append(StreamProgress(produced_work=True, tool_args=arguments, tool_call_key=key))
-        elif (
-            event.type == "response.function_call_arguments.delta"
-            and event.delta
-            and (pending := self._pending_calls.get(event.output_index))
-        ):
+        elif kind == "function_call" and index is not None:
+            arguments = item.get("arguments")
+            arguments = arguments if isinstance(arguments, str) else ""
+            self._pending_calls[index] = (item, [arguments] if arguments else [])
+            key = (item.get("id") or index) if arguments else None
+            return [StreamProgress(produced_work=True, tool_args=arguments, tool_call_key=key)]
+        elif isinstance(kind, str) and kind not in _MODEL_ITEM_TYPES:
+            return [hosted_tool_started(kind)]
+        return []
+
+    def _call_delta(self, event: ResponsesEvent) -> list[StreamEvent]:
+        delta, index = event.get("delta"), stream_int(event.get("output_index"))
+        if isinstance(delta, str) and delta and index is not None and (pending := self._pending_calls.get(index)):
             item, fragments = pending
-            fragments.append(event.delta)
-            events.append(
-                StreamProgress(produced_work=True, tool_args=event.delta, tool_call_key=item.id or event.output_index),
-            )
-        elif event.type == "response.output_item.done":
-            ready = self._ready_calls((event.output_index,))
-            events.extend(ready or ([StreamProgress(produced_work=True)] if event.item.type == "reasoning" else []))
-            self._items[event.output_index] = event.item.model_dump(mode="json", exclude_none=True)
-        elif event.type in _ENDED_EVENT_TYPES:
-            # The ended response can include calls whose individual done events never arrived.
-            events.extend(self._ready_calls(sorted(self._pending_calls)))
-            self._end(current.response)
-        return events
+            fragments.append(delta)
+            return [StreamProgress(produced_work=True, tool_args=delta, tool_call_key=item.get("id") or index)]
+        return []
 
     def _ready_calls(self, indexes: Sequence[int]) -> list[StreamEvent]:
         """Finish any pending function calls at these output indexes."""
@@ -732,7 +787,7 @@ class ResponsesStream:
                 ready.append(ToolCallReady(call))
         return ready
 
-    def _end(self, response: Response) -> None:
+    def _end(self, response: Mapping[str, Any]) -> None:
         """Record what the ended response says about its turn.
 
         A completed and an incomplete response both end the turn, and ``responses_stop_reason`` reads its stop from the
@@ -743,12 +798,12 @@ class ResponsesStream:
         """
         self.ended = True
         parts = self.parts
-        parts.status = response.status
-        parts.incomplete_reason = None if response.incomplete_details is None else response.incomplete_details.reason
-        if response.usage is not None:
-            parts.usage = _usage(response.usage)
-        if response.id:
-            parts.provider_data["response_id"] = response.id
+        parts.status = response.get("status")
+        parts.incomplete_reason = (_mapping(response.get("incomplete_details")) or {}).get("reason")
+        if isinstance(usage := response.get("usage"), Mapping):
+            parts.usage = _usage(usage)
+        if response_id := response.get("id"):
+            parts.provider_data["response_id"] = response_id
         parts.provider_data[_STORED_KEY] = self.store is not False
         if self.encrypted_owner is not None:
             parts.provider_data[_ENCRYPTED_OWNER_KEY] = self.encrypted_owner
@@ -756,16 +811,29 @@ class ResponsesStream:
             parts.provider_data[_CONVERSATION_DIGEST_KEY] = self.conversation_digest
         if self.encrypted_replay_reset is not None:
             parts.meta = replace(parts.meta, encrypted_replay_reset=self.encrypted_replay_reset)
-        items = [item.model_dump(mode="json", exclude_none=True) for item in response.output] or [
-            self._items[index] for index in sorted(self._items)
-        ]
+        final_output = response.get("output")
+        selected = (
+            [item for item in final_output if isinstance(item, Mapping)] if isinstance(final_output, list) else []
+        )
+        items = [_replay_item(item) for item in selected or [self._items[index] for index in sorted(self._items)]]
         # A checkpoint is native-compaction state, which only a completed response records.
         output = [item for item in items if item.get("type") != "compaction"]
-        if response.status != "completed":
+        if parts.status != "completed":
             # An incomplete response's reasoning may lack the item that must follow it, so the turn replays rebuilt
             # from its text and calls, after the searches it ran.
             parts.provider_data[RESPONSE_OUTPUT_KEY] = [item for item in output if item.get("type") != "reasoning"]
             return
+        message_parts = [
+            part
+            for item in output
+            if item.get("type") == "message" and isinstance(content := item.get("content"), list)
+            for part in content
+            if isinstance(part, Mapping)
+        ]
+        parts.refused = (parts.refused or any(part.get("type") == "refusal" for part in message_parts)) and not (
+            any(part.get("type") == "output_text" and (part.get("text") or "").strip() for part in message_parts)
+            or any(item.get("type") == "function_call" for item in output)
+        )
         parts.meta = replace(
             parts.meta,
             portable_replay=self.portable_replay,
@@ -782,15 +850,21 @@ class ResponsesStream:
         self.parts.content = "".join(self._content) or None
         self.parts.reasoning = "".join(self._reasoning) or None
         self.parts.tool_calls = [self._completed_calls[index] for index in sorted(self._completed_calls)]
+        self.parts.refused &= not ((self.parts.content or "").strip() or self.parts.tool_calls)
         return self.parts
 
 
-def usage_report(event: ResponseStreamEvent) -> UsageReported | None:
+def usage_report(event: object) -> UsageReported | None:
     """Return the usage a response's terminal event reports, as a partial report to publish when it arrives.
 
     The finished turn's final report replaces it; a stream cut off after it, such as a reply cancelled or stalled
     before the stream ends, or a failed response, still settles what the provider billed.
     """
-    if event.type not in _TERMINAL_EVENT_TYPES or not (usage := cast("Any", event).response.usage):
+    if (
+        not isinstance(event, Mapping)
+        or not isinstance(kind := event.get("type"), str)
+        or kind not in _TERMINAL_EVENT_TYPES
+    ):
         return None
-    return UsageReported(_usage(usage), final=False)
+    usage = (_mapping(event.get("response")) or {}).get("usage")
+    return UsageReported(_usage(usage), final=False) if isinstance(usage, Mapping) else None

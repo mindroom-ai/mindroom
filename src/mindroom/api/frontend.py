@@ -1,4 +1,5 @@
-# ruff: noqa: D100
+"""Serve the bundled dashboard and Connections pages and their static assets."""
+
 from __future__ import annotations
 
 from pathlib import Path, PurePosixPath

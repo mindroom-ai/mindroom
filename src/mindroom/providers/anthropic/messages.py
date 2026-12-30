@@ -33,7 +33,6 @@ from anthropic.types.beta import (
     BetaTextDelta,
     BetaThinkingDelta,
     BetaToolUseBlock,
-    BetaUsage,
 )
 
 from mindroom.constants import PROVIDER_ENV_KEYS
@@ -57,7 +56,11 @@ from mindroom.llm.provider import (
 from mindroom.llm.request_context import apply_request_headers
 from mindroom.llm.request_identity import v2_digest, wire_context_key
 from mindroom.logging_config import get_logger
-from mindroom.model_defaults import ANTHROPIC_BASE_URL_DEFAULT
+from mindroom.model_defaults import (
+    ANTHROPIC_BASE_URL_DEFAULT,
+    ANTHROPIC_OPENROUTER_BASE_URL,
+    ANTHROPIC_SYSTEM_UPDATE_MODELS,
+)
 from mindroom.native_compaction import native_compaction_route
 from mindroom.providers.anthropic.native_compaction import (
     COMPACTION_BETA,
@@ -89,6 +92,7 @@ from mindroom.providers.anthropic.wire import (
     claude_body_parts,
     format_claude_messages,
     format_claude_tools,
+    parse_claude_iteration_tokens,
     parse_claude_usage,
     stop_reason_of,
     supports_forced_tool_use,
@@ -104,8 +108,7 @@ from mindroom.providers.assistant_turn import (
     stamp_finished_turn,
     turn_end,
 )
-from mindroom.providers.cache_ladder import contains_cache_marker
-from mindroom.providers.claude_wire_blocks import SERVER_TOOL_USE_BLOCK_TYPE, as_dict
+from mindroom.providers.claude_wire_blocks import SERVER_TOOL_USE_BLOCK_TYPE, TOOL_SEARCH_RESULT_BLOCK_TYPE, as_dict
 from mindroom.providers.credentials import model_api_key
 from mindroom.providers.errors import (
     classify_provider_error,
@@ -141,6 +144,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import MediaKind, NativeHistoryRoute, StructuredOutput, TokenCounter
+    from mindroom.llm.usage import MessageMetrics
     from mindroom.token_counting.requests import RequestParts
 
     type _AsyncClaudeClient = AsyncAnthropic | AsyncAnthropicVertex | AsyncAnthropicBedrockMantle
@@ -358,7 +362,13 @@ class ClaudeProvider:
                 async for event in events:
                     if event.type in _USAGE_EVENT_TYPES:
                         # The SDK has already added the event's usage to its accumulated message.
-                        yield UsageReported(parse_claude_usage(events.current_message_snapshot.usage), final=False)
+                        snapshot = events.current_message_snapshot
+                        metrics = self._response_metrics(snapshot)
+                        yield UsageReported(
+                            metrics,
+                            final=False,
+                            request_tokens=parse_claude_iteration_tokens(snapshot.usage, metrics.tokens),
+                        )
                     elif isinstance(event, (ParsedMessageStopEvent, ParsedBetaMessageStopEvent)):
                         for ending in self._finished_turn(event.message, request, body, timer, cache_routing=routing):
                             yield ending
@@ -382,6 +392,14 @@ class ClaudeProvider:
         actual = self._cache_route_key(injected, betas)
         return kwargs, cache_route_stamp(self.cache_route_key, actual, warm_only=warm_cache_only)
 
+    def _response_metrics(self, response: AnthropicMessage | BetaMessage) -> MessageMetrics:
+        """Read usage from the same response snapshot that supplies evidence of a completed search."""
+        # OpenRouter Messages can combine the sampling passes around a server search in its top-level usage.
+        search = self.identity.endpoint == ANTHROPIC_OPENROUTER_BASE_URL and any(
+            block.type == TOOL_SEARCH_RESULT_BLOCK_TYPE for block in response.content
+        )
+        return parse_claude_usage(response.usage, require_message_iteration=search)
+
     def _finished_turn(
         self,
         response: AnthropicMessage | BetaMessage,
@@ -394,20 +412,20 @@ class ClaudeProvider:
         """Return the events that end a finished response, its message stamped with provenance and timings."""
         message = assistant_message_from_response(
             response,
+            metrics=self._response_metrics(response),
             record_context_management=self.settings.context_management is not None,
         )
         # Thinking and earlier compaction iterations count toward usage, but may not have streamed.
         timer.decode_unreliable |= any(block.type in {"thinking", "redacted_thinking"} for block in response.content)
-        if isinstance(response.usage, BetaUsage) and len(response.usage.iterations or ()) > 1:
-            timer.decode_unreliable = True
+        request_tokens = parse_claude_iteration_tokens(response.usage, message.metrics.tokens)
+        timer.decode_unreliable |= len(request_tokens) > 1
         stamp_finished_turn(message, self.identity, timer)
         if cache_routing is not None:
             message.meta = replace(message.meta, cache_routing=cache_routing)
         record_native_checkpoint_on(
             message,
-            request.native_compaction,
+            request,
             checkpoint_prefix=body.checkpoint_prefix,
-            on_demand=request.compact_on_demand,
         )
         raw_stop_reason = response.stop_reason
         stop_reason = stop_reason_of(raw_stop_reason)
@@ -435,6 +453,7 @@ class ClaudeProvider:
             message,
             stop_reason,
             raw_stop_reason=raw_stop_reason if stop_reason in ABNORMAL_STOP_REASONS else None,
+            request_tokens=request_tokens,
         )
 
     def _output_format(self, schema: type[BaseModel] | None) -> dict[str, Any] | None:
@@ -650,20 +669,11 @@ class ClaudeProvider:
             append_trailing_user_message=trailing_user,
             earlier_thinking=earlier_thinking,
             provider=self.identity.provider,
+            cache_anchor_id=request.cache_anchor_id,
         )
         body: dict[str, Any] = {"model": self.identity.id, "messages": conversation.messages, **params}
         if tools:
             body["tools"] = tools
-        effective_ttl = settings.effective_cache_ttl()
-        cache_system_prompt = settings.cache_system_prompt and overrides.prompt_cache
-        # Keep the configured ladder with authored breakpoints, so a new 5m marker cannot precede a 1h marker.
-        if (
-            cache_system_prompt
-            and overrides.prompt_cache_ttl is not None
-            and not contains_cache_marker(settings.request_params)
-            and not contains_cache_marker(conversation.messages)
-        ):
-            effective_ttl = overrides.prompt_cache_ttl
         body = prepare_request_body(
             body,
             system=conversation.system,
@@ -671,9 +681,11 @@ class ClaudeProvider:
             endpoint=self.identity.endpoint,
             deferred_tool_names=request.deferred_tools.names,
             tool_choice=request.tool_choice,
-            extended_cache_time=effective_ttl == "1h",
-            cache_system_prompt=cache_system_prompt,
+            extended_cache_time=settings.effective_cache_ttl() == "1h",
+            cache_system_prompt=settings.cache_system_prompt and overrides.prompt_cache,
             automatic_breakpoint=settings.effective_cache_control() is not None,
+            prompt_cache_ttl=overrides.prompt_cache_ttl,
+            anchor_turn=conversation.cache_anchor_turn,
         )
         if overrides.plain_text:
             _drop_output_format(body)
@@ -1180,12 +1192,18 @@ def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> Cl
     if capabilities.provider_default_sampling:
         _warn_dropped_sampling(route, sent_model_id, settings)
     provider = ClaudeProvider(identity=identity, capabilities=capabilities, route=route, settings=settings)
-    if not checks_thinking_prefix(sent_model_id, route):
-        return provider
-    return replace(
-        provider,
-        capabilities=replace(provider.capabilities, strict_thinking_prefix=provider._has_strict_thinking_prefix),
-    )
+    if checks_thinking_prefix(sent_model_id, route):
+        capabilities = replace(capabilities, strict_thinking_prefix=provider._has_strict_thinking_prefix)
+    if (
+        route == "anthropic"
+        and endpoint == ANTHROPIC_BASE_URL_DEFAULT
+        and sent_model_id in ANTHROPIC_SYSTEM_UPDATE_MODELS
+        and settings.cache_system_prompt
+        and settings.effective_cache_ttl() == "1h"
+        and not settings.has_body_overrides(("system", "messages", "cache_control"))
+    ):
+        capabilities = replace(capabilities, system_updates=lambda request: request.overrides.prompt_cache)
+    return replace(provider, capabilities=capabilities)
 
 
 def _warn_unrecognized_claude(route: ClaudeRouteKind, model_id: str) -> None:

@@ -7,11 +7,11 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
-from mindroom.constants import SUPPRESS_PUSH_KEY, THREAD_SUMMARY_CONTENT_KEY
 from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import send_message_result
 from mindroom.matrix.message_builder import build_message_content
+from mindroom.matrix_content_keys import SUPPRESS_PUSH_KEY, THREAD_SUMMARY_CONTENT_KEY
 from mindroom.thread_summary import schedule
 from mindroom.thread_summary.state import (
     THREAD_SUMMARY_MAX_LENGTH,
@@ -342,7 +342,7 @@ async def set_manual_thread_summary(
         try:
             thread_history = await load_complete_thread_history(conversation_reader, room_id, thread_id)
         except TruncatedThreadHistoryError as exc:
-            msg = "Thread history is longer than one page, so its message count cannot be established."
+            msg = "Complete thread history is unavailable, so its message count cannot be established."
             raise ThreadSummaryWriteError(msg) from exc
         except Exception as exc:
             msg = "Failed to fetch thread history for the target thread."

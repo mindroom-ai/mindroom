@@ -184,5 +184,5 @@ JSON output shows the expected and observed fingerprints.
 The endpoint reports only the latest reload, with status `pending`, `applied`, `failed`, `restart_required`, or `unavailable` (HTTP 503, until MindRoom is ready).
 
 The runtime reports `applied` once the reload finished, including changes that need no agent restart, but this does not prove that every bot or external service is healthy.
-A change to the [event journal](storage.md#event-journal) database reports `restart_required`.
+Changes to the [event journal](storage.md#event-journal) or effective [session or workflow database settings](storage.md#postgresql-for-sessions-and-workflows) report `restart_required`.
 If the YAML fails to parse, the failure has no fingerprint, so a wait for a specific fingerprint reports pending until it expires.

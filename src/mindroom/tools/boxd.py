@@ -25,7 +25,12 @@ from mindroom.tool_system.declarations import (
 from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tool_system.worker_routing import normal_worker_key, worker_key_agent_name
 from mindroom.tools._boxd_io import CommandResult, read_stream_chunks
-from mindroom.tools.native_helpers import require_non_blank_text, status_error_json, validate_action_params
+from mindroom.tools.native_helpers import (
+    NativeStatusError,
+    require_non_blank_text,
+    status_error_json,
+    validate_action_params,
+)
 from mindroom.tools.string_mapping import parse_string_mapping
 
 if TYPE_CHECKING:
@@ -84,6 +89,7 @@ def _optional_text(value: str | None) -> str | None:
 class _BoxdTools(Toolkit):
     """Execute code, shell commands, and file operations on a boxd cloud machine."""
 
+    audit_failure_type = NativeStatusError
     requires_connect = True
 
     def __init__(

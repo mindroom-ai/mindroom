@@ -10,7 +10,7 @@ models:
       reasoning_effort: low
   astra:
     provider: openrouter
-    id: openai/gpt-6.2-astra
+    id: openai/gpt-6.3-astra
     context_window: 1050000
   sol:
     provider: openrouter
@@ -26,19 +26,19 @@ models:
     context_window: 1000000
   opus:
     provider: openrouter
-    id: anthropic/claude-opus-5.5
+    id: anthropic/claude-opus-5.6
     context_window: 1000000
   sonnet:
     provider: openrouter
-    id: anthropic/claude-sonnet-5.5
+    id: anthropic/claude-sonnet-5.6
     context_window: 1000000
   haiku:
     provider: openrouter
     id: anthropic/claude-haiku-5.5
     context_window: 1000000
-  gemini_hydrogen:
+  gemini_helium:
     provider: openrouter
-    id: google/gemini-4-hydrogen
+    id: google/gemini-helium
     context_window: 1048576
   deepseek:
     provider: openrouter
@@ -46,7 +46,7 @@ models:
     context_window: 1048576
   glm:
     provider: openrouter
-    id: z-ai/glm-5.3
+    id: z-ai/glm-5.4
     context_window: 1048576
   kimi:
     provider: openrouter
@@ -115,6 +115,8 @@ tool_approval:
     action: require_approval
   - match: matrix_user_write
     action: require_approval
+  - match: matrix_api_write
+    action: require_approval
   - match: publish_report
     action: require_approval
 defaults:
@@ -170,17 +172,30 @@ personal_agents:
         defer: true
       - name: browser
         defer: true
+      - name: desktop
+        defer: true
       - name: matrix_room
+        defer: true
+      - name: matrix_voice_message
+        defer: true
+        overrides:
+          model: hexgrad/kokoro-82m
+          voice: af_heart
+      - name: matrix_api
         defer: true
       - name: thread_model
         defer: true
       - name: thread_tags
+        defer: true
+      - name: thread_links
         defer: true
       - name: thread_summary
         defer: true
       - name: thread_resolution
         defer: true
       - name: thread_snooze
+        defer: true
+      - name: personal_status
         defer: true
       - name: compact_context
         defer: true
@@ -193,6 +208,8 @@ personal_agents:
         overrides:
           enable_show_canvas: true
       - name: usage_stats
+        defer: true
+      - name: code_mode
         defer: true
       - name: report_publishing
         defer: true

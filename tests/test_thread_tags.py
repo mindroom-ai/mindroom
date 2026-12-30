@@ -16,7 +16,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from structlog.testing import capture_logs
 
-from mindroom.constants import ROOM_THREAD_MODE_EVENT_TYPE, TURN_RESTRICTIONS_KEY
+from mindroom.constants import TURN_RESTRICTIONS_KEY
 from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.room_thread_pages import RoomThreadsPageError
 from mindroom.matrix.room_thread_reads import (
@@ -24,6 +24,7 @@ from mindroom.matrix.room_thread_reads import (
     enumerate_room_thread_root_ids,
     get_room_threads_listing,
 )
+from mindroom.matrix_content_keys import ROOM_THREAD_MODE_EVENT_TYPE
 from mindroom.thread_tags import (
     COERCED_TAG_MAX_LENGTH,
     THREAD_TAGS_EVENT_TYPE,
@@ -43,6 +44,7 @@ from mindroom.thread_tags import (
     set_thread_tags_if_empty,
     snooze_until,
 )
+from mindroom.turn_restrictions import draft_reopen_tombstone
 from tests.trigger_store_helpers import refuse_resolved_tag_write
 
 if TYPE_CHECKING:
@@ -1319,6 +1321,35 @@ async def test_get_thread_tags_parses_valid_state() -> None:
 
 
 @pytest.mark.asyncio
+async def test_get_thread_tags_hydrates_only_the_selected_decoded_root() -> None:
+    """Single-root reads preserve aliases and removals without validating unrelated payloads."""
+    client = AsyncMock()
+    other = _thread_tag_state_event("$other", "review")
+    alias = r' [" \u0024root ", "review"] '
+    draft = _thread_tag_state_event("$root", "resolved", content=draft_reopen_tombstone())
+    client.room_get_state.return_value = _thread_tags_room_state_response(
+        other,
+        {**_thread_tag_state_event("$root", "review"), "state_key": alias, "origin_server_ts": 42},
+        {**_thread_tag_state_event("$root", "blocked", content={}), "state_key": '[" $root ", "blocked"]'},
+        {**draft, "state_key": '["$root", "resolved"]'},
+        _thread_tag_state_event("$root", "blocked"),
+        _thread_tag_state_event("$root", "resolved"),
+    )
+
+    with patch.object(ThreadTagRecord, "model_validate", wraps=ThreadTagRecord.model_validate) as hydrate:
+        selected = await get_thread_tags(client, "!room:localhost", " $root ")
+    assert selected is not None
+    assert list(selected.tags) == ["review"]
+    assert selected.event_timestamps["review"] == 42
+    assert all(call.args[0] is not other["content"] for call in hydrate.call_args_list)
+
+    room_wide = await list_tagged_threads(client, "!room:localhost")
+    assert list(room_wide.tag_state) == ["$other", "$root"]
+    assert room_wide.tag_state["$root"] == selected
+    assert list(room_wide.tag_state["$other"].tags) == ["review"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "response",
     [
@@ -1573,11 +1604,14 @@ async def test_list_unresolved_standalone_alerts_uses_room_state_once(mode: str)
     """Thread-mode rooms synthesize alerts; room-mode rooms keep native roots and explicit tags only."""
     client = AsyncMock(access_token="test-token")  # noqa: S106
     room_id = "!room:localhost"
-    client.room_get_state.return_value = _thread_tags_room_state_response(
+    full_state = _thread_tags_room_state_response(
         {"type": ROOM_THREAD_MODE_EVENT_TYPE, "state_key": "", "content": {"mode": mode}},
         _thread_tag_state_event("$resolved", "resolved"),
         _thread_tag_state_event("$tagged", "blocked"),
     )
+
+    async def select(_client: nio.AsyncClient, room_id: str, event_types: tuple[str, ...]) -> nio.RoomGetStateResponse:
+        return nio.RoomGetStateResponse([event for event in full_state.events if event["type"] in event_types], room_id)
 
     def root(event_id: str, ts: int) -> dict[str, object]:
         return {
@@ -1598,12 +1632,15 @@ async def test_list_unresolved_standalone_alerts_uses_room_state_once(mode: str)
         return response_class.from_dict(wire, *response_data)
 
     client._send.side_effect = send
-    listing = await list_tagged_threads(client, room_id, include_untagged=True, exclude_tag="resolved")
+    read = AsyncMock(side_effect=select)
+    with patch.object(type(client), "room_get_filtered_state", read, create=True):
+        listing = await list_tagged_threads(client, room_id, include_untagged=True, exclude_tag="resolved")
 
     assert list(listing.tag_state) == (["$standalone"] if mode == "thread" else []) + ["$native", "$tagged"]
     assert not listing.truncated
     assert set(listing.tag_state["$tagged"].tags) == {"blocked"}
-    client.room_get_state.assert_awaited_once_with(room_id)
+    read.assert_awaited_once_with(client, room_id, (THREAD_TAGS_EVENT_TYPE, ROOM_THREAD_MODE_EVENT_TYPE))
+    client.room_get_state.assert_not_awaited()
     client.room_get_state_event.assert_not_awaited()
 
 
@@ -2333,6 +2370,35 @@ async def test_insufficient_power_is_a_permission_error() -> None:
 
     with pytest.raises(ThreadTagsPermissionError):
         await _write_operation(client, "set")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("thresholds", "error"),
+    [
+        ({"events": {THREAD_TAGS_EVENT_TYPE: "100"}}, ThreadTagsPermissionError),
+        ({"state_default": " +100 "}, ThreadTagsPermissionError),
+        ({"state_default": "50.0"}, ThreadTagsError),
+        ({"events": "bad"}, ThreadTagsError),
+        ({"events": {THREAD_TAGS_EVENT_TYPE: None}, "state_default": 50}, ThreadTagsError),
+    ],
+)
+async def test_thread_tags_write_rejects_high_legacy_or_malformed_thresholds(
+    thresholds: dict[str, object],
+    error: type[ThreadTagsError],
+) -> None:
+    """Honor legacy state thresholds and refuse to write when the threshold is unknown."""
+    actor = "@actor:localhost"
+    room_id = "!room:localhost"
+    client = _tag_writer_client(actor, {})
+    client.room_get_state_event.side_effect = [
+        nio.RoomGetStateEventResponse({"users": {actor: 50}, **thresholds}, "m.room.power_levels", "", room_id),
+        nio.RoomGetStateEventResponse({"room_version": "9"}, "m.room.create", "", room_id),
+    ]
+    with pytest.raises(error, match="Matrix power level") as exc_info:
+        await set_thread_tag(client, room_id, "$thread-root:localhost", "resolved", set_by=actor)
+    assert exc_info.type is error
+    client.room_put_state.assert_not_awaited()
 
 
 @pytest.mark.asyncio

@@ -10,11 +10,11 @@ from weakref import WeakValueDictionary
 import nio
 
 from mindroom.authorization import configured_responder_entities_for_room, get_available_responders_in_room
-from mindroom.constants import ROOM_THREAD_MODE_EVENT_TYPE
 from mindroom.entity_resolution import prepared_entity_names_by_user_id
 from mindroom.logging_config import get_logger
 from mindroom.matrix.room_membership import ensure_room_membership_synced
 from mindroom.matrix.state_failures import StateFailure, state_failure
+from mindroom.matrix_content_keys import ROOM_THREAD_MODE_EVENT_TYPE
 from mindroom.room_settings import THREAD_MODE, refresh_room_setting, resolve_room_setting
 
 if TYPE_CHECKING:

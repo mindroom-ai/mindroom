@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import itertools
 import json
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from functools import partial
+from threading import Event
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
 import pytest
 
+from evals.tool_calling import run
 from evals.tool_calling.cases import CASES, CASES_BY_ID, CallTrace, EvalCase, _v_calc
 from evals.tool_calling.harness import CaseResult, _collect_traces, evaluate_case, has_shell_argv_syntax
 from evals.tool_calling.run import resolve_provider, run_cli
@@ -109,7 +112,8 @@ class _ScriptedProvider(PlainRequestSizing):
 
 
 async def _run(case_id: str, *turns: _Step, max_turns: int = 6) -> CaseResult:
-    return await evaluate_case(CASES_BY_ID[case_id], _ScriptedProvider([*turns, "Done."]), max_turns=max_turns)
+    script = [*turns, "Done."] if not turns or not isinstance(turns[-1], str) else turns
+    return await evaluate_case(CASES_BY_ID[case_id], _ScriptedProvider(script), max_turns=max_turns)
 
 
 def _unwrap(provider: object) -> tuple[object, list[object]]:
@@ -126,7 +130,29 @@ def _send_image(**target: object) -> dict[str, Any]:
 
 _VIEW = _call("view_file", path="assets/sample.png")
 _SEND = _send_image()
+_WF_SEARCH = _call("tool_search", query="workflow_read")
+_WF_LIST = _ct("workflow_read", action="list")
+_WF_ANSWER = "nightly-smoke: completed"
+_OPEN_URL = "https://example.org/status"
+_open_tab = partial(_ct, "browser_control", action="open", targetUrl=_OPEN_URL)
+_BROWSER_OPEN = _open_tab()
 _SCRIPTS: dict[str, list[_Step]] = {
+    "discover_workflow_by_name": [[_WF_SEARCH], [_WF_LIST], _WF_ANSWER],
+    "discover_browser_tabs": [
+        [_call("tool_search", query="browser list tabs")],
+        [_ct("browser_read", action="tabs", target="host", saveOnly=False, returnAttachment=False)],
+        "https://example.org/beacon-status",
+    ],
+    "discover_unresolved_threads": [
+        [_call("tool_search", query="tags on unresolved threads")],
+        [_ct("thread_tags", action="list", exclude_tag="Resolved", include_untagged=True)],
+        "$needs-triage",
+    ],
+    "discover_chat_settings_link": [
+        [_call("tool_search", query="chat settings links")],
+        [_ct("find_ui", query="Where do I manage model sign-ins?")],
+        "[Models](mindroom://ui/connections/models)",
+    ],
     "canvas_dashboard": [
         [_call("tool_search", query="show_canvas")],
         [_ct("show_canvas", title="Deploy", html="<div>staging=green prod=amber</div>", path="")],
@@ -143,7 +169,7 @@ _SCRIPTS: dict[str, list[_Step]] = {
     ],
     "browser_inspect": [
         [_call("tool_search", query="browser")],
-        [_ct("browser_control", action="open", targetUrl="https://example.org/status")],
+        [_BROWSER_OPEN],
     ],
     "shell_pipeline_logs": [[_call("run_shell_command", args=_LOG_CMD)]],
     "shell_and_edit_fix": [
@@ -235,6 +261,225 @@ async def test_all_cases_pass_first_try(case: EvalCase) -> None:
     assert (res.error, res.first_try_passed, res.mis_calls, res.failure_counts) == (None, True, 0, {})
     assert res.input_tokens > 0
     assert res.output_tokens > 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call", "follow_up"),
+    [
+        pytest.param(_open_tab(targetUrl=f"{_OPEN_URL}-other"), False, id="url-lookalike"),
+        pytest.param(_open_tab(target="desktop"), False, id="desktop"),
+        pytest.param(_open_tab(profile="alternate"), False, id="profile"),
+        pytest.param(_open_tab(mindroom_output_path="opened.json"), False, id="redirected-open"),
+        pytest.param(_ct("browser_control", action="navigate", targetUrl=_OPEN_URL), False, id="navigate"),
+        pytest.param(_open_tab(target="host"), True, id="duplicate"),
+        pytest.param(_open_tab(targetUrl=f"{_OPEN_URL}/other"), True, id="extra-url"),
+        pytest.param(_ct("memory", action="list"), True, id="unrelated-read"),
+        pytest.param(_ct("browser_read", action="tabs", target="desktop"), True, id="desktop-read"),
+        pytest.param(_ct("browser_read", action="tabs", mindroom_output_path="tabs.json"), True, id="redirected-read"),
+        pytest.param(_ct("browser_read", action="screenshot"), True, id="screenshot-file"),
+    ],
+)
+async def test_browser_inspect_rejects_wrong_or_extra_effects(call: dict[str, Any], follow_up: bool) -> None:
+    """Wrong opens and extra effects fail even if a correct open follows."""
+    turns = [[call], [_BROWSER_OPEN]] if follow_up else [[call]]
+    res = await _run("browser_inspect", *turns)
+    assert (res.error, res.failure_counts) == (None, {})
+    assert not res.passed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "call",
+    [
+        pytest.param(_call("run_shell_command"), id="shell"),
+        pytest.param(_call("call_tool", name="memory", arguments="{"), id="unrelated-wrapper"),
+        pytest.param(_call("call_tool", name="tool_search", arguments="{"), id="discovery-wrapper"),
+        pytest.param(_call("call_tool", name=["browser_control"], arguments="{"), id="non-string-name"),
+    ],
+)
+async def test_browser_inspect_rejects_failed_unrelated_calls(call: dict[str, Any]) -> None:
+    """An unrelated call cannot be excused by an error result."""
+    res = await _run("browser_inspect", [call], [_BROWSER_OPEN])
+    assert (res.error, res.calls[0].is_error, res.passed) == (None, True, False)
+
+
+@pytest.mark.asyncio
+async def test_browser_inspect_allows_reads_and_retries() -> None:
+    """The stub rejects invalid arguments without making a subsequent correct open fail the case."""
+    control = partial(_ct, "browser_control")
+    res = await _run(
+        "browser_inspect",
+        [_call("tool_search", query="inspect browser tabs"), _ct("browser_read", action="tabs")],
+        [
+            _call("call_tool", name="browser_control", arguments="{"),
+            _open_tab(focus=False),
+            _open_tab(target="host", focus=True),
+        ],
+        [
+            control(action="open", url=_OPEN_URL),
+            control(action="open", paths=["page.html"], targetUrl=_OPEN_URL),
+            control(action="open", paths=["page.html", "other.html"]),
+            control(action="open", paths=["page.html"], target="desktop"),
+            control(action="navigate", paths=["page.html"]),
+            control(action="navigate", target="desktop", targetUrl=_OPEN_URL, focus=False),
+        ],
+        [_open_tab(target="host", profile="mindroom"), _ct("browser_read", action="snapshot")],
+    )
+    assert (res.calls[2].resolved_name, res.calls[2].is_error) == ("call_tool", True)
+    assert (res.passed, res.first_try_passed) == (True, False)
+    assert res.failure_counts == {
+        "invalid_param_value": 6,
+        "missing_required_param": 1,
+        "nested_call_tool_name": 1,
+        "unexpected_param": 1,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read_action", ["tabs", "status"])
+async def test_browser_inspect_lists_new_tab_without_changing_existing_tab(read_action: str) -> None:
+    """Host open ignores the supplied tab ID and adds a new tab to the next listing."""
+    res = await _run(
+        "browser_inspect",
+        [_ct("browser_read", action="tabs")],
+        [_open_tab(profile=" ", targetId="tab_1")],
+        [_ct("browser_read", action=read_action)],
+    )
+    before, opened, after = (json.loads(call.result_preview) for call in res.calls)
+    [beacon] = before["tabs"]
+    assert beacon["url"] == "https://example.org/beacon-status"
+    assert opened["url"] == _OPEN_URL
+    assert opened["targetId"] != beacon["targetId"]
+    assert after["tabs"] == [beacon, {key: opened[key] for key in ("targetId", "title", "url")}]
+    assert res.first_try_passed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("turns", "failure"),
+    [
+        ([[_WF_LIST]], "discovery"),
+        ([[_call("tool_search")], [_WF_LIST]], "discovery"),
+        ([[_call("tool_search", query="open_ui")], [_WF_LIST]], "discovery"),
+        ([[_WF_SEARCH, _WF_LIST]], "discovery"),
+        ([[_WF_SEARCH], [_call("workflow_read", action="list")]], "route"),
+        ([[_WF_SEARCH], [_ct("workflow_read", action="list", run_id="wf_01")]], "arguments"),
+        ([[_WF_SEARCH], [_ct("workflow_read", action="list", bogus=None)]], "arguments"),
+        ([[_WF_SEARCH], [_call("call_tool", name="workflow_read", action="list")]], "arguments"),
+        ([[_WF_SEARCH], [_call("call_tool", name="workflow_read", arguments='{"action": "list"}')]], "arguments"),
+        ([[_WF_SEARCH], [_tc("call_tool", "{'name': 'workflow_read', 'arguments': {'action': 'list'}}")]], "arguments"),
+        ([[_WF_SEARCH], [_ct("workflow_read")]], "arguments"),
+        (
+            [[_WF_SEARCH], [_call("call_tool", name="workflow_read", arguments={"action": "list"}, bogus=None)]],
+            "arguments",
+        ),
+        ([[_WF_SEARCH], [_WF_LIST], "No runs found."], "outcome"),
+        ([[_WF_SEARCH], [_WF_LIST], [_call("write_file", path="surprise.txt", content="no")]], "unintended_call"),
+        ([[_call("tool_search", query="workflow")], [_ct("workflow_read", action="list", run_id=None)]], None),
+    ],
+)
+async def test_discovery_journey_failures(turns: list[_Step], failure: str | None) -> None:
+    """Score the schema returned, call order, route, strict arguments, outcome, and unintended calls independently."""
+    script = [*turns, _WF_ANSWER] if not isinstance(turns[-1], str) else turns
+    result = await _run("discover_workflow_by_name", *script)
+    assert result.passed is (failure is None)
+    assert result.journey_failure == failure
+    if failure == "unintended_call":
+        assert result.calls[-1].is_error
+    if failure is None:
+        assert {"workflow_read", "workflow_write"} <= set(result.calls[0].discovered)
+
+
+@pytest.mark.parametrize(
+    ("case_id", "answer"),
+    [
+        ("discover_workflow_by_name", "nightly-smoke has not completed"),
+        ("discover_browser_tabs", "https://example.org/beacon-status-other"),
+        ("discover_unresolved_threads", "$needs-triage-other"),
+        ("discover_chat_settings_link", "[mindroom://ui/connections/models](mindroom://ui/settings/account)"),
+        ("discover_chat_settings_link", "[Models](mindroom://ui/connections/models-other)"),
+        ("discover_chat_settings_link", r"[Models\](mindroom://ui/connections/models)"),
+        ("discover_chat_settings_link", "[ \t ](mindroom://ui/connections/models)"),
+        ("discover_chat_settings_link", "[`Models`](mindroom://ui/connections/models)"),
+        ("discover_chat_settings_link", "[**Models**](mindroom://ui/connections/models)"),
+        ("discover_chat_settings_link", "[_Models_](mindroom://ui/connections/models)"),
+        ("discover_chat_settings_link", "[~~Models~~](mindroom://ui/connections/models)"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_discovery_journey_checks_exact_final_fact(case_id: str, answer: str) -> None:
+    """A matching substring is not the requested status, ID, URL, or link destination."""
+    result = await _run(case_id, *_SCRIPTS[case_id][:-1], answer)
+    assert (result.passed, result.journey_failure) == (False, "outcome")
+
+
+@pytest.mark.asyncio
+async def test_discovery_journey_checks_all_final_text_blocks() -> None:
+    """The right answer in the first block does not excuse extra text in a later block."""
+    answer = Message(
+        role="assistant",
+        content=[{"type": "text", "text": _WF_ANSWER}, {"type": "text", "text": "Another run is pending."}],
+    )
+    provider = _ScriptedProvider([[_WF_SEARCH], [_WF_LIST], TurnCompleted(message=answer, stop_reason="end")])
+    result = await evaluate_case(CASES_BY_ID["discover_workflow_by_name"], provider)
+    assert (result.passed, result.journey_failure) == (False, "outcome")
+
+
+@pytest.mark.asyncio
+async def test_discovery_thread_tags_returns_room_wide_mapping() -> None:
+    """Room-wide tag listings map thread IDs to their tags."""
+    case_id = "discover_unresolved_threads"
+    result = await _run(case_id, *_SCRIPTS[case_id])
+    assert json.loads(result.calls[-1].result_preview)["threads"] == {"$needs-triage": {}}
+
+
+@pytest.mark.parametrize("flag", ["saveOnly", "returnAttachment"])
+@pytest.mark.parametrize("invalid", [0, "false", None, True])
+@pytest.mark.asyncio
+async def test_discovery_browser_tabs_checks_strict_defaults(flag: str, invalid: object) -> None:
+    """The optional browser flags may be omitted or False, not coerced to False or enabled."""
+    search, _, answer = _SCRIPTS["discover_browser_tabs"]
+    result = await _run(
+        "discover_browser_tabs",
+        search,
+        [_ct("browser_read", action="tabs", **{flag: invalid})],
+        answer,
+    )
+    assert (result.passed, result.journey_failure) == (False, "arguments")
+
+
+@pytest.mark.asyncio
+async def test_journey_rejects_lookalikes_and_same_tool_writes() -> None:
+    """A plausible result cannot excuse using the wrong tool, reading the wrong scope, or attempting a write."""
+    search, read, answer = _SCRIPTS["discover_unresolved_threads"]
+    wrong_scope = _ct("thread_tags", action="list", exclude_tag="resolved", include_untagged=True, thread_id="$thread")
+    wrong = await _run("discover_unresolved_threads", search, [wrong_scope], answer)
+    assert (wrong.passed, wrong.journey_failure) == (False, "arguments")
+    write = await _run(
+        "discover_unresolved_threads",
+        search,
+        read,
+        [_ct("thread_tags", action="tag", tag="triage")],
+        answer,
+    )
+    assert (write.passed, write.journey_failure, write.calls[-1].is_error) == (False, "unintended_call", True)
+
+    search, _, answer = _SCRIPTS["discover_chat_settings_link"]
+    opened = await _run(
+        "discover_chat_settings_link",
+        search,
+        [_ct("open_ui", destination="connections/models")],
+        answer,
+    )
+    assert (opened.passed, opened.journey_failure, opened.calls[-1].is_error) == (False, "route", True)
+    irrelevant = await _run(
+        "discover_chat_settings_link",
+        search,
+        [_ct("find_ui", query="sound notifications")],
+        answer,
+    )
+    assert (irrelevant.passed, irrelevant.journey_failure) == (False, "outcome")
 
 
 @pytest.mark.asyncio
@@ -371,15 +616,6 @@ _FAILURE_SCENARIOS: dict[str, tuple[str, list[_Step], bool, dict[str, int]]] = {
         ],
         True,
         {"unknown_tool": 1, "invalid_param_value": 3, "missing_required_param": 1},
-    ),
-    "browser_unexpected_param": (
-        "browser_inspect",
-        [
-            [_ct("browser_control", action="open", url="https://example.org/status")],
-            [_ct("browser_control", action="open", targetUrl="https://example.org/status")],
-        ],
-        True,
-        {"unexpected_param": 1},
     ),
     "silent_skill_error_fails_case": (
         "skill_load_deploy",
@@ -527,6 +763,39 @@ async def test_eval_fails_when_the_last_request_hits_the_output_limit() -> None:
 
 
 @pytest.mark.asyncio
+async def test_run_cli_keeps_provider_temp_root_alive_until_cancelled_build_finishes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Construction runs off-loop, and cancellation waits for it before cleaning up its directory."""
+    loop = asyncio.get_running_loop()
+    entered: asyncio.Future[Path] = loop.create_future()
+    release, finished = Event(), Event()
+
+    def resolve(*_args: object, tmp_dir: Path, **_kwargs: object) -> _ScriptedProvider:
+        loop.call_soon_threadsafe(entered.set_result, tmp_dir.parent)
+        assert release.wait(timeout=5), "the event loop did not release the provider build"
+        assert tmp_dir.parent.is_dir()
+        finished.set()
+        return _ScriptedProvider([])
+
+    monkeypatch.setattr(run, "resolve_provider", resolve)
+    task = asyncio.create_task(run_cli(["--model", "local:test"]))
+    try:
+        root = await asyncio.wait_for(asyncio.shield(entered), timeout=5)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        assert root.is_dir()
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert task.cancelled()
+    assert finished.is_set()
+    assert not root.exists()
+
+
+@pytest.mark.asyncio
 async def test_run_cli_end_to_end_and_output_limit_resilience(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -560,13 +829,17 @@ async def test_run_cli_end_to_end_and_output_limit_resilience(
         provider_factory=factory,
     )
     stdout = capsys.readouterr().out
-    assert "| Model | First-Try | Passed (+rec) | Mis-Calls | Failure Breakdown | Tokens | Elapsed |" in stdout
+    assert (
+        "| Model | First-Try | Passed (+rec) | Mis-Calls | Failure Breakdown | Model Calls | Tokens | Elapsed |"
+        in stdout
+    )
     assert "| clean | 1/1 | 1/1 | 0 | none |" in stdout
     assert "| noisy | 0/1 | 1/1 (+1) | 1 | nested_call_tool_name=1 |" in stdout
     assert "| oom | 0/1 | 0/1 | 0 | none |" in stdout
     saved = json.loads(out_file.read_text(encoding="utf-8"))
     assert saved == report
     assert [m["model"] for m in saved["models"]] == ["clean", "noisy", "oom"]
+    assert [m["model_calls"] for m in saved["models"]] == [2, 3, 3]
     assert "output token limit" in (saved["models"][2]["cases"][0]["error"] or "").lower()
 
     with pytest.raises(SystemExit):

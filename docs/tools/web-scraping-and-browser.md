@@ -26,7 +26,8 @@ Use it to pick a tool, configure it, and understand why a URL was refused.
 | [`browserbase`](#browserbase) | Hosted remote browser sessions for navigation, screenshots, and page reads | `BROWSERBASE_API_KEY` and `BROWSERBASE_PROJECT_ID` |
 | [`browser`](#browser) | Multi-step automation of MindRoom's browser or the user's own signed-in browser | None |
 
-Each credential can be stored as the tool's `api_key` (or `apify_api_token`, `username`, and `password`) through the dashboard or credential store, or supplied as the environment variable shown.
+Use the environment variables shown, or save credentials in the dashboard or credential store for tools that expose credential fields such as `api_key`.
+Spider has no dashboard credential field and requires `SPIDER_API_KEY` in the process environment.
 Keep password fields out of inline YAML.
 `crawl4ai`, `agentql`, `browserbase`, and `browser` need a working Playwright browser runtime.
 For a visible, persistent browser that the user can watch or control in MindRoom Chat, see [Worker Computer](worker-computer.md) and [Agent Chat UI Actions](chat-ui.md).
@@ -199,8 +200,8 @@ agents:
 
 ### [`spider`]
 
-`spider` exposes `spider(action, query=None, url=None, max_results=None, limit=None)` with actions `search`, `scrape`, and `crawl`, returning Markdown.
-Search results do not include full page content.
+`spider` exposes `spider(action, query=None, url=None, max_results=None, limit=None)` with actions `search`, `scrape`, and `crawl`.
+Parse a successful response as JSON text: `scrape` and `crawl` request Markdown within that result by default, while `search` returns result data without full page content.
 It requires `SPIDER_API_KEY` in the process environment, which the `.env` does not set, even though the dashboard lists it as needing no setup, and it has no `api_key` field.
 
 | Option | Type | Default | Notes |
@@ -350,11 +351,16 @@ Call `browser_read(action="help")` or `browser_read(action="actions")` to list t
 | Function | Action | Host | Desktop |
 | --- | --- | --- | --- |
 | `browser_read` | `status`, `profiles`, `tabs`, `snapshot`, `screenshot`, `console`, `help`, `actions` | Yes | Yes |
-| `browser_control` | `start`, `stop`, `open`, `focus`, `close`, `navigate`, `pdf`, `upload`, `dialog`, `act` | Yes | Yes |
+| `browser_control` | `start`, `stop`, `open` | Yes | Yes |
+| `browser_control` | `focus`, `close`, `navigate`, `pdf`, `upload`, `dialog`, `act` | Yes | Requires stable targeting |
 
-On both targets, `snapshot()` returns `ai` or `aria` format with a full element ref list by default (pass `diff=True` for a compact incremental diff against the previous snapshot) that later `act()` and `screenshot()` calls can use, and `tabs()` returns stable `targetId` handles for tab-bound actions (`snapshot`, `screenshot`, `console`, `focus`, `close`, `navigate`, `pdf`, `upload`, `dialog`, `act`).
+The bundled desktop helper supports stable targeting in extension, managed-profile, and CDP modes.
+Older bridges without stable targeting support the read actions and `start`, `stop`, and `open`, but do not accept an explicit `targetId`.
+
+On the host or with stable targeting on the desktop, `snapshot()` returns `ai` or `aria` format with a full element ref list by default (pass `diff=True` for a compact incremental diff against the previous snapshot) that later `act()` and `screenshot()` calls can use, and `tabs()` returns stable `targetId` handles for tab-bound actions (`snapshot`, `screenshot`, `console`, `focus`, `close`, `navigate`, `pdf`, `upload`, `dialog`, `act`).
 If the accessibility snapshot is unavailable, the DOM fallback may omit frames, shadow DOM, and expanded or collapsed states.
 Standalone snapshot responses report this under `warning`; `act()` observations report it under `snapshotWarning`.
+These fields also warn when an iframe could not be read and may be missing from the accessibility snapshot.
 `act()` takes `request.kind` set to `click`, `type`, `press`, `hover`, `drag`, `select`, `fill`, `scroll`, `resize`, `wait`, `evaluate`, `batch`, or `close`.
 `scroll` accepts `direction` (`up`, `down`, `left`, or `right`), optional `pages` (default `1`, up to `10`), and an optional container `ref` (scrolling the nearest scrollable ancestor when needed).
 `batch` runs up to 10 pre-validated steps (`click`, `fill`, `type`, `press`, `select`, `scroll`, `wait`, `hover`) in one tool call and stops on the first error. Host batch failures include partial progress and a recovery snapshot when available.
@@ -386,7 +392,7 @@ Pass `timeoutMs` to expire the arm; a later dialog waits for an explicit answer.
 Form interactions automatically handle controlled inputs, `contenteditable` editors, visually hidden checkboxes and radios, and open `<select>` menus.
 A host-target call that has not finished after 120 seconds fails with an error and the reply continues, but work it already sent to the page, such as a running script or a pending upload, may keep going.
 After such a failure, check the tab with `tabs()`: close it with `close()` if it is marked unresponsive, and otherwise take a new `snapshot()` before acting on it again.
-The desktop target supports stable `targetId` targeting and all `browser_read` and `browser_control` actions across extension, managed-profile, and CDP modes (it does not accept `profile`, `frame`, or `labels`; bridges without stable targeting also reject `timeoutMs`).
+The desktop target does not accept `profile`, `frame`, or `labels`; bridges without stable targeting also reject `timeoutMs`.
 Desktop-target calls always run in the primary process, so routing `browser` to a worker isolates only host-target calls.
 To show the worker browser to the user, see [Agent Chat UI Actions](chat-ui.md#show-the-worker-browser).
 
@@ -446,9 +452,9 @@ Chromium is taken from `BROWSER_EXECUTABLE_PATH`, `chromium`, or `google-chrome-
 | `output_dir` | `text` | `null` | Host-target artifact directory; defaults to `browser/` in the agent's state root, or in the worker workspace when routed to a worker. |
 | `allow_private_networks` | `boolean` | `false` | Allow trusted private and loopback destinations on the host target and in the tool's URL checks for desktop-target `open` and `navigate`. Cloud metadata and link-local addresses stay blocked. The desktop bridge also applies its own network policy (see below). |
 | `default_target` | `select` | `host` | `host` or `desktop`. |
-| `device_user_id` | `text` | `null` | Required for the desktop target: Matrix user the desktop bridge signs in as. |
-| `device_id` | `text` | `null` | Required for the desktop target: device ID printed by `mindroom desktop login`. |
-| `device_ed25519` | `text` | `null` | Required for the desktop target: Ed25519 fingerprint of that device. |
+| `device_user_id` | `text` | `null` | Standalone desktop pin: Matrix user the desktop bridge signs in as. |
+| `device_id` | `text` | `null` | Standalone desktop pin: device ID printed by `mindroom desktop login`. |
+| `device_ed25519` | `text` | `null` | Standalone desktop pin: Ed25519 fingerprint of that device. |
 | `timeout_seconds` | `number` | `90` | Desktop-target timeout, from 1 to 120 seconds. |
 
 The desktop bridge validates URLs passed to `open` and `navigate` in every mode.
@@ -457,6 +463,9 @@ In **Dedicated profile** mode, HTTP and WebSocket connections are subject to the
 See the [desktop bridge security model](desktop.md#security-model) for the limits of these checks.
 
 For loopback-only access on a paired desktop bridge (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`) without allowing other private destinations, set `browser.allow_loopback: true` in the desktop native config (default `false`) or toggle **Allow localhost and loopback sites** in **Settings → This Mac → Browser Control**, then restart the desktop bridge.
+
+Self-service pairing resolves computers from the requester's Desktop roster for this agent; it does not require these three pin fields.
+Configure all three only when using a standalone static pin, for example:
 
 ```yaml
 agents:

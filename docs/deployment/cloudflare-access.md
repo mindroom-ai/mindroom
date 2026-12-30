@@ -7,6 +7,12 @@ icon: simple/cloudflare
 This page puts MindRoom Chat, the Tuwunel homeserver, MatrixRTC calls, and the MindRoom runtime on one host behind [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/access-controls/), reached through a [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/).
 Examples use `chat.example.com` for that host, `admin.example.com` for the dashboard, and the Service names of the [Kubernetes charts](kubernetes.md#charts).
 
+> [!WARNING]
+> Moving the homeserver behind Access does not update its existing push registrations.
+> Before enabling Access, have the homeserver operator remove existing `full` registrations with the public push gateway for iOS (`chat.mindroom.app`) and Android (`com.mindroom_ai.app`), since they can send unencrypted event content.
+> A client without a saved Access policy can still register in `full` again; for app builds you control, configure `event_id_only` or disable push explicitly.
+> See [Push Notifications](../privacy.md#push-notifications) for the data sent to the gateway.
+
 ## Tunnel
 
 `cloudflared` uses the first ingress rule that matches, so order the rules for `chat.example.com` like this:

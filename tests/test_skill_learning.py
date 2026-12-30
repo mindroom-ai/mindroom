@@ -30,12 +30,7 @@ from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.config.runtime import validate_config_with_runtime
-from mindroom.constants import (
-    AUTOMATION_ORIGIN_RUN_METADATA_KEY,
-    HOOK_SOURCE_RUN_METADATA_KEY,
-    TURN_INTENT_RUN_METADATA_KEY,
-    resolve_runtime_paths,
-)
+from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.skill_manage import SkillManageTools
 from mindroom.entity_resolution import entity_identity_registry, persist_offline_entity_accounts
 from mindroom.history.interrupted_replay import InterruptedReplaySnapshot, _build_interrupted_replay_run
@@ -63,6 +58,11 @@ from mindroom.providers.tool_policy import disables_tools
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.requester_identity import is_human_requester_id
 from mindroom.response_sources import ResponseSources
+from mindroom.run_metadata_keys import (
+    AUTOMATION_ORIGIN_RUN_METADATA_KEY,
+    HOOK_SOURCE_RUN_METADATA_KEY,
+    TURN_INTENT_RUN_METADATA_KEY,
+)
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage import summary_rows
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -3463,6 +3463,67 @@ async def test_shutdown_fences_and_drains_compaction_preparation(
         await runner.stop()
     builder.assert_not_called()
     assert markdown.read_bytes() == original
+
+
+@pytest.mark.asyncio
+async def test_shutdown_fences_compaction_dispatch_after_provider_build(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A shutdown that begins during provider construction prevents the first inference request."""
+    config, paths = _learner(tmp_path)
+    runner = _runner(paths)
+    markdown = _oversized_recent_skill(_skills_root(config, paths))
+    original = markdown.read_bytes()
+    building, release = asyncio.Event(), Event()
+    model = ScriptedModel([])
+    builder = _pause_compaction_step(MagicMock(return_value=model), building, release)
+    monkeypatch.setattr(provider_registry, "build_model_provider", builder)
+    monkeypatch.setattr(runner_module, "review_conversation", AsyncMock(return_value=True))
+
+    await _complete_compaction_review(runner, config, "first")
+    [(_, task)] = runner._compactions.values()
+    try:
+        await asyncio.wait_for(building.wait(), timeout=5)
+        runner.begin_shutdown()
+    finally:
+        release.set()
+    await task
+    await runner.stop()
+    assert not model.requests
+    assert markdown.read_bytes() == original
+
+
+@pytest.mark.asyncio
+async def test_compaction_reports_cancelled_when_fenced_during_provider_build(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A closed dispatch fence is a normal cancellation outcome, not task cancellation or a planning error."""
+    config, paths = _learner(tmp_path)
+    skills_root = _skills_root(config, paths)
+    _oversized_recent_skill(skills_root)
+    fenced = Event()
+    model = ScriptedModel([])
+
+    def build(*_args: object, **_kwargs: object) -> ScriptedModel:
+        fenced.set()
+        return model
+
+    monkeypatch.setattr(provider_registry, "build_model_provider", build)
+    outcome = await auto_compact.compact_recent_oversized_skill(
+        config,
+        paths,
+        "mind",
+        skills_root=skills_root,
+        model_name="default",
+        session_id="session",
+        identity=None,
+        can_apply=lambda: not fenced.is_set(),
+        timeout_seconds=5,
+    )
+    assert outcome.status == "cancelled"
+    assert not model.requests
 
 
 @pytest.mark.asyncio

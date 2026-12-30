@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from collections.abc import Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, field, replace
@@ -20,6 +21,7 @@ from ollama import AsyncClient
 from ollama import Message as OllamaMessage
 
 from mindroom.credentials.sync import get_ollama_api_key, get_ollama_host
+from mindroom.llm.errors import InvalidRequest
 from mindroom.llm.messages import stored_tool_call, tool_result_view, with_joined_system
 from mindroom.llm.provider import Capabilities, ModelIdentity, ReasoningDelta, TextDelta, ToolCallReady, UsageReported
 from mindroom.llm.request_identity import v2_digest, wire_context_key
@@ -33,7 +35,7 @@ from mindroom.providers.ollama.errors import provider_error
 from mindroom.providers.ollama.settings import OllamaSettings
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 from mindroom.providers.tool_policy import disables_tools
-from mindroom.providers.wire_options import non_secret_routing_headers
+from mindroom.providers.wire_options import non_secret_routing_headers, non_secret_routing_query
 from mindroom.token_counting.families import counter_for_model
 from mindroom.token_counting.requests import RequestParts, route_request_tokens
 
@@ -44,7 +46,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.models import ModelConfig
     from mindroom.constants import RuntimePaths
-    from mindroom.llm.media import Image
+    from mindroom.llm.media import Audio, Image
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelRequest, StopReason, StreamEvent, TokenCounter, ToolSpec
 
@@ -91,6 +93,7 @@ class OllamaProvider:
     capabilities: Capabilities
     settings: OllamaSettings
     _client: AsyncClient | None = field(default=None, init=False, repr=False)
+    _client_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
     # Ollama keeps no history of its own.
     native_history_route: ClassVar[None] = None
 
@@ -164,7 +167,7 @@ class OllamaProvider:
         reply = _OllamaReply()
         timer = TurnTimer()
         try:
-            client = self._sdk_client()
+            client = self._client if self._client is not None else await asyncio.to_thread(self._sdk_client)
             await request.on_send(call)
             chunks = await client.chat(**call)
             async with aclosing(cast("AsyncGenerator[ChatResponse]", chunks)) as responses:
@@ -236,7 +239,9 @@ class OllamaProvider:
 
     def _sdk_client(self) -> AsyncClient:
         if self._client is None:
-            self._client = AsyncClient(**self.client_options())
+            with self._client_lock:
+                if self._client is None:
+                    self._client = AsyncClient(**self.client_options())
         return self._client
 
     def client_options(self) -> dict[str, Any]:
@@ -296,13 +301,19 @@ def _typed_property(schema: Any) -> Any:  # noqa: ANN401 - any JSON schema node
 
 
 async def _format_message(message: Message, provider: str) -> dict[str, Any]:
-    """Return one chat message; images are read off the event loop, and the pipeline downloaded those at a URL.
-
-    An image that cannot be read raises ``InvalidRequest``, so the media fallback replaces it with its note.
-    """
+    """Return one chat message, with original image and audio bytes both in Ollama's ``images`` field."""
     formatted = _message_dict(message)
     if message.role == "user":
-        images = [data for image in message.images or () if (data := await _image_bytes(image, provider))]
+        images = [data for image in message.images or () if (data := await _media_bytes(image, "image", provider))]
+        rejected = set()
+        for clip in message.audio or ():
+            if (data := await _media_bytes(clip, "audio", provider)) and _is_audio(data):
+                images.append(data)
+            else:
+                rejected.add(clip.id)
+        if rejected:
+            msg = "Ollama audio attachments must have a WAV or MP3 signature"
+            raise InvalidRequest(msg, provider=provider, rejected_media=frozenset(rejected))
         if images:
             formatted["images"] = images
     return formatted
@@ -335,11 +346,20 @@ def _message_dict(message: Message) -> dict[str, Any]:
     return formatted
 
 
-async def _image_bytes(image: Image, provider: str) -> bytes | None:
-    if image.filepath is None:
-        return image.content
-    read = partial(read_media_bytes, image.filepath, media_id=image.id, kind="image", provider=provider)
+async def _media_bytes(item: Image | Audio, kind: str, provider: str) -> bytes | None:
+    if item.filepath is None:
+        return item.content
+    read = partial(read_media_bytes, item.filepath, media_id=item.id, kind=kind, provider=provider)
     return await asyncio.to_thread(read)
+
+
+def _is_audio(data: bytes) -> bool:
+    # Match Ollama's llm.AudioFormat: other signatures would be decoded as images.
+    return (
+        (data.startswith(b"RIFF") and data[8:12] == b"WAVE")
+        or data.startswith(b"ID3")
+        or (len(data) >= 2 and data[0] == 0xFF and data[1] & 0xE0 == 0xE0)
+    )
 
 
 def _read_chunk(reply: _OllamaReply, chunk: ChatResponse) -> list[StreamEvent]:
@@ -393,11 +413,21 @@ def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> Ol
         configured_host=settings.effective_host(model_config.host),
         saved_first=False,
     )
+    identity = model_identity(model_config, endpoint=host.rstrip("/"))
+    sent_model = (settings.request_params or {}).get("model", identity.id.strip())
+    query = (settings.client_params or {}).get("params")
     return OllamaProvider(
-        identity=model_identity(model_config, endpoint=host.rstrip("/")),
+        identity=identity,
         capabilities=Capabilities(
             structured_output="native",
-            omitted_media=frozenset({"audio", "file", "video"}),
+            omitted_media=frozenset({"file", "video"}),
+            media_model_id=sent_model if isinstance(sent_model, str) else None,
+            media_learning=(
+                isinstance(sent_model, str)
+                and bool(sent_model)
+                and not non_secret_routing_headers(settings.effective_headers())
+                and not (non_secret_routing_query(query) if isinstance(query, Mapping) else query)
+            ),
             prompt_cache=configured_prompt_cache_policy(model_config),
         ),
         settings=settings,

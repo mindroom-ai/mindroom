@@ -129,6 +129,37 @@ class TestToolCallDeltas:
         assert '<tool id="1" state="start">' in first_text
         assert '<tool id="2" state="start">' in second_text
 
+    def test_qualified_retired_call_omits_public_previews(self) -> None:
+        """A qualified deferred call can have internal previews but does not render them in deltas."""
+        tool_state = ToolStreamState()
+        call = ToolExecution(
+            tool_call_id="tc-1",
+            tool_name="call_tool",
+            tool_args={"name": "sharing.sharing_read", "arguments": {"item_id": "fixture-input"}},
+            result="fixture-output",
+        ).call
+        started = format_stream_tool_event(ToolStarted(call), tool_state)
+        completed = format_stream_tool_event(ToolCompleted(call), tool_state)
+        assert started == '<tool id="1" state="start">call_tool()</tool>'
+        assert completed == '<tool id="1" state="done">call_tool()\n</tool>'
+
+    def test_known_deferred_target_keeps_diagnostic_when_preview_name_is_clipped(self) -> None:
+        """A known nonprivate target wins over a preview that could name a retired tool."""
+        tool_state = ToolStreamState(preview_limits=ToolTracePreviewLimits(max_args_chars=8))
+        call = ToolExecution(
+            tool_call_id="tc-1",
+            tool_name="call_tool",
+            tool_args={"name": "shared_directories_read", "arguments": 42},
+            result="Pass a JSON object",
+            is_error=True,
+        ).call
+        assert format_stream_tool_event(ToolStarted(call), tool_state) == (
+            '<tool id="1" state="start">call_tool(name=sh…)</tool>'
+        )
+        assert format_stream_tool_event(ToolCompleted(call), tool_state) == (
+            '<tool id="1" state="done">call_tool(name=sh…)\nPass a JSON object</tool>'
+        )
+
     def test_matching_call_ids_in_different_runs_stay_independent(self) -> None:
         """Completing one run's call leaves the other run's matching call pending."""
         tool_state = ToolStreamState()

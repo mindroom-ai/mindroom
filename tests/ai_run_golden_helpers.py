@@ -21,13 +21,13 @@ from typing import TYPE_CHECKING, Any
 from mindroom import execution_preparation
 from mindroom.ai import ai_response
 from mindroom.config.main import Config
-from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.history.types import CompactionDecision, PreparedHistoryState, ResolvedReplayPlan
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.runs import AnyRunRecord, RunRecord, RunStatus, TeamRunRecord
 from mindroom.message_target import MessageTarget
 from mindroom.response_turn import CompletedApprovalRun, paused_attempt_from_response
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.teams.presentation import TeamStreamPresentation
 from mindroom.teams.resume import continued_team_pause
 from mindroom.teams.spec import TeamMode
@@ -301,7 +301,6 @@ async def _team_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[
     shown = continued_team_pause(
         TeamStreamPresentation.new(team.member_names, ["Writer", "Checker"], show_tool_calls=False),
         attempt,
-        quiet=False,
     )
     [requirement] = paused.requirements or []
     call = requirement.tool_execution

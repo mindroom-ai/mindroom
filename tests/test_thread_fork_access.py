@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 from dataclasses import replace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, call
 
 import nio
 import pytest
+from aiohttp import web
 
 from mindroom.config.agent import AgentConfig
 from mindroom.config.auth import AuthorizationConfig
@@ -17,6 +20,7 @@ from mindroom.config.models import ModelConfig
 from mindroom.constants import FORK_CONTENT_KEY, ORIGINAL_SENDER_KEY, RuntimePaths
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
 from mindroom.matrix.client_session import _RoomStateResponse
+from mindroom.matrix.server_features import STRICT_FILTERED_STATE_FEATURE
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.thread_diagnostics import is_thread_history_degraded
 from mindroom.matrix.thread_fork_access import authorize_cross_room_fork_access
@@ -25,6 +29,7 @@ from mindroom.matrix.thread_history_result import thread_history_result
 from tests.matrix_state_helpers import make_room_get_state_mock, room_state_from_room, save_matrix_state
 from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 from tests.support.turn_mocks import make_visible_message
+from tests.test_matrix_room_state_read import authorization_state_client
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -222,6 +227,98 @@ async def test_nonblocking_always_defers_without_matrix_calls(tmp_path: Path) ->
     client.room_get_state.assert_not_awaited()
     client.room_get_state_event.assert_not_awaited()
     client.joined_members.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed_room", [None, _SOURCE, _TARGET])
+async def test_strict_fork_reads_parent_and_destination_concurrently(tmp_path: Path, failed_room: str | None) -> None:
+    """Both authoritative reads start before either completes, and either failure denies the hop."""
+    config, paths = _setup(tmp_path)
+    client = _client({room_id: _room(room_id) for room_id in (_SOURCE, _TARGET)})
+    both_started = asyncio.Barrier(2)
+
+    async def room_state(room_id: str) -> nio.RoomGetStateResponse:
+        await both_started.wait()
+        if room_id == failed_room:
+            msg = "state unavailable"
+            raise OSError(msg)
+        return room_state_from_room(client.rooms[room_id])
+
+    client.room_get_state = AsyncMock(side_effect=room_state)
+    async with asyncio.timeout(3):
+        auth = await authorize_cross_room_fork_access(
+            client=client,
+            config=config,
+            runtime_paths=paths,
+            hop=_hop(),
+            requester_id=_ALICE,
+            nonblocking=False,
+        )
+
+    expected = CrossRoomForkDecision.ALLOWED if failed_room is None else CrossRoomForkDecision.DENIED
+    assert auth.decision is expected
+    assert client.room_get_state.await_args_list == [call(_SOURCE), call(_TARGET)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_strict_filtered_state_discovery")
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("destination", ["same-audience", "unencrypted", "outsider-invited", "invalid-tombstone"])
+async def test_fork_authorization_parity_on_a_cold_homeserver(
+    tmp_path: Path,
+    *,
+    strict: bool,
+    destination: str,
+) -> None:
+    """Cold discovery is shared without serializing room reads, and filtering preserves audience and encryption."""
+    config, paths = _setup(tmp_path)
+    both_started = asyncio.Barrier(2)
+    versions_requests = 0
+    room_reads: set[str] = set()
+    initial = _initial_state_events()
+    encryption = {**initial[0], "type": "m.room.encryption", "content": {"algorithm": "m.megolm.v1.aes-sha2"}}
+
+    async def versions(_request: web.Request) -> web.Response:
+        nonlocal versions_requests
+        versions_requests += 1
+        return web.json_response({"unstable_features": {STRICT_FILTERED_STATE_FEATURE: strict}})
+
+    async def state(request: web.Request) -> web.Response:
+        room_id = request.match_info["room_id"]
+        room_reads.add(room_id)
+        await asyncio.wait_for(both_started.wait(), timeout=3)
+        events = [*initial, {**initial[0], "type": "m.room.name", "content": {"name": "Room"}}]
+        if room_id == _SOURCE or destination != "unencrypted":
+            events.append(encryption)
+        if room_id == _TARGET:
+            membership = "invite" if destination == "outsider-invited" else "leave"
+            events.extend(
+                {**_member_state_event(user, membership=status, origin_server_ts=10), "event_id": f"${status}"}
+                for user, status in [(_BOB, membership), ("@banned:localhost", "ban"), ("@knocker:localhost", "knock")]
+            )
+            if destination == "invalid-tombstone":
+                events.append({**initial[0], "type": "m.room.tombstone", "content": {"replacement_room": None}})
+        if strict:
+            types = json.loads(request.query["io.mindroom.types"])
+            events = [event for event in events if event["type"] in types]
+        else:
+            assert not request.query
+        return web.json_response(events)
+
+    async with authorization_state_client(versions, state, user_id=_AGENT) as client, asyncio.timeout(5):
+        auth = await authorize_cross_room_fork_access(
+            client=client,
+            config=config,
+            runtime_paths=paths,
+            hop=_hop(),
+            requester_id=_ALICE,
+            nonblocking=False,
+        )
+
+    assert versions_requests == 1
+    assert room_reads == {_SOURCE, _TARGET}
+    expected = CrossRoomForkDecision.ALLOWED if destination == "same-audience" else CrossRoomForkDecision.DENIED
+    assert auth.decision is expected
 
 
 @pytest.mark.asyncio
@@ -1066,7 +1163,7 @@ async def test_stale_cached_parent_membership_denies_cross_room_prefix_and_provi
 ) -> None:
     """When cached_room says Bob is joined in parent but room_get_state says leave, prefix and provisional title are denied."""
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex  # noqa: PLC0415
-    from mindroom.constants import THREAD_SUMMARY_CONTENT_KEY  # noqa: PLC0415
+    from mindroom.matrix_content_keys import THREAD_SUMMARY_CONTENT_KEY  # noqa: PLC0415
     from mindroom.thread_summary import automatic  # noqa: PLC0415
     from tests.runtime_fixture_helpers import make_conversation_reader_mock  # noqa: PLC0415
     from tests.support.delivery import serve_conversation_reader  # noqa: PLC0415

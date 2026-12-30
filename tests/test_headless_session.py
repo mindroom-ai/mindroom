@@ -31,6 +31,7 @@ from mindroom.tool_system.tool_function import ToolOutcome
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.support.turn_mocks import install_model_providers
 from tests.test_headless import _config, _last_tool_result, _sent
+from tests.test_headless_workflow import _inline_write
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -949,7 +950,7 @@ async def test_session_owns_model_started_workflows_across_sends(
     config["background_tool_jobs"] = {"enabled": True}
     model = ScriptedModel(
         [
-            calls(tool_call("workflow_write", "start", action="start", source=source)),
+            calls(_inline_write("start", "start", source=source)),
             answer("node report"),
             answer("Started"),
         ],
@@ -969,8 +970,9 @@ async def test_session_owns_model_started_workflows_across_sends(
         assert (await session.send("Start a workflow")).text == "Started"
         start = json.loads(_last_tool_result(model.requests[-1]))
         run_id = start["run_id"]
-        assert start == {"run_id": run_id, "status": "completed", "report": "node report"}
-        assert "background_after" not in next(
+        assert (start["status"], start["report"], start["node_count"]) == ("completed", "node report", 1)
+        assert "error" not in start
+        assert "background_after" in next(
             spec.parameters["properties"] for spec in model.requests[0].tools if spec.name == "workflow_write"
         )
         get, listed, node = map(
@@ -996,9 +998,16 @@ async def test_session_owns_model_started_workflows_across_sends(
         assert cancelled["status"] == "completed"
         [resumed] = await ask(
             session,
-            tool_call("workflow_write", "resume", action="resume", run_id=run_id, source="def main(args): return 42"),
+            _inline_write(
+                "resume",
+                "resume",
+                run_id=run_id,
+                source="def main(args): return 42",
+            ),
         )
-        assert json.loads(resumed) == {"run_id": run_id, "status": "completed", "report": 42}
+        resumed = json.loads(resumed)
+        assert (resumed["run_id"], resumed["status"], resumed["report"]) == (run_id, "completed", 42)
+        assert "error" not in resumed
         [blocked] = await ask(
             session,
             tool_call("code_mode", "monty", code="print(tool('workflow.workflow_read', action='help'))"),

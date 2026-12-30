@@ -29,7 +29,7 @@ from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.tool_system import plugin_imports
 from mindroom.tool_system.plugins import worker_preload_plugin_paths
 from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION
-from tests.api.sandbox_runner_support import execute_call
+from tests.api.sandbox_runner_support import execute_call, execute_response_json
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator
@@ -780,7 +780,7 @@ def _http_call(
         },
     )
     assert response.status_code == 200, response.text
-    return response.json()
+    return execute_response_json(response)
 
 
 def _http_report(client: TestClient, plugins: list[PluginEntryConfig], name: str) -> dict[str, object]:

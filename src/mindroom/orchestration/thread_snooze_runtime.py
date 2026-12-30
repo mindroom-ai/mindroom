@@ -10,7 +10,9 @@ import nio
 
 from mindroom.background_tasks import SupervisedLoop
 from mindroom.logging_config import get_logger
+from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
 from mindroom.matrix.provenance import TurnOutput
+from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.requester_identity import is_human_requester_id
 from mindroom.room_settings import seed_room_settings
 from mindroom.room_steward import room_poster, room_steward
@@ -27,6 +29,7 @@ from mindroom.thread_snooze import (
 from mindroom.thread_tags import (
     RESOLVED_THREAD_TAG,
     SNOOZED_THREAD_TAG,
+    THREAD_TAGS_EVENT_TYPE,
     ThreadTagsPermissionError,
     get_thread_tag_content,
     get_thread_tags,
@@ -118,35 +121,42 @@ class ThreadSnoozeRuntimeCoordinator:
         else:
             self._runtime.track(snooze)
 
-    async def restore_room(self, bot: AgentBot, room_id: str) -> None:
-        """Index the snoozes in a room's state when a bot joins it and no other bot has been watching it."""
+    async def restore_room(self, bot: AgentBot, room_id: str) -> nio.RoomGetStateResponse | None:
+        """Index snoozes when no other bot watches this room, returning the tag snapshot if read."""
         client = bot.client
         if client is None or self._still_watched(bot, room_id):
-            return
+            return None
         async with self._restore_locks.setdefault(room_id, asyncio.Lock()):
             if self._still_watched(bot, room_id):
-                return
+                return None
             # No other bot synced this room, so tag changes made meanwhile reached no callback: read it again.
             self._restored_rooms.discard(room_id)
             live_roots = self._live_during_restore[room_id] = set()
             try:
-                response = await client.room_get_state(room_id)
+                response = await read_filtered_room_state(
+                    client,
+                    room_id,
+                    (THREAD_TAGS_EVENT_TYPE, ROOM_SETTINGS_EVENT_TYPE),
+                )
                 if not isinstance(response, nio.RoomGetStateResponse):
                     logger.warning("thread_snooze_room_state_unread", room_id=room_id, error=str(response))
                     self._retry_restore_later(room_id)
-                    return
+                    return None
                 for event in response.events:
                     parsed = self._parse_state_event(room_id, event)
                     if parsed is not None and parsed[0] not in live_roots:
                         self._apply_state_event(room_id, parsed)
                 # The same read gives the room's settings, which plugins and replies read before any turn does.
                 seed_room_settings(self.runtime_paths, room_id, response.events)
-                self._restored_rooms.add(room_id)
             except asyncio.CancelledError:
                 raise
             except Exception:
                 logger.exception("thread_snooze_restore_failed", agent=bot.agent_name, room_id=room_id)
                 self._retry_restore_later(room_id)
+                return None
+            else:
+                self._restored_rooms.add(room_id)
+                return response
             finally:
                 del self._live_during_restore[room_id]
 

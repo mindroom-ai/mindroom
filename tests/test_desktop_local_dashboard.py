@@ -27,6 +27,7 @@ from mindroom.desktop.native_protocol import (
     NativeRequest,
     parse_native_request,
 )
+from mindroom.desktop.overlay import OverlayHost
 from mindroom.services.config import ServiceStatus
 from mindroom.services.launchd import manager as launchd_manager
 
@@ -252,6 +253,7 @@ def test_dashboard_configuration_bypasses_saturated_regular_stdio_lane() -> None
     class SaturatedHost:
         def __init__(self) -> None:
             self.release = asyncio.Event()
+            self._overlays = OverlayHost()
 
         def hello(self) -> dict[str, object]:
             return {"v": NATIVE_PROTOCOL_VERSION, "type": "hello"}

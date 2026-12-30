@@ -24,6 +24,7 @@ __all__ = [
     "TOKEN_PATH_ENV",
     "WORKFLOW_FINISH_ACK_LOST_EXIT_CODE",
     "WORKFLOW_GATEWAY_UNREACHABLE_EXIT_CODE",
+    "WORKFLOW_INITIAL_CONTINUATION",
     "WORKFLOW_SUPERSEDED_EXIT_CODE",
     "WORKSPACE_ROOT_ENV",
     "digest_arguments",
@@ -48,6 +49,8 @@ FRESH_ATTEMPT_FILE_NAME = "fresh-attempt"
 WORKFLOW_GATEWAY_UNREACHABLE_EXIT_CODE = 2
 WORKFLOW_SUPERSEDED_EXIT_CODE = 3
 WORKFLOW_FINISH_ACK_LOST_EXIT_CODE = 4
+# A capable SDK's first revision; older SDKs send no continuation at all.
+WORKFLOW_INITIAL_CONTINUATION = "initial"
 
 
 def snapshot_dir(run_id: str) -> Path:

@@ -20,7 +20,6 @@ from mindroom.config.matrix import MindRoomUserConfig
 from mindroom.config.models import ModelConfig
 from mindroom.constants import (
     HOOK_MESSAGE_RECEIVED_DEPTH_KEY,
-    MATRIX_MESSAGE_TARGET_ENRICHMENT_KEY,
     ORIGINAL_SENDER_KEY,
     SOURCE_KIND_KEY,
     TURN_RESTRICTIONS_KEY,
@@ -77,6 +76,7 @@ from mindroom.matrix.users import INTERNAL_USER_ACCOUNT_KEY, AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.requester_identity import mindroom_user_id
 from mindroom.response_payload_preparation import DispatchPayloadInputs
+from mindroom.run_metadata_keys import MATRIX_MESSAGE_TARGET_ENRICHMENT_KEY
 from mindroom.scheduling.tasks import ScheduledWorkflow
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_policy import DispatchPlan, PreparedDispatch, ResponseAction

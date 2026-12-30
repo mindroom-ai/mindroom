@@ -14,6 +14,7 @@ import pytest
 from nio import RoomSendResponse
 
 from mindroom import constants
+from mindroom import matrix_content_keys as content_keys
 from mindroom.command_registry import BUILTIN_COMMAND_REGISTRY, CommandRegistry, iter_module_commands
 from mindroom.commands.parsing import CommandType, builtin_command_specs, command_parser, get_command_help
 from mindroom.config.commit import ConfigCommit
@@ -90,6 +91,23 @@ def test_command_declarations_validate_metadata(overrides: dict[str, object], ma
     """Invalid plugin declarations fail at decoration rather than entering the catalog."""
     with pytest.raises(ValueError, match=match):
         command(**({"name": "example", "description": "Demo"} | overrides))
+
+
+def test_stop_is_available_to_plugins() -> None:
+    """Neither spelling is reserved for goal control."""
+
+    @command("stop", description="Stop playback")
+    async def stop(ctx: CommandContext) -> str:
+        return ctx.args_text
+
+    module = ModuleType("tools")
+    module.stop = stop
+    registry = CommandRegistry(iter_module_commands(module))
+    for text in ("/stop", "!stop"):
+        parsed = command_parser.parse(text, resolve_plugin_name=registry.canonical_plugin_name)
+        assert parsed
+        assert parsed.type is CommandType.PLUGIN
+        assert parsed.args["name"] == "stop"
 
 
 def test_command_accepts_wire_metadata_at_exact_limits() -> None:
@@ -699,7 +717,7 @@ async def test_removed_plugin_command_does_not_add_a_thread_participant(
     if steward:
         judge.assert_awaited_once()
         [route] = second.gateway.routes
-        assert route[constants.ROUTE_EVENT_TYPE]["entity"] == _entity_user_id(config, "research")
+        assert route[content_keys.ROUTE_EVENT_TYPE]["entity"] == _entity_user_id(config, "research")
     else:
         [request] = second.runner.requests
         assert request.user_id == _SENDER

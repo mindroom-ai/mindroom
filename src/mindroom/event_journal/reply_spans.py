@@ -16,9 +16,10 @@ __all__ = [
     "latest_for_delivery",
     "load",
     "newest_reply_id_for_sources",
-    "record_tool_call",
+    "record_tool_calls",
     "save",
     "tool_calls",
+    "tool_calls_by_span",
 ]
 
 _SPAN_COLUMNS = """
@@ -154,12 +155,7 @@ def newest_reply_id_for_sources(transaction: Transaction, principal_id: str, eve
 
 
 def save(transaction: Transaction, principal_id: str, span: Span) -> None:
-    """Insert a new span with its sources, or write the outcome of an existing one.
-
-    Everything but the outcome is fixed at claim; an update that tried to
-    change it would be a lifecycle bug, so the update touches only the
-    write-once columns and only while they are still empty.
-    """
+    """Insert a span and its sources, or fill its write-once outcome or in-place approval."""
     existing = transaction.fetchone(
         "SELECT outcome FROM reply_spans WHERE principal_id = ? AND span_id = ?",
         (principal_id, span.span_id),
@@ -202,6 +198,15 @@ def save(transaction: Transaction, principal_id: str, span: Span) -> None:
                 )
         return
     if span.outcome is None:
+        if span.approval_id is not None:
+            # An in-place resume records the first approval without ending the span.
+            transaction.execute(
+                """
+                UPDATE reply_spans SET approval_id = ?
+                WHERE principal_id = ? AND span_id = ? AND outcome IS NULL AND approval_id IS NULL
+                """,
+                (span.approval_id, principal_id, span.span_id),
+            )
         return
     if existing["outcome"] is not None:
         if str(existing["outcome"]) != span.outcome.value:
@@ -217,37 +222,53 @@ def save(transaction: Transaction, principal_id: str, span: Span) -> None:
     )
 
 
-def record_tool_call(
+def record_tool_calls(
     transaction: Transaction,
     principal_id: str,
     *,
     span_id: str,
-    call_id: str,
-    entry_json: str,
+    calls: tuple[tuple[str, str], ...],
     now_ns: int,
 ) -> None:
-    """Record or update one tool call a span made, keeping when it was first recorded."""
-    transaction.execute(
-        """
-        INSERT INTO reply_tool_calls (principal_id, span_id, call_id, entry_json, recorded_at_ns)
-        VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT (principal_id, span_id, call_id) DO UPDATE SET entry_json = excluded.entry_json
-        """,
-        (principal_id, span_id, call_id, entry_json, now_ns),
-    )
+    """Upsert a span's calls atomically, keeping when each was first recorded."""
+    for call_id, entry_json in calls:
+        transaction.execute(
+            """
+            INSERT INTO reply_tool_calls (principal_id, span_id, call_id, entry_json, recorded_at_ns)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT (principal_id, span_id, call_id) DO UPDATE SET entry_json = excluded.entry_json
+            """,
+            (principal_id, span_id, call_id, entry_json, now_ns),
+        )
 
 
 def tool_calls(transaction: Transaction, principal_id: str, span_ids: tuple[str, ...]) -> tuple[str, ...]:
     """Return the recorded tool calls of these spans, in the order they started."""
+    return tuple(str(row["entry_json"]) for row in _tool_call_rows(transaction, principal_id, span_ids))
+
+
+def tool_calls_by_span(
+    transaction: Transaction,
+    principal_id: str,
+    span_ids: tuple[str, ...],
+) -> dict[str, tuple[str, ...]]:
+    """Return calls keyed by their span, preserving the order within each span."""
+    calls: dict[str, list[str]] = {}
+    for row in _tool_call_rows(transaction, principal_id, span_ids):
+        calls.setdefault(str(row["span_id"]), []).append(str(row["entry_json"]))
+    return {span_id: tuple(entries) for span_id, entries in calls.items()}
+
+
+def _tool_call_rows(transaction: Transaction, principal_id: str, span_ids: tuple[str, ...]) -> tuple[Row, ...]:
+    """Read tool calls in global start order, including their owning span."""
     if not span_ids:
         return ()
     placeholders = ", ".join("?" for _ in span_ids)
-    rows = transaction.fetchall(
+    return transaction.fetchall(
         f"""
-        SELECT entry_json FROM reply_tool_calls
+        SELECT span_id, entry_json FROM reply_tool_calls
         WHERE principal_id = ? AND span_id IN ({placeholders})
         ORDER BY recorded_at_ns, call_id
         """,  # noqa: S608 - fixed placeholders
         (principal_id, *span_ids),
     )
-    return tuple(str(row["entry_json"]) for row in rows)

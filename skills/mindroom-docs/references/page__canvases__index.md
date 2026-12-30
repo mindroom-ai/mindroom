@@ -166,6 +166,8 @@ The room header's **Canvas** button lists the conversation's canvases, newest up
 With `inline=True`, `show_canvas` shows the page in the conversation itself, at the width of a reply, instead of in the panel; its height follows the content.
 Agents prefer it for anything the user should see or answer in the flow: charts, diagrams, mockups, pickers, short forms, and multi-step questions.
 They use the panel for what stays open beside the conversation: dashboards, slides, long documents, and pages the user returns to.
+When the agent places a canvas link between paragraphs of its reply, Chat shows the inline page there instead of in a separate row.
+If the reply does not place the page, it remains available from its own notice.
 An inline page sends answers and keeps inputs and saved state like a panel canvas.
 Chat never opens the panel for it; **Open canvas** shows it there, and the thread then shows "Shown in the panel" in its place.
 Updates keep a canvas inline.
@@ -194,12 +196,14 @@ Other people in the room who use MindRoom Chat on the agent's homeserver see the
 ### Find a canvas again
 
 A canvas the user comes back to, such as a landing page an agent keeps current or a checklist used every day, does not have to be found in its thread again.
-Where canvases are on, Chat's sidebar gets a **Canvases** button once the user has a canvas; it lists the canvases agents made for the user: pinned ones first, then the most recently updated, with the thread each was shown in (by its summary, as the sidebar names it), the room, the agent, and when each was updated and created.
+The **Canvases** sidebar button is off by default; where canvases are enabled, turn on **Show Canvases in the sidebar** under **Settings → Sidebar → MindRoom**.
+The setting follows the user across devices, and the button appears once Chat has a canvas to list, either one received on this device or a pinned one.
+When the button is hidden and Chat has a canvas to list, choose **Canvases** from the **Home** (⋮) menu instead.
+The list shows pinned canvases first, then the most recently updated, with each canvas's thread, room, agent, and update and creation times.
 Choosing a title opens the canvas at its latest version, filling the conversation's column; choosing the thread or the room opens that conversation.
 
 Pins are kept in the user's Matrix account data (`io.mindroom.pinned_canvases`, room and event IDs only), so they show on every device.
 The rest of the list holds the canvases this browser has received, so a new device starts with recent canvases and older ones appear once their thread is opened.
-Users who don't want the button turn off **Show Canvases in the sidebar** under Settings → General → Interface; the choice follows them to every device.
 For a page the user returns to, update the same canvas with `canvas_event_id` rather than showing a new one, so its row and pin keep pointing at it.
 
 ## Answering a canvas
@@ -245,6 +249,8 @@ Each copy stays in the room's history like a message, and logging out does not r
 ## Update a canvas
 
 `show_canvas` returns the canvas `event_id`.
+For a new inline canvas bound to the current reply, it also returns a Markdown `place` link, which the agent copies verbatim as its own paragraph with blank lines around it.
+An update does not return another `place` link.
 Calling `show_canvas` again with `canvas_event_id` set to that ID replaces the page in place, for the next step of a flow or a new version of a file the agent edited, and the conversation keeps one card.
 An update may leave out `title` to keep the title the canvas was first shown with.
 An open panel switches to the new page at once, unless the user has been working in it; then Chat shows "*agent* updated this panel." with a **Load update** button, so unsent work is not lost.

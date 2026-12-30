@@ -29,20 +29,17 @@ from mindroom.config.agent import AgentConfig, RoomConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
 from mindroom.constants import (
-    COMPACTION_NOTICE_CONTENT_KEY,
     FORK_CONTENT_KEY,
-    SKILL_REVIEW_NOTICE_CONTENT_KEY,
-    SUPPRESS_PUSH_KEY,
-    THREAD_SUMMARY_CONTENT_KEY,
     TURN_RESTRICTIONS_KEY,
-    UI_ACTION_CONTENT_KEY,
     VISIBLE_ROUTER_VOICE_ECHO_KEY,
+    RuntimePaths,
     resolve_runtime_paths,
 )
 from mindroom.conversation_resolver import MessageContext
 from mindroom.dispatch_handoff import DispatchPayloadMetadata, PreparedIngress
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
 from mindroom.entity_resolution import current_internal_sender_ids, entity_identity_registry
+from mindroom.event_journal.models import HydrationPolicy
 from mindroom.final_delivery import Completed, FinalDeliveryOutcome
 from mindroom.hooks.context import MessageEnvelope
 from mindroom.llm.errors import ProviderError
@@ -54,6 +51,13 @@ from mindroom.matrix.encrypted_event_metadata import encryption_visible_metadata
 from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.thread_history_result import thread_history_result
+from mindroom.matrix_content_keys import (
+    COMPACTION_NOTICE_CONTENT_KEY,
+    SKILL_REVIEW_NOTICE_CONTENT_KEY,
+    SUPPRESS_PUSH_KEY,
+    THREAD_SUMMARY_CONTENT_KEY,
+    UI_ACTION_CONTENT_KEY,
+)
 from mindroom.message_target import MessageTarget
 from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome, apply_post_response_effects
 from mindroom.prompts import THREAD_SUMMARY_INSTRUCTIONS, THREAD_SUMMARY_KEEP_INSTRUCTIONS
@@ -105,6 +109,7 @@ from mindroom.turns.dispatch import TurnDispatchDeps, TurnDispatcher, _PreparedT
 from mindroom.turns.facts import IngressFacts
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
 from tests.identity_helpers import persist_entity_accounts
+from tests.journal_helpers import record_room_history_recovery
 from tests.providers.golden_support import SentRequest, httpx2_transport
 from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_matrix_client_mock
 from tests.support.delivery import serve_conversation_reader, summarized_lines
@@ -125,7 +130,6 @@ if TYPE_CHECKING:
 
     from pydantic import BaseModel
 
-    from mindroom.constants import RuntimePaths
     from mindroom.event_journal.store import EventJournalStore, PrincipalStore
     from mindroom.llm.provider import ModelProvider, ModelRequest
     from mindroom.matrix.conversation_reads import ConversationReader
@@ -483,10 +487,9 @@ def _mock_config(
     )
 
 
-def _mock_runtime_paths() -> MagicMock:
-    rp = MagicMock()
-    rp.storage_root = Path("/var/empty/test_storage")
-    return rp
+def _mock_runtime_paths() -> RuntimePaths:
+    root = Path("/var/empty/test_storage")
+    return RuntimePaths(config_path=root / "config.yaml", config_dir=root, env_path=root / ".env", storage_root=root)
 
 
 def _runtime_paths(tmp_path: Path) -> RuntimePaths:
@@ -642,6 +645,18 @@ class TestBaselineCounts:
         thread_summary_baselines.record("!a:x", "b:$c", 12)
 
         assert thread_summary_baselines.count("!a:x:b", "$c") == 0
+
+    def test_superseding_title_discards_claims(self, thread_summary_baselines: _ThreadSummaryBaselines) -> None:
+        """A superseded thread retains neither earlier prompt sets nor rejected new ones."""
+        baselines = thread_summary_baselines
+        assert baselines.claim_provisional_title(_ROOM, _THREAD, ("$first",))
+        assert baselines.claim_provisional_title(_ROOM, _THREAD, ("$first", "$second"))
+
+        baselines.supersede_provisional_title(_ROOM, _THREAD)
+
+        assert not baselines._provisional_titles
+        assert not baselines.claim_provisional_title(_ROOM, _THREAD, ("$later",))
+        assert not baselines._provisional_titles
 
 
 # -- the state one history records --
@@ -2089,6 +2104,41 @@ class TestMaybeGenerateThreadSummary:
 
         assert len(model.requests) == 1
         assert len(_sent_summaries(self.client)) == 1
+
+    @pytest.mark.parametrize("first_delivered", [False, True], ids=["split-before-title", "already-titled"])
+    async def test_split_opening_can_title_the_complete_prompt_only_if_batch_one_did_not(
+        self,
+        *,
+        first_delivered: bool,
+    ) -> None:
+        """A stale subset's claim does not block a larger set, but a sent notice wins even without a sync echo."""
+        expected_title = "First title" if first_delivered else "Complete title"
+        model = self._summarizer(_title(expected_title))
+        split_history = _make_thread_history(2)
+        self._history(_make_thread_history(1) if first_delivered else split_history)
+
+        await self._provisional("First prompt")
+        assert len(model.requests) == int(first_delivered)
+        assert len(_sent_summaries(self.client)) == int(first_delivered)
+        self._history(split_history)
+        await self._provisional("First prompt\nFollow-up", prompt_event_ids=("$event0", "$event1"))
+
+        [request] = model.requests
+        assert ("Follow-up" in _prompt(request)) is not first_delivered
+        (notice,) = _sent_summaries(self.client)
+        assert notice["summary"] == expected_title
+
+    async def test_provisional_title_claim_deduplicates_the_same_set_even_without_delivery(self) -> None:
+        """Different event order does not let another responder retry the same claimed set."""
+        model = self._summarizer(_title("Extra attempt"))
+        self._history(_make_thread_history(3))
+        await self._provisional(prompt_event_ids=("$event0", "$event1"))
+
+        self._history(_make_thread_history(2))
+        await self._provisional(prompt_event_ids=("$event1", "$event0"))
+
+        assert not model.requests
+        assert not _sent_summaries(self.client)
 
     async def test_pinned_thread_skips_generation_and_advances_baseline(self) -> None:
         """A pinned thread past the threshold must not call the LLM, and bailing advances the baseline.
@@ -4322,8 +4372,8 @@ class TestGenerateSummary:
                     "anthropic/claude-fable-5.1",
                     "anthropic/claude-fable-5.2@preset/review",
                     "anthropic/claude-fable-5",
-                    "anthropic/claude-opus-5.5",
-                    "anthropic/claude-sonnet-5.5",
+                    "anthropic/claude-opus-5.6",
+                    "anthropic/claude-sonnet-5.6",
                     "anthropic/claude-haiku-5.5",
                 )
             ),
@@ -4339,8 +4389,8 @@ class TestGenerateSummary:
                 pytest.param({"provider": "anthropic", "id": model_id}, False, id=f"anthropic-{model_id}")
                 for model_id in (
                     "claude-fable-5-1",
-                    "claude-opus-5-5",
-                    "claude-sonnet-5-5",
+                    "claude-opus-5-6",
+                    "claude-sonnet-5-6",
                     "claude-opus-5",
                     "claude-sonnet-5",
                     "claude-haiku-5-5",
@@ -4369,7 +4419,7 @@ class TestGenerateSummary:
                     "gemini-4-carbon",
                     "gemini-4-neon",
                     "gemini-4-argon",
-                    "gemini-4-hydrogen",
+                    "gemini-helium",
                     "gemini-3.8-flash",
                     "gemini-3.6-flash",
                     "gemini-3.5-flash-lite",
@@ -4897,8 +4947,13 @@ class TestTruncatedHistoryIsNotCounted:
         model = _summary_model(_title("a title"))
         install_model_providers(monkeypatch, {"default": model})
         reader = make_conversation_reader_mock()
-        serve_conversation_reader(reader, _make_thread_history(12), room_id=_ROOM, thread_id=_THREAD)
-        reader.hydration_was_truncated.return_value = truncated
+        serve_conversation_reader(
+            reader,
+            _make_thread_history(12),
+            room_id=_ROOM,
+            thread_id=_THREAD,
+            hydration_truncated=truncated,
+        )
         client = make_matrix_client_mock()
         await _summary_pass(client, _mock_config(), _runtime_paths(tmp_path), reader)
         return model
@@ -5002,6 +5057,50 @@ class TestSummaryReadsTheAnswerItWasQueuedFor:
                 delivered_response=DeliveredResponse(event_id="$answer:example.org", body=answer),
             )
         return model, _sent_summaries(client)
+
+    async def test_a_new_threads_first_prompt_can_be_titled_after_truncated_room_recovery(
+        self,
+        journal_store: EventJournalStore,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The provisional title from a live first prompt still uses a fresh, complete thread walk."""
+        store = journal_store.principal(_PROJECTION_PRINCIPAL)
+        recovery = await record_room_history_recovery(store, _PROJECTION_ROOM)
+        await store.settle_room_history_recovery(
+            recovery,
+            exhausted_server=False,
+            unreadable=False,
+            attempted_policy_rank=HydrationPolicy.EXPORT,
+            expected_membership_epoch=await store.membership_epoch(_PROJECTION_ROOM),
+        )
+        homeserver = ProjectionHomeserver()
+        serve_thread(homeserver, _projection_raw(_PROJECTION_ROOT, "Plan a trip", ts=1000), [])
+        reader = prompt_reader_for(store, homeserver, window_messages=50)
+        client = make_matrix_client_mock()
+        client.user_id = _PROJECTION_BOT
+        client.room_send.return_value = nio.RoomSendResponse(event_id="$summary:example.org", room_id=_PROJECTION_ROOM)
+        model = _summary_model(_title("Trip plan"))
+        install_model_providers(monkeypatch, {"default": model})
+
+        await automatic.maybe_generate_prompt_summary(
+            client,
+            _PROJECTION_ROOM,
+            _PROJECTION_ROOT,
+            _mock_config(),
+            _runtime_paths(tmp_path),
+            prompt_event_ids=(_PROJECTION_ROOT,),
+            prompt="Plan a trip",
+            conversation_reader=reader,
+            entity_name="router",
+            membership_index=AgentReplyMembershipIndex(),
+        )
+
+        assert len(model.requests) == 1
+        assert [notice["summary"] for notice in _sent_summaries(client)] == ["Trip plan"]
+        assert (
+            await store.read_conversation(room_id=_PROJECTION_ROOM, thread_id=_PROJECTION_ROOT, limit=10)
+        ).room_recovery_truncated
 
     async def test_a_reply_this_bot_cannot_decrypt_does_not_discard_the_title(
         self,

@@ -20,7 +20,7 @@ from mindroom.session_storage.schema import LOG_VERSION, quote_identifier, table
 from mindroom.sqlite_utils import begun
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Callable, Iterator, Sequence
     from pathlib import Path
 
     from mindroom.session_storage.postgres_backend import PostgresBackend
@@ -289,8 +289,17 @@ def read_stored_usage(
     return StoredUsageRead(meta=meta, has_usage=has_usage, sessions=sessions, usage_by_session=usage_by_session)
 
 
-def read_postgres_usage(backend: PostgresBackend, store_key: str, *, since: float | None) -> StoredUsageRead | None:
-    """Read the indexed ledger and its sessions in two queries of one read-only snapshot."""
+def read_postgres_usage(
+    backend: PostgresBackend,
+    store_key: str,
+    *,
+    since: float | None,
+    check_cancelled: Callable[[], None] | None = None,
+) -> StoredUsageRead | None:
+    """Read the indexed ledger and its sessions in two queries of one read-only snapshot.
+
+    A cancellation checkpoint can stop between queries without abandoning the current transaction.
+    """
     stores, usage, sessions = (
         qualify_identifier(backend.schema, name) for name in ("ss_stores", "ss_usage", "ss_sessions")
     )
@@ -298,6 +307,8 @@ def read_postgres_usage(backend: PostgresBackend, store_key: str, *, since: floa
     selected = " AND s.session_id = ANY(%s::text[])" if since is not None else ""
     by_session: dict[object, list[object]] = {}
     with backend.read_transaction() as db:
+        if check_cancelled is not None:
+            check_cancelled()
         for session_id, data in db.execute(
             cast(
                 "LiteralString",
@@ -306,7 +317,11 @@ def read_postgres_usage(backend: PostgresBackend, store_key: str, *, since: floa
             ),
             (store_key,) if since is None else (store_key, since),
         ):
+            if check_cancelled is not None:
+                check_cancelled()
             by_session.setdefault(session_id, []).append(data)
+        if check_cancelled is not None:
+            check_cancelled()
         rows = db.execute(
             cast(
                 "LiteralString",
@@ -315,6 +330,8 @@ def read_postgres_usage(backend: PostgresBackend, store_key: str, *, since: floa
             ),
             (store_key,) if since is None else (list(by_session), store_key),
         ).fetchall()
+    if check_cancelled is not None:
+        check_cancelled()
     if not rows:
         return None
     kind, owner, *_ = rows[0]

@@ -17,6 +17,7 @@ from structlog.testing import capture_logs
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder
 from mindroom.config.runtime import validate_config_with_runtime
+from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.credentials.manager import CredentialsManager, get_runtime_credentials_manager
 from mindroom.room_agent_access import room_execution_identity
@@ -43,7 +44,6 @@ from mindroom.tool_system.worker_routing import (
     resolve_worker_key,
     worker_log_id,
 )
-from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.models import WorkerHandle, WorkerSpec, WorkerSshEndpoint
 from mindroom.workers.protocol import ExecuteRequest
 from tests.access_schema_support import membership_index
@@ -241,6 +241,24 @@ async def _connect(
         peer_login,
         "alice-laptop",
     )
+
+
+@pytest.mark.parametrize("scratch", [False, True], ids=["ordinary", "scratch"])
+def test_roster_only_advertises_available_ordinary_workers(
+    config: Config,
+    paths: RuntimePaths,
+    *,
+    scratch: bool,
+) -> None:
+    """A scratch worker does not offer the named or private agent's ordinary SSH route."""
+    env = {**paths.process_env, "MINDROOM_WORKER_BACKEND": "kubernetes"}
+    if scratch:
+        env["MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE"] = "https://workers.example.org/{worker}"
+    paths = replace(paths, process_env=env)
+    rows = desired_links(config, paths, AgentReplyMembershipIndex())
+    assert [row["allowed_logins"] for row in rows] == ([] if scratch else [["alice@github"], ["alice@github"]])
+    if scratch:
+        assert not read_links(paths).links
 
 
 @pytest.mark.asyncio

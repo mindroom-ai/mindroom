@@ -17,6 +17,7 @@ from mindroom.matrix.device_identity import PinnedMatrixDevice
 from mindroom.matrix.olm_to_device import (
     ToDeviceAdmission,
     ToDeviceDroppedError,
+    ToDevicePhaseTiming,
     authenticated_sender_matches,
     pinned_authenticated_sender,
     register_admitted_to_device_callback,
@@ -115,9 +116,11 @@ def _drop(
     request: _Request | None,
     reason: str,
     received: float | None = None,
+    *,
+    timing: dict[str, object] | None = None,
 ) -> bool:
     """Log one silently dropped request; the client sees only a missing reply."""
-    logger.info("model_catalog_dropped", reason=reason, **_log_context(event, request, received))
+    logger.info("model_catalog_dropped", reason=reason, **_log_context(event, request, received), **(timing or {}))
     return False
 
 
@@ -143,6 +146,7 @@ class _Receiver:
             max_user_in_flight=_MAX_USER_IN_FLIGHT,
             max_user_requests=_MAX_USER_REQUESTS,
             max_rate_users=_MAX_RATE_USERS,
+            suppress_expired_duplicates=True,
         )
 
     def admit(self, event: nio.AuthenticatedToDeviceEvent) -> bool:
@@ -161,105 +165,90 @@ class _Receiver:
         reason = self.admission.reserve(key, target)
         return True if reason is None else _drop(event, request, reason)
 
-    async def _scope(
-        self,
-        event: nio.AuthenticatedToDeviceEvent,
-        request: _Request,
-        config: Config,
-        *,
-        root_first: bool = False,
-    ) -> ModelPickerScope:
-        thread_id = request.thread_id
-        if root_first and thread_id is not None:
-            if (denial := await model_picker_thread_root_denial(self.client, request.room_id, thread_id)) is not None:
-                raise ToDeviceDroppedError(reason=denial)
-            thread_id = None
-        scope = await validate_model_picker_scope(
-            client=self.client,
-            config=config,
-            runtime_paths=self.paths,
-            membership_index=self.membership_index,
-            room_id=request.room_id,
-            requester_user_id=event.sender,
-            thread_id=thread_id,
-            recheck_membership=False,
-        )
-        if isinstance(scope, str):
-            raise ToDeviceDroppedError(reason=scope)
-        return scope
-
     def _selection(self, request: _Request, config: Config, scope: ModelPickerScope) -> dict[str, object]:
         thread_overrides = resolve_thread_model_override(self.paths, request.thread_id, config=config).active
         # One reported override must govern every entity in the picker, never only some of them.
-        shared_overrides = {thread_overrides.get(name) for name in scope.entity_names}
+        shared_overrides = {thread_overrides.get(name) for name, _ in scope.entity_user_ids}
         override = shared_overrides.pop() if len(shared_overrides) == 1 else None
-        inherited = [
-            (name, user_id, *resolve_inherited_model(config, self.paths, name, request.room_id))
-            for name, user_id in scope.entity_user_ids
-        ]
-        return {
-            **_model_choice("override", override),
-            "inherited": [
-                {"entity": name, "user_id": user_id, **_model_choice("model", model), "source": source}
-                for name, user_id, model, source in inherited
-            ],
-        }
+        inherited = []
+        for name, user_id in scope.entity_user_ids:
+            model, source = resolve_inherited_model(config, self.paths, name, request.room_id)
+            inherited.append({"entity": name, "user_id": user_id, **_model_choice("model", model), "source": source})
+        return {**_model_choice("override", override), "inherited": inherited}
 
     async def _respond(
         self,
         event: nio.AuthenticatedToDeviceEvent,
         request: _Request,
         target: PinnedMatrixDevice,
+        timing: ToDevicePhaseTiming,
     ) -> int:
         """Send the catalog and return its model count, or raise why the request is dropped."""
+        timing.enter("scope")
+        room_id, thread_id = request.room_id, request.thread_id
         config = self.config_getter()
         if len(config.models) > _MAX_MODELS:
             raise ToDeviceDroppedError(reason="too_many_models")
         if not authenticated_sender_matches(self.client, event, target):
             raise ToDeviceDroppedError(reason="sender_device_changed")
-        scope = await self._scope(event, request, config)
+        if (
+            thread_id is not None
+            and (denial := await model_picker_thread_root_denial(self.client, room_id, thread_id)) is not None
+        ):
+            raise ToDeviceDroppedError(reason=denial)
+        scope = await validate_model_picker_scope(
+            client=self.client,
+            config=config,
+            runtime_paths=self.paths,
+            membership_index=self.membership_index,
+            room_id=room_id,
+            requester_user_id=event.sender,
+            thread_id=None,  # The root was already checked.
+            plain=True,
+        )
+        if isinstance(scope, str):
+            raise ToDeviceDroppedError(reason=scope)
+
+        timing.enter("preparation")
         entries, revision = await self.catalog.snapshot(config)
+        selection = await asyncio.to_thread(self._selection, request, config, scope)
         content: dict[str, object] = {
             "version": 1,
             "request_id": request.request_id,
-            "room_id": request.room_id,
+            "room_id": room_id,
             "capabilities": ["model_selection", "thread_model_on_root"],
             "agent_user_ids": list(scope.agent_user_ids),
             "catalog_revision": revision,
             "models": entries,
-            "selection": await asyncio.to_thread(self._selection, request, config, scope),
+            "selection": selection,
         }
-        if request.thread_id is not None:
-            content["thread_id"] = request.thread_id
+        if thread_id is not None:
+            content["thread_id"] = thread_id
         # Match the transport's default JSON representation, including escapes.
         if len(json.dumps(content).encode("utf-8")) > _MAX_RESPONSE_BYTES:
             raise ToDeviceDroppedError(reason="response_too_large")
 
+        timing.enter("revalidation")
         # Authorize at the NIO handoff; NIO owns preparation and delivery retries.
         if self.config_getter() is not config:
             raise ToDeviceDroppedError(reason="config_changed")
-        # Reprove the root first so the final membership read catches departures during that lookup.
-        if await self._scope(event, request, config, root_first=True) != scope:
+        if not self.answers_in_room(room_id):
             raise ToDeviceDroppedError(reason="scope_changed")
-        if self.config_getter() is not config:
-            raise ToDeviceDroppedError(reason="config_changed")
         if not authenticated_sender_matches(self.client, event, target):
             raise ToDeviceDroppedError(reason="sender_device_changed")
-        await send_encrypted_to_device(
-            self.client,
-            target,
-            event_type=_RESPONSE_TYPE,
-            content=content,
-        )
+        timing.enter("encrypted_send")
+        await send_encrypted_to_device(self.client, target, event_type=_RESPONSE_TYPE, content=content, volatile=True)
         return len(entries)
 
     async def on_event(self, event: nio.AuthenticatedToDeviceEvent) -> None:
         if (request := _parse(event)) is None:
             return
+        timing = ToDevicePhaseTiming()
         await self.admission.run_admitted(
             (event.sender, event.authenticated_sender.device_id, request),
-            lambda target: self._respond(event, request, target),
+            lambda target: self._respond(event, request, target, timing),
             on_drop=lambda reason, received: _drop(event, request, reason, received),
+            on_timeout=lambda received: _drop(event, request, "timeout", timing=timing.timeout_fields(received)),
             on_error=lambda exc, received: logger.warning(
                 "model_catalog_dropped",
                 reason="error",
@@ -269,7 +258,8 @@ class _Receiver:
             on_answered=lambda count, received: logger.info(
                 "model_catalog_answered",
                 model_count=count,
-                **_log_context(event, request, received),
+                **_log_context(event, request),
+                **timing.answered_fields(received),
             ),
         )
 

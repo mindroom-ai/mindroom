@@ -11,15 +11,18 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.workers.models import ScriptResourceProfileName, WorkerSandboxConfig
 
 __all__ = [
     "DedicatedWorkerPlacement",
+    "ThreadWorkerPlacement",
+    "WorkerPlacement",
     "bound_sandbox_placement",
     "dedicated_worker_placement",
     "placement_for_session",
@@ -33,6 +36,26 @@ class DedicatedWorkerPlacement:
     subagent_id: str
     resource_profile: ScriptResourceProfileName | None = None
     sandbox: WorkerSandboxConfig | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ThreadWorkerPlacement:
+    """A conversation's own compute, serving the calling agent's normal worker state."""
+
+    room_id: str
+    thread_id: str
+    sandbox: ClassVar[None] = None
+    resource_profile: ClassVar[None] = None
+
+    @classmethod
+    def from_identity(cls, identity: ToolExecutionIdentity | None) -> ThreadWorkerPlacement | None:
+        """Place a Matrix conversation with a resolved thread root, not a room or a synthetic session."""
+        if identity is not None and identity.channel == "matrix" and identity.room_id and identity.resolved_thread_id:
+            return cls(identity.room_id, identity.resolved_thread_id)
+        return None
+
+
+type WorkerPlacement = DedicatedWorkerPlacement | ThreadWorkerPlacement
 
 
 # The session the running attempt places and its placement, or None when it places none.

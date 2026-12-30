@@ -7,8 +7,8 @@ from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol
 
+from mindroom.approval.card_actions import is_process_active_approval_card
 from mindroom.approval.inbound import maybe_handle_tool_approval_reply
-from mindroom.approval.tool_approval import is_process_active_approval_card
 from mindroom.coalescing.batch import (
     CoalescingKey,
     PendingEvent,
@@ -17,15 +17,17 @@ from mindroom.coalescing.batch import (
 )
 from mindroom.coalescing.ingress_lanes import ReceiptLaneKey
 from mindroom.coalescing.ingress_ticket import IngressTicket
+from mindroom.coalescing.policy import submission_marker_from_source
 from mindroom.commands.parsing import CommandType, command_input
 from mindroom.config.judgment_resolution import participation as agent_participation
-from mindroom.constants import ROUTE_REVISION_KEY, ROUTE_TEAM_OWNER_KEY
+from mindroom.constants import INTERACTIVE_ANSWER_TARGET_KEY
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_handoff import (
     DispatchEvent,
     PreparedIngress,
     dispatch_prompt_for_event,
     prepare_media_ingress,
+    room_level_context_event,
 )
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_active
 from mindroom.dispatch_source import (
@@ -57,7 +59,7 @@ from mindroom.matrix.message_content import is_v2_sidecar_text_preview
 from mindroom.matrix.room_membership import ensure_room_membership_synced
 from mindroom.matrix.thread_membership import RelatedEventUnavailableError, ThreadMembershipLookupError
 from mindroom.matrix.transport_progress import is_unfinished_reply
-from mindroom.mid_turn import mid_turn_mode
+from mindroom.matrix_content_keys import ROUTE_REVISION_KEY, ROUTE_TEAM_OWNER_KEY
 from mindroom.model_selection import model_selection_names_runtime, model_selection_targets_other_runtime
 from mindroom.thread_utils import (
     analyze_message_mentions,
@@ -75,7 +77,7 @@ from mindroom.turns.facts import command_for, is_voice_echo
 from mindroom.turns.queued_notice import mark_waiting_for_approval
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Mapping
 
     import nio
     import structlog
@@ -121,6 +123,12 @@ def _media_source_kind(event: MatrixMediaEvent) -> str | None:
     if is_v2_sidecar_text_preview(event.source):
         return None
     return IMAGE_SOURCE_KIND if is_image_message_event(event) else MEDIA_SOURCE_KIND
+
+
+def _submission_id_from_source(source: Mapping[str, Any]) -> str | None:
+    """Return a valid composer submission ID from an ingress event source."""
+    marker = submission_marker_from_source(source)
+    return marker.submission_id if marker is not None else None
 
 
 @dataclass(frozen=True)
@@ -172,6 +180,7 @@ class TurnIngress:
         requester_user_id: str,
         *,
         receipt_time: float | None = None,
+        submission_id: str | None = None,
     ) -> IngressTicket:
         """Reserve receipt order for one prompt-like Matrix ingress item."""
         return IngressTicket(
@@ -179,6 +188,7 @@ class TurnIngress:
             slot=self.deps.coalescing_gate.enter_lane(
                 ReceiptLaneKey(room_id=room.room_id, sender_id=requester_user_id),
                 receipt_time=receipt_time,
+                submission_id=submission_id,
             ),
             turn_store=self.deps.turn_store,
         )
@@ -247,15 +257,39 @@ class TurnIngress:
     ) -> None:
         """Queue one prepared text or media event; the gate decides busy-conversation routing."""
         target = envelope.target
+        conversations = self.deps.response_runner.lifecycle_coordinator
+        if (
+            ticket.claim is not None
+            and coalescing_thread_id is None
+            and event.raw_event is None
+            and ticket.slot.submission_id is None
+            and conversations.continued_replies.get(event.event_id) is not None
+        ):
+            # Dispatch targets a room-lane text singleton without its quote. Media roots can still move with a caption.
+            root = self.deps.resolver.build_message_target(
+                room_id=room.room_id,
+                thread_id=None,
+                reply_to_event_id=target.reply_to_event_id,
+                event_source=room_level_context_event(event).source,
+            )
+            if root.resolved_thread_id == event.event_id:
+                conversations.hold_interrupted_replay(ticket.claim, room.room_id, event.event_id)
         # A message for someone else, or one the room's reply mode leaves to nobody, must not cut this agent's running
         # response short or show that it waits for this agent.
-        may_be_for_me = not self.deps.turn_policy.not_for_this_agent(room, event.source, target, envelope)
+        mode = facts.mid_turn_mode(event)
+        may_be_for_me = not self.deps.turn_policy.not_for_this_agent(
+            room,
+            event.source,
+            target,
+            envelope,
+            steering=conversations.is_requester_steer(envelope, mode),
+        )
         if may_be_for_me:
-            ticket.notice = self.deps.response_runner.lifecycle_coordinator.reserve_waiting_human_message(
+            ticket.notice = conversations.reserve_waiting_human_message(
                 target=target,
                 response_envelope=envelope,
                 mentions_nobody=self._mentions_another_participant(room, event.source, facts) is None,
-                mode=mid_turn_mode(event.source.get("content")),
+                mode=mode,
                 visible_event_ids=facts.routed_event_ids or None,
             )
         await self._enqueue_for_dispatch(
@@ -326,6 +360,8 @@ class TurnIngress:
                     source_event_id=prepared_event.event_id,
                 )
                 return TurnDispatchOutcome.DEFERRED
+        if facts.trusted_user_relay and isinstance(content, dict) and INTERACTIVE_ANSWER_TARGET_KEY in content:
+            return TurnDispatchOutcome.INTENTIONALLY_IGNORED
         command_text = dispatch_prompt_for_event(prepared_event)
         is_command = command_for(facts, command_text) is not None
         if (
@@ -448,6 +484,11 @@ class TurnIngress:
 
     def _renew_queued_notice(self, room: nio.MatrixRoom, key: CoalescingKey, pending_event: PendingEvent) -> None:
         """Ask again whether an edited queued message waits for this agent's running response, as ingress asked."""
+        conversations = self.deps.response_runner.lifecycle_coordinator
+        # The edit is news, but it must not wait on its own previous incarnation.
+        if pending_event.claim is not None:
+            pending_event.claim.finish_replay_preparation()
+        conversations.note_edited_source(pending_event.event.event_id)
         if pending_event.selection is not None:
             # An answer to an interactive question never waits as a follow-up, and its dispatch releases no notice.
             return
@@ -459,7 +500,14 @@ class TurnIngress:
             event_source=event.source,
         )
         envelope = self.deps.resolver.build_envelope(event=event, facts=pending_event.facts, target=target)
-        if self.deps.turn_policy.not_for_this_agent(room, event.source, target, envelope):
+        mode = pending_event.facts.mid_turn_mode(event)
+        if self.deps.turn_policy.not_for_this_agent(
+            room,
+            event.source,
+            target,
+            envelope,
+            steering=conversations.is_requester_steer(envelope, mode),
+        ):
             if (notice := pending_event.notice) is not None:
                 if notice.active:
                     notice.release()
@@ -469,16 +517,13 @@ class TurnIngress:
                     notice.hide_for_other_agent()
             return
         mentions_nobody = event.for_another_participant is None
-        # A replay its sender edits again carries something new.
-        conversations = self.deps.response_runner.lifecycle_coordinator
-        conversations.note_edited_source(event.event_id)
         if pending_event.notice is None:
             pending_event.notice = conversations.reserve_waiting_human_message(
                 target=target,
                 response_envelope=envelope,
                 mentions_nobody=mentions_nobody,
                 # The gate kept the mode the message was sent with on its edited content.
-                mode=mid_turn_mode(event.source.get("content")),
+                mode=mode,
                 visible_event_ids=pending_event.facts.routed_event_ids or None,
             )
         else:
@@ -625,6 +670,8 @@ class TurnIngress:
         key: CoalescingKey,
     ) -> float:
         """Resolve adaptive eligibility before queue admission without delaying ordinary text."""
+        if submission_marker_from_source(event.source) is not None:
+            return 0.0  # Marked events use the composer's submission window instead.
         participation = agent_participation(self.deps.runtime.config, self.deps.agent_name)
         if (
             participation is None
@@ -632,6 +679,16 @@ class TurnIngress:
             or key.thread_id is None
             or facts.source_kind != MESSAGE_SOURCE_KIND
             or not facts.origin.may_answer_interactive_prompt
+        ):
+            return 0.0
+        mention_context = await self.deps.resolver.extract_mention_context(room, event, thread_id=key.thread_id)
+        if (
+            self.deps.turn_policy.may_use_adaptive_participation_before_history(
+                context=mention_context,
+                room=room,
+                requester_user_id=facts.lane_requester_id,
+            )
+            is None
         ):
             return 0.0
         context = await self.deps.resolver.extract_dispatch_context(
@@ -722,7 +779,12 @@ class TurnIngress:
         if approval_card_event_id is not None and is_process_active_approval_card(approval_card_event_id):
             # The approval lookup awaits, so a reply that falls through to a turn takes its place in the lane first:
             # a later message cannot overtake it.
-            ticket = self.reserve_prompt_ingress_order(room, facts.lane_requester_id, receipt_time=receipt_time)
+            ticket = self.reserve_prompt_ingress_order(
+                room,
+                facts.lane_requester_id,
+                receipt_time=receipt_time,
+                submission_id=None if is_edit else _submission_id_from_source(turn_event.source),
+            )
         try:
             if await self._approval_reply_consumed(room, event):
                 # Its card answers it, so a message that waited for the approval is not skipped as older than it.
@@ -796,7 +858,12 @@ class TurnIngress:
         )
         attach_dispatch_pipeline_timing(event.source, dispatch_timing)
         if ticket is None:
-            ticket = self.reserve_prompt_ingress_order(room, facts.lane_requester_id, receipt_time=receipt_time)
+            ticket = self.reserve_prompt_ingress_order(
+                room,
+                facts.lane_requester_id,
+                receipt_time=receipt_time,
+                submission_id=None if is_edit else _submission_id_from_source(turn_event.source),
+            )
         try:
             if is_edit:
                 ticket.close()
@@ -880,7 +947,12 @@ class TurnIngress:
             )
             return TurnDispatchOutcome.INTENTIONALLY_IGNORED
         await ensure_room_membership_synced(self._client(), room, sender_id=facts.lane_requester_id)
-        ticket = self.reserve_prompt_ingress_order(room, facts.lane_requester_id, receipt_time=receipt_time)
+        ticket = self.reserve_prompt_ingress_order(
+            room,
+            facts.lane_requester_id,
+            receipt_time=receipt_time,
+            submission_id=_submission_id_from_source(event.source),
+        )
         try:
             claimed = await ticket.claim_turn(TurnRecord.create([event.event_id], completed=False))
             if claimed is not None:

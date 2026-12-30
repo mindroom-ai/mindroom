@@ -1,7 +1,7 @@
 import { render, screen, waitFor } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import BillingPage from '../page'
-import { getPricingConfig } from '@/lib/api'
+import { getPricingConfig, listInstances } from '@/lib/api'
 import { useSubscription } from '@/hooks/useSubscription'
 
 jest.mock('@/hooks/useSubscription', () => ({
@@ -10,6 +10,7 @@ jest.mock('@/hooks/useSubscription', () => ({
 
 jest.mock('@/lib/api', () => ({
   createPortalSession: jest.fn(),
+  listInstances: jest.fn(),
   getPricingConfig: jest.fn(),
 }))
 
@@ -50,7 +51,7 @@ const enterprisePricing = {
 
 const noPlanPricing = {
   ...enterprisePricing,
-  trial: { enabled: true, days: 3, applicable_plans: ['byok', 'hobby', 'pro'] },
+  trial: { enabled: false, days: 3, applicable_plans: ['byok', 'hobby', 'pro'] },
   plans: {
     free: {
       name: 'No plan',
@@ -69,6 +70,7 @@ const noPlanPricing = {
 describe('BillingPage', () => {
   beforeEach(() => {
     jest.clearAllMocks()
+    ;(listInstances as jest.Mock).mockResolvedValue({ instances: [{ status: 'stopped', lifecycle_stopped_at: '2026-12-01' }] })
     ;(useSubscription as jest.Mock).mockReturnValue({
       subscription: {
         tier: 'enterprise',
@@ -122,7 +124,15 @@ describe('BillingPage', () => {
     expect(await screen.findByText(shown)).toBeInTheDocument()
   })
 
-  it('shows an account without a plan as No plan with a way to choose one', async () => {
+  it('shows a load error instead of claiming a missing subscription has no plan', async () => {
+    ;(useSubscription as jest.Mock).mockReturnValue({ subscription: null, loading: false })
+    render(<BillingPage />)
+
+    expect(await screen.findByText(/could not load your subscription/i)).toBeInTheDocument()
+    expect(screen.queryByText('No plan')).not.toBeInTheDocument()
+  })
+
+  it('hides purchase options for an account without a plan', async () => {
     ;(useSubscription as jest.Mock).mockReturnValue({
       subscription: { tier: 'free', status: 'active', stripe_subscription_id: null },
       loading: false,
@@ -139,13 +149,51 @@ describe('BillingPage', () => {
     expect(screen.queryByText('$0/month')).not.toBeInTheDocument()
     expect(screen.queryByText('Active')).not.toBeInTheDocument()
     expect(screen.queryByText('Plan Includes:')).not.toBeInTheDocument()
-    expect(screen.getByRole('link', { name: 'Choose a plan' })).toHaveAttribute('href', '/dashboard/billing/upgrade')
-    expect(screen.getByText(/Choose a plan to run a hosted MindRoom instance; your first plan starts with a 3-day free trial\./)).toBeInTheDocument()
+    expect(screen.getByText(/new hosted subscriptions are paused/i)).toBeInTheDocument()
+    expect(screen.queryByText('Available Plans')).not.toBeInTheDocument()
+    expect(screen.queryByText(/Choose a plan/i)).not.toBeInTheDocument()
+    expect(screen.queryByText(/free trial/i)).not.toBeInTheDocument()
   })
 
-  it('lets a lapsed plan holder choose their old plan again', async () => {
+  it('shows an existing trial countdown even when new trials are disabled', async () => {
     ;(useSubscription as jest.Mock).mockReturnValue({
-      subscription: { tier: 'hobby', status: 'cancelled', can_run_instances: false, stripe_subscription_ended: true, stripe_subscription_id: null },
+      subscription: {
+        tier: 'hobby', status: 'trialing', can_run_instances: true,
+        stripe_subscription_ended: false, stripe_subscription_id: 'sub_existing_trial',
+        trial_ends_at: new Date(Date.now() + 36 * 60 * 60 * 1000).toISOString(),
+      },
+      loading: false,
+      refresh: jest.fn(),
+    })
+    ;(getPricingConfig as jest.Mock).mockResolvedValue(noPlanPricing)
+
+    render(<BillingPage />)
+
+    expect(await screen.findByText(/Free trial until:/)).toBeInTheDocument()
+    expect(screen.getByText(/2 days remaining/)).toBeInTheDocument()
+  })
+
+  it.each([{ instances: [] }, { instances: [{ status: 'deprovisioned', lifecycle_stopped_at: '2026-12-01' }] }])(
+    'keeps portal access without purchase prompts after an ended plan with $instances',
+    async result => {
+      ;(listInstances as jest.Mock).mockResolvedValue(result)
+      ;(useSubscription as jest.Mock).mockReturnValue({
+        subscription: { account_id: 'owner', tier: 'hobby', status: 'cancelled', stripe_subscription_ended: true, stripe_subscription_id: 'sub_123' },
+        loading: false,
+      })
+
+      render(<BillingPage />)
+
+      expect(await screen.findByRole('link', { name: 'Self-host MindRoom' })).toHaveAttribute('href', '/#self-host')
+      expect(screen.getByRole('button', { name: 'Manage Subscription' })).toBeEnabled()
+      expect(screen.queryByText('Available Plans')).not.toBeInTheDocument()
+      expect(screen.queryByText(/Choose a plan/i)).not.toBeInTheDocument()
+    }
+  )
+
+  it('lets a lapsed plan holder with a retained workspace choose their old plan again', async () => {
+    ;(useSubscription as jest.Mock).mockReturnValue({
+      subscription: { account_id: 'owner', tier: 'hobby', status: 'cancelled', can_run_instances: false, stripe_subscription_ended: true, stripe_subscription_id: null },
       loading: false,
       refresh: jest.fn(),
     })
@@ -160,6 +208,8 @@ describe('BillingPage', () => {
     render(<BillingPage />)
 
     expect(await screen.findByRole('button', { name: 'Choose Hobby' })).toBeInTheDocument()
+    expect(listInstances).toHaveBeenCalledWith('owner')
+    expect(screen.getByText(/if your workspace is still retained/i)).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Choose Your own keys' })).toBeInTheDocument()
     expect(screen.queryByText('Contact support to downgrade')).not.toBeInTheDocument()
   })
@@ -187,9 +237,10 @@ describe('BillingPage', () => {
     expect(screen.queryByText(new Date('2026-09-04T12:00:00Z').toLocaleDateString())).not.toBeInTheDocument()
   })
 
-  it('asks an ended plan to choose a plan instead of updating its old payment method', async () => {
+  it('keeps conditional recovery available if the workspace lookup fails', async () => {
+    ;(listInstances as jest.Mock).mockRejectedValue(new Error('offline'))
     ;(useSubscription as jest.Mock).mockReturnValue({
-      subscription: { tier: 'hobby', status: 'cancelled', can_run_instances: false, stripe_subscription_ended: true, stripe_subscription_id: 'sub_123' },
+      subscription: { account_id: 'owner', tier: 'hobby', status: 'cancelled', can_run_instances: false, stripe_subscription_ended: true, stripe_subscription_id: 'sub_123' },
       loading: false,
       refresh: jest.fn(),
     })
@@ -197,13 +248,17 @@ describe('BillingPage', () => {
 
     render(<BillingPage />)
 
-    expect(await screen.findByText('Choose a plan to add a payment method.')).toBeInTheDocument()
+    expect(await screen.findByText(/if your workspace is still retained/i)).toBeInTheDocument()
+    expect(screen.getByText('Available Plans')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /Update Payment Method/ })).not.toBeInTheDocument()
   })
 
-  it('keeps an unpaid plan current and points to fixing billing instead of a new checkout', async () => {
+  it.each([
+    ['unpaid', /stopped until billing is fixed/],
+    ['incomplete', /A successful payment is required/],
+  ])('keeps a plan with status %s current and points to billing instead of a new checkout', async (status, message) => {
     ;(useSubscription as jest.Mock).mockReturnValue({
-      subscription: { tier: 'hobby', status: 'unpaid', can_run_instances: false, stripe_subscription_ended: false, stripe_subscription_id: 'sub_123' },
+      subscription: { tier: 'hobby', status, can_run_instances: false, stripe_subscription_ended: false, stripe_subscription_id: 'sub_123' },
       loading: false,
       refresh: jest.fn(),
     })
@@ -217,7 +272,7 @@ describe('BillingPage', () => {
 
     render(<BillingPage />)
 
-    expect(await screen.findByText(/stopped until billing is fixed/)).toBeInTheDocument()
+    expect(await screen.findByText(message)).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Choose Hobby' })).not.toBeInTheDocument()
     expect(screen.getByText('Contact support to downgrade')).toBeInTheDocument()
   })

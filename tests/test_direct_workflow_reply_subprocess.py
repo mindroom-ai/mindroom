@@ -7,11 +7,11 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mindroom.config.models import ToolConfigEntry
-from mindroom.constants import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
 from mindroom.history.request_messages import scope_history_messages
 from mindroom.history.storage import remove_history_of_redacted_events
 from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
 from mindroom.matrix.visible_body import visible_content_from_content
+from mindroom.run_metadata_keys import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
 from mindroom.script_runs.store import ScriptRunStore
 from mindroom.shell.supervisor import background_script_supervision_supported
 from mindroom.workflow_runs.models import WorkflowRunState

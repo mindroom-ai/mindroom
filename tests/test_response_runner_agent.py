@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 from zoneinfo import ZoneInfo
 
+import httpx
 import nio
 import pytest
 
@@ -21,27 +22,13 @@ from mindroom import reply_lifecycle as rl
 from mindroom.approval.continuation_runner import ApprovalContinuationRunner
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.cancellation import _SYNC_RESTART_CANCEL_MSG
-from mindroom.config.agent import AgentConfig
+from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.judgment import LLMJudgmentConfig, TypeSafeJudgmentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ToolConfigEntry
 from mindroom.config.participation import ParticipationConfig
 from mindroom.config.room_activity import AgentRoomActivityConfig
-from mindroom.constants import (
-    ACTING_REQUESTER_KEY,
-    AI_RUN_METADATA_KEY,
-    ATTACHMENT_IDS_KEY,
-    COMPACTION_NOTICE_CONTENT_KEY,
-    COMPACTIONS_CONTENT_KEY,
-    FORK_CONTENT_KEY,
-    SILENT_SCHEDULE_NO_REPLY_TOKEN,
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_PENDING,
-    STREAM_STATUS_STREAMING,
-    TOOL_TRACE_CONTENT_KEY,
-    RuntimePaths,
-)
+from mindroom.constants import ACTING_REQUESTER_KEY, ATTACHMENT_IDS_KEY, FORK_CONTENT_KEY, RuntimePaths
 from mindroom.conversation_resolver import MessageContext
 from mindroom.dispatch_source import (
     MESSAGE_SOURCE_KIND,
@@ -81,6 +68,16 @@ from mindroom.matrix.client_delivery import (
 from mindroom.matrix.conversation_reads import DeliveredResponse
 from mindroom.matrix.provenance import FrozenContent
 from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
+from mindroom.matrix_content_keys import (
+    COMPACTION_NOTICE_CONTENT_KEY,
+    COMPACTIONS_CONTENT_KEY,
+    SILENT_SCHEDULE_NO_REPLY_TOKEN,
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_PENDING,
+    STREAM_STATUS_STREAMING,
+    TOOL_TRACE_CONTENT_KEY,
+)
 from mindroom.message_target import MessageTarget
 from mindroom.post_response_effects import (
     apply_post_response_effects as post_response_effects_apply_post_response_effects,
@@ -97,14 +94,17 @@ from mindroom.response_payload_preparation import (
 from mindroom.response_runner import ResponseRunner
 from mindroom.response_sources import Owned, ResponseSources, Unclaimed, UnclaimedReason
 from mindroom.response_turn import PausedAttempt, ResponsePausedForApproval
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.session_storage.types import ConversationSession
 from mindroom.streaming import PausePresentationError, StreamCompletion, StreamingDeliveryError
 from mindroom.timing import DispatchPipelineTiming
 from mindroom.tool_system import sandbox_proxy
+from mindroom.tool_system.worker_routing import private_instance_scope_root_path, thread_worker_key
 from mindroom.turn_policy import PreparedDispatch
 from mindroom.turn_store import SourcePreparation
 from mindroom.workers.models import WorkerHandle, WorkerReadyProgress, WorkerSpec
 from mindroom.workers.progress import WorkerWarmupProgress
+from mindroom.workers.runtime import idle_worker_cleanup_owner
 from tests.bot_helpers import (
     AgentBotTestBase,
     _hook_envelope,
@@ -144,7 +144,12 @@ from tests.support.turn_deps import install_runtime_journal_support, unwrap_extr
 from tests.support.turn_inputs import message_origin, request_envelope
 from tests.support.turn_mocks import install_model_providers, patch_response_runner_module
 from tests.test_event_journal_store import admit
-from tests.test_sandbox_proxy import _FakeResponse, _static_worker_manager_lease, _StreamsFromPost
+from tests.test_sandbox_proxy import (
+    _FakeResponse,
+    _SpecRecordingWorkerManager,
+    _static_worker_manager_lease,
+    _StreamsFromPost,
+)
 from tests.threading_helpers import seed_thread_history
 
 if TYPE_CHECKING:
@@ -323,7 +328,9 @@ class TestAgentBot(AgentBotTestBase):
             ),
         )
 
-        delivery_items = [item for item in prepared.system_enrichment_items if item.key == "silent_schedule_delivery"]
+        delivery_items = [
+            item for item in prepared.transient_enrichment_items if item.key == "silent_schedule_delivery"
+        ]
         assert bool(delivery_items) is expects_quiet_instruction
         if delivery_items:
             instruction = delivery_items[0]
@@ -774,7 +781,7 @@ class TestAgentBot(AgentBotTestBase):
         foreground_entry = await ctx.compaction_lifecycle.start(
             CompactionLifecycleStart("auto", ctx.session_id, "agent:calculator", "default", 30_000, 24_000, 20),
         )
-        assert (foreground_entry is None) is allows_no_report_response
+        assert foreground_entry is not None
 
     @pytest.mark.asyncio
     async def test_agent_reply_includes_matrix_metadata_when_openclaw_compat_enabled(
@@ -1986,8 +1993,8 @@ class TestAgentBot(AgentBotTestBase):
                 ),
             )
 
-        if scheduled_tasks:
-            await asyncio.gather(*scheduled_tasks)
+            if scheduled_tasks:
+                await asyncio.gather(*scheduled_tasks)
 
         turn = answer.call_args.args[0]
         assert turn.prompt == "What time is it?"
@@ -2089,8 +2096,8 @@ class TestAgentBot(AgentBotTestBase):
                 ),
             )
 
-        if scheduled_tasks:
-            await asyncio.gather(*scheduled_tasks)
+            if scheduled_tasks:
+                await asyncio.gather(*scheduled_tasks)
 
         turn = answer.call_args.args[0]
         assert turn.prompt == "What time is it?"
@@ -2101,27 +2108,23 @@ class TestAgentBot(AgentBotTestBase):
         assert turn.thread_history[2].body == "Existing agent reply"
 
         assert len(stored_calls) == 1
-        store_args, _ = stored_calls[0]
+        store_args, store_kwargs = stored_calls[0]
+        assert store_kwargs["team_name"] is None
+        assert store_kwargs["source"].room_state_events_querier is not None
+        assert store_args[3] is config
         assert store_args[0] == "What time is it?"
         assert store_args[5] == thread_history
         assert store_args[6] == "@alice:localhost"
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("source_kind", "expects_streaming"),
-        [
-            (SILENT_SCHEDULE_SOURCE_KIND, False),
-            (SCHEDULED_SOURCE_KIND, True),
-        ],
-    )
-    async def test_generate_response_disables_streaming_only_for_silent_schedules(
+    @pytest.mark.parametrize("source_kind", [SILENT_SCHEDULE_SOURCE_KIND, SCHEDULED_SOURCE_KIND])
+    async def test_generate_response_enables_streaming_and_stop_for_automations(
         self,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
         source_kind: str,
-        expects_streaming: bool,
     ) -> None:
-        """Silent scheduled turns override an enabled room without changing ordinary schedules."""
+        """Enabled streaming and Stop apply to both silent and visible schedules."""
 
         async def run_cancellable_response(*_args: object, **kwargs: object) -> FinalDeliveryOutcome:
             response_function = cast(
@@ -2177,9 +2180,9 @@ class TestAgentBot(AgentBotTestBase):
             )
 
         deliver.assert_awaited_once()
-        assert deliver.await_args.kwargs["use_streaming"] is expects_streaming
-        assert send_text.await_count == int(expects_streaming)
-        assert run_attempt.await_args.kwargs["show_stop_button"] is expects_streaming
+        assert deliver.await_args.kwargs["use_streaming"] is True
+        send_text.assert_awaited_once()
+        assert run_attempt.await_args.kwargs["show_stop_button"] is True
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -2189,14 +2192,14 @@ class TestAgentBot(AgentBotTestBase):
             (SILENT_SCHEDULE_NO_REPLY_TOKEN, None),
         ],
     )
-    async def test_silent_schedule_agent_default_path_emits_only_final_finding(
+    async def test_silent_schedule_receipt_records_the_answer_or_no_report(
         self,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
         response_text: str,
         expected_event_id: str | None,
     ) -> None:
-        """Default agent progress stays hidden, including explicit no-report acknowledgments."""
+        """The same started receipt records a finding or no report when streaming is disabled."""
         typing_events: list[str] = []
 
         @asynccontextmanager
@@ -2205,33 +2208,20 @@ class TestAgentBot(AgentBotTestBase):
             yield
 
         config = self._config_for_storage(tmp_path)
-        assert config.defaults.enable_streaming is True
-        assert config.defaults.show_stop_button is True
-        assert config.defaults.show_tool_calls is True
+        config.defaults.enable_streaming = False
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
         bot.client = _make_matrix_client_mock()
+        unique_room_send_responses(bot.client, prefix="$response")
         _set_knowledge_for_agent(bot, MagicMock(return_value=None))
         mock_ai_response = AsyncMock(return_value=response_text)
 
         with (
             patch_response_runner_module(
-                should_use_streaming=AsyncMock(return_value=True),
+                should_use_streaming=AsyncMock(return_value=False),
                 typing_indicator=record_typing,
                 stream_agent_response=streamed_answer(mock_ai_response),
             ),
             patch.object(LockedTurns, "memory_persistence", return_value=None),
-            patch(
-                "mindroom.delivery_gateway.DeliveryGateway._send_content",
-                new=AsyncMock(return_value=DeliveredMatrixEvent("$response", {})),
-            ) as send_text,
-            patch(
-                "mindroom.delivery_gateway.DeliveryGateway._edit_content",
-                new=AsyncMock(return_value=DeliveredMatrixEvent("$response", {})),
-            ) as edit_text,
-            patch(
-                "mindroom.delivery_gateway.DeliveryGateway.add_reply_stop_button",
-                new=AsyncMock(),
-            ) as add_stop_button,
         ):
             fate = await bot._response_runner.generate_response(
                 ResponseRequest(
@@ -2261,13 +2251,19 @@ class TestAgentBot(AgentBotTestBase):
         assert reply.terminal
         assert mock_ai_response.await_args.args[0].allow_no_report_response is True
         assert typing_events == []
-        assert send_text.await_count == int(expected_event_id is not None)
+        messages = [
+            send.kwargs["content"]
+            for send in bot.client.room_send.await_args_list
+            if send.kwargs["message_type"] == "m.room.message"
+        ]
+        parent, *edits = messages
+        assert parent["io.mindroom.start_collapsed"] is True
         if expected_event_id is not None:
-            assert send_text.await_args.args[2]["body"] == "Finding"
-        edit_text.assert_not_awaited()
-        bot.client.room_redact.assert_not_awaited()
-        add_stop_button.assert_not_awaited()
-        bot.client.room_send.assert_not_awaited()
+            [finding] = edits
+            assert finding["m.new_content"]["body"] == "Finding"
+            assert finding["m.relates_to"]["event_id"] == reply.event_id
+        else:
+            assert not edits
         receipt_path = (
             runtime_paths_for(config).storage_root
             / "agents"
@@ -2320,26 +2316,28 @@ class TestAgentBot(AgentBotTestBase):
                 "_prepare_request_after_lock",
                 AsyncMock(side_effect=RuntimeError("preparation failed")),
             ),
-            pytest.raises(RuntimeError, match="preparation failed"),
         ):
-            await bot._response_runner.generate_response(
-                ResponseRequest(
-                    sources=ResponseSources(
-                        pending_event_ids=("$event",),
-                        logical_source_event_ids=("$event",),
-                    ),
-                    prompt="Check for updates",
-                    thread_history=[],
-                    user_id="@alice:localhost",
-                    response_envelope=request_envelope(
-                        room_id="!test:localhost",
-                        reply_to_event_id="$event",
+            assert (
+                await bot._response_runner.generate_response(
+                    ResponseRequest(
+                        sources=ResponseSources(
+                            pending_event_ids=("$event",),
+                            logical_source_event_ids=("$event",),
+                        ),
                         prompt="Check for updates",
+                        thread_history=[],
                         user_id="@alice:localhost",
-                        agent_name=bot.agent_name,
-                        source_kind=SILENT_SCHEDULE_SOURCE_KIND,
+                        response_envelope=request_envelope(
+                            room_id="!test:localhost",
+                            reply_to_event_id="$event",
+                            prompt="Check for updates",
+                            user_id="@alice:localhost",
+                            agent_name=bot.agent_name,
+                            source_kind=SILENT_SCHEDULE_SOURCE_KIND,
+                        ),
                     ),
-                ),
+                )
+                == Owned()
             )
 
         receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
@@ -2422,9 +2420,9 @@ class TestAgentBot(AgentBotTestBase):
             runtime_paths: RuntimePaths,
             timezone: str,
             model_prompt: str | None = None,
-        ) -> tuple[str, Sequence[ResolvedVisibleMessage], str, list[ResolvedVisibleMessage]]:
+        ) -> tuple[str, list[ResolvedVisibleMessage]]:
             _ = config, runtime_paths, timezone
-            return prompt, thread_history, model_prompt or prompt, list(thread_history)
+            return model_prompt or prompt, list(thread_history)
 
         stale_history = [
             _visible_message(
@@ -2461,7 +2459,7 @@ class TestAgentBot(AgentBotTestBase):
             patch_response_runner_module(
                 should_use_streaming=AsyncMock(return_value=False),
                 stream_agent_response=streamed_answer(answer),
-                prepare_memory_and_model_context=passthrough_prepare_context,
+                prepare_model_context=passthrough_prepare_context,
                 apply_post_response_effects=AsyncMock(),
             ),
         ):
@@ -2492,6 +2490,7 @@ class TestAgentBot(AgentBotTestBase):
             "!test:localhost",
             "$thread",
             requester_id="@alice:localhost",
+            include_cross_room_forks=True,
         )
         turn = answer.call_args.args[0]
         assert list(turn.thread_history) == fresh_history
@@ -2638,8 +2637,8 @@ class TestAgentBot(AgentBotTestBase):
                 ),
             )
 
-        if scheduled_tasks:
-            await asyncio.gather(*scheduled_tasks)
+            if scheduled_tasks:
+                await asyncio.gather(*scheduled_tasks)
 
         assert len(sent_contents) == 1
         content = sent_contents[0]
@@ -2739,8 +2738,8 @@ class TestAgentBot(AgentBotTestBase):
                 ),
             )
 
-        if scheduled_tasks:
-            await asyncio.gather(*scheduled_tasks)
+            if scheduled_tasks:
+                await asyncio.gather(*scheduled_tasks)
 
         assert mock_fetch_thread_history.await_count >= 1
         assert all(
@@ -2765,15 +2764,20 @@ class TestAgentBot(AgentBotTestBase):
         assert "thread_summary_!test:localhost_$thread" in scheduled_names
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["ordinary-queued", "ordinary", "visible-automation"])
     async def test_generate_response_keeps_first_turn_follow_up_effects_in_new_thread(
         self,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
+        mode: str,
     ) -> None:
         """First-turn threaded replies should keep compaction notices and summaries in the resolved thread."""
+        visible_automation = mode == "visible-automation"
 
         # A requested compaction keeps its own notice; an automatic one is recorded on the reply instead.
         async def fake_ai_response(ctx: ResponseTurnContext, *_args: object, **_kwargs: object) -> str:
+            if mode != "ordinary-queued":
+                assert await recorded_reply_event(bot, root_event_id) == "$response"
             await ctx.compaction_lifecycle.start(
                 CompactionLifecycleStart(
                     mode="manual",
@@ -2819,9 +2823,15 @@ class TestAgentBot(AgentBotTestBase):
         scope = HistoryScope(kind="agent", scope_id=bot.agent_name)
         storage = bot._conversation_state_writer.create_storage(None, scope=scope)
         session = ConversationSession(session_id=resolved_target.session_id, kind="agent", owner_id=bot.agent_name)
-        session.metadata = with_force_compaction(session.metadata)
+        if mode != "ordinary":
+            session.metadata = with_force_compaction(session.metadata)
         seed_session(storage, session)
-        response_envelope = replace(_hook_envelope(source_event_id=root_event_id), target=resolved_target)
+        response_envelope = replace(
+            _hook_envelope(source_event_id=root_event_id),
+            target=resolved_target,
+            origin=message_origin(source_kind=SCHEDULED_SOURCE_KIND if visible_automation else MESSAGE_SOURCE_KIND),
+        )
+        schedule = {"task_id": "poll", "trigger_event_id": root_event_id} if visible_automation else None
 
         with (
             patch("mindroom.reply_turn.request.typing_indicator", _noop_typing_indicator),
@@ -2864,11 +2874,12 @@ class TestAgentBot(AgentBotTestBase):
                     thread_history=[],
                     user_id="@alice:localhost",
                     response_envelope=response_envelope,
+                    silent_schedule=schedule,
                 ),
             )
 
-        if scheduled_tasks:
-            await asyncio.gather(*scheduled_tasks)
+            if scheduled_tasks:
+                await asyncio.gather(*scheduled_tasks)
 
         mock_thread_summary.assert_awaited_once_with(
             client=bot.client,
@@ -2886,7 +2897,7 @@ class TestAgentBot(AgentBotTestBase):
         mock_send_compaction_lifecycle_start.assert_awaited_once()
         compaction_notice_kwargs = mock_send_compaction_lifecycle_start.await_args.kwargs
         assert compaction_notice_kwargs["target"].resolved_thread_id == root_event_id
-        assert compaction_notice_kwargs["reply_to_event_id"] == root_event_id
+        assert compaction_notice_kwargs["reply_to_event_id"] == ("$response" if mode == "ordinary" else root_event_id)
         assert "thread_summary_!test:localhost_$root_event" in scheduled_names
 
     @pytest.mark.asyncio
@@ -3057,7 +3068,7 @@ class TestAgentBot(AgentBotTestBase):
                     response_envelope=response_envelope,
                 ),
             )
-        assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=bot._runtime_view)
+            assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=bot._runtime_view)
 
         assert not any(COMPACTION_NOTICE_CONTENT_KEY in content for content in sent_contents)
         # The final answer edits the reply's placeholder; its new content carries the compaction.
@@ -3642,6 +3653,100 @@ class TestAgentBot(AgentBotTestBase):
         assert notice_shown.is_set() is streaming
         [ready] = [event for event in reported if event.phase == "ready"]
         assert timing.metadata["worker_wait_ms"] == round(ready.elapsed_seconds * 1000, 1)
+
+    @pytest.mark.asyncio
+    async def test_a_private_agent_routes_first_and_later_turns_to_their_thread_compute(
+        self,
+        mock_agent_user: AgentMatrixUser,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Run the actual shell toolkit from a first turn, follow-up, another thread, and another requester."""
+        config = self._config_for_storage(tmp_path)
+        config.memory.backend = "none"
+        agent = config.agents["calculator"]
+        agent.tools = ["shell"]
+        agent.private = AgentPrivateConfig(per="user", root="workspace")
+        agent.thread_workers = True
+        paths = replace(
+            runtime_paths_for(config),
+            process_env={
+                "MINDROOM_WORKER_BACKEND": "kubernetes",
+                "MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS": "60",
+            },
+        )
+        bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=paths)
+        install_direct_response_admission(bot)
+        bot.client = _make_matrix_client_mock()
+        unique_room_send_responses(bot.client, prefix="$response")
+        _set_knowledge_for_agent(bot, MagicMock(return_value=None))
+        payloads: list[dict[str, Any]] = []
+
+        class _Client(_StreamsFromPost):
+            def __init__(self, *, timeout: float) -> None:
+                del timeout
+
+            def __enter__(self) -> _Client:
+                return self
+
+            def __exit__(self, *_exc: object) -> None:
+                return
+
+            def post(self, url: str, *, json: dict[str, Any], headers: dict[str, str]) -> _FakeResponse:
+                del url, headers
+                payloads.append(json)
+                return _FakeResponse()
+
+        workers = _SpecRecordingWorkerManager()
+        monkeypatch.setattr(
+            sandbox_proxy,
+            "lease_primary_worker_manager",
+            lambda *_a, **_k: _static_worker_manager_lease(workers),
+        )
+        monkeypatch.setattr(httpx, "Client", _Client)
+        exchanges = [
+            ("@alice:localhost", "$a", None),
+            ("@alice:localhost", "$follow", "$a"),
+            ("@alice:localhost", "$b", None),
+            ("@bob:localhost", "$other", "$a"),
+        ]
+        model = ScriptedModel(
+            [
+                step
+                for i in range(len(exchanges))
+                for step in (calls(tool_call("run_shell_command", f"call-{i}", args="pwd")), answer("Done"))
+            ],
+        )
+        install_model_providers(monkeypatch, {"default": model})
+        room = "!test:localhost"
+        with idle_worker_cleanup_owner():
+            for requester, event_id, thread in exchanges:
+                target = MessageTarget.resolve(room, thread, event_id, thread_start_root_event_id=event_id)
+                envelope = request_envelope(room_id=room, reply_to_event_id=event_id, user_id=requester, target=target)
+                await _respond(
+                    bot,
+                    _response_request(
+                        room_id=room,
+                        reply_to_event_id=event_id,
+                        thread_id=thread,
+                        user_id=requester,
+                        response_envelope=envelope,
+                    ),
+                )
+
+        first, follow, other, bob = workers.specs
+        assert first.state_scope_worker_key is not None
+        assert bob.state_scope_worker_key is not None
+        assert first.state_scope_worker_key == follow.state_scope_worker_key == other.state_scope_worker_key
+        assert bob.state_scope_worker_key != first.state_scope_worker_key
+        assert first.worker_key == follow.worker_key == thread_worker_key(first.state_scope_worker_key, room, "$a")
+        assert other.worker_key == thread_worker_key(first.state_scope_worker_key, room, "$b")
+        assert bob.worker_key == thread_worker_key(bob.state_scope_worker_key, room, "$a")
+        workspace = (
+            private_instance_scope_root_path(paths.storage_root, first.state_scope_worker_key) / "calculator/workspace"
+        )
+        assert [body["base_dir"] for body in payloads[:3]] == [str(workspace.relative_to(paths.storage_root))] * 3
+        assert payloads[3]["base_dir"] != payloads[0]["base_dir"]
 
 
 class TestAdaptiveResponse(AgentBotTestBase):

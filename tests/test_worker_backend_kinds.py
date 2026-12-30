@@ -6,9 +6,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from mindroom.config.worker_backend import WorkerBackendError, WorkerBackendKind, worker_backend_kind
 from mindroom.constants import resolve_primary_runtime_paths
-from mindroom.workers.backend import WorkerBackendError
-from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
 
 if TYPE_CHECKING:
     from pathlib import Path

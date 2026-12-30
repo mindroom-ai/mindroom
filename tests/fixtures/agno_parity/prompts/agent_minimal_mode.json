@@ -28,7 +28,7 @@
           "extra_kwargs": {
             "api_key": "test-key"
           },
-          "id": "claude-sonnet-5-5",
+          "id": "claude-sonnet-5-6",
           "provider": "anthropic"
         }
       },
@@ -49,16 +49,12 @@
   "requests": [
     {
       "model": {
-        "id": "claude-sonnet-5-5",
+        "id": "claude-sonnet-5-6",
         "provider": "Anthropic"
       },
       "messages": [
         {
-          "content": "You are Operator (operator) in minimal mode.\nBash starts in your workspace.\nFile memory: `MEMORY.md`, `memory/`.\nOther tools and full agent context: `mindroom-agent --help`; call a tool with `mindroom-agent tools call TOOLKIT.FUNCTION '<json>'`.\nFor 3+ calls or to filter large output, use `mindroom-agent python`: `tool()`, `foreach(items, fn)`, `parallel([fn1, fn2])` (zero-arg callables, e.g. `lambda: tool(...)`), `search_tools()`, and `describe_tool()` are pre-imported. Example: `mindroom-agent python -c 'print(tool(\"toolkit.function\", arg=\"value\"))'`. Copy the exact toolkit and function names from discovery. See `mindroom-agent python --help` for more.\nToolkits callable through mindroom-agent: calculator, read_tool_output, scheduler, shell\nPrefer read-only commands.",
-          "role": "system"
-        },
-        {
-          "content": "<mindroom_session_context>\nCurrent date: <DATE> (UTC, UTC).\n</mindroom_session_context>",
+          "content": "You are Operator (operator) in minimal mode.\nBash starts in your workspace.\nFile memory: `MEMORY.md`, `memory/`.\nOther tools and full agent context: `mindroom-agent --help`; call a tool with `mindroom-agent tools call TOOLKIT.FUNCTION '<json>'`.\nFor 3+ calls or to filter large output, use `mindroom-agent python`: `tool()`, `foreach(items, fn)`, `parallel([fn1, fn2])` (zero-arg callables, e.g. `lambda: tool(...)`), `search_tools()`, and `describe_tool()` are pre-imported. Example: `mindroom-agent python -c 'print(tool(\"toolkit.function\", arg=\"value\"))'`. Copy the exact toolkit and function names from discovery. See `mindroom-agent python --help` for more.\nToolkits callable through mindroom-agent: calculator, read_tool_output, scheduler, shell\nPrefer read-only commands.\n\n`[meter]` lines are runtime telemetry for your use, not messages; never reply to them.",
           "role": "system"
         },
         {
@@ -67,6 +63,10 @@
         },
         {
           "content": "Current message:\n<msg event_id=\"$current:localhost\" from=\"@user:localhost\" ts=\"2026-09-21 14:14 UTC\"><![CDATA[How much free disk space is left?]]></msg>",
+          "role": "user"
+        },
+        {
+          "content": "<mindroom_transient_context>\n<mindroom_session_context>\nCurrent date: <DATE> (UTC, UTC).\n</mindroom_session_context>\n</mindroom_transient_context>",
           "role": "user"
         }
       ],
@@ -96,6 +96,24 @@
             },
             "required": [
               "command"
+            ],
+            "additionalProperties": false
+          }
+        },
+        {
+          "name": "start_goal",
+          "description": "Propose goal mode for multi-step tasks that benefit from autonomous work until you call complete_goal.\n\nDo not use for simple questions or quick replies. Call start_goal alone, not in a batch. The user must approve it.\n",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "goal": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4000
+              }
+            },
+            "required": [
+              "goal"
             ],
             "additionalProperties": false
           }

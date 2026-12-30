@@ -106,6 +106,18 @@ if TYPE_CHECKING:
 _DEFAULT_TEST_COMPACTION = CompactionConfig()
 
 
+def codex_history_model(slot: str | None, *fallbacks: str) -> ModelConfig:
+    """Build same-upstream Codex aliases with enough context for test summaries."""
+    extra = {"auth_scope": "user"} if slot is None else {"auth_scope": "user", "connection": slot}
+    return ModelConfig(
+        provider="codex",
+        id="same-upstream",
+        context_window=48_000,
+        extra_kwargs=extra,
+        fallbacks=list(fallbacks),
+    )
+
+
 def stored_turn(turn: TurnMessages, *, requester: str) -> RunRecord:
     """Return the run that stores ``turn`` and the answer "Answered.", each message as a load reads it back."""
     messages = [*turn.in_request_order(), Message(role="assistant", content="Answered.")]
@@ -207,7 +219,8 @@ def _summarizer(
     """Return a summarizer for the test agent's scope, by default with the production summary prompt."""
     return Summarizer(
         model=SummaryModel(model or summary_model(), name, input_budget_tokens),
-        fallback=fallback,
+        primary_input_budget_tokens=input_budget_tokens,
+        fallbacks=(fallback,) if fallback is not None else (),
         prompt=prompt,
         timeout_seconds=timeout_seconds,
         history_settings=history_settings,
@@ -816,7 +829,7 @@ class SummaryCalls:
         timeout_seconds: float,  # noqa: ARG002
         on_usage: SummaryUsageRecorder | None = None,
         keep_thinking_setting: bool = False,  # noqa: ARG002
-        allow_transient_fallback: bool = False,  # noqa: ARG002
+        committed_work: asyncio.Event | None = None,  # noqa: ARG002
     ) -> str:
         self.inputs.append(summary_input)
         self.prompts.append(summary_prompt)
@@ -895,8 +908,13 @@ def trace_store_statements(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     statements: list[str] = []
     connect = store_module.connect_conversation_database
 
-    def traced_connect(path: Path) -> sqlite3.Connection:
-        connection = connect(path)
+    def traced_connect(
+        path: Path,
+        *,
+        timeout: float = store_module.BUSY_TIMEOUT_SECONDS,
+        create: bool = True,
+    ) -> sqlite3.Connection:
+        connection = connect(path, timeout=timeout, create=create)
         connection.set_trace_callback(statements.append)
         return connection
 

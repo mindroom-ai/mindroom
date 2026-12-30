@@ -4,16 +4,17 @@ from __future__ import annotations
 
 import pytest
 
-from mindroom.constants import (
+from mindroom.constants import VISIBLE_ROUTER_VOICE_ECHO_KEY
+from mindroom.matrix.message_builder import build_matrix_edit_content, build_message_content
+from mindroom.matrix.segmented_messages import segment_matrix_content
+from mindroom.matrix_content_keys import (
     RESOLVED_IN_TURN_KEY,
     STREAM_STATUS_COMPLETED,
     STREAM_STATUS_KEY,
     STREAM_STATUS_PENDING,
     STREAM_STATUS_STREAMING,
-    VISIBLE_ROUTER_VOICE_ECHO_KEY,
+    TOOL_APPROVAL_CONTENT_KEY,
 )
-from mindroom.matrix.message_builder import build_matrix_edit_content, build_message_content
-from mindroom.matrix.segmented_messages import segment_matrix_content
 from mindroom.thread_auto_reopen import _event_origin_server_ts, extract_auto_reopen_reply
 from mindroom.thread_snooze import THREAD_SNOOZE_CONTENT_KEY
 
@@ -74,6 +75,14 @@ _QUALIFYING = [
         _reply(sender=BOT, content=_msg("m.notice", **{"io.mindroom.workflow_question": {"status": "open"}})),
     ),
     ("approval", _reply(event_type="io.mindroom.tool_approval", sender=BOT, content={"m.relates_to": THREAD_REL})),
+    (
+        "approval-notice",
+        _reply(sender=BOT, content=_msg("m.notice", **{TOOL_APPROVAL_CONTENT_KEY: True}, status="pending")),
+    ),
+    (
+        "settled-approval",
+        _reply(sender=BOT, content=_msg("m.notice", **{TOOL_APPROVAL_CONTENT_KEY: True}, status="approved")),
+    ),
     ("human-spoof-resolved", _reply(sender=HUMAN, content=_msg(**{RESOLVED_IN_TURN_KEY: True}))),
     ("human-spoof-snooze", _reply(sender=HUMAN, content=_msg(**{THREAD_SNOOZE_CONTENT_KEY: {"event": "ended"}}))),
     ("human-spoof-voice-echo", _reply(sender=HUMAN, content=_msg(**{VISIBLE_ROUTER_VOICE_ECHO_KEY: True}))),
@@ -91,6 +100,11 @@ _IGNORED = [
     ("managed-resolved-in-turn", _reply(sender=BOT, content=_msg(**{RESOLVED_IN_TURN_KEY: True}))),
     ("managed-voice-echo", _reply(sender=BOT, content=_msg(**{VISIBLE_ROUTER_VOICE_ECHO_KEY: True}))),
     ("managed-plain-notice", _reply(sender=BOT, content=_msg("m.notice"))),
+    (
+        "approval-notice-edit",
+        _reply(sender=BOT, content=_msg("m.notice", **{TOOL_APPROVAL_CONTENT_KEY: True, "m.relates_to": EDIT_REL})),
+    ),
+    ("human-approval-notice", _reply(content=_msg("m.notice", **{TOOL_APPROVAL_CONTENT_KEY: True}, status="pending"))),
     ("completed-notice", _reply(sender=BOT, content=_msg("m.notice", **{STREAM_STATUS_KEY: STREAM_STATUS_COMPLETED}))),
     (
         "saved-secret",

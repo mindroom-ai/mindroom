@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import sqlite3
 from contextlib import closing
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 
 from mindroom.history.types import HistoryScope
+from mindroom.session_storage import agent_storage
+from mindroom.session_storage.legacy_agno3_conversion import _prepare_at_startup
 from mindroom.session_storage.legacy_agno3_schema import AgnoTableNames, agno_runs_sql, agno_schema_sql
 from mindroom.session_storage.schema import (
     LOG_VERSION,
@@ -19,6 +22,7 @@ from mindroom.session_storage.schema import (
     quote_identifier,
     table_names,
 )
+from mindroom.session_storage.store import connect_conversation_database
 from tests.session_storage.goldens import golden_stores
 
 if TYPE_CHECKING:
@@ -193,6 +197,7 @@ _LOG_OBJECTS = [
     ("table", "code_sessions_log_tools", "code_sessions_log_tools"),
     ("table", "code_sessions_usage", "code_sessions_usage"),
     ("table", "sqlite_sequence", "sqlite_sequence"),
+    ("index", "idx_code_sessions_log_messages_run_id_message_id", "code_sessions_log_messages"),
     ("index", "idx_code_sessions_log_messages_run_id_ord", "code_sessions_log_messages"),
     ("index", "idx_code_sessions_log_runs_parent_run_id", "code_sessions_log_runs"),
     ("index", "idx_code_sessions_log_runs_session_id_seq", "code_sessions_log_runs"),
@@ -275,6 +280,45 @@ def test_the_schema_changes_nothing_when_run_again() -> None:
 
     assert after == before
     assert meta == [(1, LOG_VERSION, 7, "agent", "code")]
+
+
+@pytest.mark.parametrize("preparation", ["new", "startup"])
+def test_checkpoint_uses_folded_index(tmp_path: Path, preparation: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The checkpoint lookup searches only its run's folded rows, including on a database already at layout 8."""
+    names = TableNames("code")
+    path = names.database_path(tmp_path)
+    index = "idx_code_sessions_log_messages_run_id_message_id"
+    path.parent.mkdir()
+    with closing(_log_database(path)) as db:
+        if preparation != "new":
+            db.execute(f"DROP INDEX IF EXISTS {index}")
+        db.execute("PRAGMA journal_mode = WAL")
+        db.execute("INSERT INTO code_sessions (session_id, created_at) VALUES ('s', 1)")
+        db.executemany(
+            "INSERT INTO code_sessions_log_runs (run_id, session_id, kind, scope_key, status, seq, has_tools, "
+            "created_at, updated_at, record) VALUES (?, 's', 'agent', 'agent:code', 'paused', ?, 0, 1, 1, '{}')",
+            [("r1", 1), ("r2", 2)],
+        )
+        db.executemany(
+            "INSERT INTO code_sessions_log_messages VALUES (?, ?, ?, ?, '{}')",
+            [("r1", "folded", 0, 1), ("r1", "visible", 1, None), ("r2", "other", 0, 1)],
+        )
+        if preparation == "startup":
+            _prepare_at_startup(path, names, _OWNER, None, defer=True)
+            db.execute("BEGIN IMMEDIATE")  # A writer can make startup skip this current store.
+            connect_nowait = partial(connect_conversation_database, timeout=0)
+            monkeypatch.setattr(agent_storage, "connect_conversation_database", connect_nowait)
+            assert agent_storage.create_agent_state_storage("code", tmp_path).has_session("s")
+            assert db.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (index,)).fetchone() is None
+
+    if preparation == "startup":
+        _prepare_at_startup(path, names, _OWNER, None, defer=False)
+    lookup = "SELECT message_id FROM code_sessions_log_messages WHERE run_id = ? AND folded_by IS NOT NULL"
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute(lookup, ("r1",)).fetchall() == [("folded",)]
+        assert db.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        assert db.execute("SELECT version FROM code_sessions_log_meta").fetchone() == (LOG_VERSION,)
+        assert any(index in row[3] for row in db.execute(f"EXPLAIN QUERY PLAN {lookup}", ("r1",)))
 
 
 @pytest.mark.parametrize("row_id", [1, 2])

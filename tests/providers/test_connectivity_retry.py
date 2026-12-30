@@ -39,6 +39,7 @@ from mindroom.llm.provider import (
     Capabilities,
     ModelIdentity,
     ModelRequest,
+    ModelSelected,
     ReasoningDelta,
     RequestOverrides,
     StreamProgress,
@@ -374,6 +375,16 @@ async def test_committed_attempt_never_retries(
     with pytest.raises(ProviderUnavailable):
         await drain(WrappedProvider(inner, _stage(runtime_paths)), _req())
     assert len(inner.requests) == 1
+
+
+def test_selecting_a_fallback_clears_the_previous_attempt_commitment() -> None:
+    attempt = connectivity_stage._AttemptState(model_id="primary", provider="openai")
+    attempt.observe(ReasoningDelta("Abandoned thought"))
+    assert attempt.committed
+
+    attempt.observe(ModelSelected(ModelIdentity(id="fallback", provider="anthropic"), "backup", Capabilities()))
+
+    assert not attempt.committed
 
 
 @pytest.mark.asyncio

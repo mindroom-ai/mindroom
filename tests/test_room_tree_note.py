@@ -13,11 +13,11 @@ from aiohttp import ClientError
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.constants import MATRIX_MESSAGE_TARGET_ENRICHMENT_KEY
 from mindroom.hooks.types import EnrichmentItem
 from mindroom.message_target import MessageTarget
 from mindroom.room_tree import note as room_tree_note
 from mindroom.room_tree.note import _room_tree_note, with_room_tree
+from mindroom.run_metadata_keys import MATRIX_MESSAGE_TARGET_ENRICHMENT_KEY
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import ToolRuntimeContext
 from tests.runtime_fixture_helpers import (

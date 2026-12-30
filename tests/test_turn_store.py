@@ -15,16 +15,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from mindroom import constants
-from mindroom import reply_lifecycle as rl
+from mindroom import run_metadata_keys
 from mindroom.bot import AgentBot
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.conversation_state_writer import ConversationStateWriter, ConversationStateWriterDeps
 from mindroom.event_journal import journal, turn_rows
-from mindroom.event_journal.identity import journal_principal_id
-from mindroom.event_journal.models import ResponseRecoveryState
 from mindroom.history.request_messages import TurnMessages, build_request, scope_history_messages
 from mindroom.history.storage import (
     read_scope_seen_event_ids,
@@ -66,8 +63,6 @@ from mindroom.turn_store import (
     TurnClaim,
     TurnStore,
     TurnStoreDeps,
-    _recovery_gap,
-    _RecoveryGap,
 )
 from tests.bot_helpers import make_test_agent_bot
 from tests.history_helpers import compact_runs, stored_run_ids, summary_rows_of
@@ -80,7 +75,6 @@ from tests.support.common import TEST_PASSWORD
 from tests.support.turn_inputs import request_envelope
 from tests.support.turn_mocks import make_visible_message
 from tests.support.turn_preparation import build_unseen_context_messages_for_test
-from tests.test_edit_regenerator import _reply
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -121,14 +115,12 @@ async def _redact(
 
 async def _store(journal_store: EventJournalStore, *, agent_name: str = "agent") -> TurnStore:
     """Return a store over this journal's turn rows, started as a runtime starts it."""
-    principal = journal_store.principal(journal_principal_id(agent_name, "alice"))
     store = TurnStore(
         TurnStoreDeps(
             turn_records=journal_store.turn_records(agent_name),
             legacy_responses_file=None,
             state_writer=MagicMock(),
             tool_runtime=MagicMock(),
-            response_recovery_state=principal.response_recovery_state,
             retry_dispatch_sources=MagicMock(),
         ),
     )
@@ -173,7 +165,6 @@ def test_a_team_reply_records_the_history_scope_of_the_members_it_formed_with(tm
             legacy_responses_file=None,
             state_writer=state_writer,
             tool_runtime=MagicMock(),
-            response_recovery_state=AsyncMock(),
             retry_dispatch_sources=MagicMock(),
         ),
     )
@@ -253,8 +244,8 @@ def _with_legacy_seen_event_ids(session: ConversationSession, event_ids: Iterabl
 def _legacy_compacted_event_ids(run: RunRecord) -> list[str]:
     """Return the ids the destructive compactor preserved for one compacted run."""
     metadata = run.metadata or {}
-    event_ids = list(metadata.get(constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY, []))
-    revisions = metadata.get(constants.MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY) or {}
+    event_ids = list(metadata.get(run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY, []))
+    revisions = metadata.get(run_metadata_keys.MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY) or {}
     event_ids.extend(revision[1] for revision in revisions.values())
     return event_ids
 
@@ -274,7 +265,6 @@ async def _store_with_storage(
             legacy_responses_file=None,
             state_writer=state_writer,
             tool_runtime=MagicMock(),
-            response_recovery_state=AsyncMock(),
             retry_dispatch_sources=MagicMock(),
         ),
     )
@@ -413,27 +403,6 @@ async def test_an_answer_hands_over_every_source_its_turn_indexes(journal_store:
     assert bound.settled_event_ids == turn.indexed_event_ids
     assert unbound is not None
     assert unbound.settled_event_ids == ("$unrecorded",)
-
-
-@pytest.mark.parametrize(
-    ("state", "gap"),
-    [(rl.ReplyState.COMPLETED, None), (rl.ReplyState.ACTIVE, _RecoveryGap("reply_unfinished"))],
-)
-def test_a_reply_alone_decides_whether_the_turn_it_answers_is_recoverable(
-    state: rl.ReplyState,
-    gap: _RecoveryGap | None,
-) -> None:
-    """A finished reply proves its settled turn without an outbox row, and an unfinished one does not."""
-    snapshot = ResponseRecoveryState(
-        pending_sources=(False,),
-        final_delivery=None,
-        sources_settled_by_departure=False,
-        redacted_sources=(False,),
-        turn_records=(None,),
-        reply=_reply(event_id="$answer", state=state),
-    )
-
-    assert _recovery_gap(TurnRecord.create(["$source"]), snapshot) == gap
 
 
 @pytest.mark.asyncio
@@ -978,9 +947,9 @@ async def test_editing_a_folded_turn_beside_a_redacted_one_leaves_no_runs_or_sum
             agent_id="agent",
             session_id=target.session_id,
             metadata={
-                constants.MATRIX_EVENT_ID_METADATA_KEY: event_id,
-                constants.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [event_id],
-                constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: [event_id],
+                run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: event_id,
+                run_metadata_keys.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [event_id],
+                run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: [event_id],
             },
         )
 
@@ -1031,9 +1000,9 @@ async def test_editing_a_team_turn_removes_the_team_history_of_an_earlier_redact
             team_id="team_general",
             session_id=target.session_id,
             metadata={
-                constants.MATRIX_EVENT_ID_METADATA_KEY: event_id,
-                constants.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [event_id],
-                constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: [event_id],
+                run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: event_id,
+                run_metadata_keys.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [event_id],
+                run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: [event_id],
             },
         )
 
@@ -1082,8 +1051,8 @@ async def test_an_edit_keeps_the_runs_its_own_regeneration_stored(
         session_id=target.session_id,
         status=RunStatus.cancelled,
         metadata={
-            constants.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: ["$a"],
-            constants.MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY: {"$a": [10, answered_edit]},
+            run_metadata_keys.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: ["$a"],
+            run_metadata_keys.MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY: {"$a": [10, answered_edit]},
         },
     )
     storage = _seeded_storage_with_runs(
@@ -1127,9 +1096,9 @@ async def test_edit_then_redaction_never_replays_the_old_causal_suffix(
                 agent_id="agent",
                 session_id=target.session_id,
                 metadata={
-                    constants.MATRIX_EVENT_ID_METADATA_KEY: "$source",
-                    constants.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: ["$source"],
-                    constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$source"],
+                    run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: "$source",
+                    run_metadata_keys.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: ["$source"],
+                    run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$source"],
                 },
             ),
             RunRecord(
@@ -1137,9 +1106,9 @@ async def test_edit_then_redaction_never_replays_the_old_causal_suffix(
                 agent_id="agent",
                 session_id=target.session_id,
                 metadata={
-                    constants.MATRIX_EVENT_ID_METADATA_KEY: "$dependent",
-                    constants.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: ["$dependent"],
-                    constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$dependent"],
+                    run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: "$dependent",
+                    run_metadata_keys.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: ["$dependent"],
+                    run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$dependent"],
                 },
             ),
         ],
@@ -1169,9 +1138,9 @@ async def test_edit_then_redaction_never_replays_the_old_causal_suffix(
             agent_id="agent",
             session_id=target.session_id,
             metadata={
-                constants.MATRIX_EVENT_ID_METADATA_KEY: "$source",
-                constants.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: ["$source"],
-                constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$source"],
+                run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: "$source",
+                run_metadata_keys.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: ["$source"],
+                run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$source"],
             },
         ),
         record_usage=False,
@@ -1199,9 +1168,9 @@ async def test_prepare_redaction_removes_runs_that_consumed_the_source(
                 agent_id="agent",
                 session_id=target.session_id,
                 metadata={
-                    constants.MATRIX_EVENT_ID_METADATA_KEY: "$later",
-                    constants.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: ["$later"],
-                    constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$user_msg", "$later"],
+                    run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: "$later",
+                    run_metadata_keys.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: ["$later"],
+                    run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$user_msg", "$later"],
                 },
             ),
         ],
@@ -1248,8 +1217,8 @@ async def test_each_history_scope_that_read_a_redacted_source_drops_it_when_open
                 session_id=target.session_id,
                 team_id=team_scope.scope_id,
                 metadata={
-                    constants.MATRIX_EVENT_ID_METADATA_KEY: "$later",
-                    constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$user_msg", "$later"],
+                    run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: "$later",
+                    run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$user_msg", "$later"],
                 },
             ),
         ],
@@ -1267,7 +1236,6 @@ async def test_each_history_scope_that_read_a_redacted_source_drops_it_when_open
             legacy_responses_file=None,
             state_writer=state_writer,
             tool_runtime=MagicMock(),
-            response_recovery_state=AsyncMock(),
             retry_dispatch_sources=MagicMock(),
         ),
     )
@@ -1314,8 +1282,8 @@ async def test_another_requesters_private_scope_drops_a_redacted_source_when_ope
                 session_id=target.session_id,
                 team_id=team_scope.scope_id,
                 metadata={
-                    constants.MATRIX_EVENT_ID_METADATA_KEY: "$later",
-                    constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$user_msg", "$later"],
+                    run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: "$later",
+                    run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$user_msg", "$later"],
                 },
             ),
         ],
@@ -1336,7 +1304,6 @@ async def test_another_requesters_private_scope_drops_a_redacted_source_when_ope
             legacy_responses_file=None,
             state_writer=state_writer,
             tool_runtime=tool_runtime,
-            response_recovery_state=AsyncMock(),
             retry_dispatch_sources=MagicMock(),
         ),
     )
@@ -1430,7 +1397,7 @@ async def test_prepare_redaction_invalidates_legacy_compacted_replay(
                 run_id="post-compaction",
                 agent_id="agent",
                 session_id=target.session_id,
-                metadata={constants.MATRIX_EVENT_ID_METADATA_KEY: "$post-compaction"},
+                metadata={run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: "$post-compaction"},
             ),
         ],
         summary=ScopeSummary(text="The user disclosed REDACTED_SECRET.", updated_at=_EPOCH),
@@ -1589,7 +1556,7 @@ async def test_redaction_cleanup_keeps_context_after_colliding_alias_projection(
                 run_id="human-run",
                 agent_id="agent",
                 session_id=target.session_id,
-                metadata={constants.MATRIX_EVENT_ID_METADATA_KEY: human_event_id},
+                metadata={run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: human_event_id},
             ),
         ],
         summary=ScopeSummary(text="contains REDACTED_SECRET", updated_at=_EPOCH),
@@ -1651,7 +1618,7 @@ async def test_active_ad_hoc_team_redaction_uses_pending_response_scope(
                 run_id="team-run",
                 session_id=target.session_id,
                 team_id=scope.scope_id,
-                metadata={constants.MATRIX_EVENT_ID_METADATA_KEY: "$user_msg"},
+                metadata={run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: "$user_msg"},
             ),
         ],
     )
@@ -1907,8 +1874,8 @@ async def test_build_run_metadata_normalizes_discovery_aliases(journal_store: Ev
     metadata = store.build_run_metadata(turn_record)
 
     assert metadata == {
-        constants.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: ["$first", "$anchor"],
-        constants.MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY: ["$selection"],
+        run_metadata_keys.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: ["$first", "$anchor"],
+        run_metadata_keys.MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY: ["$selection"],
     }
 
 
@@ -2075,7 +2042,6 @@ async def test_router_turn_replay_uses_persisted_turns_across_two_restarts(
                     ),
                 ),
                 tool_runtime=MagicMock(),
-                response_recovery_state=AsyncMock(),
                 retry_dispatch_sources=MagicMock(),
             ),
         )
@@ -2168,8 +2134,8 @@ async def test_deleted_edit_cannot_enter_reopened_model_history(  # noqa: PLR091
         session_id=target.session_id,
         messages=[Message(role="user", content="DELETED_EDIT_MARKER")],
         metadata={
-            constants.MATRIX_EVENT_ID_METADATA_KEY: "$user_msg",
-            constants.MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY: {"$user_msg": [10, "$physical-edit"]},
+            run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: "$user_msg",
+            run_metadata_keys.MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY: {"$user_msg": [10, "$physical-edit"]},
         },
     )
     visible = replace(
@@ -2241,7 +2207,7 @@ async def test_deleted_edit_cannot_enter_reopened_model_history(  # noqa: PLR091
             config=Config(),
         )
         edited.messages = list(turn.in_request_order())
-        edited.metadata = {constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: consumed}
+        edited.metadata = {run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: consumed}
         await store.record_turn(original)
     session = ConversationSession(
         kind="agent",
@@ -2351,7 +2317,7 @@ async def test_deleted_noncurrent_edit_preserves_independent_surviving_run(
         agent_id="agent",
         session_id=target.session_id,
         metadata={
-            constants.MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY: {"$user_msg": [20, "$surviving-edit"]},
+            run_metadata_keys.MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY: {"$user_msg": [20, "$surviving-edit"]},
         },
     )
     session = ConversationSession(kind="agent", session_id=target.session_id, owner_id="agent", runs=[newest])
@@ -2595,8 +2561,8 @@ async def test_legacy_compacted_revision_uses_retained_owner_on_cold_reopen(
         agent_id="agent",
         session_id=target.session_id,
         metadata={
-            constants.MATRIX_EVENT_ID_METADATA_KEY: "$later",
-            constants.MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY: {"$user_msg": [10, "$physical-edit"]},
+            run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: "$later",
+            run_metadata_keys.MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY: {"$user_msg": [10, "$physical-edit"]},
         },
     )
     session = ConversationSession(
@@ -2938,7 +2904,12 @@ def test_retention_uses_narrow_indexes_for_age_and_prepared_voice(tmp_path: Path
         (voice_plan,) = recorder.record(lambda tx: tx.fetchall(turn_rows._CLEARABLE_VOICE_CANDIDATES, ("agent",)))
 
     assert "SEARCH turns USING COVERING INDEX turns_retention (agent_name=?)" in turn_plan, turn_plan
-    assert voice_plan.startswith("SEARCH s USING INDEX turn_sources_prepared_voice (agent_name=?)"), voice_plan
+    assert voice_plan.startswith(
+        (
+            "SEARCH s USING INDEX turn_sources_prepared_voice (agent_name=?)",
+            "SEARCH s USING COVERING INDEX turn_sources_prepared_voice (agent_name=?)",
+        ),
+    ), voice_plan
     assert "(agent_name=? AND turn_key=?)" in voice_plan, voice_plan
 
 
@@ -3061,7 +3032,6 @@ async def test_another_login_of_the_agent_reads_its_turns_redactions_and_live_cl
     relogin = TurnStore(
         replace(
             first.deps,
-            response_recovery_state=journal_store.principal("agent@bob").response_recovery_state,
         ),
     )
     await relogin.warm()

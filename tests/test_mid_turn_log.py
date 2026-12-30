@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom import constants
+from mindroom import run_metadata_keys
 from mindroom.history.replay import estimate_prompt_visible_history_tokens
 from mindroom.history.request_messages import TurnMessages, build_request, scope_history_messages
 from mindroom.history.storage import (
@@ -69,8 +69,8 @@ def _run(
         content=f"answer {run_id}",
         messages=list(messages) if messages is not None else [Message(role="user", content=f"question {run_id}")],
         metadata={
-            constants.MATRIX_EVENT_ID_METADATA_KEY: f"${run_id}",
-            constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: [f"${run_id}", *seen],
+            run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: f"${run_id}",
+            run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: [f"${run_id}", *seen],
         },
     )
 
@@ -308,7 +308,7 @@ def test_editing_a_retried_turn_whose_second_attempt_folded_the_first_removes_bo
     _seed(storage, [_run("r0"), first])
     second = _run("attempt-2")
     assert second.metadata is not None
-    second.metadata[constants.MATRIX_EVENT_ID_METADATA_KEY] = "$attempt-1"
+    second.metadata[run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY] = "$attempt-1"
     assert _fold(storage, second, "S")
     _save(storage, second)
 
@@ -430,7 +430,7 @@ def test_redacting_a_team_turn_that_folded_removes_its_member_runs(team_store: C
         run_id="team-run",
         team_id="crew",
         session_id="session",
-        metadata={constants.MATRIX_EVENT_ID_METADATA_KEY: "$team"},
+        metadata={run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: "$team"},
         member_responses=[member],
     )
     team_session = ConversationSession(

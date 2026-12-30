@@ -28,6 +28,7 @@ from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.native import (
     configure_native_history,
     native_history_route,
+    rebase_resumed_native_history,
     restore_native_history,
     with_native_history,
 )
@@ -44,16 +45,17 @@ from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.storage import persist_native_after_checkpoint, read_scope_state
 from mindroom.history.summarizer import SummaryModel, summarize_chunk
 from mindroom.history.summary_call import CompactionSummaryIncompleteError, SummaryBudgetExceededError
-from mindroom.history.summary_fork import remember_fork_frame, warm_frame_key
 from mindroom.history.summary_message import compaction_summary_message
 from mindroom.history.types import (
     CompactionLifecycleFailure,
     CompactionLifecycleStart,
     CompactionOutcome,
     HistoryScope,
+    ResolvedReplayPlan,
     ScopeSummary,
     with_force_compaction,
 )
+from mindroom.history.warm_frames import remember_fork_frame, warm_frame_key
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE
@@ -100,6 +102,7 @@ from tests.history_helpers import (
     compact_runs,
     completed_outcome,
     record_native_checkpoint,
+    replay_settings,
     stamp_request_identity,
 )
 from tests.providers.anthropic_family_support import (
@@ -399,6 +402,55 @@ def test_restore_native_policy_requires_latest_compatible_response(tmp_path: Pat
         assert replay[0] == {"role": "user", "content": "Canonical facts"}
 
 
+@pytest.mark.parametrize(
+    ("plan", "tool_limit", "keeps_native"),
+    [
+        pytest.param(None, None, True, id="missing-plan"),
+        pytest.param(ResolvedReplayPlan("configured", 0, True), None, True, id="whole-history"),
+        pytest.param(ResolvedReplayPlan("disabled", 0, False), None, False, id="disabled"),
+        pytest.param(ResolvedReplayPlan("disabled", 0, True, num_history_runs=0), None, False, id="summary-only"),
+        pytest.param(ResolvedReplayPlan("limited", 0, True, num_history_runs=1), None, False, id="finite-runs"),
+        pytest.param(ResolvedReplayPlan("limited", 0, True, num_history_messages=3), None, False, id="finite-messages"),
+        pytest.param(ResolvedReplayPlan("configured", 0, True), 1, False, id="authored-tool-limit"),
+    ],
+)
+def test_resume_native_policy_distinguishes_missing_and_bounded_replay(
+    tmp_path: Path,
+    plan: ResolvedReplayPlan | None,
+    tool_limit: int | None,
+    keeps_native: bool,
+) -> None:
+    """With no replay plan, restore keeps the checkpoint but rebase drops it."""
+    model = responses_adapter(tmp_path, store=False)
+    native = model.native_compaction_settings(threshold=1024, history_generation="", allow_authored=False)
+    assert native is not None
+    answer = Message(role="assistant", content="Waiting for approval")
+    record_native_checkpoint(answer, _CHECKPOINT, native)
+    run = _completed_run("paused", messages=[Message(role="user", content="Canonical facts"), answer])
+    session = _session("session", runs=[run])
+    settings = replay_settings(max_tool_calls_from_history=tool_limit)
+
+    restored = restore_native_history(
+        model,
+        persisted_run=run,
+        session=session,
+        replay_plan=plan,
+        history_settings=settings,
+    )
+    assert restored is not None
+    assert (restored.native_compaction is not None) is keeps_native
+
+    rebased = rebase_resumed_native_history(
+        model,
+        ModelRequest(messages=tuple(run.messages), native_compaction=native),
+        persisted_run=run,
+        session=session,
+        replay_plan=plan,
+        history_settings=settings,
+    )
+    assert (rebased.native_compaction is not None) is (keeps_native and plan is not None)
+
+
 @pytest.mark.asyncio
 async def test_native_budget_keeps_large_canonical_history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Sizing by canonical history or the checkpoint's billed size would compact before the API sees the checkpoint."""
@@ -583,7 +635,7 @@ async def test_proxy_replay_budget_counts_tokens_and_discards_stored_chain(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "case",
-    ["normal", "manual", "bounded", "custom_summary", "disabled", "built_in", "scheduled"],
+    ["normal", "manual", "bounded", "custom_summary", "disabled", "built_in", "scheduled", "ephemeral"],
 )
 @pytest.mark.parametrize("authored_claude", [False, True])
 async def test_native_activation_respects_history_policy(
@@ -637,6 +689,12 @@ async def test_native_activation_respects_history_policy(
         config,
         ScopeSessionContext(_SCOPE, db, session, "session", storage_factory=lambda: db),
         allow_native_compaction=case != "scheduled",
+        frame=replace(
+            _FRAME,
+            turn=replace(_FRAME.turn, transient=(Message(role="user", content="goal", ephemeral=True),)),
+        )
+        if case == "ephemeral"
+        else _FRAME,
     )
 
     native = prepared.native_history
@@ -2104,7 +2162,7 @@ async def test_portable_fold_starts_strictly_after_readable_after_checkpoint(
     assert chunk is not None
     assert chunk.included_runs == runs
     served = fallback_model if refusal else model
-    assert chunk.model.model is served
+    assert chunk.model_id == served.identity.id
     summary_input = str(served.requests[0].messages[-1].content)
     assert _SIGNED["content"] in summary_input
     assert "Answer already consumed" not in summary_input

@@ -1,4 +1,4 @@
-import { formatList } from "./accountCopy";
+import { disconnectDescription, formatList } from "./accountCopy";
 import { GRAPHQL_CAVEAT, limitedTo, parseGithubLimit } from "./githubLimits";
 import { githubLimitLabels } from "./githubRepositoryRules";
 import type {
@@ -36,6 +36,8 @@ export interface ServiceEditing {
   /** The service whose editor is open: opening it again would only offer to discard what is typed there. */
   editingName?: string | null;
   onEdit: (service: EgressCredentialService) => void;
+  /** Only the agent's own services can be disabled, never the administrator's. */
+  onDisable?: (service: EgressCredentialService) => void;
   /** Rejects with an Error whose message the row shows. */
   onDelete: (service: EgressCredentialService) => Promise<void>;
   deleteWarning: (service: EgressCredentialService) => string;
@@ -46,15 +48,21 @@ export interface ServiceEditing {
    * GitHub, when the viewer can manage the agent.
    */
   onLimitToRepositories?: (service: EgressCredentialService) => void;
-  /** Turns Limit to repositories and Add another account off while the editor is open. */
+  /** Turns Limit to repositories, Add another account and Disable off while the editor is open. */
   limitDisabled?: boolean;
   /** Add another account on a row: adds a service with another account of its provider; null where none can be added. */
   addAccount?: (service: EgressCredentialService) => (() => void) | null;
+  /** The scope of the agent in the current Agent Keys panel. */
+  signInScope?: AbortSignal;
   /**
    * A service just saved with an account of its own, and that account's login: its row asks to sign in once the
    * listing shows it with that login, not while the row it replaces still shows.
    */
-  signInNext?: { name: string; provider: string } | null;
+  signInNext?: {
+    name: string;
+    provider: string;
+    scope: AbortSignal | undefined;
+  } | null;
   /** Called once that row has asked, so it asks only once. */
   onSignInOpened?: () => void;
 }
@@ -86,6 +94,29 @@ export function sharesAccount(
     !oauth.shared_worker_opt_in &&
     oauth.unavailable_reason === null
   );
+}
+
+export function egressDisconnectDescription(
+  service: EgressCredentialService,
+  agent: RowAgent,
+  oauth: EgressOAuthStatus,
+) {
+  const own = service.separate_account ? service.display_name : undefined;
+  const dependents = own
+    ? []
+    : servicesUsingAccount(agent.services, oauth.provider);
+  const removed = disconnectDescription(
+    oauth.display_name,
+    agent.displayName,
+    dependents,
+    service.account_scope,
+    own,
+  );
+  if (own) return removed;
+  const tools = `${oauth.display_name} tools lose it too.`;
+  return oauth.reuse_enabled
+    ? `${removed} ${tools} To keep it for them, choose Stop using ${oauth.display_name} account instead.`
+    : `${removed} ${tools}`;
 }
 
 function keySavedLabel(saved: string | null): string {
@@ -144,13 +175,20 @@ export function removeWarning(service: EgressCredentialService): string {
   return "This deletes your saved key. Your agent loses access to this service until you set a key again.";
 }
 
-/** The names of the services that sign in with this provider's account, for the disconnect question. */
+/** Only services actively using the tools' account lose it on disconnect. */
 export function servicesUsingAccount(
   services: readonly EgressCredentialService[],
   provider: string,
 ): string[] {
   return services
-    .filter((other) => other.oauth?.provider === provider)
+    .filter(
+      (other) =>
+        !other.separate_account &&
+        other.active_source === "oauth" &&
+        other.oauth?.provider === provider &&
+        other.oauth.reuse_enabled &&
+        !refusedReadOnly(other),
+    )
     .map((other) => other.display_name);
 }
 

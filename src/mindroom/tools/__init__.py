@@ -123,6 +123,8 @@ from mindroom.tools.outlook_calendar import outlook_calendar_tools
 from mindroom.tools.outlook_mail import outlook_mail_tools
 from mindroom.tools.oxylabs import oxylabs_tools
 from mindroom.tools.pandas import pandas_tools
+from mindroom.tools.personal_status import personal_status_tools
+from mindroom.tools.polls import polls_tools
 from mindroom.tools.postgres import postgres_tools
 from mindroom.tools.pubmed import pubmed_tools
 from mindroom.tools.python_sandbox import python_sandbox_tools
@@ -130,6 +132,7 @@ from mindroom.tools.react import react_tools
 from mindroom.tools.reasoning import reasoning_tools
 from mindroom.tools.reddit import reddit_tools
 from mindroom.tools.redshift import redshift_tools
+from mindroom.tools.reminders import reminders_tools
 from mindroom.tools.replicate import replicate_tools
 from mindroom.tools.resend import resend_tools
 from mindroom.tools.scheduler import scheduler_tools
@@ -150,12 +153,14 @@ from mindroom.tools.stop_reply import stop_reply_tools
 from mindroom.tools.tavily import tavily_tools
 from mindroom.tools.telegram import telegram_tools
 from mindroom.tools.terminal import terminal_tools
+from mindroom.tools.thread_links import thread_links_tools
 from mindroom.tools.thread_model import thread_model_tools
 from mindroom.tools.thread_move import thread_move_tools
 from mindroom.tools.thread_resolution import thread_resolution_tools
 from mindroom.tools.thread_snooze import thread_snooze_tools
 from mindroom.tools.thread_summary import register_thread_summary_tools
 from mindroom.tools.thread_tags import thread_tags_tools
+from mindroom.tools.tinyfish import tinyfish_tools
 from mindroom.tools.todo import todo_tools
 from mindroom.tools.todoist import todoist_tools
 from mindroom.tools.trafilatura import trafilatura_tools

@@ -31,7 +31,8 @@ _PUBLISHED_REPORT_HEADERS = {"X-Robots-Tag": "noindex, nofollow", "Referrer-Poli
 _NO_STORE_HEADERS = {**_PUBLISHED_REPORT_HEADERS, "Cache-Control": "no-store"}
 _SIGN_IN_REQUIRED_PAGE = (
     "<!doctype html><title>Sign-in required</title><p>Sign-in required. "
-    "Open Connections from MindRoom Chat to sign in, then open this link again.</p>"
+    "Sign in to the standalone Connections portal in this browser. In MindRoom Chat on the web, open Connections "
+    "and choose Open in Browser. Then open this link again.</p>"
 )
 # A sandboxed static site has an opaque origin, so its assets carry no cookie: after the sign-in check, the site is
 # served under a view link segment, `~<expiry>.<signature>`, that opens this one slug until the expiry.
@@ -163,7 +164,7 @@ def _view_link_valid(slug: str, view_link: Match[str]) -> bool:
 
 def _sign_in_response(request: Request, slug: str, asset: str | None, query: str) -> Response:
     """Send a signed-out browser to Chat's sign-in page, remembering the report page and query to come back to."""
-    sign_in_url = connections_sign_in_page(api_runtime_paths(request))
+    sign_in_url = connections_sign_in_page(api_runtime_paths(request), str(request.base_url))
     if sign_in_url is None:
         return HTMLResponse(_SIGN_IN_REQUIRED_PAGE, status_code=401, headers=_NO_STORE_HEADERS)
     response = RedirectResponse(sign_in_url, status_code=303, headers=_NO_STORE_HEADERS)

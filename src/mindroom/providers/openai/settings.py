@@ -11,7 +11,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
+from mindroom.model_defaults import AZURE_OPENAI_API_VERSION_DEFAULT
 from mindroom.providers.extra_kwargs import SECRET
+from mindroom.providers.names import is_unpinned_openrouter_route
 from mindroom.providers.wire_options import (
     merge_headers,
     non_secret_routing_headers,
@@ -113,6 +115,18 @@ class _WireSettings:
             return None
         return sent
 
+    def pins_media_route(self, sent_model_id: str | None) -> bool:
+        """Return whether a media rejection can be remembered for the endpoint and sent model alone."""
+        # Even a single upstream slug can select several endpoints, and can change without changing the model or URL.
+        if not sent_model_id or self.effective_body_field("provider") is not None:
+            return False
+        if self.routing_headers() or self._routing_query():
+            return False
+        return not is_unpinned_openrouter_route(
+            sent_model_id,
+            {**self._body_request_params(), **self.effective_extra_body()},
+        )
+
     def effective_prompt_cache_options(self) -> Mapping[str, Any] | None:
         """Resolve SDK cache defaults without counting diagnostic comparisons as routing."""
         raw = self.effective_body_field("prompt_cache_options", self.prompt_cache_options)
@@ -156,6 +170,11 @@ class _WireSettings:
         extra = (self.request_params or {}).get("extra_headers", self.extra_headers)
         return non_secret_routing_headers(merge_headers(defaults, session, extra))
 
+    def _routing_query(self) -> dict[str, Any]:
+        default_query = (self.client_params or {}).get("default_query", self.default_query)
+        extra_query = (self.request_params or {}).get("extra_query", self.extra_query)
+        return non_secret_routing_query(default_query, extra_query)
+
     def routing_parts(
         self,
         model_id: str,
@@ -166,13 +185,11 @@ class _WireSettings:
     ) -> tuple[object, ...]:
         """Return the cache partition's common wire facts for Chat and Responses."""
         field = self.effective_body_field
-        default_query = (self.client_params or {}).get("default_query", self.default_query)
-        extra_query = (self.request_params or {}).get("extra_query", self.extra_query)
         effective_cache_key = field("prompt_cache_key", cache_key or None)
         return (
             field("model", model_id),
             headers,
-            non_secret_routing_query(default_query, extra_query),
+            self._routing_query(),
             (effective_cache_key, None if effective_cache_key else field("user", self.user)),
             field("prompt_cache_retention", self.prompt_cache_retention),
             self.effective_prompt_cache_options(),
@@ -225,6 +242,12 @@ class ChatSettings(_WireSettings):
     kimi_home: str | None = None
     prompt_cache_key: str | None = None
 
+    def effective_azure_route(self, *, include_deployment: bool = True) -> tuple[str | None, str | None]:
+        """Return the Azure deployment and API version, including explicit client overrides."""
+        client = self.client_params or {}
+        deployment = client.get("azure_deployment", self.azure_deployment) if include_deployment else None
+        return deployment, client.get("api_version", self.api_version or AZURE_OPENAI_API_VERSION_DEFAULT)
+
     def request_fields(self) -> dict[str, Any]:
         """Return the request fields a Chat request sends from these settings, unset ones as None.
 
@@ -272,7 +295,9 @@ class ResponsesSettings(_WireSettings):
     timeout: float | None = None
     # Codex CLI login.
     auth_scope: CodexAuthScope = "shared"
-    codex_home: str | None = None
+    codex_home: str | None = field(default=None, metadata=SECRET)
+    connection: str | None = field(default=None, metadata=SECRET)
+    require_included_usage: bool = False
     prompt_cache_key: str | None = None
     session_id: str | None = None
     default_instructions: str | None = None
@@ -352,6 +377,8 @@ CODEX_REJECTED_FIELDS = frozenset({"max_output_tokens", "temperature"})
 CODEX_FIELDS = RESPONSES_FIELDS - CODEX_REJECTED_FIELDS | {
     "auth_scope",
     "codex_home",
+    "connection",
+    "require_included_usage",
     "prompt_cache_key",
     "session_id",
     "default_instructions",

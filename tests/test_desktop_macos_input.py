@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import re
 import sys
 from importlib import import_module
 from types import SimpleNamespace
@@ -10,7 +11,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom.desktop import macos_skylight
+from mindroom.desktop import macos_input, macos_keycodes, macos_skylight
 from mindroom.desktop.accessibility import AccessibilityError, DesktopRect
 from mindroom.desktop.displays import DisplayMappingError, macos_displays
 from mindroom.desktop.macos_input import (
@@ -27,7 +28,7 @@ from mindroom.desktop.macos_input import (
     scroll_background,
     type_text_background,
 )
-from mindroom.desktop.os_safety import _MINDROOM_SYNTHETIC_EVENT_USER_DATA, UserInterruptedError
+from mindroom.desktop.os_safety import MINDROOM_SYNTHETIC_EVENT_USER_DATA, UserInterruptedError
 from mindroom.desktop.provider import LocalDesktopProvider, _scroll_clicks
 
 if TYPE_CHECKING:
@@ -95,6 +96,7 @@ def quartz(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     )
     monkeypatch.setitem(sys.modules, "Quartz", api)
     monkeypatch.setattr("mindroom.desktop.macos_input.time.sleep", lambda _delay: None)
+    monkeypatch.setattr(macos_keycodes, "_current_layout_letters", lambda **_kwargs: None)
     return api
 
 
@@ -160,6 +162,128 @@ def test_drag_releases_button_after_failed_pointer_check(quartz: SimpleNamespace
     assert quartz.posted[1]["kind"] == quartz.kCGEventLeftMouseDown
     assert quartz.posted[-1]["kind"] == quartz.kCGEventLeftMouseUp
     assert all(event["point"][0] < 0 for event in quartz.posted)
+
+
+def test_adaptive_drag_timing_and_easing() -> None:
+    """Straight drags ease in and out; rounding and stationary samples don't lose time."""
+    for duration, steps in ((0.1, 10), (0.5, 30), (2, 120)):
+        path = macos_input._interpolate_drag_path([(0, 0), (10000, 0)], duration=duration)
+        assert len(path) == steps
+        assert path[-1][0] == (10000, 0)
+        assert 0 < path[0][0][0] == 10000 - path[-2][0][0] < 10000 / steps
+        assert sum(delay for _, delay in path) == pytest.approx(duration)
+    short = macos_input._interpolate_drag_path([(0, 0), (2, 0)], duration=2)
+    assert [point for point, _ in short] == [(1, 0), (2, 0)]
+    assert sum(delay for _, delay in short) == pytest.approx(2)
+    assert macos_input._interpolate_drag_path([(1, 2)] * 3, duration=1) == [((1, 2), 1)]
+
+
+def test_polyline_preserves_every_corner_and_arc_length_timing() -> None:
+    """Even a segment shorter than one sample cannot be short-circuited on a fast path."""
+    corners = [(x, x % 2) for x in range(17)]
+    end = (16, 1000)
+    path = macos_input._interpolate_drag_path([*corners, end], duration=0.1)
+    assert [point for point, _ in path] == [*corners[1:], end]
+    assert sum(delay for _, delay in path) == pytest.approx(0.1)
+    assert path[-1][1] == pytest.approx(0.1 * 1000 / (1000 + 16 * 2**0.5))
+    path = macos_input._interpolate_drag_path([(0, 0), (3, 0), (3, 0), (3, 1)], duration=1)
+    assert [point for point, _ in path] == [(1, 0), (2, 0), (3, 0), (3, 1)]
+    assert sum(delay for _, delay in path[:3]) == pytest.approx(0.75)
+    assert sum(delay for _, delay in path) == pytest.approx(1)
+
+
+def test_rejected_drag_down_does_not_post_an_orphan_release(quartz: SimpleNamespace) -> None:
+    """A refusal inside the down post leaves only the already-delivered hover."""
+    post = quartz.CGEventPost
+
+    def reject(tap: int, event: dict[str, object]) -> None:
+        if event["kind"] == quartz.kCGEventLeftMouseDown:
+            raise UserInterruptedError(input_sent=True)
+        post(tap, event)
+
+    quartz.CGEventPost = reject
+    with pytest.raises(UserInterruptedError):
+        drag((0, 0), (50, 50), duration=0.1)
+    assert [e["kind"] for e in quartz.posted] == [quartz.kCGEventMouseMoved]
+
+
+@pytest.mark.parametrize("background", [False, True])
+def test_failed_drag_post_releases_at_last_delivered_corner(
+    quartz: SimpleNamespace,
+    skylight: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    background: bool,
+) -> None:
+    """A successful check is not a successful post; never release on the failed target."""
+    start, corner, end = (150, 250), (550, 250), (550, 450)
+    post = macos_skylight.post_to_pid if background else quartz.CGEventPost
+
+    def fail_after_corner(target: int, event: dict[str, object], **kwargs: object) -> object:
+        if event["kind"] == quartz.kCGEventLeftMouseDragged and event["point"][1] > corner[1]:
+            msg = "post failed"
+            raise RuntimeError(msg)
+        return post(target, event, **kwargs)
+
+    def send() -> None:
+        if background:
+            monkeypatch.setattr(macos_skylight, "post_to_pid", fail_after_corner)
+            drag_background(
+                42,
+                start,
+                end,
+                duration=0.1,
+                waypoints=[corner],
+                window_id=99,
+                window_rect=WINDOW_RECT,
+                check=lambda _: None,
+            )
+        else:
+            monkeypatch.setattr(quartz, "CGEventPost", fail_after_corner)
+            drag(start, end, duration=0.1, waypoints=[corner])
+
+    with pytest.raises(RuntimeError, match="post failed"):
+        send()
+    events = [event for _, event, _ in skylight.posts] if background else quartz.posted
+    assert [(event["kind"], event["point"]) for event in events[-2:]] == [(3, corner), (2, corner)]
+
+
+@pytest.mark.parametrize("total", [-2000, -43, -40, -39, 1, 39, 40, 41, 1999])
+def test_pixel_scroll_deltas_are_exact(total: int) -> None:
+    """Preserve sign, remainder and small one-shot adjustments."""
+    chunks = macos_input._split_scroll_delta(total)
+    assert sum(chunks) == total
+    assert len(chunks) == (1 if abs(total) < 40 else 4)
+    assert all(delta * total > 0 for delta in chunks)
+    assert max(chunks) - min(chunks) <= 1
+
+
+def test_pixel_scroll_fallback_revalidates_each_pid_chunk(quartz: SimpleNamespace, skylight: SimpleNamespace) -> None:
+    """The older wheel constructor still uses pixel units, the same window, and no HID."""
+    quartz.kCGScrollEventUnitPixel = 0
+    quartz.CGEventCreateScrollWheelEvent = lambda _source, unit, _axes, dy, dx: {"wheel": (unit, dy, dx)}
+
+    def check(point: tuple[int, int]) -> None:
+        assert point == (250, 300)
+        if len(skylight.posts) == 3:  # settle move + 2 chunks
+            raise UserInterruptedError(input_sent=True)
+
+    with pytest.raises(UserInterruptedError):
+        scroll_background(
+            42,
+            250,
+            300,
+            clicks=41,
+            horizontal=True,
+            unit="pixel",
+            window_id=99,
+            window_rect=WINDOW_RECT,
+            check=check,
+        )
+    wheels = [event for _, event, _ in skylight.posts[1:]]
+    assert [event["wheel"] for event in wheels] == [(0, 0, -11), (0, 0, -10)]
+    assert all(event["win_loc"] == (150, 100) and event["sl_fields"][91] == 99 for event in wheels)
+    assert not quartz.posted
 
 
 @pytest.mark.parametrize(
@@ -354,8 +478,9 @@ class TestNativeMacOSScroll:
         monkeypatch.setattr(quartz, "CGEventPost", capture_hid)
         monkeypatch.setattr(quartz, "CGEventPostToPid", capture_pid)
         monkeypatch.setattr(macos_skylight, "post_to_pid", capture_pid)
-        # _scroll_input needs no instance state on Darwin. Avoid provider and AX initialization.
+        # Initialize the foreground hit-test snapshot without starting AX or discovering the desktop.
         provider = LocalDesktopProvider.__new__(LocalDesktopProvider)
+        provider.set_excluded_window_ids(frozenset())
 
         def send(direction: str, point: tuple[int, int], pid: int | None) -> object:
             posted.clear()
@@ -589,7 +714,7 @@ def test_keypress_background_brackets_chord_with_pid_local_modifier_transitions(
     keypress_background(42, None, ("enter",))
     assert [(pid, ev["keycode"], ev["down"]) for pid, ev in quartz.pid_posted] == [(42, 36, True), (42, 36, False)]
     assert all(
-        "sl_fields" not in ev and ev["fields"] == {42: _MINDROOM_SYNTHETIC_EVENT_USER_DATA}
+        "sl_fields" not in ev and ev["fields"] == {42: MINDROOM_SYNTHETIC_EVENT_USER_DATA}
         for _, ev in quartz.pid_posted
     )
 
@@ -600,8 +725,10 @@ def test_macos_primary_geometry_matches_display_logical_points(quartz: SimpleNam
     quartz.CGGetActiveDisplayList = lambda *_args: (0, (5,), 1)
     bounds = SimpleNamespace(origin=SimpleNamespace(x=0.0, y=0.0), size=SimpleNamespace(width=1512.0, height=982.0))
     quartz.CGDisplayBounds = lambda _display: bounds
-    quartz.CGDisplayPixelsWide = lambda _display: 3024
-    quartz.CGDisplayPixelsHigh = lambda _display: 1964
+    quartz.CGDisplayRotation = lambda _display: 0.0
+    quartz.CGDisplayCopyDisplayMode = lambda display: display
+    quartz.CGDisplayModeGetPixelWidth = lambda _display: 3024
+    quartz.CGDisplayModeGetPixelHeight = lambda _display: 1964
     quartz.CGEventCreate = lambda _source: "cursor"
     quartz.CGEventGetLocation = lambda _event: SimpleNamespace(x=-2.0, y=20.0)
     screen = macos_displays()[0]
@@ -634,7 +761,7 @@ def test_macos_hid_keypress_guard_flags_and_tagging(quartz: SimpleNamespace) -> 
     ]
     cmd, shift = 0x00100008, 0x00020002
     assert [e["flags"] for e in events] == [cmd, cmd | shift, cmd | shift, cmd | shift, cmd, 0]
-    assert all(e[42] == _MINDROOM_SYNTHETIC_EVENT_USER_DATA for e in events)
+    assert all(e[42] == MINDROOM_SYNTHETIC_EVENT_USER_DATA for e in events)
 
 
 @pytest.mark.parametrize("guard_fails", [True, False])
@@ -656,3 +783,92 @@ def test_macos_hid_keypress_releases_only_posted_downs(quartz: SimpleNamespace, 
     with pytest.raises(UserInterruptedError):
         keypress(("command", "shift", "f"), before_deliver=guard)
     assert [(e["keycode"], e["down"]) for e in quartz.posted] == ([] if guard_fails else [(55, True), (55, False)])
+
+
+def test_macos_input_passes_synthetic_event_source(quartz: SimpleNamespace, skylight: SimpleNamespace) -> None:
+    """Quartz mouse, scroll, and keyboard events receive a zero-suppression tagged source."""
+    sources: list[dict[str, object]] = []
+
+    def create_source(state_id: int) -> dict[str, object]:
+        src: dict[str, object] = {"state_id": state_id}
+        sources.append(src)
+        return src
+
+    quartz.kCGEventSourceStateHIDSystemState = 1
+    quartz.CGEventSourceCreate = create_source
+    quartz.CGEventSourceSetLocalEventsSuppressionInterval = lambda src, interval: src.__setitem__(
+        "suppression",
+        interval,
+    )
+    quartz.CGEventSourceSetUserData = lambda src, data: src.__setitem__("user_data", data)
+    quartz.CGEventCreateMouseEvent = lambda source, kind, point, button: {
+        "source": source,
+        "kind": kind,
+        "point": point,
+        "button": button,
+    }
+    quartz.CGEventCreateScrollWheelEvent = lambda source, _unit, _axes, vertical, horizontal: {
+        "source": source,
+        "wheel": (vertical, horizontal),
+    }
+    quartz.CGEventCreateKeyboardEvent = lambda source, keycode, down: {
+        "source": source,
+        "keycode": keycode,
+        "down": down,
+    }
+    click(10, 20, button="left", count=1)
+    scroll(10, 20, clicks=-3, horizontal=False)
+    keypress(("command", "z"))
+    keypress_background(42, 99, ("command", "z"))
+
+    assert sources
+    assert all(
+        src == {"state_id": 1, "suppression": 0.0, "user_data": MINDROOM_SYNTHETIC_EVENT_USER_DATA} for src in sources
+    )
+    assert all(event["source"] is not None for event in quartz.posted)
+    assert all(event["source"] is not None for _, event, _ in skylight.posts)
+
+
+@pytest.mark.parametrize(
+    ("keys", "expected_code"),
+    [
+        (("command", "v"), 9),
+        (("cmd", "k"), 40),
+        (("command", "shift", "f"), 3),
+        (("shift", "k"), 9),
+        (("k",), 9),
+    ],
+)
+def test_keypress_uses_command_layout_for_hid_and_pid_routes(
+    quartz: SimpleNamespace,
+    skylight: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    keys: tuple[str, ...],
+    expected_code: int,
+) -> None:
+    """Command aliases select the shortcut layer; other modifiers do not change the base key lookup."""
+    command_layout = {"v": 9, "k": 40, "f": 3}
+    plain_layout = {"v": 47, "k": 9, "f": 16}
+    monkeypatch.setattr(macos_keycodes, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(
+        macos_keycodes,
+        "_current_layout_letters",
+        lambda *, command: command_layout if command else plain_layout,
+    )
+
+    keypress(keys)
+    keypress_background(42, 99, keys)
+
+    assert [e["keycode"] for e in quartz.posted if e["down"] and "kind" not in e] == [expected_code]
+    assert [e["keycode"] for _, e, _ in skylight.posts if e["down"] and "kind" not in e] == [expected_code]
+
+
+@pytest.mark.usefixtures("quartz", "skylight")
+@pytest.mark.parametrize("keys", [(), ("cmd", "invalid")])
+def test_keypress_rejects_unsupported_keys_with_route_specific_error(keys: tuple[str, ...]) -> None:
+    """Neither route attempts keyboard delivery for an empty or unsupported chord."""
+    chord = re.escape(repr(list(keys)))
+    with pytest.raises(ValueError, match=rf"^Unsupported macOS key chord: {chord}\.$"):
+        keypress(keys)
+    with pytest.raises(ValueError, match=rf"^Unsupported macOS background key chord: {chord}\.$"):
+        keypress_background(42, 99, keys)

@@ -31,16 +31,16 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 from urllib.parse import quote
 from uuid import uuid4
 
-from mindroom.constants import RECEIVED_DELEGATIONS_KEY
 from mindroom.delegation.cost import receipts_metadata, received_delegation_ids, stored_receipts, subagent_cost_metadata
 from mindroom.history.types import HistoryScope, ScopeSummary, history_scope_state_from_metadata, owner_scope
 from mindroom.llm.message_meta import ModelProvenance
 from mindroom.llm.messages import Message
-from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution, provider_calls_from_dicts
-from mindroom.llm.usage import HelperUsage, RequestUsage, RunMetrics
+from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution, decode_provider_calls
+from mindroom.llm.usage import Decoded, HelperUsage, RequestUsage, RunMetrics
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY
 from mindroom.path_confinement import OS_NOISE_ENTRY_NAMES, read_regular_file_within_root
 from mindroom.postgres_utils import run_with_retry
+from mindroom.run_metadata_keys import RECEIVED_DELEGATIONS_KEY
 from mindroom.session_storage.activity import SessionActivity, notify_session_activity
 from mindroom.session_storage.codec import (
     RunColumns,
@@ -104,16 +104,17 @@ _PG_WRITTEN_LOCK = threading.Lock()
 _PG_WRITTEN_LIMIT = 1024
 
 
-def connect_conversation_database(path: Path, *, timeout: float = BUSY_TIMEOUT_SECONDS) -> sqlite3.Connection:
+def connect_conversation_database(
+    path: Path,
+    *,
+    timeout: float = BUSY_TIMEOUT_SECONDS,
+    create: bool = True,
+) -> sqlite3.Connection:
     """Open a connection to the conversation database at ``path``, for the store and the conversion that opens it.
 
     ``timeout`` is how long a statement waits for another connection's lock; a caller that would rather skip a
-    locked database than wait passes less.
+    locked database than wait passes less. Pass ``create=False`` to open an existing database only.
     """
-    return _connect_writable_database(path, timeout=timeout, create=True)
-
-
-def _connect_writable_database(path: Path, *, timeout: float, create: bool) -> sqlite3.Connection:
     # No implicit transactions: every operation begins its own, so its reads cannot straddle a commit.
     database = path if create else f"file:{quote(str(path), safe='/')}?mode=rw"
     connection = sqlite3.connect(database, uri=not create, timeout=timeout, isolation_level=None)
@@ -123,34 +124,14 @@ def _connect_writable_database(path: Path, *, timeout: float, create: bool) -> s
     return connection
 
 
-def connect_by_name(path: Path, *, timeout: float = BUSY_TIMEOUT_SECONDS, create: bool = True) -> sqlite3.Connection:
-    """Connect to the file ``path`` names itself, never to a link's target, which ``sqlite3.connect`` would open or create.
-
-    Opening a store, or converting its database at startup, connects this way. A link at the database or its sessions
-    directory is refused before connecting. The name SQLite resolves for the file, every link followed, must then be
-    ``path`` with only the directories above the sessions directory resolved, so a link swapped in at either place
-    before SQLite resolves the path is refused before anything is written, though SQLite's open can have created an
-    empty file at the link's target when ``create`` is true. Startup uses ``create=False`` to open existing files only.
-    Links above the sessions directory are followed, as the store follows them.
-    """
-    expected = _expected_database_path(path)
-    connection = (
-        connect_conversation_database(path, timeout=timeout)
-        if create
-        else _connect_writable_database(path, timeout=timeout, create=False)
-    )
-    return _verify_database_path(connection, path, expected)
-
-
-def connect_read_only_by_name(
+def connect_read_only_conversation_database(
     path: Path,
     *,
     timeout: float = BUSY_TIMEOUT_SECONDS,
 ) -> sqlite3.Connection | None:
-    """Open an existing database read-only by name, allowing SQLite to attach WAL sidecars."""
-    expected = _expected_database_path(path)
+    """Open an existing database read-only, allowing SQLite to attach WAL sidecars."""
     try:
-        file_stat = path.stat(follow_symlinks=False)
+        file_stat = path.stat()
     except FileNotFoundError:
         return None
     if not stat.S_ISREG(file_stat.st_mode):
@@ -166,33 +147,14 @@ def connect_read_only_by_name(
     try:
         connection = sqlite3.connect(uri, uri=True, timeout=timeout, isolation_level=None)
     except sqlite3.OperationalError:
-        try:
-            path.lstat()
-        except FileNotFoundError:
+        if not path.exists():
             return None
         raise
     try:
         connection.execute("PRAGMA temp_store = MEMORY")
-        return _verify_database_path(connection, path, expected)
     except BaseException:
         connection.close()
         raise
-
-
-def _expected_database_path(path: Path) -> str:
-    if path.parent.is_symlink() or path.is_symlink():
-        msg = f"Refusing to open {path}: the conversation database or its directory is a link"
-        raise ValueError(msg)
-    return str(path.parent.parent.resolve() / path.parent.name / path.name)
-
-
-def _verify_database_path(connection: sqlite3.Connection, path: Path, expected: str) -> sqlite3.Connection:
-    # A table named pragma_database_list can shadow the table-valued form of the pragma.
-    opened = next((file for _, name, file in connection.execute("PRAGMA database_list") if name == "main"), None)
-    if opened != expected:
-        connection.close()
-        msg = f"Refusing to open {path}: SQLite opened {opened} instead"
-        raise ValueError(msg)
     return connection
 
 
@@ -219,12 +181,17 @@ def open_prepared_conversation_store(path: Path) -> ConversationStore | None:
     if any(sibling.name != path.name and _could_be_conversation_database(sibling) for sibling in path.parent.iterdir()):
         msg = f"Ambiguous conversation database: {path.parent} contains a sibling .db entry"
         raise ValueError(msg)
-    connection = connect_read_only_by_name(path, timeout=_PREPARED_READ_TIMEOUT_SECONDS)
+    try:
+        db_mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(db_mode):
+        msg = f"Not a regular conversation database: {path}"
+        raise ValueError(msg)
+    connection = connect_read_only_conversation_database(path, timeout=_PREPARED_READ_TIMEOUT_SECONDS)
     if connection is None:
         # Read-only probes also return None for empty files; startup can only ignore missing files.
-        try:
-            path.lstat()
-        except FileNotFoundError:
+        if not path.exists():
             return None
     else:
         with closing(connection):
@@ -248,6 +215,12 @@ class ConversationStore:
 
     postgres: PostgresBackend | None = field(default=None, kw_only=True, repr=False)
     store_key: StoreKey | None = field(default=None, kw_only=True, repr=False)
+    _resolved_path: Path | None = field(default=None, init=False, compare=False, repr=False)
+
+    def __post_init__(self) -> None:
+        """Resolve the SQLite identity once at handle creation, assuming the path is not retargeted live."""
+        if self.postgres is None:
+            object.__setattr__(self, "_resolved_path", self.path.resolve())
 
     @classmethod
     def open_postgres(cls, path: Path, settings: ResolvedStoreDatabase, key: StoreKey) -> ConversationStore:
@@ -275,7 +248,8 @@ class ConversationStore:
     def identity_key(self) -> Path | str:
         """Canonical process identity, independent of the local root on PostgreSQL."""
         if self.postgres is None:
-            return self.path.resolve()
+            assert self._resolved_path is not None
+            return self._resolved_path
         assert self.store_key is not None
         return f"postgres:{self.postgres.schema}:{self.postgres.generation}:{self.store_key.store_key}"
 
@@ -313,7 +287,7 @@ class ConversationStore:
                 msg = "Cannot write through a read-only conversation store"
                 raise ValueError(msg)
             try:
-                connection = connect_read_only_by_name(self.path, timeout=self.read_timeout)
+                connection = connect_read_only_conversation_database(self.path, timeout=self.read_timeout)
             except ValueError as exc:
                 # A refused reopen is an access failure, not a bad session payload.
                 raise OSError(str(exc)) from exc
@@ -344,7 +318,7 @@ class ConversationStore:
             with self.transaction(write=False) as connection:
                 yield connection
             return
-        sqlite = connect_read_only_by_name(
+        sqlite = connect_read_only_conversation_database(
             self.path,
             timeout=self.read_timeout if self.read_only else BUSY_TIMEOUT_SECONDS,
         )
@@ -547,6 +521,26 @@ class ConversationStore:
         usage = run_usage_snapshot(run) if record_usage else None
         return self._save(session, _stored_dict(run), run_kind(run), usage=usage, state=state)
 
+    def save_replay_seed(self, session: ConversationSession, runs: Sequence[RunRecord]) -> None:
+        """Insert fresh completed replay runs together, without copying usage or mirroring the session."""
+        if not runs:
+            return
+
+        def write(connection: Connection) -> bool:
+            created = ensure_session_row(connection, self.names, session) is not None
+            for run in runs:
+                saved = _write_run(connection, self.names, session.session_id, _stored_dict(run), "agent", False, {})
+                if saved.outcome != "written":
+                    msg = "A replay seed run was refused by conversation storage."
+                    raise ValueError(msg)
+            _move_update_time(connection, self.names, session.session_id, int(time()))
+            return created
+
+        if self.write_transaction(session.session_id, write):
+            report_created_row(session)
+        if self.activity_scope is not None:
+            notify_session_activity(SessionActivity(self.activity_scope, session.session_id))
+
     def save_interrupted_record(
         self,
         session: ConversationSession,
@@ -557,7 +551,8 @@ class ConversationStore:
         """Save an interrupted turn's record as ``save_run`` does, over a final run too, without its usage.
 
         It is what the user saw or heard of a turn whose failure followed its terminal save, so it replaces the stored
-        answer; a visible run keeps its ``seq``, so replay order does not change.
+        answer. A finished run whose deleted messages go blank is saved through it too. A visible run keeps its ``seq``
+        and replay order.
         """
         kind = run_kind(record)
         outcome = self._save(session, _stored_dict(record), kind, usage=None, state=state, interrupted=True)
@@ -759,17 +754,14 @@ class ConversationStore:
         session_id: str,
         run_id: str,
         changes: Mapping[str, Any],
-        *,
-        session: ConversationSession | None = None,
     ) -> bool:
         """Set ``changes``' top-level keys in stored run ``run_id``'s metadata and keep the rest, a final run's too.
 
         A visible top-level run's event ids also join the event sets of the summary row that covers it, so redacting a
-        reply linked after that summary still cuts it. Returns whether the run is stored. ``session``, when given, then
-        holds a changed copy of the run in a new list; loaded runs are shared, so none changes in place.
+        reply linked after that summary still cuts it. Returns whether the run is stored.
         """
 
-        def write(connection: Connection) -> dict[str, Any] | None:
+        def write(connection: Connection) -> bool:
             runs = table(connection, self.names.log_runs)
             where = store_scope(connection)
             row = connection.execute(
@@ -778,9 +770,9 @@ class ConversationStore:
                 (session_id, run_id),
             ).fetchone()
             if row is None:
-                return None
+                return False
             parent_run_id, scope_key, status, seq, stored = row
-            # A patch that carries receipts, as a delegation state's does, merges them into the row's.
+            # Merge receipt updates with any already saved on the run.
             saved_metadata = decoded_mapping(stored)
             metadata = {**(saved_metadata or {}), **changes}
             if patched := stored_receipts(changes):
@@ -794,16 +786,9 @@ class ConversationStore:
             )
             if parent_run_id is None and status not in _NON_VISIBLE:
                 _join_covering_row(connection, self.names, session_id, scope_key, seq, metadata)
-            return metadata
+            return True
 
-        metadata = self.write_transaction(session_id, write)
-        if metadata is None:
-            return False
-        if session is not None:
-            session.runs = [
-                replace(run, metadata=copy.deepcopy(metadata)) if run.run_id == run_id else run for run in session.runs
-            ]
-        return True
+        return self.write_transaction(session_id, write)
 
     def get_run(self, run_id: str) -> AnyRunRecord | None:
         """Return one stored run, in whatever session, in its replay view; a paused team run comes with its members."""
@@ -818,6 +803,12 @@ class ConversationStore:
                 )
                 return next((run for run in runs if run.run_id == run_id), None)
             return next(iter(_read_runs(connection, self.names, "run.run_id = ?", (run_id,))), None)
+
+    def get_run_checkpoint(self, run_id: str) -> Decoded[AnyRunRecord | None]:
+        """Read the exact replay row and its billing integrity, without requiring a usage snapshot."""
+        with self._read_connection() as connection:
+            entries = _decoded_runs(connection, self.names, "run.run_id = ?", (run_id,))
+        return Decoded(entries[0].value.run, entries[0].complete) if entries else Decoded(None)
 
     def agent_run_with_predecessor(self, session_id: str, agent_id: str, run_id: str) -> list[RunRecord]:
         """Read a top-level agent run and at most one preceding non-paused run, newest first.
@@ -836,9 +827,9 @@ class ConversationStore:
                 "ORDER BY run.seq DESC LIMIT 2",
                 (session_id, agent_scope.key, RunStatus.paused.value, run_id),
             )
-        if not records or records[0].run.run_id != run_id:
+        if not records or records[0].value.run.run_id != run_id:
             return []
-        return [cast("RunRecord", entry.run) for entry in records]
+        return [cast("RunRecord", entry.value.run) for entry in records]
 
     def run_provider_calls(
         self,
@@ -846,9 +837,11 @@ class ConversationStore:
         run_ids: Sequence[str],
         *,
         include_members: bool,
-    ) -> tuple[ProviderCall, ...]:
-        """Read the named runs' attempts in run order, even if only their usage snapshots survive."""
+    ) -> Decoded[tuple[ProviderCall, ...]]:
+        """Read named runs' attempts and note any missing or malformed usage snapshots."""
         by_run: dict[str, list[ProviderCall]] = {run_id: [] for run_id in run_ids}
+        missing = set(run_ids)
+        complete = True
         with self._read_connection() as connection:
             owner = "run_id"
             if include_members:
@@ -865,12 +858,15 @@ class ConversationStore:
                 (session_id, array(connection, run_ids)),
             )
             for run_id, raw in rows:
-                if calls := provider_calls_from_dicts((decoded_mapping(raw) or {}).get("provider_calls")):
-                    by_run[run_id].extend(calls)
+                missing.discard(run_id)
+                data = decoded_mapping(raw)
+                decoded = decode_provider_calls(data) if data is not None else Decoded((), False)
+                complete &= decoded.complete
+                by_run[run_id].extend(decoded.value)
         if include_members:
             for calls in by_run.values():
                 calls.sort(key=lambda call: call.started_at)
-        return tuple(call for calls in by_run.values() for call in calls)
+        return Decoded(tuple(call for calls in by_run.values() for call in calls), complete and not missing)
 
     def list_runs(self, session_id: str) -> list[AnyRunRecord]:
         """Return every stored run of the session, member runs included, in ``seq`` order, each in its replay view."""
@@ -1102,7 +1098,7 @@ def _decode_pg_log(header: _PgRows, entries: _PgRows) -> _Load | None:
     summary = (
         None if text is None else ScopeSummary(text=text, updated_at=datetime.fromtimestamp(at, UTC), row_id=row_id)
     )
-    records = _with_members(_decode_pg_runs(entries), [])
+    records = _with_members([entry.value for entry in _decode_pg_runs(entries)], [])
     return _Load(HistoryScope(kind=kind, scope_id=owner_id), row[:4], [entry.run for entry in records], summary)
 
 
@@ -1728,7 +1724,7 @@ def _commit_pg_save(
     tools, changed_tools, trim_tools = _encode_tools(raw_tools, known)
     messages, changed_messages, trim_messages = _encode_messages(run_id, data["messages"], data["status"], known)
     copied = _run_copy(session_id, data, columns, messages, tools, {row[0] for row in folded})
-    _with_members([LoggedRun(0, copied)], _decode_pg_runs(members))
+    _with_members([LoggedRun(0, copied)], [entry.value for entry in _decode_pg_runs(members)])
     run_args = (data.get("parent_run_id"), *astuple(columns), saved.updated_at, _digest(columns.record))
 
     with db.commit_pipeline():
@@ -1807,7 +1803,7 @@ def _run_copy(
     tools: list[tuple[str, bytes]],
     folded: set[str],
 ) -> AnyRunRecord:
-    record = run_record(data["run_id"], session_id, data.get("parent_run_id"), columns, [], [])
+    record = run_record(data["run_id"], session_id, data.get("parent_run_id"), columns, [], []).value
     record.messages = [
         Message.from_dict(json.loads(text)) for message_id, (_, text, _) in messages.items() if message_id not in folded
     ]
@@ -2125,9 +2121,9 @@ def _read_run_entries(
 ) -> list[LoggedRun]:
     entries = _decoded_runs(connection, names, f"{condition} ORDER BY run.seq", parameters)
     teams = [
-        entry.run.run_id
+        run.run_id
         for entry in entries
-        if isinstance(entry.run, TeamRunRecord) and entry.run.status is RunStatus.paused
+        if isinstance(run := entry.value.run, TeamRunRecord) and run.status is RunStatus.paused
     ]
     extra = []
     if teams and not members_in_result:
@@ -2138,7 +2134,7 @@ def _read_run_entries(
             f"{predicate} AND run.status = ? ORDER BY run.seq",
             (array(connection, teams), RunStatus.paused.value),
         )
-    return _with_members(entries, extra)
+    return _with_members([entry.value for entry in entries], [entry.value for entry in extra])
 
 
 def _with_members(entries: list[LoggedRun], extra: list[LoggedRun]) -> list[LoggedRun]:
@@ -2172,9 +2168,13 @@ def _select_pg_runs(
     )
 
 
-def _decode_pg_runs(rows: Iterable[tuple[Any, ...]]) -> list[LoggedRun]:
+def _logged_run(seq: int, decoded: Decoded[AnyRunRecord]) -> Decoded[LoggedRun]:
+    return Decoded(LoggedRun(seq, decoded.value), decoded.complete)
+
+
+def _decode_pg_runs(rows: Iterable[tuple[Any, ...]]) -> list[Decoded[LoggedRun]]:
     return [
-        LoggedRun(
+        _logged_run(
             seq,
             run_record(
                 run_id,
@@ -2194,7 +2194,7 @@ def _decoded_runs(
     names: TableNames,
     condition: str,
     parameters: tuple[object, ...],
-) -> list[LoggedRun]:
+) -> list[Decoded[LoggedRun]]:
     """Decode runs in their replay view; each call parses its own copy of the JSON."""
     if isinstance(connection, PostgresSession):
         return _decode_pg_runs(_select_pg_runs(connection, names, condition, parameters))
@@ -2207,7 +2207,7 @@ def _decoded_runs(
     messages = _rows_by_run(connection, names.log_messages, run_ids, "folded_by IS NULL")
     tools = _rows_by_run(connection, names.log_tools, run_ids)
     return [
-        LoggedRun(seq, run_record(run_id, session_id, parent, RunColumns(*columns), messages[run_id], tools[run_id]))
+        _logged_run(seq, run_record(run_id, session_id, parent, RunColumns(*columns), messages[run_id], tools[run_id]))
         for seq, run_id, session_id, parent, *columns in rows
     ]
 
@@ -2388,9 +2388,8 @@ __all__ = [
     "ConversationStore",
     "LoggedRun",
     "SaveOutcome",
-    "connect_by_name",
     "connect_conversation_database",
-    "connect_read_only_by_name",
+    "connect_read_only_conversation_database",
     "database_owner",
     "delete_runs_in_transaction",
     "ensure_session_row",

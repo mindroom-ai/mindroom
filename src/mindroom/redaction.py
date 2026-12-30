@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+import string
 import threading
 import unicodedata
 from collections import OrderedDict
@@ -72,6 +73,7 @@ _ASSIGNMENT_PREFIX_PATTERN = re.compile(
     r"(?P<open>[\"']?)(?P<key>[A-Za-z0-9_.-]++)(?P<close>[\"']?)[^\S\r\n]*+(?P<sep>:|=(?!=))[^\S\r\n]*+",
     re.IGNORECASE,
 )
+_KEY_CHARS = frozenset(string.ascii_letters + string.digits + "_.-" + "\u0130\u0131\u017f\u212a")
 _NEXT_ASSIGNMENT_PATTERN = re.compile(
     r"(?<!\s)[^\S\r\n]++(?:and[^\S\r\n]++)?"
     r"[\"']?[A-Za-z0-9_.-]++[\"']?[^\S\r\n]*+(?::|=(?!=))",
@@ -255,6 +257,24 @@ _SECRET_KEYS_SORTED = tuple(sorted(_SECRET_KEYS, key=len, reverse=True))
 _SECRET_KEY_VARIANTS: tuple[tuple[str, str, tuple[str, ...]], ...] = tuple(
     (key, key.replace("_", ""), tuple(key.split("_"))) for key in _SECRET_KEYS_SORTED
 )
+_SECRET_KEY_COMPACTS = frozenset(compact for _, compact, _ in _SECRET_KEY_VARIANTS)
+_MINIMAL_SECRET_KEY_COMPACTS = sorted(
+    word for word in _SECRET_KEY_COMPACTS if not any(other != word and other in word for other in _SECRET_KEY_COMPACTS)
+)
+
+
+def _secret_key_core_pattern() -> re.Pattern[str]:
+    # A separator cannot start a core: starting inside a run would rescan its suffix at every character.
+    separators = "_.-\u0131\u017f"
+    initials = re.compile(f"[{''.join(sorted({word[0] for word in _MINIMAL_SECRET_KEY_COMPACTS}))}]", re.IGNORECASE)
+    first = "".join(sorted(ch for ch in _KEY_CHARS.difference(separators) if initials.fullmatch(ch)))
+    # Dotless i and long s normalize to separators. Match separators case-sensitively so they cannot consume letters.
+    separator = rf"(?-i:[{re.escape(separators)}]*+)"
+    tails = "|".join(f"(?<={word[0]})" + separator.join(("", *word[1:])) for word in _MINIMAL_SECRET_KEY_COMPACTS)
+    return re.compile(f"[{first}](?i:{tails})")
+
+
+_SECRET_KEY_CORE_RE = _secret_key_core_pattern()
 _SECRET_CONTAINER_KEYS: frozenset[str] = frozenset(
     {
         "access_tokens",
@@ -589,9 +609,31 @@ def _replace_spans_with_redaction(value: str, spans: list[tuple[int, int]]) -> s
     return "".join(parts)
 
 
+def _assignment_prefix_at_core(value: str, core: re.Match[str], search_start: int) -> tuple[re.Match[str] | None, int]:
+    """Match a possible assignment at its full key's start and return the end of the key run."""
+    key_start, key_end = core.span()
+    while key_start > 0 and value[key_start - 1] in _KEY_CHARS:
+        key_start -= 1
+    while key_end < len(value) and value[key_end] in _KEY_CHARS:
+        key_end += 1
+    if key_start < search_start:
+        return None, key_end
+    # The old search prefers an opening quote if it can start a match there.
+    if (
+        key_start > search_start
+        and value[key_start - 1] in "\"'"
+        and (key_start == 1 or value[key_start - 2] not in _KEY_CHARS)
+    ):
+        key_start -= 1
+    return _ASSIGNMENT_PREFIX_PATTERN.match(value, key_start), key_end
+
+
 def _redact_secret_assignments(value: str, *, document: bool) -> tuple[str, bool]:
     """Redact shallow key assignments and report an ambiguous mask through EOF."""
     if ":" not in value and "=" not in value:
+        return value, False
+    first_core = _SECRET_KEY_CORE_RE.search(value)
+    if first_core is None:
         return value, False
     spans: list[tuple[int, int]] = []
     incomplete = False
@@ -601,8 +643,11 @@ def _redact_secret_assignments(value: str, *, document: bool) -> tuple[str, bool
     def unquoted_value_end(value_start: int) -> int:
         return min(literal_terminator(value_start), next_assignment(value_start))
 
-    search_start = 0
-    while prefix_match := _ASSIGNMENT_PREFIX_PATTERN.search(value, search_start):
+    scan_pos = search_start = 0
+    while core := first_core if scan_pos == 0 else _SECRET_KEY_CORE_RE.search(value, max(scan_pos, search_start)):
+        prefix_match, scan_pos = _assignment_prefix_at_core(value, core, search_start)
+        if prefix_match is None:
+            continue
         search_start = prefix_match.end()
         classification = _classify_key(prefix_match.group("key"))
         if not classification.is_secret:

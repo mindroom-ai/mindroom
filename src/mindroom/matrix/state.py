@@ -21,6 +21,7 @@ __all__ = [
     "MatrixState",
     "get_room_alias_from_id",
     "get_room_id",
+    "has_real_matrix_accounts",
     "load_rooms",
     "matrix_state_for_runtime",
     "resolve_room_aliases",
@@ -154,16 +155,27 @@ def update_matrix_state(runtime_paths: constants.RuntimePaths, mutate: Callable[
         _write_matrix_state_file(state_file, state.model_dump(mode="json"))
 
 
-def matrix_state_for_runtime(runtime_paths: constants.RuntimePaths) -> MatrixState:
+def matrix_state_for_runtime(
+    runtime_paths: constants.RuntimePaths,
+    *,
+    current_domain: str | None = None,
+) -> MatrixState:
     """Return persisted Matrix state cached by write generation and file signature.
 
     The returned object is shared across callers and must not be mutated;
-    ``update_matrix_state`` changes the file.
+    ``update_matrix_state`` changes the file. Callers that already resolved the domain can pass it in.
     """
+    if current_domain is None:
+        current_domain = _current_runtime_domain(runtime_paths)
     state_file = constants.matrix_state_file(runtime_paths=runtime_paths)
-    return _load_matrix_state_file_cached(
-        *_matrix_state_cache_key(state_file),
-        current_domain=_current_runtime_domain(runtime_paths),
+    return _load_matrix_state_file_cached(*_matrix_state_cache_key(state_file), current_domain=current_domain)
+
+
+def has_real_matrix_accounts(runtime_paths: constants.RuntimePaths) -> bool:
+    """Distinguish persisted Matrix credentials from identities made for offline runs."""
+    return any(
+        account.password or account.access_token
+        for account in matrix_state_for_runtime(runtime_paths).accounts.values()
     )
 
 

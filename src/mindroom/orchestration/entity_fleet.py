@@ -349,6 +349,8 @@ class EntityFleet:
         """Stop every bot for process shutdown once ``cancel_retries`` ran; the slots stay, so later cleanup still finds every bot."""
         slots = dict(self._slots)
         bots = [slot.bot for slot in slots.values()]
+        for bot in bots:
+            bot.begin_call_shutdown()
         cancellations: list[asyncio.CancelledError] = []
         quiesce_results = await run_shutdown_step(
             "source_quiesce",
@@ -437,6 +439,9 @@ class EntityFleet:
             await cancel_task(slot.retry_task)
             slot.retry_task = None
         await self._hooks.entities_changing(set(slots))
+        # The hook can abort the reload while these bots are still healthy.
+        for slot in slots.values():
+            slot.bot.begin_call_shutdown()
 
 
 async def _start_once(

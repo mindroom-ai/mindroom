@@ -5,28 +5,39 @@ from __future__ import annotations
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
+from mindroom.matrix_filtered_state import read_filtered_room_state
+
 from .types import RoomStateEvent
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     import nio
 
-    from .types import HookRoomStateEventsQuerier, HookRoomStatePutter, HookRoomStateQuerier
+    from .types import (
+        HookRoomStateEventsQuerier,
+        HookRoomStatePutter,
+        HookRoomStateQuerier,
+        HookRoomStateSnapshotQuerier,
+    )
 
 __all__ = [
     "build_hook_room_state_events_querier",
     "build_hook_room_state_putter",
     "build_hook_room_state_querier",
+    "build_hook_room_state_snapshot_querier",
     "chain_hook_room_state_events_queriers",
     "chain_hook_room_state_putters",
     "chain_hook_room_state_queriers",
+    "chain_hook_room_state_snapshot_queriers",
 ]
 
 
-async def _fetch_room_state(client: nio.AsyncClient, room_id: str) -> list[dict[str, Any]] | None:
+async def _fetch_room_state(client: nio.AsyncClient, room_id: str, event_type: str) -> list[dict[str, Any]] | None:
     """Return the room's raw state events, or None on a Matrix error response."""
     import nio  # noqa: PLC0415 - keep nio out of the plugin API import chain
 
-    resp = await client.room_get_state(room_id)
+    resp = await read_filtered_room_state(client, room_id, (event_type,))
     return None if isinstance(resp, nio.RoomGetStateError) else resp.events
 
 
@@ -36,7 +47,7 @@ async def _query_hook_room_state_events(
     event_type: str,
 ) -> dict[str, RoomStateEvent] | None:
     """Read matching state events and keep metadata separate from plugin-writable content."""
-    raw_events = await _fetch_room_state(client, room_id)
+    raw_events = await _fetch_room_state(client, room_id, event_type)
     if raw_events is None:
         return None
     events = {}
@@ -66,19 +77,72 @@ def build_hook_room_state_events_querier(client: nio.AsyncClient) -> HookRoomSta
     return partial(_query_hook_room_state_events, client)
 
 
+def _fall_back_on_none[**P, T](
+    primary: Callable[P, Awaitable[T | None]],
+    fallback: Callable[P, Awaitable[T | None]],
+) -> Callable[P, Awaitable[T | None]]:
+    async def query(*args: P.args, **kwargs: P.kwargs) -> T | None:
+        result = await primary(*args, **kwargs)
+        return result if result is not None else await fallback(*args, **kwargs)
+
+    return query
+
+
 def chain_hook_room_state_events_queriers(
     client: nio.AsyncClient,
     fallback: HookRoomStateEventsQuerier,
 ) -> HookRoomStateEventsQuerier:
     """Query the client's state first; fall back only on a Matrix error response."""
+    return _fall_back_on_none(build_hook_room_state_events_querier(client), fallback)
 
-    async def query(room_id: str, event_type: str) -> dict[str, RoomStateEvent] | None:
-        result = await _query_hook_room_state_events(client, room_id, event_type)
-        if result is not None:
-            return result
-        return await fallback(room_id, event_type)
 
-    return query
+async def _query_hook_room_state_snapshot(
+    client: nio.AsyncClient,
+    room_id: str,
+    event_types: tuple[str, ...],
+) -> dict[str, dict[str, RoomStateEvent]] | None:
+    """Read selected types together, rejecting ambiguous or incomplete snapshots rather than skipping entries."""
+    from nio import RoomGetStateError  # noqa: PLC0415 - keep nio out of the plugin API import chain
+
+    resp = await read_filtered_room_state(client, room_id, event_types)
+    if isinstance(resp, RoomGetStateError) or not isinstance(resp.events, list):
+        return None
+    grouped: dict[str, dict[str, RoomStateEvent]] = {event_type: {} for event_type in event_types}
+    # MindRoom's client filters malformed entries before exposing nio's events list.
+    dropped_types = getattr(resp, "dropped_state_event_types", ())
+    if getattr(resp, "has_dropped_untyped_state_event", False) is True or not grouped.keys().isdisjoint(dropped_types):
+        return None
+    for ev in resp.events:
+        if not isinstance(ev, dict) or not isinstance(ev_type := ev.get("type"), str):
+            return None
+        if (bucket := grouped.get(ev_type)) is None:
+            continue
+        event_id = ev.get("event_id")
+        ts = ev.get("origin_server_ts")
+        if (
+            not isinstance(state_key := ev.get("state_key"), str)
+            or not isinstance(sender := ev.get("sender"), str)
+            or not isinstance(content := ev.get("content"), dict)
+            or (event_id is not None and not isinstance(event_id, str))
+            or (ts is not None and (not isinstance(ts, int) or isinstance(ts, bool)))
+            or state_key in bucket
+        ):
+            return None
+        bucket[state_key] = RoomStateEvent(ev_type, state_key, sender, content, event_id, ts)
+    return grouped
+
+
+def build_hook_room_state_snapshot_querier(client: nio.AsyncClient) -> HookRoomStateSnapshotQuerier:
+    """Return a snapshot querier bound to one Matrix client."""
+    return partial(_query_hook_room_state_snapshot, client)
+
+
+def chain_hook_room_state_snapshot_queriers(
+    client: nio.AsyncClient,
+    fallback: HookRoomStateSnapshotQuerier,
+) -> HookRoomStateSnapshotQuerier:
+    """Retry an unavailable snapshot as a whole, never merging state from different reads."""
+    return _fall_back_on_none(build_hook_room_state_snapshot_querier(client), fallback)
 
 
 async def _query_hook_room_state(
@@ -96,7 +160,7 @@ async def _query_hook_room_state(
             return None
         return resp.content
 
-    events = await _fetch_room_state(client, room_id)
+    events = await _fetch_room_state(client, room_id, event_type)
     if events is None:
         return None
     return {ev["state_key"]: ev["content"] for ev in events if ev.get("type") == event_type}

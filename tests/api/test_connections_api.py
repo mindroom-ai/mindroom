@@ -5,10 +5,11 @@ from __future__ import annotations
 import re
 import time
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import parse_qs, urlparse
 
+import httpx
 import jwt
 import nio
 import pytest
@@ -23,10 +24,16 @@ from mindroom.api.app_state import app_state
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.matrix.state import MatrixState
 from mindroom.oauth import credential_lifecycle
+from mindroom.oauth import discovery as oauth_discovery
 from mindroom.oauth import registry as oauth_registry
 from mindroom.oauth import service as oauth_service
 from mindroom.oauth.google import google_oauth_provider
-from mindroom.oauth.providers import OAuthAccessVerificationResult, OAuthConsentGroup, OAuthProviderError
+from mindroom.oauth.providers import (
+    OAuthAccessVerificationResult,
+    OAuthConsentGroup,
+    OAuthProviderError,
+    OAuthRuntimeEndpoints,
+)
 from mindroom.personal_agents import _append_personal_agent_roster_entry
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_target
 from tests.api.conftest import (
@@ -50,11 +57,10 @@ from tests.test_personal_agents_config import _entry as personal_agent_entry
 if TYPE_CHECKING:
     from pathlib import Path
 
-    import httpx
     from aioresponses import aioresponses
 
     from mindroom.constants import RuntimePaths
-    from mindroom.oauth.providers import OAuthAccessVerificationContext, OAuthProvider, OAuthRuntimeEndpoints
+    from mindroom.oauth.providers import OAuthAccessVerificationContext, OAuthProvider
 
 
 @pytest.fixture
@@ -656,6 +662,7 @@ def test_shared_service_account_is_not_a_personal_connection(portal: dict[str, A
     assert response.status_code == 200
     assert response.json() == {
         "provider": "google_drive",
+        "account_scope": "user_agent",
         "connected": False,
         "can_connect": False,
         "reset_required": False,
@@ -1080,6 +1087,15 @@ def test_catalog_reports_connection_sharing_by_provider_and_scope(
     assert personal["services"][0]["is_shared"] is False
     assert research["is_shared"] is True
     assert research["services"][0]["is_shared"] is expected_shared
+    assert personal["services"][0]["account_scope"] == ("user" if requester_scoped else "user_agent")
+    expected_scope = "user" if requester_scoped else worker_scope or "unscoped"
+    assert research["services"][0]["account_scope"] == expected_scope
+    status = shared_portal["client"].get(
+        "/api/connections/agents/research/google_drive/status",
+        headers=shared_portal["headers"]["alice"],
+    )
+    assert status.status_code == 200, status.text
+    assert status.json()["account_scope"] == expected_scope
 
 
 def _connect_account(portal: dict[str, Any], user: str, agent: str) -> None:
@@ -1178,6 +1194,126 @@ def test_state_never_bootstraps_an_oauth_client_to_read_connected_state(
         assert _connected(portal, user, "personal") is False
 
     assert bootstrapped == []
+
+
+@pytest.mark.parametrize(
+    ("client_registration", "registration_status", "expected_detail"),
+    [
+        pytest.param(
+            "auto",
+            403,
+            "The authorization server refused automatic OAuth client registration. "
+            "An administrator can configure a custom OAuth client in the MindRoom dashboard.",
+            id="refused",
+        ),
+        pytest.param("auto", 408, "Could not start account connection", id="request-timeout"),
+        pytest.param("auto", 429, "Could not start account connection", id="rate-limited"),
+        pytest.param("auto", 502, "Could not start account connection", id="server-error"),
+        pytest.param("auto", "network", "Could not start account connection", id="network-error"),
+        pytest.param("auto", 201, None, id="registered"),
+        pytest.param(
+            "auto",
+            None,
+            "This service needs its OAuth client saved in the MindRoom dashboard before it can connect.",
+            id="no-registration",
+        ),
+        *[
+            pytest.param(
+                mode,
+                None,
+                "Automatic OAuth client setup is unavailable. "
+                "An administrator can configure a custom OAuth client in the MindRoom dashboard.",
+                id=f"unsupported-{mode}",
+            )
+            for mode in ("dcr", "cimd")
+        ],
+    ],
+)
+def test_mcp_oauth_status_defers_registration_to_connect(
+    portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    client_registration: Literal["auto", "dcr", "cimd"],
+    registration_status: int | Literal["network"] | None,
+    expected_detail: str | None,
+) -> None:
+    """Only Connect discovers setup options, then registers a client or explains why setup is needed."""
+    origin = "https://portal.example.dev"
+    issuer = f"https://auth-{client_registration}-{registration_status or 'manual'}.example.test"
+    metadata_url = f"{issuer}/.well-known/oauth-authorization-server"
+    registration_url = f"{issuer}/register"
+    redirect_uri = f"{origin}/api/oauth/mcp_wiki/callback"
+    paths = replace(portal["paths"], process_env={**portal["paths"].process_env, "MINDROOM_PUBLIC_URL": origin})
+    main.initialize_api_app(main.app, paths)
+    bind_test_embedded_runtime(main.app)
+    portal["payload"]["mcp_servers"] = {
+        "wiki": {
+            "transport": "streamable-http",
+            "url": "https://mcp.example.test/mcp",
+            "auth": {
+                "type": "oauth",
+                "discovery": "auto",
+                "authorization_server": issuer,
+                "dynamic_client_registration": True,
+                "client_registration": client_registration,
+            },
+        },
+    }
+    portal["payload"]["agents"]["personal"]["tools"].append("mcp_wiki")
+    publish_api_payload(main.app, portal["payload"])
+    requests: list[tuple[str, str]] = []
+
+    def provider_response(request: httpx.Request) -> httpx.Response:
+        operation = (request.method, str(request.url))
+        requests.append(operation)
+        if operation == ("GET", metadata_url):
+            metadata = {"authorization_endpoint": f"{issuer}/authorize", "token_endpoint": f"{issuer}/token"}
+            if registration_status is not None:
+                metadata["registration_endpoint"] = registration_url
+            return httpx.Response(200, json=metadata)
+        assert operation == ("POST", registration_url)
+        assert registration_status is not None
+        if registration_status == "network":
+            msg = "Private network error"
+            raise httpx.ConnectError(msg, request=request)
+        return httpx.Response(
+            registration_status,
+            json=(
+                {"client_id": "registered-client", "redirect_uris": [redirect_uri]}
+                if registration_status == 201
+                else {"error_description": "Private provider detail"}
+            ),
+        )
+
+    monkeypatch.setattr(
+        oauth_discovery,
+        "_http_client",
+        lambda *_args: httpx.AsyncClient(transport=httpx.MockTransport(provider_response)),
+    )
+    client = TestClient(main.app, base_url=origin)
+    headers = {**portal["headers"]["alice"], "Origin": origin}
+    path = "/api/connections/agents/personal/mcp_wiki"
+    status = client.get(f"{path}/status", headers=headers)
+    assert status.status_code == 200, status.text
+    assert status.json()["connected"] is False
+    assert status.json()["can_connect"] is True
+    dashboard = client.get("/api/oauth/mcp_wiki/status", headers=portal["headers"]["admin"])
+    assert dashboard.status_code == 200, dashboard.text
+    assert dashboard.json()["has_client_config"] is False
+    assert dashboard.json()["can_provision_client"] is True
+    assert dashboard.json()["client_config_secret_required"] is False
+    assert not requests
+
+    connect = client.post(f"{path}/connect", headers=headers, json={})
+    assert requests == [("GET", metadata_url)] + ([("POST", registration_url)] if registration_status else [])
+    if expected_detail is not None:
+        assert connect.status_code == 503
+        assert connect.json()["detail"] == expected_detail
+        assert "no-store" in connect.headers["cache-control"]
+    else:
+        assert connect.status_code == 200, connect.text
+        query = parse_qs(urlparse(connect.json()["auth_url"]).query)
+        assert query["client_id"] == ["registered-client"]
+        assert query["redirect_uri"] == [redirect_uri]
 
 
 def test_state_shows_a_shared_account_as_connected_to_managers_and_to_users(shared_portal: dict[str, Any]) -> None:
@@ -1362,9 +1498,23 @@ def _group_connect(
     *,
     agent: str = "personal",
     group: str = "google",
+    expected_providers: list[str] | None = None,
 ) -> httpx.Response:
     return portal["client"].post(
         f"/api/connections/agents/{agent}/consent-groups/{group}/connect",
+        headers=portal["headers"][user],
+        json={}
+        if expected_providers is None
+        else {
+            "expected_providers": expected_providers,
+            "expected_account_scopes": dict.fromkeys(expected_providers, "user_agent"),
+        },
+    )
+
+
+def _prepare_group(portal: dict[str, Any], user: str = "alice") -> httpx.Response:
+    return portal["client"].post(
+        "/api/connections/agents/personal/consent-groups/google/prepare",
         headers=portal["headers"][user],
         json={},
     )
@@ -1454,12 +1604,18 @@ def test_group_connect_bootstraps_a_paired_google_client_before_any_live_status(
     bind_test_embedded_runtime(main.app)
     drive, sheets = (google_oauth_provider(name) for name in ("google_drive", "google_sheets"))
     _use_providers(portal, monkeypatch, drive, sheets)
-    fetch_client = AsyncMock(return_value=("paired-google-client", "paired-google-secret"))
-    monkeypatch.setattr("mindroom.oauth.google._fetch_provisioned_google_client", fetch_client)
+    metadata = {"client_id": "paired-google-client", "client_secret": "paired-google-secret"}
+    fetch_client = AsyncMock(return_value=metadata)
+    monkeypatch.setattr("mindroom.oauth.google._fetch_paired_desktop_client", fetch_client)
 
-    assert _agent_state(portal, "alice", "personal")["connected"] == {drive.id: False, sheets.id: False}
+    state = _agent_state(portal, "alice", "personal")
+    assert state["connected"] == {drive.id: False, sheets.id: False}
+    assert "consent_groups" not in state
     assert drive.client_config(paths) is None
     fetch_client.assert_not_awaited()
+    prepared = _prepare_group(portal)
+    assert prepared.status_code == 200, prepared.text
+    assert prepared.json() == {"providers": {drive.id: "user_agent", sheets.id: "user_agent"}}
 
     query = _auth_query(_group_connect(portal, "alice"))
     assert query["client_id"] == ["paired-google-client"]
@@ -1468,7 +1624,7 @@ def test_group_connect_bootstraps_a_paired_google_client_before_any_live_status(
     fetch_client.assert_awaited_once()
 
 
-def test_group_connect_requires_same_origin_and_empty_body(google_group_portal: dict[str, Any]) -> None:
+def test_group_connect_requires_same_origin_and_rejects_unexpected_fields(google_group_portal: dict[str, Any]) -> None:
     """Cross-site requests and hidden body selectors cannot start a group connect."""
     client, headers = google_group_portal["client"], google_group_portal["headers"]["alice"]
     url = "/api/connections/agents/personal/consent-groups/google/connect"
@@ -1476,6 +1632,56 @@ def test_group_connect_requires_same_origin_and_empty_body(google_group_portal: 
     no_origin = {key: value for key, value in headers.items() if key != "Origin"}
     assert client.post(url, headers=no_origin, json={}).status_code == 403
     assert client.post(url, headers=headers, json={"provider": "google_sheets"}).status_code == 422
+    prepare = url.removesuffix("connect") + "prepare"
+    assert client.post(prepare, headers={**headers, "Origin": "https://evil.example.org"}, json={}).status_code == 403
+    assert client.post(prepare, headers=no_origin, json={}).status_code == 403
+
+
+def test_group_connect_checks_expected_providers_before_start(
+    google_group_portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Matching sets can sign in; an extra eligible member must not be added silently."""
+    start_group = AsyncMock(wraps=oauth.start_group_connect)
+    monkeypatch.setattr(oauth, "start_group_connect", start_group)
+    response = _group_connect(google_group_portal, "alice", expected_providers=["google_drive"])
+    assert response.status_code == 409, response.text
+    assert "Connect each service individually" in response.json()["detail"]
+    start_group.assert_not_awaited()
+
+    portal = google_group_portal
+    missing = portal["client"].post(
+        "/api/connections/agents/personal/consent-groups/google/connect",
+        headers=portal["headers"]["alice"],
+        json={"expected_providers": ["google_drive", "google_sheets"]},
+    )
+    assert missing.status_code == 412, missing.text
+    start_group.assert_not_awaited()
+
+    response = _group_connect(google_group_portal, "alice", expected_providers=["google_sheets", "google_drive"])
+    assert response.json()["provider"] == "google_drive"
+    assert _requested_scopes(response) == {"drive.scope", "sheets.scope"}
+
+
+def test_group_scope_expectations_allow_compatible_subset_but_not_unreviewed_member(
+    google_group_portal: dict[str, Any],
+) -> None:
+    """Standalone clients can offer more candidates but must know every member the server selects."""
+    _connect_account(google_group_portal, "alice", "personal")
+    client, headers = google_group_portal["client"], google_group_portal["headers"]["alice"]
+    path = "/api/connections/agents/personal/consent-groups/google/connect"
+    scopes = {"google_drive": "user_agent"}
+    missing = client.post(path, headers=headers, json={"expected_account_scopes": scopes})
+    assert missing.status_code == 412, missing.text
+    scopes["google_sheets"] = "user_agent"
+    exact = client.post(
+        path,
+        headers=headers,
+        json={"expected_account_scopes": scopes, "expected_providers": list(scopes)},
+    )
+    assert exact.status_code == 409, exact.text
+    compatible = client.post(path, headers=headers, json={"expected_account_scopes": scopes})
+    assert _requested_scopes(compatible) == {"sheets.scope"}
 
 
 def test_group_connect_connects_every_member(google_group_portal: dict[str, Any]) -> None:
@@ -1709,6 +1915,60 @@ def test_group_connect_skips_a_member_that_signs_in_elsewhere(
     assert response.json()["provider"] == "google_drive"
     assert _requested_scopes(response) == {"drive.scope"}
 
+    response = _group_connect(google_group_portal, "alice", expected_providers=["google_drive", "google_sheets"])
+    assert response.status_code == 409, response.text
+    assert "Connect each service individually" in response.json()["detail"]
+
+
+def test_group_prepare_offers_the_compatible_pair_after_a_singleton_client(
+    google_group_portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review and start agree, regardless of a leading singleton; a changed bucket is refused."""
+    portal = google_group_portal
+    calendar = _google_member("google_calendar", "Test Calendar", "calendar.scope")
+    portal["payload"]["agents"]["personal"]["tools"].insert(0, calendar.id)
+    _use_providers(portal, monkeypatch, calendar, _drive(), _sheets())
+    manager = get_runtime_credentials_manager(portal["paths"])
+    manager.save_credentials(
+        "google_calendar_oauth_client",
+        {"client_id": "other-client", "client_secret": "other-secret"},
+    )
+
+    prepared = _prepare_group(portal)
+    assert prepared.status_code == 200, prepared.text
+    assert prepared.headers["cache-control"] == "private, no-store"
+    assert prepared.json() == {"providers": {"google_drive": "user_agent", "google_sheets": "user_agent"}}
+    offered = list(prepared.json()["providers"])
+    assert _requested_scopes(_group_connect(portal, "alice", expected_providers=offered)) == {
+        "drive.scope",
+        "sheets.scope",
+    }
+    assert _requested_scopes(_group_connect(portal, "alice")) == {"calendar.scope"}
+
+    manager.save_credentials(
+        "google_sheets_oauth_client",
+        {"client_id": "other-client", "client_secret": "other-secret"},
+    )
+    assert _group_connect(portal, "alice", expected_providers=offered).status_code == 409
+
+
+def test_group_connect_masks_endpoint_errors_from_a_provider_with_a_stored_client(
+    google_group_portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Endpoint resolution for a configured group member can still fail during Connect."""
+    bootstrap = AsyncMock(side_effect=OAuthProviderError("Internal endpoint resolution failure"))
+    _use_providers(google_group_portal, monkeypatch, _drive(), replace(_sheets(), runtime_bootstrapper=bootstrap))
+
+    response = _group_connect(google_group_portal, "alice")
+
+    assert response.status_code == 503, response.text
+    assert response.json()["detail"] == "Could not start account connection"
+    assert response.headers["cache-control"] == "private, no-store"
+    assert response.headers["referrer-policy"] == "no-referrer"
+    bootstrap.assert_awaited_once()
+
 
 def test_group_connect_with_nothing_to_connect_is_409(google_group_portal: dict[str, Any]) -> None:
     """A group with no member left to connect, or an unknown group, is refused; an unlisted agent is not found."""
@@ -1757,3 +2017,94 @@ def test_group_callback_refuses_another_users_state(google_group_portal: dict[st
     for provider in ("google_drive", "google_sheets"):
         assert _connected(google_group_portal, "bob", "personal", provider) is False
     assert _oauth_callback(google_group_portal, "alice", state).status_code == 200
+
+
+def test_group_connect_separates_different_effective_token_endpoints(
+    google_group_portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two services sharing a client ID and static endpoints need not share their runtime endpoints."""
+
+    async def separate_endpoint(provider: OAuthProvider, _paths: RuntimePaths) -> OAuthRuntimeEndpoints:
+        return OAuthRuntimeEndpoints(provider.authorization_url, "https://relay.example.org/token")
+
+    _use_providers(
+        google_group_portal,
+        monkeypatch,
+        _drive(),
+        replace(_sheets(), runtime_bootstrapper=separate_endpoint),
+    )
+    assert _requested_scopes(_group_connect(google_group_portal, "alice")) == {"drive.scope"}
+
+
+@pytest.mark.parametrize("custom_docs_client", [False, True])
+def test_relay_connect_all_requests_only_allowlisted_providers_using_the_relay(
+    google_group_portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    custom_docs_client: bool,
+) -> None:
+    """Connect-all skips excluded providers and those with custom clients, even with the same client ID."""
+    portal = google_group_portal
+    paths = portal["paths"]
+    relay = "https://api.mindroom.chat/oauth/google"
+    origin = "https://12.mindroom.chat"
+    paths = replace(
+        paths,
+        process_env={
+            **paths.process_env,
+            "CUSTOMER_ID": "12",
+            "MINDROOM_PUBLIC_URL": origin,
+            "MINDROOM_PLATFORM_SSO_SECRET": "test-tenant-key",
+            "MINDROOM_PLATFORM_GOOGLE_OAUTH_URL": relay,
+        },
+    )
+    main.initialize_api_app(main.app, paths)
+    bind_test_embedded_runtime(main.app)
+    tools = ("google_drive", "google_sheets", "google_docs")
+    portal["payload"]["agents"]["personal"]["tools"] = list(tools)
+    drive, sheets, docs = map(google_oauth_provider, tools)
+    _use_providers(portal, monkeypatch, drive, sheets, docs)
+    if custom_docs_client:
+        get_runtime_credentials_manager(paths).save_credentials(
+            "google_docs_oauth_client",
+            {"client_id": "relay-client", "client_secret": "custom-secret"},
+        )
+    client_factory = httpx.AsyncClient
+    metadata_reads = []
+
+    def issue_metadata(request: httpx.Request) -> httpx.Response:
+        metadata_reads.append(request.url)
+        assert str(request.url) == f"{relay}/client"
+        return httpx.Response(200, json={"client_id": "relay-client", "allowed_providers": [sheets.id, docs.id]})
+
+    monkeypatch.setattr(
+        "mindroom.oauth.google.httpx.AsyncClient",
+        lambda **kwargs: client_factory(transport=httpx.MockTransport(issue_metadata), **kwargs),
+    )
+    portal["client"] = TestClient(main.app, base_url=origin)
+    portal["headers"]["alice"]["Origin"] = origin
+    start_group = AsyncMock(wraps=oauth.start_group_connect)
+    monkeypatch.setattr(oauth, "start_group_connect", start_group)
+    assert "consent_groups" not in _agent_state(portal, "alice", "personal")
+    assert metadata_reads == []
+    prepared = _prepare_group(portal)
+    assert len(metadata_reads) == 1
+    start_group.assert_not_awaited()
+    if custom_docs_client:
+        assert prepared.status_code == 409, prepared.text
+        assert "individually" in prepared.json()["detail"]
+        response = _group_connect(portal, "alice")
+    else:
+        assert prepared.status_code == 200, prepared.text
+        scopes = {sheets.id: "user_agent", docs.id: "user_agent"}
+        assert prepared.json() == {"providers": scopes}
+        response = portal["client"].post(
+            "/api/connections/agents/personal/consent-groups/google/connect",
+            headers=portal["headers"]["alice"],
+            json={"expected_providers": list(scopes), "expected_account_scopes": scopes},
+        )
+    assert _requested_scopes(response) == (
+        set(sheets.scopes) if custom_docs_client else set(sheets.scopes + docs.scopes)
+    )
+    assert _auth_query(response)["redirect_uri"] == [f"{relay}/callback"]

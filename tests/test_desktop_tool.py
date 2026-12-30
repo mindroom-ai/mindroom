@@ -27,9 +27,7 @@ from mindroom.desktop import DESKTOP_REQUESTER_REPAIR_GUIDANCE
 from mindroom.desktop.client import DesktopRequestError, _DeviceCapabilitiesCache
 from mindroom.desktop.configuration import DesktopConfigurationStatus, desktop_configuration_state
 from mindroom.desktop.credentials import (
-    delete_desktop_credentials,
     has_ready_self_service_desktop,
-    save_desktop_credentials,
 )
 from mindroom.desktop.media import DesktopMediaError
 from mindroom.desktop.protocol import DesktopResponse, EncryptedDesktopMedia
@@ -41,6 +39,7 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity, WorkerScope
 from tests.agent_tool_helpers import toolkit_offers
+from tests.desktop_roster_helpers import disconnect_test_computer, seed_desktop_document
 from tests.identity_helpers import persist_entity_accounts
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.turn_model_helpers import turn_model
@@ -106,7 +105,7 @@ def test_desktop_tool_is_registered_as_room_scoped_primary_tool() -> None:
     assert metadata.requires_room_context
     assert metadata.default_execution_target.value == "primary"
     assert metadata.function_names == ("desktop_read", "desktop_control", "run_desktop_shell")
-    assert metadata.action_scoped_grants == ("desktop_read", "desktop_control")
+    assert metadata.action_scoped_grants == ()
     assert [field.name for field in metadata.config_fields or ()] == ["timeout_seconds"]
 
 
@@ -235,7 +234,7 @@ async def test_live_requester_and_tool_owner_select_desktop_identity(monkeypatch
 
 
 def test_desktop_configuration_distinguishes_partial_and_invalid_state() -> None:
-    """Partial and malformed scoped records fail closed with actionable state."""
+    """An incomplete legacy pin needs setup, whereas a malformed complete pin is invalid."""
     partial = desktop_configuration_state({"device_user_id": "@desktop:example.org"})
     invalid = desktop_configuration_state(
         {
@@ -246,12 +245,13 @@ def test_desktop_configuration_distinguishes_partial_and_invalid_state() -> None
     )
 
     assert partial.status is DesktopConfigurationStatus.SETUP_REQUIRED
-    assert partial.missing_fields == ("device_ed25519", "device_id")
+    assert partial.devices == ()
     assert invalid.status is DesktopConfigurationStatus.INVALID
     assert "@user:server" in (invalid.error or "")
 
 
-def test_unconfigured_desktop_preserves_authored_timeout_for_scoped_reload(
+@pytest.mark.asyncio
+async def test_unconfigured_desktop_preserves_authored_timeout_for_scoped_reload(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Requester credentials inherit authored timeout even before identity exists."""
@@ -269,10 +269,18 @@ def test_unconfigured_desktop_preserves_authored_timeout_for_scoped_reload(
         worker_target=_desktop_target(),
     )
 
-    assert tool._current_configuration().timeout_seconds == 90
+    request = AsyncMock(return_value=DesktopResponse("req", "session", True, result={}))
+    monkeypatch.setattr("mindroom.custom_tools.desktop.desktop_response_router", lambda _: _fake_router(request))
+    monkeypatch.setattr(
+        "mindroom.custom_tools.desktop.get_tool_runtime_context",
+        lambda: SimpleNamespace(requester_id="@alice:example.org", agent_name="computer", client=object()),
+    )
+    await tool.desktop_read("status")
+    assert request.await_args.kwargs["timeout_seconds"] == 90
 
 
-def test_scoped_desktop_preserves_invalid_authored_timeout(
+@pytest.mark.asyncio
+async def test_scoped_desktop_preserves_invalid_authored_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Pairing cannot silently replace an invalid operator timeout."""
@@ -290,10 +298,13 @@ def test_scoped_desktop_preserves_invalid_authored_timeout(
         worker_target=_desktop_target(),
     )
 
-    state = tool._current_configuration()
-
-    assert state.status is DesktopConfigurationStatus.INVALID
-    assert "between 1 and 120" in (state.error or "")
+    monkeypatch.setattr(
+        "mindroom.custom_tools.desktop.get_tool_runtime_context",
+        lambda: SimpleNamespace(requester_id="@alice:example.org", agent_name="computer", client=object()),
+    )
+    payload = json.loads((await tool.desktop_read("status")).content)
+    assert payload["status"] == "error"
+    assert "between 1 and 120" in payload["message"]
 
 
 @pytest.mark.asyncio
@@ -887,8 +898,8 @@ def test_desktop_exposes_folder_actions_and_separate_run_desktop_shell_tool() ->
     assert (read_fn.offer_background_after, read_fn.offer_output_path) == (False, True)
     assert (control_fn.offer_background_after, control_fn.offer_output_path) == (False, False)
     assert read_fn.parameters["required"] == ["action"]
-    assert control_fn.parameters["required"] == ["action", "app"]
-    assert (len(properties), len(control_properties)) == (18, 27)
+    assert control_fn.parameters["required"] == ["action"]
+    assert (len(properties), len(control_properties)) == (20, 35)
     assert "wait_for" in properties["action"]["enum"]
     assert (
         properties["text"]["type"],
@@ -965,7 +976,7 @@ def test_desktop_exposes_folder_actions_and_separate_run_desktop_shell_tool() ->
     shell_fn = toolkit_offers(DesktopTools(), "run_desktop_shell")
     shell_schema = shell_fn.parameters
     assert shell_schema["additionalProperties"] is False
-    assert set(shell_schema["properties"]) == {"args", "tail", "kill_after", "cwd"}
+    assert set(shell_schema["properties"]) == {"args", "tail", "kill_after", "cwd", "computer"}
     assert shell_schema["required"] == ["args"]
     shell_desc = shell_fn.description or ""
     for phrase in (
@@ -1208,7 +1219,7 @@ def _build_assistant(
     )
     persist_entity_accounts(config, runtime_paths)
     if pair:
-        save_desktop_credentials(
+        seed_desktop_document(
             get_runtime_credentials_manager(runtime_paths),
             {"device_user_id": "@mac:example.org", "device_id": "MAC1", "device_ed25519": "mac-key"},
             requester_id=requester_id,
@@ -1457,7 +1468,7 @@ async def test_tool_owners_and_locally_allowed_enforce_self_service_ready_creden
         )
 
     # Once the requester disconnects (credentials deleted), both refuse immediately.
-    delete_desktop_credentials(
+    disconnect_test_computer(
         get_runtime_credentials_manager(runtime_paths),
         requester_id="@alice:example.org",
         agent_name="assistant",
@@ -1687,7 +1698,6 @@ async def test_unreadable_scoped_desktop_credentials_fail_closed(
     state = desktop_configuration_for_scope(
         credentials_manager,
         ("@alice:example.org", "computer"),
-        default_timeout_seconds=30.0,
     )
     assert state.status is DesktopConfigurationStatus.INVALID
     assert "could not be read" in (state.error or "")
@@ -2408,6 +2418,36 @@ async def test_desktop_read_combines_window_id_with_full_state_and_filters(
         "query": "Save",
         "include_bounds": True,
         "observation": "tree",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action", "parameters"),
+    [
+        ("scroll", {"direction": "down", "pixels": 41}),
+        ("keypress", {"symbolic_hotkey": "input_source_prev"}),
+        (
+            "drag",
+            {"start_x": 1, "start_y": 2, "end_x": 3, "end_y": 4, "duration_ms": 700, "waypoints": [{"x": 3, "y": 2}]},
+        ),
+    ],
+)
+async def test_motion_controls_forward_without_implicit_pages(
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    parameters: dict[str, object],
+) -> None:
+    """New parameters get from the public desktop_control signature to the actual command."""
+    result = {"action": action, "action_completed": True, "observation": {"mode": "none"}}
+    request = _route_desktop_requests(monkeypatch, DesktopResponse("r1", "s", True, result=result))
+    tool = _configured_tool(monkeypatch)
+    await tool.desktop_control(action, app="primary-screen", state_id="s1", observation="none", **parameters)
+    assert request.await_args_list[0].args[1].parameters == {
+        "app": "primary-screen",
+        "state_id": "s1",
+        "observation": "none",
+        **parameters,
     }
 
 
@@ -3554,3 +3594,54 @@ async def test_desktop_control_accepts_all_published_schema_defaults_on_non_scro
         assert payload["status"] == "error"
         assert expected_error in payload["message"]
     assert req.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_display_id_targets_screen_reads_only_and_is_never_downgraded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Explicit display selection cannot silently become a different target on an old helper."""
+    assert "display_id" not in toolkit_offers(DesktopTools(), "desktop_control").parameters["properties"]
+    assert toolkit_offers(DesktopTools(), "desktop_read").parameters["properties"]["display_id"]["maxLength"] == 64
+    request = _route_desktop_requests(
+        monkeypatch,
+        DesktopResponse("r1", "s", False, error="Unexpected desktop parameters: display_id."),
+        DesktopResponse("r2", "s", False, error="Unexpected desktop parameters: display_id."),
+    )
+    tool = _configured_tool(monkeypatch)
+    for call in (
+        tool.desktop_read("status", display_id="1"),
+        tool.desktop_read("wait_for", app="primary-screen", text="a", display_id="1"),
+        tool.desktop_read("get_app_state", app="com.example.Editor", display_id="1"),
+        tool.desktop_read("get_app_state", app="primary-screen", display_id="1", window_id=9),
+        *(tool.desktop_read("screenshot", app="primary-screen", display_id=key) for key in ("", "a b", "é", "x" * 65)),
+    ):
+        assert json.loads((await call).content)["status"] == "error"
+    request.assert_not_awaited()
+    for action in ("get_app_state", "screenshot"):
+        result = await tool.desktop_read(action, app="primary-screen", display_id="display:2")
+        assert "older version" in json.loads(result.content)["message"]
+        assert request.await_args.args[1].parameters["display_id"] == "display:2"
+    assert request.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["user_takeover", "input_monitor_unavailable", None])
+async def test_desktop_control_preserves_takeover_progress(monkeypatch: pytest.MonkeyPatch, code: str | None) -> None:
+    """Neither interruption nor policy refusal may lose the step boundary through the tool."""
+    fields: dict[str, object] = {
+        "action_outcome": "partial" if code == "user_takeover" else "not_sent",
+        "completed_steps": 1,
+        "total_steps": 2,
+        "failed_step": {"index": 1, "action": "click"},
+    }
+    if code:
+        fields.update(error_code=code, retryable=False, requires_requery=True)
+    _route_desktop_requests(monkeypatch, DesktopResponse("r", "s", False, result=fields, error="Re-observe."))
+    result = await _configured_tool(monkeypatch).desktop_control(
+        "batch",
+        app="primary-screen",
+        state_id="state-1",
+        steps=[{"action": "click", "x": 1, "y": 2}] * 2,
+    )
+    payload = json.loads(result.content)
+    assert payload["status"] == "error"
+    assert {key: payload[key] for key in fields} == fields

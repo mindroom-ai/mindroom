@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 
 from mindroom import reply_lifecycle as rl
 from mindroom.logging_config import get_logger
+from mindroom.message_target import ResponseLifecycleKey
 from mindroom.reply_lifecycle import (
     CancelSpan,
     Effect,
@@ -24,10 +25,10 @@ from mindroom.reply_lifecycle import (
     Transition,
 )
 
-from . import approval_continuations, journal, outbox, reply_messages, reply_spans, turn_rows
+from . import approval_continuations, goals, journal, outbox, reply_messages, reply_spans, turn_rows
 from .identity import agent_of_principal
 from .membership_state import claim_membership_epoch
-from .models import EventKind
+from .models import WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX, EventKind
 from .principal_rows import PrincipalRows
 
 if TYPE_CHECKING:
@@ -55,16 +56,19 @@ __all__ = [
     "approval_released",
     "claim",
     "decide_on_span",
+    "depart_room",
     "drop_replays",
     "edit_delivery_id",
     "end_entity_replies",
     "end_replies_of_deleted_source",
     "fail_row",
+    "halt_goal",
     "has_open_delivery",
     "has_unresolved_rows",
     "lock_paused_reply",
     "lock_reply_and_span",
     "retired",
+    "retired_final",
     "settled_event_ids",
     "with_ended_span",
 ]
@@ -154,14 +158,48 @@ def apply(transaction: Transaction, principal_id: str, transition: Transition) -
             reply_id=None if transition.reply is None else transition.reply.reply_id,
             reason=transition.unmodeled,
         )
+    reply = transition.reply
+    terminal_failure = False
+    restored = False
+    if transition.applied and reply is not None:
+        terminal_failure = reply.state is rl.ReplyState.FAILED
+        # An existing terminal reply can still acknowledge or redact writes without ending again.
+        maybe_restored = reply.state is rl.ReplyState.COMPLETED and transition.row is None
+        if maybe_restored or reply.state is rl.ReplyState.GONE:
+            previous = transaction.fetchone(
+                "SELECT state FROM reply_messages WHERE principal_id=? AND reply_id=?",
+                (principal_id, reply.reply_id),
+            )
+            before = None if previous is None else previous["state"]
+            restored = maybe_restored and before == rl.ReplyState.ACTIVE
+            terminal_failure |= reply.state is rl.ReplyState.GONE and before != rl.ReplyState.GONE
     reply_messages.persist(transaction, principal_id, transition)
     post_commit: list[PostCommitEffect] = []
     for effect in transition.effects:
+        if isinstance(effect, rl.SettleGoal) and effect.follow_up_sources is not None:
+            assert reply is not None
+            if restored or reply.state is rl.ReplyState.FAILED:
+                continue
+            terminal_failure = False  # The yield settles even a reply that left no event.
         _run(transaction, principal_id, transition, effect, post_commit)
-    if transition.reply is not None:
-        held = reply_messages.held_by(transaction, principal_id, transition.reply.reply_id)
-        if held != transition.reply.approval_id:
-            transition = replace(transition, reply=replace(transition.reply, approval_id=held))
+    if reply is not None:
+        if terminal_failure or restored:
+            # Dispatch errors and permanent delivery failures also pause active goals.
+            pauses_active = (
+                reply.state is rl.ReplyState.FAILED
+                and reply.owed_write is not None
+                and reply.owed_write.note in {rl.NoteKind.ERROR, rl.NoteKind.DELIVERY_FAILED}
+            )
+            goals.pause_bound(
+                transaction,
+                reply,
+                "turn_error",
+                requester_only=not pauses_active,
+                restored=restored,
+            )
+        held = reply_messages.held_by(transaction, principal_id, reply.reply_id)
+        if held != reply.approval_id:
+            transition = replace(transition, reply=replace(reply, approval_id=held))
     return AppliedTransition(transition=transition, post_commit=tuple(post_commit))
 
 
@@ -186,6 +224,9 @@ def _run(
                 turn_rows.deleted_events(transaction, reply.entity_name, reply.room_id, logical),
             ):
                 turn_rows.complete_turn_of(transaction, reply.entity_name, logical)
+        case rl.SettleGoal():
+            assert transition.reply is not None
+            goals.finish_bound(transaction, transition.reply, effect)
         case FenceApproval(approval_id=approval_id, kind=kind, detail=detail):
             failure = approval_continuations.ApprovalFailure(kind, detail)
             approval_continuations.fence(transaction, principal_id, approval_id=approval_id, failure=failure)
@@ -335,6 +376,19 @@ def end_replies_of_deleted_source(
             )
 
 
+def depart_room(transaction: Transaction, principal_id: str, room_id: str, *, now_ns: int) -> None:
+    """End the room's replies and drop their owed writes without touching Matrix."""
+    for reply_id in reply_messages.for_departure(transaction, principal_id, room_id):
+        reply = reply_messages.lock(transaction, principal_id, reply_id)
+        assert reply is not None
+        current = (
+            None
+            if reply.current_span_id is None
+            else reply_spans.load(transaction, principal_id, reply.current_span_id)
+        )
+        apply(transaction, principal_id, rl.departed(reply, current, now_ns=now_ns))
+
+
 def approval_finished(
     transaction: Transaction,
     principal_id: str,
@@ -349,6 +403,12 @@ def approval_finished(
     reply = lock_paused_reply(transaction, principal_id, continuation)
     assert reply is not None, "a continuation's paused reply exists while the continuation does"
     assert continuation.span_id is not None
+    failure_kind = None if continuation.failure is None else continuation.failure.kind
+    if reply.state is not rl.ReplyState.COMPLETED:
+        if failure_kind is rl.ApprovalFailureKind.USER_STOP:
+            goals.pause_bound(transaction, reply, "stopped_by_user")
+        elif failure_kind in {rl.ApprovalFailureKind.ERROR, rl.ApprovalFailureKind.INTERRUPTED}:
+            goals.pause_bound(transaction, reply, "turn_error")
     return apply(
         transaction,
         principal_id,
@@ -357,7 +417,7 @@ def approval_finished(
             reply_spans.load(transaction, principal_id, reply.last_span_id),
             approval_id=continuation.approval_id,
             paused_span_id=continuation.span_id,
-            failure_kind=None if continuation.failure is None else continuation.failure.kind,
+            failure_kind=failure_kind,
             answers_turn=owner_available,
             now_ns=time.time_ns(),
         ),
@@ -400,6 +460,23 @@ def claim(
     The reply is the one a selection's acknowledgement span belongs to, else
     the one bound to ``existing_event_id``, else the one owning the sources.
     """
+    source_id = request.sources.pending_event_ids[0]
+    admitted = None
+    if source_id.startswith(WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX):
+        # Order the claim against departure: lock the admitted membership before taking a reply lock.
+        admitted = journal.admitted_membership_owner(transaction, principal_id, source_id)
+        if (
+            admitted is None
+            or admitted[0] != request.room_id
+            or not claim_membership_epoch(
+                transaction,
+                principal_id,
+                room_id=request.room_id,
+                expected_membership_epoch=admitted[1],
+            )
+            or not journal.is_pending(transaction, principal_id, source_id)
+        ):
+            return AppliedTransition(Transition(rl.Outcome.DUPLICATE, None), ())
     interactive = (
         None
         if request.interactive_span_id is None
@@ -436,7 +513,7 @@ def claim(
     )
     if reply is None or request.driving_edit_id is not None:
         # A new reply, or a regeneration of one, writes in the membership the message driving it was admitted in.
-        admitted = journal.admitted_membership_owner(transaction, principal_id, request.sources.pending_event_ids[0])
+        admitted = admitted or journal.admitted_membership_owner(transaction, principal_id, source_id)
         if admitted is not None:
             request = replace(request, membership_epoch=admitted[1])
     return apply(transaction, principal_id, rl.claim(request, context))
@@ -444,6 +521,30 @@ def claim(
 
 # ---------------------------------------------------------------------------
 # Stop
+
+
+async def halt_goal(
+    store: goals.GoalStore,
+    goal: goals.Goal,
+    *,
+    clear: bool,
+    receipt_order: int,
+) -> AppliedTransition | bool:
+    """Atomically halt this revision and Stop its bound reply, even while the owner is offline."""
+
+    def write(tx: Transaction) -> AppliedTransition | bool:
+        # Lock reply before goal, just as a Stop reaction does. The steward need not own the reply.
+        row = tx.fetchone("SELECT principal_id FROM reply_messages WHERE reply_id=?", (goal.bound_reply_id,))
+        reply = reply_messages.lock(tx, row["principal_id"], goal.bound_reply_id) if row else None
+        if not goals.halt(tx, goal, clear=clear):
+            return False
+        if row is None or reply is None or goal.status == "completed":
+            return True
+        principal = row["principal_id"]
+        span = reply_spans.load(tx, principal, reply.current_span_id or reply.last_span_id)
+        return _apply_stop(tx, principal, reply, span, receipt_order=receipt_order, now_ns=time.time_ns())
+
+    return await store.backend.write(write)
 
 
 def _record_stop(
@@ -489,13 +590,22 @@ def _stop_reply(
     *,
     receipt_order: int,
     now_ns: int,
+    superseded_by_edit: bool = False,
 ) -> AppliedTransition | None:
     """Record a Stop on one reply, before or after Matrix acknowledged its event; ``None`` when no record of it remains."""
     reply = reply_messages.lock(transaction, principal_id, reply_id)
     if reply is None:
         return None
     span = reply_spans.load(transaction, principal_id, reply.current_span_id or reply.last_span_id)
-    return _apply_stop(transaction, principal_id, reply, span, receipt_order=receipt_order, now_ns=now_ns)
+    return _apply_stop(
+        transaction,
+        principal_id,
+        reply,
+        span,
+        receipt_order=receipt_order,
+        now_ns=now_ns,
+        superseded_by_edit=superseded_by_edit,
+    )
 
 
 def _apply_stop(
@@ -506,12 +616,17 @@ def _apply_stop(
     *,
     receipt_order: int,
     now_ns: int,
+    superseded_by_edit: bool = False,
 ) -> AppliedTransition:
     """Apply a Stop to a reply, cancelling its span when this bot instance runs it and its jobs that await approval."""
     span_live = _runs_here(transaction, principal_id, reply, span)
-    facts = rl.StopFacts(receipt_order=receipt_order, span_live=span_live)
-    applied = apply(transaction, principal_id, rl.stop(reply, span, facts, now_ns=now_ns))
-    if not applied.transition.applied:
+    facts = rl.StopFacts(receipt_order=receipt_order, span_live=span_live, superseded_by_edit=superseded_by_edit)
+    transition = rl.stop(reply, span, facts, now_ns=now_ns)
+    if transition.applied and not superseded_by_edit:
+        # Record the user's reason before terminal settlement, even if a claimed Stop reaches a finished reply.
+        goals.pause_bound(transaction, reply, "stopped_by_user")
+    applied = apply(transaction, principal_id, transition)
+    if not transition.applied:
         return applied
     return replace(applied, post_commit=(ReplyStopped(reply.reply_id), *applied.post_commit))
 
@@ -640,14 +755,27 @@ def _owner_lost(
     return tuple(applied)
 
 
-def _continued_sources(transaction: Transaction, principal_id: str) -> frozenset[str]:
-    """Return the sources still pending in the journal of the replies that have not ended, which replay continues."""
-    continued: set[str] = set()
+def _continued_replies(transaction: Transaction, principal_id: str) -> dict[str, ResponseLifecycleKey | None]:
+    """Index pending physical sources; only reclaimable interrupted turns have ordering targets."""
+    continued: dict[str, ResponseLifecycleKey | None] = {}
     for found in reply_messages.in_states(transaction, principal_id, (rl.ReplyState.ACTIVE, rl.ReplyState.PAUSED)):
         last = reply_spans.load(transaction, principal_id, found.last_span_id)
         assert last is not None
-        continued.update(journal.pending_among(transaction, principal_id, last.sources.pending_event_ids))
-    return frozenset(continued)
+        pending = journal.pending_among(transaction, principal_id, last.sources.pending_event_ids)
+        if (
+            found.state is rl.ReplyState.ACTIVE
+            and last.kind is not rl.SpanKind.REGENERATION
+            and (
+                last.outcome in rl.RESTART_INTERRUPTED_OUTCOMES
+                # Approval recovery, not takeover, releases an interrupted resume to ordinary replay.
+                or (last.kind is rl.SpanKind.APPROVAL_RESUME and found.current_span_id == last.span_id)
+            )
+        ):
+            continued.update(dict.fromkeys(pending, ResponseLifecycleKey(found.room_id, found.thread_id)))
+        else:
+            for source in pending:
+                continued.setdefault(source)
+    return continued
 
 
 # ---------------------------------------------------------------------------
@@ -789,6 +917,26 @@ def acknowledge_row(
     return AppliedTransition(transition=stopped.transition, post_commit=(*applied.post_commit, *stopped.post_commit))
 
 
+def retired_final(
+    transaction: Transaction,
+    principal_id: str,
+    reply_id: str | None,
+    span_id: str | None,
+    sequence: int | None,
+) -> None:
+    """Settle a requester wait whose current completed answer can no longer be sent."""
+    if reply_id is None or span_id is None:
+        return
+    reply = reply_messages.lock(transaction, principal_id, reply_id)
+    if (
+        reply is not None
+        and reply.state is rl.ReplyState.COMPLETED
+        and reply.last_span_id == span_id
+        and reply.reply_sequence == sequence
+    ):
+        goals.pause_bound(transaction, reply, "turn_error", requester_only=True)
+
+
 def fail_row(
     transaction: Transaction,
     principal_id: str,
@@ -825,12 +973,11 @@ def _start_tool_call(
     reply = None if span is None else reply_messages.lock(transaction, principal_id, span.reply_id)
     if span is None or reply is None or not rl.admits_tool_start(reply, span):
         return False
-    reply_spans.record_tool_call(
+    reply_spans.record_tool_calls(
         transaction,
         principal_id,
         span_id=span_id,
-        call_id=call_id,
-        entry_json=entry_json,
+        calls=((call_id, entry_json),),
         now_ns=now_ns,
     )
     return True
@@ -953,17 +1100,19 @@ class ReplyStore(PrincipalRows):
 
     async def record_tool_call(self, *, span_id: str, call_id: str, entry_json: str, now_ns: int) -> None:
         """Record what a started tool call returned, replacing its start."""
-        await self._write(
-            reply_spans.record_tool_call,
-            span_id=span_id,
-            call_id=call_id,
-            entry_json=entry_json,
-            now_ns=now_ns,
-        )
+        await self.record_tool_calls(span_id=span_id, calls=((call_id, entry_json),), now_ns=now_ns)
+
+    async def record_tool_calls(self, *, span_id: str, calls: tuple[tuple[str, str], ...], now_ns: int) -> None:
+        """Record one span's call entries together, including presentation-only handoffs."""
+        await self._write(reply_spans.record_tool_calls, span_id=span_id, calls=calls, now_ns=now_ns)
 
     async def tool_calls(self, span_ids: tuple[str, ...]) -> tuple[str, ...]:
         """Return the recorded tool calls of these spans, in the order they started."""
         return await self._read(reply_spans.tool_calls, span_ids)
+
+    async def tool_calls_by_span(self, span_ids: tuple[str, ...]) -> dict[str, tuple[str, ...]]:
+        """Return calls keyed by their span, preserving the order within each span."""
+        return await self._read(reply_spans.tool_calls_by_span, span_ids)
 
     async def write_generation(self, generation: str) -> None:
         """Make one bot instance the owner of this principal's replies."""
@@ -1029,9 +1178,9 @@ class ReplyStore(PrincipalRows):
         """End what an older bot instance left running on these replies; see ``_owner_lost``."""
         return await self._write(_owner_lost, active_generation=active_generation, now_ns=now_ns)
 
-    async def continued_sources(self) -> frozenset[str]:
-        """Return the pending sources of the replies that have not ended; see ``_continued_sources``."""
-        return await self._read(_continued_sources)
+    async def continued_replies(self) -> dict[str, ResponseLifecycleKey | None]:
+        """Return the pending replies replay continues after takeover."""
+        return await self._read(_continued_replies)
 
     async def supersede_replay(self, source_event_ids: tuple[str, ...], *, now_ns: int) -> AppliedTransition | None:
         """Settle a superseded replay's sources with the reply they left; see ``_supersede_replay``."""
@@ -1056,9 +1205,22 @@ class ReplyStore(PrincipalRows):
             now_ns=now_ns,
         )
 
-    async def stop(self, reply_id: str, *, receipt_order: int, now_ns: int) -> AppliedTransition | None:
-        """Record a Stop on one reply; see ``_stop_reply``."""
-        return await self._write(_stop_reply, reply_id, receipt_order=receipt_order, now_ns=now_ns)
+    async def stop(
+        self,
+        reply_id: str,
+        *,
+        receipt_order: int,
+        now_ns: int,
+        superseded_by_edit: bool = False,
+    ) -> AppliedTransition | None:
+        """Record a Stop on one reply; an edit cancels only the superseded work."""
+        return await self._write(
+            _stop_reply,
+            reply_id,
+            receipt_order=receipt_order,
+            now_ns=now_ns,
+            superseded_by_edit=superseded_by_edit,
+        )
 
     async def accepts_stop(self, event_id: str, room_id: str) -> bool:
         """Return whether a Stop on this event reaches a reply: a running one bound to it, or a create in its room."""

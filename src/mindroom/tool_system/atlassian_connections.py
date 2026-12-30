@@ -7,6 +7,7 @@ connections are never changed.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -35,6 +36,7 @@ if TYPE_CHECKING:
     from mindroom.credentials.manager import CredentialsManager
     from mindroom.custom_tools.atlassian import AtlassianToolkit
     from mindroom.oauth.providers import OAuthProvider
+    from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
 
@@ -118,6 +120,8 @@ def _connection_tool_factory(connection: AtlassianConnectionConfig) -> Callable[
     def factory() -> type[AtlassianToolkit]:
         from mindroom.custom_tools.atlassian import AtlassianToolkit  # noqa: PLC0415
 
+        prefix = f"{connection.name}_"
+
         class AtlassianConnectionTools(AtlassianToolkit):
             def __init__(
                 self,
@@ -132,7 +136,7 @@ def _connection_tool_factory(connection: AtlassianConnectionConfig) -> Callable[
             ) -> None:
                 super().__init__(
                     provider=atlassian_connection_oauth_provider(connection),
-                    function_prefix=f"{connection.name}_",
+                    function_prefix=prefix,
                     products=connection.products,
                     # An agent's tool entry can only narrow the connection's write access.
                     write=connection.write and write,
@@ -145,6 +149,10 @@ def _connection_tool_factory(connection: AtlassianConnectionConfig) -> Callable[
                     jira_spaces=jira_spaces,
                     confluence_spaces=confluence_spaces,
                 )
+
+            def offered_function(self, function: ToolFunction) -> ToolFunction:
+                offered = super().offered_function(function)
+                return replace(offered, builtin_origin=("atlassian", function.name.removeprefix(prefix)))
 
         AtlassianConnectionTools.__name__ = f"{connection.name}_AtlassianConnectionTools"
         return AtlassianConnectionTools

@@ -23,7 +23,9 @@ from mindroom.matrix_rtc.call_writeback import format_call_writeback
 from mindroom.matrix_rtc.transcript import CallTranscript
 from mindroom.path_confinement import read_regular_file_within_root
 from mindroom.runtime_resolution import resolve_agent_runtime
+from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, build_tool_execution_identity
+from tests.memory_plugin_support import memory_provider, memory_turn
 from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
@@ -257,6 +259,56 @@ def test_spoken_turns_keep_finalized_speech_in_order(tmp_path: Path) -> None:
     transcript.record("user", "  ", time.time())
 
     assert transcript.spoken_turns == (("user", "hi", 0), ("assistant", "hello", 0))
+
+
+@pytest.mark.asyncio
+async def test_plugin_rtc_receives_reference_and_live_reader_not_full_transcript(tmp_path: Path) -> None:
+    """Call references use add even without conversation storage, outside the turn's ambient scope."""
+    async with memory_turn(tmp_path) as turn:
+        identity = _execution_identity(turn.runtime_paths)
+        transcript = _transcript(tmp_path, turn.config, execution_identity=identity)
+        transcript.record("user", "private spoken phrase", time.time())
+        reader = AsyncMock(return_value={})
+        snapshot = AsyncMock(return_value={"notes": {}})
+        with tool_runtime_context(None):
+            await transcript.finalize(
+                config=turn.config,
+                runtime_paths=turn.runtime_paths,
+                plugins=turn.plugins,
+                room_state_events_querier=reader,
+                room_state_snapshot_querier=snapshot,
+            )
+        [(action, ctx, content, metadata)] = memory_provider(turn.plugins).calls
+        assert action == "add"
+        assert ctx.operation == "add"
+        assert ctx.identity is identity
+        assert ctx.room_id == ROOM_ID
+        assert ctx.requester_id == identity.requester_id
+        assert await ctx.query_room_state_events(ctx.room_id, "notes") == {}
+        reader.assert_awaited_once_with(ROOM_ID, "notes")
+        assert ctx.turn_id is ctx.exposures is ctx._exposures is None
+        assert await ctx.query_room_state_snapshot(ctx.room_id, ["notes"]) == {"notes": {}}
+        snapshot.assert_awaited_once_with(ROOM_ID, ("notes",))
+        relative = f"calls/{AGENT}/{transcript.path.name}"
+        assert metadata == {"source": "matrix_rtc_call", "transcript_path": relative}
+        assert relative in content
+        assert "private spoken phrase" not in content
+
+
+@pytest.mark.asyncio
+async def test_finalize_logs_reference_failure_without_exception_text(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Failure diagnostics name the backend and exception type, never its private details."""
+    monkeypatch.setattr(transcript_module, "add_agent_memory", AsyncMock(side_effect=OSError("private-value")))
+    transcript = _transcript(tmp_path)
+    transcript.record("user", "Ping", time.time())
+    with capture_logs() as logs:
+        await transcript.finalize(config=_config(), runtime_paths=test_runtime_paths(tmp_path))
+    [failure] = [log for log in logs if log["event"] == "call_memory_reference_failed"]
+    assert (failure["selector"], failure["operation"], failure["error_type"]) == ("mem0", "add", "OSError")
+    assert "private-value" not in str(failure)
 
 
 @pytest.mark.asyncio

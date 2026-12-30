@@ -18,6 +18,7 @@ from mindroom.llm.errors import (
     AuthenticationFailed,
     ContextWindowExceeded,
     InvalidRequest,
+    ModelSafeguardRefusal,
     ProviderError,
     ProviderUnavailable,
     RateLimited,
@@ -404,9 +405,9 @@ _CYBERSECURITY_REFUSAL = (
 @pytest.mark.parametrize(
     ("status", "message", "expected"),
     [
-        (400, _CYBERSECURITY_REFUSAL, InvalidRequest),
-        (403, _CYBERSECURITY_REFUSAL, ProviderError),
-        (None, _CYBERSECURITY_REFUSAL, ProviderError),
+        (400, _CYBERSECURITY_REFUSAL, ModelSafeguardRefusal),
+        (403, _CYBERSECURITY_REFUSAL, ModelSafeguardRefusal),
+        (None, _CYBERSECURITY_REFUSAL, ModelSafeguardRefusal),
         (400, "Flagged content. Apply for access if you are doing authorised security work.", InvalidRequest),
         (403, "Not authorized to invoke this model", AuthenticationFailed),
         (403, "Not authorised to invoke this model", AuthenticationFailed),

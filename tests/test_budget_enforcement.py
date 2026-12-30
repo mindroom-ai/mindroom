@@ -7,7 +7,7 @@ import json
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import nio
@@ -16,26 +16,27 @@ from fastapi.testclient import TestClient
 
 from mindroom.ai import TurnResult
 from mindroom.background_tasks import wait_for_background_tasks
-from mindroom.budgets.monitor import BudgetMonitor
+from mindroom.budgets.monitor import BudgetMonitor, budget_allows_model_fallback
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing, RouterConfig
-from mindroom.constants import AI_RUN_METADATA_KEY, resolve_runtime_paths
+from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation.lifecycle import note_child_run_id, prepare_child_turn
+from mindroom.execution_preparation import PreparedExecutionContext
 from mindroom.final_delivery import Cancelled, Completed, Failed, FailureCause, FinalDeliveryOutcome, Owed, TurnEnding
 from mindroom.history.request_messages import TurnMessages
 from mindroom.history.types import PreparedHistoryState
-from mindroom.llm.errors import QUOTA_EXHAUSTED, ProviderError
+from mindroom.llm.errors import QUOTA_EXHAUSTED, CodexIncludedUsageExhausted, ProviderError
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import ModelRequest
+from mindroom.llm.provider import ModelRequest, complete
 from mindroom.memory.functions import MemoryPromptParts
 from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome, apply_post_response_effects
 from mindroom.providers import registry as provider_registry
 from mindroom.providers.identity import model_identity
-from mindroom.teams.envelope import _PreparedTeamExecution
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
 from mindroom.turn_model import TeamTurnModelSelection
@@ -45,7 +46,6 @@ from tests.budget_helpers import budget_monitor_with_spend, set_month_spend
 from tests.delegation_helpers import default_delegation_executor
 from tests.fakes.scripted_model import ScriptedModel, answer, usage
 from tests.identity_helpers import persist_entity_accounts
-from tests.providers.bare_adapter import drain
 from tests.response_runner_helpers import _bot, _noop_typing, _plain_request, _target
 from tests.runtime_fakes import bind_test_embedded_runtime, openai_compat_app
 from tests.scripted_agent_helpers import raising
@@ -205,9 +205,9 @@ def test_a_finished_approval_continuation_recounts_instead_of_adding_its_cost(
     coordinator = unwrap_extracted_collaborator(_bot(tmp_path)._response_runner)
     monitor = _budgets_with_spend(coordinator, monkeypatch, 23.0)
 
-    deps = coordinator.approvals._approval_post_response_deps(approval_continuation(requester_id=_ALICE))
+    deps = coordinator.approvals._approval_post_response_deps(approval_continuation(requester_id=_ALICE), [])
     assert deps.notify_response_finished is not None
-    deps.notify_response_finished(4.0)
+    deps.notify_response_finished(4.0, True)
 
     assert monitor._spend_usd(_ALICE) == 23.0
     assert monitor._wake.is_set()
@@ -224,7 +224,7 @@ def test_budgets_hear_of_a_finished_reply_when_automations_fail(
     monkeypatch.setattr(coordinator.deps.runtime.orchestrator, "_automations", automations)
 
     with pytest.raises(RuntimeError, match="automation store unavailable"):
-        coordinator.locked.response_finished_notifier(("$event",), _ALICE, datetime.now(UTC))(0.5)
+        coordinator.locked.response_finished_notifier(("$event",), _ALICE, datetime.now(UTC))(0.5, True)
 
     assert monitor._spend_usd(_ALICE) == 23.5
 
@@ -316,7 +316,8 @@ def test_delegated_follow_up_returns_to_the_requested_model_under_budget(tmp_pat
     assert (follow_up.model_name, follow_up.requested_model_name) == ("default", "default")
 
 
-def test_delegated_follow_up_keeps_a_model_switched_to_during_the_run(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_delegated_follow_up_keeps_a_model_switched_to_during_the_run(tmp_path: Path) -> None:
     """A model the child switched to mid-run is what its follow-ups ask for, with or without budgets."""
     config = _delegation_config()
     config.models["alternate"] = ModelConfig(provider="openai", id="gpt-6-astra")
@@ -336,7 +337,7 @@ def test_delegated_follow_up_keeps_a_model_switched_to_during_the_run(tmp_path: 
         persona=None,
     )
 
-    note_child_run_id(child, "after-switch", runtime_paths, model_name="alternate")
+    await note_child_run_id(child, "after-switch", runtime_paths, model_name="alternate")
     follow_up = prepare_child_turn(
         "leader",
         "child",
@@ -464,16 +465,15 @@ def _memberless_team(leader: ScriptedModel | None = None) -> BuiltTeam:
     return built_team(team_spec("super-team", "Super Team", model, "You lead the team.", ()))
 
 
-def _prepared_team_turn() -> _PreparedTeamExecution:
+def _prepared_team_turn() -> tuple[PreparedExecutionContext, dict[str, Any]]:
     """Return a prepared team turn of one prompt, with no history to replay."""
-    return _PreparedTeamExecution(
+    prepared = PreparedExecutionContext(
         turn=TurnMessages(prompt=Message(role="user", content="Build it"), context=()),
-        history=(),
-        summary=None,
-        run_metadata=None,
+        unseen_event_ids=[],
         prepared_history=PreparedHistoryState(native_history=None),
         runtime_model_name="luna",
     )
+    return prepared, {}
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -534,21 +534,38 @@ def test_openai_compat_completion_adds_its_cost_for_its_requester(
 
 
 @pytest.mark.asyncio
-async def test_capped_user_cannot_fail_over_from_unpriced_primary_to_priced_fallback(
+@pytest.mark.parametrize(
+    ("guarded", "fallback_priced"),
+    [(False, True), (True, True), (True, False)],
+    ids=["provider-quota", "guard-verified-exhaustion", "unpriced-guard-fallback"],
+)
+async def test_capped_user_only_skips_fallbacks_that_would_add_tracked_spend(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    guarded: bool,
+    fallback_priced: bool,
 ) -> None:
-    """A voice reusable build created under budget blocks priced fallbacks once the requester crosses their cap."""
+    """A cached voice model still checks monthly spend and uses the standard policy for guarded failures."""
     from types import SimpleNamespace  # noqa: PLC0415
 
     from mindroom.matrix_rtc.call_tools import _CallAgentCache  # noqa: PLC0415
 
     config = _make_config({"leader": AgentConfig(display_name="Leader", model="opus")})
-    config.models["opus"] = ModelConfig(provider="synthetic", id="opus-sub", fallbacks=["bedrock-opus"])
+    config.models["opus"] = (
+        ModelConfig(
+            provider="codex",
+            id=f"budget-{tmp_path.name}",
+            fallbacks=["bedrock-opus"],
+            extra_kwargs={"auth_scope": "user", "connection": "work", "require_included_usage": True},
+        )
+        if guarded
+        else ModelConfig(provider="synthetic", id="opus-sub", fallbacks=["bedrock-opus"])
+    )
     config.models["bedrock-opus"] = ModelConfig(
         provider="synthetic",
         id="bedrock-paid",
-        pricing=ModelPricing(input=5, output=25),
+        pricing=ModelPricing(input=5, output=25) if fallback_priced else None,
     )
     config.models["local"] = ModelConfig(provider="synthetic", id="local-free")
     config.budgets = BudgetsConfig(fallback_model="local", monthly_limit_usd=10.0)
@@ -556,7 +573,11 @@ async def test_capped_user_cannot_fail_over_from_unpriced_primary_to_priced_fall
     persist_entity_accounts(config, paths)
 
     opus_identity = model_identity(config.models["opus"])
-    quota_error = ProviderError("quota", provider=opus_identity.provider, status_code=429, code=QUOTA_EXHAUSTED)
+    quota_error = (
+        CodexIncludedUsageExhausted("included usage exhausted", provider=opus_identity.provider)
+        if guarded
+        else ProviderError("quota", provider=opus_identity.provider, status_code=429, code=QUOTA_EXHAUSTED)
+    )
     models_by_ref = {
         "opus": ScriptedModel([[raising(quota_error)]], identity=opus_identity),
         "bedrock-opus": ScriptedModel([answer("paid")], identity=model_identity(config.models["bedrock-opus"])),
@@ -587,11 +608,32 @@ async def test_capped_user_cannot_fail_over_from_unpriced_primary_to_priced_fall
 
     # Alice crosses her cap before the next call turn reuses the cached build.
     set_month_spend(monitor, {_ALICE: 12.0})
-    with tool_runtime_context(context), pytest.raises(ProviderError):
-        await drain(reusable_build.spec.model, ModelRequest(messages=(Message(role="user", content="hello"),)))
+    request = ModelRequest(messages=(Message(role="user", content="hello"),))
+    with tool_runtime_context(context):
+        if fallback_priced:
+            with pytest.raises(ProviderError) as error:
+                await complete(reusable_build.spec.model, request)
+            assert error.value is quota_error
+        else:
+            assert (await complete(reusable_build.spec.model, request)).message.meta.fallback_model == "bedrock-opus"
 
     assert len(models_by_ref["opus"].requests) == 1
-    assert models_by_ref["bedrock-opus"].requests == []
+    assert len(models_by_ref["bedrock-opus"].requests) == (0 if fallback_priced else 1)
+
+
+def test_retargeted_fallback_checks_live_prices_for_its_retained_identity(tmp_path: Path) -> None:
+    config = _make_config({"leader": AgentConfig(display_name="Leader")})
+    _budget(config)
+    paths = _runtime_paths(tmp_path)
+    pinned = config.models["backup"] = ModelConfig(provider="openai", id="retained-model")
+    live = config.model_copy(deep=True)
+    live.models["backup"] = ModelConfig(provider="ollama", id="local-free")
+    live.budgets = BudgetsConfig(fallback_model="backup", monthly_limit_usd=0)
+    live.models["priced-retained"] = pinned.model_copy(update={"pricing": ModelPricing(input=5, output=25)})
+
+    assert budget_allows_model_fallback(config, config, paths, None, _ALICE, "backup")
+    assert budget_allows_model_fallback(live, live, paths, None, _ALICE, "backup")
+    assert not budget_allows_model_fallback(config, live, paths, None, _ALICE, "backup")
 
 
 def test_context_scope_precedence_and_restoration(tmp_path: Path) -> None:

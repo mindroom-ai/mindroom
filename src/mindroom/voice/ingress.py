@@ -12,14 +12,12 @@ from mindroom.ai_policy import AIPolicyError
 from mindroom.coalescing.batch import PendingEvent, requester_coalescing_key
 from mindroom.coalescing.cleanup import ReadyPendingEvent
 from mindroom.coalescing.ingress_lanes import IngressRetryError
-from mindroom.coalescing.policy import submission_marker_from_source
 from mindroom.constants import VOICE_RAW_AUDIO_FALLBACK_KEY, VOICE_STT_POLICY_BLOCKED_MESSAGE
 from mindroom.delivery_gateway import SendTextRequest
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_active
 from mindroom.matrix.guarded_rooms import send_refused
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
-from mindroom.mid_turn import mid_turn_mode
 from mindroom.thread_utils import mentions_another_participant
 from mindroom.turns.queued_notice import mark_waiting_for_approval
 
@@ -106,7 +104,6 @@ class VoiceIngress:
         if prepared is not None:
             voice_target = voice_target.with_thread_root(prepared.thread_id)
         admission_key = requester_coalescing_key(room.room_id, coalescing_thread_id, facts.lane_requester_id)
-        marker = submission_marker_from_source(event.source)
 
         ready_task = asyncio.create_task(
             self._ready_voice_event(
@@ -120,12 +117,7 @@ class VoiceIngress:
             ),
             name=f"voice_ready:{room.room_id}:{event.event_id}",
         )
-        ticket.admit_ready(
-            admission_key,
-            ready_task,
-            source_event_id=event.event_id,
-            submission_id=marker.submission_id if marker is not None else None,
-        )
+        ticket.admit_ready(admission_key, ready_task, source_event_id=event.event_id)
         return TurnDispatchOutcome.DEFERRED
 
     async def _ready_voice_event(
@@ -161,11 +153,14 @@ class VoiceIngress:
                     dispatch_timing=dispatch_timing,
                 )
                 envelope = self.deps.resolver.build_envelope(event=normalized_event, facts=facts, target=voice_target)
+                conversations = self.deps.response_runner.lifecycle_coordinator
+                mode = facts.mid_turn_mode(normalized_event)
                 may_be_for_me = not self.deps.turn_policy.not_for_this_agent(
                     room,
                     normalized_event.source,
                     voice_target,
                     envelope,
+                    steering=conversations.is_requester_steer(envelope, mode),
                 )
                 for_another_participant = mentions_another_participant(
                     normalized_event.source,
@@ -181,13 +176,12 @@ class VoiceIngress:
                 # transcript. Without one, what the message says and whom it mentions stay unknown.
                 transcribed = normalized_event.source["content"].get(VOICE_RAW_AUDIO_FALLBACK_KEY) is not True
                 if may_be_for_me:
-                    conversations = self.deps.response_runner.lifecycle_coordinator
                     queued_notice_reservation = conversations.reserve_waiting_human_message(
                         target=voice_target,
                         response_envelope=envelope,
                         mentions_nobody=transcribed and for_another_participant is None,
                         transcript=normalized_event.body if transcribed else None,
-                        mode=mid_turn_mode(event.source.get("content")),
+                        mode=mode,
                     )
                 ready = ReadyPendingEvent(
                     pending_event=PendingEvent(

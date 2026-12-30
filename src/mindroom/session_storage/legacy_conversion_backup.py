@@ -1,7 +1,6 @@
 """The backup a conversation database gets before a one-way conversion of its layout.
 
-Worker code can write session directories, so the copy reaches every file through descriptors of the pinned
-sessions directory and follows no link planted there.
+The copy reaches every file through descriptors of the pinned sessions directory and follows no links there.
 """
 
 from __future__ import annotations
@@ -74,14 +73,14 @@ def write_conversion_backup(
     backup_name = f"{database.name}{suffix}"
     temporary_name = f"{backup_name}{_TEMPORARY_SUFFIX}"
     with open_directory_within_root(database.parent) as directory:
+        source = open_regular_file_at(directory, database.name)
+        descriptors.callback(os.close, source)
         # Under the write lock the database is unconverted, since a failed or crashed attempt rolled back, so that
         # attempt's backup holds nothing the database lacks and must not count against this attempt's free space. Its
         # files are unlinked by name, so a link planted there loses only itself.
         for name in (temporary_name, backup_name):
             with suppress(FileNotFoundError):
                 os.unlink(name, dir_fd=directory)
-        source = open_regular_file_at(directory, database.name)
-        descriptors.callback(os.close, source)
         _require_free_space(directory, database, int(size_factor * os.fstat(source).st_size), size_factor, copied_bytes)
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
         with (

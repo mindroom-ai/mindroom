@@ -11,24 +11,22 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from html import escape
 from typing import TYPE_CHECKING, Annotated, Literal, Self
-from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from mindroom.agent_loop.helper import complete_prompt
+from mindroom.agent_loop.helper import complete_prompt_with_failed_usage
 from mindroom.ai_policy import AIPolicyError, is_model_allowed
 from mindroom.api.app_state import app_state
 from mindroom.api.composer_access import authorize_composer_user
 from mindroom.api.config_lifecycle import bind_current_request_snapshot
-from mindroom.budgets.monitor import budget_model, is_priced_model
-from mindroom.budgets.pricing import model_prices, price_run_usage
+from mindroom.budgets.monitor import budget_model
+from mindroom.budgets.pricing import is_priced_model, model_prices
 from mindroom.config.models import fallback_references
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.helper_usage import record_system_usage
 from mindroom.llm.errors import PROVIDER_LOGIN_REQUIRED, ModelSafeguardRefusal, ProviderError
 from mindroom.llm.provider import RequestOverrides
-from mindroom.llm.usage import HelperUsage, RequestUsage, RunMetrics
 from mindroom.logging_config import get_logger
 from mindroom.plugin_http import ClientUser, require_client_user
 from mindroom.providers import registry
@@ -43,6 +41,7 @@ from mindroom.providers.openai.codex_auth import (
 from mindroom.providers.openai.codex_login import CODEX_LOGINS
 from mindroom.requester_identity import canonical_human_requester_id
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
+from mindroom.usage.settlement import price_run_usage
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -50,6 +49,7 @@ if TYPE_CHECKING:
     from mindroom.budgets.monitor import BudgetMonitor
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.llm.usage import HelperUsage
 
 __all__ = [
     "ComposerLimiter",
@@ -218,34 +218,24 @@ class _Editor:
             return None
         return budget_model(self.config, self.paths, self.monitor, self.requester_id, name, log_fallback=log_fallback)
 
-    async def record_refusal(self, error: ModelSafeguardRefusal, model_name: str, started_at: datetime) -> None:
-        model_id = error.model_id or self.config.models[model_name].id
-        timestamp = started_at.timestamp()
-        metrics = RunMetrics()
-        metrics.add(error.usage, model_id=model_id, provider=error.provider)
-        await self.record_usage(
-            HelperUsage(
-                run_id=str(uuid4()),
-                model=model_id,
-                provider=error.provider,
-                metrics=metrics,
-                requests=(RequestUsage(created_at=timestamp, metrics=error.usage),),
-                created_at=timestamp,
-            ),
-            started_at,
-        )
-
     async def record_usage(self, usage: HelperUsage, started_at: datetime) -> None:
         await record_system_usage(usage, runtime_paths=self.paths, kind="composer_edit", requester_id=self.requester_id)
-        if self.monitor is not None and self.config.budgets is not None:
-            cost, _, _ = price_run_usage(
+        # A reload scan may have finished while the rewrite was in flight.
+        monitor = self.monitor
+        if monitor is not None and (config := monitor.config_provider()) is not None and config.budgets is not None:
+            cost, unknown, calls = price_run_usage(
                 usage.metrics,
                 usage.provider_calls,
                 model_provider=usage.provider,
                 model_id=usage.model,
-                prices=model_prices(self.config),
+                prices=model_prices(config),
+                requests=usage.requests,
             )
-            self.monitor.response_finished(self.requester_id, cost, started_at)
+            monitor.response_finished(
+                self.requester_id,
+                0.0 if cost is None and calls and not unknown else cost,
+                started_at,
+            )
 
 
 async def _authorize(request: Request, user: ClientUser, room_id: str | None) -> _Editor:
@@ -269,7 +259,7 @@ async def _locally_ready(editor: _Editor, model_name: str) -> bool:
     try:
         model = registry.configured_model(config, paths, model_name)
         if is_user_scoped_codex_model(model):
-            return await _codex_signed_in(editor)
+            return await _codex_signed_in(editor, model.codex_connection)
         if is_shared_codex_model(model):
             extra = model.extra_kwargs or {}
             resolved = resolve_shared_codex_home(
@@ -291,9 +281,9 @@ async def _locally_ready(editor: _Editor, model_name: str) -> bool:
         return False
 
 
-async def _codex_signed_in(editor: _Editor) -> bool:
+async def _codex_signed_in(editor: _Editor, connection: str | None) -> bool:
     try:
-        status, _ = await CODEX_LOGINS.snapshot(editor.paths, editor.requester_id)
+        status, _ = await CODEX_LOGINS.snapshot(editor.paths, editor.requester_id, connection)
     except (OSError, ValueError) as error:
         logger.warning("composer_codex_login_read_failed", error_type=type(error).__name__)
         return False
@@ -340,10 +330,15 @@ async def rewrite_composer_text(
     with state.composer_limiter.slot(editor.requester_id):
         model_name, *fallbacks = editor.rewrite_models()
         started_at = datetime.now(UTC)
+        failed_usage: HelperUsage | None = None
+
+        def capture_failed_usage(usage: HelperUsage) -> None:
+            nonlocal failed_usage
+            failed_usage = usage
+
         try:
             async with asyncio.timeout(_REWRITE_TIMEOUT_SECONDS):
-                provider = await asyncio.to_thread(
-                    registry.build_composer_model_provider,
+                provider = await registry.abuild_composer_model_provider(
                     editor.config,
                     editor.paths,
                     model_name=model_name,
@@ -355,23 +350,26 @@ async def rewrite_composer_text(
                     budget_monitor=editor.monitor,
                     fallback_models=fallbacks,
                 )
-                result = await complete_prompt(
+                result = await complete_prompt_with_failed_usage(
                     provider,
                     _prompt(payload),
                     instructions=(_INSTRUCTIONS, _FIX if payload.mode == "fix" else _PROMPT),
                     tool_choice="none",
                     overrides=_REWRITE_OVERRIDES,
+                    on_failed_usage=capture_failed_usage,
                 )
         except AIPolicyError:
             raise HTTPException(403, _POLICY_BLOCKED) from None
-        except ModelSafeguardRefusal as error:
-            await editor.record_refusal(error, model_name, started_at)
+        except ModelSafeguardRefusal:
             raise HTTPException(502, "Could not rewrite the draft.") from None
         except Exception as error:
             if isinstance(error, ProviderError) and error.code == PROVIDER_LOGIN_REQUIRED:
                 raise HTTPException(503, _CODEX_SIGN_IN) from None
             logger.warning("composer_rewrite_failed", model=model_name, error_type=type(error).__name__)
             raise HTTPException(502, "Could not rewrite the draft.") from None
+        finally:
+            if failed_usage is not None:
+                await editor.record_usage(failed_usage, started_at)
         await editor.record_usage(result.usage, started_at)
         if result.stop_reason not in (None, "end"):
             raise HTTPException(502, "Model returned an incomplete rewrite")

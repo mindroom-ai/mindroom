@@ -253,6 +253,16 @@
           "title": "Credential Managers",
           "type": "array"
         },
+        "desktop_pairing_users": {
+          "default": [],
+          "description": "Same-server human Matrix IDs allowed new Desktop pairings with this linked agent on mindroom.chat",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 32,
+          "title": "Desktop Pairing Users",
+          "type": "array"
+        },
         "mcp_gateway_shared_credentials": {
           "default": false,
           "description": "Let users who may use this agent call its tools through the MCP gateway even though its worker scope is shared or unset, so every caller runs them with the agent's shared credentials and worker, without the agent's instructions; agents with per-user scopes are available without it",
@@ -421,11 +431,18 @@
               "type": "string"
             },
             {
+              "not": {
+                "const": "plugin:__headless__"
+              },
+              "pattern": "^plugin:[a-z0-9_-]+$",
+              "type": "string"
+            },
+            {
               "type": "null"
             }
           ],
           "default": null,
-          "description": "Memory backend override for this agent ('mem0', 'file', or 'none'); inherits memory.backend when omitted",
+          "description": "Memory backend override for this agent ('mem0', 'file', 'none', or 'plugin:<name>'); inherits memory.backend when omitted",
           "title": "Memory Backend"
         },
         "memory_search": {
@@ -773,9 +790,15 @@
           "title": "Tailnet Ssh",
           "type": "boolean"
         },
+        "thread_workers": {
+          "default": false,
+          "description": "Use separate compute per conversation thread and normal worker key on Docker or Kubernetes, without changing workspace or credential scope; requires idle worker cleanup",
+          "title": "Thread Workers",
+          "type": "boolean"
+        },
         "named_workers": {
           "default": 0,
-          "description": "How many named workers this agent's shell calls may have at once for one requester on the kubernetes worker backend, for an agent whose workers are per requester and agent; 0 turns them off",
+          "description": "Maximum named shell workers per requester (0 disables them). Primary Kubernetes requires user_agent worker scope; auxiliary scratch beside Docker keeps the existing scope.",
           "minimum": 0,
           "title": "Named Workers",
           "type": "integer"
@@ -1136,6 +1159,19 @@
           "description": "Optional mapping of top-level argument names to scalar matchers or non-empty lists of matchers; every listed key must match",
           "title": "Arguments"
         },
+        "mcp_read_only": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "True matches only MCP tools whose trusted, current catalog declares readOnlyHint: true. False matches everything else, including non-MCP tools and tools with false, missing, stale, or uncached hints. Tool, agent, and argument filters still apply.",
+          "title": "Mcp Read Only"
+        },
         "action": {
           "anyOf": [
             {
@@ -1322,6 +1358,18 @@
           },
           "title": "Languages",
           "type": "array"
+        },
+        "ogg_opus_uploads": {
+          "default": false,
+          "description": "Accept mono Ogg/Opus call audio; enable only if the configured speech-to-text endpoint accepts it",
+          "title": "Ogg Opus Uploads",
+          "type": "boolean"
+        },
+        "participant_name_hints": {
+          "default": false,
+          "description": "Send verified active native-call participant display names as speech-to-text vocabulary hints",
+          "title": "Participant Name Hints",
+          "type": "boolean"
         }
       },
       "title": "CallTranscriptsConfig",
@@ -1394,7 +1442,9 @@
           "default": {
             "enabled": false,
             "notes_model": null,
-            "languages": []
+            "languages": [],
+            "ogg_opus_uploads": false,
+            "participant_name_hints": false
           },
           "description": "Transcripts of calls between people in rooms with a MindRoom account"
         }
@@ -1609,22 +1659,6 @@
             "reference": "model"
           }
         },
-        "fallback_model": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Optional model config name retried once when the summary model refuses for safeguards; summary input is rebuilt under the fallback model's context budget when needed",
-          "title": "Fallback Model",
-          "x-mindroom": {
-            "reference": "model"
-          }
-        },
         "timeout_seconds": {
           "default": 600.0,
           "description": "Maximum seconds allowed for each compaction summary request",
@@ -1739,22 +1773,6 @@
           "default": null,
           "description": "Optional model config name to use for summary generation",
           "title": "Model",
-          "x-mindroom": {
-            "reference": "model"
-          }
-        },
-        "fallback_model": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Optional model config name retried once when the summary model refuses for safeguards; summary input is rebuilt under the fallback model's context budget when needed",
-          "title": "Fallback Model",
           "x-mindroom": {
             "reference": "model"
           }
@@ -2077,7 +2095,6 @@
             "replay_window_tokens": null,
             "reserve_tokens": 16384,
             "model": null,
-            "fallback_model": null,
             "timeout_seconds": 600.0,
             "idle": {
               "enabled": true,
@@ -2135,6 +2152,13 @@
           "description": "Maximum tool calls one agent or team turn may execute; further calls return a tool error, and the turn ends with its text so far after this many plus two model requests",
           "minimum": 1,
           "title": "Max Tool Calls Per Turn",
+          "type": "integer"
+        },
+        "max_automatic_wakes": {
+          "default": 10,
+          "description": "Automatic goal wakes allowed per explicit start or resume",
+          "minimum": 0,
+          "title": "Max Automatic Wakes",
           "type": "integer"
         },
         "max_model_calls_per_turn": {
@@ -3062,6 +3086,53 @@
         "name"
       ]
     },
+    "GeminiDecisionsJudgmentConfig": {
+      "additionalProperties": false,
+      "description": "Use Gemini Decisions API probabilities.",
+      "properties": {
+        "tags": {
+          "default": [],
+          "description": "AI policy tags for this judgment backend",
+          "items": {
+            "type": "string"
+          },
+          "title": "Tags",
+          "type": "array"
+        },
+        "timeout_seconds": {
+          "default": 1.5,
+          "description": "Seconds to wait for the judgment before falling back",
+          "exclusiveMinimum": 0.0,
+          "maximum": 30.0,
+          "title": "Timeout Seconds",
+          "type": "number"
+        },
+        "provider": {
+          "const": "gemini_decisions",
+          "description": "Judge with the Gemini Decisions API",
+          "title": "Provider",
+          "type": "string"
+        },
+        "credentials_service": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Credential service holding the Gemini API key; defaults to the Google provider credential",
+          "title": "Credentials Service"
+        }
+      },
+      "required": [
+        "provider"
+      ],
+      "title": "GeminiDecisionsJudgmentConfig",
+      "type": "object"
+    },
     "GitHubEventSourceConfig": {
       "additionalProperties": false,
       "description": "Shared GitHub webhook event source configuration.",
@@ -3395,6 +3466,7 @@
     "JudgmentConfig": {
       "discriminator": {
         "mapping": {
+          "gemini_decisions": "#/$defs/GeminiDecisionsJudgmentConfig",
           "llm": "#/$defs/LLMJudgmentConfig",
           "openai_decisions": "#/$defs/OpenAIDecisionsJudgmentConfig",
           "typesafe": "#/$defs/TypeSafeJudgmentConfig"
@@ -3410,6 +3482,9 @@
         },
         {
           "$ref": "#/$defs/OpenAIDecisionsJudgmentConfig"
+        },
+        {
+          "$ref": "#/$defs/GeminiDecisionsJudgmentConfig"
         }
       ]
     },
@@ -3999,6 +4074,12 @@
           "title": "Model",
           "type": "string"
         },
+        "native_video": {
+          "default": false,
+          "description": "Enable native screen and camera video on MatrixRTC with gpt-live-1.2; direct WebSocket calls stay voice-only",
+          "title": "Native Video",
+          "type": "boolean"
+        },
         "credentials_service": {
           "description": "Named credential service containing the Live API key",
           "title": "Credentials Service",
@@ -4190,6 +4271,17 @@
           "description": "Whether a client may be obtained automatically, by dynamic registration or client ID metadata document",
           "title": "Dynamic Client Registration",
           "type": "boolean"
+        },
+        "client_registration": {
+          "default": "auto",
+          "description": "Automatic client setup: auto prefers dynamic client registration (DCR) and uses a client ID metadata document (CIMD) only without a registration endpoint; dcr or cimd requires that method. An operator-configured client takes precedence.",
+          "enum": [
+            "auto",
+            "dcr",
+            "cimd"
+          ],
+          "title": "Client Registration",
+          "type": "string"
         },
         "token_endpoint_auth_method": {
           "default": "none",
@@ -4484,7 +4576,7 @@
           "type": "number"
         },
         "call_timeout_seconds": {
-          "default": 120.0,
+          "default": 300.0,
           "description": "Default call timeout",
           "exclusiveMinimum": 0,
           "title": "Call Timeout Seconds",
@@ -4532,6 +4624,12 @@
           "description": "Display name for the root Matrix Space when enabled",
           "title": "Name",
           "type": "string"
+        },
+        "include_personal_rooms": {
+          "default": false,
+          "description": "Show eligible personal rooms in the root Space. Space members can see room IDs but gain no access to messages.",
+          "title": "Include Personal Rooms",
+          "type": "boolean"
         }
       },
       "title": "MatrixSpaceConfig",
@@ -4574,6 +4672,20 @@
         }
       },
       "title": "MatrixSyncConfig",
+      "type": "object"
+    },
+    "MatrixUserConfig": {
+      "additionalProperties": false,
+      "description": "Deployment settings for Matrix access as a personal agent's owner.",
+      "properties": {
+        "encrypted_rooms": {
+          "default": false,
+          "description": "Allow owners to enable encrypted rooms for matrix_user",
+          "title": "Encrypted Rooms",
+          "type": "boolean"
+        }
+      },
+      "title": "MatrixUserConfig",
       "type": "object"
     },
     "MemoryAutoFlushConfig": {
@@ -4653,15 +4765,26 @@
       "description": "Memory system configuration.",
       "properties": {
         "backend": {
-          "default": "mem0",
-          "description": "Memory backend: 'mem0' (vector memory), 'file' (markdown memory files), or 'none' (disabled memory)",
-          "enum": [
-            "mem0",
-            "file",
-            "none"
+          "anyOf": [
+            {
+              "enum": [
+                "mem0",
+                "file",
+                "none"
+              ],
+              "type": "string"
+            },
+            {
+              "not": {
+                "const": "plugin:__headless__"
+              },
+              "pattern": "^plugin:[a-z0-9_-]+$",
+              "type": "string"
+            }
           ],
-          "title": "Backend",
-          "type": "string"
+          "default": "mem0",
+          "description": "Memory backend: 'mem0' (vector memory), 'file' (markdown memory files), 'none' (disabled memory), or 'plugin:<name>' (enabled memory plugin)",
+          "title": "Backend"
         },
         "embedder": {
           "$ref": "#/$defs/_MemoryEmbedderConfig",
@@ -5006,7 +5129,7 @@
             }
           ],
           "default": null,
-          "description": "Actual provider context window size in tokens. MindRoom uses it for compaction summary input and as the default replay-planning window unless compaction.replay_window_tokens sets a smaller replay cap. An explicit compaction.model or compaction.fallback_model also needs its own context_window for summary generation. With compaction enabled, every model request of a reply is also checked against it, and the reply compacts when its next request would not fit",
+          "description": "Actual provider context window size in tokens. MindRoom uses it for compaction summary input and as the default replay-planning window unless compaction.replay_window_tokens sets a smaller replay cap. An explicit compaction.model also needs its own context_window for summary generation. With compaction enabled, every model request of a reply is also checked against it, and the reply compacts when its next request would not fit",
           "title": "Context Window"
         },
         "stream_idle_timeout_seconds": {
@@ -5049,7 +5172,7 @@
         },
         "fallbacks": {
           "default": [],
-          "description": "Names of other configured models to answer with, in order, when this model's provider cannot serve a request: a quota or usage limit, an outage after automatic retries, or missing or rejected credentials",
+          "description": "Names of other configured models to answer with, in order, when this model's provider cannot serve a request: a safeguard refusal, a quota or usage limit, an outage after automatic retries, or missing or rejected credentials",
           "items": {
             "type": "string"
           },
@@ -5107,6 +5230,15 @@
           "default": null,
           "description": "USD per million cache-write input tokens; unset uses the input price",
           "title": "Cache Write"
+        },
+        "tiers": {
+          "default": [],
+          "description": "Optional whole-request long-context prices",
+          "items": {
+            "$ref": "#/$defs/ModelPricingTier"
+          },
+          "title": "Tiers",
+          "type": "array"
         }
       },
       "required": [
@@ -5114,6 +5246,65 @@
         "output"
       ],
       "title": "ModelPricing",
+      "type": "object"
+    },
+    "ModelPricingTier": {
+      "additionalProperties": false,
+      "description": "Whole-request rates above an exclusive prompt token threshold.",
+      "properties": {
+        "input": {
+          "description": "USD per million uncached input tokens",
+          "minimum": 0,
+          "title": "Input",
+          "type": "number"
+        },
+        "output": {
+          "description": "USD per million output tokens, including reasoning tokens",
+          "minimum": 0,
+          "title": "Output",
+          "type": "number"
+        },
+        "cache_read": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "USD per million cache-read input tokens; unset uses the input price",
+          "title": "Cache Read"
+        },
+        "cache_write": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "USD per million cache-write input tokens; unset uses the input price",
+          "title": "Cache Write"
+        },
+        "above_input_tokens": {
+          "description": "Apply above this many prompt tokens, including cached input",
+          "exclusiveMinimum": 0,
+          "title": "Above Input Tokens",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "input",
+        "output",
+        "above_input_tokens"
+      ],
+      "title": "ModelPricingTier",
       "type": "object"
     },
     "OpenAIDecisionsJudgmentConfig": {
@@ -5281,7 +5472,7 @@
             "type": "object"
           },
           "default": {},
-          "description": "Per-user agent field overrides as YAML, such as model: opus, keyed by concrete Matrix user ID; each replaces the template field whole, so a list or object is not merged",
+          "description": "Per-user agent field overrides as YAML, such as model: opus, keyed by concrete Matrix user ID; each replaces the template field whole, so a list or object is not merged, except allow_ai_tags, which only narrows the template's",
           "title": "Users",
           "type": "object",
           "x-mindroom": {
@@ -5800,6 +5991,20 @@
       "title": "ReasoningConfig",
       "type": "object"
     },
+    "RecallConfig": {
+      "additionalProperties": false,
+      "description": "Expose only the configured embedder, without giving the client access to MindRoom history.",
+      "properties": {
+        "enabled": {
+          "default": false,
+          "description": "Allow authorized Chat clients to use the configured embedder",
+          "title": "Enabled",
+          "type": "boolean"
+        }
+      },
+      "title": "RecallConfig",
+      "type": "object"
+    },
     "RerankerConfig": {
       "discriminator": {
         "mapping": {
@@ -6053,7 +6258,7 @@
         },
         "admins": {
           "default": [],
-          "description": "Matrix users granted administrator power in every managed room",
+          "description": "Matrix users granted administrator power in every managed room, the root Space, and the server emoji room",
           "items": {
             "type": "string"
           },
@@ -7573,6 +7778,20 @@
         "reference": "model"
       }
     },
+    "model_stage": {
+      "anyOf": [
+        {
+          "pattern": "^plugin:[a-z0-9_-]+$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Plugin model stage to apply to configured model requests",
+      "title": "Model Stage"
+    },
     "plugins": {
       "default": [],
       "description": "Plugin entries",
@@ -7630,7 +7849,6 @@
         "cheap_model": null,
         "compaction": {
           "enabled": true,
-          "fallback_model": null,
           "idle": {
             "enabled": true,
             "idle_seconds": null,
@@ -7648,6 +7866,7 @@
         "num_history_messages": null,
         "max_tool_calls_from_history": null,
         "max_tool_calls_per_turn": 1000,
+        "max_automatic_wakes": 10,
         "max_model_calls_per_turn": null,
         "show_tool_calls": true,
         "tool_trace_preview": {
@@ -7734,6 +7953,13 @@
         }
       },
       "description": "Memory configuration"
+    },
+    "recall": {
+      "$ref": "#/$defs/RecallConfig",
+      "default": {
+        "enabled": false
+      },
+      "description": "Find anything embedding service"
     },
     "knowledge_graph": {
       "$ref": "#/$defs/KnowledgeGraphConfig",
@@ -7940,7 +8166,9 @@
         "transcripts": {
           "enabled": false,
           "languages": [],
-          "notes_model": null
+          "notes_model": null,
+          "ogg_opus_uploads": false,
+          "participant_name_hints": false
         }
       },
       "description": "Voice call (MatrixRTC) configuration"
@@ -8003,6 +8231,13 @@
       },
       "description": "Workflow run database settings, pinned at startup"
     },
+    "matrix_user": {
+      "$ref": "#/$defs/MatrixUserConfig",
+      "default": {
+        "encrypted_rooms": false
+      },
+      "description": "Matrix access as an owner"
+    },
     "matrix_sync": {
       "$ref": "#/$defs/MatrixSyncConfig",
       "default": {
@@ -8058,7 +8293,8 @@
       "$ref": "#/$defs/MatrixSpaceConfig",
       "default": {
         "enabled": true,
-        "name": "MindRoom"
+        "name": "MindRoom",
+        "include_personal_rooms": false
       },
       "description": "Optional root Matrix Space for grouping managed rooms"
     },

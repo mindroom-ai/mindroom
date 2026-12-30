@@ -112,6 +112,7 @@ On a hosted install, the dashboard becomes available after pairing is approved.
  background at login (see --service).
  MindRoom then creates the agent accounts and rooms from config.yaml, keeps room
  memberships in sync, and starts the dashboard and API (disable with --no-api).
+ Use --no-matrix to skip Matrix setup and run the API without bots or rooms.
 
 ╭─ Options ──────────────────────────────────────────────────────────────────────────────╮
 │ --provider                       TEXT  Model provider preset for the starter config    │
@@ -127,6 +128,8 @@ On a hosted install, the dashboard becomes available after pairing is approved.
 │                                        ERROR)                                          │
 │                                        [env var: LOG_LEVEL]                            │
 │                                        [default: INFO]                                 │
+│ --no-matrix                            Serve the API without Matrix pairing, bots, or  │
+│                                        rooms                                           │
 │ --help       -h                        Show this message and exit.                     │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Paths ────────────────────────────────────────────────────────────────────────────────╮
@@ -162,6 +165,7 @@ On a hosted install, the dashboard becomes available after pairing is approved.
  mindroom run --provider anthropic  Skip the provider question on first run
  mindroom run --service             Run in the background at login
  mindroom run --no-api              Start without the dashboard
+ mindroom run --no-matrix           Serve only API turns, without Matrix
 
 
 
@@ -172,6 +176,12 @@ On a hosted install, the dashboard becomes available after pairing is approved.
 By default, `mindroom run` listens on all interfaces (`0.0.0.0`).
 When it generates a [dashboard API key](configuration/index.md#dashboard-and-api), it prints the path to the `.env` beside `config.yaml` where you can find the key.
 If MindRoom cannot write a required key there, make `.env` writable, supply a key yourself, bind to `--api-host 127.0.0.1`, or explicitly opt out with `MINDROOM_API_KEY=` in `.env`.
+
+### API without Matrix
+
+Run `mindroom run --no-matrix` to serve [the OpenAI-compatible API](configuration/index.md#dashboard-and-api) without pairing, bot accounts, or rooms.
+Give this mode a `--storage-path` of its own: it refuses a storage that holds Matrix accounts, and `mindroom run` with its default password accounts cannot start on a storage this mode used.
+This mode requires the API and cannot be installed with `--service`.
 
 ### Debug logging
 
@@ -618,7 +628,7 @@ The snapshot reports these counts:
 | Field | Counts |
 | --- | --- |
 | `active_matrix_operations` | Admitted Matrix work, including planning and waits for a response lock; nested work counts separately, so this is not a count of unique responses. |
-| `active_openai_requests` | OpenAI-compatible chat completion requests until their response body finishes. |
+| `active_openai_requests` | OpenAI-compatible chat completions until their response body finishes, plus active [Run API](run-api.md) tasks. |
 | `active_calls` | [Voice calls](voice-calls.md) an agent has joined or is joining; a restart, or a reload that restarts the call agent, drops the agent from the call. |
 | `interruptible_script_runs` | Unfinished [background script runs](tools/background-scripts.md) that a restart would interrupt. |
 | `recoverable_script_runs` | Script runs that survive a restart; they do not make the runtime busy, but treat them as busy before a change that [interrupts them](tools/background-scripts.md#lifecycle-and-failure-semantics). |
@@ -804,7 +814,10 @@ See the [Matrix Desktop Bridge](tools/desktop.md) guide for setup, security, and
 
 ### desktop setup
 
-Log in when needed and claim the pairing from `!desktop setup`. Use **Computer access** in **MindRoom Chat** for GUI setup.
+Log in when needed and claim the pairing from `!desktop setup`.
+For GUI setup on an Apple silicon Mac, open the agent's room in **MindRoom Chat for Mac** and choose **Give Mac Access** or send `/desktop` with no subcommand.
+If **Give Mac Access** in web Chat lists a registered Mac signed in to the same Matrix account, send the pairing request there, then confirm the six-digit code and choose access on the Mac.
+Use the CLI pairing flow if web Chat cannot relay to your Mac, you use another client, or you prefer the terminal.
 For CLI-only setup, use `--allow-app` to save an app when pairing, or run `mindroom desktop run --allow-app APPLICATION_ID`
 to allow an app for one run. To save access before `mindroom desktop run`, use
 `mindroom desktop access --allow-folder PATH` for a read-only folder or `mindroom desktop access --shell` for shell requests.
@@ -827,6 +840,7 @@ to allow an app for one run. To save access before `mindroom desktop run`, use
  Pair and save the desktop connection for CLI use.
 
 ╭─ Options ──────────────────────────────────────────────────────────────────────────────╮
+│ --label                 TEXT  Display name for this computer in the agent chat.        │
 │ --config        -c      PATH  MindRoom config path used for runtime env.               │
 │ --storage-path  -s      PATH  Desktop bridge state directory.                          │
 │ --help          -h            Show this message and exit.                              │
@@ -843,8 +857,9 @@ to allow an app for one run. To save access before `mindroom desktop run`, use
 │                                logged-in account. Repeat as needed.                    │
 │ --allow-agent            TEXT  Agent name from the setup message; prompts if omitted.  │
 │                                Repeat as needed.                                       │
-│ --allow-app              TEXT  Save allowed app IDs for CLI runs. Use Computer access  │
-│                                in MindRoom Chat for GUI setup.                         │
+│ --allow-app              TEXT  Save allowed app IDs for CLI runs. For GUI setup, use   │
+│                                Give Mac Access or bare /desktop in MindRoom Chat for   │
+│                                Mac on Apple silicon.                                   │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Matrix connection ────────────────────────────────────────────────────────────────────╮
 │ --user-id                         TEXT  Expected Matrix user ID; required for password │
@@ -1387,7 +1402,9 @@ Inspect and rebind the event journal; see [Journal binding](deployment/storage.m
 
 ### journal adopt
 
-See [journal adopt](deployment/storage.md#journal-adopt) before running it.
+Check the configured event-journal database URL first; restore the bound database's URL if the change was unintended.
+Stop MindRoom before [adopting a journal](deployment/storage.md#journal-adopt) to deliberately rebind the install.
+Adopting a different database abandons the previous journal's deduplication, delivery, and recovery history.
 
 <!-- CODE:START -->
 <!-- from mindroom.cli.main import app -->
@@ -1499,7 +1516,7 @@ The commands never prompt interactively, and stdout defaults to JSON even on a t
 ```bash
 mindroom headless run --model ollama:llama3:8b 'Explain what a checksum is.'
 cat changes.diff | mindroom headless run -a reviewer --stdin 'Review this diff.'
-mindroom headless run --resume "$session_id" 'Summarize the earlier findings.'
+mindroom headless run --resume latest 'Summarize the earlier findings.'
 mindroom headless run -a reviewer --schema review.schema.json 'List the biggest risks.'
 mindroom headless run -a reviewer --local-tools -C ./project 'Summarize the project files.'
 ```
@@ -1517,13 +1534,17 @@ Each turn normally blocks until done; `--detach` returns the session ID after th
 
 ```bash
 session_id=$(mindroom headless run -a reviewer --detach 'Review the release notes.' | jq -r .session_id)
+mindroom headless list --limit 5 --format text
 mindroom headless status "$session_id"
 mindroom headless wait "$session_id" --timeout 30
 mindroom headless cancel "$session_id"  # Only if you want to stop the turn.
 ```
 
 `run --timeout SEC` stops a turn; `wait --timeout SEC` only stops waiting and leaves the turn running.
-`--format text` puts the answer on stdout and the session ID and diagnostics on stderr.
+`--resume`, `status`, `wait`, and `cancel` accept a full session ID, a unique prefix of at least 8 lowercase hex digits (with or without `headless:`), or `latest` for the session whose turn started most recently.
+`list` shows up to 20 persistent sessions by default, newest turn first; use `--limit` (`-n`) to change the count.
+`list` returns a JSON object with a `sessions` array of snapshots, or one line per session with `--format text`.
+For other commands, `--format text` puts the answer on stdout and the session ID and diagnostics on stderr.
 `run --format ndjson` streams `run_started`, text and tool events, and a final `result`; it cannot be combined with `--detach`.
 Persistent runs keep a separate `events-turn-N.ndjson` for each turn, linked by `events_path`.
 `--ephemeral` discards state at exit, returns a null `session_id`, and cannot be detached or resumed.
@@ -1535,10 +1556,10 @@ JSON snapshots use `schema: "mindroom.headless/v1"`; the NDJSON `result` adds `t
 | `session_id`, `events_path`, `turn`, `target`, `pid` | Session and event file, turn number, target `{kind, name}`, and owner PID once known. | Same fields; session and event file are `null` for ephemeral runs or errors without a session, and target and PID are `null` if not known. |
 | `ok`, `stop_reason`, `error`, `started_at`, `duration_seconds` | Start timestamp only; the other fields are `null`. | `ok` is a boolean and `stop_reason` explains the outcome; `error` is `null` or an object with `type` and `message`, and duration is `null` if not recorded. |
 | `text`, `parsed`, `model`, `model_calls`, `tool_calls` | Empty text, `null` parsed output and model, and zero counters; use events for live output. | Final or partial text, parsed JSON if validated, model name if recorded, and recorded counters. |
-| `usage`, `cost_usd`, `cost_unknown` | `null`, `null`, and `false`. | Usage is `null` if no metrics were recorded. Cost includes recorded delegated subagent and workflow spend, or is `null` when no cost was recorded. `cost_unknown: true` means a reported cost may be incomplete. |
+| `usage`, `cost_usd`, `cost_unknown` | `null`, `null`, and `false`. | Usage is `null` if no metrics were recorded. Cost includes recorded delegated subagent and workflow spend, or is `null` when no cost was recorded. `cost_unknown: true` means some or all cost could not be determined, including when a model was called but no cost was recorded. |
 | `warnings` | Array of warnings, possibly empty. | Same field. |
 
-Use `-s DIR` or `MINDROOM_HEADLESS_STORAGE_PATH` on all four commands to override `~/.mindroom/headless/`.
+Use `-s DIR` or `MINDROOM_HEADLESS_STORAGE_PATH` on all five commands to override `~/.mindroom/headless/`.
 Headless sessions use private SQLite storage, never the live runtime's storage or configured PostgreSQL databases.
 `--local-tools` opts configured agents and teams into running their tools directly on this machine, without a sandbox worker; `-C DIR` selects their working directory.
 For an ad-hoc agent, `-T shell` opts into running shell commands locally.
@@ -1547,9 +1568,9 @@ See [Headless Runs](headless.md#terminal-and-ci) for feature limits.
 
 | Exit | Meaning |
 | --- | --- |
-| `0` | Turn completed, detached launch accepted, or `status` found the session (even if failed or lost). |
+| `0` | Turn completed, detached launch accepted, `list` succeeded, or `status` found the session (even if failed or lost). |
 | `1` | Turn failed, reached a limit, or the worker was lost. |
-| `2` | Usage or preflight rejection, unsupported platform, or session not found. |
+| `2` | Usage or preflight rejection, unsupported platform, session not found, or ambiguous session prefix. |
 | `3` | Session busy on resume, `wait --timeout` expired, or the turn is still active after `cancel`'s bounded wait. |
 | `130` | Turn interrupted by a signal, cancellation, or `run --timeout`. |
 

@@ -13,10 +13,9 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom.agent_loop.output_limit import OutputLimitPolicy
-from mindroom.constants import MATRIX_EVENT_ID_METADATA_KEY
-from mindroom.history import message_content
 from mindroom.history.interrupted_replay import (
     _build_interrupted_replay_run,
     build_interrupted_replay_snapshot,
@@ -27,18 +26,33 @@ from mindroom.history.request_messages import (
     build_request,
     build_resume_request,
     filter_tool_calls,
+    replayed_history,
     scope_history_messages,
 )
 from mindroom.history.storage import new_scope_session
 from mindroom.history.summary_message import compaction_summary_message, mark_summary_follows
-from mindroom.history.types import HistoryScope, ScopeSummary
-from mindroom.hooks.enrichment import continuation_notice_message
+from mindroom.history.types import (
+    NO_STORED_HISTORY,
+    HistoryScope,
+    ResolvedReplayPlan,
+    ScopeSummary,
+)
+from mindroom.hooks.enrichment import continuation_notice_message, runtime_enrichment_message
 from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Audio, File, Image, Video
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
-from mindroom.llm.messages import Message, included_in_summary_input, is_continuation_notice
+from mindroom.llm.messages import (
+    COMPACTION_STATUS_KEY,
+    MEDIA_FOLLOW_UP_TEXT,
+    PRUNED_MEDIA_FOLLOW_UP_TEXT,
+    Message,
+    included_in_summary_input,
+    is_continuation_notice,
+)
 from mindroom.llm.runs import AnyRunRecord, RunRecord, RunStatus, TeamRunRecord
 from mindroom.media_inputs import MediaInputs
+from mindroom.run_metadata_keys import MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.session_storage.types import ConversationSession
+from tests.history_helpers import replay_settings
 from tests.llm.agno_dict_helpers import stored_run_record
 from tests.session_storage.goldens import LEGACY_AGNO3, loaded_sessions
 from tests.support.sessions import seed_session
@@ -62,6 +76,53 @@ _SUMMARY = ScopeSummary(
 _SUMMARY_FOLLOWS = MessageMeta(compaction_summary_follows=True)
 
 
+@pytest.mark.parametrize("case", ["limited", "unlimited", "summary-only", "disabled", "unavailable"])
+def test_final_replay_reports_actual_visible_and_selected_messages(case: str) -> None:
+    session = replace(
+        new_scope_session(session_id="replay", scope=_AGENT),
+        runs=[
+            _agent_run("old", messages=[Message(role="user", content="old question")]),
+            _agent_run(
+                "recent",
+                messages=[
+                    Message(role="user", content="recent question"),
+                    Message(role="assistant", tool_calls=[{"id": "tool-1"}]),
+                    Message(role="tool", tool_call_id="tool-1", content="tool result"),
+                    Message(role="assistant", content="recent answer"),
+                ],
+            ),
+            _agent_run("hidden", messages=[Message(role="user", content="hidden question")], status=RunStatus.paused),
+        ],
+        summary=_SUMMARY,
+    )
+    plan = ResolvedReplayPlan(mode="configured", estimated_tokens=0, add_history_to_context=True)
+    tool_cap = None
+    limits = {}
+    if case == "limited":
+        plan = replace(plan, mode="limited", num_history_runs=1, num_history_messages=4)
+        tool_cap = 0
+        limits = {"num_history_runs": 1, "num_history_messages": 4, "max_tool_calls_from_history": 0}
+    elif case == "summary-only":
+        plan = replace(plan, num_history_runs=0)
+        limits = {"num_history_runs": 0}
+    elif case == "disabled":
+        plan = NO_STORED_HISTORY
+        limits = dict.fromkeys(("num_history_runs", "num_history_messages", "max_tool_calls_from_history"), 0)
+    settings = replay_settings(max_tool_calls_from_history=tool_cap)
+
+    with capture_logs() as logs:
+        history, summary = replayed_history(None if case == "unavailable" else session, _AGENT, settings, plan)
+
+    expected = {"limited": 2, "unlimited": 5, "summary-only": 0, "disabled": 0, "unavailable": 0}[case]
+    assert len(history) == expected
+    assert summary == (_SUMMARY if case not in {"disabled", "unavailable"} else None)
+    [event] = [entry for entry in logs if entry["event"] == "Persisted history replay materialized"]
+    counts = {"selected_messages": expected}
+    if case != "unavailable":
+        counts["available_messages"] = 5
+    assert event == {"event": "Persisted history replay materialized", "log_level": "info", **counts, **limits}
+
+
 def _golden(name: str) -> dict[str, Any]:
     return json.loads((_HISTORY / name).read_text())
 
@@ -82,10 +143,10 @@ def _stored_scope(golden: dict[str, Any]) -> HistoryScope:
 
 
 def _as_replayed(stored: dict[str, Any]) -> Message:
-    """Return a stored message dict as history replays it: a history copy whose only media are viewed images."""
+    """Return a stored message dict as history replays it: a history copy with viewed images and audio omission inputs."""
     message = Message.from_dict(stored)
     viewed = [image for image in message.images or () if image.id.startswith(VIEWED_IMAGE_ID_PREFIX)]
-    return replace(message, images=viewed or None, audio=None, videos=None, files=None, from_history=True)
+    return replace(message, images=viewed or None, videos=None, files=None, from_history=True)
 
 
 def _selection_cases() -> list[Any]:
@@ -163,6 +224,15 @@ def test_scoped_selection_matches_the_scoped_selection_golden(session_key: str, 
     assert history == [_as_replayed(message) for message in selection["messages"]]
 
 
+def _filtered_golden_messages(case: dict[str, Any]) -> list[dict[str, Any]]:
+    # Agno kept the image follow-up even at a zero tool-call limit, when no result from its batch could replay.
+    return [
+        message
+        for message in case["messages"]
+        if case["max_tool_calls"] or message.get("content") != MEDIA_FOLLOW_UP_TEXT
+    ]
+
+
 @pytest.mark.parametrize(("golden_name", "case_name"), _filter_cases())
 def test_filter_tool_calls_matches_the_history_golden(golden_name: str, case_name: str) -> None:
     golden = _golden(golden_name)
@@ -174,14 +244,14 @@ def test_filter_tool_calls_matches_the_history_golden(golden_name: str, case_nam
 
     filtered = filter_tool_calls(copies, case["max_tool_calls"])
 
-    assert filtered == [Message.from_dict(message) for message in case["messages"]]
+    assert filtered == [Message.from_dict(message) for message in _filtered_golden_messages(case)]
 
 
 @pytest.mark.parametrize("golden_path", _HISTORY_GOLDENS, ids=lambda path: path.stem)
 @pytest.mark.parametrize("max_tool_calls", [0, 1, 2])
 def test_replayed_history_limits_tool_calls_as_the_history_golden_does(golden_path: Path, max_tool_calls: int) -> None:
     golden = _golden(golden_path.name)
-    expected = golden["filter_tool_calls"][f"all/max_tool_calls_{max_tool_calls}"]["messages"]
+    expected = _filtered_golden_messages(golden["filter_tool_calls"][f"all/max_tool_calls_{max_tool_calls}"])
 
     history = scope_history_messages(
         _stored_runs(golden),
@@ -378,17 +448,23 @@ def test_filter_tool_calls_copies_what_it_changes() -> None:
     messages = [
         assistant,
         Message(role="tool", tool_call_id="old", content="5"),
+        _media_follow_up(Image(content=b"old screenshot")),
+        Message(role="assistant", tool_calls=[{**call, "id": "new"}]),
         Message(role="tool", tool_call_id="new", content="6"),
+        _media_follow_up(Image(content=b"new screenshot")),
     ]
 
     filtered = filter_tool_calls(messages, 1)
 
     assert [(message.role, message.content, message.tool_calls) for message in filtered] == [
         ("assistant", "Checking.", None),
+        ("assistant", None, [{**call, "id": "new"}]),
         ("tool", "6", None),
+        ("user", MEDIA_FOLLOW_UP_TEXT, None),
     ]
     assert assistant.tool_calls == [call]
-    assert len(messages) == 3
+    assert filtered[-1] is messages[-1]
+    assert len(messages) == 6
 
 
 def test_filter_tool_calls_within_the_limit_returns_the_same_messages() -> None:
@@ -409,56 +485,83 @@ def _viewed_image(index: int, content: bytes) -> Image:
 
 
 def _media_follow_up(*images: Image) -> Message:
-    return Message(role="user", content="The tool call above generated the attached media.", images=list(images))
+    return Message(role="user", content=MEDIA_FOLLOW_UP_TEXT, images=list(images))
 
 
-def test_history_replays_only_the_newest_four_viewed_images_and_says_so() -> None:
-    stored = [_media_follow_up(_viewed_image(index, f"image-{index}".encode())) for index in range(6)]
+def test_history_viewed_images_drop_in_batches_without_resurrecting_older_images() -> None:
+    stored = [_media_follow_up(_viewed_image(index, f"image-{index}".encode())) for index in range(23)]
 
     history = _replay([_agent_run("run", messages=stored)])
 
     assert [image.id for message in history for image in message.images or []] == [
-        f"{VIEWED_IMAGE_ID_PREFIX}{index}" for index in range(2, 6)
+        f"{VIEWED_IMAGE_ID_PREFIX}{index}" for index in range(15, 23)
     ]
     notice = (
         "The tool call above generated the attached media.\n\n"
-        "[1 historical viewed image omitted from replay to keep history within the 4-image, 10 MiB limit. "
+        "[1 historical viewed image omitted from replay to keep history within the 4-image, 5 MiB limit. "
         'Reopen the original workspace path with view_file, or an authorized attachment ID with attachment(action="get", attachment_id=..., view=True).]'
     )
-    assert _contents(history[:2]) == [notice, notice]
+    assert _contents(history[:15]) == [notice] * 15
     assert all(message.images for message in stored)
 
 
-def test_history_viewed_images_fit_the_aggregate_byte_cap(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(message_content, "_MAX_HISTORY_VIEWED_IMAGE_BYTES", 5)
-    stored = [_media_follow_up(_viewed_image(index, b"x" * size)) for index, size in enumerate((3, 2, 3))]
+def test_history_screenshots_drop_in_batches_without_resurrecting_older_images() -> None:
+    stored = [_media_follow_up(Image(id=f"shot-{i}", content=b"screenshot")) for i in range(32)]
+    stored[0] = _media_follow_up(Image(id="shot-0", content=b"screenshot"), _viewed_image(0, b"viewed"))
+    runs = [_agent_run(f"run-{i}", messages=stored[i : i + 10]) for i in range(0, 30, 10)]
+
+    assert _replay(runs) == [replace(message, from_history=True) for message in stored[:30]]
+    runs.append(_agent_run("overflow", messages=stored[30:31]))
+    pruned = _replay(runs)
+    assert pruned[0].images == [_viewed_image(0, b"viewed")]
+    assert pruned[0].content == f"{MEDIA_FOLLOW_UP_TEXT}\n\n[1 earlier tool image omitted to keep context bounded.]"
+    assert _contents(pruned[1:29]) == [PRUNED_MEDIA_FOLLOW_UP_TEXT] * 28
+    assert all(not message.images for message in pruned[1:29])
+    assert pruned[29:] == [replace(message, from_history=True) for message in stored[29:31]]
+
+    external = _media_follow_up(Image(url="https://example.com/image.png"), Image(filepath="/unavailable/image.png"))
+    runs.append(_agent_run("next", messages=[stored[31], external]))
+    assert _replay(runs) == [
+        *pruned,
+        replace(stored[31], from_history=True),
+        replace(external, from_history=True, images=None, content=PRUNED_MEDIA_FOLLOW_UP_TEXT),
+    ]
+    assert all(message.images for message in stored)
+
+
+def test_history_viewed_images_fit_the_aggregate_byte_cap() -> None:
+    mib = 1024 * 1024
+    stored = [_media_follow_up(_viewed_image(index, b"x" * (size * mib))) for index, size in enumerate((4, 3, 3, 1))]
     # A shortened copy Agno's retired ``compress_tool_results`` stored beside a message still stands for its content.
     stored[0] = replace(stored[0], compressed_content="compressed earlier content")
 
-    history = _replay([_agent_run("run", messages=stored)])
+    at_limit = _replay([_agent_run("run", messages=stored[:3])])
+    assert [message.images for message in at_limit] == [message.images for message in stored[:3]]
 
+    history = _replay([_agent_run("run", messages=stored)])
     assert [image.id for message in history for image in message.images or []] == [
-        f"{VIEWED_IMAGE_ID_PREFIX}1",
-        f"{VIEWED_IMAGE_ID_PREFIX}2",
+        f"{VIEWED_IMAGE_ID_PREFIX}{index}" for index in (2, 3)
     ]
     assert str(history[0].content).startswith("compressed earlier content\n\n[1 historical viewed image omitted")
     # The notice replaces the content, so the copy, which the notice now quotes, goes.
     assert history[0].compressed_content is None
 
 
-def test_history_drops_every_other_media_kind() -> None:
+@pytest.mark.parametrize("content", [b"audio", b""])
+def test_history_preserves_voice_metadata_but_drops_other_attachments(content: bytes) -> None:
     stored = Message(
         role="user",
         content="voice note",
-        audio=[Audio(content=b"audio", mime_type="audio/ogg")],
+        audio=[Audio(content=content, mime_type="audio/ogg")],
         images=[Image(content=b"photo"), _viewed_image(1, b"viewed")],
         files=[File(content=b"file", mime_type="text/plain")],
         videos=[Video(content=b"video")],
     )
 
-    (replayed,) = _replay([_agent_run("run", messages=[stored])])
+    (replayed,) = _replay([_agent_run("run", messages=[Message.from_dict(stored.to_dict())])])
 
-    assert (replayed.audio, replayed.files, replayed.videos) == (None, None, None)
+    assert replayed.audio == stored.audio
+    assert (replayed.files, replayed.videos) == (None, None)
     assert [image.id for image in replayed.images or []] == [f"{VIEWED_IMAGE_ID_PREFIX}1"]
     assert replayed.content == "voice note"
     assert stored.audio
@@ -939,9 +1042,10 @@ def test_continuation_notice_replays_between_answers_without_using_a_history_slo
     notice = Message.from_dict(continuation_notice_message("Continue working").to_dict())
     second = Message(role="assistant", content="Made the corrections")
     trailing = continuation_notice_message("One more update")
-    run = _agent_run("earlier", messages=[prompt, first, notice, second, trailing])
+    folded = runtime_enrichment_message(key=COMPACTION_STATUS_KEY, text="Compacted", event="notice")
+    run = _agent_run("earlier", messages=[prompt, first, notice, folded, second, trailing])
 
-    for limit, expected in [(2, [first, notice, second, trailing]), (1, [second, trailing]), (0, [])]:
+    for limit, expected in [(2, [first, notice, folded, second, trailing]), (1, [second, trailing]), (0, [])]:
         replayed = _replay([run], num_history_messages=limit)
         assert [message.id for message in replayed] == [message.id for message in expected]
     assert is_continuation_notice(notice)

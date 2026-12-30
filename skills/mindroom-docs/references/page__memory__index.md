@@ -7,7 +7,8 @@ This page covers choosing a memory backend, configuring embeddings and extractio
 |---|---|---|
 | `mem0` (default) | Vector memory: relevant memories are retrieved before each standard-mode reply and new ones are extracted automatically after each turn | You want hands-off semantic memory |
 | `file` | Markdown files (`MEMORY.md` plus dated notes in `memory/`) that are the source of truth | You want memory you can read and edit, or an OpenClaw-style workspace |
-| `none` | No built-in memory | The agent should keep no memories |
+| `none` | No memory through MindRoom's memory system | The agent should keep no memories |
+| `plugin:<name>` | Recall, the `memory` tool, and optional conversation saves backed by an enabled [memory plugin](https://docs.mindroom.chat/plugins/#memory-backends) | You want the storage and access rules of a specific provider |
 
 In standard mode, before each reply, the `mem0` and `file` backends add the three memories most relevant to the message to the prompt (in minimal mode, agents read memory files or call the `memory` tool on demand instead).
 File memory in `semantic` [search mode](#searching-file-memory) adds up to five of the agent's own semantic matches instead: the closest match and any scored within 0.05 of it, at most 800 tokens together, so a closest match longer than that adds nothing; its teams' three best keyword matches follow, each only if it fits what is left of those 800 tokens, and until the semantic index is ready its own three best keyword matches are used.
@@ -21,7 +22,10 @@ With [`rerank`](#searching-file-memory), on by default with an `openai_decisions
 
 ## Choosing a Backend
 
-Set the global backend with `memory.backend` (`mem0`, `file`, or `none`; default `mem0`), and override it for one agent with `agents.<name>.memory_backend`.
+Set the global backend with `memory.backend` (default `mem0`), and override it for one agent with `agents.<name>.memory_backend`.
+Either field accepts `mem0`, `file`, `none`, or `plugin:<name>`; for example, `memory.backend: plugin:notes` selects `notes` by default, and `memory_backend: file` under one agent keeps that agent on file memory.
+A plugin selector is the exact name in the manifest of an enabled plugin that supplies a [memory backend](https://docs.mindroom.chat/plugins/#memory-backends).
+Switching backends does not move existing memories or make the new backend search the old one.
 `memory: none` is shorthand for `memory: {backend: none}`.
 Use `memory.embedder.tags` and `memory.llm.tags` to label the embedding and Mem0 extraction destinations for [AI Policy & Trust Zones](https://docs.mindroom.chat/ai-policy/#tagging-destinations).
 
@@ -41,13 +45,34 @@ agents:
 ```
 
 With `none`, the agent gets no memories in its prompt, stores none after its turns, and does not receive the `memory` tool.
-Credential-like values are removed on a best-effort basis before conversation text reaches memory automatically, through `mem0`, auto-flush, a team's `MEMORY.md`, or a voice-call transcript sent to `mem0`; the transcript file itself is kept as spoken.
+Credential-like values are removed on a best-effort basis before conversation text reaches memory automatically, through `mem0`, a plugin backend, auto-flush, a team's `MEMORY.md`, or a voice-call transcript sent to `mem0`; the transcript file itself is kept as spoken.
 What an agent writes itself, with the `memory` tool or in a [dreaming](#dreaming) run, is stored as written.
 Conversation history is separate and stays in the session; see [History & Compaction](https://docs.mindroom.chat/configuration/history/).
 Memories retrieved for a reply [stay in that conversation's history](https://docs.mindroom.chat/configuration/history/#history-settings), so its later replies can still see them after the memory is deleted.
 OpenClaw-compatible agents use this same backend selection.
 
+## Find Anything Embeddings
+
+Set `recall.enabled: true` to let eligible signed-in MindRoom Chat users opt into meaning search using this instance's `memory.embedder`.
+After startup or a valid config reload, Chat can discover that meaning search is enabled in rooms where MindRoom advertises a direct API address, but the API still checks eligibility for each request.
+The setting is a boolean and defaults to `false`; you can enable it with `memory.backend: none`.
+This service supports the `openai` embedder with either a local or hosted OpenAI-compatible endpoint and requires an explicit model and base URL.
+Set the base URL in `memory.embedder.config.host` or `OPENAI_BASE_URL`; for a keyed endpoint set an explicit `api_key` or `credentials_service` on that embedder.
+Find anything uses only the explicitly configured key or credential service and does not fall back to another key.
+The MindRoom backend must be able to reach the provider directly, without HTTP proxies configured through environment variables.
+Keep `query_prefix` and `document_prefix` exactly as your model expects, including any trailing spaces.
+
+Keep the raw API listener private behind a trusted HTTPS endpoint and list the Chat origin in `MINDROOM_COMPUTER_ALLOWED_ORIGINS`.
+Both operations require a human requester who meets the client-session and composer eligibility rules, and the [embedding policy and tags](https://docs.mindroom.chat/ai-policy/#tagging-destinations) apply.
+The per-minute limits of 60 queries and 600 document texts are shared across each person's account and configured aliases.
+If a Chat user opts in, the configured provider receives their search text and eligible passages supplied by Chat; a hosted provider may charge or retain text.
+MindRoom does not fetch or store the client's history or search index for this feature, and it does not offer the service over Matrix HTTP.
+Set `recall.enabled: false` to stop new embedding requests without affecting text search or agent memory.
+An invalid config reload leaves the last valid setting in effect.
+
 ## Memory Scopes
+
+The built-in backends use these scopes:
 
 | Scope | ID | Contents |
 |---|---|---|
@@ -56,16 +81,19 @@ OpenClaw-compatible agents use this same backend selection.
 
 Each team fact is kept once: a team fact one member changes or deletes with the `memory` tool changes for every member that reads it.
 An agent's memory reads cover its own scope and the scopes of the configured teams it belongs to, searched through the agent's own backend.
-A team's replies are not given recalled memories; the team scope is filled from the conversations the team answers, and its members recall it in their own replies.
+A team's replies do not get automatic recall; with built-in memory, its team scope is filled from the conversations it answers, and its members recall it in their own replies.
 
-Team memory picks one backend from the members' effective backends:
+A configured team picks one backend from the members' effective backends, including inherited values:
 
 - All members use `file`: the team uses file memory.
 - All members use `none`: team memory is disabled.
-- Any other combination, including `file` plus `none`, uses Mem0 with the configured `memory.embedder` and `memory.llm`.
+- Any other built-in combination, including `file` plus `none`, uses Mem0 with the configured `memory.embedder` and `memory.llm`.
+- If any member uses `plugin:<name>`, all members must resolve to that same selector; mixing it with any built-in (including `none`) or another plugin is invalid.
 
-A member's `none` setting disables only its own memory, so team conversations it takes part in can still be remembered in the team scope.
+With built-in backends, a member's `none` setting disables only its own memory, so team conversations it takes part in can still be remembered in the team scope.
 A `file` member of a team that uses Mem0 does not see that team's Mem0 memories in its own conversations.
+A plugin controls the visibility of its own records and whether it saves completed conversations.
+Ad hoc teams do not save shared team memory.
 
 ## Backend: `mem0`
 
@@ -77,7 +105,8 @@ The `mem0` and `chromadb` extras install on first use unless `MINDROOM_NO_AUTO_I
 
 `memory.embedder` sets the embedding model used by Mem0, semantic file-memory search, and [knowledge bases](https://docs.mindroom.chat/knowledge/#embedder-configuration).
 Mem0 supports the `openai` (default), `ollama`, `huggingface`, and `sentence_transformers` providers; semantic file memory and knowledge bases support [their own set](https://docs.mindroom.chat/knowledge/#embedder-configuration), which has `vertex_ai` instead of `huggingface`.
-Config load rejects `vertex_ai` while any memory would use Mem0, so with it set `memory.backend` and every agent's `memory_backend` to `file`, or all of them to `none`; a team whose members mix `file` and `none` uses Mem0.
+Config load rejects `vertex_ai` if the global backend or an effective agent backend is `mem0`, or if effective backends include both `file` and `none`, since a team mixing those backends uses Mem0.
+Selecting a plugin backend does not itself use MindRoom's configured embedder.
 
 | Field | Default | Description |
 |---|---|---|
@@ -219,7 +248,7 @@ For a single agent, the file backend writes memory only when the agent uses the 
 A team whose members all use `file` appends each message it answers to the team's `MEMORY.md`, even without auto-flush.
 Before each standard-mode reply, MindRoom inlines `MEMORY.md` into the prompt under a header with its path, so the agent does not need to re-read it, and adds memories that match the message (in minimal mode, agents read `MEMORY.md` and `memory/` or call the `memory` tool on demand instead).
 An ongoing conversation's inlined copy can miss lines added to `MEMORY.md` since it last loaded the file, for example from another conversation: lines added anywhere while the file fits the preload limit below, and lines added at the end of a file the limit cuts, until the model route's cache or live session expires from inactivity, or the conversation's history is compacted; edited or deleted lines apply from its next reply, new conversations load the current file (its first lines that fit, when the limit cuts it), and the agent can read the file directly.
-On a route that keeps the system prompt unchanged while its cache is warm and sends changes as a system prompt update, such as Claude Opus through OpenRouter with the hour-long prompt cache, an edited or deleted line that an update can state exactly reaches the conversation as such an update, and the old line can stay quoted in that conversation's later requests until its held prompt starts over: when it idles past the cache lifetime, its history is compacted or its updates alone would need that, the route or model changes, or a change comes that an update cannot state, such as one too long or one whose lines appear more than once in the prompt.
+On a route that keeps the system prompt unchanged while its cache is warm and sends changes as a system prompt update, such as Claude Opus 5.5/5.6 on Anthropic's direct API, or supported Claude Opus models through OpenRouter, with the hour-long prompt cache, an edited or deleted line that an update can state exactly reaches the conversation as such an update, and the old line can stay quoted in that conversation's later requests until its held prompt starts over: when it idles past the cache lifetime, its history is compacted or its updates alone would need that, the route or model changes, or a change comes that an update cannot state, such as one too long or one whose lines appear more than once in the prompt.
 Such a change, and the first request after the hold starts over, sends the current prompt without the old line.
 `MEMORY.md` is cut by the rule that cuts every [context file](https://docs.mindroom.chat/configuration/agents/#file-based-context-loading): `defaults.max_preload_file_chars` (default `30000`, minimum `1`) characters per file.
 A longer file inlines its first whole lines that fit the limit, counted as they are in the file (only a line feed ends a line), and withholds the rest; only a first line longer than the limit inlines its first characters.
@@ -397,11 +426,13 @@ memory(action="update", memory_id="abc123", content="The user prefers terse rele
 memory(action="delete", memory_id="abc123")
 ```
 
-The tool reaches every agent and team scope visible to the agent, as described in [Memory Scopes](#memory-scopes).
-Search and list results include an ID: Mem0 memory IDs and file-backed `file:<path>:<line>` IDs work with `get`, `update`, and `delete`.
+The tool searches scopes made visible by the selected backend, as described in [Memory Scopes](#memory-scopes).
+Mem0 memory IDs and file-backed `file:<path>:<line>` IDs work with `get`, `update`, and `delete`.
 Semantic file-memory matches use read-only `semantic:<source_file>:<rank>` locators that those actions do not accept.
-After storing, `memory(action="add", ...)` lists up to three similar existing memories with their IDs, so the agent can rewrite an entry the new memory corrects; file memory finds them by keyword even in `semantic` mode, because semantic matches cannot be edited.
-Result metadata includes `search_mode` (`keyword` or `semantic`), showing which search produced each result.
+After storing with a built-in backend, `memory(action="add", ...)` lists up to three similar existing memories with their IDs, so the agent can rewrite an entry the new memory corrects; file memory finds them by keyword even in `semantic` mode, because semantic matches cannot be edited.
+File-memory result metadata includes `search_mode` (`keyword` or `semantic`), showing which search produced each result.
+Plugins supply their own IDs and decide whether to offer similar matches instead of saving.
+If your provider supports `scope`, you can pass a nonblank hint on `add`, `search`, and `list`; it does not grant access.
 Failures are returned as readable error messages rather than raised into the conversation.
 
 A [listening agent](https://docs.mindroom.chat/configuration/agents/#listening) writes memory from a silent turn through this tool when `memory` is in its `listen.tools`, or through a listed tool that writes files (see [What listed tools can do](https://docs.mindroom.chat/configuration/agents/#what-listed-tools-can-do)).

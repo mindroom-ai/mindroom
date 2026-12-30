@@ -16,6 +16,7 @@ __all__ = [
     "is_unpinned_openrouter_route",
     "normalized_provider_name",
     "provider_route",
+    "serving_model_key",
 ]
 
 # ``provider`` values that select the same route as the value they map to.
@@ -61,6 +62,15 @@ def provider_route(provider: str) -> str:
     """
     canonical = normalized_provider_name(provider)
     return _PROVIDER_ALIASES.get(canonical, canonical)
+
+
+_ROUTES_BY_LABEL = {provider_route(label): route for route, label in ROUTE_PROVIDERS.items()}
+
+
+def serving_model_key(provider: str, model_id: str) -> tuple[str, str]:
+    """Key a serving model by route and effective ID, accepting provider labels and configured route names."""
+    route = provider_route(provider)
+    return _ROUTES_BY_LABEL.get(route, route), model_id
 
 
 def display_provider_name(provider: str | None) -> str | None:

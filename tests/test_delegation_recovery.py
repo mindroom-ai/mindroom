@@ -7,13 +7,12 @@ import sqlite3
 from contextlib import ExitStack, closing
 from dataclasses import replace
 from typing import TYPE_CHECKING
-from uuid import uuid4
 
 import pytest
 
+from mindroom.budgets.run_budget import BudgetLimit
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.database import StoreDatabaseConfig
-from mindroom.delegation.audit import start_child_record
 from mindroom.delegation.lifecycle import (
     child_run_context,
     finish_child_turn,
@@ -23,22 +22,24 @@ from mindroom.delegation.lifecycle import (
     start_child_turn,
 )
 from mindroom.delegation.records import DelegationRecordLocator, DelegationRecordOwner
-from mindroom.delegation.recovery import _cancel_delegations, interrupt_child, read_child_run
-from mindroom.delegation.sessions import reserve_subagent_turn
-from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState, child_scope
+from mindroom.delegation.recovery import interrupt_child, read_child_checkpoint, read_child_run, settled_subagent
+from mindroom.delegation.state import (
+    RESTART_INTERRUPTION_REASON,
+    child_scope,
+    interrupted_by_restart,
+)
 from mindroom.delegation.storage import freeze_delegation_storage, open_child_storage
 from mindroom.history.request_messages import scope_history_messages
 from mindroom.history.run_checkpoint import save_run_checkpoint
 from mindroom.history.storage import new_scope_session
 from mindroom.llm.messages import Message
-from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
-from mindroom.llm.usage import ProviderCall, RunMetrics, TokenCounts
+from mindroom.llm.runs import CHILD_BUDGET_STOP, RunRecord, RunStatus, ToolExecution
+from mindroom.llm.usage import Decoded, ProviderCall, RunMetrics, TokenCounts
 from mindroom.redaction import redact_sensitive_text
 from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.agent_storage import agent_session_database_path, create_session_storage
 from mindroom.session_storage.schema import LOG_VERSION
-from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from tests.approval_continuation_helpers import answered_calls
 from tests.runtime_fixture_helpers import test_runtime_paths
@@ -232,17 +233,36 @@ async def test_read_child_from_sqlite_session_database(tmp_path: Path, journal_m
 
 
 @pytest.mark.asyncio
+async def test_child_checkpoint_does_not_hide_requester_identity_mismatch(tmp_path: Path) -> None:
+    """A checkpoint for the wrong requester is an integrity failure, not missing storage."""
+    config, paths, child = _config(), test_runtime_paths(tmp_path), _child()
+    store = open_child_storage(config, paths, _identity("child", child.session_id))
+    store.save_run(
+        new_scope_session(session_id=child.session_id, scope=child_scope(child)),
+        RunRecord(run_id=child.run_id, session_id=child.session_id, user_id="@other:example.test"),
+        record_usage=False,
+    )
+
+    with pytest.raises(RuntimeError, match="outside its requester identity"):
+        await read_child_checkpoint(child, config, paths, latest=False)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("entry", ["database", "sessions", "state"])
-async def test_read_child_refuses_linked_storage(tmp_path: Path, entry: str) -> None:
-    """A read refuses links at the database, sessions directory, or out of the shared agents namespace."""
+async def test_read_child_never_creates_a_missing_link_target(tmp_path: Path, entry: str) -> None:
+    """A dangling database or sessions link reads as missing; a state root outside the namespace is refused."""
     config, paths, child = _config(), test_runtime_paths(tmp_path), _child()
     path = agent_session_database_path("child", config, paths, _identity("child", child.session_id))
     link = {"database": path, "sessions": path.parent, "state": path.parents[1]}[entry]
     link.parent.mkdir(parents=True)
     link.symlink_to(tmp_path / "missing", target_is_directory=entry != "database")
 
-    with pytest.raises(ValueError, match="link"):
-        await read_child_run(child, config, paths)
+    if entry == "state":
+        with pytest.raises(ValueError, match="link"):
+            await read_child_run(child, config, paths)
+    else:
+        assert await read_child_run(child, config, paths) is None
+        assert await read_child_checkpoint(child, config, paths, latest=False) == (child, Decoded(None))
     assert not (tmp_path / "missing").exists()
 
 
@@ -263,6 +283,69 @@ async def test_read_child_ignores_unusable_workspace_namespace(tmp_path: Path, t
     if target_is_file:
         assert target.read_bytes() == b"Not a directory"
     assert sorted(tmp_path.rglob("*")) == before
+
+
+@pytest.mark.asyncio
+async def test_a_child_that_plants_a_directory_over_its_record_export_is_still_settled(tmp_path: Path) -> None:
+    """An unavailable workspace export cannot block the authoritative audit or handle writes."""
+    config, paths, child = _config(), test_runtime_paths(tmp_path), _child()
+    owner = _identity("leader", "parent-session")
+    await _start(child, config, paths)
+    await reserve_child_turn(child, owner=owner, runtime_paths=paths)
+    handle = await DelegationRecordOwner(config, paths).reopen(DelegationRecordLocator.from_dict(child.record_locator))
+    export = handle.child_workspace / handle.scoped_path / "run.json"
+    export.unlink()
+    export.mkdir()
+    paused = RunRecord(
+        run_id=child.run_id,
+        session_id=child.session_id,
+        status=RunStatus.paused,
+        tools=[ToolExecution(tool_call_id="gated", tool_name="shell", requires_confirmation=True)],
+    )
+
+    await settle_child_response(
+        child,
+        paused,
+        config=config,
+        runtime_paths=paths,
+        approval_calls=answered_calls(["gated"], approved=True),
+    )
+    await finish_child_turn(child, config=config, runtime_paths=paths, status="failed", reason="Child failed")
+
+    retained = await settled_subagent(child.subagent_id, owner=owner, config=config, runtime_paths=paths, depth=0)
+    assert (retained.status, retained.result) == ("failed", "Child failed")
+    events = [json.loads(line) for line in (handle.state_dir / "events.jsonl").read_text().splitlines()]
+    assert "approval_decision" in [event["kind"] for event in events]
+    assert (events[-1]["kind"], events[-1]["data"]["status"]) == ("delegation_finished", "failed")
+
+
+@pytest.mark.asyncio
+async def test_recovery_settles_a_running_handle_from_its_paused_run(tmp_path: Path) -> None:
+    """A crash between the run and handle writes leaves the approval available to resume."""
+    config, paths, child = _config(), test_runtime_paths(tmp_path), _child()
+    owner = _identity("leader", "parent-session")
+    await _start(child, config, paths)
+    await reserve_child_turn(child, owner=owner, runtime_paths=paths)
+    store = create_session_storage("child", config, paths, _identity("child", child.session_id))
+    session = new_scope_session(session_id=child.session_id, scope=child_scope(child))
+    record = RunRecord(
+        run_id=child.run_id,
+        agent_id="child",
+        session_id=child.session_id,
+        status=RunStatus.paused,
+        user_id=owner.requester_id,
+        tools=[ToolExecution(tool_call_id="held", tool_name="write_report", requires_confirmation=True)],
+    )
+    assert store.save_run(session, record, record_usage=False) == "written"
+    assert child.status == "running"
+
+    recovered = await settled_subagent(child.subagent_id, owner=owner, config=config, runtime_paths=paths, depth=0)
+
+    assert (recovered.status, recovered.run_id) == ("paused", child.run_id)
+    retained = await read_child_run(recovered, config, paths)
+    assert retained is not None
+    assert retained.status is RunStatus.paused
+    assert [requirement.tool_execution.tool_call_id for requirement in retained.requirements] == ["held"]
 
 
 @pytest.mark.asyncio
@@ -301,7 +384,7 @@ async def test_interrupting_an_empty_child_checkpoint_records_settled_usage(tmp_
 
     [ledger] = usage_rows(storage, child.run_id)
     assert ledger["metrics"]["total_tokens"] == 18
-    assert storage.run_provider_calls(child.session_id, [child.run_id], include_members=False) == (call,)
+    assert storage.run_provider_calls(child.session_id, [child.run_id], include_members=False).value == (call,)
     assert (child.status, child.result) == ("failed", "Restarted")
     [stored] = storage.list_runs(child.session_id)
     assert (stored.status, stored.error) == (RunStatus.error, "Restarted")
@@ -312,154 +395,6 @@ async def test_interrupting_an_empty_child_checkpoint_records_settled_usage(tmp_
         num_history_messages=None,
         max_tool_calls_from_history=None,
     )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("followup", [False, True])
-@pytest.mark.parametrize("removed_config", [False, True])
-async def test_restart_cleanup_uses_latest_attempt_of_the_same_delegation(  # noqa: PLR0915
-    tmp_path: Path,
-    followup: bool,
-    removed_config: bool,
-) -> None:
-    """A stale parent must settle its advanced attempt and descendants, but never a later turn."""
-    config = _config()
-    paths = test_runtime_paths(tmp_path)
-    owner = _identity("leader", "parent-session")
-    child = _child()
-    child.subagent_id = uuid4().hex
-    child.storage_bindings = freeze_delegation_storage(config, ("leader", "child"))
-    await start_child_turn(
-        child,
-        parent_run_id="parent-run",
-        config=config,
-        runtime_paths=paths,
-        caller_execution_identity=owner,
-    )
-    await reserve_subagent_turn(child, owner=owner, runtime_paths=paths)
-    # The parent's last checkpoint still points at the previously paused attempt.
-    child.status = "paused"
-    parent = RunRecord(
-        run_id="parent-run",
-        metadata={DELEGATION_STATE_KEY: DelegationState(children=[child]).to_dict()},
-    )
-    original = replace(child)
-    completed = RunRecord(
-        agent_id="child",
-        run_id=child.run_id,
-        session_id=child.session_id,
-        user_id=owner.requester_id,
-        status=RunStatus.completed,
-        content="Previous attempt finished",
-    )
-    if followup:
-        await settle_child_response(child, completed, config=config, runtime_paths=paths)
-        child = replace(
-            child,
-            delegation_id=uuid4().hex,
-            previous_delegation_id=child.delegation_id,
-            status="running",
-            result=None,
-            record_locator={},
-        )
-        await start_child_turn(
-            child,
-            parent_run_id="followup-parent-run",
-            config=config,
-            runtime_paths=paths,
-            caller_execution_identity=owner,
-        )
-        await reserve_subagent_turn(child, owner=owner, runtime_paths=paths)
-    note_child_run_id(child, "advanced-run", paths, model_name="advanced-model")
-
-    descendant = replace(
-        child,
-        delegation_id=uuid4().hex,
-        subagent_id=uuid4().hex,
-        previous_delegation_id=None,
-        caller_agent_name="child",
-        session_id="descendant-session",
-        run_id="descendant-run",
-        depth=2,
-        execution_identity=serialize_tool_execution_identity(_identity("child", "descendant-session")),
-        record_locator={},
-        status="paused",
-    )
-    locator = await start_child_record(
-        descendant,
-        parent_run_id=child.run_id,
-        config=config,
-        runtime_paths=paths,
-        caller_execution_identity=_identity("child", child.session_id),
-        parent_delegation_id=child.delegation_id,
-    )
-    descendant.record_locator = locator.to_dict()
-    await reserve_subagent_turn(
-        descendant,
-        owner=_identity("child", child.session_id),
-        runtime_paths=paths,
-    )
-    advanced = RunRecord(
-        agent_id="child",
-        run_id=child.run_id,
-        session_id=child.session_id,
-        user_id=owner.requester_id,
-        status=RunStatus.paused,
-        metadata={DELEGATION_STATE_KEY: DelegationState(children=[descendant]).to_dict()},
-    )
-    nested = RunRecord(
-        agent_id="child",
-        run_id=descendant.run_id,
-        session_id=descendant.session_id,
-        user_id=owner.requester_id,
-        status=RunStatus.paused,
-        tools=[ToolExecution(tool_call_id="pending", tool_name="shell", requires_confirmation=True)],
-    )
-    storage = create_session_storage("child", config, paths, _identity("child", child.session_id))
-    rows = {
-        turn.session_id: ConversationSession(
-            kind="agent",
-            session_id=turn.session_id,
-            owner_id="child",
-        )
-        for turn in (child, descendant)
-    }
-    for run in (completed, advanced, nested):
-        assert run.session_id is not None
-        storage.save_run(rows[run.session_id], run, record_usage=False)
-    record_dir = await _record_dir(child, config, paths)
-    if removed_config:
-        config = config.model_copy(update={"agents": {}})
-
-    # Exact approval-source reads must still address the original attempt.
-    original_run = await read_child_run(original, config, paths)
-    assert original_run is not None
-    assert original_run.content == "Previous attempt finished"
-    await _cancel_delegations(parent, config=config, runtime_paths=paths, reason="Stopped after restart")
-
-    retained = DelegationState.from_metadata(parent.metadata).children[0]
-    assert retained.run_id == ("child-run" if followup else "advanced-run")
-    assert retained.status == ("completed" if followup else "cancelled")
-    assert retained.model_name == ("test-model" if followup else "advanced-model")
-    assert retained.requested_model_name == ("test-model" if followup else "advanced-model")
-    for turn in (child, descendant):
-        result = await read_child_run(turn, config, paths)
-        assert result is not None
-        assert result.status == (RunStatus.paused if followup else RunStatus.cancelled)
-        if not followup:
-            assert (result.content, result.error) == (None, "Stopped after restart")
-            assert not any(tool.is_paused for tool in result.tools or ())
-    handle = json.loads((paths.storage_root / "subagent_sessions" / f"{child.subagent_id}.json").read_text())["child"]
-    assert handle["delegation_id"] == child.delegation_id
-    assert handle["run_id"] == "advanced-run"
-    assert handle["model_name"] == "advanced-model"
-    assert handle["requested_model_name"] == "advanced-model"
-    assert handle["status"] == ("running" if followup else "cancelled")
-    audit = json.loads((record_dir / "run.json").read_text())
-    assert audit["status"] == ("running" if followup else "cancelled")
-    original_run = await read_child_run(original, config, paths)
-    assert original_run is not None
-    assert original_run.status == RunStatus.completed
 
 
 @pytest.mark.asyncio
@@ -478,6 +413,106 @@ async def test_recovery_keeps_budget_stop_from_either_snapshot(tmp_path: Path, s
 
 
 @pytest.mark.asyncio
+async def test_restart_settles_checkpointed_budget_wrap_up_without_continuing(tmp_path: Path) -> None:
+    """Even with headroom left, a checkpointed tool-free wrap-up must not resume as normal work."""
+    paths, config = test_runtime_paths(tmp_path), _config()
+    child = replace(_child(), max_cost_usd=0.10)
+    await reserve_child_turn(child, owner=_identity("leader", "parent-session"), runtime_paths=paths)
+    await _start(child, config, paths)
+    stop = {
+        "limiting_scope": "explicit_cap",
+        "binding_spend_usd": 0.092,
+        "binding_cap_usd": 0.10,
+        "binding_remaining_usd": 0.008,
+    }
+    identity = _identity(child.child_agent_name, child.session_id)
+    run = RunRecord(
+        run_id=child.run_id,
+        session_id=child.session_id,
+        user_id=identity.requester_id,
+        status=RunStatus.running,
+        content="Findings before the restart",
+        metadata={CHILD_BUDGET_STOP: {"decision": "wrap_up", "facts": stop}},
+    )
+    session = new_scope_session(session_id=child.session_id, scope=child_scope(child))
+    store = open_child_storage(config, paths, identity)
+    store.save_run(session, run, record_usage=False)
+
+    reason = RESTART_INTERRUPTION_REASON
+    await interrupt_child(child, config=config, runtime_paths=paths, reason=reason, status="failed")
+
+    assert child.status == "failed"
+    assert not interrupted_by_restart(child)
+    assert child.budget_stopped
+    assert child.budget_status == stop | {"can_admit_children": True, "child_remaining_usd": None}
+    assert child.runtime_facts["stop_reason"] == "cost_limit"
+    assert "Partial text (not a final answer):\nFindings before the restart" in (child.result or "")
+
+
+@pytest.mark.asyncio
+async def test_settling_pre_marker_run_preserves_live_child_budget_stop(tmp_path: Path) -> None:
+    """Settling a pre-marker run must not erase the job snapshot's budget evidence."""
+    paths, config = test_runtime_paths(tmp_path), _config()
+    child = replace(_child(), budget_stopped=True)
+    await _start(child, config, paths)
+    response = RunRecord(run_id=child.run_id, session_id=child.session_id, status=RunStatus.completed)
+
+    await settle_child_response(child, response, config=config, runtime_paths=paths)
+
+    assert child.budget_stopped
+    assert child.runtime_facts["stop_reason"] == "cost_limit"
+
+
+@pytest.mark.asyncio
+async def test_budget_cancellation_only_marks_undispatched_approval_calls(tmp_path: Path) -> None:
+    """The terminal checkpoint proves a pending approval did not run, not an external or finished call."""
+    paths, config = test_runtime_paths(tmp_path), _config()
+    child = _child()
+    await reserve_child_turn(child, owner=_identity("leader", "parent-session"), runtime_paths=paths)
+    await _start(child, config, paths)
+    identity = _identity(child.child_agent_name, child.session_id)
+    run = RunRecord(
+        run_id=child.run_id,
+        session_id=child.session_id,
+        user_id=identity.requester_id,
+        status=RunStatus.paused,
+        tools=[
+            ToolExecution(tool_call_id="pending", tool_name="write", requires_confirmation=True),
+            ToolExecution(
+                tool_call_id="external",
+                tool_name="write",
+                requires_confirmation=True,
+            ),
+            ToolExecution(tool_call_id="finished", tool_name="write", result="already wrote"),
+        ],
+    )
+    store = open_child_storage(config, paths, identity)
+    session = new_scope_session(session_id=child.session_id, scope=child_scope(child))
+    store.save_run(session, run, record_usage=False)
+
+    await interrupt_child(
+        child,
+        config=config,
+        runtime_paths=paths,
+        reason="Stopped at the workflow cost limit",
+        budget_stop=BudgetLimit("explicit_cap", 1.25, 1.0),
+        workflow_budget_stop=True,
+        undispatched_call_ids=frozenset({"pending", "external", "finished"}),
+    )
+
+    stored = await read_child_run(child, config, paths)
+    assert stored is not None
+    assert stored.status is RunStatus.cancelled
+    assert stored.child_workflow_budget_stop
+    assert stored.tools is not None
+    pending, external, finished = stored.tools
+    assert pending.to_dict()["never_started"] is True
+    assert not external.is_paused
+    assert "never_started" not in finished.to_dict()
+    assert finished.result == "already wrote"
+
+
+@pytest.mark.asyncio
 async def test_reservation_adopts_distinct_budgeted_and_requested_models(tmp_path: Path) -> None:
     """Advancing an attempt on the same budgeted model does not turn the downgrade into a model switch."""
     paths = test_runtime_paths(tmp_path)
@@ -485,7 +520,7 @@ async def test_reservation_adopts_distinct_budgeted_and_requested_models(tmp_pat
     child = replace(_child(), model_name="budget-model", requested_model_name="requested-model")
     stale = replace(child, model_name="stale-model", requested_model_name="stale-request", status="paused")
     await reserve_child_turn(child, owner=owner, runtime_paths=paths)
-    note_child_run_id(child, "advanced-run", paths, model_name="budget-model")
+    await note_child_run_id(child, "advanced-run", paths, model_name="budget-model")
 
     await reserve_child_turn(stale, owner=owner, runtime_paths=paths)
 
@@ -552,48 +587,3 @@ async def test_a_failed_child_settled_from_its_stored_record_hands_over_its_reda
 
     assert (child.status, child.result) == ("failed", redact_sensitive_text(raw))
     assert "example-secret" not in str(child.result)
-
-
-@pytest.mark.asyncio
-async def test_a_child_that_plants_a_directory_over_its_record_export_is_still_settled(tmp_path: Path) -> None:
-    """The approval decision commits, and cancelling from a stale parent snapshot of a failed child returns."""
-    config = _config()
-    paths = test_runtime_paths(tmp_path)
-    child = _child()
-    child.storage_bindings = freeze_delegation_storage(config, ("leader", "child"))
-    await start_child_turn(
-        child,
-        parent_run_id="parent-run",
-        config=config,
-        runtime_paths=paths,
-        caller_execution_identity=_identity("leader", "parent-session"),
-    )
-    handle = await DelegationRecordOwner(config, paths).reopen(DelegationRecordLocator.from_dict(child.record_locator))
-    (handle.child_workspace / handle.scoped_path / "run.json").unlink()
-    (handle.child_workspace / handle.scoped_path / "run.json").mkdir()
-    paused = RunRecord(
-        run_id=child.run_id,
-        session_id=child.session_id,
-        status=RunStatus.paused,
-        tools=[ToolExecution(tool_call_id="gated", tool_name="shell", requires_confirmation=True)],
-    )
-
-    await settle_child_response(
-        child,
-        paused,
-        config=config,
-        runtime_paths=paths,
-        approval_calls=answered_calls(["gated"], approved=True),
-    )
-    # The parent's stored snapshot still holds the paused child after the child's failure settled its record.
-    parent = RunRecord(
-        run_id="parent-run",
-        metadata={DELEGATION_STATE_KEY: DelegationState(children=[replace(child)]).to_dict()},
-    )
-    await finish_child_turn(child, config=config, runtime_paths=paths, status="failed", reason="Child failed")
-    await _cancel_delegations(parent, config=config, runtime_paths=paths, reason="Stopped")
-
-    assert DelegationState.from_metadata(parent.metadata).children[0].status == "cancelled"
-    events = [json.loads(line) for line in (handle.state_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()]
-    assert "approval_decision" in [event["kind"] for event in events]
-    assert (events[-1]["kind"], events[-1]["data"]["status"]) == ("delegation_finished", "failed")

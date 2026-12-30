@@ -113,9 +113,13 @@ Without a transcript, routing has little text to work with, so use explicit `@me
 
 ## Streaming Composer Dictation
 
-Clients with a Matrix client session can dictate directly into the message composer using the same `voice.stt` backend.
-Dictation is configured when `voice.dictation` is `true`, or when `voice.dictation` is unset and `voice.enabled` is `true`.
-Unlike inbound voice messages, dictation uses only the [instance-wide AI policy](https://docs.mindroom.chat/ai-policy/#instance-policy-ai_policy), not the room's responder trust zones.
+Clients with a Matrix client session can dictate directly into the message composer using the server's `voice.stt` backend.
+Server dictation is enabled when `voice.dictation` is `true`, or when it is unset and `voice.enabled` is `true`.
+Unlike inbound voice messages, server dictation uses only the [instance-wide AI policy](https://docs.mindroom.chat/ai-policy/#instance-policy-ai_policy), not the room's responder trust zones.
+
+On supported iOS 26 or later devices, MindRoom Chat can transcribe on the device when there is no eligible server route or when server dictation is unconfigured or disabled.
+The server's AI policy governs server transcription, not on-device dictation.
+A temporary server or network failure does not by itself trigger on-device dictation.
 
 - `GET /api/dictation/v1/status` (optional `?room_id=...`): returns `{"enabled": true, "maxSegmentSeconds": 30, "maxSegmentBytes": 1000000}` for authorized users when STT is available.
   If AI policy blocks `voice.stt`, it returns the same limits with `"enabled": false`.
@@ -128,7 +132,7 @@ Provider token usage is recorded under `voice_dictation` in [usage](https://docs
 
 ## Limitations and Tips
 
-- Only OpenAI-compatible STT APIs are supported.
+- Server transcription supports only OpenAI-compatible STT APIs.
 - Audio quality and background noise affect transcription accuracy.
 - Say the agent or team name first, for example "Hey assistant, what's the weather?"
 

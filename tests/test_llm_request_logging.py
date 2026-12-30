@@ -10,9 +10,9 @@ from pydantic import ValidationError
 
 from mindroom.config.main import Config, dashboard_config_schema
 from mindroom.config.models import DebugConfig
-from mindroom.constants import MATRIX_SOURCE_EVENT_IDS_METADATA_KEY, MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY
 from mindroom.llm.request_context import RequestAttribution, current_llm_request_log_context, json_safe
 from mindroom.response_turn import build_llm_request_log_context, stream_with_llm_request_log_context
+from mindroom.run_metadata_keys import MATRIX_SOURCE_EVENT_IDS_METADATA_KEY, MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY
 
 
 def test_debug_config_parses() -> None:

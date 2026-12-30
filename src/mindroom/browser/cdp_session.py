@@ -1,15 +1,15 @@
-"""Reusable per-tab Playwright ``CDPSession`` lifecycle and detach recovery helpers."""
+"""Reusable per-tab Playwright ``CDPSession`` lifecycle, detach recovery, and iframe position helpers."""
 
 from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
-    from playwright.async_api import CDPSession, Page
+    from playwright.async_api import CDPSession, Frame, Page
 
 _CDP_DETACH_TIMEOUT_SECONDS = 2.0
 _CDP_FAST_DETACH_TIMEOUT_SECONDS = 0.2
@@ -30,6 +30,15 @@ _SESSION_DETACH_MARKERS = (
     "websocket is not connected",
     "websocket is closed",
 )
+
+_IFRAME_CONTENT_BOX_ORIGIN_JS = """el => {
+  const rect = el.getBoundingClientRect();
+  const cs = window.getComputedStyle(el);
+  return [
+    rect.left + el.clientLeft + (parseFloat(cs.paddingLeft) || 0),
+    rect.top + el.clientTop + (parseFloat(cs.paddingTop) || 0),
+  ];
+}"""
 
 _BACKGROUND_DETACH_TASKS: set[asyncio.Task[None]] = set()
 
@@ -91,6 +100,44 @@ async def release_remote_object(
         return
     with suppress(Exception):
         await asyncio.wait_for(cdp.send("Runtime.releaseObject", {"objectId": object_id}), timeout=timeout_s)
+
+
+def oopif_frame_chain(frame: Frame) -> list[Frame]:
+    """Return ``[frame, parent, ...]`` from ``frame`` up to (excluding) the main frame."""
+    chain: list[Frame] = []
+    seen: set[int] = set()
+    curr: Frame | None = frame
+    while curr is not None and id(curr) not in seen:
+        seen.add(id(curr))
+        parent: Frame | None = getattr(curr, "parent_frame", None)
+        if parent is None and chain:
+            break
+        chain.append(curr)
+        curr = parent
+    return chain
+
+
+async def frame_viewport_offset(frame: Frame, *, timeout_s: float) -> tuple[float, float]:
+    """Return ``frame``'s live main-viewport content-box origin (accounting for borders, padding, and nesting)."""
+    total_x = total_y = 0.0
+    for ancestor in oopif_frame_chain(frame):
+        with suppress(Exception):
+            fe = await asyncio.wait_for(ancestor.frame_element(), timeout=timeout_s)
+            try:
+                origin: Any = None
+                with suppress(Exception):
+                    origin = await asyncio.wait_for(fe.evaluate(_IFRAME_CONTENT_BOX_ORIGIN_JS), timeout=timeout_s)
+                if isinstance(origin, list | tuple) and len(origin) >= 2:
+                    total_x += float(origin[0])
+                    total_y += float(origin[1])
+                    continue
+                box = await asyncio.wait_for(fe.bounding_box(), timeout=timeout_s)
+                if isinstance(box, dict):
+                    return total_x + float(box.get("x", 0.0)), total_y + float(box.get("y", 0.0))
+            finally:
+                with suppress(Exception):
+                    await fe.dispose()
+    return total_x, total_y
 
 
 class WarmCDPSession:
@@ -189,6 +236,8 @@ class WarmCDPSession:
 __all__ = [
     "WarmCDPSession",
     "detach_cdp_session",
+    "frame_viewport_offset",
     "is_session_detach_error",
+    "oopif_frame_chain",
     "release_remote_object",
 ]

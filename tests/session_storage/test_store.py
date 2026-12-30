@@ -17,6 +17,7 @@ from contextlib import closing
 from dataclasses import replace
 from textwrap import dedent
 from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock
 from weakref import ref
 
 import pytest
@@ -33,6 +34,7 @@ from mindroom.session_storage.activity import (
     subscribe_session_activity,
 )
 from mindroom.session_storage.agent_storage import create_agent_state_storage
+from mindroom.session_storage.postgres_backend import PostgresBackend, StoreKey
 from mindroom.session_storage.schema import LOG_VERSION
 from mindroom.session_storage.store import (
     ConversationStore,
@@ -55,6 +57,43 @@ if TYPE_CHECKING:
     from mindroom.session_storage.types import SessionKind
 
 _NON_VISIBLE = [RunStatus.paused, RunStatus.cancelled, RunStatus.error]
+
+
+def test_sqlite_identity_resolves_at_construction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A SQLite handle retains its identity, and replacing it resolves the new handle independently."""
+    link = tmp_path / "link.db"
+    left, right = (tmp_path.resolve() / name for name in ("left.db", "right.db"))
+    link.symlink_to(left)
+    path_class = type(link)
+    resolutions = Mock(side_effect=path_class.resolve)
+    monkeypatch.setattr(path_class, "resolve", lambda path: resolutions(path))
+    store = ConversationStore(link)
+    for _ in range(5):
+        assert store.identity_key == left
+    resolutions.assert_called_once_with(link)
+
+    link.unlink()
+    link.symlink_to(right)
+    same_fields = replace(store)
+    assert same_fields.identity_key == right
+    assert same_fields == store
+    assert hash(same_fields) == hash(store)
+    assert repr(same_fields) == repr(store)
+    assert replace(store, path=left).identity_key == left
+    assert resolutions.call_count == 3
+
+
+def test_postgres_identity_uses_live_generation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A PostgreSQL handle never resolves its local path and tracks changes in the backend generation."""
+    resolve = Mock(side_effect=AssertionError("PostgreSQL identity resolved a local path"))
+    monkeypatch.setattr(type(tmp_path), "resolve", resolve)
+    backend = PostgresBackend(pool=Mock(), schema="sessions", generation="old")
+    key = StoreKey("code", "code", "shared_agent", "agent", "code")
+    store = ConversationStore(tmp_path / "ephemeral", postgres=backend, store_key=key)
+    assert store.identity_key == "postgres:sessions:old:code"
+    backend.generation = "new"
+    assert store.identity_key == "postgres:sessions:new:code"
+    resolve.assert_not_called()
 
 
 def _session(session_id: str = "s1", *, kind: SessionKind = "agent", owner: str = "code") -> ConversationSession:
@@ -280,13 +319,6 @@ def test_prepared_store_distinguishes_an_empty_database_from_an_absent_one(tmp_p
         open_prepared_conversation_store(path)
     assert path.read_bytes() == b""
     assert list(path.parent.iterdir()) == [path]
-
-
-def test_prepared_database_path_proof_does_not_read_a_table_named_like_the_pragma(store: ConversationStore) -> None:
-    """A table in the DB cannot replace SQLite's report of the path it actually opened."""
-    with store.transaction(write=True) as connection:
-        connection.execute("CREATE TABLE pragma_database_list (name TEXT, file TEXT)")
-    assert open_prepared_conversation_store(store.path) is not None
 
 
 @pytest.mark.parametrize("sibling", ["windows-metadata", "sqlite", "unreadable-link"])
@@ -798,21 +830,6 @@ def test_a_metadata_patch_of_a_run_that_is_not_visible_joins_nothing(team_store:
     assert _summary_sets(team_store, member_scope) == ([], [])
 
 
-def test_a_metadata_patch_replaces_the_sessions_copy_in_a_new_list(store: ConversationStore) -> None:
-    """Loaded runs are shared, so the patch swaps in a changed copy and leaves the loaded object as it was."""
-    _save(store, _run("r1", metadata={"a": 1}), _run("r2"))
-    session = _loaded(store)
-    runs, loaded = session.runs, session.runs[0]
-
-    store.patch_run_metadata("s1", "r1", {"b": 2}, session=session)
-
-    assert session.runs is not runs
-    assert loaded.metadata == {"a": 1}
-    assert session.runs[0] is not loaded
-    assert session.runs[1] is runs[1]
-    assert _as_stored(session.runs) == _as_stored(_loaded(store).runs)
-
-
 # --- deletes ----------------------------------------------------------------------------------------------------
 
 
@@ -1014,8 +1031,13 @@ def traced(monkeypatch: pytest.MonkeyPatch) -> list[Callable[[str], None]]:
     hooks: list[Callable[[str], None]] = []
     connect = store_module.connect_conversation_database
 
-    def traced_connect(path: Path) -> sqlite3.Connection:
-        connection = connect(path)
+    def traced_connect(
+        path: Path,
+        *,
+        timeout: float = store_module.BUSY_TIMEOUT_SECONDS,
+        create: bool = True,
+    ) -> sqlite3.Connection:
+        connection = connect(path, timeout=timeout, create=create)
         connection.set_trace_callback(lambda statement: [hook(statement) for hook in hooks])
         return connection
 
@@ -1476,6 +1498,32 @@ async def test_a_run_save_keeps_the_state_in_its_column_and_its_usage_in_the_led
 
     assert _query(store, "SELECT session_state, session_data FROM code_sessions") == [('{"cwd": "/repo/sub"}', None)]
     assert _usage_row(store, "r2")["metrics"]["input_tokens"] == 10
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ["{", '{"provider_calls": {}}', '{"provider_calls": [{}]}'],
+    ids=["invalid-json", "not-a-list", "invalid-call"],
+)
+def test_provider_call_read_marks_corrupt_usage_incomplete(store: ConversationStore, raw: str) -> None:
+    """A corrupt usage row cannot establish the cost of a predecessor."""
+    _save(store, _run("r1", metrics=_usage(10)), record_usage=True)
+    _execute(store, "UPDATE code_sessions_usage SET usage_data = ? WHERE run_id = 'r1'", raw)
+
+    evidence = store.run_provider_calls("s1", ["r1"], include_members=False)
+    assert evidence.value == ()
+    assert not evidence.complete
+
+
+@pytest.mark.parametrize("raw", ["{}", '{"provider_calls": null}', '{"provider_calls": []}'])
+def test_provider_call_read_accepts_legacy_usage(store: ConversationStore, raw: str) -> None:
+    """A valid usage row need not contain any attempts."""
+    _save(store, _run("r1", metrics=_usage(10)), record_usage=True)
+    _execute(store, "UPDATE code_sessions_usage SET usage_data = ? WHERE run_id = 'r1'", raw)
+
+    evidence = store.run_provider_calls("s1", ["r1"], include_members=False)
+    assert evidence.value == ()
+    assert evidence.complete
 
 
 @pytest.mark.asyncio

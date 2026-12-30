@@ -13,14 +13,17 @@ from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import partial
+from hashlib import sha256
 from sys import float_info
 from threading import Lock
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal, Self, TypedDict, Unpack, cast, overload
 from uuid import uuid4
 
-from pydantic import BaseModel, PydanticUserError, ValidationError
+from pydantic import BaseModel, PydanticUserError, TypeAdapter, ValidationError
 
+from mindroom import detached_run
+from mindroom import run_metadata_keys as keys
 from mindroom._headless_approvals import (
     ApprovalHandler,
     HeadlessApprovalDecision,
@@ -41,6 +44,7 @@ from mindroom._headless_team import run_detached_team
 from mindroom._headless_workflow import (
     execute_tool_workflow,
     execute_workflow,
+    prepare_workflow_job,
     recover_tool_workflows,
     workflow_problems,
 )
@@ -61,8 +65,7 @@ from mindroom.background_tasks import (
     run_coroutine_until_complete,
     wait_for_future_until_complete,
 )
-from mindroom.budgets.monitor import is_priced_model
-from mindroom.budgets.pricing import model_prices, price_run_usage
+from mindroom.budgets.pricing import is_priced_model, model_prices
 from mindroom.budgets.run_budget import (
     DEFAULT_CHILD_BUDGET_FRACTION,
     RunCostBudget,
@@ -72,25 +75,31 @@ from mindroom.budgets.run_budget import (
     wall_time_budget_scope,
 )
 from mindroom.config.database import StoreDatabaseConfig
-from mindroom.constants import AI_RUN_METADATA_KEY, tracking_dir
+from mindroom.constants import tracking_dir
+from mindroom.delegation.continuation import checkpoint_tool_trace
+from mindroom.delegation.cost import SubagentCost
 from mindroom.delegation.lifecycle import detached_child_run_scope, running_child_run
 from mindroom.delegation.steering import MAX_STEERING_CHARS, SteeringMailbox
 from mindroom.entity_resolution import persist_offline_entity_accounts
 from mindroom.file_locks import release_file_lock, try_exclusive_file_lock
+from mindroom.history.run_checkpoint import recover_failed_run
 from mindroom.history.session_context import create_scope_session_storage, scope_session_database_path
+from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import HistoryScope
 from mindroom.hooks.context import HookBindings
+from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.hooks.registry import HookRegistryState
 from mindroom.http_pool import runtime_http_pool
 from mindroom.legacy_state_root_records import migrate_state_root_records
 from mindroom.llm.events import ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import ReasoningDelta, TextDelta
+from mindroom.llm.provider import ReasoningDelta, ReasoningReset, TextDelta
 from mindroom.llm.request_context import bind_request_headers
 from mindroom.logging_config import get_logger
 from mindroom.mcp.errors import MCPConnectionError, MCPError
 from mindroom.mcp.toolkit import mcp_server_manager_scope
+from mindroom.memory.runtime import bind_memory, retire_memory
 from mindroom.orchestration.agent_state_migration import (
     agent_state_prerequisites_error,
     migrate_agent_state,
@@ -101,22 +110,27 @@ from mindroom.private_storage.legacy_private_storage import migrate_private_stor
 from mindroom.providers.live_sessions import temporary_storage_live_sessions
 from mindroom.providers.model_http_client import aclose_model_http_client
 from mindroom.redaction import redact_sensitive_text
-from mindroom.response_turn import TurnSinks, detached_turn_context
+from mindroom.response_turn import TurnSinks, detached_turn_context, is_recoverable_failure_error
 from mindroom.script_runs.manager import ScriptRunManagerError
 from mindroom.session_storage.agent_storage import session_database_settings
+from mindroom.session_storage.codec import source_event_ids
 from mindroom.storage_format import StorageFormatError
+from mindroom.tool_jobs.detached import DetachedJobTurn, DetachedSessionJobs
 from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.output_files import tool_workdir
+from mindroom.tool_system.plugin_imports import PluginValidationError
 from mindroom.tool_system.runtime_context import (
     DetachedRequesterContext,
     DetachedToolRuntime,
     HeadlessWorkflowHost,
     detached_authority_scope,
 )
+from mindroom.tool_system.tool_calls import aclose_tool_call_logs
 from mindroom.tool_system.worker_routing import is_headless_session_id
 from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
 from mindroom.usage.storage import carry_request_usage
+from mindroom.usage.turn import project_turn_usage
 from mindroom.workflow_runs.limits import run_usage, workflow_cost_limit
 from mindroom.workflow_runs.start import validate_max_concurrent
 from mindroom.workflow_runs.store import WorkflowRunStoreError
@@ -139,6 +153,9 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import TurnCompleted
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.mcp.manager import MCPServerManager
+    from mindroom.response_turn import HandledAttempt
+    from mindroom.session_storage.store import ConversationStore
+    from mindroom.tool_jobs.runtime import BackgroundJob
     from mindroom.tool_system.authoring import Toolkit
     from mindroom.tool_system.events import StreamInputChunk
     from mindroom.tool_system.plugins import ConfigPlugins
@@ -157,6 +174,7 @@ __all__ = [
     "HeadlessError",
     "HeadlessEvent",
     "HeadlessReasoningDelta",
+    "HeadlessReasoningReset",
     "HeadlessResult",
     "HeadlessRun",
     "HeadlessSession",
@@ -210,6 +228,13 @@ class HeadlessReasoningDelta:
 
 
 @dataclass(frozen=True, slots=True)
+class HeadlessReasoningReset:
+    """Discard the reasoning streamed for this member's abandoned model attempt."""
+
+    member: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class HeadlessToolStarted:
     """A tool call was announced, with a detached snapshot of its arguments."""
 
@@ -241,7 +266,12 @@ class HeadlessToolCompleted:
 
 
 type HeadlessEvent = (
-    HeadlessTextDelta | HeadlessReasoningDelta | HeadlessToolStarted | HeadlessToolProgress | HeadlessToolCompleted
+    HeadlessTextDelta
+    | HeadlessReasoningDelta
+    | HeadlessReasoningReset
+    | HeadlessToolStarted
+    | HeadlessToolProgress
+    | HeadlessToolCompleted
 )
 type EventHandler = Callable[[HeadlessEvent], Awaitable[None] | None]
 type _Schema = Mapping[str, Any] | type[BaseModel]
@@ -266,6 +296,8 @@ class _Events:
                 event = HeadlessTextDelta(text, separate, member)
             case ReasoningDelta(text=text) if self._include_reasoning:
                 event = HeadlessReasoningDelta(text, member)
+            case ReasoningReset() if self._include_reasoning:
+                event = HeadlessReasoningReset(member)
             case ToolStarted(call=call):
                 self._names[run_id, call.tool_call_id] = call.tool_name
                 event = HeadlessToolStarted(call.tool_call_id, call.tool_name, deepcopy(call.tool_args or {}), member)
@@ -348,6 +380,9 @@ class HeadlessResult[ParsedT = Any]:
     error: HeadlessError | None = None
     undelivered_steers: tuple[str, ...] = ()
     parsed: ParsedT | None = None
+
+
+_SAVED_RESULT = TypeAdapter(HeadlessResult)
 
 
 @dataclass(frozen=True, slots=True)
@@ -507,21 +542,24 @@ async def _requester_context(
 ) -> AsyncIterator[DetachedRequesterContext]:
     requester = identity.requester_id
     assert requester is not None
-    lifetime = HookRegistryState(plugins.hooks).lifetime()
-    authority = DetachedRequesterContext(
-        requester_id=requester,
-        config=validated,
-        runtime_paths=runtime_paths,
-        agent_reply_memberships=AgentReplyMembershipIndex(),
-        config_provider=lambda: validated,
-        budget_monitor=None,
-        plugins=plugins,
-        hooks=HookBindings(registry=lifetime.registry, registry_state=lifetime),
-    )
     try:
-        yield authority
-    finally:
-        lifetime.end()
+        serving = await bind_memory(validated, plugins)
+    except PluginValidationError as exc:
+        raise HeadlessConfigError([str(exc)]) from exc
+    async with AsyncExitStack() as stack:
+        stack.push_async_callback(retire_memory, serving.generation)
+        lifetime = HookRegistryState(serving.hooks).lifetime()
+        stack.callback(lifetime.end)
+        yield DetachedRequesterContext(
+            requester_id=requester,
+            config=validated,
+            runtime_paths=runtime_paths,
+            agent_reply_memberships=AgentReplyMembershipIndex(),
+            config_provider=lambda: validated,
+            budget_monitor=None,
+            plugins=serving,
+            hooks=HookBindings(registry=lifetime.registry, registry_state=lifetime),
+        )
 
 
 def _headers_scope(
@@ -557,7 +595,6 @@ def _warn_if_unpriced(config: Config, model_name: str, budget: RunCostBudget) ->
     if is_priced_model(config, model_name):
         return
     logger.warning("headless_cost_budget_unpriced_model", model=model_name, max_cost_usd=budget.max_cost_usd)
-    budget.record_spend("", None, is_child=False, unknown=True)
 
 
 def _validate_goal(goal: object, *, allow_none: bool = False) -> None:
@@ -584,6 +621,7 @@ class _OpenSession:
     tools: ToolRegistry
     mcp: MCPServerManager | None
     reachable: frozenset[str]
+    jobs: DetachedSessionJobs | None
 
     def approval_plan(
         self,
@@ -605,9 +643,13 @@ class _TurnControl:
     budget_stopped: bool = False
     final_text_at_cost_limit: str | None = None
     record: AnyRunRecord | None = None
+    turn_recorder: TurnRecorder = field(default_factory=TurnRecorder)
+    subagent_cost: SubagentCost = field(default_factory=SubagentCost)
     send_finished: asyncio.Future[None] = field(default_factory=lambda: asyncio.get_running_loop().create_future())
     steering: SteeringMailbox[str] = field(default_factory=SteeringMailbox)
     interrupted: asyncio.Event = field(default_factory=asyncio.Event)
+    jobs: DetachedJobTurn | None = None
+    staged_notice: tuple[LoopState, str, tuple[BackgroundJob, ...]] | None = None
     # A note is visible to compaction before it is acknowledged at request start.
     staged: tuple[LoopState, str, int] | None = None
 
@@ -616,13 +658,15 @@ class _TurnControl:
         if budget is None or record is None:
             return False
         self.record = record
-        cost, unknown, _ = price_run_usage(
-            record.metrics,
-            record.provider_calls,
-            model_provider=record.model_provider,
-            model_id=record.model,
-            prices=model_prices(self.config),
-        )
+        usage = project_turn_usage(record, self.config, scope="own_run")
+        cost, unknown = usage.ledger_cost_usd, usage.cost_unknown
+        if (
+            not cost
+            and record.model_calls
+            and (record.model_provider, record.model) not in model_prices(self.config)
+            and all(call.cost_usd is None for call in usage.provider_calls)
+        ):
+            cost, unknown = None, True
         budget.record_spend(record.run_id, cost, is_child=False, unknown=unknown)
         if not self.budget_stopped and budget.remaining_run_usd <= 0:
             self.budget_stopped = True
@@ -632,6 +676,27 @@ class _TurnControl:
                 child_spend_usd=budget.child_spend_usd,
             )
         return self.budget_stopped
+
+    def restore_spend(self, recovered: detached_run.Recovered) -> None:
+        if (budget := self.cost_budget) is None:
+            return
+        receipts = recovered.receipts
+        for key in receipts.receipts.keys() | receipts.received:
+            budget.record_spend(key, receipts.receipts.get(key), is_child=True, unknown=key in receipts.received)
+        for record in recovered.records:
+            self.record_spend(record)
+
+    @staticmethod
+    def _stage(state: LoopState, message: Message) -> tuple[LoopState, str]:
+        state.staged_message_ids.add(message.id)
+        state.messages.append(message)
+        return state, message.id
+
+    @staticmethod
+    def _unstage(state: LoopState, message_id: str, *, keep_message: bool = False) -> None:
+        if not keep_message:
+            state.messages[:] = [message for message in state.messages if message.id != message_id]
+        state.staged_message_ids.remove(message_id)
 
     async def before_compaction(self, state: LoopState) -> SendRequest | EndRun:
         if self.record_spend(state.record):
@@ -643,24 +708,77 @@ class _TurnControl:
                 content=f"[Steering update]\n{update}",
                 meta=MessageMeta(parent_steering=True),
             )
-            self.staged = state, message.id, len(notes)
-            state.staged_message_ids.add(message.id)
-            state.messages.append(message)
+            self.staged = (*self._stage(state, message), len(notes))
+        if self.jobs is not None and (runtime := self.jobs.session.runtime) is not None:
+            session = self.jobs.session
+            if ended := session.reserve_notices(await runtime.ended_for_owner(session.lead)):
+                text = "\n".join(f"- {job.job_id}: {job.status}" for job in ended)
+                message = runtime_enrichment_message(
+                    "background_jobs",
+                    f'Background jobs ended:\n{text}\nUse job(action="collect") or job(action="wait") to read results.',
+                    event="handoff",
+                )
+                self.staged_notice = (*self._stage(state, message), ended)
         return SendRequest()
 
     def request_started(self) -> None:
+        self._finish_notice(delivered=True)
         if self.staged is not None:
             state, message_id, count = self.staged
-            state.staged_message_ids.remove(message_id)
+            self._unstage(state, message_id, keep_message=True)
             self.steering.drain(count)
             self.staged = None
+        if self.jobs is not None and not self.jobs.frozen and not self.steering.has_pending:
+            self.jobs.released.clear()
+            self.jobs.binding_released.clear()
 
     def discard_unsent(self) -> None:
+        self._finish_notice(delivered=False)
         if self.staged is not None:
             state, message_id, _count = self.staged
-            state.messages[:] = [message for message in state.messages if message.id != message_id]
-            state.staged_message_ids.remove(message_id)
+            self._unstage(state, message_id)
             self.staged = None
+
+    def _finish_notice(self, *, delivered: bool) -> None:
+        if self.staged_notice is not None:
+            assert self.jobs is not None
+            state, message_id, ended = self.staged_notice
+            self._unstage(state, message_id)
+            self.jobs.session.finish_notices(ended, delivered=delivered)
+            self.staged_notice = None
+
+    @asynccontextmanager
+    async def job_lifetime(self, paths: RuntimePaths) -> AsyncIterator[None]:
+        """Drain before making a result or leaving this send's budget and execution scopes."""
+        unwinding = False
+        try:
+            yield
+        except BaseException:
+            unwinding = True
+            raise
+        finally:
+            if (jobs := self.jobs) is not None:
+                self.settle()
+                jobs.freeze()
+                try:
+                    await run_coroutine_until_complete(self._drain_jobs(jobs, paths))
+                except Exception:
+                    if not unwinding and not self.task.cancelling():
+                        raise
+                    logger.exception("Headless background job teardown failed while unwinding")
+
+    async def _drain_jobs(self, jobs: DetachedJobTurn, paths: RuntimePaths) -> None:
+        await jobs.close_turn()
+        # The turn driver names the final replay row even on failure; a budget's last sampled record need not be it.
+        run_id = self.turn_recorder.run_id
+        if jobs.session.runtime is None or run_id is None or not (changes := self.subagent_cost.to_metadata()):
+            return
+        await detached_run.with_agent_store(
+            jobs.session.lead,
+            self.config,
+            paths,
+            lambda store, session_id: store.patch_run_metadata(session_id, run_id, changes),
+        )
 
     async def continue_after_text(self, state: LoopState, turn: TurnCompleted) -> TextContinuation:
         if self.record_spend(state.record):
@@ -698,6 +816,47 @@ def _reserve_conversation(database: Path | str, session_id: str) -> Iterator[Non
     finally:
         with _OPEN_CONVERSATIONS_LOCK:
             _OPEN_CONVERSATIONS.remove(key)
+
+
+def _recover_send(
+    store: ConversationStore,
+    session_id: str,
+    key: str,
+    digest: str,
+    identity: ToolExecutionIdentity,
+) -> tuple[detached_run.Recovered, dict | None]:
+    saved = None
+    for record in store.list_runs(session_id):
+        metadata = record.metadata or {}
+        if record.parent_run_id is None and key in source_event_ids(metadata):
+            if metadata.get(keys.HEADLESS_PROMPT_DIGEST_METADATA_KEY) != digest:
+                msg = f"Send key {key!r} already has a different prompt"
+                raise ValueError(msg)
+            saved = metadata.get(keys.HEADLESS_RESULT_METADATA_KEY, saved)
+    return detached_run.recover(store, session_id, key, identity), saved
+
+
+async def _persist_keyed_result(
+    opened: _OpenSession,
+    control: _TurnControl,
+    reply: HeadlessResult,
+    failure: HandledAttempt | None,
+) -> None:
+    run_id = control.turn_recorder.run_id
+    if run_id is None or not (reply.completed or (failure and is_recoverable_failure_error(failure.reply.error))):
+        return
+
+    def write(store: ConversationStore, session_id: str) -> None:
+        if reply.completed:
+            saved = {
+                "reply": _SAVED_RESULT.dump_python(reply, mode="json", exclude={"parsed"}),
+                "final_text_at_cost_limit": control.final_text_at_cost_limit,
+            }
+            store.patch_run_metadata(session_id, run_id, {keys.HEADLESS_RESULT_METADATA_KEY: saved})
+        elif (session := store.load_session(session_id)) is not None:
+            recover_failed_run(store, session, run_id, None)
+
+    await detached_run.with_agent_store(opened.identity, control.config, opened.authority.runtime_paths, write)
 
 
 async def _prepare_persistent_storage(paths: RuntimePaths) -> None:
@@ -745,10 +904,19 @@ async def _open_session(
     *,
     session_id: str,
     minimal: bool = False,
+    keyed: bool = False,
 ) -> _OpenSession:
     async with AsyncExitStack() as stack:
         root = stack.enter_context(headless_storage(storage))
         config, paths, workdir, identity, local = validate(storage=root, temporary_storage=storage is None)
+        if keyed:
+            lock = try_exclusive_file_lock(
+                tracking_dir(paths) / "headless" / identity.agent_name / f"{session_id[9:]}.lock",
+            )
+            if lock is None:
+                msg = f"HeadlessSession is already open for session_id {session_id!r} in this storage"
+                raise RuntimeError(msg)
+            stack.callback(release_file_lock, lock)
         if storage is not None:
             await _prepare_persistent_storage(paths)
         elif "postgres" in (config.session_storage.backend, config.workflow_runs.backend):
@@ -776,6 +944,7 @@ async def _open_session(
             ).resolve()
         stack.enter_context(_reserve_conversation(database, session_id))
         plugins = load_and_check_plugins(config, paths, identity, local, minimal=minimal)
+        stack.push_async_callback(aclose_tool_call_logs, paths.storage_root)
         persist_offline_entity_accounts(config, paths)
         authority = await stack.enter_async_context(_requester_context(config, paths, identity, plugins=plugins))
         reachable = reachable_agents(config, name)
@@ -784,7 +953,17 @@ async def _open_session(
         await stack.enter_async_context(_headless_http_connections())
         if storage is None:
             await stack.enter_async_context(temporary_storage_live_sessions(paths.storage_root))
-        return _OpenSession(stack.pop_all(), authority, identity, workdir, tools, mcp, reachable)
+
+        jobs = None
+        if (
+            scope.kind == "agent"
+            and not minimal
+            and not workflow_problems(config, paths)
+            and "workflow" in resolve_agent_tools(config, name, tools).tool_names
+        ):
+            job_stack = await stack.enter_async_context(AsyncExitStack())
+            jobs = DetachedSessionJobs(job_stack, identity)
+        return _OpenSession(stack.pop_all(), authority, identity, workdir, tools, mcp, reachable, jobs)
 
 
 @asynccontextmanager
@@ -842,6 +1021,7 @@ class _RuntimeOptions(TypedDict, total=False):
 
 
 class _AgentOptions(_RuntimeOptions, total=False):
+    key: str | None
     minimal: bool
     max_cost_usd: float | None
     child_budget_fraction: float
@@ -850,6 +1030,7 @@ class _AgentOptions(_RuntimeOptions, total=False):
 
 
 class _SendOptions(TypedDict, total=False):
+    key: str | None
     max_cost_usd: float | None
     child_budget_fraction: float | None
     goal: bool | None
@@ -920,13 +1101,23 @@ class HeadlessSession:
         cost_budget: RunCostBudget | None = None,
         wall_budget: WallTimeBudget | None = None,
         session_id: str | None = None,
+        key: str | None = None,
         on_approval: ApprovalHandler | None = None,
         approval_timeout: float | None = None,
     ) -> None:
         _validate_goal(goal)
         _validate_model_call_limit(max_model_calls)
         _validate_approval(on_approval, approval_timeout, minimal=minimal)
+        if key is not None:
+            if not key:
+                msg = "A conversation key must be non-empty"
+                raise ValueError(msg)
+            if storage is None or session_id is not None:
+                msg = "A conversation key requires explicit storage and excludes session_id"
+                raise ValueError(msg)
+            session_id = f"headless:{sha256(key.encode()).hexdigest()[:32]}"
         self._session_id = _session_id(session_id)
+        self._keyed = key is not None
         self._storage = storage
         self._on_approval = on_approval
         self._approval_timeout = approval_timeout
@@ -977,6 +1168,7 @@ class HeadlessSession:
         hooks: Sequence[HookCallback] = (),
         workdir: str | Path | None = None,
         session_id: str | None = None,
+        key: str | None = None,
         requester_id: str | None = None,
         request_headers: RequestHeadersSpec | None = None,
         minimal: bool = False,
@@ -999,6 +1191,7 @@ class HeadlessSession:
             hooks=hooks,
             workdir=workdir,
             session_id=session_id,
+            key=key,
             requester_id=requester_id,
             request_headers=request_headers,
             minimal=minimal,
@@ -1030,6 +1223,7 @@ class HeadlessSession:
                 self._storage,
                 session_id=self.session_id,
                 minimal=self._minimal,
+                keyed=self._keyed,
             )
         finally:
             self._entering = False
@@ -1061,6 +1255,8 @@ class HeadlessSession:
             raise RuntimeError(msg)
         if (opened := self._open) is not None:
             self._open = None
+            if self._active is not None and self._active.jobs is not None:
+                self._active.jobs.freeze()
             self._close_task = asyncio.create_task(self._teardown(opened))
         if self._close_task is not None:
             await wait_for_future_until_complete(self._close_task)
@@ -1119,6 +1315,7 @@ class HeadlessSession:
         prompt: str,
         *,
         goal: bool | None = None,
+        key: str | None = None,
         max_model_calls: int | None = None,
         max_cost_usd: float | None = None,
         child_budget_fraction: float | None = None,
@@ -1129,6 +1326,7 @@ class HeadlessSession:
     ) -> HeadlessResult:
         """Answer a prompt, optionally observing live events and validating the final text against a schema.
 
+        In a keyed session, pass the same send key and prompt to resume work after a crash or return the saved answer.
         The observer runs in stream order and may be sync or async. Its errors abort the turn and propagate.
         Reasoning text is opt-in; the returned result is authoritative, not a concatenation of all events.
         A send's cost limit counts only this send and never overrides a tighter session limit.
@@ -1153,6 +1351,7 @@ class HeadlessSession:
             opened,
             prompt,
             goal=goal,
+            key=key,
             max_model_calls=max_model_calls,
             cost_budget=cost_budget,
             request_headers=request_headers,
@@ -1161,12 +1360,13 @@ class HeadlessSession:
             structured=structured,
         )
 
-    async def _send(
+    async def _send(  # noqa: C901, PLR0915 - Keep recovery and settlement inside the active send scope.
         self,
         opened: _OpenSession,
         prompt: str,
         *,
         goal: bool | None = None,
+        key: str | None = None,
         max_model_calls: int | None = None,
         request_headers: RequestHeadersSpec | None = None,
         on_event: EventHandler | None,
@@ -1174,6 +1374,9 @@ class HeadlessSession:
         structured: _StructuredOutput | None,
         cost_budget: RunCostBudget | None = None,
     ) -> HeadlessResult:
+        if key is not None and (not self._keyed or not key):
+            msg = "A send key must be non-empty and requires a keyed HeadlessSession"
+            raise ValueError(msg)
         on_result = take_turn_result_callback()
         _validate_model_call_limit(max_model_calls)
         identity, authority = opened.identity, opened.authority
@@ -1190,6 +1393,32 @@ class HeadlessSession:
         token = _ACTIVE_SENDS.set((*_ACTIVE_SENDS.get(), control))
         undelivered: tuple[str, ...] | None = None
         try:
+            turn_metadata = None
+            if key is not None:
+                digest = sha256(prompt.encode()).hexdigest()
+                read = partial(_recover_send, key=key, digest=digest, identity=identity)
+                recovered, saved = await detached_run.with_agent_store(identity, config, paths, read)
+                control.restore_spend(recovered)
+                if saved is not None:
+                    reply = _SAVED_RESULT.validate_python(saved["reply"])
+                    return (
+                        reply
+                        if structured is None
+                        else structured.validate(reply, final_text_at_cost_limit=saved.get("final_text_at_cost_limit"))
+                    )
+                calls = [call for run in recovered.records for call in checkpoint_tool_trace(run, config)]
+                prompt, turn_metadata = await detached_run.continuation(
+                    recovered,
+                    prompt,
+                    calls,
+                    identity,
+                    config,
+                    paths,
+                )
+                turn_metadata[keys.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY] = [key]
+                turn_metadata[keys.HEADLESS_PROMPT_DIGEST_METADATA_KEY] = digest
+                if structured is not None:
+                    structured = replace(structured, model_prompt=schema_prompt(prompt, structured.schema))
             model = resolve_turn_model(config, paths, ModelScope(entity=agent), TurnBudget(None, identity.requester_id))
             if cost_budget is not None:
                 _warn_if_unpriced(config, model.model_name, cost_budget)
@@ -1202,18 +1431,23 @@ class HeadlessSession:
             )
             owner_run = OwnerRun(OwnerRunOption.GOAL, f"headless:{turn.correlation_id}") if effective_goal else None
             if not workflow_problems(config, paths):
+                if opened.jobs is not None:
+                    control.jobs = DetachedJobTurn(opened.jobs, turn.correlation_id)
+                bind_workflow = partial(
+                    partial,
+                    workdir=opened.workdir,
+                    mcp=opened.mcp,
+                    headers=partial(_headers_scope, agent, effective_headers),
+                )
                 authority = replace(
                     authority,
+                    job_host=control.jobs,
                     workflow_host=HeadlessWorkflowHost(
                         lead=identity,
                         correlation_id=turn.correlation_id,
-                        execute=partial(
-                            execute_tool_workflow,
-                            workdir=opened.workdir,
-                            mcp=opened.mcp,
-                            headers=partial(_headers_scope, agent, effective_headers),
-                        ),
+                        execute=bind_workflow(execute_tool_workflow),
                         recover=recover_tool_workflows,
+                        prepare_job=bind_workflow(prepare_workflow_job),
                     ),
                 )
             observer = None if on_event is None else _Events(on_event, include_reasoning).emit
@@ -1227,29 +1461,34 @@ class HeadlessSession:
 
             with run_cost_budget_scope(cost_budget), wall_time_budget_scope(self._wall_budget):
                 async with _turn_scope(opened, authority, effective_headers, minimal=self._minimal):
-                    result = await ai_response(
-                        replace(
-                            turn,
-                            show_tool_calls=False,
-                            show_reasoning=include_reasoning,
-                            agent_mode="minimal" if self._minimal else "standard",
-                            model_prompt=None if structured is None else structured.model_prompt,
-                            preserve_raw_prompt=structured is not None,
-                            owner_run=owner_run,
-                        ),
-                        paths,
-                        config,
-                        sinks=TurnSinks(
-                            model_call_budget=budget,
-                            loop_control=control,
-                            inline_tool_approval=opened.approval_plan(
-                                self._on_approval,
-                                self._approval_timeout,
-                                control.interrupted,
+                    async with control.job_lifetime(paths):
+                        result = await ai_response(
+                            replace(
+                                turn,
+                                show_tool_calls=False,
+                                show_reasoning=include_reasoning,
+                                agent_mode="minimal" if self._minimal else "standard",
+                                model_prompt=None if structured is None else structured.model_prompt,
+                                preserve_raw_prompt=structured is not None,
+                                owner_run=owner_run,
+                                matrix_run_metadata=turn_metadata,
                             ),
-                        ),
-                        on_update=observe if cost_budget is not None else observer,
-                    )
+                            paths,
+                            config,
+                            sinks=TurnSinks(
+                                persist_interrupted=key is None,
+                                turn_recorder=control.turn_recorder,
+                                subagent_cost=control.subagent_cost,
+                                model_call_budget=budget,
+                                loop_control=control,
+                                inline_tool_approval=opened.approval_plan(
+                                    self._on_approval,
+                                    self._approval_timeout,
+                                    control.interrupted,
+                                ),
+                            ),
+                            on_update=observe if cost_budget is not None else observer,
+                        )
                     undelivered = control.steering.close()
                     # A tool or request-limit stop can bypass both loop hooks after the last billed call.
                     control.record_spend(control.record)
@@ -1262,7 +1501,7 @@ class HeadlessSession:
                         text=result.text,
                         completed=not failed,
                         failed=failed,
-                        tool_calls=metadata.get(AI_RUN_METADATA_KEY, {}).get("tools", {}).get("count", 0),
+                        tool_calls=metadata.get(keys.AI_RUN_METADATA_KEY, {}).get("tools", {}).get("count", 0),
                         run_metadata=metadata
                         if cost_budget is None
                         else {**metadata, "run_cost_budget": cost_budget.format_budget_status()},
@@ -1273,9 +1512,12 @@ class HeadlessSession:
                     )
                     if structured is not None:
                         reply = structured.validate(reply, final_text_at_cost_limit=control.final_text_at_cost_limit)
+                    if key is not None:
+                        await _persist_keyed_result(opened, control, reply, result.failed)
                     if on_result is not None:
                         on_result(reply)
         finally:
+            control.discard_unsent()
             _ACTIVE_SENDS.reset(token)
             self._active = None
             control.send_finished.set_result(None)
@@ -1304,6 +1546,8 @@ class HeadlessSession:
         if rejected in ("full", "limit"):
             msg = "The active send's steering limit was exceeded"
             raise ValueError(msg)
+        if control.jobs is not None:
+            control.jobs.release_for_steering()
 
     def interrupt(self) -> bool:
         """Signal the active send to stop at a safe boundary; return false when idle or closed."""
@@ -1311,6 +1555,8 @@ class HeadlessSession:
             return False
         self._check_loop()
         control.interrupted.set()
+        if control.jobs is not None:
+            control.jobs.stop()
         return True
 
 
@@ -1353,6 +1599,7 @@ async def run_turn(
     agent: str,
     prompt: str,
     storage: str | Path | None = None,
+    key: str | None = None,
     config_dir: str | Path | None = None,
     toolkits: Sequence[Toolkit] | Mapping[str, Sequence[Toolkit]] = (),
     hooks: Sequence[HookCallback] = (),
@@ -1372,7 +1619,7 @@ async def run_turn(
     on_approval: ApprovalHandler | None = None,
     approval_timeout: float | None = None,
 ) -> HeadlessResult:
-    """Answer ``prompt`` in a new conversation, using temporary storage unless a path is supplied.
+    """Answer ``prompt`` in a new conversation unless a key reopens one with explicit storage.
 
     With ``minimal=True``, the lead agent reaches its tools through Bash and cannot use inline approvals.
     ``max_model_calls`` limits lead requests. ``max_cost_usd`` limits known spend at request boundaries and
@@ -1384,6 +1631,7 @@ async def run_turn(
         config,
         agent=agent,
         storage=storage,
+        key=key,
         config_dir=config_dir,
         toolkits=toolkits,
         hooks=hooks,
@@ -1403,6 +1651,7 @@ async def run_turn(
         return await session._send(
             session._require_open(),
             prompt,
+            key=key,
             on_event=on_event,
             include_reasoning=include_reasoning,
             structured=structured,
@@ -1448,6 +1697,7 @@ async def run_agent(
     tools: Sequence[str] = (),
     toolkits: Sequence[Toolkit] = (),
     storage: str | Path | None = None,
+    key: str | None = None,
     config_dir: str | Path | None = None,
     hooks: Sequence[HookCallback] = (),
     workdir: str | Path | None = None,
@@ -1476,6 +1726,7 @@ async def run_agent(
         tools=tools,
         toolkits=toolkits,
         storage=storage,
+        key=key,
         config_dir=config_dir,
         hooks=hooks,
         workdir=workdir,
@@ -1495,6 +1746,7 @@ async def run_agent(
         return await session._send(
             session._require_open(),
             prompt,
+            key=key,
             on_event=on_event,
             include_reasoning=include_reasoning,
             structured=structured,
@@ -1601,7 +1853,7 @@ async def run_team(
                 text=turn.text,
                 completed=turn.error is None,
                 failed=turn.error is not None,
-                tool_calls=turn.metadata.get(AI_RUN_METADATA_KEY, {}).get("tools", {}).get("count", 0),
+                tool_calls=turn.metadata.get(keys.AI_RUN_METADATA_KEY, {}).get("tools", {}).get("count", 0),
                 run_metadata=turn.metadata,
                 stop_reason=turn.stop_reason,
                 model_calls=turn.model_calls,
@@ -1653,6 +1905,10 @@ def _workflow_arguments(
 
 def _workflow_result(run: WorkflowRun, store: WorkflowRunStore) -> HeadlessWorkflowResult:
     nodes = store.nodes(run.run_id, light=True)
+    usage = run_usage(store, run.run_id)
+    # These facts are part of tool-result receipts, not the existing Python API usage shape.
+    usage.pop("steps", None)
+    usage.pop("ctx_peak_tokens", None)
     return HeadlessWorkflowResult(
         run.run_id,
         run.state,
@@ -1662,7 +1918,7 @@ def _workflow_result(run: WorkflowRun, store: WorkflowRunStore) -> HeadlessWorkf
             HeadlessWorkflowNode(f"n{n.seq}", n.key, n.kind, n.label, n.name, n.state, n.generation, n.cached)
             for n in nodes
         ),
-        HeadlessWorkflowUsage(**run_usage(store, run.run_id)),
+        HeadlessWorkflowUsage(**usage),
     )
 
 
@@ -1716,11 +1972,11 @@ async def run_workflow(
         await _prepare_persistent_storage(paths)
         plugins = load_and_check_plugins(validated, paths, identity, local, workflow=True)
         persist_offline_entity_accounts(validated, paths)
-        with (
-            detached_child_run_scope(),
-            run_cost_budget_scope(cost_budget),
-            wall_time_budget_scope(effective_wall_budget),
-        ):
+        async with AsyncExitStack() as stack:
+            stack.push_async_callback(aclose_tool_call_logs, paths.storage_root)
+            stack.enter_context(detached_child_run_scope())
+            stack.enter_context(run_cost_budget_scope(cost_budget))
+            stack.enter_context(wall_time_budget_scope(effective_wall_budget))
             async with (
                 _requester_context(validated, paths, identity, plugins=plugins) as authority,
                 _headless_http_connections(),

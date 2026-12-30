@@ -24,7 +24,6 @@ __all__ = [
     "SYNC_SHUTDOWN_PREPARATION_TIMEOUT_SECONDS",
     "ResponseShutdownTimeoutError",
     "RestartReasonCategory",
-    "RuntimeLifecycleAction",
     "RuntimeShutdownIntent",
     "ShutdownBudget",
     "StopReason",
@@ -74,9 +73,9 @@ class ResponseShutdownTimeoutError(RuntimeError):
     """Raised when a response still owns runtime resources after bounded cleanup."""
 
 
-# One taxonomy for the `restart_reason_category` and `resulting_action` fields that
-# the sync supervisor and the bot response runtime both log, so the two emitters
-# cannot drift into describing the same lifecycle event differently.
+# One taxonomy for the `restart_reason_category` field that the sync supervisor and
+# the bot response runtime both log, so the two emitters cannot drift into
+# describing the same lifecycle event differently.
 RestartReasonCategory = Literal[
     "first_sync_timeout",
     "sync_activity_timeout",
@@ -88,13 +87,6 @@ RestartReasonCategory = Literal[
     "config_reload",
     "agent_shutdown",
     "process_shutdown",
-]
-RuntimeLifecycleAction = Literal[
-    "cancel_receive_loop",
-    "restart_receive_loop",
-    "stop_runtime",
-    "preserve_response_runtime",
-    "drain_then_cancel_response_runtime",
 ]
 
 _STOP_REASON_CATEGORIES: dict[StopReason | None, RestartReasonCategory] = {

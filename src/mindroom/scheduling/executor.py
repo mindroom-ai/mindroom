@@ -4,18 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import typing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
-from mindroom.constants import (
-    ORIGINAL_SENDER_KEY,
-    PER_FIRE_THREAD_ROOT_KEY,
-    SCHEDULED_HISTORY_LIMIT_KEY,
-    SCHEDULED_MODEL_KEY,
-    SKIP_MENTIONS_KEY,
-    SOURCE_KIND_KEY,
-)
+from mindroom.agent_activity.models import now_ms
+from mindroom.agent_activity.recorder import ActivityContext, activity_enabled, record_activity
+from mindroom.constants import ORIGINAL_SENDER_KEY, PER_FIRE_THREAD_ROOT_KEY, SKIP_MENTIONS_KEY, SOURCE_KIND_KEY
 from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
+from mindroom.entity_resolution import entity_identity_registry
 from mindroom.failure_text import failure_text
 from mindroom.hooks.context import HookBindings, ScheduleFiredContext
 from mindroom.hooks.execution import emit
@@ -24,14 +20,16 @@ from mindroom.hooks.state import (
     build_hook_room_state_events_querier,
     build_hook_room_state_putter,
     build_hook_room_state_querier,
+    build_hook_room_state_snapshot_querier,
 )
 from mindroom.hooks.types import EVENT_SCHEDULE_FIRED
 from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.matrix import client_delivery
-from mindroom.matrix.mentions import format_message_with_mentions
+from mindroom.matrix.mentions import format_message_with_mentions, resolve_mentioned_user_ids_from_text
 from mindroom.matrix.message_builder import build_message_content, silent_wake_extra_content, wake_event_type
 from mindroom.matrix.provenance import FrozenContent
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
+from mindroom.matrix_content_keys import SCHEDULED_HISTORY_LIMIT_KEY, SCHEDULED_MODEL_KEY, SCHEDULED_TASK_ID_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.scheduling.recurring_schedule import (
     RecurringDeliveryHeldError,
@@ -68,6 +66,7 @@ class ScheduledWorkflowOutcome:
 
     status: Literal["delivered", "suppressed", "failed", "retry", "held"]
     failure_reason: str | None = None
+    event_id: str | None = field(default=None, compare=False)
 
 
 class _InvalidScheduledTriggerError(ValueError):
@@ -190,6 +189,7 @@ async def _prepare_scheduled_trigger(
             matrix_admin=matrix_admin,
             room_state_querier=build_hook_room_state_querier(client),
             room_state_events_querier=build_hook_room_state_events_querier(client),
+            room_state_snapshot_querier=build_hook_room_state_snapshot_querier(client),
             room_state_putter=build_hook_room_state_putter(client),
         )
         context = ScheduleFiredContext(
@@ -226,8 +226,10 @@ async def _prepare_scheduled_trigger(
     content[SOURCE_KIND_KEY] = SILENT_SCHEDULE_SOURCE_KIND if workflow.silent else SCHEDULED_SOURCE_KIND
     if workflow.silent:
         content.update(silent_wake_extra_content(task_id, workflow.description, target.resolved_thread_id))
-    elif workflow.new_thread:
-        content[PER_FIRE_THREAD_ROOT_KEY] = True
+    else:
+        content[SCHEDULED_TASK_ID_KEY] = task_id
+        if workflow.new_thread:
+            content[PER_FIRE_THREAD_ROOT_KEY] = True
     if workflow.history_limit is not None:
         content[SCHEDULED_HISTORY_LIMIT_KEY] = workflow.history_limit
     if workflow.model is not None:
@@ -238,6 +240,10 @@ async def _prepare_scheduled_trigger(
 def scheduled_trigger_message_type(silent: bool) -> str:
     """Return the Matrix event type a workflow's trigger is sent as."""
     return wake_event_type(silent=silent)
+
+
+def _workflow_digest(workflow: ScheduledWorkflow) -> str:
+    return hashlib.sha256(workflow.model_dump_json().encode()).hexdigest()
 
 
 async def _deliver_scheduled_trigger(
@@ -271,7 +277,7 @@ async def _deliver_scheduled_trigger(
     message_type = scheduled_trigger_message_type(workflow.silent)
     if occurrence is None:
         # A one-time task fires once per saved workflow: a replacement's repeat stays one event, an edit posts anew.
-        digest = hashlib.sha256(workflow.model_dump_json().encode()).hexdigest()[:16]
+        digest = _workflow_digest(workflow)[:16]
         delivered = await client_delivery.send_message_outcome(
             client,
             target.room_id,
@@ -302,7 +308,7 @@ async def _deliver_scheduled_trigger(
         new_thread=workflow.new_thread,
         event_id=delivered.event_id,
     )
-    return ScheduledWorkflowOutcome(status="delivered")
+    return ScheduledWorkflowOutcome(status="delivered", event_id=delivered.event_id)
 
 
 async def execute_scheduled_workflow(
@@ -327,6 +333,8 @@ async def execute_scheduled_workflow(
         return ScheduledWorkflowOutcome(status="failed", failure_reason="missing room_id")
 
     target = MessageTarget.for_scheduled_task(workflow)
+    started = now_ms()
+    content = None
 
     with bound_log_context(**target.log_context):
         try:
@@ -344,16 +352,18 @@ async def execute_scheduled_workflow(
                     target,
                     f"{EVENT_SCHEDULE_FIRED}:{occurrence.transaction_id if occurrence is not None else task_id}",
                 )
-                if content is None:
-                    return ScheduledWorkflowOutcome(status="suppressed", failure_reason="suppressed by hook")
-            outcome = await _deliver_scheduled_trigger(
-                client,
-                workflow,
-                target,
-                content,
-                occurrence,
-                owner_stopped,
-                task_id,
+            outcome = (
+                ScheduledWorkflowOutcome(status="suppressed", failure_reason="suppressed by hook")
+                if content is None
+                else await _deliver_scheduled_trigger(
+                    client,
+                    workflow,
+                    target,
+                    content,
+                    occurrence,
+                    owner_stopped,
+                    task_id,
+                )
             )
         except _InvalidScheduledTriggerError as error:
             outcome = ScheduledWorkflowOutcome(status="failed", failure_reason=str(error))
@@ -372,6 +382,22 @@ async def execute_scheduled_workflow(
                 status=outcome.status,
                 reason=outcome.failure_reason,
             )
+        elif activity_enabled(runtime_paths):
+            try:
+                _record_schedule(
+                    client,
+                    workflow,
+                    config,
+                    runtime_paths,
+                    task_id,
+                    occurrence,
+                    target,
+                    outcome,
+                    content,
+                    started,
+                )
+            except Exception:
+                logger.warning("scheduled_task_activity_record_failed")
         if outcome.status == "failed":
             assert outcome.failure_reason is not None
             await _notify_scheduled_workflow_failure(
@@ -382,3 +408,41 @@ async def execute_scheduled_workflow(
                 conversation_reader,
             )
         return outcome
+
+
+def _record_schedule(
+    client: nio.AsyncClient,
+    workflow: ScheduledWorkflow,
+    config: Config,
+    paths: RuntimePaths,
+    task_id: str,
+    occurrence: RecurringOccurrence | None,
+    target: MessageTarget,
+    outcome: ScheduledWorkflowOutcome,
+    content: dict[str, typing.Any] | None,
+    started: int,
+) -> None:
+    registry = entity_identity_registry(config, paths)
+    mentioned = (
+        content.get("m.mentions", {}).get("user_ids", ())
+        if content is not None
+        else resolve_mentioned_user_ids_from_text(workflow.message, config, paths)
+    )
+    names = {registry.current_entity_name_for_user_id(user_id, include_router=False) for user_id in mentioned} - {None}
+    if not names:
+        names.add(registry.current_entity_name_for_user_id(client.user_id))
+    run = occurrence.transaction_id if occurrence else _workflow_digest(workflow)
+    for name in names:
+        if name is not None:
+            record_activity(
+                config,
+                paths,
+                ActivityContext(name, workflow.created_by, target.room_id, target.resolved_thread_id, outcome.event_id),
+                "schedule",
+                (target.room_id, task_id, run, name),
+                "completed" if outcome.status == "delivered" else "failed",
+                "Scheduled task delivery",
+                timestamp_ms=started,
+                duration_ms=max(0, now_ms() - started),
+                raw_status=outcome.status,
+            )

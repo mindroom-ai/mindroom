@@ -27,7 +27,7 @@ import uuid
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, suppress
-from dataclasses import dataclass, field, replace
+from dataclasses import MISSING, asdict, dataclass, field, fields, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
@@ -42,6 +42,7 @@ from mindroom.dispatch_source import (
     ScheduledHistoryBudget,
 )
 from mindroom.event_journal import (
+    approval_calls,
     journal,
     outbox,
     reads,
@@ -53,7 +54,7 @@ from mindroom.event_journal import (
 )
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, CallKey, approval_arguments_digest
 from mindroom.event_journal.approval_cards import ApprovalCardReservation, ApprovalDecisionMetadata
-from mindroom.event_journal.approval_continuations import ApprovalContinuation, ApprovalFailure
+from mindroom.event_journal.approval_continuations import ApprovalContinuation, ApprovalFailure, ApprovalMemoryTurn
 from mindroom.event_journal.approval_signals import ApprovalSignals, EndedApproval, PausedReply
 from mindroom.event_journal.history_recovery import HistoryRecoveryOutcome
 from mindroom.event_journal.identity import (
@@ -79,7 +80,7 @@ from mindroom.event_journal.models import (
     SemanticConsumer,
 )
 from mindroom.event_journal.offloading import ThreadOffload, settled
-from mindroom.event_journal.projection import ProjectedEvent, replacement_target
+from mindroom.event_journal.projection import ProjectedEvent
 from mindroom.event_journal.reads import _CONVERSATION_CURSOR_CLAUSE, _ROOM_CURSOR_CLAUSE, _ROOM_UNTIL_CLAUSE
 from mindroom.event_journal.replies import ApprovalEnded
 from mindroom.event_journal.schema import (
@@ -90,7 +91,10 @@ from mindroom.event_journal.schema import (
 )
 from mindroom.event_journal.sqlite_backend import SqliteBackend
 from mindroom.event_journal.store import EventJournalStore
-from mindroom.interactive_models import InteractivePrompt, InteractiveSelection
+from mindroom.history.types import HistoryScope
+from mindroom.interactive_models import InteractivePrompt, InteractiveSelection, interactive_prompt_content
+from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
+from mindroom.matrix.polls import PollAnswer, PollStart, build_poll_start_content
 from mindroom.reply_lifecycle import ApprovalFailureKind, ReplyState
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.response_sources import ResponseSources
@@ -132,7 +136,7 @@ if TYPE_CHECKING:
 
     from mindroom.event_journal.backend import Backend, Operation, Transaction
     from mindroom.event_journal.history_recovery import RoomHistoryRecovery
-    from mindroom.event_journal.models import ConversationPage, MatrixDelivery, RefreshRequest
+    from mindroom.event_journal.models import ConversationPage, RefreshRequest
     from mindroom.event_journal.postgres_backend import PostgresBackend
     from mindroom.event_journal.store import PrincipalStore
     from mindroom.event_journal.write_queue import WriteOutcome
@@ -145,16 +149,6 @@ CARD_SENDER = "code@shared"
 OTHER_ROOM = "!other:example.org"
 ALICE = "@alice:example.org"
 BOB = "@bob:example.org"
-# The device an approval card is sent from. Recorded on the row before the send
-# because a Matrix transaction ID only deduplicates against the device that used it.
-DEVICE = "SENDINGDEVICE"
-
-
-# How long a claimer that is already inside its transaction waits for a second
-# claimer to reach its own first statement. Generous next to the sub-millisecond
-# round trip it covers, and only ever paid when the second claimer is blocked --
-# which is the fix working.
-_CONTENDED_CLAIM_WAIT_SECONDS = 0.5
 
 # How long an await that must not finish yet is given to finish anyway before
 # the test concludes it cannot. Paid in full only when the backend is correct,
@@ -432,6 +426,12 @@ class _PausingTransaction:
         self._pause(sql)
         return rows
 
+    def fetchset(self, sql: str, params: Sequence[object] = ()) -> frozenset[tuple[object, ...]]:
+        """Run one query, then pause."""
+        rows = self._inner.fetchset(sql, params)
+        self._pause(sql)
+        return rows
+
     def signal(self, value: object) -> None:
         """Record a signal on the real transaction."""
         self._inner.signal(value)
@@ -546,6 +546,10 @@ class _HydrationWriteTransaction:
         """Run one query without changing the write profile."""
         return self._inner.fetchall(sql, params)
 
+    def fetchset(self, sql: str, params: Sequence[object] = ()) -> frozenset[tuple[object, ...]]:
+        """Run one query without changing the write profile."""
+        return self._inner.fetchset(sql, params)
+
     def signal(self, value: object) -> None:
         """Record a signal on the real transaction."""
         self._inner.signal(value)
@@ -629,7 +633,6 @@ def message(
         sender=sender,
         origin_server_ts=ts,
         content=body,
-        replaces_event_id=replacement_target(body),
         redacts_event_id=redacts,
     )
     return inbound, projected
@@ -1178,6 +1181,18 @@ class TestEditReduction:
 
 class TestRedaction:
     """Deleted content stops being readable in the transaction that admits it."""
+
+    async def test_batch_redaction_lookup_matches_room_and_event_across_principals(
+        self,
+        journal_store: EventJournalStore,
+        alice: PrincipalStore,
+    ) -> None:
+        """The SQLite and PostgreSQL readers both return only matching room/event pairs."""
+        await admit(alice, "$redaction", redacts="$original", kind=EventKind.REDACTION)
+        other = journal_store.principal("other")
+        await admit(other, "$other-redaction", room_id=OTHER_ROOM, redacts="$second", kind=EventKind.REDACTION)
+        refs = [(ROOM, "$original"), (OTHER_ROOM, "$second"), (ROOM, "$second"), (OTHER_ROOM, "$original")]
+        assert await journal_store.redacted_event_ids(refs) == set(refs[:2])
 
     @pytest.mark.parametrize("source_first", [True, False], ids=["source-first", "redaction-first"])
     async def test_tombstoned_pending_turn_source_is_terminal(
@@ -2125,7 +2140,7 @@ class TestAdmittedThreadId:
         ["$target\x00suffix", "$target\ud800", "$" + "a" * 5_000],
         ids=["nul", "surrogate", "overlong"],
     )
-    @pytest.mark.parametrize("field_name", ["thread_id", "replaces_event_id", "redacts_event_id"])
+    @pytest.mark.parametrize("field_name", ["thread_id", "redacts_event_id"])
     async def test_direct_batch_admission_rejects_unstorable_targets(self, target: str, field_name: str) -> None:
         """A caller cannot bypass relation extraction by supplying an invalid admission view."""
         event, projected = message("$event", thread_id=target if field_name == "thread_id" else None)
@@ -2669,6 +2684,36 @@ class TestLaterMessage:
 
         assert not await self._later(alice, "$asked")
 
+    @pytest.mark.parametrize("event_type", POLL_START_EVENT_TYPES)
+    @pytest.mark.parametrize("whole_room", [False, True])
+    async def test_passive_polls_do_not_make_a_turn_stale(
+        self,
+        alice: PrincipalStore,
+        event_type: str,
+        whole_room: bool,
+    ) -> None:
+        """The latest-turn guard for edit regeneration and reruns ignores visible poll starts."""
+        thread_id = None if whole_room else "$root"
+        await admit(alice, "$root", ts=1_000)
+        await admit(alice, "$asked", ts=2_000, thread_id=thread_id)
+        await admit(alice, "$answer", ts=3_000, thread_id=thread_id, sender=BOB)
+        poll = PollStart("Lunch?", (PollAnswer("a", "Pizza"), PollAnswer("b", "Soup")), event_type=event_type)
+        inbound, projected = message(
+            "$poll",
+            ts=4_000,
+            thread_id="$root",
+            event_class=EventClass.CONTEXT_ONLY,
+            content=build_poll_start_content(poll),
+        )
+        await alice.admit(inbound, replace(projected, event_type=event_type))
+        history = await alice.read_conversation(room_id=ROOM, thread_id="$root", limit=1)
+        assert history.messages[-1].logical_event_id == "$poll"
+
+        assert not await self._later(alice, "$asked", thread_id=thread_id, whole_room=whole_room)
+
+        await admit(alice, "$next", ts=5_000, thread_id="$root")
+        assert await self._later(alice, "$asked", thread_id=thread_id, whole_room=whole_room)
+
     async def test_a_thread_root_counts_the_replies_in_its_thread(self, alice: PrincipalStore) -> None:
         """A root is stored in the room conversation, but its turn continues in its thread."""
         await admit(alice, "$root", ts=1_000)
@@ -2690,10 +2735,10 @@ class TestProjectedInteractivePrompts:
     """The Matrix-visible revision is the sole active-prompt authority."""
 
     @pytest.mark.parametrize(
-        ("prompt_event_id", "prompt_ts", "reaction_event_id", "reaction_ts"),
+        ("prompt_event_id", "prompt_ts", "reaction_event_id", "reaction_ts", "key", "value"),
         [
-            ("$target", 2_000, "$reaction", 1_000),
-            ("$z-target", 2_000, "$a-reaction", 2_000),
+            ("$target", 2_000, "$reaction", 1_000, "📄", "pdf"),
+            ("$z-target", 2_000, "$a-reaction", 2_000, "📊", "xlsx"),
         ],
     )
     async def test_reaction_snapshots_the_current_prompt_without_comparing_origin_clocks(
@@ -2703,16 +2748,31 @@ class TestProjectedInteractivePrompts:
         prompt_ts: int,
         reaction_event_id: str,
         reaction_ts: int,
+        key: str,
+        value: str,
     ) -> None:
         """Admission order is local truth; unrelated Matrix origin clocks are not causal order."""
         await admit(alice, "$turn", sender=BOB, thread_id="$thread", ts=500)
+        prompt = InteractivePrompt(
+            creator_agent="agent",
+            question_text="Choose?",
+            options={"📄": "pdf", "📊": "xlsx"},
+            option_labels={"📄": "PDF", "📊": "Spreadsheet"},
+            source_event_id="$turn",
+            recommended_key="📊",
+        )
         await admit(
             alice,
             prompt_event_id,
             sender="alice",
             thread_id="$thread",
             ts=prompt_ts,
-            content=interactive_prompt("Choose?", "yes", source_event_id="$turn"),
+            content={**text(prompt.question_text), **interactive_prompt_content(prompt)},
+        )
+        assert await alice.interactive_prompt_is_current(
+            room_id=ROOM,
+            question_event_id=prompt_event_id,
+            expected=prompt,
         )
 
         await admit(
@@ -2720,14 +2780,14 @@ class TestProjectedInteractivePrompts:
             reaction_event_id,
             sender=BOB,
             kind=EventKind.REACTION,
-            content=reaction_content(prompt_event_id, "1"),
+            content=reaction_content(prompt_event_id, key),
             thread_id="$thread",
             ts=reaction_ts,
         )
 
         selection = await alice.claim_interactive_reaction(source_event_id=reaction_event_id)
         assert selection is not None
-        assert (selection.question_text, selection.selected_value) == ("Choose?", "yes")
+        assert (selection.question_text, selection.selected_value) == ("Choose?", value)
 
     async def test_reenqueueing_an_attempted_delivery_keeps_its_frozen_row(self, alice: PrincipalStore) -> None:
         """A retry of a delivery already offered to Matrix resolves to the row its first attempt froze."""
@@ -4981,7 +5041,7 @@ class TestMembershipEpoch:
         )
 
         assert not await alice.conversation_is_complete(room_id=ROOM, thread_id=None)
-        assert await alice.conversation_hydration_was_truncated(room_id=ROOM, thread_id=None)
+        assert (await alice.read_conversation(room_id=ROOM, thread_id=None, limit=1)).hydration_truncated
 
     async def test_rejoining_drops_answers_the_previous_membership_never_sent(
         self,
@@ -6076,65 +6136,6 @@ class TestOutbox:
         assert answered.completed
         assert answered.response_event_id == "$first", "the losing caller rewrote the answer beside the row"
 
-    async def test_only_one_of_two_concurrent_claims_may_see_an_unattempted_row(
-        self,
-        journal_database: Callable[[], EventJournalStore],
-    ) -> None:
-        """Being told a row is unattempted is permission to send without asking.
-
-        Delivery reads ``attempted`` off what the claim reports and treats a
-        blank row as proof the homeserver has never seen this transaction ID, so
-        it sends straight away instead of reading the room first. Tell two
-        callers that and both send; if they are logged in as different devices
-        the shared transaction ID deduplicates neither, and one message gets two
-        visible answers.
-
-        Reading the row and then marking it allowed exactly that. Against one
-        PostgreSQL database both claims came back unattempted, every time.
-        SQLite never showed it, because ``BEGIN IMMEDIATE`` holds a write lock
-        across the whole transaction there -- which is why this runs on both.
-        The guarantee has to come from the statement, not from one backend
-        happening to serialize.
-
-        The claimer that gets inside first waits for the other to reach its own
-        first statement, which under a correct claim never happens: the other is
-        blocked on the winner's row lock. So the wait is bounded and expiring is
-        the fix working. A machine slow enough to expire it early could only make
-        this test pass when it should have failed, never the reverse, because a
-        claim that reports ownership from its own write has one winner at every
-        interleaving.
-        """
-        principal = "agent@alice"
-        first = journal_database()
-        second = journal_database()
-        await first.principal(principal).enqueue_matrix_delivery(
-            delivery_id="turn-1",
-            stage=DeliveryStage.FINAL,
-            room_id=ROOM,
-            thread_id=None,
-            payload=text("answer"),
-        )
-        reached_first_statement = threading.Event()
-
-        def contend(store: EventJournalStore, hook: Callable[[], object]) -> Awaitable[MatrixDelivery | None]:
-            paused = EventJournalStore(
-                backend=_PausingBackend(store.backend, hook),
-                approval_signals=store.approval_signals,
-            )
-            return paused.principal(principal).claim_matrix_delivery(delivery_id="turn-1", stage=DeliveryStage.FINAL)
-
-        claims = await asyncio.gather(
-            contend(first, lambda: reached_first_statement.wait(_CONTENDED_CLAIM_WAIT_SECONDS)),
-            contend(second, reached_first_statement.set),
-        )
-
-        assert all(claimed is not None for claimed in claims)
-        unattempted = [claimed for claimed in claims if claimed is not None and not claimed.attempted]
-        assert len(unattempted) == 1, (
-            f"{len(unattempted)} of two concurrent claims were told the row was unattempted, "
-            "and every one of them would have sent without reading the room first"
-        )
-
     async def test_two_connections_that_both_find_the_row_unbound_produce_one_winner(
         self,
         rival_stores: RivalStores,
@@ -6278,10 +6279,7 @@ class TestOutbox:
         assert claimed.payload["body"] == "final preview"
         assert claimed.result == {"body": "final full result"}
 
-    async def test_claiming_freezes_the_payload_and_rejects_a_late_preflight_failure(
-        self,
-        alice: PrincipalStore,
-    ) -> None:
+    async def test_claiming_freezes_the_payload(self, alice: PrincipalStore) -> None:
         """Claiming freezes the payload and its live delivery state.
 
         The case this closes: Matrix accepted the old text, and the regenerated
@@ -6302,7 +6300,6 @@ class TestOutbox:
             room_id=ROOM,
             thread_id=None,
             payload=text("regenerated"),
-            permanent_failure_reason="regenerated payload cannot fit",
         )
 
         stored = await alice.load_matrix_delivery(delivery_id="turn-1", stage=DeliveryStage.FINAL)
@@ -6337,14 +6334,7 @@ class TestOutbox:
         assert stored.result == {"body": "sent full result"}
 
     async def test_reclaiming_sends_the_identical_delivery(self, alice: PrincipalStore) -> None:
-        """Everything that goes on the wire is frozen; the claim state is not.
-
-        The payload and the transaction ID are the reason claiming exists, and
-        a second claim must reproduce them exactly. The attempt and the device
-        are the opposite: they describe who took the row and from where, so the
-        second claim reports the first one's work rather than repeating the
-        blank state it started from.
-        """
+        """The payload and the transaction ID are the reason claiming exists, so a second claim reproduces them exactly."""
         await alice.enqueue_matrix_delivery(
             delivery_id="turn-1",
             stage=DeliveryStage.FINAL,
@@ -6355,24 +6345,16 @@ class TestOutbox:
         first = await alice.claim_matrix_delivery(
             delivery_id="turn-1",
             stage=DeliveryStage.FINAL,
-            sending_device_id="DEVICE1",
         )
         second = await alice.claim_matrix_delivery(
             delivery_id="turn-1",
             stage=DeliveryStage.FINAL,
-            sending_device_id="DEVICE2",
         )
         assert first is not None
         assert second is not None
 
-        assert replace(first, attempted=True) == second
-        assert first.payload == second.payload
-        assert first.transaction_id == second.transaction_id
-
-        assert not first.attempted
-        assert first.sending_device_id == "DEVICE1"
-        assert second.attempted
-        assert second.sending_device_id == "DEVICE1"
+        assert first == second
+        assert first.attempted
 
     async def test_unacknowledged_matrix_deliveries_are_replayable(self, alice: PrincipalStore) -> None:
         """Unacknowledged deliveries are replayable."""
@@ -6420,11 +6402,11 @@ class TestOutbox:
         assert await alice.unacknowledged_matrix_deliveries() == ()
         assert await alice.claim_matrix_delivery(delivery_id="turn-1", stage=DeliveryStage.FINAL) is None
 
-    async def test_preflight_failure_atomically_hands_sources_to_terminal_state(
+    async def test_refusing_an_unattempted_final_answer_keeps_its_sources_settled(
         self,
         alice: PrincipalStore,
     ) -> None:
-        """A locally impossible payload and its source ownership commit together."""
+        """A final answer refused before any attempt stays refused, and its turn is not replayed."""
         await admit(alice, "$turn")
 
         enqueued = await alice.enqueue_final_answer(
@@ -6433,12 +6415,18 @@ class TestOutbox:
             thread_id=None,
             payload=text("unrepresentable"),
             turn_key=None,
-            permanent_failure_reason="matrix event exceeds the hard size limit",
+        )
+        assert enqueued is not None
+        assert enqueued.settled_event_ids == ("$turn",)
+        assert not await alice.is_pending("$turn")
+
+        await alice.record_permanent_matrix_delivery_failure(
+            delivery_id="$turn",
+            stage=DeliveryStage.FINAL,
+            reason="matrix event exceeds the hard size limit",
         )
 
         stored = await alice.load_matrix_delivery(delivery_id="$turn", stage=DeliveryStage.FINAL)
-        assert enqueued is not None
-        assert enqueued.settled_event_ids == ("$turn",)
         assert stored is not None
         assert stored.permanent_failure_reason == "matrix event exceeds the hard size limit"
         assert not stored.attempted
@@ -6554,6 +6542,153 @@ _RUN_DELIVERY = _RUN_SOURCES.delivery_id
 class TestApprovalContinuations:
     """A paused run remains owned by its original journal sources."""
 
+    async def test_every_continuation_fact_round_trips_with_the_previous_wire_format(
+        self,
+        alice: PrincipalStore,
+    ) -> None:
+        """Cover every fact and pin the preceding writer's context_json, including nested records."""
+        await self.admit_sources(alice)
+        base = self.continuation()
+        original = replace(
+            base,
+            generation=2,
+            entity_kind="team",
+            show_tool_calls=False,
+            origin=replace(base.origin, _human_authored=True, restrictions=TurnRestrictions(no_tools=True)),
+            runtime_model_name="large",
+            budget_fallback_from="small",
+            routing_metadata={"route": ["large"]},
+            team_member_names=("helper",),
+            team_member_model_names=(("helper", "large"),),
+            team_mode="coordinate",
+            attachment_ids=("att_input",),
+            runtime_attachment_ids=("att_output",),
+            memory_exposures=(("plugin:notes", "token"),),
+            memory_destination="plugin:notes",
+            mentioned_agents=("helper",),
+            hook_source="message",
+            message_received_depth=1,
+            dispatch_policy_source_kind="message",
+            correlation_id="correlation",
+            reply_to_event_id="$original",
+            history_scope=HistoryScope(kind="team", scope_id="agent"),
+            scheduled_history_budget=ScheduledHistoryBudget(limit=3, source_event_id="$source-2"),
+            silent_schedule={"name": "morning"},
+            participation_turn=True,
+            memory_prompt="remember this",
+            memory_thread_history=(ApprovalMemoryTurn(sender="Alice", body="Draft."),),
+            thread_summary_message_count_hint=4,
+            cli_call={"arguments": {"items": ["notes"]}},
+            continuation_count=2,
+        )
+        paused = await paused_for_approval(alice, original)
+        assert paused is not None
+        assert paused.span_id is not None
+        # Seed an already decided generation alongside the generation that just paused.
+        earlier = (replace(base.calls[0], tool_call_id="earlier"),)
+        await alice._backend.write(
+            lambda transaction: approval_calls.insert_reply_generation(
+                transaction,
+                alice.principal_id,
+                approval_id=original.approval_id,
+                generation=1,
+                calls=earlier,
+            ),
+        )
+        claimed = await claim_continuation(alice, original.approval_id, runtime_generation="runtime-live")
+        assert claimed is not None
+        assert claimed.claim_span_id is not None
+        expected = replace(
+            original,
+            earlier_calls=earlier,
+            state="claimed",
+            runtime_generation="runtime-live",
+            span_id=paused.span_id,
+            claim_span_id=claimed.claim_span_id,
+        )
+        assert asdict(claimed) == asdict(expected)
+        failure = ApprovalFailure(ApprovalFailureKind.ERROR, "The model ended.")
+        assert (
+            await alice.approvals.request_approval_failure(
+                claimed.approval_id,
+                failure,
+                expected_state="claimed",
+                expected_generation=2,
+                expected_runtime_generation="runtime-live",
+            )
+            is not None
+        )
+        loaded = await alice.approvals.approval_continuation(claimed.approval_id)
+        assert loaded is not None
+        assert asdict(loaded) == asdict(replace(expected, state="failing", failure=failure, runtime_generation=None))
+        for fact in fields(ApprovalContinuation):
+            default = fact.default_factory() if fact.default_factory is not MISSING else fact.default
+            value = failure if fact.name == "failure" else getattr(expected, fact.name)
+            assert value is not None, fact.name
+            assert value != default, fact.name
+
+        assert await self.stored_context(alice) == {
+            "attachment_ids": ["att_input"],
+            "budget_fallback_from": "small",
+            "cli_call": {"arguments": {"items": ["notes"]}},
+            "continuation_count": 2,
+            "correlation_id": "correlation",
+            "dispatch_policy_source_kind": "message",
+            "entity_kind": "team",
+            "execution_identity": {
+                "channel": "matrix",
+                "agent_name": "agent",
+                "requester_id": ALICE,
+                "room_id": ROOM,
+                "thread_id": "$thread",
+                "resolved_thread_id": "$thread",
+                "session_id": "session-1",
+                "tenant_id": None,
+                "account_id": None,
+                "transport_agent_name": None,
+            },
+            "history_scope": {"kind": "team", "scope_id": "agent"},
+            "hook_source": "message",
+            "memory_destination": "plugin:notes",
+            "memory_exposures": [["plugin:notes", "token"]],
+            "memory_prompt": "remember this",
+            "memory_thread_history": [{"sender": "Alice", "body": "Draft."}],
+            "mentioned_agents": ["helper"],
+            "message_received_depth": 1,
+            "origin": {
+                "transport_sender_id": ALICE,
+                "requester_id": ALICE,
+                "sender_entity_name": None,
+                "requester_entity_name": None,
+                "sender_kind": "user",
+                "requester_kind": "user",
+                "intent": "user_message",
+                "source_kind": "message",
+                "trust": "external",
+                "acts_for_requester": False,
+                "automation_origin": None,
+                "silent": False,
+                "restrictions": {"denied": [], "no_tools": True},
+                "direct_human_authored": True,
+            },
+            "participation_turn": True,
+            "reply_to_event_id": "$original",
+            "request_body": "run it",
+            "requester_id": ALICE,
+            "routing_metadata": {"route": ["large"]},
+            "run_id": "run-1",
+            "runtime_attachment_ids": ["att_output"],
+            "runtime_model_name": "large",
+            "scheduled_history_budget": {"limit": 3, "source_event_id": "$source-2"},
+            "session_id": "session-1",
+            "silent_schedule": {"name": "morning"},
+            "team_member_names": ["helper"],
+            "team_member_model_names": [["helper", "large"]],
+            "team_mode": "coordinate",
+            "thread_summary_message_count_hint": 4,
+            "turn_id": "turn-paused",
+        }
+
     @pytest.mark.parametrize("next_count", [None, 3])
     async def test_continuation_count_survives_reopen_and_advance(
         self,
@@ -6591,6 +6726,54 @@ class TestApprovalContinuations:
         saved = await journal_database().principal("agent@alice").approvals.approval_continuation("approval-1")
         assert saved is not None
         assert saved.continuation_count == advanced.continuation_count
+
+    async def test_memory_exposures_survive_reopen_and_chained_pause(
+        self,
+        journal_database: Callable[[], EventJournalStore],
+    ) -> None:
+        """Each pause replaces the complete prefix; an earlier span can never rewrite the next pause."""
+        alice = journal_database().principal("agent@alice")
+        await self.admit_sources(alice)
+        recall = ("plugin:notes", "recall")
+        read = ("plugin:notes", "read")
+        await paused_for_approval(alice, replace(self.continuation(), memory_exposures=(recall,)))
+        assert (await self.stored_context(alice))["memory_exposures"] == [["plugin:notes", "recall"]]
+        reopened = journal_database().principal("agent@alice")
+        claimed = await claim_continuation(reopened, "approval-1", runtime_generation="runtime-a")
+        assert claimed is not None
+        assert claimed.memory_exposures == (recall,)
+        checkpoint = reopened.approvals.checkpoint_memory_exposures
+        assert not await checkpoint(replace(claimed, claim_span_id="other"), (read,), "plugin:notes")
+        assert not await checkpoint(replace(claimed, generation=claimed.generation + 1), (read,), "plugin:notes")
+        bob = journal_database().principal("agent@bob")
+        assert not await bob.approvals.checkpoint_memory_exposures(claimed, (read,), "plugin:notes")
+        advanced = await advance_continuation(
+            reopened,
+            "approval-1",
+            claimant_generation=claimed.generation,
+            run_id="run-next",
+            session_id=claimed.session_id,
+            calls=claimed.calls,
+            memory_exposures=(recall, read, read),
+        )
+        assert advanced is not None
+        assert not await checkpoint(claimed, (read,), "plugin:notes")
+        saved = await journal_database().principal("agent@alice").approvals.approval_continuation("approval-1")
+        assert saved is not None
+        assert saved.memory_exposures == (recall, read, read)
+
+    async def test_legacy_continuation_has_no_memory_exposures(self, alice: PrincipalStore) -> None:
+        """No references are inferred from a legacy row's prompt or tool calls."""
+        await self.admit_sources(alice)
+        await paused_for_approval(alice, self.continuation())
+        context = await self.stored_context(alice)
+        context.pop("memory_exposures", None)
+        context.pop("memory_destination", None)
+        await self.store_context(alice, context)
+        loaded = await alice.approvals.approval_continuation("approval-1")
+        assert loaded is not None
+        assert loaded.memory_exposures == ()
+        assert loaded.memory_destination is None
 
     async def test_runtime_attachment_ids_survive_reopen_and_chained_pause(
         self,
@@ -6635,6 +6818,17 @@ class TestApprovalContinuations:
         assert loaded is not None
         assert loaded.attachment_ids == ("att_input",)
         assert loaded.runtime_attachment_ids == ()
+
+    async def test_legacy_delegation_bindings_are_ignored(self, alice: PrincipalStore) -> None:
+        """Old approval context keys must not change how ordinary continuations load."""
+        await self.admit_sources(alice)
+        await paused_for_approval(alice, self.continuation())
+        expected = await alice.approvals.approval_continuation("approval-1")
+        assert expected is not None
+        context = await self.stored_context(alice)
+        context["delegation_storage_bindings"] = {"helper": {"route": ["local"]}}
+        await self.store_context(alice, context)
+        assert await alice.approvals.approval_continuation("approval-1") == expected
 
     @staticmethod
     async def stored_context(store: PrincipalStore) -> dict[str, Any]:
@@ -6758,11 +6952,6 @@ class TestApprovalContinuations:
             )
             is not None
         )
-        await store.record_matrix_delivery_device(
-            delivery_id="approval-card-1",
-            stage=DeliveryStage.INITIAL,
-            device_id=DEVICE,
-        )
 
     async def test_background_call_uses_shared_card_dispatch_and_retirement(
         self,
@@ -6797,11 +6986,6 @@ class TestApprovalContinuations:
             delivery_id="background-card-1",
             stage=DeliveryStage.INITIAL,
         )
-        await router.record_matrix_delivery_device(
-            delivery_id="background-card-1",
-            stage=DeliveryStage.INITIAL,
-            device_id=DEVICE,
-        )
         await router.acknowledge_matrix_delivery(
             delivery_id="background-card-1",
             stage=DeliveryStage.INITIAL,
@@ -6828,11 +7012,6 @@ class TestApprovalContinuations:
         assert await router.claim_matrix_delivery(
             delivery_id="background-card-1",
             stage=DeliveryStage.FINAL,
-        )
-        await router.record_matrix_delivery_device(
-            delivery_id="background-card-1",
-            stage=DeliveryStage.FINAL,
-            device_id=DEVICE,
         )
         await router.acknowledge_matrix_delivery(
             delivery_id="background-card-1",
@@ -6971,6 +7150,25 @@ class TestApprovalContinuations:
         restored = await alice.approvals.approval_continuation("approval-1")
         assert restored is not None
         assert restored.origin == replace(continuation.origin, acts_for_requester=False)
+
+    async def test_continuation_preserves_human_authorship_without_inventing_it_for_old_pauses(
+        self,
+        alice: PrincipalStore,
+    ) -> None:
+        """Exact approval can resume a verified prompt, but attribution on its own is not authorship."""
+        await self.admit_sources(alice)
+        continuation = self.continuation()
+        continuation = replace(continuation, origin=replace(continuation.origin, _human_authored=True))
+        await paused_for_approval(alice, continuation)
+        assert await alice.approvals.approval_continuation("approval-1") == continuation
+
+        stored = await self.stored_context(alice)
+        assert stored["origin"].pop("direct_human_authored") is True
+        stored["origin"]["human_authored"] = True  # Older evidence did not bind the whole batch to one author.
+        await self.store_context(alice, stored)
+        restored = await alice.approvals.approval_continuation("approval-1")
+        assert restored is not None
+        assert not restored.origin._human_authored
 
     @pytest.mark.parametrize(
         ("intent", "automation_origin", "local_only"),
@@ -8171,7 +8369,7 @@ class TestApprovalContinuations:
         journal_store: EventJournalStore,
         alice: PrincipalStore,
     ) -> None:
-        """An old-device history miss cannot strand the call or authorize a duplicate card."""
+        """A card whose send has an unknown outcome cannot strand the call or lose its terminal edit."""
         router = journal_store.principal("router@shared")
         await self.admit_sources(alice)
         expired = replace(
@@ -8205,7 +8403,6 @@ class TestApprovalContinuations:
         assert await router.claim_matrix_delivery(
             delivery_id="approval-card-1",
             stage=DeliveryStage.INITIAL,
-            sending_device_id="OLDDEVICE",
         )
 
         recorded = await router.approvals.resolve_approval_call(
@@ -8227,13 +8424,11 @@ class TestApprovalContinuations:
         )
         assert initial is not None
         assert initial.attempted is True
-        assert initial.sending_device_id == "OLDDEVICE"
         assert initial.acknowledged_event_id is None
         assert (
             await router.claim_matrix_delivery(
                 delivery_id="approval-card-1",
                 stage=DeliveryStage.FINAL,
-                sending_device_id="NEWDEVICE",
             )
             is None
         )
@@ -8247,7 +8442,6 @@ class TestApprovalContinuations:
         terminal = await router.claim_matrix_delivery(
             delivery_id="approval-card-1",
             stage=DeliveryStage.FINAL,
-            sending_device_id="NEWDEVICE",
         )
         assert terminal is not None
         assert terminal.edits_event_id == "$approval"
@@ -9141,11 +9335,6 @@ class TestApprovalContinuations:
             delivery_id="approval-card-1",
             stage=DeliveryStage.INITIAL,
         )
-        await router.record_matrix_delivery_device(
-            delivery_id="approval-card-1",
-            stage=DeliveryStage.INITIAL,
-            device_id=DEVICE,
-        )
         await router.record_permanent_matrix_delivery_failure(
             delivery_id="approval-card-1",
             stage=DeliveryStage.INITIAL,
@@ -9408,7 +9597,6 @@ class TestOffloadedStatementsOutliveTheAwaitThatStartedThem:
         try:
             assert await backend.write(settings) == (-65536, 2, "wal", 1, 10_000)
             assert await backend.read(settings) == (-16384, 1, "wal", 1, 10_000)
-            assert await backend.recovery_read(settings) == (-16384, 1, "wal", 1, 10_000)
         finally:
             await backend.close()
 
@@ -9545,35 +9733,11 @@ class TestOffloadedStatementsOutliveTheAwaitThatStartedThem:
         assert not closed_early, "close() returned while a read was still executing on the connection"
         assert await reading == "read"
 
-    async def test_closing_the_store_waits_for_a_recovery_read_already_on_a_worker_thread(
-        self,
-        journal_store: EventJournalStore,
-    ) -> None:
-        """Close cannot release a connection still proving a shutdown handoff."""
-        running = threading.Event()
-        release = threading.Event()
-
-        def busy(transaction: Transaction) -> str:
-            _hold_the_connection(transaction, running, release)
-            return "recovery read"
-
-        reading = asyncio.create_task(journal_store.backend.recovery_read(busy))
-        await asyncio.to_thread(running.wait, SETTLE_TIMEOUT_SECONDS)
-        closing = asyncio.create_task(journal_store.close())
-        closed_early = await _finished_within_grace(closing)
-        release.set()
-        await closing
-
-        assert not closed_early, "close() returned while a recovery read still owned a connection"
-        assert await reading == "recovery read"
-
-    @pytest.mark.parametrize("method", ["read", "recovery_read"])
     async def test_reads_keep_one_snapshot_across_a_concurrent_commit(
         self,
         journal_store: EventJournalStore,
-        method: str,
     ) -> None:
-        """One handoff proof cannot combine source and outbox facts from different commits."""
+        """One read cannot combine facts from different commits."""
         await journal_store.backend.write(
             lambda transaction: transaction.execute(
                 _INSERT_MEMBERSHIP,
@@ -9595,13 +9759,15 @@ class TestOffloadedStatementsOutliveTheAwaitThatStartedThem:
             before = read_epoch(transaction)
             first_read.set()
             assert writer_committed.wait(SETTLE_TIMEOUT_SECONDS), "concurrent journal write did not commit"
+            assert transaction.fetchset(
+                "SELECT principal_id, membership_epoch FROM room_membership WHERE principal_id = ? AND room_id = ?",
+                ("agent@alice", ROOM),
+            ) == {("agent@alice", before)}
             return before, read_epoch(transaction)
 
-        backend = journal_store.backend
-        read = backend.read if method == "read" else backend.recovery_read
-        reading = asyncio.create_task(read(interleaved_snapshot))
+        reading = asyncio.create_task(journal_store.backend.read(interleaved_snapshot))
         try:
-            assert await asyncio.to_thread(first_read.wait, SETTLE_TIMEOUT_SECONDS), f"{method} did not start"
+            assert await asyncio.to_thread(first_read.wait, SETTLE_TIMEOUT_SECONDS), "the read did not start"
             await journal_store.backend.write(
                 lambda transaction: transaction.execute(
                     "UPDATE room_membership SET membership_epoch = ? WHERE principal_id = ? AND room_id = ?",
@@ -10070,13 +10236,11 @@ async def test_postgres_single_write_fails_if_callback_swallows_sql_error(postgr
         await backend.close()
 
 
-@pytest.mark.parametrize("recovery", [False, True], ids=["pooled", "recovery"])
 async def test_postgres_read_modes_are_in_every_begin(
     tmp_path: Path,
     postgres_journal_url: str,
-    recovery: bool,
 ) -> None:
-    """Both readers send the isolation and access modes in each BEGIN, not in a separate statement."""
+    """A pooled reader sends the isolation and access modes in each BEGIN, not in a separate statement."""
     from psycopg.conninfo import conninfo_to_dict, make_conninfo  # noqa: PLC0415 - optional postgres extra
     from psycopg.errors import ReadOnlySqlTransaction  # noqa: PLC0415
 
@@ -10092,14 +10256,12 @@ async def test_postgres_read_modes_are_in_every_begin(
     try:
         backend = store.backend
         assert isinstance(backend, PostgresBackend)
-        read = backend.recovery_read if recovery else backend.read
-        raw = backend._recovery_reader if recovery else backend._pool[0]
         path = tmp_path / "reader-wire"
-        with trace_protocol(raw, path):
+        with trace_protocol(backend._pool[0], path):
             # The pooled reader rotates; trace two transactions on the same connection.
-            for _ in range(2 if recovery else len(backend._pool) + 1):
+            for _ in range(len(backend._pool) + 1):
                 with pytest.raises(ReadOnlySqlTransaction):
-                    await read(lambda tx: tx.execute("CREATE TABLE forbidden (n INTEGER)"))
+                    await backend.read(lambda tx: tx.execute("CREATE TABLE forbidden (n INTEGER)"))
         wire = path.read_bytes()
         assert wire.count(b'"BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"') == 2
         assert b"SET TRANSACTION" not in wire
@@ -10408,6 +10570,40 @@ class TestHotQueriesAreIndexCovered:
 
         assert _SQLITE_BYTE_LENGTH_ONLY_COLUMN_READ in column_reads, column_reads
 
+    async def test_fingerprinting_does_not_build_named_rows_for_every_reply(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A fingerprint already needs all the triples; don't hold a second set of row wrappers too."""
+        named_rows = 0
+        row_factory = sqlite3.Row
+
+        def count_rows(cursor: sqlite3.Cursor, values: tuple[object, ...]) -> sqlite3.Row:
+            nonlocal named_rows
+            named_rows += 1
+            return row_factory(cursor, values)
+
+        monkeypatch.setattr(sqlite3, "Row", count_rows)
+        store = EventJournalStore.open_sqlite(tmp_path / "fingerprint.db")
+        try:
+            principal = store.principal("agent@alice")
+            replies = tuple(projection(f"$reply{i}", thread_id="$root") for i in range(50))
+            assert await principal.install_hydrated_conversation(
+                room_id=ROOM,
+                thread_id="$root",
+                events=(projection("$root"), *replies),
+                complete=True,
+                expected_membership_epoch=0,
+            )
+            named_rows = 0
+            result = await principal.thread_fingerprint(room_id=ROOM, thread_id="$root")
+            assert result is not None
+            assert result[1] == {("$root", "$root", None), *((r.event_id, r.event_id, None) for r in replies)}
+            assert named_rows <= 1  # Only the hydration marker.
+        finally:
+            await store.close()
+
     async def test_a_thread_fingerprint_seeks_the_thread_instead_of_walking_the_room(self, tmp_path: Path) -> None:
         """Each read of a thread's fingerprint is entered on the thread or the root's ID, never on the room alone.
 
@@ -10603,7 +10799,7 @@ async def test_every_postgres_journal_connection_detects_a_silent_drop(postgres_
         backend = store.backend
         assert isinstance(backend, PostgresBackend)
         assert backend._hold is not None
-        for connection in (backend._hold, backend._writer, backend._recovery_reader, *backend._pool):
+        for connection in (backend._hold, backend._writer, *backend._pool):
             parameters = connection.info.get_parameters()
             assert {key: parameters.get(key) for key in ("keepalives_idle", "tcp_user_timeout")} == {
                 "keepalives_idle": "30",
@@ -10621,16 +10817,7 @@ def _lose_the_readers(backend: PostgresBackend, principal: PrincipalStore) -> tu
     return [connection.info.backend_pid for connection in backend._pool], principal.is_pending("$before")
 
 
-def _lose_the_recovery_reader(
-    backend: PostgresBackend,
-    _principal: PrincipalStore,
-) -> tuple[list[int], Awaitable[object]]:
-    return [backend._recovery_reader.info.backend_pid], backend.recovery_read(
-        lambda transaction: transaction.fetchone("SELECT 1"),
-    )
-
-
-@pytest.mark.parametrize("lose", [_lose_the_writer, _lose_the_readers, _lose_the_recovery_reader])
+@pytest.mark.parametrize("lose", [_lose_the_writer, _lose_the_readers])
 async def test_a_postgres_journal_that_lost_a_connection_is_no_longer_usable(
     postgres_journal_url: str,
     lose: Callable[[PostgresBackend, PrincipalStore], tuple[list[int], Awaitable[object]]],

@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from mindroom.llm.provider import ReasoningDelta, TextDelta
+from mindroom.llm.provider import ReasoningDelta, ReasoningReset, TextDelta
 
 if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord
@@ -20,6 +20,8 @@ class ReportedCall:
     tool_args: dict[str, Any] | None
     result: str | None = None
     is_error: bool | None = None
+    # Presentation ended at a managed shell handoff, without observing an execution outcome.
+    background_job_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,7 +42,7 @@ class ToolStarted:
 
 @dataclass(frozen=True, slots=True)
 class ToolCompleted:
-    """A tool call finished. ``origin`` is set for a hidden CLI call."""
+    """A tool call finished or left foreground observation. ``origin`` is set for a hidden CLI call."""
 
     call: ReportedCall
     origin: ToolCallOrigin | None = None
@@ -64,7 +66,7 @@ class RunFinished:
     record: AnyRunRecord
 
 
-type RunEvent = TextDelta | ReasoningDelta | ToolStarted | ToolProgress | ToolCompleted | RunFinished
+type RunEvent = TextDelta | ReasoningDelta | ReasoningReset | ToolStarted | ToolProgress | ToolCompleted | RunFinished
 
 __all__ = [
     "ReportedCall",

@@ -273,7 +273,7 @@ def test_a_blank_exported_service_account_file_does_not_hide_the_env_file_path(
     assert oauth_provider_service_account_configured(google_oauth_provider("google_drive"), runtime_paths) is configured
 
 
-def test_reset_required_guidance_uses_authenticated_dashboard_for_shared_scope(tmp_path: Path) -> None:
+def test_reset_required_guidance_names_authorized_recovery_paths_for_shared_scope(tmp_path: Path) -> None:
     """Unreadable shared credentials must name a recovery path available outside agent tools."""
 
     async def unused_refresh(_credentials: Mapping[str, Any]) -> None:
@@ -284,7 +284,8 @@ def test_reset_required_guidance_uses_authenticated_dashboard_for_shared_scope(t
     exc = oauth_connection_required(context, reason=OAUTH_RESET_REQUIRED_REASON)
     payload = oauth_connection_required_payload(exc)
     assert payload["reset_required"] is True
-    assert "authenticated MindRoom dashboard" in payload["error"]
+    assert "manage the affected connection in the Connections portal, choose Reset connection there" in payload["error"]
+    assert "Tools tab of the authenticated MindRoom dashboard" in payload["error"]
     assert "reset_oauth_connection" not in payload["error"]
 
 

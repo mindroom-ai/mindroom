@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "AUTHENTICATED_USER_SCOPE_KEY",
+    "CLIENT_SESSION_TTL_SECONDS",
     "SESSION_PROTOCOL",
     "AuthenticatedMatrixUser",
     "ClientSession",
@@ -30,6 +31,7 @@ __all__ = [
     "allowed_client_origin",
     "authenticated_client_user_id",
     "client_session_store",
+    "client_sessions_health",
     "exchange_openid_token",
     "has_any_session_subprotocol",
     "offered_credential",
@@ -40,7 +42,7 @@ __all__ = [
     "router",
 ]
 
-_CLIENT_SESSION_TTL_SECONDS = 3600
+CLIENT_SESSION_TTL_SECONDS = 3600
 # About 13 MB when full; high enough that sign-ins evict only their own user's sessions in practice.
 _CLIENT_SESSION_CAPACITY = 10_000
 _CLIENT_SESSIONS_PER_USER = 8
@@ -61,6 +63,8 @@ class ClientSession:
     user_id: str
     expires_at: float
     revoked: asyncio.Event = field(default_factory=asyncio.Event, repr=False, compare=False)
+    # Some users of this store bind sessions to their client and deployment origins.
+    origins: tuple[str, str] | None = None
 
 
 class ClientSessionStore:
@@ -93,8 +97,8 @@ class ClientSessionStore:
             del self._tokens_by_user[session.user_id]
         session.revoked.set()
 
-    def create(self, user_id: str) -> ClientSession:
-        """Start a session for ``user_id`` that lasts :data:`_CLIENT_SESSION_TTL_SECONDS`."""
+    def create(self, user_id: str, *, origins: tuple[str, str] | None = None) -> ClientSession:
+        """Start a session for ``user_id`` that lasts :data:`CLIENT_SESSION_TTL_SECONDS`."""
         now = self.clock()
         while self._sessions and (oldest := next(iter(self._sessions.values()))).expires_at <= now:
             self.revoke(oldest.token)
@@ -102,7 +106,7 @@ class ClientSessionStore:
             self.revoke(self._tokens_by_user[user_id][0])
         while len(self._sessions) >= self.capacity:
             self.revoke(next(iter(self._sessions)))
-        session = ClientSession(secrets.token_urlsafe(32), user_id, now + _CLIENT_SESSION_TTL_SECONDS)
+        session = ClientSession(secrets.token_urlsafe(32), user_id, now + CLIENT_SESSION_TTL_SECONDS, origins=origins)
         self._sessions[session.token] = session
         self._tokens_by_user.setdefault(user_id, []).append(session.token)
         return session
@@ -134,8 +138,8 @@ def client_session_store(app: FastAPI) -> ClientSessionStore:
 
 def authenticated_client_user_id(request: Request) -> str:
     """Resolve the internal Olm identity, or require a live direct HTTP session."""
-    internal = request.scope.get(AUTHENTICATED_USER_SCOPE_KEY)
-    return internal.user_id if isinstance(internal, AuthenticatedMatrixUser) else presented_session(request).user_id
+    internal = AuthenticatedMatrixUser.from_scope(request.scope)
+    return internal.user_id if internal is not None else presented_session(request).user_id
 
 
 def presented_session(request: Request) -> ClientSession:
@@ -196,6 +200,12 @@ def allowed_client_origin(websocket: WebSocket) -> bool:
     """
     paths = config_lifecycle.require_api_state(websocket.app).snapshot.runtime_paths
     return websocket.headers.get("origin") in allowed_client_origins(paths, COMPUTER_ALLOWED_ORIGINS_ENV)
+
+
+@router.get("/health")
+async def client_sessions_health() -> dict[str, str]:
+    """Report direct HTTP reachability without checking Matrix or other runtime services."""
+    return {"status": "ok", "service": "mindroom"}
 
 
 @router.post("")

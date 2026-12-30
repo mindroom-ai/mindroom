@@ -5,50 +5,22 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
-from google.oauth2.credentials import Credentials as GoogleOAuthCredentials
 from googleapiclient.errors import HttpError
 
-from mindroom import constants
 from mindroom import tools as _mindroom_tools  # noqa: F401  # registers built-in tool metadata
 from mindroom.config.main import Config
 from mindroom.credentials.manager import CredentialsManager
 from mindroom.custom_tools.google_tasks import GoogleTasksTools
 from mindroom.oauth.google import google_oauth_provider
-from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_target
+from tests.google_test_support import FakeGoogleRequest, runtime_paths, valid_credentials, worker_target
 from tests.oauth_test_utils import publish_oauth_credentials
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-    from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
-
-
-def _valid_credentials() -> GoogleOAuthCredentials:
-    return GoogleOAuthCredentials(
-        token="valid-access-token",  # noqa: S106
-        refresh_token="valid-refresh-token",  # noqa: S106
-        token_uri="https://oauth2.googleapis.com/token",  # noqa: S106
-        client_id="client-id",
-        client_secret="client-secret",  # noqa: S106
-        scopes=("scope",),
-        expiry=datetime(2100, 1, 1, tzinfo=UTC),
-    )
-
-
-class _FakeTasksRequest:
-    def __init__(self, response: object, error: Exception | None = None) -> None:
-        self._response = response
-        self._error = error
-
-    def execute(self) -> object:
-        if self._error is not None:
-            raise self._error
-        return self._response
 
 
 class _FakeTaskListsResource:
@@ -56,7 +28,7 @@ class _FakeTaskListsResource:
         self.list_calls: list[dict[str, object]] = []
         self.next_page_token: str | None = None
 
-    def list(self, **kwargs: object) -> _FakeTasksRequest:
+    def list(self, **kwargs: object) -> FakeGoogleRequest:
         self.list_calls.append(kwargs)
         response: dict[str, object] = {
             "kind": "tasks#taskLists",
@@ -64,7 +36,7 @@ class _FakeTaskListsResource:
         }
         if self.next_page_token is not None:
             response["nextPageToken"] = self.next_page_token
-        return _FakeTasksRequest(response)
+        return FakeGoogleRequest(response)
 
 
 class _FakeTasksResource:
@@ -75,7 +47,7 @@ class _FakeTasksResource:
         self.delete_calls: list[dict[str, object]] = []
         self.next_page_token: str | None = None
 
-    def list(self, **kwargs: object) -> _FakeTasksRequest:
+    def list(self, **kwargs: object) -> FakeGoogleRequest:
         self.list_calls.append(kwargs)
         response: dict[str, object] = {
             "kind": "tasks#tasks",
@@ -83,23 +55,23 @@ class _FakeTasksResource:
         }
         if self.next_page_token is not None:
             response["nextPageToken"] = self.next_page_token
-        return _FakeTasksRequest(response)
+        return FakeGoogleRequest(response)
 
-    def insert(self, **kwargs: object) -> _FakeTasksRequest:
+    def insert(self, **kwargs: object) -> FakeGoogleRequest:
         self.insert_calls.append(kwargs)
         body = kwargs["body"]
         assert isinstance(body, dict)
-        return _FakeTasksRequest({"id": "created-task", **body})
+        return FakeGoogleRequest({"id": "created-task", **body})
 
-    def patch(self, **kwargs: object) -> _FakeTasksRequest:
+    def patch(self, **kwargs: object) -> FakeGoogleRequest:
         self.patch_calls.append(kwargs)
         body = kwargs["body"]
         assert isinstance(body, dict)
-        return _FakeTasksRequest({"id": kwargs["task"], **body})
+        return FakeGoogleRequest({"id": kwargs["task"], **body})
 
-    def delete(self, **kwargs: object) -> _FakeTasksRequest:
+    def delete(self, **kwargs: object) -> FakeGoogleRequest:
         self.delete_calls.append(kwargs)
-        return _FakeTasksRequest("")
+        return FakeGoogleRequest("")
 
 
 class _FakeTasksService:
@@ -114,35 +86,12 @@ class _FakeTasksService:
         return self.tasks_resource
 
 
-def _runtime_paths(tmp_path: Path, extra_env: dict[str, str] | None = None) -> constants.RuntimePaths:
-    return constants.resolve_runtime_paths(
-        storage_path=tmp_path / "mindroom_data",
-        process_env={
-            "MINDROOM_PUBLIC_URL": "https://mindroom.example.test",
-            **(extra_env or {}),
-        },
-    )
-
-
-def _worker_target() -> ResolvedWorkerTarget:
-    identity = ToolExecutionIdentity(
-        channel="matrix",
-        agent_name="general",
-        requester_id="@alice:example.org",
-        room_id="!room:example.org",
-        thread_id=None,
-        resolved_thread_id=None,
-        session_id=None,
-    )
-    return resolve_worker_target("user_agent", "general", execution_identity=identity)
-
-
 def _connected_tool(tmp_path: Path, **kwargs: object) -> tuple[GoogleTasksTools, _FakeTasksService]:
     tool = GoogleTasksTools(
-        runtime_paths=_runtime_paths(tmp_path),
+        runtime_paths=runtime_paths(tmp_path),
         credentials_manager=CredentialsManager(tmp_path / "credentials"),
         worker_target=None,
-        creds=_valid_credentials(),
+        creds=valid_credentials("scope"),
         **kwargs,
     )
     service = _FakeTasksService()
@@ -152,9 +101,9 @@ def _connected_tool(tmp_path: Path, **kwargs: object) -> tuple[GoogleTasksTools,
 
 def test_google_tasks_missing_credentials_returns_scoped_connect_instruction(tmp_path: Path) -> None:
     tool = GoogleTasksTools(
-        runtime_paths=_runtime_paths(tmp_path),
+        runtime_paths=runtime_paths(tmp_path),
         credentials_manager=CredentialsManager(tmp_path / "credentials"),
-        worker_target=_worker_target(),
+        worker_target=worker_target(),
     )
 
     result = json.loads(tool.google_tasks_read(action="list_tasks"))
@@ -175,7 +124,7 @@ def test_google_tasks_tokens_stay_separate_from_dashboard_settings(tmp_path: Pat
         worker_target=None,
     )
     tool = GoogleTasksTools(
-        runtime_paths=_runtime_paths(tmp_path),
+        runtime_paths=runtime_paths(tmp_path),
         credentials_manager=manager,
         worker_target=None,
     )
@@ -461,8 +410,8 @@ def test_google_tasks_provider_failures_preserve_status_without_provider_text(
 
     class Resource:
         @staticmethod
-        def _request(**_kwargs: object) -> _FakeTasksRequest:
-            return _FakeTasksRequest({}, error)
+        def _request(**_kwargs: object) -> FakeGoogleRequest:
+            return FakeGoogleRequest({}, error)
 
         list = insert = patch = delete = _request
 
@@ -540,7 +489,7 @@ def test_google_tasks_agent_config_accepts_inline_operation_flags() -> None:
 def test_google_tasks_service_account_env_uses_primary_runtime_auth(tmp_path: Path) -> None:
     service_account_path = tmp_path / "service-account.json"
     tool = GoogleTasksTools(
-        runtime_paths=_runtime_paths(
+        runtime_paths=runtime_paths(
             tmp_path,
             {"GOOGLE_SERVICE_ACCOUNT_FILE": str(service_account_path)},
         ),

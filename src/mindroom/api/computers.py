@@ -19,13 +19,12 @@ from mindroom.api import config_lifecycle
 from mindroom.api.app_state import app_state, ensure_app_state
 from mindroom.api.client_sessions import allowed_client_origin, offered_credential
 from mindroom.background_tasks import run_coroutine_until_complete
+from mindroom.config.worker_backend import WorkerBackendError, worker_backend_kind
 from mindroom.logging_config import get_logger
 from mindroom.matrix_openid import MatrixOpenIDError, MatrixOpenIDToken, verify_bound_matrix_openid
 from mindroom.runtime_env_policy import WORKER_COMPUTER_ENABLED_ENV
 from mindroom.worker_computer.client import computer_request, computer_stream
 from mindroom.worker_computer.sessions import ComputerError, ComputerSession, ComputerSessionStore, ComputerTarget
-from mindroom.workers.backend import WorkerBackendError
-from mindroom.workers.backend_kinds import worker_backend_kind
 from mindroom.workers.runtime import lease_configured_primary_worker_manager
 
 if TYPE_CHECKING:
@@ -384,6 +383,7 @@ async def stream(websocket: WebSocket, session_id: str) -> None:
         session.stream = stream_closed
         assert session.handle is not None
         assert session.generation is not None
+        # Closing the upstream stream releases its exact worker-side ownership.
         async with computer_stream(session.handle, session.session_id, session.generation) as upstream:
             await websocket.accept(subprotocol="binary", headers=[(b"cache-control", b"no-store")])
             accepted = True
@@ -420,12 +420,17 @@ async def stream(websocket: WebSocket, session_id: str) -> None:
     except Exception as error:
         logger.warning("Computer stream failed", error_type=type(error).__name__)
     finally:
-        stream_closed.set()
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        if session is not None and session.stream is stream_closed:
-            session.stream = None
-        # Closing the upstream stream releases its exact worker-side ownership.
-        with suppress(RuntimeError, OSError):
-            await websocket.close(code=1008)
+
+        async def cleanup() -> None:
+            stream_closed.set()
+            try:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+            finally:
+                if session is not None and session.stream is stream_closed:
+                    session.stream = None
+                with suppress(RuntimeError, OSError):
+                    await websocket.close(code=1008)
+
+        await run_coroutine_until_complete(cleanup())

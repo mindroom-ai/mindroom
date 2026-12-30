@@ -9,6 +9,7 @@ import pytest
 
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.main import Config
+from mindroom.config.resolution import memory_backend, team_memory_backend
 from mindroom.constants import resolve_runtime_paths
 from mindroom.memory._policy import caller_memory_backend, team_scope, team_scopes, team_user_id
 from mindroom.memory_scope_ids import agent_scope_user_id
@@ -182,3 +183,35 @@ def test_caller_memory_backend_of_an_agent_without_its_own_backend_is_the_global
 
     assert caller_memory_backend(config, "calculator") == "file"
     assert caller_memory_backend(config, ["general", "calculator"]) == "mem0"
+
+
+@pytest.mark.parametrize("other", ["file", "none", "mem0", "plugin:other"])
+def test_plugin_team_is_uniform_or_refused_with_member_assignments(other: str) -> None:
+    """A direct resolution after an in-place edit enforces the same rule as config construction."""
+    members = ["writer", "editor"]
+    config = Config(agents={name: AgentConfig(display_name=name) for name in members})
+    config.memory.backend = "plugin:notes-v2"
+    config.agents["editor"].memory_backend = "plugin:notes-v2"
+    assert memory_backend(config, "writer") == "plugin:notes-v2"
+    assert team_memory_backend(config, members) == "plugin:notes-v2"
+
+    config.agents["editor"].memory_backend = other
+    config.assert_team_agents_supported(members)  # Ad hoc collaboration still works.
+    assignments = f"writer=plugin:notes-v2.*editor={other}"
+    with pytest.raises(ValueError, match=assignments):
+        team_memory_backend(config, iter(members))
+    with pytest.raises(ValueError, match=f"research.*{assignments}"):
+        team_memory_backend(config, members, team_name="research")
+    with pytest.raises(ValueError, match=f"research.*{assignments}"):
+        Config.model_validate(
+            {**config.model_dump(), "teams": {"research": {"display_name": "R", "role": "Help", "agents": members}}},
+        )
+
+
+def test_builtin_team_choices_are_unchanged() -> None:
+    """All built-in mixtures retain the team Mem0 store."""
+    config = Config(
+        agents={name: AgentConfig(display_name=name, memory_backend=name) for name in ("file", "mem0", "none")},
+    )
+    for members in (("file", "none"), ("file", "mem0"), ("none", "mem0"), ("none", "mem0", "file")):
+        assert team_memory_backend(config, members) == "mem0"

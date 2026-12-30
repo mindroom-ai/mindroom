@@ -8,7 +8,7 @@ from contextlib import suppress
 from dataclasses import replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 from mindroom.runtime_env_policy import CONNECTIONS_ALLOWED_ORIGINS_ENV
 
@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
 __all__ = [
+    "BUNDLED_CONNECTIONS_ORIGIN",
     "allowed_client_origins",
     "configured_public_url",
     "connections_chat_origin",
@@ -39,6 +40,7 @@ _DEFAULT_PORTS = {"http": 80, "https": 443}
 _PRIVATE_NETWORKS = tuple(
     ipaddress.ip_network(network) for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")
 )
+BUNDLED_CONNECTIONS_ORIGIN = "capacitor://localhost"
 _HOSTED_CHAT_ORIGIN = "https://chat.mindroom.chat"
 _PUBLISHED_REPORTS_ACCESS_ENV = "MINDROOM_PUBLISHED_REPORTS_ACCESS"
 
@@ -137,15 +139,15 @@ def dashboard_origin(paths: RuntimePaths) -> str | None:
 
 
 def allowed_client_origins(paths: RuntimePaths, env_name: str) -> tuple[str, ...]:
-    """Read a JSON list of exact web and bundled iOS app origins from `env_name`; invalid configuration fails closed."""
+    """Read a JSON list of exact web and bundled app origins from `env_name`; invalid configuration fails closed."""
     try:
         origins = json.loads(paths.env_value(env_name, default="[]"))
         if not isinstance(origins, list) or not all(isinstance(origin, str) for origin in origins):
             return ()
-        # The bundled iOS app has a fixed custom-scheme origin. Accept only
+        # The bundled iOS and Electron apps share one fixed custom-scheme origin. Accept only
         # this literal, never arbitrary capacitor origins or opaque "null".
         return tuple(
-            origin if origin == "capacitor://localhost" else parse_browser_origin(origin) for origin in origins
+            origin if origin == BUNDLED_CONNECTIONS_ORIGIN else parse_browser_origin(origin) for origin in origins
         )
     except ValueError:
         return ()
@@ -167,28 +169,39 @@ def connections_client_origin_allowed(paths: RuntimePaths, client_origin: str, s
     return client_origin == _HOSTED_CHAT_ORIGIN or (is_local_origin(server_origin) and is_local_origin(client_origin))
 
 
-def connections_chat_origin(paths: RuntimePaths, signed_in_from: str | None = None) -> str | None:
-    """Return a web MindRoom Chat origin the operator lists for Connections, or `None` without one.
+def connections_chat_origin(
+    paths: RuntimePaths,
+    server_origin: str | None,
+    *,
+    signed_in_from: str | None = None,
+) -> str | None:
+    """Return the listed origin that signed this browser in, or the default web Chat destination.
 
-    That is `signed_in_from` while the list still names it, else the first listed one.
+    On a known non-loopback deployment, Android's WebView origin is not an automatic browser destination.
     """
     web_origins = [
         origin
         for origin in allowed_client_origins(paths, CONNECTIONS_ALLOWED_ORIGINS_ENV)
-        if origin != "capacitor://localhost"
+        if origin != BUNDLED_CONNECTIONS_ORIGIN
     ]
     if signed_in_from in web_origins:
         return signed_in_from
-    return web_origins[0] if web_origins else None
+    remote = server_origin is not None and not is_loopback_host(urlsplit(server_origin).hostname or "")
+    return next((origin for origin in web_origins if not (remote and origin == "https://localhost")), None)
 
 
-def connections_sign_in_page(paths: RuntimePaths) -> str | None:
-    """Return MindRoom Chat's Connections page on the first web origin the operator lists, or `None` without one.
-
-    That page signs the browser in to the portal, so the portal sends signed-out visitors there.
-    """
-    chat_origin = connections_chat_origin(paths)
-    return f"{chat_origin}/connections" if chat_origin else None
+def connections_sign_in_page(paths: RuntimePaths, request_base_url: str) -> str | None:
+    """Return the default web Chat sign-in page with a portal origin hint, or `None` without a destination."""
+    server_origin = deployment_origin(paths.env_value("MINDROOM_PUBLIC_URL"), request_base_url)
+    chat_origin = connections_chat_origin(paths, server_origin)
+    if chat_origin is None:
+        return None
+    # On a shared origin, the proxy sends /connections to the standalone portal, not to Chat.
+    page = "/manage-connections/" if server_origin == chat_origin else "/connections"
+    query = {"intent": "signin"}
+    if server_origin is not None:
+        query["server"] = server_origin
+    return f"{chat_origin}{page}?{urlencode(query)}"
 
 
 def connections_sign_in_enabled(paths: RuntimePaths) -> bool:

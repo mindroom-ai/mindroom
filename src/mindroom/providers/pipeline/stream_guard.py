@@ -12,11 +12,11 @@ SSE comments but decode named heartbeat frames (such as ``event: keepalive``), w
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.llm.errors import STREAM_DEGENERATE, STREAM_STALLED, ProviderUnavailable
-from mindroom.llm.provider import ReasoningDelta, StreamProgress, TextDelta, ToolCallReady
+from mindroom.llm.provider import AttemptDeadlineError, ReasoningDelta, StreamProgress, TextDelta, ToolCallReady
 from mindroom.logging_config import get_logger
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 
@@ -78,6 +78,7 @@ async def _next_event(
     *,
     idle_timeout_seconds: float | None,
     provider: str,
+    deadline_error: AttemptDeadlineError | None,
 ) -> StreamEvent | None:
     """Return the next event, raising once the provider stays silent past the idle limit."""
     if idle_timeout_seconds is None:
@@ -89,6 +90,8 @@ async def _next_event(
     except TimeoutError:
         if not deadline.expired():
             raise
+        if deadline_error is not None and deadline_error.error is not None:
+            raise deadline_error.error from None
         msg = f"Model stream stalled: no provider event for {idle_timeout_seconds:g}s"
         raise ProviderUnavailable(msg, provider=provider, status_code=504, code=STREAM_STALLED) from None
 
@@ -102,11 +105,19 @@ async def stream_guard_stream(
     """Raise before forwarding the delta that reveals a repeating output tail."""
     tails: dict[_Channel, _Tail] = {}
     timeout = idle_timeout_seconds if request.overrides.transient_retries == "pipeline" else None
+    deadline_error = AttemptDeadlineError() if timeout is not None else None
+    if deadline_error is not None:
+        request = replace(request, deadline_error=deadline_error)
     events = inner.stream(request)
     async with closing_async_stream(events):
         # Once an event arrives, its processing and any resulting stream close are outside the read deadline.
         while (
-            event := await _next_event(events, idle_timeout_seconds=timeout, provider=inner.identity.provider)
+            event := await _next_event(
+                events,
+                idle_timeout_seconds=timeout,
+                provider=inner.identity.provider,
+                deadline_error=deadline_error,
+            )
         ) is not None:
             channel: _Channel | None = None
             chunk = ""

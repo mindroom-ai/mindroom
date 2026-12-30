@@ -259,7 +259,7 @@ def test_config_validate_prints_configured_names_whole_on_one_line(
     model = "a:fire:model_name_long_enough_to_push_each_summary_line_past_eighty_columns"
     target = narrow_markup_dir / "config.yaml"
     config_text = (
-        f'models:\n  "{model}":\n    provider: anthropic\n    id: claude-sonnet-5-5\n'
+        f'models:\n  "{model}":\n    provider: anthropic\n    id: claude-sonnet-5-6\n'
         f'agents:\n  {agent}:\n    display_name: Assistant\n    model: "{model}"\n'
         f"teams:\n  {team}:\n    display_name: Team\n    role: Helps\n    agents: [{agent}]\n"
         f'    model: "{model}"\n'
@@ -609,10 +609,11 @@ class TestConfigInit:
         assert "models:" in content
         assert "access_model" not in content
         assert "authorization:" in content
-        assert "matrix_space:" in content
         assert "matrix_space:\n  enabled: true\n  name: MindRoom" in content
         assert OWNER_MATRIX_USER_ID_PLACEHOLDER in content
         config = yaml.safe_load(content)
+        assert config["matrix_space"]["include_personal_rooms"] is True
+        assert "personal_rooms" not in config
         assert config["administrators"] == [OWNER_MATRIX_USER_ID_PLACEHOLDER]
         assert config["room_defaults"]["invite_users"] == [OWNER_MATRIX_USER_ID_PLACEHOLDER]
         assert config["room_defaults"]["admins"] == [OWNER_MATRIX_USER_ID_PLACEHOLDER]
@@ -705,18 +706,24 @@ class TestConfigInit:
             {"name": "duckduckgo", "defer": True},
             {"name": "website", "defer": True},
             {"name": "browser", "defer": True},
+            {"name": "desktop", "defer": True},
             {"name": "matrix_room", "defer": True},
+            {"name": "matrix_voice_message", "defer": True},
+            {"name": "matrix_api", "defer": True},
             {"name": "thread_model", "defer": True},
             {"name": "thread_tags", "defer": True},
+            {"name": "thread_links", "defer": True},
             {"name": "thread_summary", "defer": True},
             {"name": "thread_resolution", "defer": True},
             {"name": "thread_snooze", "defer": True},
+            {"name": "personal_status", "defer": True},
             {"name": "compact_context", "defer": True},
             {"name": "triggers", "defer": True},
             {"name": "callback_manager", "defer": True},
             {"name": "chat_ui", "defer": True, "overrides": {"enable_show_canvas": True}},
             {"name": "usage_stats", "defer": True},
             {"name": "script", "defer": True},
+            {"name": "code_mode", "defer": True},
             {"name": "workflow", "defer": True},
             {"name": "report_publishing", "defer": True},
             {"name": "mcp_matrix_mcp", "defer": True},
@@ -734,6 +741,7 @@ class TestConfigInit:
             {"match": "manage_agent", "action": "require_approval"},
             {"match": "manage_team", "action": "require_approval"},
             {"match": "matrix_user_write", "action": "require_approval"},
+            {"match": "matrix_api_write", "action": "require_approval"},
             {"match": "publish_report", "action": "require_approval"},
         ]
         # Background tool jobs are on by default, so the starter leaves the setting out.
@@ -920,7 +928,8 @@ class TestConfigInit:
         assert "If `config_manager` returns a target-agent `connect_url`" in agents_template
         assert "Newly configured tools may not be available to the current agent or current run" in agents_template
         assert "`*_connection_status` or `*_list_tools`" in agents_template
-        assert "otherwise, use the dashboard as the manual fallback" in agents_template
+        assert "`reset_required: true`, relay the recovery instructions in its `error`" in agents_template
+        assert "For other `oauth_connection_required: true` results" in agents_template
         assert "loopback URL (`localhost`, `127.0.0.1`, or `::1`)" in agents_template
         assert "`https://mindroom.chat`" not in agents_template
         assert "knowledge_bases" not in config
@@ -1045,7 +1054,7 @@ class TestConfigInit:
         config = yaml.safe_load(target.read_text())
         assert "mindroom_user" not in config
         assert config["models"]["default"]["provider"] == "vertexai_claude"
-        assert config["models"]["default"]["id"] == "claude-sonnet-5-5"
+        assert config["models"]["default"]["id"] == "claude-sonnet-5-6"
 
         env_content = (tmp_path / ".env").read_text()
         assert "MATRIX_HOMESERVER=https://mindroom.chat" in env_content
@@ -2002,7 +2011,7 @@ class TestConfigInit:
         assert result.exit_code == 0
         config = yaml.safe_load(target.read_text())
         assert config["models"]["default"]["provider"] == "anthropic"
-        assert config["models"]["default"]["id"] == "claude-sonnet-5-5"
+        assert config["models"]["default"]["id"] == "claude-sonnet-5-6"
         assert config["models"]["default"]["context_window"] == 1_000_000
 
         env_content = (tmp_path / ".env").read_text()
@@ -2010,14 +2019,19 @@ class TestConfigInit:
         assert "# OPENAI_API_KEY=your-openai-key-here" in env_content
 
     def test_init_openrouter_preset_uses_openrouter_models(self, tmp_path: Path) -> None:
-        """Config init --provider openrouter uses OpenRouter with Claude model."""
+        """Config init --provider openrouter uses OpenRouter for chat and speech."""
         target = tmp_path / "config.yaml"
         result = runner.invoke(app, ["config", "init", "--path", str(target), "--provider", "openrouter"])
         assert result.exit_code == 0
         config = yaml.safe_load(target.read_text())
         assert config["models"]["default"]["provider"] == "openrouter"
-        assert config["models"]["default"]["id"] == "anthropic/claude-sonnet-5.5"
+        assert config["models"]["default"]["id"] == "anthropic/claude-sonnet-5.6"
         assert config["models"]["default"]["context_window"] == 1_000_000
+        assert {
+            "name": "matrix_voice_message",
+            "defer": True,
+            "overrides": {"model": "hexgrad/kokoro-82m", "voice": "af_heart"},
+        } in config["agents"]["mind"]["tools"]
 
     def test_init_azure_preset_uses_azure_openai_models(self, tmp_path: Path) -> None:
         """Config init --provider azure uses Azure OpenAI deployment defaults."""
@@ -2106,14 +2120,14 @@ class TestConfigInit:
         assert config["models"] == {
             "default": {
                 "provider": "claude_code",
-                "id": "claude-sonnet-5-5",
-                "display_name": "Claude Sonnet 5.5",
+                "id": "claude-sonnet-5-6",
+                "display_name": "Claude Sonnet 5.6",
                 "context_window": 200_000,
             },
             "opus": {
                 "provider": "claude_code",
-                "id": "claude-opus-5-5",
-                "display_name": "Claude Opus 5.5",
+                "id": "claude-opus-5-6",
+                "display_name": "Claude Opus 5.6",
                 "context_window": 200_000,
             },
             "haiku": {
@@ -2150,7 +2164,7 @@ class TestConfigInit:
             },
             "astra": {
                 "provider": "codex",
-                "id": "gpt-6.2-astra",
+                "id": "gpt-6.3-astra",
                 "display_name": "Astra",
                 "context_window": 258_000,
                 "extra_kwargs": {"reasoning_effort": "medium"},
@@ -2213,7 +2227,7 @@ class TestConfigInit:
 
         config = yaml.safe_load(target.read_text())
         assert config["models"]["default"]["provider"] == "anthropic"
-        assert config["models"]["default"]["id"] == "claude-sonnet-5-5"
+        assert config["models"]["default"]["id"] == "claude-sonnet-5-6"
         assert config["models"]["default"]["context_window"] == 1_000_000
         assert config["memory"]["embedder"]["provider"] == "sentence_transformers"
         assert config["memory"]["embedder"]["config"]["model"] == "sentence-transformers/all-MiniLM-L6-v2"
@@ -2230,7 +2244,7 @@ class TestConfigInit:
         assert result.exit_code == 0
         config = yaml.safe_load(target.read_text())
         assert config["models"]["default"]["provider"] == "vertexai_claude"
-        assert config["models"]["default"]["id"] == "claude-sonnet-5-5"
+        assert config["models"]["default"]["id"] == "claude-sonnet-5-6"
         assert config["models"]["default"]["context_window"] == 1_000_000
 
         env_content = (tmp_path / ".env").read_text()
@@ -2740,7 +2754,7 @@ class TestConfigValidate:
         [
             # Any provider spelling config load accepts gets its route's checks, under the route's name.
             (
-                {"default": ModelConfig(provider="VertexAI-Claude", id="claude-sonnet-5-5")},
+                {"default": ModelConfig(provider="VertexAI-Claude", id="claude-sonnet-5-6")},
                 [
                     ("vertexai_claude", "ANTHROPIC_VERTEX_PROJECT_ID", ("default",)),
                     ("vertexai_claude", "CLOUD_ML_REGION", ("default",)),
@@ -2799,7 +2813,7 @@ class TestConfigValidate:
                 {
                     "default": ModelConfig(
                         provider="VertexAI-Claude",
-                        id="claude-sonnet-5-5",
+                        id="claude-sonnet-5-6",
                         extra_kwargs={"project_id": "own-project", "region": "us-east5"},
                     ),
                 },
@@ -2834,17 +2848,17 @@ class TestConfigValidate:
                 {
                     "default": ModelConfig(
                         provider="VertexAI-Claude",
-                        id="claude-sonnet-5-5",
+                        id="claude-sonnet-5-6",
                         extra_kwargs={"project_id": "own-project", "region": "us-east5"},
                     ),
                     "client": ModelConfig(
                         provider="vertexai-claude",
-                        id="claude-sonnet-5-5",
+                        id="claude-sonnet-5-6",
                         extra_kwargs={"client_params": {"project_id": "own-project", "region": "us-east5"}},
                     ),
                     "regional": ModelConfig(
                         provider="vertexai_claude",
-                        id="claude-sonnet-5-5",
+                        id="claude-sonnet-5-6",
                         extra_kwargs={"region": "us-east5"},
                     ),
                 },
@@ -3250,7 +3264,9 @@ class TestRunFirstRunSetup:
         assert "API key" in result.output
         assert typed_key not in result.output
         assert config_path.is_file()
-        assert "provider: openai" in config_path.read_text(encoding="utf-8")
+        content = config_path.read_text(encoding="utf-8")
+        assert "provider: openai" in content
+        assert yaml.safe_load(content)["matrix_space"]["include_personal_rooms"] is True
         env_content = env_path.read_text(encoding="utf-8")
         assert f"OPENAI_API_KEY={typed_key}\n" in env_content
         assert "your-openai-key-here" not in env_content

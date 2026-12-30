@@ -38,7 +38,7 @@ With compaction enabled, MindRoom also checks every model request of a reply aga
 models:
   default:
     provider: anthropic
-    id: claude-sonnet-5-5
+    id: claude-sonnet-5-6
     context_window: 1000000  # 1M tokens
 
 defaults:
@@ -51,7 +51,8 @@ defaults:
 Every token limit, including `context_window` and the compaction thresholds, is counted as the model that receives the text counts tokens.
 OpenAI models with a known tokenizer, such as GPT-4o, count exactly on OpenAI's own endpoints, Codex, and OpenRouter, and on Azure when the deployment is named after the model.
 Other models use an estimate that is deliberately high, by up to about three quarters for Claude and two thirds for Gemini, so limits act early rather than late.
-Each request to the model, including the first one after an approval, is sized from the request size the provider reported for the latest answer it continues; without one, such as after a history limit dropped older messages, another model answered, or the agent's system prompt or tools changed (including on the first reply of each day, because the system prompt names the date), or right after native compaction condensed the history, it uses the estimate.
+Each request to the model, including the first one after an approval, is sized from the request size the provider reported for the latest answer it continues; without one, such as after a history limit dropped older messages, another model answered, or the agent's system prompt or tools changed, or right after native compaction condensed the history, it uses the estimate.
+A new date can change the system prompt in standard mode, but minimal-mode agents receive the date after the turn message.
 Either way, the size includes reasoning sent back to the model, such as earlier thinking.
 Estimates need the `o200k_base` vocabulary, and older OpenAI models such as GPT-4 on OpenAI's own routes need `cl100k_base`; each downloads on first use, so without network access set `TIKTOKEN_CACHE_DIR` to a directory that already holds them, or the log shows `o200k_base did not load` and estimates fall back to a quarter token per character, while the `MEMORY.md` preload, compaction input, and a compaction summary before it is saved count UTF-8 bytes, which preloads about a third as much and can refuse a summary that would fit.
 To fill that directory, run MindRoom once with network access and `TIKTOKEN_CACHE_DIR` set, then copy the directory; tiktoken names each cached file after its download URL, so a vocabulary file downloaded by hand is not found.
@@ -76,17 +77,21 @@ Set these fields under `defaults.compaction`, an agent's `compaction`, or a team
 | `replay_window_tokens` | int, >= 1 | `null` | Cap replayed history and compaction planning below the model's real `context_window` without lowering the provider request limit. The smaller of the two applies; when the model window is unknown, this value alone sets the replay window |
 | `reserve_tokens` | int, >= 0 | `16384` | Headroom kept free for the current prompt, tool definitions, and output; set it at least to the model's maximum output tokens, including any thinking budget |
 | `model` | string | `null` | Model config name used to write summaries; `null` uses the active model. Must define its own `context_window` |
-| `fallback_model` | string | `null` | Different model config retried once when the summary model refuses for safeguards; after success it writes the remaining summaries for that compaction. Must define its own `context_window` |
-| `timeout_seconds` | float, > 0 | `600` | Maximum seconds for each summary request; a shorter provider timeout still applies |
+| `timeout_seconds` | float, > 0 | `600` | Maximum seconds for each summary request; shorter provider timeouts and the 60-second idle ceiling still apply |
 
 An agent or team `compaction` block overrides `defaults.compaction` field by field, and setting a field to `null` clears the inherited value.
 Setting either threshold in an override replaces an inherited value of the other.
 A `compaction` block that sets any field enables compaction for that scope, even when `defaults.compaction` disables it, unless it sets `enabled` to `false` or `null`.
-A block that only clears `model` or `fallback_model` with `null` keeps the inherited enabled state.
+A block that only clears `model` with `null` keeps the inherited enabled state.
 Set `defaults.compaction: null` or `enabled: false` to turn compaction off everywhere that does not override it.
 
-`model` and `fallback_model` must name entries under `models:` that define `context_window`; otherwise config validation fails with `Compaction model references unknown models: ...` or `Explicit compaction model references require a model with context_window: ...`.
-A `fallback_model` that resolves to the same provider and model ID as the summary model is ignored.
+A dedicated `model` must name an entry under `models:` that defines `context_window`; otherwise config validation fails with `Compaction model references unknown models: ...` or `Explicit compaction model references require a model with context_window: ...`.
+After a failed or refused summary, compaction tries the summary model's `models.<name>.fallbacks` in order, skipping routes without a usable `context_window` or routes excluded by AI policy or budgets.
+With a dedicated summary model, MindRoom tries the active model as an implicit last resort only if it has enough context, is not already in the chain, and would not switch [named Codex connections](models.md#separate-work-and-personal-codex-sign-ins) or enter or leave one.
+If either model explicitly selects a [Claude Code profile](models.md#use-more-than-one-claude-subscription), this implicit fallback also requires both models to resolve to the same Claude Code executable and profile.
+To allow a foreground fallback across these boundaries, list the fallback model explicitly in the summary model's `fallbacks`.
+Each fallback sizes the XML history for its own window. A successful fallback handles the remaining chunks.
+A warm-cache fork stays on its original route; if it fails, any fallback uses a fresh XML summary request rather than the warm prompt.
 
 Text compaction needs more than 2,000 tokens of summary input after `reserve_tokens` and prompt overhead are subtracted from the summary model's `context_window`.
 With the default `reserve_tokens`, a summary model with a context window of roughly 10,000 tokens or less cannot compact; lower `reserve_tokens` to make it work.
@@ -109,22 +114,29 @@ Team members, workflow participants, and scheduled tasks with a `history_limit` 
 Subagents and replies resuming after a tool approval compact the conversation like any other reply but post no notice.
 
 With automatic compaction, a factual single-line meter appears at 50% and 80% of the compaction trigger, and a fold resets both thresholds.
-During multi-step turns, the meter can appear after three completed model answers since the start of the turn or the last notice.
+When automatic text compaction is available, the agent's system prompt explains when it can happen, including mid-turn, and tells the agent to continue the same work without ending its turn to let compaction happen.
+If the agent can use `compact_context` for its own context, the prompt also tells it that it can compact sooner.
+During multi-step turns, the meter can appear after three completed model answers or two minutes since the start of the turn or the last notice.
 It reports context usage, cache warmth, step and tool counts, active time, and known spend.
 With automatic compaction off, the meter appears only when a prior usage report can size the next request.
+On models with [long-context pricing](models.md#long-context-pricing), it can also show `near >100k (5x)` from 80% of a pricing threshold, or `tier >100k (5x)` after exceeding it.
+These are advisory estimates based on the primary model's sized request, not compaction triggers; as with compaction limits, the meter is skipped if its estimated tokens would cross the primary model's next pricing threshold.
 
 ### Compacted history and redaction
 
 Text compaction keeps every run in the conversation database and replays a merged summary in place of the older ones.
 On a cold turn or to avoid compaction, MindRoom may replay large earlier tool results as short notices instead of their full text.
 The original results remain in stored history, and a notice for saved output still names the file.
-Agents can retrieve pruned and compacted inline tool outputs with `read_tool_output(tool_call_id=...)`, or find them with `read_tool_output(query=...)`.
-Recall covers pruned outputs and text-compacted folds, not outputs hidden only by a provider-native checkpoint.
+Agents can find inline tool outputs with a literal `read_tool_output(query=...)` and page the original text using the returned tool-call and message IDs.
+Recall covers successful direct inline results already shown to the model in the current attempt, pruned outputs, and text-compacted folds, but not outputs hidden only by a provider-native checkpoint.
 Run-local compaction keeps recall available for the current run only; replies resuming after approval cannot recall compacted outputs from stored history.
 
 Compaction deletes no stored history; only Matrix redaction, regenerating an edited message, and conversation deletion remove runs.
 Redacting a message, including one the agent never answered, removes the first stored run that read, answered, or wrote it, and every later run, from an agent's or team's history before that agent or team next replies in the conversation (for a private agent, its next reply to that requester).
-Until then the text stays in local storage; a reply that continues after a tool approval, and a voice-call reply, do not remove it first.
+A reply that paused for a tool approval sees `[message deleted]` in place of the text of messages deleted while it waited.
+If it answers several messages together and one of them was deleted, it no longer sees the files sent with any of them.
+What the agent or team wrote, did, or summarized stays until its next ordinary reply, `/compact`, or an idle compaction cuts the history, even when the deleted message was one of its own replies, and so does the text of an edit when only the edit was deleted.
+A reply that keeps running while an approval waits, such as a minimal-mode agent's, keeps the text it has read, and voice-call replies do not remove redacted history first.
 Redacting a Matrix event that a compacted run consumed rolls compaction back to just before that run, removing that run and everything after it, instead of clearing the whole conversation.
 Editing a message whose reply compacted history during the reply rolls that compaction back too, so the regenerated reply never sees a summary of the reply it replaces.
 
@@ -166,6 +178,7 @@ By default (`idle_seconds: null`), MindRoom schedules idle compaction just befor
 If the conversation stays quiet, that is about 3 minutes 24 seconds for a standard Anthropic cache or 50 minutes for an extended cache.
 Routes with elastic or implicit cache lifetimes, such as Gemini, OpenAI, and Codex, are skipped unless you set `idle_seconds` explicitly, even with `prompt_cache_retention: "24h"` on OpenAI or Codex.
 Idle compaction skips cold or uncached conversations, resolved threads, scopes with authored replay limits, and requests that cannot fit the active model's input window.
+Idle compaction skips a scope if its explicit summary model does not match the active model under the [same connection rules](#agent-compaction-settings) for named Codex connections and explicitly selected Claude Code profiles.
 It has no cold-summary fallback.
 On eligible direct Anthropic and OpenAI or OpenRouter Responses routes, it attaches a native checkpoint after the last answer instead of replacing stored runs with a text summary.
 Idle compaction sends no standalone Matrix notice; a completed summary or checkpoint appears in the next visible reply's compaction seam.

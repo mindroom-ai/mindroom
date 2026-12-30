@@ -33,7 +33,6 @@ from mindroom.tool_system.worker_routing import (
     detached_execution_identity,
 )
 from mindroom.turn_restrictions import TurnRestrictions
-from mindroom.workers.placements import placement_for_session
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator, Mapping, Sequence
@@ -56,8 +55,11 @@ if TYPE_CHECKING:
     from mindroom.matrix.identity import MatrixID
     from mindroom.matrix.relation_lookup import RelationLookup
     from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
+    from mindroom.memory.contracts import MemoryExposure
     from mindroom.response_turn import PausedAttempt
     from mindroom.runtime_protocols import OrchestratorRuntime
+    from mindroom.tool_jobs.detached import DetachedJobTurn
+    from mindroom.tool_jobs.runtime import JobSpec, ToolJobRuntime
     from mindroom.tool_system.invocation import ToolCall
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
@@ -126,6 +128,17 @@ class HeadlessWorkflowHost:
     correlation_id: str
     execute: Callable[[DetachedToolRuntime, Mapping[str, Any], WorkflowLimits, WorkflowResume | None], Awaitable[str]]
     recover: Callable[[DetachedToolRuntime, WorkflowRunStore, Sequence[WorkflowRun]], Awaitable[list[WorkflowRun]]]
+    prepare_job: Callable[
+        [
+            DetachedToolRuntime,
+            Mapping[str, Any],
+            WorkflowLimits,
+            WorkflowResume | None,
+            str,
+            ToolJobRuntime,
+        ],
+        JobSpec,
+    ]
 
 
 @dataclass(frozen=True)
@@ -142,6 +155,7 @@ class DetachedRequesterContext:
     plugins: ConfigPlugins | None = None
     hooks: HookBindings | None = None
     workflow_host: HeadlessWorkflowHost | None = None
+    job_host: DetachedJobTurn | None = None
 
 
 @dataclass(frozen=True)
@@ -189,15 +203,24 @@ class ToolRuntimeContext:
     # Whether people see this turn's calls in its reply, which tool hooks read as ``shown``; only a reply that shows tool
     # calls in a turn that is not quiet sets it.
     tool_calls_shown: bool = False
+    # Whether an approval resumed this team reply, which then ends on the models it paused with. Its delegated children
+    # inherit the flag, but can still continue on another model.
+    _resumed_team_reply: bool = field(default=False, kw_only=True, repr=False, compare=False)
     # Quiet turns can send explicitly without a final reply; detached tool calls have no reply at all.
     _matrix_reply_available: bool = field(default=False, kw_only=True, repr=False, compare=False)
-    # The agent turn the calls run in, and in a delegated child's turn the turn that delegated it; None outside a turn.
+    # Reply turn identity, and in a delegated child the turn that delegated it. Voice dispatches need no reply turn ID.
     turn_id: str | None = None
     parent_turn_id: str | None = None
     _delegated_child: bool | None = field(default=None, kw_only=True, repr=False, compare=False)
+    # Background gateways keep the normal worker even when their durable owner belongs to a thread.
+    _background_worker: bool = field(default=False, kw_only=True, repr=False, compare=False)
     # Vetted fork parent ``(room_id, thread_id)`` scopes loaded into this turn's history.
     fork_parent_scopes: frozenset[tuple[str, str]] = frozenset()
     automation_origin: str | None = None
+    # Only reply contexts collect contributions; member and delegated views share the reply's list.
+    _memory_exposures: list[MemoryExposure] | None = field(default=None, kw_only=True, repr=False, compare=False)
+    # Delegated turns keep the root reply's ID alongside its shared exposure ledger.
+    _memory_exposure_turn_id: str | None = field(default=None, kw_only=True, repr=False, compare=False)
     # Threads resolved during this turn; underscore-prefixed so it stays out of the plugin API constructor signature
     # while remaining an init field so ``replace(...)`` views (e.g. ``tool_runtime_model_context``) share the same set.
     _resolved_thread_ids: set[str] = field(default_factory=set, kw_only=True, repr=False, compare=False)
@@ -366,17 +389,7 @@ class ToolRuntimeContext:
                 "Team and router dispatches have no single agent execution scope."
             )
             raise ValueError(msg)
-        # why-lazy: runtime resolution loads the config and credential modules, which slim tool authoring must not.
-        from mindroom.runtime_resolution import resolve_agent_execution  # noqa: PLC0415
-
-        target = resolve_agent_execution(
-            self.agent_name,
-            self.config,
-            self.runtime_paths,
-            execution_identity=self.execution_identity,
-        ).worker_target
-        # A subagent turn's own worker stays with the target, so a plugin that keeps it reaches that worker later.
-        return replace(target, placement=placement_for_session(self.session_id))
+        return _tool_worker_target(self)
 
     # Preserve the established ToolRuntimeContext API for plugins.
     resolve_worker_target = worker_target
@@ -448,14 +461,7 @@ class DetachedToolRuntime:
 
     def worker_target(self) -> ResolvedWorkerTarget:
         """Resolve the live tool routing target independently of a durable row."""
-        from mindroom.runtime_resolution import resolve_agent_execution  # noqa: PLC0415
-
-        return resolve_agent_execution(
-            self.agent_name,
-            self.config,
-            self.runtime_paths,
-            execution_identity=self.execution_identity,
-        ).worker_target
+        return _tool_worker_target(self)
 
 
 type ToolExecutionContext = ToolRuntimeContext | DetachedToolRuntime
@@ -479,6 +485,21 @@ def tool_execution_scope(context: ToolExecutionContext) -> AbstractContextManage
     if isinstance(context, DetachedToolRuntime):
         return detached_authority_scope(context.authority, context.execution_identity)
     return tool_runtime_context(context)
+
+
+def _tool_worker_target(context: ToolExecutionContext) -> ResolvedWorkerTarget:
+    # why-lazy: runtime resolution loads the config and credential modules, which slim tool authoring must not.
+    from mindroom.runtime_resolution import resolve_agent_execution  # noqa: PLC0415
+
+    execution = resolve_agent_execution(
+        context.agent_name,
+        context.config,
+        context.runtime_paths,
+        execution_identity=context.execution_identity,
+    )
+    if isinstance(context, ToolRuntimeContext) and context._background_worker:
+        return execution.worker_target
+    return execution.tool_worker_target(context.config, context.runtime_paths)
 
 
 def _agent_workspace_root(context: ToolExecutionContext, *, create: bool) -> Path:
@@ -595,7 +616,7 @@ class ToolRuntimeSupport:
         *,
         correlation_id: str | None = None,
     ) -> ToolRuntimeContext | None:
-        """Rebuild live context without inferring missing durable owner authority."""
+        """Rebuild context for a background operation without inferring missing durable owner authority."""
         if not identity.room_id or not identity.session_id or not identity.requester_id:
             msg = "Tool execution identity requires a room, session, and requester."
             raise ValueError(msg)
@@ -606,12 +627,13 @@ class ToolRuntimeSupport:
             reply_to_event_id=None,
             session_id=identity.session_id,
         )
-        return self.build_context(
+        context = self.build_context(
             target,
             user_id=identity.requester_id,
             agent_name=identity.agent_name,
             correlation_id=correlation_id,
         )
+        return replace(context, _background_worker=True) if context is not None else None
 
     def build_turn_context(
         self,
@@ -771,10 +793,10 @@ def require_tool_runtime_context() -> ToolRuntimeContext:
 
 
 def current_execution_identity() -> ToolExecutionIdentity | None:
-    """Return who the running tool call acts for: its conversation's identity, else the one its runner bound.
+    """Return the identity bound to the current turn or tool call, including in model-loop hooks.
 
-    A runner without a Matrix conversation, such as the OpenAI-compatible API, the MCP gateway, or a worker, binds
-    the identity with ``detached_tool_scope``.
+    A runner without a Matrix conversation can bind the identity with ``detached_tool_scope``. Return None if no
+    identity is bound.
     """
     context = get_tool_runtime_context()
     return context.execution_identity if context is not None else detached_execution_identity()
@@ -1060,7 +1082,18 @@ def tool_runtime_context(context: ToolRuntimeContext | None) -> Iterator[None]:
 @contextmanager
 def detached_tool_scope(identity: ToolExecutionIdentity | None) -> Iterator[None]:
     """Run as ``identity`` without inheriting a Matrix context or a custom-event emission scope."""
-    with tool_runtime_context(None), bind_detached_execution_identity(identity):
+    with _detached_tool_scope(identity, get_detached_requester_context()):
+        yield
+
+
+@contextmanager
+def _detached_tool_scope(
+    identity: ToolExecutionIdentity | None,
+    authority: DetachedRequesterContext | None,
+) -> Iterator[None]:
+    if authority is not None and authority.job_host is not None and identity != authority.job_host.session.lead:
+        authority = replace(authority, job_host=None)
+    with detached_requester_context(authority), tool_runtime_context(None), bind_detached_execution_identity(identity):
         # Batch hooks can run here before a new tool call replaces the enclosing call frame.
         token = _CUSTOM_EVENT_SCOPE.set(None)
         try:
@@ -1075,7 +1108,7 @@ def detached_authority_scope(
     execution_identity: ToolExecutionIdentity,
 ) -> Iterator[None]:
     """Rebind a detached requester's authority for its prepared tools without inheriting an enclosing room."""
-    with detached_requester_context(context), detached_tool_scope(execution_identity):
+    with _detached_tool_scope(execution_identity, context):
         yield
 
 

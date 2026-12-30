@@ -105,7 +105,7 @@ class TestCheckoutEndpoint:
             patch("backend.services.provisioner_service.account_pending_deletion", return_value=False),
         ):
             sb = Mock()
-            sb.table().select().eq().single().execute.return_value = Mock(data={"stripe_customer_id": "cus_test_123"})
+            sb.table().select().eq().limit(1).execute.return_value = Mock(data=[{"stripe_customer_id": "cus_test_123"}])
             mock.return_value = sb
             yield sb
         app.dependency_overrides.clear()
@@ -119,14 +119,15 @@ class TestCheckoutEndpoint:
             # Use mock key for tests
             stripe.api_key = "sk_test_mock"
 
+    @pytest.mark.usefixtures("reopen_hosted_purchases")
     def test_checkout_creates_session(self, client: TestClient) -> None:
         """Test that checkout endpoint creates a Stripe session."""
         # Mock the Stripe checkout session creation in the actual module
         with patch("backend.routes.stripe_routes.stripe") as mock_stripe:
             mock_stripe.api_key = "sk_test_mock"
-            mock_session = Mock()
-            mock_session.url = "https://checkout.stripe.com/test_session"
-            mock_stripe.checkout.Session.create.return_value = mock_session
+            mock_stripe.checkout.Session.retrieve.return_value = Mock(
+                status="open", url="https://checkout.stripe.com/test_session"
+            )
             # Mock other required methods
             mock_stripe.Customer.create.return_value = Mock(id="cus_test_123")
             mock_stripe.Subscription.list.return_value.auto_paging_iter.return_value = []
@@ -163,13 +164,14 @@ class TestCheckoutEndpoint:
             assert response.status_code == 400
             assert "No price found" in response.json()["detail"]
 
+    @pytest.mark.usefixtures("reopen_hosted_purchases")
     def test_checkout_pro_uses_flat_quantity(self, client: TestClient) -> None:
         """Test checkout for the flat-priced pro plan."""
         with patch("backend.routes.stripe_routes.stripe") as mock_stripe:
             mock_stripe.api_key = "sk_test_mock"
-            mock_session = Mock()
-            mock_session.url = "https://checkout.stripe.com/test_session"
-            mock_stripe.checkout.Session.create.return_value = mock_session
+            mock_stripe.checkout.Session.retrieve.return_value = Mock(
+                status="open", url="https://checkout.stripe.com/test_session"
+            )
             mock_stripe.Customer.create.return_value = Mock(id="cus_test_123")
             mock_stripe.Subscription.list.return_value.auto_paging_iter.return_value = []
 

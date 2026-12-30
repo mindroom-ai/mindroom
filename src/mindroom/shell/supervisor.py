@@ -75,6 +75,7 @@ class ShellSupervisorStartupError(RuntimeError):
 class _ShellDispatchContext:
     socket_path: str
     process_environ: Mapping[str, str] | None
+    named_execution: Literal["named", "read_only"] | None
 
 
 _SHELL_DISPATCH_CONTEXT: ContextVar[_ShellDispatchContext | None] = ContextVar("shell_dispatch_context", default=None)
@@ -86,9 +87,20 @@ def current_shell_dispatch_context() -> _ShellDispatchContext | None:
 
 
 @contextmanager
-def bind_shell_dispatch_context(*, socket_path: str, process_environ: Mapping[str, str] | None) -> Iterator[None]:
+def bind_shell_dispatch_context(
+    *,
+    socket_path: str,
+    process_environ: Mapping[str, str] | None,
+    named_execution: Literal["named", "read_only"] | None = None,
+) -> Iterator[None]:
     """Bind a request-local supervisor socket and process environment for direct shell dispatch."""
-    token = _SHELL_DISPATCH_CONTEXT.set(_ShellDispatchContext(socket_path=socket_path, process_environ=process_environ))
+    token = _SHELL_DISPATCH_CONTEXT.set(
+        _ShellDispatchContext(
+            socket_path=socket_path,
+            process_environ=process_environ,
+            named_execution=named_execution,
+        ),
+    )
     try:
         yield
     finally:

@@ -11,6 +11,7 @@ import uuid
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 from weakref import WeakValueDictionary
@@ -18,8 +19,10 @@ from weakref import WeakValueDictionary
 from mindroom.agent_cli_launchers import local_agent_cli_bin_dir
 from mindroom.ai_policy import agent_ai_policy_scope
 from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
+from mindroom.cancellation import current_task_is_process_shutdown
 from mindroom.config.resolution import agent_policy
 from mindroom.config.tool_aliases import TOOL_ALIASES
+from mindroom.config.worker_backend import WorkerBackendError, WorkerBackendKind, worker_backend_kind
 from mindroom.constants import subprocess_path_with_prepends
 from mindroom.failure_text import failure_text
 from mindroom.logging_config import get_logger
@@ -49,6 +52,7 @@ from mindroom.script_runs.reasons import (
     MAX_RUNTIME_EXCEEDED,
     OWNER_CANCELLATION,
     PROCESS_EXIT_OBSERVED,
+    RUNTIME_SHUTDOWN,
     SUPERVISOR_UNAVAILABLE,
 )
 from mindroom.script_runs.recovery import script_recovery_signature
@@ -79,8 +83,7 @@ from mindroom.tool_system.worker_routing import (
     durable_conversation_scope,
     serialize_tool_execution_identity,
 )
-from mindroom.workers.backend import RetiringWorkerBackend, WorkerBackendError
-from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
+from mindroom.workers.backend import RetiringWorkerBackend, WorkerBackendShuttingDownError
 from mindroom.workers.backends.static_runner import StaticSandboxRunnerBackend
 from mindroom.workers.models import ScriptResourceProfileName, ScriptResourceProfiles, WorkerHandle, WorkerSpec
 from mindroom.workers.runtime import current_worker_launch_config
@@ -258,6 +261,11 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+def _launch_cleanup_handed_off(run: ScriptRunRecord) -> bool:
+    """Only script-check launches are explicitly handed from the poller to script runtime shutdown."""
+    return run.run_kind == "script_check" and current_task_is_process_shutdown()
+
+
 @dataclass(slots=True)
 class ScriptRunManager:
     """Own durable script intent while existing supervisors own process signals."""
@@ -341,6 +349,14 @@ class ScriptRunManager:
             self._launches_in_progress -= 1
             if self._launches_in_progress == 0:
                 self._launches_drained.set()
+
+    async def create_in_process_run(self, run: ScriptRunRecord) -> ScriptRunRecord:
+        """Persist an in-process run under the same launch fence as process-backed runs."""
+        await self._admit_launch()
+        try:
+            return await run_blocking_until_complete(self.store.create_run, run)
+        finally:
+            await self._release_launch_admission()
 
     async def _resolve_launch_grants(
         self,
@@ -494,6 +510,8 @@ class ScriptRunManager:
                 max_concurrent_runs=effective_limits.max_concurrent_runs,
                 worker_spec=worker_spec,
             )
+        except WorkerBackendShuttingDownError as exc:
+            raise ScriptRuntimeNotReadyError(str(exc)) from exc
         except _REQUEST_FAILURES as exc:
             raise ScriptRunManagerError(str(exc)) from exc
         finally:
@@ -587,7 +605,14 @@ class ScriptRunManager:
             except _AmbiguousLaunchError as exc:
                 raise exc.cause from None
             except BaseException as exc:
-                await run_coroutine_until_complete(self._finalize_failed_launch(run, exc))
+                if _launch_cleanup_handed_off(run):
+                    # Keep the run nonterminal until bounded runtime reconciliation confirms exit and cleanup.
+                    with suppress(ScriptRunNotFoundError):
+                        await run_blocking_until_complete(
+                            partial(self.request_revocation, run.run_id, reason=RUNTIME_SHUTDOWN),
+                        )
+                else:
+                    await run_coroutine_until_complete(self._finalize_failed_launch(run, exc))
                 raise
 
     async def _finalize_failed_launch(self, run: ScriptRunRecord, failure: BaseException) -> None:
@@ -599,6 +624,9 @@ class ScriptRunManager:
             return
         error = _bounded_error(failure)
         if durable.cancel_requested_at is not None:
+            failure_state = _terminal_state_for(durable)
+        elif isinstance(failure, WorkerBackendShuttingDownError):
+            durable = await asyncio.to_thread(self.store.request_cancel, run.run_id, reason=RUNTIME_SHUTDOWN)
             failure_state = _terminal_state_for(durable)
         else:
             failure_state = (
@@ -833,11 +861,9 @@ class ScriptRunManager:
         if assigned.cancel_requested_at is not None:
             return await self._complete_cancel_before_spawn(assigned)
         workspace = _worker_workspace(context, worker)
-        await self._record_snapshot_locator(run, workspace)
-        await asyncio.to_thread(
-            _write_snapshot,
+        await self._snapshot_for_launch(
+            run,
             workspace,
-            run.run_id,
             source=source,
             token=token,
             fresh_attempt=fresh_attempt,
@@ -864,6 +890,8 @@ class ScriptRunManager:
                 config_snapshot=config_snapshot,
             )
         except BaseException as exc:
+            if _launch_cleanup_handed_off(run):
+                raise
             await self._preserve_ambiguous_launch(run.run_id)
             raise _AmbiguousLaunchError(exc) from exc
         return await self._settle_spawned_run(run)
@@ -881,14 +909,19 @@ class ScriptRunManager:
                 state=ScriptRunState.RUNNING,
             )
         except asyncio.CancelledError as exc:
+            if _launch_cleanup_handed_off(run):
+                raise
             with suppress(_AmbiguousLaunchError):
-                await run_coroutine_until_complete(self._resolve_ambiguous_launch_failure(run.run_id, exc))
+                await run_coroutine_until_complete(self._resolve_ambiguous_launch_failure(run, exc))
             # Like every ambiguous launch, the run stays retryable until its process exit is confirmed.
             raise _AmbiguousLaunchError(exc) from exc
         except BaseException as exc:
-            return await self._resolve_ambiguous_launch_failure(run.run_id, exc)
+            return await self._resolve_ambiguous_launch_failure(run, exc)
 
-    async def _resolve_ambiguous_launch_failure(self, run_id: str, failure: BaseException) -> ScriptRunRecord:
+    async def _resolve_ambiguous_launch_failure(self, run: ScriptRunRecord, failure: BaseException) -> ScriptRunRecord:
+        if _launch_cleanup_handed_off(run):
+            raise failure
+        run_id = run.run_id
         durable: ScriptRunRecord | None = None
         with suppress(Exception):
             durable = await asyncio.to_thread(self.store.get_run, run_id)
@@ -918,11 +951,9 @@ class ScriptRunManager:
         fresh_attempt: bool,
     ) -> ScriptRunRecord:
         workspace = await asyncio.to_thread(context.agent_workspace_root, create=True)
-        await self._record_snapshot_locator(run, workspace)
-        snapshot = await asyncio.to_thread(
-            _write_snapshot,
+        snapshot = await self._snapshot_for_launch(
+            run,
             workspace,
-            run.run_id,
             source=source,
             token=token,
             fresh_attempt=fresh_attempt,
@@ -953,9 +984,9 @@ class ScriptRunManager:
                 entry=run.entry,
             )
         except BaseException as exc:
-            return await self._resolve_ambiguous_launch_failure(run.run_id, exc)
+            return await self._resolve_ambiguous_launch_failure(run, exc)
         if refusal is not None:
-            return await self._resolve_ambiguous_launch_failure(run.run_id, ScriptRunManagerError(refusal))
+            return await self._resolve_ambiguous_launch_failure(run, ScriptRunManagerError(refusal))
         return await self._settle_spawned_run(run)
 
     async def _owned_run(self, context: ToolExecutionContext, run_id: str) -> ScriptRunRecord:
@@ -1232,9 +1263,21 @@ class ScriptRunManager:
             self._run_locks[run_id] = lock
         return lock
 
-    async def _record_snapshot_locator(self, run: ScriptRunRecord, workspace: Path) -> None:
+    async def _snapshot_for_launch(
+        self,
+        run: ScriptRunRecord,
+        workspace: Path,
+        *,
+        source: bytes,
+        token: str,
+        fresh_attempt: bool,
+    ) -> ScriptSnapshot:
+        """Record the cleanup locator and finish writing the snapshot before reconciliation can take ownership."""
         locator = _snapshot_locator(self.store.storage_root, workspace, run.run_id)
         await asyncio.to_thread(self.store.record_snapshot_locator, run.run_id, locator)
+        return await run_blocking_until_complete(
+            partial(_write_snapshot, workspace, run.run_id, source=source, token=token, fresh_attempt=fresh_attempt),
+        )
 
     async def _cleanup_owned_resources(self, run: ScriptRunRecord) -> None:
         if run.runtime == "monty":

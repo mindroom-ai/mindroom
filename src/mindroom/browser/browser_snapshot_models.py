@@ -148,6 +148,7 @@ class CapturedAXSnapshot:
     title: str
     elements: tuple[SnapshotElement, ...]
     frame_refs: dict[str, weakref.ref[Frame]]
+    iframes_missing: bool
 
 
 @dataclass(frozen=True, slots=True)

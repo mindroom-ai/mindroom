@@ -14,7 +14,7 @@ import asyncio
 import base64
 import json
 import re
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
@@ -88,6 +88,7 @@ if TYPE_CHECKING:
     from mindroom.agent_modes import AgentMode
     from mindroom.constants import RuntimePaths
     from mindroom.knowledge.read_protocol import SearchHit
+    from mindroom.llm.messages import Message
     from mindroom.llm.provider import (
         ModelProvider,
         ModelRequest,
@@ -110,7 +111,7 @@ _CURRENT_EVENT_ID = "$current:localhost"
 _CURRENT_TIMESTAMP_MS = 1_790_000_060_000
 _CORRELATION_ID = "correlation-1"
 _EARLIER_MESSAGE = "Our handbook moved to the new wiki last week."
-_ANTHROPIC = {"provider": "anthropic", "id": "claude-sonnet-5-5", "extra_kwargs": {"api_key": "test-key"}}
+_ANTHROPIC = {"provider": "anthropic", "id": "claude-sonnet-5-6", "extra_kwargs": {"api_key": "test-key"}}
 _OPENAI_CHAT = {
     "provider": "openai",
     "id": "gpt-6.1-sol",
@@ -119,7 +120,7 @@ _OPENAI_CHAT = {
 }
 _VERTEX_CLAUDE = {
     "provider": "vertexai_claude",
-    "id": "claude-sonnet-5-5",
+    "id": "claude-sonnet-5-6",
     "extra_kwargs": {"project_id": "test-project", "region": "us-east5"},
 }
 _CEREBRAS = {"provider": "cerebras", "id": "qwen-3.8-27b", "extra_kwargs": {"api_key": "test-key"}}
@@ -270,11 +271,27 @@ def _output_schema_dict(schema: type[BaseModel] | None) -> dict[str, Any] | None
     return {"json_schema": schema.model_json_schema(), "model": f"{schema.__module__}:{schema.__qualname__}"}
 
 
+def _stable_turn_message(message: Message) -> dict[str, Any]:
+    """Pin telemetry shape, not how fast the recorded child ran on this host."""
+    view = turn_message(message)
+    content = view.get("content")
+    if message.role == "tool" and isinstance(content, str) and content.startswith('{"result":'):
+        with suppress(ValueError):
+            payload = json.loads(content)
+            if isinstance(payload, dict) and {"result", "runtime", "receipt"} <= payload.keys():
+                runtime = payload["runtime"]
+                assert isinstance(runtime, dict)
+                assert type(runtime.get("elapsed_seconds")) in (float, int)
+                runtime["elapsed_seconds"] = 0.0
+                view["content"] = json.dumps(payload, ensure_ascii=False)
+    return view
+
+
 def call_dict(call: ModelCall) -> dict[str, Any]:
     """Return one recorded request as the prompt goldens record it."""
     return {
         "model": {"id": call.model_id, "provider": call.model_provider},
-        "messages": [turn_message(message) for message in call.messages],
+        "messages": [_stable_turn_message(message) for message in call.messages],
         "tools": [tool_definition(tool) for tool in call.tools],
         "tool_choice": call.tool_choice,
         "output_schema": _output_schema_dict(call.output_schema),
@@ -1095,7 +1112,7 @@ def _delegated_child_turn(root: Path) -> AgentTurn:
         "memory": {"backend": "none"},
         "models": {"default": _ANTHROPIC},
         "timezone": "UTC",
-        # The parent pauses on its delegations for the native driver, which runs with background tool jobs off.
+        # With background jobs off, the parent runs delegations inline.
         "background_tool_jobs": {"enabled": False},
     }
     config, runtime_paths = _bound_config(root, authored)

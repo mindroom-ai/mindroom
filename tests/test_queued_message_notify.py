@@ -37,7 +37,6 @@ from mindroom.config.main import Config
 from mindroom.config.mid_turn import MidTurnConfig
 from mindroom.config.models import ModelConfig
 from mindroom.config.participation import ParticipationConfig
-from mindroom.constants import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.conversation_resolver import MessageContext
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import (
@@ -75,6 +74,7 @@ from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.conversation_hydration import HYDRATED_PROMPT_WINDOW_MESSAGES
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.matrix_content_keys import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.media_inputs import MediaInputs
 from mindroom.message_target import MessageTarget, ResponseLifecycleKey
 from mindroom.mid_turn import MidTurnGate, MidTurnMode, QueuedMessage
@@ -1201,7 +1201,12 @@ async def test_generate_response_skips_signal_for_non_human_prompt_ingress(
 
 
 @pytest.mark.asyncio
-async def test_replay_of_a_message_a_restart_cut_short_is_not_a_newer_message(tmp_path: Path) -> None:
+@pytest.mark.parametrize("released", [False, True], ids=["lost-owner", "released-before-takeover"])
+async def test_replay_of_a_message_a_restart_cut_short_is_not_a_newer_message(
+    tmp_path: Path,
+    *,
+    released: bool,
+) -> None:
     """A restart replays the message whose reply it cut short; the turn that holds its thread meanwhile is not told."""
     bot = _bot(tmp_path)
     runner = unwrap_extracted_collaborator(bot._response_runner)
@@ -1240,10 +1245,16 @@ async def test_replay_of_a_message_a_restart_cut_short_is_not_a_newer_message(tm
         ),
     )
     assert claimed.transition.reply is not None
+    if released:
+        await principal.replies.decide(
+            reply_id="reply-1",
+            span_id="span-1",
+            decide=lambda reply, span: rl.release(reply, span, now_ns=11),
+        )
     await bot._take_over_replies()
     # A second takeover before replay reclaims the reply, as a retried start does, still knows it continues.
     await bot._take_over_replies()
-    assert lifecycle.continued_sources == frozenset({"$replayed"})
+    assert lifecycle.continued_replies == {"$replayed": target.lifecycle_key}
 
     lifecycle_lock = lifecycle._conversation_for(target).lock
     queued_signal = lifecycle._conversation_for(target)
@@ -1547,6 +1558,7 @@ async def test_refresh_model_history_after_lock_refreshes_empty_thread_history(t
         "!room:localhost",
         "$thread",
         requester_id="@user:localhost",
+        include_cross_room_forks=True,
     )
     assert request.thread_history == fresh_history
 
@@ -1567,9 +1579,7 @@ async def test_refresh_model_history_after_lock_does_not_reprove_room_target(
         "fetch_thread_history",
         new=AsyncMock(side_effect=AssertionError("room targets have no model thread history to refresh")),
     ):
-        request = await coordinator.locked.refresh_model_history(
-            _request(envelope, requires_model_history_refresh=True),
-        )
+        request = await coordinator.locked.refresh_model_history(_request(envelope))
 
     assert request.thread_id is None
     assert request.thread_history == []
@@ -3369,6 +3379,38 @@ async def _judge_a_completed_batch() -> None:
 
 
 @pytest.mark.asyncio
+async def test_only_waiting_sources_outside_the_active_batch_are_news() -> None:
+    """A duplicate stays reserved for later replies; a mixed route and an edit still signal now."""
+    lifecycle = ResponseLifecycleCoordinator()
+    requester = "@alice:localhost"
+    target = MessageTarget.resolve("!room:localhost", "$thread", "$last")
+    queue = lifecycle._conversation_for(target)
+    assert queue.add_waiting_human_message("$route", visible_event_ids=("$first", "$last"), is_route=True)
+
+    async def answering_batch() -> None:
+        assert not queue.has_pending_human_messages()
+        assert queue.pending_mid_turn_snapshot() == ()
+        assert queue.add_waiting_human_message("$mixed", visible_event_ids=("$first", "$new"), is_route=True)
+        # The edit displays a badge on $first but signals with its own event ID.
+        assert queue.add_waiting_human_message("$edit", visible_event_ids=("$first",))
+        assert [message.event_id for message in queue.interrupting_snapshot()] == ["$mixed", "$edit"]
+
+    await lifecycle.run_locked_response(
+        target=target,
+        response_envelope=_envelope(
+            source_event_id="$last",
+            target=target,
+            requester_id=requester,
+            sender_id=requester,
+        ),
+        pipeline_timing=None,
+        locked_operation=answering_batch,
+        source_event_ids=("$first", "$last"),
+    )
+    assert [message.event_id for message in queue.interrupting_snapshot()] == ["$route", "$mixed", "$edit"]
+
+
+@pytest.mark.asyncio
 async def test_explicit_steer_mark_survives_disarm_and_edit_but_auto_verdict_does_not() -> None:  # noqa: PLR0915
     """A requester's Steer keeps its bypass through disarm and edits; a judge's verdict covers only the text it read.
 
@@ -3733,9 +3775,9 @@ async def test_lock_acquisition_releases_turn_notices_before_binding_requester()
     pending_when_binding: list[tuple[str | None, int]] = []
     real_bind = conversation.bind_active_requester
 
-    def spy_bind(requester_id: str | None) -> None:
+    def spy_bind(requester_id: str | None, *, scheduled_steering: bool = False) -> None:
         pending_when_binding.append((requester_id, conversation.pending_human_messages))
-        real_bind(requester_id)
+        real_bind(requester_id, scheduled_steering=scheduled_steering)
 
     async def locked_op() -> str:
         assert conversation.active_requester_id == alice

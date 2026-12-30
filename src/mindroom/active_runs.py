@@ -19,7 +19,7 @@ from mindroom.matrix.state_failures import StateFailure, state_failure
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 
-__all__ = ["ActiveRunPublisher", "pause_current_active_run"]
+__all__ = ["ActiveRunPublisher", "pause_current_active_run", "without_active_run"]
 
 logger = get_logger(__name__)
 _VERSION = 1
@@ -49,6 +49,16 @@ class _ActiveRunLease:
 
 
 _CURRENT_LEASE: ContextVar[_ActiveRunLease | None] = ContextVar("mindroom_active_run_lease", default=None)
+
+
+@contextmanager
+def without_active_run() -> Iterator[None]:
+    """Keep background execution from pausing the reply whose lease it inherited."""
+    token = _CURRENT_LEASE.set(None)
+    try:
+        yield
+    finally:
+        _CURRENT_LEASE.reset(token)
 
 
 @contextmanager

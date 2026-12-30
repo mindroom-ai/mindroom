@@ -8,10 +8,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from mindroom.constants import MATRIX_SOURCE_EVENT_IDS_METADATA_KEY
 from mindroom.llm.runs import RunRequirement, ToolExecution
 from mindroom.response_sources import ResponseSources
 from mindroom.response_turn import PausedAttempt
+from mindroom.run_metadata_keys import MATRIX_SOURCE_EVENT_IDS_METADATA_KEY
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.response_runner_helpers import _bot, _plain_request, _target
 from tests.support.turn_deps import unwrap_extracted_collaborator

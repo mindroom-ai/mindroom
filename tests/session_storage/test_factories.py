@@ -1,10 +1,9 @@
-"""Opening a conversation database through the factories: the preflight, the link checks, the conversion, then the store."""
+"""Opening a conversation database through the factories: preflight, conversion, then the store."""
 
 from __future__ import annotations
 
 import sqlite3
 from contextlib import closing, contextmanager
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
@@ -33,6 +32,7 @@ from tests.support.sessions import create_agno_2_sessions_db, delete_runs, seed_
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from pathlib import Path
 
 
 _NAMES = TableNames("code")
@@ -229,24 +229,13 @@ def test_a_replacing_database_moves_over_a_prepared_one_without_taking_its_inode
     assert [run.run_id for run in loaded.runs] == ["run-1", "run-2", "run-3"]
 
 
-@pytest.mark.parametrize("planted", ["database link", "directory link", "file for the directory"])
-def test_a_link_or_file_swapped_in_after_a_prepared_open_is_refused(tmp_path: Path, planted: str) -> None:
-    """A link at a prepared database or its sessions directory, even to that same file, fails the next open as the first.
+def test_a_file_replacing_a_prepared_sessions_directory_is_refused(tmp_path: Path) -> None:
+    """The prepared cache does not hide that the sessions directory is gone."""
+    sessions = _open(tmp_path).path.parent
+    sessions.rename(tmp_path / "moved")
+    sessions.write_text("not a directory")
 
-    So does a file in the sessions directory's place.
-    """
-    database = _open(tmp_path).path
-    if planted == "database link":
-        database.rename(tmp_path / "moved.db")
-        database.symlink_to(tmp_path / "moved.db")
-    else:
-        database.parent.rename(tmp_path / "moved")
-        if planted == "directory link":
-            database.parent.symlink_to(tmp_path / "moved", target_is_directory=True)
-        else:
-            database.parent.write_text("not a directory")
-
-    with pytest.raises(ValueError, match="owned"):
+    with pytest.raises(FileExistsError):
         _open(tmp_path)
 
 
@@ -278,108 +267,24 @@ def test_a_private_agents_store_is_the_requesters_own(tmp_path: Path) -> None:
 
 
 def test_a_current_database_costs_reading_its_version(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Opening a database in the current layout reads only its marker and version, beside checking SQLite's file."""
+    """Preparing a database in the current layout reads only its marker and version."""
     database, names = _open(tmp_path).path, _NAMES
     statements: list[str] = []
     connect = store_module.connect_conversation_database
 
-    def traced(path: Path, *, timeout: float) -> sqlite3.Connection:
-        connection = connect(path, timeout=timeout)
+    def traced(
+        path: Path,
+        *,
+        timeout: float = store_module.BUSY_TIMEOUT_SECONDS,
+        create: bool = True,
+    ) -> sqlite3.Connection:
+        connection = connect(path, timeout=timeout, create=create)
         connection.set_trace_callback(statements.append)
         return connection
 
-    monkeypatch.setattr(store_module, "connect_conversation_database", traced)
+    monkeypatch.setattr(agent_storage, "connect_conversation_database", traced)
     prepare_conversation_database(database, names, _OWNER)
 
-    assert len(statements) == 3
-    assert statements[0] == "PRAGMA database_list"
-    assert statements[1].startswith("SELECT 1 FROM sqlite_master")
-    assert statements[2].startswith("SELECT version FROM")
-
-
-@pytest.mark.parametrize("link", ["database", "dangling", "directory"])
-def test_a_link_at_the_database_or_its_directory_is_refused(tmp_path: Path, link: str) -> None:
-    """An open never opens a link's target, nor creates a dangling one's."""
-    target, names = _open(tmp_path / "target").path, _NAMES
-    before = target.read_bytes()
-    database = names.database_path(tmp_path / "store")
-    database.parent.parent.mkdir(parents=True)
-    if link == "directory":
-        database.parent.symlink_to(target.parent, target_is_directory=True)
-    else:
-        database.parent.mkdir()
-        database.symlink_to(target if link == "database" else tmp_path / "created.db")
-
-    with pytest.raises(ValueError, match="link"):
-        prepare_conversation_database(database, names, _OWNER)
-
-    assert target.read_bytes() == before
-    assert not (tmp_path / "created.db").exists()
-    assert sorted(path.name for path in target.parent.iterdir()) == [target.name]
-
-
-def test_a_link_planted_after_the_check_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A link swapped in between the check and the connect is caught by the file SQLite reports it opened."""
-    target, names = _open(tmp_path / "target").path, _NAMES
-    before = target.read_bytes()
-    database = names.database_path(tmp_path / "store")
-    database.parent.mkdir(parents=True)
-    connect = store_module.connect_conversation_database
-
-    def swapped(path: Path, *, timeout: float) -> sqlite3.Connection:
-        path.symlink_to(target)
-        return connect(path, timeout=timeout)
-
-    monkeypatch.setattr(store_module, "connect_conversation_database", swapped)
-    with pytest.raises(ValueError, match="instead"):
-        prepare_conversation_database(database, names, _OWNER)
-
-    assert target.read_bytes() == before
-
-
-def test_a_sessions_directory_swapped_for_a_link_after_the_check_is_refused(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A link swapped in for the sessions directory between the check and the connect gets no v2 tables written."""
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    database = _NAMES.database_path(tmp_path / "store")
-    database.parent.mkdir(parents=True)
-    connect = store_module.connect_conversation_database
-
-    def swapped(path: Path, *, timeout: float) -> sqlite3.Connection:
-        path.parent.rename(tmp_path / "moved")
-        path.parent.symlink_to(outside, target_is_directory=True)
-        return connect(path, timeout=timeout)
-
-    monkeypatch.setattr(store_module, "connect_conversation_database", swapped)
-    with pytest.raises(ValueError, match="instead"):
-        prepare_conversation_database(database, _NAMES, _OWNER)
-
-    # SQLite's open may have left an empty file at the link's target, never a database with tables.
-    planted = outside / database.name
-    assert not planted.exists() or planted.stat().st_size == 0
-
-
-def test_a_sessions_directory_swapped_for_a_link_before_the_resolve_is_refused(tmp_path: Path) -> None:
-    """A link swapped in for the sessions directory while the open resolves its expected path is refused too."""
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    sessions = _NAMES.database_path(tmp_path / "store").parent
-    sessions.mkdir(parents=True)
-
-    class SwappedOnFirstResolve(Path):
-        def resolve(self, strict: bool = False) -> Path:  # ty: ignore[incompatible-method-override]  # returns plain Paths
-            if not sessions.is_symlink():
-                sessions.rename(tmp_path / "moved")
-                sessions.symlink_to(outside, target_is_directory=True)
-            return super().resolve(strict=strict)
-
-    database = SwappedOnFirstResolve(_NAMES.database_path(tmp_path / "store"))
-    with pytest.raises(ValueError, match="instead"):
-        prepare_conversation_database(database, _NAMES, _OWNER)
-
-    assert sessions.is_symlink()
-    planted = outside / database.name
-    assert not planted.exists() or planted.stat().st_size == 0
+    assert len(statements) == 2
+    assert statements[0].startswith("SELECT 1 FROM sqlite_master")
+    assert statements[1].startswith("SELECT version FROM")

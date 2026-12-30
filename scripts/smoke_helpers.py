@@ -11,6 +11,8 @@ import urllib.request
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
+# Keep disposable stacks' stop timeout inside the CI cancellation grace period.
+COMPOSE_DOWN_ARGS = ("down", "-v", "--timeout", "2")
 
 
 def getenv_int(name: str, default: int) -> int:

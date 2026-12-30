@@ -5,6 +5,7 @@ Each request runs the selected agent or team with its configured tools, instruct
 Agents can recall configured memories, and [session history](#session-continuity) works without Matrix.
 Automatic Mem0 extraction and skill review run only on Matrix turns.
 To run an agent from a Python program without `mindroom run`, use [headless runs](https://docs.mindroom.chat/headless/) instead.
+For runs that continue after the client disconnects or the server restarts, use the [Run API](https://docs.mindroom.chat/run-api/).
 
 ## Setup
 
@@ -144,6 +145,7 @@ The API accepts but ignores these OpenAI parameters, because the agent's configu
 ## Streaming and tool output
 
 `stream: true` returns standard OpenAI Server-Sent Events: a role chunk, content chunks, a finish chunk, and `[DONE]`.
+See [Errors](#errors) for how failures are reported after the stream starts.
 Tool calls appear inline in the content as `<tool id="N" state="start|done">...</tool>` text, not as native OpenAI `tool_calls`.
 Streaming responses always include this tool-call text, even when the agent sets `show_tool_calls: false`; non-streaming responses carry only the answer text.
 
@@ -179,7 +181,7 @@ Unmapped keys and unauthenticated callers can use every available model but cann
 
 ## Limitations
 
-- **Fewer tools than in Matrix**: `/v1` hides tool functions matched by a required [tool approval](https://docs.mindroom.chat/tool-approval/#tools-that-cannot-pause-for-approval) rule, including script rules, because approval cards need a Matrix room.
+- **Fewer tools than in Matrix**: `/v1/chat/completions` hides tool functions that could require [tool approval](https://docs.mindroom.chat/tool-approval/#tools-that-cannot-pause-for-approval), including under script rules; [the Run API](https://docs.mindroom.chat/run-api/#approve-a-tool-call) can ask a mapped human requester for approval.
   It also hides tools that need a live Matrix room, such as `scheduler`, `matrix_message`, and `todo`, and every [`attachments`](https://docs.mindroom.chat/attachments/#viewing-content) function but `view_file`.
 - **No requester-private agents**: see [Model selection](#model-selection).
 - **Partial token usage**: only non-streaming responses report `usage`.
@@ -188,7 +190,9 @@ Unmapped keys and unauthenticated callers can use every available model but cann
 
 ## Errors
 
-Errors use the OpenAI error format with an HTTP status, message, and `code`.
+Errors reported before streaming starts, or returned for non-streaming requests, use the OpenAI error format with an HTTP status, message, and `code`.
+Once a stream has started, a handled agent or team failure arrives as answer text, not an HTTP error.
+A final `finish_reason: stop` and `[DONE]` mark the end of the stream, not proof that the run succeeded.
 
 | Status | Message or code | Fix |
 |---|---|---|

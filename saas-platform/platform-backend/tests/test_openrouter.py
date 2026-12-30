@@ -1,7 +1,7 @@
 """Tests for OpenRouter provisioning support."""
 
 import json
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
@@ -11,14 +11,18 @@ from backend.openrouter import (
     OpenRouterError,
     OpenRouterKeyNotFoundError,
     OpenRouterKeyPlan,
+    OpenRouterKeyUsage,
     create_openrouter_key,
     delete_openrouter_key,
+    get_openrouter_key,
     set_openrouter_key_disabled,
+    set_openrouter_key_limit,
 )
 
 
-def test_create_openrouter_key_posts_monthly_spend_limit() -> None:
-    """OpenRouter provisioning should create a monthly-limited customer key."""
+@pytest.mark.parametrize("limit_reset", ["monthly", None])
+def test_create_openrouter_key_posts_spend_limit(limit_reset: Literal["monthly"] | None) -> None:
+    """OpenRouter provisioning should preserve the reset schedule when creating a key."""
     captured: dict[str, Any] = {}
 
     def http_post(url: str, headers: dict[str, str], body: bytes) -> tuple[int, bytes]:
@@ -35,7 +39,7 @@ def test_create_openrouter_key_posts_monthly_spend_limit() -> None:
                         "label": "MindRoom instance 42",
                         "limit": 15,
                         "limit_remaining": 15,
-                        "limit_reset": "monthly",
+                        "limit_reset": limit_reset,
                     },
                 }
             ).encode("utf-8"),
@@ -43,7 +47,7 @@ def test_create_openrouter_key_posts_monthly_spend_limit() -> None:
 
     result = create_openrouter_key(
         management_api_key="sk-or-v1-management",
-        plan=OpenRouterKeyPlan(name="MindRoom instance 42", monthly_limit_usd=15),
+        plan=OpenRouterKeyPlan(name="MindRoom instance 42", limit_usd=15, limit_reset=limit_reset),
         http_post=http_post,
     )
 
@@ -52,14 +56,14 @@ def test_create_openrouter_key_posts_monthly_spend_limit() -> None:
         hash="hash_123",
         label="MindRoom instance 42",
         limit_usd=15,
-        limit_reset="monthly",
+        limit_reset=limit_reset,
     )
     assert captured["url"] == "https://openrouter.ai/api/v1/keys"
     assert captured["headers"]["Authorization"] == "Bearer sk-or-v1-management"
     assert captured["body"] == {
         "name": "MindRoom instance 42",
         "limit": 15,
-        "limit_reset": "monthly",
+        "limit_reset": limit_reset,
         "include_byok_in_limit": True,
     }
 
@@ -76,15 +80,15 @@ def test_create_openrouter_key_rejects_missing_management_key() -> None:
     with pytest.raises(OpenRouterConfigurationError, match="OPENROUTER_PROVISIONING_API_KEY"):
         create_openrouter_key(
             management_api_key="",
-            plan=OpenRouterKeyPlan(name="MindRoom instance 42", monthly_limit_usd=15),
+            plan=OpenRouterKeyPlan(name="MindRoom instance 42", limit_usd=15),
             http_post=http_post,
         )
 
     assert calls == 0
 
 
-@pytest.mark.parametrize("monthly_limit_usd", [0, -1])
-def test_create_openrouter_key_rejects_non_positive_budget(monthly_limit_usd: int) -> None:
+@pytest.mark.parametrize("limit_usd", [0, -1])
+def test_create_openrouter_key_rejects_non_positive_budget(limit_usd: int) -> None:
     """Invalid provisioning budgets should fail before making an OpenRouter request."""
     calls = 0
 
@@ -93,10 +97,10 @@ def test_create_openrouter_key_rejects_non_positive_budget(monthly_limit_usd: in
         calls += 1
         return 201, b"{}"
 
-    with pytest.raises(OpenRouterError, match="monthly_limit_usd must be greater than 0"):
+    with pytest.raises(OpenRouterError, match="limit_usd must be greater than 0"):
         create_openrouter_key(
             management_api_key="sk-or-v1-management",
-            plan=OpenRouterKeyPlan(name="MindRoom instance 42", monthly_limit_usd=monthly_limit_usd),
+            plan=OpenRouterKeyPlan(name="MindRoom instance 42", limit_usd=limit_usd),
             http_post=http_post,
         )
 
@@ -115,7 +119,7 @@ def test_create_openrouter_key_rejects_error_response() -> None:
     ):
         create_openrouter_key(
             management_api_key="sk-or-v1-management",
-            plan=OpenRouterKeyPlan(name="MindRoom instance 42", monthly_limit_usd=15),
+            plan=OpenRouterKeyPlan(name="MindRoom instance 42", limit_usd=15),
             http_post=http_post,
         )
 
@@ -129,7 +133,7 @@ def test_create_openrouter_key_rejects_malformed_success_response() -> None:
     with pytest.raises(OpenRouterError, match="missing field: key"):
         create_openrouter_key(
             management_api_key="sk-or-v1-management",
-            plan=OpenRouterKeyPlan(name="MindRoom instance 42", monthly_limit_usd=15),
+            plan=OpenRouterKeyPlan(name="MindRoom instance 42", limit_usd=15),
             http_post=http_post,
         )
 
@@ -156,7 +160,7 @@ def test_create_openrouter_key_rejects_invalid_limit_value() -> None:
     with pytest.raises(OpenRouterError, match="invalid field values"):
         create_openrouter_key(
             management_api_key="sk-or-v1-management",
-            plan=OpenRouterKeyPlan(name="MindRoom instance 42", monthly_limit_usd=15),
+            plan=OpenRouterKeyPlan(name="MindRoom instance 42", limit_usd=15),
             http_post=http_post,
         )
 
@@ -289,3 +293,31 @@ def test_missing_openrouter_key_raises_not_found() -> None:
         set_openrouter_key_disabled(
             management_api_key="sk-or-v1-management", key_hash="hash_123", disabled=True, http_patch=http_patch
         )
+
+
+@pytest.mark.parametrize("limit_reset", ["monthly", None])
+def test_set_openrouter_key_limit_patches_spend_limit(limit_reset: Literal["monthly"] | None) -> None:
+    def http_patch(url: str, headers: dict[str, str], body: bytes) -> tuple[int, bytes]:
+        assert url == "https://openrouter.ai/api/v1/keys/hash_123"
+        assert headers["Authorization"] == "Bearer test-management"
+        assert json.loads(body) == {"limit": 5, "limit_reset": limit_reset}
+        return 200, b"{}"
+
+    set_openrouter_key_limit(
+        management_api_key="test-management",
+        key_hash="hash_123",
+        limit_usd=5,
+        limit_reset=limit_reset,
+        http_patch=http_patch,
+    )
+
+
+def test_get_openrouter_key_parses_monthly_usage() -> None:
+    def http_get(url: str, headers: dict[str, str]) -> tuple[int, bytes]:
+        assert url == "https://openrouter.ai/api/v1/keys/hash_123"
+        assert headers["Authorization"] == "Bearer test-management"
+        return 200, b'{"data":{"usage":8.25,"usage_monthly":2.05}}'
+
+    assert get_openrouter_key(management_api_key="test-management", key_hash="hash_123", http_get=http_get) == (
+        OpenRouterKeyUsage(usage_monthly=2.05)
+    )

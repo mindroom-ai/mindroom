@@ -286,11 +286,12 @@ def test_old_child_snapshot_reads_without_the_new_fields(tmp_path: Path) -> None
     child = _child(tmp_path, "helper")
     saved = asdict(child)
     old = {name: value for name, value in saved.items() if not name.startswith("workflow_")}
-    assert len(saved) == len(old) + 3
+    assert len(saved) == len(old) + 4
 
     read = DelegationChild.from_dict(old)
 
     assert (read.workflow_run_id, read.workflow_node_key, read.workflow_generation) == (None, None, None)
+    assert read.workflow_fork_policy is None
     assert delegation_grant(read) == "delegate"
     of_run = replace(read, workflow_run_id="wf-" + "a" * 32, workflow_node_key="@0", workflow_generation=1)
     assert delegation_grant(of_run) == "workflow"

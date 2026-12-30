@@ -15,12 +15,20 @@ import mcp.client.sse as mcp_sse_client
 import pytest
 from httpcore2._backends.anyio import AnyIOBackend
 from mcp import ClientSession, MCPError
-from mcp.types import INTERNAL_ERROR
+from mcp.server.mcpserver import MCPServer
+from mcp.types import CONNECTION_CLOSED, INTERNAL_ERROR, REQUEST_TIMEOUT
+from starlette.requests import Request
+from starlette.responses import Response
 
 import mindroom.mcp.transports as transport_module
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
+from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.mcp.config import MCPServerConfig
-from mindroom.mcp.manager import MCPServerManager
+from mindroom.mcp.errors import MCPConnectionError, MCPTimeoutError
+from mindroom.mcp.manager import MCPServerManager, _session_is_alive
+from mindroom.mcp.oauth import mcp_oauth_provider
+from mindroom.mcp.toolkit import MindRoomMCPToolkit
 from mindroom.mcp.transports import (
     _build_stdio_server_parameters,
     _interpolate_mcp_env,
@@ -29,8 +37,10 @@ from mindroom.mcp.transports import (
     _server_fetch_mcp_http_client,
     build_transport_handle,
 )
+from mindroom.oauth.providers import OAuthConnectionRequired
 from mindroom.server_fetch_httpx2 import ServerFetchAsyncHTTPX2Transport
 from mindroom.server_fetch_url import ServerFetchUrlError
+from tests.oauth_test_utils import publish_oauth_credentials
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 
 if TYPE_CHECKING:
@@ -38,6 +48,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mcp.client._transport import TransportStreams as _TransportStreams
+    from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
     from mindroom.constants import RuntimePaths
     from mindroom.mcp.config import MCPTransport
@@ -170,22 +181,26 @@ async def test_open_sse_interpolates_headers_and_passes_timeouts(
     async with handle.opener() as opened_streams:
         assert opened_streams == streams
 
-    httpx_client_factory = cast("Callable[[], httpx2.AsyncClient]", captured.pop("httpx_client_factory"))
+    httpx_client_factory = cast("Callable[..., httpx2.AsyncClient]", captured.pop("httpx_client_factory"))
     async with httpx_client_factory() as client:
         assert isinstance(client._transport, ServerFetchAsyncHTTPX2Transport)
+        assert client.timeout == httpx2.Timeout(1.5, read=None)
+    sdk_timeout = httpx2.Timeout(connect=1.0, write=2.0, pool=3.0, read=4.0)
+    async with httpx_client_factory(timeout=sdk_timeout, headers=captured["headers"]) as client:
+        assert client.timeout == httpx2.Timeout(connect=1.0, write=2.0, pool=3.0, read=None)
+        assert client.headers["Authorization"] == "Bearer secret-token"
     assert captured == {
         "url": "https://mcp.example/sse",
         "headers": {"Authorization": "Bearer secret-token"},
         "timeout": 1.5,
-        "sse_read_timeout": 2.5,
     }
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("close_after", "close_timeout_seconds"),
-    [(None, 0.25), (0.1, 0.25), (-1.0, 0.25), (None, 4.0)],
-    ids=["fallback", "deadline", "expired", "between-io-timeouts"],
+    [(None, 0.25), (0.1, 0.25), (-1.0, 0.25), (None, 5.0)],
+    ids=["fallback", "deadline", "expired", "startup-shorter-than-close"],
 )
 async def test_open_streamable_http_interpolates_headers_and_passes_timeouts_on_http_client(
     monkeypatch: pytest.MonkeyPatch,
@@ -193,7 +208,7 @@ async def test_open_streamable_http_interpolates_headers_and_passes_timeouts_on_
     close_after: float | None,
     close_timeout_seconds: float,
 ) -> None:
-    """Preserve active HTTP timeouts, but shorten them before the SDK sends its teardown DELETE."""
+    """An unbounded read acquires a finite close budget before the SDK sends its teardown DELETE."""
     runtime_paths = _runtime_paths(tmp_path)
     read_stream = object()
     write_stream = object()
@@ -209,14 +224,14 @@ async def test_open_streamable_http_interpolates_headers_and_passes_timeouts_on_
         captured.update(url=url, http_client_closed=http_client.is_closed, max_sse_event_size=max_sse_event_size)
         assert isinstance(http_client._transport, ServerFetchAsyncHTTPX2Transport)
         assert http_client.headers["X-Token"] == "secret-token"
-        assert http_client.timeout == httpx2.Timeout(3.5, read=4.5)
+        assert http_client.timeout == httpx2.Timeout(3.5, read=None)
         yield read_stream, write_stream
         # The SDK sends its session-termination DELETE at this point, with the client still open.
         assert not http_client.is_closed
         if close_after is None:
             assert http_client.timeout == httpx2.Timeout(
                 min(3.5, close_timeout_seconds),
-                read=min(4.5, close_timeout_seconds),
+                read=close_timeout_seconds,
             )
         else:
             budget = max(0.01, close_after)
@@ -832,22 +847,14 @@ async def test_mcp_sse_open_does_not_change_other_sdk_clients_limits(
 
 
 @asynccontextmanager
-async def _serve_large_result_server(transport: MCPTransport) -> AsyncIterator[str]:
-    """Serve one tool whose result is larger than the SDK's default 1 MiB SSE event cap."""
+async def _serve_loopback(app: ASGIApp, path: str) -> AsyncIterator[str]:
+    """Serve a real MCP endpoint on an ephemeral loopback port."""
     import uvicorn  # noqa: PLC0415
-    from mcp.server.mcpserver import MCPServer  # noqa: PLC0415
     from sse_starlette.sse import AppStatus  # noqa: PLC0415
 
     # sse-starlette latches a process-wide flag once it sees a uvicorn server in this process exiting, and then ends
     # every SSE response at once; an earlier test's server shutdown in this worker can have set it.
     AppStatus.should_exit = False
-    server = MCPServer("Large result")
-
-    @server.tool()
-    def large() -> str:
-        return "x" * (2 * 1024 * 1024)
-
-    app = server.sse_app() if transport == "sse" else server.streamable_http_app()
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
     uvicorn_server = uvicorn.Server(uvicorn.Config(app, log_level="error", ws="none"))
@@ -855,7 +862,7 @@ async def _serve_large_result_server(transport: MCPTransport) -> AsyncIterator[s
     while not uvicorn_server.started:  # noqa: ASYNC110 - uvicorn exposes startup only as a flag
         await asyncio.sleep(0.01)
     try:
-        yield f"http://127.0.0.1:{sock.getsockname()[1]}/{'sse' if transport == 'sse' else 'mcp'}"
+        yield f"http://127.0.0.1:{sock.getsockname()[1]}{path}"
     finally:
         uvicorn_server.should_exit = True
         await serving
@@ -869,7 +876,14 @@ async def test_remote_transports_deliver_results_larger_than_one_mebibyte(
     transport: MCPTransport,
 ) -> None:
     """Opting in enables a real loopback tool call without the SDK's per-event SSE cap."""
-    async with _serve_large_result_server(transport) as url:
+    server = MCPServer("Large result")
+
+    @server.tool()
+    def large() -> str:
+        return "x" * (2 * 1024 * 1024)
+
+    app, path = (server.sse_app(), "/sse") if transport == "sse" else (server.streamable_http_app(), "/mcp")
+    async with _serve_loopback(app, path) as url:
         runtime_paths = _runtime_paths(tmp_path)
         blocked = build_transport_handle("large", MCPServerConfig(transport=transport, url=url), runtime_paths)
         with pytest.raises(ServerFetchUrlError) as exc_info:
@@ -891,3 +905,316 @@ async def test_remote_transports_deliver_results_larger_than_one_mebibyte(
             result = await session.call_tool("large", {})
     assert result.is_error is False
     assert len(result.content[0].text) == 2 * 1024 * 1024  # type: ignore[union-attr]
+
+
+@pytest.mark.asyncio
+async def test_streamable_http_teardown_does_not_wait_for_stalled_delete(tmp_path: Path) -> None:
+    """The SDK's actual teardown DELETE times out even though live reads had no deadline."""
+    mcp_app = MCPServer("Stalled DELETE").streamable_http_app()
+    delete_started = asyncio.Event()
+    release_delete = asyncio.Event()
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and scope["method"] == "DELETE":
+            delete_started.set()
+            await release_delete.wait()
+        await mcp_app(scope, receive, send)
+
+    async with _serve_loopback(app, "/mcp") as url:
+        config = MCPServerConfig(
+            transport="streamable-http",
+            url=url,
+            allow_loopback=True,
+            close_timeout_seconds=0.15,
+        )
+        handle = build_transport_handle("demo", config, _runtime_paths(tmp_path))
+        try:
+            async with asyncio.timeout(3):
+                await _initialize_over(handle)
+            assert delete_started.is_set()
+        finally:
+            release_delete.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["sse", "streamable-http"])
+async def test_stalled_remote_post_acknowledgment_closes_the_serial_writer(
+    tmp_path: Path,
+    transport: MCPTransport,
+) -> None:
+    """A stuck ACK fails the connection instead of leaving the next call waiting to start its SDK deadline."""
+    server = MCPServer("Stalled ACK")
+    stall_ack = asyncio.Event()
+    ack_started = asyncio.Event()
+    release = asyncio.Event()
+
+    @server.tool()
+    async def slow() -> str:
+        await release.wait()
+        return "too late"
+
+    mcp_app, path = (server.sse_app(), "/sse") if transport == "sse" else (server.streamable_http_app(), "/mcp")
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        async def send_with_stall(message: Message) -> None:
+            # SSE acknowledges the tool POST; legacy Streamable HTTP acknowledges its cancellation POST.
+            if stall_ack.is_set() and message["type"] == "http.response.start" and message["status"] == 202:
+                ack_started.set()
+                await release.wait()
+            await send(message)
+
+        await mcp_app(scope, receive, send_with_stall)
+
+    async def time_out_tool(session: ClientSession) -> None:
+        with pytest.raises(MCPError) as exc_info:
+            await session.call_tool("slow", {}, read_timeout_seconds=0.2)
+        assert exc_info.value.code == REQUEST_TIMEOUT
+
+    async with _serve_loopback(app, path) as url:
+        config = MCPServerConfig(transport=transport, url=url, allow_loopback=True, startup_timeout_seconds=1)
+        handle = build_transport_handle("demo", config, _runtime_paths(tmp_path))
+        async with (
+            asyncio.timeout(5),
+            handle.opener() as (read_stream, write_stream),
+            ClientSession(read_stream, write_stream) as session,
+            asyncio.TaskGroup() as calls,
+        ):
+            try:
+                await session.initialize()  # Negotiate the legacy wire so Streamable HTTP POSTs cancellations.
+                await session.list_tools()  # Let the initialized notification's ACK finish before stalling one.
+                stall_ack.set()
+                calls.create_task(time_out_tool(session))
+                await ack_started.wait()
+                with pytest.raises(MCPError) as exc_info:
+                    await session.call_tool("later", {}, read_timeout_seconds=0.2)
+                assert exc_info.value.code == CONNECTION_CLOSED
+            finally:
+                release.set()
+
+
+@pytest.mark.asyncio
+async def test_manager_recovers_after_one_sse_message_post_fails(tmp_path: Path) -> None:
+    """Reconnect after a rejected POST closes the writer without replaying the failed call."""
+    server = MCPServer("SSE writer failure")
+    calls: list[str] = []
+    fail_next_post = False
+
+    @server.tool()
+    def echo(text: str) -> str:
+        calls.append(text)
+        return text
+
+    mcp_app = server.sse_app()
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        nonlocal fail_next_post
+        if fail_next_post and scope["type"] == "http" and scope["method"] == "POST":
+            fail_next_post = False
+            await Response(status_code=503)(scope, receive, send)
+            return
+        await mcp_app(scope, receive, send)
+
+    async with _serve_loopback(app, "/sse") as url:
+        runtime_paths = _runtime_paths(tmp_path)
+        config = validate_config_with_runtime(
+            {
+                "models": {"default": {"provider": "openai", "id": "test-model"}},
+                "mcp_servers": {"demo": {"transport": "sse", "url": url, "allow_loopback": True}},
+            },
+            runtime_paths,
+        )
+        manager = MCPServerManager(runtime_paths)
+        try:
+            async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+                await manager.sync_servers(config)
+                fail_next_post = True
+                with pytest.raises(MCPConnectionError, match="remote call outcome is unknown; retry manually") as exc:
+                    await manager.call_tool("demo", "echo", {"text": "do not replay"}, timeout_seconds=0.2)
+                assert isinstance(exc.value.__cause__, MCPTimeoutError)
+                result = await manager.call_tool("demo", "echo", {"text": "next call"})
+            assert result.content.startswith("next call")
+            assert calls == ["next call"]
+        finally:
+            await manager.shutdown()
+
+
+async def _cancel_tool_and_wait_for_sse_writer_close(manager: MCPServerManager, started: asyncio.Event) -> None:
+    async with asyncio.TaskGroup() as group:
+        call = group.create_task(manager.call_tool("demo", "echo", {"wait": True}))
+        await started.wait()
+        call.cancel()
+
+    state = next(iter(manager._scoped_states.values()))
+    while _session_is_alive(state):  # noqa: ASYNC110 - The SDK exposes no writer-close event.
+        await asyncio.sleep(0.01)
+    assert call.cancelled()
+    assert state.session_owner_task is not None
+    assert not state.session_owner_task.done()
+    assert state.oauth_transport_authorization_rejected is not None
+    assert state.oauth_transport_authorization_rejected()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("next_request", ["tool", "catalog", "rotated-tool"])
+async def test_sse_cancel_post_401_blocks_reconnect_with_rejected_bearer(tmp_path: Path, next_request: str) -> None:
+    """A rejected cancellation must not reopen the SSE channel under the same credential generation."""
+    server = MCPServer("Rejected SSE cancellation")
+    started = asyncio.Event()
+    release = asyncio.Event()
+    session_bearers: list[str] = []
+    calls: list[bool] = []
+
+    @server.tool()
+    async def echo(wait: bool = False) -> str:
+        calls.append(wait)
+        if wait:
+            started.set()
+            await release.wait()
+        return "pong"
+
+    mcp_app = server.sse_app()
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            request = Request(scope, receive)
+            if request.method == "GET":
+                session_bearers.append(request.headers["authorization"])
+            elif request.method == "POST" and started.is_set() and not release.is_set():
+                assert (await request.json())["method"] == "notifications/cancelled"
+                await Response(status_code=401)(scope, receive, send)
+                release.set()
+                return
+        await mcp_app(scope, receive, send)
+
+    async with _serve_loopback(app, "/sse") as url:
+        runtime_paths = _runtime_paths(tmp_path)
+        config = validate_config_with_runtime(
+            {
+                "models": {"default": {"provider": "openai", "id": "test-model"}},
+                "mcp_servers": {
+                    "demo": {
+                        "transport": "sse",
+                        "url": url,
+                        "allow_loopback": True,
+                        "auth": {
+                            "type": "oauth",
+                            "discovery": "manual",
+                            "authorization_url": "https://auth.example.test/authorize",
+                            "token_url": "https://auth.example.test/token",
+                        },
+                    },
+                },
+            },
+            runtime_paths,
+        )
+        credentials_manager = get_runtime_credentials_manager(runtime_paths)
+        credentials_manager.save_credentials("mcp_demo_oauth_client", {"client_id": "public-client"})
+
+        def publish(token: str) -> None:
+            publish_oauth_credentials(
+                mcp_oauth_provider("demo", config.mcp_servers["demo"]),
+                {"token": token, "client_id": "public-client", "scopes": []},
+                credentials_manager=credentials_manager,
+                worker_target=None,
+            )
+
+        publish("first-token")
+        manager = MCPServerManager(runtime_paths)
+        try:
+            async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+                await manager.sync_servers(config)
+                await _cancel_tool_and_wait_for_sse_writer_close(manager, started)
+                if next_request == "rotated-tool":
+                    publish("new-token")
+                    await manager.call_tool("demo", "echo", {})
+                    assert session_bearers == ["Bearer first-token", "Bearer new-token"]
+                    assert calls == [True, False]
+                    return
+
+                operation = (
+                    manager.get_request_catalog("demo", credentials_manager=None, worker_target=None)
+                    if next_request == "catalog"
+                    else manager.call_tool("demo", "echo", {})
+                )
+                with pytest.raises(OAuthConnectionRequired) as exc:
+                    await operation
+                assert exc.value.reason == "access_rejected"
+                assert session_bearers == ["Bearer first-token"]
+                assert calls == [True]
+        finally:
+            release.set()
+            await manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["sse", "streamable-http"])
+async def test_remote_tool_timeout_preserves_parallel_call_with_longer_agent_override(
+    tmp_path: Path,
+    transport: MCPTransport,
+) -> None:
+    """Keep the same session when one deadline expires while an agent's longer override is still in effect."""
+    server = MCPServer("Parallel calls")
+    echo_started = asyncio.Event()
+    release = asyncio.Event()
+    calls: list[str] = []
+
+    @server.tool()
+    async def echo() -> str:
+        calls.append("echo")
+        echo_started.set()
+        await release.wait()
+        return "pong"
+
+    @server.tool()
+    async def slow() -> str:
+        calls.append("slow")
+        await release.wait()
+        return "too late"
+
+    app, path = (server.sse_app(), "/sse") if transport == "sse" else (server.streamable_http_app(), "/mcp")
+    async with _serve_loopback(app, path) as url:
+        runtime_paths = _runtime_paths(tmp_path)
+        config = validate_config_with_runtime(
+            {
+                "models": {"default": {"provider": "openai", "id": "test-model"}},
+                "mcp_servers": {
+                    "demo": {
+                        "transport": transport,
+                        "url": url,
+                        "allow_loopback": True,
+                        "startup_timeout_seconds": 1,
+                        "call_timeout_seconds": 0.5,
+                        "max_concurrent_calls": 2,
+                    },
+                },
+            },
+            runtime_paths,
+        )
+        manager = MCPServerManager(runtime_paths)
+        try:
+            await manager.sync_servers(config)
+            agent_toolkit = MindRoomMCPToolkit(
+                server_id="demo",
+                manager=manager,
+                catalog=manager.get_catalog("demo"),
+                call_timeout_seconds=5,
+            )
+            session = manager._states["demo"].session
+            async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS), asyncio.TaskGroup() as group:
+                sibling = group.create_task(agent_toolkit.functions["demo_echo"]())
+                await echo_started.wait()
+                with pytest.raises(
+                    MCPTimeoutError,
+                    match=r"'slow' timed out \(limit 1\.5s\); remote call outcome is unknown",
+                ):
+                    await manager.call_tool("demo", "slow", {}, timeout_seconds=1.5)
+                assert not sibling.done()
+                release.set()
+
+            assert sibling.result().content.startswith("pong")
+            assert (await agent_toolkit.functions["demo_echo"]()).content.startswith("pong")
+            assert manager._states["demo"].session is session
+            assert calls == ["echo", "slow", "echo"]
+        finally:
+            release.set()
+            await manager.shutdown()

@@ -26,19 +26,15 @@ from mindroom.cancellation import _SYNC_RESTART_CANCEL_MSG, USER_STOP_CANCEL_MSG
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, RouterConfig
-from mindroom.constants import (
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_PENDING,
-    STREAM_STATUS_STREAMING,
-)
-from mindroom.constants import TOOL_TRACE_CONTENT_KEY as _TOOL_TRACE_KEY
-from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
+from mindroom.llm.events import ReportedCall, RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, ToolExecution
 from mindroom.matrix import message_builder
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.mentions import format_message_with_mentions
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
+from mindroom.matrix_content_keys import STREAM_STATUS_KEY, STREAM_STATUS_PENDING, STREAM_STATUS_STREAMING
+from mindroom.matrix_content_keys import TOOL_TRACE_CONTENT_KEY as _TOOL_TRACE_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.reply_presentation import (
     _RESTART_INTERRUPTED_RESPONSE_NOTE,
@@ -834,7 +830,10 @@ def test_delivery_snapshot_isolates_tool_trace(config: Config) -> None:
         **reply_hooks(),
     )
     streaming.accumulated_text = "Hello"
-    streaming.tool_trace = [ToolTraceEntry(type="tool_call_started", tool_name="search")]
+    steps = ["inspect"]
+    call = ReportedCall("call-1", "call_tool", {"name": "search", "arguments": {"steps": steps}})
+    streaming.tool_trace = [ToolTraceEntry("tool_call_started", "call_tool", args_preview="inspect", call=call)]
+    streaming.presentation_state = {"steps": steps}
 
     snapshot = streaming._delivery_snapshot(
         allow_empty_progress=False,
@@ -844,11 +843,22 @@ def test_delivery_snapshot_isolates_tool_trace(config: Config) -> None:
     streaming.tool_trace[0].type = "tool_call_completed"
     streaming.tool_trace[0].result_preview = "done"
     streaming.tool_trace.append(ToolTraceEntry(type="tool_call_started", tool_name="other"))
+    steps.append("source only")
 
     assert isinstance(snapshot.span.tool_trace, tuple)
     assert len(snapshot.span.tool_trace) == 1
     assert snapshot.span.tool_trace[0].type == "tool_call_started"
     assert snapshot.span.tool_trace[0].result_preview is None
+    assert snapshot.span.tool_trace[0].public_previews() == ("inspect", None)
+    captured_call = snapshot.span.tool_trace[0].call
+    assert captured_call is not None
+    assert captured_call.tool_args is not None
+    captured_steps = captured_call.tool_args["arguments"]["steps"]
+    assert captured_steps == ["inspect"]
+    assert snapshot.span.team_state == {"steps": ["inspect"]}
+    captured_steps.append("capture only")
+    assert snapshot.span.team_state == {"steps": ["inspect", "capture only"]}
+    assert steps == ["inspect", "source only"]
 
 
 def test_delivery_preparation_builds_thread_relation_only_for_initial_send(config: Config) -> None:
@@ -1713,6 +1723,6 @@ async def test_a_resumed_final_event_only_answer_lands_below_the_stopped_text(co
         outcome = await _run_resumed_stream(config, final_only(), hooks=gateway.hooks())
 
     assert outcome.span.text == ""
-    assert outcome.canonical_final_body_candidate == "The second half."
+    assert outcome.answer().text == "The second half."
     assert outcome.acknowledged_body == _RESUMED_PREFIX.rstrip()
     assert outcome.acknowledged_visible_state == "visible_body"

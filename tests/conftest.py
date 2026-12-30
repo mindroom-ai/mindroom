@@ -215,11 +215,20 @@ def pytest_sessionfinish(session: pytest.Session) -> None:
 
 
 @pytest.fixture(scope="session")
-def postgres_journal_url(worker_id: str, testrun_uid: str) -> Iterator[str]:
+def postgres_journal_server_url(worker_id: str, testrun_uid: str) -> Iterator[str]:
     """Start or reuse one glibc Postgres server for event-journal parity tests."""
     from tests.support import postgres  # noqa: PLC0415
 
     yield from postgres.postgres_journal_server(worker_id, testrun_uid)
+
+
+@pytest.fixture
+def postgres_journal_url(postgres_journal_server_url: str) -> Iterator[str]:
+    """Borrow the worker's server for one test; reclaim its schemas after dependent fixtures close."""
+    from tests.support import postgres  # noqa: PLC0415
+
+    yield postgres_journal_server_url
+    postgres.cleanup_test_postgres_schemas(postgres_journal_server_url)
 
 
 @pytest.fixture(autouse=True)
@@ -397,16 +406,42 @@ def _isolate_structlog_configuration(
     # render and capture each debug record, which took team turns past the timeout.
     root_logger = logging.getLogger()
     root_handlers, root_level = root_logger.handlers[:], root_logger.level
+    manager = root_logger.manager
+    saved_disable = manager.disable
+    logger_states = {
+        name: (logger.level, logger.disabled, logger.propagate)
+        for name, logger in list(manager.loggerDict.items())
+        if isinstance(logger, logging.Logger)
+    }
     yield
     for handler in set(root_logger.handlers).difference(root_handlers):
         # Stops the writer threads of the handlers `setup_logging` added.
         if handler.name in {"console", "file"}:
             handler.close()
     root_logger.handlers[:] = root_handlers
+    # Keep named filters and handlers, which modules can install once at import time.
+    for name, logger in list(manager.loggerDict.items()):
+        if not isinstance(logger, logging.Logger):
+            continue
+        level, disabled, propagate = logger_states.get(name, (logging.NOTSET, False, True))
+        if logger.level != level:
+            logger.setLevel(level)
+        logger.disabled, logger.propagate = disabled, propagate
+    if manager.disable != saved_disable:
+        logging.disable(saved_disable)
+    # This also clears every logger's isEnabledFor cache after restoring the flags.
     root_logger.setLevel(root_level)
     _STRUCTLOG_CONFIGURE(**structlog_config)
     if (logging_config := _loaded_module_for_isolation("mindroom.logging_config")) is not None:
         logging_config._library_logging = False
+
+
+@pytest.fixture(autouse=True)
+def _close_tool_call_logs() -> Generator[None]:
+    """Drain and stop tool-call writer threads left by the test."""
+    yield
+    if (tool_calls := _loaded_module_for_isolation("mindroom.tool_system.tool_calls")) is not None:
+        tool_calls._close_tool_call_logs()
 
 
 @pytest.fixture(autouse=True)
@@ -899,12 +934,21 @@ def pytest_runtest_protocol(item: pytest.Item) -> Generator[None, "Result[bool]"
                 subagents._RELAY_OFF_UNTIL.clear()
             if (connectivity := _loaded_module_for_isolation("mindroom.providers.pipeline.connectivity")) is not None:
                 connectivity._homeserver_probes.clear()
+            if (server_features := _loaded_module_for_isolation("mindroom.matrix.server_features")) is not None:
+                server_features.clear_strict_filtered_state_cache()
         finally:
             if interrupted:
                 # pytest can defer fixture teardown to sessionfinish. Undo only after its monkeypatch fixture.
                 item.config.add_cleanup(patcher.undo)
             else:
                 patcher.undo()
+
+
+def _build_no_strict_state(_original: object) -> Callable[..., Awaitable[bool]]:
+    async def no_strict_state(*_args: object, **_kwargs: object) -> bool:
+        return False
+
+    return no_strict_state
 
 
 def _watch_test_defaults(
@@ -954,6 +998,14 @@ def _watch_test_defaults(
             use_real="real_connectivity_probe" in fixturenames,
         )
 
+    patch_strict_state_discovery = partial(
+        _patch_test_default,
+        patcher,
+        attribute="homeserver_supports_strict_filtered_state",
+        build_default=_build_no_strict_state,
+        use_real="real_strict_filtered_state_discovery" in fixturenames,
+    )
+
     patch_when_loaded(
         "mindroom.streaming",
         lambda module: patcher.setattr(module, "homeserver_relays_live_frames", no_live_frames),
@@ -964,6 +1016,8 @@ def _watch_test_defaults(
         lambda module: patcher.setattr(module, "_download_stock_avatar", _offline_stock_avatar),
     )
     patch_when_loaded("mindroom.providers.pipeline.connectivity", patch_connectivity)
+    patch_when_loaded("mindroom.matrix.server_features", patch_strict_state_discovery)
+    patch_when_loaded("mindroom.matrix.client_session", patch_strict_state_discovery)
     patch_when_loaded("mindroom.tools.shell", patch_shell)
     patch_when_loaded(
         "mindroom.embeddings.openai_embedder",
@@ -1077,6 +1131,11 @@ def _isolate_tool_job_registrations(monkeypatch: pytest.MonkeyPatch) -> Generato
 @pytest.fixture
 def real_connectivity_probe() -> None:
     """Keep provider connectivity probes on their real httpx client for tests that stub httpx directly."""
+
+
+@pytest.fixture
+def real_strict_filtered_state_discovery() -> None:
+    """Use real strict filtered-state capability discovery instead of the default-off stub."""
 
 
 @pytest.fixture(autouse=True)

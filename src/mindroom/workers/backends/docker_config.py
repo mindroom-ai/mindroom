@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Literal, cast
 
+from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.constants import (
     RuntimePaths,
     resolve_config_relative_path,
@@ -24,7 +25,6 @@ from mindroom.runtime_env_policy import (
     WORKER_COMPUTER_ENABLED_ENV,
 )
 from mindroom.tool_system.worker_routing import worker_root_path
-from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.backends._config_helpers import (
     read_bool_env,
     read_env,

@@ -4,7 +4,6 @@ import random
 
 import pytest
 
-from mindroom.constants import COMPACTIONS_CONTENT_KEY, DURABLE_DELIVERY_ID_KEY, REASONING_CONTENT_KEY
 from mindroom.matrix.large_messages import calculate_event_size
 from mindroom.matrix.message_builder import build_matrix_edit_content, build_message_content, markdown_to_html
 from mindroom.matrix.segmented_messages import (
@@ -17,6 +16,7 @@ from mindroom.matrix.segmented_messages import (
     _unclosed_fence_start,
     segment_matrix_content,
 )
+from mindroom.matrix_content_keys import COMPACTIONS_CONTENT_KEY, DURABLE_DELIVERY_ID_KEY, REASONING_CONTENT_KEY
 
 
 def _body() -> str:
@@ -509,6 +509,25 @@ def test_segments_carry_their_own_renumbered_tool_trace() -> None:
     assert names == ["alpha", "beta", "gamma"]
     assert sum(1 for part in parts if _marker_numbers(part["body"])) >= 2
     assert all(calculate_event_size(part) <= _SEGMENT_TARGET_PLAINTEXT_BYTES for part in parts)
+
+
+def test_segmentation_does_not_trust_deferred_preview_text_as_a_target() -> None:
+    """Serialized input does not prove that a deferred wrapper was already projected with a full call."""
+    body = "🔧 `shared_directories_read` [1]\n\n🔧 `call_tool` [2]\n\n" + _body()
+    completed = {"type": "tool_call_completed", "result_preview": "Fixture response", "is_error": True}
+    events = [
+        dict(completed, tool_name="shared_directories_read"),
+        dict(completed, tool_name="call_tool", args_preview="name=shared_directories_read"),
+    ]
+    content = build_message_content(body, extra_content={"io.mindroom.tool_trace": {"version": 2, "events": events}})
+
+    segmented = segment_matrix_content(content, room_encrypted=False)
+
+    assert segmented is not None
+    assert segmented.continuations
+    ordinary, wrapper = segmented.first["io.mindroom.tool_trace"]["events"]
+    assert ordinary == events[0]
+    assert wrapper == {"type": "tool_call_completed", "tool_name": "call_tool", "is_error": True}
 
 
 def test_tool_trace_never_splits_a_short_answer() -> None:

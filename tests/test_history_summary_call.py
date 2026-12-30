@@ -16,15 +16,7 @@ import mindroom.background_tasks as background_tasks_module
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.main import Config
 from mindroom.config.models import CompactionOverrideConfig, ModelConfig, ReasoningConfig
-from mindroom.constants import (
-    AI_RUN_METADATA_KEY,
-    CONTINUED_RUNS_METADATA_KEY,
-    DEFAULT_COMPACTION_TIMEOUT_SECONDS,
-    GOAL_START_INVOCATION_METADATA_KEY,
-    MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY,
-    OWNER_RUN_METADATA_KEY,
-    PRIOR_USAGE_RUN_METADATA_KEY,
-)
+from mindroom.constants import DEFAULT_COMPACTION_TIMEOUT_SECONDS
 from mindroom.history.conversation_text import own_thread_message
 from mindroom.history.storage import read_scope_state
 from mindroom.history.summarizer import load_summarizer
@@ -40,11 +32,20 @@ from mindroom.llm.errors import ProviderError
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import RequestOverrides
+from mindroom.llm.runs import PROVIDER_CALLS_INCOMPLETE, RUN_LOOP_STOP_DETAIL
 from mindroom.llm.usage import MessageMetrics
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.prompts import COMPACTION_SUMMARY_PROMPT
 from mindroom.providers.errors import classify_provider_error, provider_failure
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
+from mindroom.run_metadata_keys import (
+    AI_RUN_METADATA_KEY,
+    CONTINUED_RUNS_METADATA_KEY,
+    GOAL_START_INVOCATION_METADATA_KEY,
+    MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY,
+    OWNER_RUN_METADATA_KEY,
+    PRIOR_USAGE_RUN_METADATA_KEY,
+)
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.schema import TableNames
 from tests.fakes.scripted_model import Await
@@ -121,6 +122,7 @@ async def test_the_summary_request_is_one_call_without_provider_retries_a_thinki
     assert request.tool_choice is None
     assert request.overrides == RequestOverrides(
         transient_retries="caller",
+        allow_fallbacks=False,
         prompt_cache=False,
         omit_thinking_setting=True,
     )
@@ -164,9 +166,11 @@ async def test_a_compaction_model_at_off_keeps_its_thinking_switch(
         on_usage=None,
     )
 
+    provider = summarizer.model.model
+    assert provider is not None
     with pytest.raises(ProviderError):
         await generate_compaction_summary(
-            model=summarizer.model.model,
+            model=provider,
             summary_input="Current prompt",
             summary_prompt=COMPACTION_SUMMARY_PROMPT,
             timeout_seconds=42.0,
@@ -397,35 +401,33 @@ async def test_compaction_timeout_cleanup_detaches_after_grace_window() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("padding", [0, 8_000], ids=["at-floor", "shrink"])
 async def test_compaction_call_timeout_falls_back_in_runtime(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    padding: int,
 ) -> None:
-    async def slow() -> None:
-        await asyncio.sleep(0.05)
-
+    """A request that times out can still store a smaller retry when the input is above the retry floor."""
+    call = _ProviderCall()
+    provider = summary_model([Await(call.blocking)], "merged summary", default=None)
     config, runtime_paths = _make_config(
         tmp_path,
-        compaction=CompactionOverrideConfig(
-            enabled=True,
-            timeout_seconds=0.01,
-        ),
+        compaction=CompactionOverrideConfig(enabled=True, timeout_seconds=2.0),
         context_window=64_000,
     )
     storage = create_session_storage("test_agent", config, runtime_paths, execution_identity=None)
-    session = _session(
-        "session-1",
-        runs=[
-            _completed_run("run-1"),
-            _completed_run("run-2"),
-            _completed_run("run-3"),
-            _completed_run("run-4"),
+    run = _completed_run(
+        "run-1",
+        messages=[
+            Message(role="user", content="question " + "u" * padding),
+            Message(role="assistant", content="answer " + "a" * padding),
         ],
     )
+    session = _session("session-1", runs=[run])
     session.metadata = with_force_compaction(session.metadata)
     seed_session(storage, session)
 
-    install_model_providers(monkeypatch, {"default": summary_model([Await(slow), *summary_steps("merged summary")])})
+    install_model_providers(monkeypatch, {"default": provider})
     with capture_logs() as logs:
         prepared = await prepare_history_for_run_for_test(
             agent_name="test_agent",
@@ -437,17 +439,27 @@ async def test_compaction_call_timeout_falls_back_in_runtime(
             storage=storage,
             session=session,
         )
+        await asyncio.wait_for(call.cancelled.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
         await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS)
 
     persisted = storage.load_session("session-1")
     assert persisted is not None
-    assert persisted.summary is None
-    assert len(persisted.runs) == 4
     assert read_scope_state(persisted).force_compact_before_next_run is False
-    assert prepared.compaction_reply_outcome == "timeout"
-    events = [entry["event"] for entry in logs]
-    assert "Compaction failed; continuing without compaction" in events
-    assert "Timed-out compaction request" not in events
+    if padding:
+        assert prepared.compaction_reply_outcome == "success"
+        first, retry = provider.requests
+        assert len(retry.messages[-1].get_content_string()) < len(first.messages[-1].get_content_string())
+        assert persisted.summary is not None
+        assert persisted.summary.text == "merged summary"
+        assert persisted.runs == []
+    else:
+        assert prepared.compaction_reply_outcome == "timeout"
+        assert len(provider.requests) == 1
+        assert persisted.summary is None
+        assert [run.run_id for run in persisted.runs] == ["run-1"]
+        events = [entry["event"] for entry in logs]
+        assert "Compaction failed; continuing without compaction" in events
+        assert "Timed-out compaction request" not in events
 
 
 def test_build_summary_input_advances_past_oversized_oldest_run() -> None:
@@ -585,9 +597,11 @@ def test_build_summary_input_normal_run_omits_non_summary_metadata() -> None:
         "mindroom_direct_child_runs": {"child": {"execution_identity": {}, "storage_bindings": {}}},
         "workflow_peer_ack_seqs": [1, 2],
         "workflow_peer_continued": True,
+        RUN_LOOP_STOP_DETAIL: "Runtime-only failure diagnostic",
         "workflow_peer_continued_answer": "Internal copy of the final answer",
         "model_params": {"temperature": 0.2},
         PRIOR_USAGE_RUN_METADATA_KEY: {"input_tokens": 100, "output_tokens": 5},
+        PROVIDER_CALLS_INCOMPLETE: True,
     }
     run.metadata = metadata.copy()
 
@@ -604,10 +618,13 @@ def test_build_summary_input_normal_run_omits_non_summary_metadata() -> None:
     assert "mindroom_received_delegations" not in summary_input
     assert "mindroom_direct_child_runs" not in summary_input
     assert "workflow_peer_" not in summary_input
+    assert RUN_LOOP_STOP_DETAIL not in summary_input
+    assert "Runtime-only failure diagnostic" not in summary_input
     assert "Internal copy of the final answer" not in summary_input
     assert "storage_bindings" not in summary_input
     assert "model_params" not in summary_input
     assert PRIOR_USAGE_RUN_METADATA_KEY not in summary_input
+    assert PROVIDER_CALLS_INCOMPLETE not in summary_input
     assert AI_RUN_METADATA_KEY not in summary_input
     assert MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY not in summary_input
     assert GOAL_START_INVOCATION_METADATA_KEY not in summary_input

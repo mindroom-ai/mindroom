@@ -101,8 +101,12 @@ mindroom-agent workers run NAME -- COMMAND
 ```
 
 Tool names are qualified by toolkit, and `TOOLKIT.FUNCTION` works anywhere `TOOLKIT FUNCTION` does.
+`tools describe` accepts an exact function name or a toolkit name; when they overlap, it describes the toolkit.
 `tools describe TOOLKIT` returns one descriptor for a single-function toolkit or a `functions` list for a toolkit with multiple functions.
-`tools call` can omit `FUNCTION` only for single-function toolkits; background scripts always require `TOOLKIT FUNCTION` or `TOOLKIT.FUNCTION`.
+`tools call` accepts the exact function name alone when unambiguous, including in background scripts.
+In minimal mode, qualify functions of toolkits that have not been opened yet.
+If an unopened toolkit could also own a prepared function name, qualify the call even if that function is already listed.
+Outside background scripts, an unambiguous single-function toolkit name also works.
 A toolkit keeps its own tool name when a preset or another tool brings it in, so with `matrix_message` or `openclaw_compat` configured, attachments are listed with `attachments.attachment` (`{"action": "list"}`).
 Discovery and calls use the current agent's permissions and requester context.
 Use command-specific `--help` for arguments and options.
@@ -145,7 +149,7 @@ Images, audio, and files are handled like ordinary response attachments.
 
 Scripts using `set -e` must handle exit code `3` explicitly.
 After exit code `4`, check the original call ID before retrying, because submitting with a fresh ID may repeat a side effect.
-`python` and `workers run` report the program’s exit status; see [inline Python](#run-inline-python) and [named workers](#run-commands-in-named-workers).
+For program exit status and CLI failures, see [inline Python](#run-inline-python) and [named workers](#run-commands-in-named-workers).
 
 ## Run inline Python
 
@@ -154,11 +158,22 @@ See [Code Mode](code-mode.md) for invocation forms, examples, the Python SDK, an
 
 ## Run commands in named workers
 
-`workers run` runs one command in a [named worker](execution-and-coding.md#named-workers) of the current reply, so one shell script can spread work over several workers.
-It is the agent's own `run_shell_command` call with `worker` set, under the same approval rules and limits as every other CLI call, and it is available only where the agent is offered `worker`.
+`workers run` runs one command in a [named worker](execution-and-coding.md#named-workers) of the current run, so one shell script can spread work over several workers.
+It calls the agent's `run_worker_command` with the same eligibility and approval rules.
+Background scripts cannot run commands in named workers.
+Use `workers list-environments` to see the available software aliases and `workers run NAME --environment ALIAS -- COMMAND` to choose one.
+Repeat `--input PATH` or `--output PATH` for [explicit workspace files](execution-and-coding.md#named-workers); those files travel separately from stdin, stdout, and stderr.
+For an empty off-cluster or auxiliary scratch worker, repeat `--env NAME` to [send selected exported variables](execution-and-coding.md#named-workers) from the calling shell for that command only.
+Only the names go in tool arguments and approval cards.
+If the calling shell is lost while waiting for approval, the saved call cannot recover its exports; submit a fresh command from a shell that has them.
+
+With `--output`, the CLI reports a zero command exit only after all requested files reach the workspace; a nonzero command exit does not publish them.
+If collecting or publishing a file fails after a successful command exit, `workers run` exits with `255` and reports `Command ended, but file transfer failed:` with the reason and call ID on stderr.
+If publication fails partway through, the diagnostic lists the paths already published, and those files remain in the workspace.
+The CLI does not automatically rerun the command or retry delivery; check the workspace and reconcile any command side effects before retrying.
 
 ```bash
-mindroom-agent workers run NAME [--resource-profile small|standard|large] [--sandbox] [--mount-dir DIR] [--mount-read-only] [--timeout SECONDS] [--tail LINES] -- COMMAND [ARG...]
+mindroom-agent workers run NAME [--resource-profile small|standard|large] [--sandbox] [--mount-dir DIR] [--mount-read-only] [--environment ALIAS] [--input PATH]... [--output PATH]... [--env NAME]... [--timeout SECONDS] [--tail LINES] -- COMMAND [ARG...]
 ```
 
 The command is everything after `--`. Multiple arguments run as the exact argument list. A single argument runs as an executable unless it contains whitespace or shell syntax, in which case Bash interprets it as a command line.
@@ -181,14 +196,17 @@ Cancelling a command that is waiting for approval does not withdraw its approval
 | --- | --- |
 | The command's exit code | The command ran in the named worker; a command a signal killed exits with 128 plus the signal's number, such as `137` |
 | `124` | The command was stopped at `--timeout`; `mindroom-agent: stopped after Ns` is on stderr |
-| `125` | Refused before any command ran: the CLI could not send the command (it runs in a background script, or has no MindRoom authority in its environment), the submission was answered with any `4xx` (also a `408` or `429` from a proxy in front of MindRoom), or the call was a named-worker refusal (a limit, scope, or size conflict, a call outside a reply, or an agent that named workers are not offered to); the reason is on stderr |
+| `125` | Refused before any command ran: the CLI could not send the command (it runs in a background script, or has no MindRoom authority in its environment), the submission was answered with any `4xx` (also a `408` or `429` from a proxy in front of MindRoom), or the call was a named-worker refusal (a limit, scope, or size conflict, a call without a live shell grant, or an agent that named workers are not offered to); the reason is on stderr |
 | `126` | The command's program is in the named worker but may not be executed (no execute bit, or a directory), or its path goes through a file; stderr says `PROGRAM: Permission denied` or `PROGRAM: Not a directory` |
 | `127` | The command's program was not found in the named worker, or a file it needs to start, such as a script's interpreter, is missing; stderr says `NAME: command not found`, `PATH: No such file or directory`, or `PROGRAM: cannot execute: required file not found` |
-| `255` | Outcome unknown after submission — do not blindly retry: failed or cancelled receipts, projection failures, worker transport failures, an output stream that broke after output had arrived, or one that stayed unreachable for a minute; the reason and call ID are on stderr |
+| `255` | Output delivery failed after the command ended, or the command's outcome may be unknown after submission (for example, a failed or cancelled receipt, projection failure, or lost output stream); the reason and call ID are on stderr |
 | `141` | The CLI's stdout was closed or its reader left; the command was cancelled |
 | `1` | The CLI's stdout failed a write for another reason, such as a full disk; the reason and call ID are on stderr, and the command was cancelled |
 | `128 + signal` | `workers run` itself was stopped by `SIGINT` (`130`), `SIGTERM` (`143`), or `SIGHUP` (`129`) after asking MindRoom to cancel the command; the notice is on stderr, with the call ID unless the command never ran or was confirmed stopped |
 | `2` | Invalid CLI arguments (reported on stderr only) |
+
+The exit code alone does not distinguish delivery or transport failures from a program that itself exits with `255`; check the stderr diagnostic and any call ID.
+A transport failure can leave it unknown whether the command ran or any files reached the workspace.
 
 Run this script from the shared workspace. It runs eight shards at once and fails if any shard fails.
 Each shard's stdout and stderr stream back in full, so the script writes one complete log per shard; CLI diagnostics are `mindroom-agent:` lines on the same stderr.
@@ -212,6 +230,7 @@ Run such a script as a [background job](agent-orchestration.md#background-jobs) 
 ## Approvals, shells, and limits
 
 CLI calls follow the agent's existing approval rules and interactive questions, and an approval applies to the exact tool and arguments shown.
+In a minimal conversation, subagents started through the CLI run inside their call and are not offered tools that need approval.
 Each Bash command starts a fresh shell: workspace files persist, but shell variables and directory changes do not carry over.
 Use `bash(command=..., workdir=...)` to change directories for one call; relative paths start at the default command directory, as with [`run_shell_command`](execution-and-coding.md#shell).
 Omit `tail` to let large output spill to a file when storage is writable.
@@ -248,6 +267,18 @@ Such an agent is already fully trusted, as described in [the security posture](.
 ### Shell in a worker
 
 When the agent's shell runs in a worker, Bash runs in that same worker, which must use an image from the same MindRoom release.
+Worker shells also provide `apply_patch`, a separate command from `mindroom-agent` that accepts one Codex-format patch argument or reads the patch from standard input.
+Use the `*** Begin Patch` and `*** End Patch` format below, not a unified diff.
+
+```bash
+apply_patch <<'PATCH'
+*** Begin Patch
+*** Add File: notes.txt
++Remember to update the examples.
+*** End Patch
+PATCH
+```
+
 Worker shells can reach MindRoom's API, so the API must be locked down:
 
 - Set `MINDROOM_API_KEY`; `mindroom run` adds a generated key to `.env` when Docker or Kubernetes workers are configured and the dashboard has no credential, while an explicitly empty `MINDROOM_API_KEY=` in `.env` keeps open access and leaves minimal mode unavailable.

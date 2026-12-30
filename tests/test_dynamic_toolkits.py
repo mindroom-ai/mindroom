@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import weakref
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -15,7 +16,7 @@ from mindroom.agent_loop.tools import PreparedTools, toolkit_instructions
 from mindroom.agents import create_agent
 from mindroom.config import resolution
 from mindroom.config.agent import AgentConfig
-from mindroom.config.main import Config
+from mindroom.config.main import Config, ConfigRuntimeValidationError
 from mindroom.config.models import _DEFER_PROHIBITED_CONTROL_TOOLS, EffectiveToolConfig, ToolConfigEntry
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
@@ -23,10 +24,6 @@ from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.custom_tools import update_awareness
 from mindroom.custom_tools.dynamic_tools import DynamicToolsToolkit
 from mindroom.delegation.state import SubagentPersona
-from mindroom.desktop.credentials import (
-    delete_desktop_credentials,
-    save_desktop_credentials,
-)
 from mindroom.llm.messages import system_text
 from mindroom.llm.provider import ToolSpec
 from mindroom.llm.tool_search import resolve_call_tool_calls
@@ -35,16 +32,19 @@ from mindroom.providers.gemini import wire as gemini_wire
 from mindroom.tool_system import toolkit_builder
 from mindroom.tool_system.agent_tools import resolve_agent_tools, room_turn_offers, turn_keeps_room_tools
 from mindroom.tool_system.authoring import Toolkit, tool
-from mindroom.tool_system.dynamic_toolkits import DeferredToolkit, defer_toolkit
+from mindroom.tool_system.dynamic_toolkits import DeferredToolkit, defer_toolkit, search_definition_projection
 from mindroom.tool_system.invocation import ToolCallContext, parse_tool_arguments, run_tool_call
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from tests.agent_loop.helpers import context as loop_context
 from tests.agent_tool_helpers import call_entrypoint, offered_function, source_toolkit, toolkit_offers
+from tests.desktop_roster_helpers import disconnect_test_computer, seed_desktop_document
 from tests.identity_helpers import persist_entity_accounts
 from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.common import gc_paused
 from tests.support.plugins import register_test_tool
 from tests.test_generated_agents import _created, _load, _personal, _with_template
 from tests.turn_model_helpers import turn_model
@@ -54,8 +54,16 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_loop.build import AgentBuild
+    from mindroom.agent_loop.spec import RunContext
+    from mindroom.agent_modes import AgentMode
     from mindroom.config.models import ToolDeferMode
     from mindroom.tool_system.tool_function import AdaptedToolkit
+
+
+_CANVAS_EXAMPLE_BULLET = (
+    "- When explaining something users could better understand by experimenting, "
+    "embed interactive examples directly alongside the explanation using `show_canvas`."
+)
 
 
 def _runtime_paths(tmp_path: Path, **env: str) -> RuntimePaths:
@@ -580,7 +588,7 @@ async def test_deferred_desktop_uses_only_requester_agent_credentials(tmp_path: 
     result = await alice_desktop.desktop_read("status")
     assert _tool_payload(result.content)["status"] == "setup_required"
 
-    save_desktop_credentials(
+    seed_desktop_document(
         credentials_manager,
         {
             "device_user_id": "@alice-desktop:example.org",
@@ -592,10 +600,10 @@ async def test_deferred_desktop_uses_only_requester_agent_credentials(tmp_path: 
     )
 
     paired = alice_desktop._current_configuration()
-    assert paired.target is not None
-    assert paired.target.user_id == "@alice-desktop:example.org"
+    assert len(paired.devices) == 1
+    assert paired.devices[0].pin.user_id == "@alice-desktop:example.org"
 
-    save_desktop_credentials(
+    seed_desktop_document(
         credentials_manager,
         {
             "device_user_id": "@alice-rotated:example.org",
@@ -606,15 +614,15 @@ async def test_deferred_desktop_uses_only_requester_agent_credentials(tmp_path: 
         agent_name="code",
     )
     rotated = alice_desktop._current_configuration()
-    assert rotated.target is not None
-    assert rotated.target.user_id == "@alice-rotated:example.org"
+    assert len(rotated.devices) == 1
+    assert rotated.devices[0].pin.user_id == "@alice-rotated:example.org"
 
-    delete_desktop_credentials(
+    disconnect_test_computer(
         credentials_manager,
         requester_id="@alice:example.org",
         agent_name="code",
     )
-    assert alice_desktop._current_configuration().target is None
+    assert alice_desktop._current_configuration().devices == ()
 
 
 @pytest.mark.asyncio
@@ -647,7 +655,7 @@ async def test_native_tool_search_keeps_unconfigured_desktop_safe(tmp_path: Path
     assert _tool_payload(result.content)["status"] == "setup_required"
     assert {"desktop_read", "desktop_control"} <= _native_deferred_names(unpaired)
 
-    save_desktop_credentials(
+    seed_desktop_document(
         get_runtime_credentials_manager(runtime_paths),
         {
             "device_user_id": "@alice-desktop:example.org",
@@ -668,8 +676,8 @@ async def test_native_tool_search_keeps_unconfigured_desktop_safe(tmp_path: Path
     )
     paired_desktop = cast("Any", source_toolkit(offered_function(paired, "desktop_read")))
     paired_configuration = paired_desktop._current_configuration()
-    assert paired_configuration.target is not None
-    assert paired_configuration.target.user_id == "@alice-desktop:example.org"
+    assert len(paired_configuration.devices) == 1
+    assert paired_configuration.devices[0].pin.user_id == "@alice-desktop:example.org"
     assert {"desktop_read", "desktop_control"} <= _native_deferred_names(paired)
 
 
@@ -1041,6 +1049,40 @@ def test_code_mode_only_catalog_normalizes_metadata_descriptions(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("agent_mode", ["standard", "minimal"])
+async def test_deferred_discovery_releases_its_turn_graph(tmp_path: Path, agent_mode: AgentMode) -> None:
+    """Portable search and lazy CLI materialization work after assembly without retaining its graph."""
+    raw = _base_config_data()
+    raw["agents"]["code"]["tools"] = [{"calculator": {"defer": True}}]  # type: ignore[index]
+    config = _validated_config(tmp_path, raw)
+    paths = _runtime_paths(tmp_path)
+
+    with gc_paused():
+        build = create_agent(
+            "code",
+            config,
+            paths,
+            execution_identity=None,
+            knowledge=None,
+            model=turn_model(config, paths, "code"),
+            plugins=config_plugins(config, paths),
+            agent_mode=agent_mode,
+        )
+        if agent_mode == "standard":
+            # Observe the turn's adapted callable, not the toolkit's own cycle of bound methods.
+            released = weakref.ref(offered_function(build, "tool_search").entrypoint)
+            assert [match["name"] for match in (await _search(build, "calculate"))["matches"]] == ["calculate"]
+        else:
+            [deferred] = build.surface.deferred
+            released = weakref.ref(deferred.materialize)
+            assert "calculate" not in build.spec.functions
+            assert [fn.name for fn in (await deferred.materialize()).functions] == ["calculate"]
+            del deferred
+        del build
+        assert released() is None
+
+
+@pytest.mark.asyncio
 async def test_tool_search_lists_only_the_deferred_mcp_functions_the_run_offers(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1116,13 +1158,17 @@ def test_native_tool_search_keeps_deferred_toolkit_instructions_in_the_prompt(
     raw = _base_config_data()
     raw["models"]["native"] = {"provider": provider, "id": model_id}  # type: ignore[index]
     raw["agents"]["code"]["model"] = "native"  # type: ignore[index]
-    raw["agents"]["code"]["tools"] = [{"update_awareness": {"defer": True}}]  # type: ignore[index]
+    raw["agents"]["code"]["tools"] = [  # type: ignore[index]
+        {"update_awareness": {"defer": True}},
+        {"chat_ui": {"defer": True, "enable_show_canvas": True, "include_tools": ["show_canvas"]}},
+    ]
     config = _validated_config(tmp_path, raw)
 
     agent = _code_agent(config, tmp_path)
 
-    assert _native_deferred_names(agent) == frozenset({"get_mindroom_update_status", "read_tool_output"})
-    assert _build_prompt(agent).count(instruction_marker) == 1
+    assert _native_deferred_names(agent) == {"get_mindroom_update_status", "read_tool_output", "show_canvas"}
+    prompt = _build_prompt(agent)
+    assert prompt.count(instruction_marker) == prompt.count(_CANVAS_EXAMPLE_BULLET) == 1
     (function,) = _toolkit(agent, "update_awareness").functions
     assert instruction_marker not in (function.description or "")
 
@@ -1258,7 +1304,8 @@ async def test_tool_search_suggests_code_mode_only_when_eager(tmp_path: Path, co
     [
         ("chat_ui", ("show_canvas", "read_canvas_state")),
         ({"chat_ui": {"enable_show_canvas": True}}, ()),
-        ({"chat_ui": {"enable_show_canvas": True, "exclude_tools": ["open_settings"]}}, ("open_settings",)),
+        ({"chat_ui": {"enable_show_canvas": True, "exclude_tools": ["open_ui"]}}, ("open_ui",)),
+        ({"chat_ui": {"enable_show_canvas": True, "exclude_tools": ["read_canvas_state"]}}, ("read_canvas_state",)),
     ],
 )
 def test_chat_ui_instructions_map_only_the_enabled_functions(
@@ -1280,8 +1327,12 @@ def test_chat_ui_instructions_map_only_the_enabled_functions(
     assert "chat_ui only affects MindRoom Chat" in prompt
     for name in builtin_tool_registry().entries["chat_ui"].function_names:
         assert f"\n- {name}(" not in prompt
-    # With show_canvas beside open_panel, the agent learns that a real website needs the Computer panel, not a canvas.
-    assert ("a canvas cannot." in prompt) is ("show_canvas" not in excluded)
+    assert prompt.count(_CANVAS_EXAMPLE_BULLET) == ("show_canvas" not in excluded)
+    assert ("Use read_canvas_state" in prompt) == ("read_canvas_state" not in excluded)
+    has_website_hint = not {"show_canvas", "open_ui"}.intersection(excluded)
+    assert ("first call shows the Computer panel if available" in prompt) is has_website_hint
+    if has_website_hint:
+        assert f"{_CANVAS_EXAMPLE_BULLET}\n- To show a real website," in prompt
 
 
 @pytest.mark.parametrize(
@@ -1350,11 +1401,13 @@ def test_chat_ui_names_remote_assets_only_for_an_agent_with_canvases(
     )
     assert (hint in prompt) is named
     assert ("from any https: address" in prompt) is named
+    if "exclude_tools" in options:
+        assert _CANVAS_EXAMPLE_BULLET not in prompt
 
 
 @pytest.mark.asyncio
 async def test_tool_search_avoids_chat_ui_browser_false_positives_and_finds_screenshot(tmp_path: Path) -> None:
-    """tool_search('browser') skips non-browser chat_ui tools and tool_search('screenshot') finds browser_read."""
+    """Tool search ranks browser tools first and does not mistake canvases for websites."""
     raw = _base_config_data()
     raw["agents"]["code"]["tools"] = [  # type: ignore[index]
         {"chat_ui": {"enable_show_canvas": True, "defer": True}},
@@ -1365,7 +1418,7 @@ async def test_tool_search_avoids_chat_ui_browser_false_positives_and_finds_scre
 
     browser_matches = [m["name"] for m in cast("list[dict[str, str]]", (await _search(agent, "browser"))["matches"])]
     assert set(browser_matches[:2]) == {"browser_read", "browser_control"}
-    assert {"open_settings", "show_canvas", "read_canvas_state"}.isdisjoint(browser_matches)
+    assert {"find_ui", "show_canvas", "read_canvas_state"}.isdisjoint(browser_matches)
 
     screenshot_matches = [
         m["name"] for m in cast("list[dict[str, str]]", (await _search(agent, "screenshot"))["matches"])
@@ -1379,6 +1432,112 @@ async def test_tool_search_avoids_chat_ui_browser_false_positives_and_finds_scre
         names = [m["name"] for m in cast("list[dict[str, str]]", (await _search(agent, noisy_word))["matches"])]
         assert "show_canvas" not in names
 
+    help_matches = (await _search(agent, "how does MindRoom Chat work"))["matches"]
+    assert help_matches[0]["name"] == "find_ui"
+
+    assert _CANVAS_EXAMPLE_BULLET not in _build_prompt(agent)
+    assert (await _search(agent, "show_canvas"))["instructions"]["chat_ui"].count(_CANVAS_EXAMPLE_BULLET) == 1
+
+
+@pytest.mark.asyncio
+async def test_tool_search_distinguishes_nearby_intents(tmp_path: Path) -> None:
+    """Natural-language queries find the intended tool against real read and control siblings."""
+    raw = _base_config_data()
+    raw["agents"]["code"]["tools"] = [{name: {"defer": True}} for name in ("browser", "desktop", "triggers")]  # type: ignore[index]
+    agent = _code_agent(_validated_config(tmp_path, raw), tmp_path)
+    queries = {
+        "List the tabs and console logs in the worker browser": "browser_read",
+        "Inspect the active app window on my paired desktop": "desktop_read",
+        "List my configured triggers and recent firings": "triggers_read",
+        "Watch for new messages in this room": "triggers_write",
+    }
+    assert set(queries.values()) | {"browser_control", "desktop_control"} <= _portable_deferred_names(agent)
+    for query, expected in queries.items():
+        matches = cast("list[dict[str, str]]", (await _search(agent, query))["matches"])
+        assert matches, query
+        assert matches[0]["name"] == expected, query
+
+
+@pytest.mark.parametrize(
+    ("filter_name", "retired"),
+    [("exclude_tools", "open_panel"), ("include_tools", "open_settings")],
+)
+def test_retired_chat_ui_filter_names_require_open_ui(tmp_path: Path, filter_name: str, retired: str) -> None:
+    """Authored filters must name open_ui rather than retired functions."""
+    raw = _base_config_data()
+    raw["agents"]["code"]["tools"] = [{"chat_ui": {filter_name: [retired]}}]  # type: ignore[index]
+    with pytest.raises(ConfigRuntimeValidationError, match=rf"{retired}.*open_ui"):
+        _validated_config(tmp_path, raw)
+
+
+def test_retired_chat_ui_approval_requires_equivalent_open_ui_policy(tmp_path: Path) -> None:
+    """A legacy rule must not stop gating the equivalent tool after retirement."""
+    raw = _base_config_data()
+    raw["agents"]["code"]["tools"] = ["chat_ui"]  # type: ignore[index]
+    rules = [{"match": "open_settings", "action": "require_approval"}]
+    raw["tool_approval"] = {"rules": rules}
+    with pytest.raises(ConfigRuntimeValidationError, match=r"open_settings.*open_ui"):
+        _validated_config(tmp_path, raw)
+
+    rules.extend({"match": name, "action": "require_approval"} for name in ("open_panel", "open_ui"))
+    config = _validated_config(tmp_path, raw)
+    assert [rule.match for rule in config.tool_approval.rules] == ["open_settings", "open_panel", "open_ui"]
+
+
+@pytest.mark.parametrize(
+    ("match", "argument", "value", "retired", "destination"),
+    [
+        ("open_*", "panel", "computer", "open_panel", "room/panel/computer"),
+        ("open_*", "section", "account", "open_settings", "settings/account"),
+        (["open_panel", "open_ui"], "panel", "computer", "open_panel", "room/panel/computer"),
+    ],
+    ids=["wildcard-panel", "wildcard-section", "list-panel"],
+)
+def test_retired_chat_ui_approval_arguments_require_destination(
+    tmp_path: Path,
+    match: str | list[str],
+    argument: str,
+    value: str,
+    retired: str,
+    destination: str,
+) -> None:
+    """A shared name match does not preserve approval filters on retired arguments."""
+    raw = _base_config_data()
+    raw["agents"]["code"]["tools"] = ["chat_ui"]  # type: ignore[index]
+    raw["tool_approval"] = {
+        "rules": [
+            {"match": "find_ui", "action": "auto_approve"},
+            {"match": match, "arguments": {argument: value}, "action": "require_approval"},
+        ],
+    }
+    with pytest.raises(
+        ConfigRuntimeValidationError,
+        match=rf"tool_approval\.rules\[1\].*{retired}.*{argument}.*open_ui.*"
+        + re.escape(f"arguments: {{destination: {destination}}}"),
+    ):
+        _validated_config(tmp_path, raw)
+
+
+@pytest.mark.parametrize("destination", ["room/panel/computer", "settings/account"])
+def test_chat_ui_approval_accepts_destination_and_unrelated_panel_filters(tmp_path: Path, destination: str) -> None:
+    """Destination rules work, and filters that cannot target the old built-ins remain valid."""
+    raw = _base_config_data()
+    raw["agents"]["code"]["tools"] = ["chat_ui"]  # type: ignore[index]
+    raw["tool_approval"] = {
+        "rules": [
+            {"match": "open_ui", "arguments": {"destination": destination}, "action": "require_approval"},
+            {"match": ["open_ui", "plugin_panel"], "arguments": {"panel": "computer"}, "action": "require_approval"},
+            {
+                "match": "open_*",
+                "arguments": {"panel": "computer"},
+                "mcp_read_only": True,
+                "action": "require_approval",
+            },
+        ],
+    }
+    rule, *_ = _validated_config(tmp_path, raw).tool_approval.rules
+    assert rule.fixed_arguments_match({"destination": destination}) == "full"
+
 
 def test_excluding_a_disabled_chat_ui_function_keeps_the_toolkit(tmp_path: Path) -> None:
     """An operator may exclude show_canvas defensively; that must not drop the other chat_ui functions."""
@@ -1389,15 +1548,16 @@ def test_excluding_a_disabled_chat_ui_function_keeps_the_toolkit(tmp_path: Path)
     agent = _code_agent(config, tmp_path)
 
     assert sorted(function.name for function in _toolkit(agent, "chat_ui").functions) == [
-        "open_panel",
-        "open_settings",
+        "find_ui",
+        "open_ui",
     ]
 
 
 @pytest.mark.parametrize(
     ("options", "available"),
     [
-        ({"include_tools": ["open_panel"]}, "open_panel"),
+        ({"include_tools": ["find_ui"]}, "find_ui"),
+        ({"include_tools": ["open_ui"]}, "open_ui"),
         ({"enable_show_canvas": True, "include_tools": ["show_canvas"]}, "show_canvas"),
     ],
 )
@@ -1418,10 +1578,12 @@ def test_chat_ui_instructions_never_point_at_a_missing_function(
     assert instructions is not None
     assert description is not None
     for name in set(builtin_tool_registry().entries["chat_ui"].function_names) - {available}:
-        assert f"{name}(" not in instructions
-        assert f"{name}(" not in description
+        assert name not in instructions
+        assert name not in description
     assert "a canvas cannot." not in instructions
-    assert "chat_ui only affects MindRoom Chat" in _build_prompt(agent)
+    prompt = _build_prompt(agent)
+    assert "chat_ui only affects MindRoom Chat" in prompt
+    assert prompt.count(_CANVAS_EXAMPLE_BULLET) == (available == "show_canvas")
 
 
 @pytest.mark.parametrize("narrowed_by", ["function_filter", "persona", "approval"])
@@ -1437,20 +1599,19 @@ def test_chat_ui_instructions_name_only_the_functions_a_narrowed_agent_is_offere
     if narrowed_by == "approval":
         raw["tool_approval"] = {
             "rules": [
-                {"match": "open_panel", "action": "require_approval"},
                 {"match": "show_canvas", "action": "require_approval"},
                 {"match": "read_canvas_state", "action": "require_approval"},
             ],
         }
     config = _validated_config(tmp_path, raw)
     narrowing: dict[str, Any] = {
-        "function_filter": {"tool_function_filter": lambda function: function.name == "open_settings"},
+        "function_filter": {"tool_function_filter": lambda function: function.name == "open_ui"},
         "persona": {
             "persona": SubagentPersona(
                 source_kind="inline",
                 source_name="",
                 system_prompt="You open settings.",
-                tools=("chat_ui.open_settings",),
+                tools=("chat_ui.open_ui",),
             ),
         },
         "approval": {},
@@ -1459,11 +1620,14 @@ def test_chat_ui_instructions_name_only_the_functions_a_narrowed_agent_is_offere
     agent = _code_agent(config, tmp_path, **narrowing)
     chat_ui = _toolkit(agent, "chat_ui")
 
-    assert [function.name for function in chat_ui.functions] == ["open_settings"]
+    expected = ["find_ui", "open_ui"] if narrowed_by == "approval" else ["open_ui"]
+    assert [function.name for function in chat_ui.functions] == expected
     for text in (_build_prompt(agent), chat_ui.guidance or ""):
         assert "chat_ui only affects MindRoom Chat" in text
+        assert ("Use find_ui before answering how MindRoom Chat works" in text) == ("find_ui" in expected)
         assert "a canvas cannot." not in text
         assert "https://cdn.jsdelivr.net/npm/" not in text
+        assert _CANVAS_EXAMPLE_BULLET not in text
 
 
 @pytest.mark.parametrize(("provider", "model_id"), [("codex", "gpt-6-astra"), ("openai", "gpt-6-astra")])
@@ -1609,7 +1773,7 @@ def test_unsupported_models_use_portable_tool_search(
 
 @pytest.mark.asyncio
 async def test_browser_catalog_points_at_the_deferred_chat_ui_panel(tmp_path: Path) -> None:
-    """The deferred catalog exposes both browser and chat_ui Computer/Members panel discovery without coupling."""
+    """The deferred catalog and search expose Chat destinations without coupling them to browser tools."""
     raw = _base_config_data()
     raw["agents"]["code"]["tools"] = [  # type: ignore[index]
         {"browser": {"defer": True}},
@@ -1620,10 +1784,12 @@ async def test_browser_catalog_points_at_the_deferred_chat_ui_panel(tmp_path: Pa
     agent = _code_agent(config, tmp_path)
 
     catalog = next(block for block in agent.prompt.instructions if block.startswith("## Deferred Tools\n"))
-    assert "chat_ui.open_panel" not in catalog
-    assert "Computer/Members panels" in catalog
+    assert "chat_ui.open_ui" not in catalog
+    assert "before explaining how MindRoom Chat works" in catalog
+    assert "Computer/Members panels, Settings, Connections" in catalog
     assert (await _search(agent, "browser"))["matches"][0]["toolkit"] == "browser"
-    assert any(match["toolkit"] == "chat_ui" for match in (await _search(agent, "computer"))["matches"])
+    for query in ("computer", "members", "settings", "connections"):
+        assert any(match["toolkit"] == "chat_ui" for match in (await _search(agent, query))["matches"]), query
 
 
 class _CrmTools(Toolkit):
@@ -1673,7 +1839,7 @@ def test_tool_search_returns_definitions_and_toolkit_instructions() -> None:
     """Search results carry each function's full definition and its toolkit's rendered instructions."""
     toolkit = _search_toolkit(_deferred(_CrmTools(), "Customer records"))
 
-    payload = _tool_payload(toolkit.tool_search("crm_lookup"))
+    payload = _tool_payload(toolkit.tool_search("crm_lookup", max_results=1))
 
     match = payload["matches"][0]
     assert match["name"] == "crm_lookup"
@@ -1682,6 +1848,7 @@ def test_tool_search_returns_definitions_and_toolkit_instructions() -> None:
     assert set(match["parameters"]["properties"]) == {"customer_id"}
     assert payload["instructions"] == {"crm": "Prefer exact customer IDs."}
     assert "call_tool(name, arguments)" in payload["usage"]
+    assert "message" not in payload
 
 
 def test_tool_search_ranks_name_hits_over_description_hits() -> None:
@@ -1701,6 +1868,50 @@ def test_tool_search_matches_toolkit_names_and_omits_unrelated_toolkits() -> Non
 
     assert [match["name"] for match in payload["matches"]] == ["forecast"]
     assert "instructions" not in payload
+
+
+def test_tool_search_keeps_toolkit_browsing_for_a_bare_same_name_query() -> None:
+    """A bare dispatcher name also browses its toolkit while another function is offered there."""
+
+    def weather() -> str:
+        return "Current conditions"
+
+    def historical_weather() -> str:
+        return "Past conditions"
+
+    toolkit = _search_toolkit(
+        _deferred(Toolkit(name="weather", tools=[weather, _WeatherTools().forecast]), "Forecasts"),
+        _deferred(Toolkit(name="archive", tools=[historical_weather]), "Weather archive"),
+    )
+
+    def names(query: str) -> list[str]:
+        return [match["name"] for match in _tool_payload(toolkit.tool_search(query))["matches"]]
+
+    assert "forecast" in names("WEATHER")
+    assert names("weather.weather") == ["weather"]
+    with search_definition_projection(lambda definitions: tuple(d for d in definitions if d.name != "forecast")):
+        assert names("WEATHER") == ["weather"]
+
+
+@pytest.mark.parametrize("domain", ["file", "filesystem"])
+def test_tool_search_keeps_toolkit_browsing_for_alias_collisions(domain: str) -> None:
+    """An exact bare name can also browse a toolkit by its literal name or its alias."""
+
+    @tool(name="file")
+    def document_details() -> str:
+        return "Document metadata"
+
+    def read_text() -> str:
+        return "Workspace text"
+
+    toolkit = _search_toolkit(
+        _deferred(Toolkit(name="documents", tools=[document_details]), "Document index"),
+        _deferred(Toolkit(name=domain, tools=[read_text]), "Workspace contents"),
+    )
+
+    for query, expected in (("FILE", ["file", "read_text"]), ("documents.file", ["file"])):
+        matches = _tool_payload(toolkit.tool_search(query))["matches"]
+        assert [match["name"] for match in matches] == expected
 
 
 def test_tool_search_clamps_max_results() -> None:
@@ -1998,7 +2209,7 @@ def test_request_estimate_leaves_out_hidden_deferred_definitions(
 
 
 def test_tool_search_exact_name_match_ignores_case() -> None:
-    """MCP functions often use camelCase, and an exact name query must outrank a function sharing its word."""
+    """An exact query for an MCP function returns just its schema, retaining its original casing."""
 
     def getIssue_v2(number: int) -> str:  # noqa: N802
         return str(number)
@@ -2012,12 +2223,31 @@ def test_tool_search_exact_name_match_ignores_case() -> None:
     )
     toolkit = _search_toolkit(_deferred(camel, "Camel"))
 
-    matches = _tool_payload(toolkit.tool_search("getIssue"))["matches"]
+    matches = _tool_payload(toolkit.tool_search("  GETISSUE  "))["matches"]
 
-    assert matches[0]["name"] == "getIssue"
+    assert [match["name"] for match in matches] == ["getIssue"]
 
 
-def test_tool_search_joins_instructions_of_toolkits_sharing_one_entry() -> None:
+def test_tool_search_keeps_case_colliding_exact_names() -> None:
+    """A case-insensitive exact query may name two different MCP functions in one toolkit."""
+
+    @tool(name="getIssue")
+    def get_issue() -> str:
+        return "Current issue"
+
+    @tool(name="getissue")
+    def legacy_get_issue() -> str:
+        return "Legacy issue"
+
+    toolkit = _search_toolkit(_deferred(Toolkit(name="issues", tools=[get_issue, legacy_get_issue]), "Issue tracker"))
+
+    matches = _tool_payload(toolkit.tool_search("issues.GETISSUE"))["matches"]
+
+    assert {match["name"] for match in matches} == {"getIssue", "getissue"}
+
+
+@pytest.mark.parametrize("query", ["shared", "shared.alpha_tool"])
+def test_tool_search_joins_instructions_of_toolkits_sharing_one_entry(query: str) -> None:
     """One authored entry can expand to several toolkits; none of their instructions may be dropped."""
 
     def alpha_tool() -> str:
@@ -2038,7 +2268,7 @@ def test_tool_search_joins_instructions_of_toolkits_sharing_one_entry() -> None:
     )
     toolkit = _search_toolkit(_deferred(first, "Shared", "shared"), _deferred(second, "Shared", "shared"))
 
-    payload = _tool_payload(toolkit.tool_search("shared"))
+    payload = _tool_payload(toolkit.tool_search(query))
 
     assert payload["instructions"] == {"shared": "Use alpha.\n\nUse beta."}
 
@@ -2167,20 +2397,19 @@ def test_tool_search_within_turn_dedup_stubs_repeats_and_omits_repeated_instruct
 
 
 def test_tool_search_exact_name_query_bypasses_dedup_and_returns_instructions() -> None:
-    """Exact bare or dotted function-name queries always re-emit the full schema and domain instructions."""
+    """Exact bare or dotted queries re-emit only the requested schema and its domain instructions."""
     toolkit = _search_toolkit(_deferred(_CrmTools(), "Customer records"))
     _tool_payload(toolkit.tool_search("crm"))
 
-    for exact_query in ("crm_lookup", "crm.crm_lookup"):
+    for exact_query in ("crm_lookup", "CRM.CRM_LOOKUP"):
         payload = _tool_payload(toolkit.tool_search(exact_query))
+        assert [match["name"] for match in payload["matches"]] == ["crm_lookup"]
         exact_match = payload["matches"][0]
-        assert exact_match["name"] == "crm_lookup"
         assert exact_match["description"] == "Look up one customer record by ID."
         assert set(exact_match["parameters"]["properties"]) == {"customer_id"}
         assert "already_returned" not in exact_match
         assert payload["instructions"] == {"crm": "Prefer exact customer IDs."}
-        if len(payload["matches"]) > 1:
-            assert payload["matches"][1] == {"name": "crm_notes", "toolkit": "crm", "already_returned": True}
+        assert "already_returned" not in payload["usage"]
 
 
 def test_tool_search_fresh_toolkit_instance_has_no_cross_turn_dedup() -> None:
@@ -2198,36 +2427,36 @@ def test_tool_search_fresh_toolkit_instance_has_no_cross_turn_dedup() -> None:
 
 
 @pytest.mark.asyncio
-async def test_tool_search_dedup_is_scoped_per_run_id_on_reused_toolkit() -> None:
-    """A reused DynamicToolsToolkit deduplicates within one run_id without leaking state into a later run_id."""
+@pytest.mark.parametrize("detached", [False, True], ids=["agent-run", "detached"])
+async def test_tool_search_dedup_is_scoped_per_run_on_reused_toolkit(*, detached: bool) -> None:
+    """A reused DynamicToolsToolkit deduplicates within one run without leaking state into another."""
     toolkit = _search_toolkit(_deferred(_CrmTools(), "Customer records"))
     search_fn = toolkit_offers(toolkit, "tool_search")
+    first_run = loop_context()
 
-    async def search(run_id: str, query: str) -> dict[str, Any]:
-        result = await run_tool_call(
-            search_fn,
-            {"query": query},
-            ToolCallContext(run_id=run_id, session_id="team-session", user_id="@alice:localhost"),
-            middleware=(),
+    async def search(run: RunContext, query: str) -> dict[str, Any]:
+        context = (
+            ToolCallContext(run_id=run.run_id, session_id=run.session_id, user_id=run.user_id)
+            if detached
+            else run.call_context("search")
         )
+        result = await run_tool_call(search_fn, {"query": query}, context, middleware=())
         assert result.succeeded
         return _tool_payload(cast("str", result.value))
 
-    run_one_first = await search("run-1", "crm")
+    run_one_first = await search(first_run, "crm")
     assert all("parameters" in match and "already_returned" not in match for match in run_one_first["matches"])
     assert run_one_first["instructions"] == {"crm": "Prefer exact customer IDs."}
 
-    run_one_repeat = await search("run-1", "customer lookup")
+    run_two = await search(replace(first_run, run_id="run-2"), "crm")
+    assert run_two == run_one_first
+
+    run_one_repeat = await search(first_run, "customer lookup")
     assert run_one_repeat["matches"] == [
         {"name": "crm_lookup", "toolkit": "crm", "already_returned": True},
         {"name": "crm_notes", "toolkit": "crm", "already_returned": True},
     ]
     assert "instructions" not in run_one_repeat
-
-    run_two = await search("run-2", "crm")
-    assert [match["name"] for match in run_two["matches"]] == ["crm_lookup", "crm_notes"]
-    assert all("parameters" in match and "already_returned" not in match for match in run_two["matches"])
-    assert run_two["instructions"] == {"crm": "Prefer exact customer IDs."}
 
 
 def test_tool_search_preserves_unsplit_camelcase_spelling_for_branded_toolkits() -> None:

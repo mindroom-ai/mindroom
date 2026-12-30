@@ -51,6 +51,7 @@ Facts are embedded with [`memory.embedder`](memory.md#embedder).
 Each agent or private instance has a separate persistent store under `knowledge_graph/relate/` in the storage directory, and MindRoom keeps only a bounded number open at once.
 Changing the embedder, raising `knowledge_graph.generation`, or upgrading from FalkorDB or another incompatible storage format starts empty graphs that rebuild from conversations active within `backfill_days`, which pays for extraction again, charged to each conversation's requester.
 Graph edits are not replayed during a rebuild; old graphs and ingestion progress stay on disk, so rolling back the backend or returning to an earlier generation can still use them.
+For an in-place RelateDB upgrade, follow the [backup and rollback instructions](deployment/upgrades.md#upgrading-embedded-relatedb-from-101-to-150).
 Replies and voice calls already running when you raise the generation keep reading the old graphs until they finish.
 
 ## What Goes Into the Graph

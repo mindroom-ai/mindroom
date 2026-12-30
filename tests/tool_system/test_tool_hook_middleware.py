@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
 from mindroom.agent_loop.tools import PlannedCall, dispatch_tool_calls
-from mindroom.config.plugin import PluginEntryConfig
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_TOOL_AFTER_CALL, EVENT_TOOL_BEFORE_CALL
@@ -21,6 +19,7 @@ from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
 from mindroom.tool_system.toolkits import adapt_toolkit
 from tests.agent_loop.helpers import context
 from tests.agent_tool_helpers import detached_policy
+from tests.bot_helpers import _hook_plugin as _plugin
 from tests.providers.family_support import CLAUDE_DEPRECATION_FILTER, FAMILIES
 from tests.providers.golden_support import Wire, hide_provider_environment
 
@@ -33,16 +32,6 @@ if TYPE_CHECKING:
 
 def _context() -> ToolCallContext:
     return ToolCallContext(run_id="run-1", session_id="session-1", call_id="call-1", user_id=None)
-
-
-def _plugin(name: str, callbacks: list[object]) -> SimpleNamespace:
-    return SimpleNamespace(
-        name=name,
-        discovered_hooks=tuple(callbacks),
-        discovered_automations=(),
-        entry_config=PluginEntryConfig(path=f"./plugins/{name}", settings={}),
-        plugin_order=0,
-    )
 
 
 class _Probes(Toolkit):

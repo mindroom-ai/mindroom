@@ -23,6 +23,7 @@ const SAFE_EDITS: SafeEdit = {
     output: "scalar",
     cache_read: "scalar",
     cache_write: "scalar",
+    tiers: "subtree",
   },
   reasoning: { levels: "strings", default: "scalar" },
   http_options: { timeout: "scalar" },

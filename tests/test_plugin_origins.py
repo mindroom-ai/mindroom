@@ -269,7 +269,7 @@ def test_an_origin_route_checks_membership_for_the_user_its_own_gate_names(tmp_p
     state = ensure_app_state(app)
     state.room_members = room_members
     # A room reader reads nothing else of the room until the route asks.
-    state.room_state = state.room_direct = state.room_history = AsyncMock()
+    state.room_power_state = state.room_direct = state.room_history = AsyncMock()
 
     assert member(ALICE) == (200, {"user_id": ALICE})
     assert member("@bob:example.org") == (403, {"detail": "Not a member of this room."})

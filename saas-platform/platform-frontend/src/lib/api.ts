@@ -74,7 +74,10 @@ async function request<T>(
   options: RequestInit = {},
   expectedUserId?: string
 ): Promise<T> {
-  const response = await apiCall(endpoint, options, expectedUserId)
+  return readResponse(await apiCall(endpoint, options, expectedUserId), fallbackError)
+}
+
+async function readResponse<T>(response: Response, fallbackError: string): Promise<T> {
   if (!response.ok) {
     let detail = ''
     try {
@@ -181,12 +184,17 @@ export async function getPricingConfig(): Promise<PricingConfig> {
 export async function createCheckoutSession(
   tier: string,
   billingCycle: 'monthly' | 'yearly' = 'monthly'
-): Promise<SuccessJson<'/stripe/checkout', 'post'>> {
+): Promise<SuccessJson<'/stripe/checkout', 'post'> | { paused: true }> {
   const body: RequestJson<'/stripe/checkout', 'post'> = { tier, billing_cycle: billingCycle }
-  return request('/stripe/checkout', 'Failed to create checkout session', {
+  const response = await apiCall('/stripe/checkout', {
     method: 'POST',
     body: JSON.stringify(body),
   })
+  if (response.status === 403) {
+    const error = await response.clone().json().catch(() => null)
+    if (error?.detail?.code === 'hosted_purchases_paused') return { paused: true }
+  }
+  return readResponse(response, 'Failed to create checkout session')
 }
 
 export async function createPortalSession(): Promise<SuccessJson<'/stripe/portal', 'post'>> {

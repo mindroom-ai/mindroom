@@ -27,9 +27,11 @@ from mindroom.scheduling import executor as scheduling_executor
 from mindroom.scheduling import recurring_schedule
 from mindroom.scheduling import runtime as scheduling
 from mindroom.scheduling.recurring_schedule import prepare_recurring_delivery
+from mindroom.scheduling.slots import schedule_address
 from mindroom.scheduling.tasks import CronSchedule, ScheduledWorkflow, scheduled_cron_timezone
 from tests.runtime_fixture_helpers import test_runtime_paths as runtime_paths
 from tests.scheduling_helpers import (
+    NATIVE_SLOT_ID,
     persist_schedule_writer,
     run_cron_task,
     scheduled_task_runtime,
@@ -92,18 +94,25 @@ def close_owner_session(client: AsyncMock) -> None:
     client._durable_session = SimpleNamespace(closed=True)
 
 
-def client_for(task: ScheduledWorkflow) -> AsyncMock:
+def client_for(task: ScheduledWorkflow, *, task_id: str = "daily") -> AsyncMock:
     """Fake only Matrix IO; keep task parsing and runner behavior real."""
     client = AsyncMock()
     client.user_id = "@router:example.org"
     client.device_id = "TEST_DEVICE"
     client.homeserver = "https://example.org"
     client.rooms = {"!room:example.org": nio.MatrixRoom("!room:example.org", client.user_id)}
+    event_type, key = schedule_address(task_id)
     client.room_get_state_event.return_value = nio.RoomGetStateEventResponse.from_dict(
-        {"workflow": task.model_dump_json(), "status": "pending"},
+        {
+            "workflow": task.model_dump_json(),
+            "status": "pending",
+            "task_id": task_id,
+            "revision": "r",
+            "owner": client.user_id,
+        },
         room_id="!room:example.org",
-        event_type="com.mindroom.scheduled.task",
-        state_key="daily",
+        event_type=event_type,
+        state_key=key,
     )
 
     async def read_state(room_id: str, event_type: str, state_key: str = "") -> nio.RoomGetStateEventResponse:
@@ -146,6 +155,7 @@ async def run_until_wait(
     config: Config | None = None,
     hooks: HookRegistryLifetime | None = None,
     *,
+    task_id: str = "daily",
     complete_occurrence: Callable[..., Awaitable[None]] = recurring_schedule.complete_recurring_occurrence,
 ) -> None:
     """Run the production scheduler until it sleeps or finishes a delivery."""
@@ -154,7 +164,7 @@ async def run_until_wait(
     with suppress(asyncio.CancelledError):
         await run_cron_task(
             client,
-            "daily",
+            task_id,
             task,
             config or Config(),
             paths,
@@ -165,7 +175,12 @@ async def run_until_wait(
 
 
 @pytest.mark.asyncio
-async def test_restart_catches_recent_daily_run_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("task_id", ["daily", "s1_abc_defghijklmno_ABC_DEFGHIJKLMNO"])
+async def test_restart_catches_recent_daily_run_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    task_id: str,
+) -> None:
     """Recomputing from restart time would lose the due run; losing its ACK would duplicate it."""
     clock = Clock()
     monkeypatch.setattr(scheduling, "datetime", type("Time", (datetime,), {"now": staticmethod(clock.utcnow)}))
@@ -173,14 +188,14 @@ async def test_restart_catches_recent_daily_run_once(tmp_path: Path, monkeypatch
     sent = AsyncMock(side_effect=delivered_matrix_side_effect("$trigger"))
     monkeypatch.setattr(client_delivery, "send_frozen_outcome", sent)
     task = workflow()
-    client = client_for(task)
+    client = client_for(task, task_id=task_id)
 
-    await run_until_wait(task, client, tmp_path)
+    await run_until_wait(task, client, tmp_path, task_id=task_id)
     clock.now = datetime(2026, 1, 15, 7, 1, tzinfo=UTC)
-    await run_until_wait(task, client, tmp_path)
+    await run_until_wait(task, client, tmp_path, task_id=task_id)
     assert sent.await_count == 1
 
-    await run_until_wait(task, client, tmp_path)
+    await run_until_wait(task, client, tmp_path, task_id=task_id)
     assert sent.await_count == 1
 
 
@@ -394,22 +409,43 @@ async def test_cancelled_task_never_replays_pending_trigger(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("wait_for_state", [False, True])
 async def test_live_timer_fires_with_catch_up_disabled(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     controlled_clock: Clock,
+    wait_for_state: bool,
 ) -> None:
-    """Disabling restart catch-up must not disable ordinary timer execution."""
+    """Disabling restart catch-up must not drop a live timer selected before the sender's room state arrives."""
+    due = datetime(2026, 1, 15, 7, 0, tzinfo=UTC)
+    task = workflow()
+    client = client_for(task, task_id=NATIVE_SLOT_ID)
+    bot = scheduling_bot(client)
+    bot.has_initial_room_state = AsyncMock(return_value=not wait_for_state)
+    config = Config.model_validate({"scheduler_catch_up_grace_seconds": 0, "matrix_sync": {"mode": "sliding"}})
+    paths = runtime_paths(tmp_path)
+    persist_schedule_writer(paths, client.user_id)
+    runtime = scheduled_task_runtime(paths, bot, config=config)
+    assert task.room_id is not None
+    runner = scheduling._TaskRunner(runtime, ROUTER_AGENT_NAME, task.room_id, NATIVE_SLOT_ID)
+    sent = AsyncMock(side_effect=delivered_matrix_side_effect("$trigger"))
 
     async def reach_due_time(_delay: float) -> None:
-        controlled_clock.now = datetime(2026, 1, 15, 7, 0, tzinfo=UTC)
+        if controlled_clock.now < due:
+            controlled_clock.now = due
+        elif not bot.has_initial_room_state.return_value:
+            sent.assert_not_awaited()
+            controlled_clock.now += timedelta(seconds=30)
+            bot.has_initial_room_state.return_value = True
+        else:
+            raise asyncio.CancelledError
 
     monkeypatch.setattr(asyncio, "sleep", reach_due_time)
-    sent = AsyncMock(side_effect=delivered_matrix_side_effect("$trigger"))
     monkeypatch.setattr(client_delivery, "send_frozen_outcome", sent)
-    task = workflow()
-    await run_until_wait(task, client_for(task), tmp_path, Config(scheduler_catch_up_grace_seconds=0))
-    assert sent.await_count == 1
+    with suppress(asyncio.CancelledError):
+        await runner.run_cron(task)
+    sent.assert_awaited_once()
+    assert controlled_clock.now == due + timedelta(seconds=30 if wait_for_state else 0)
 
 
 @pytest.mark.asyncio
@@ -567,7 +603,8 @@ async def test_owner_stopped_during_a_durable_wait_leaves_the_full_trigger_to_it
     old_client = client_for(task)
     disposed = nio.LocalProtocolError("durable sync session is poisoned; reopen with a fresh client")
     old_client.room_send.side_effect = disposed
-    runtime = scheduled_task_runtime(paths, scheduling_bot(old_client), config=Config())
+    old_bot = scheduling_bot(old_client)
+    runtime = scheduled_task_runtime(paths, old_bot, config=Config())
     runner = scheduling._TaskRunner(runtime, ROUTER_AGENT_NAME, "!room:example.org", "daily")
     outage = aiohttp.ClientConnectionError("Connection refused")
 
@@ -583,13 +620,13 @@ async def test_owner_stopped_during_a_durable_wait_leaves_the_full_trigger_to_it
     occurrence = await plan_at(tmp_path, task, due)
 
     with capture_logs() as logs:
-        stopped = await runner._execute(task, occurrence)
+        stopped = await runner._execute(task, occurrence, sender=old_bot)
 
     new_client = client_for(task)
     new_client.upload.return_value = (nio.UploadResponse("mxc://example.org/sidecar"), None)
     new_client.room_send.return_value = nio.RoomSendResponse("$trigger", "!room:example.org")
-    runtime.bots()[ROUTER_AGENT_NAME] = scheduling_bot(new_client)
-    resumed = await runner._execute(task, await plan_at(tmp_path, task, due))
+    runtime.bots()[ROUTER_AGENT_NAME] = replacement = scheduling_bot(new_client)
+    resumed = await runner._execute(task, await plan_at(tmp_path, task, due), sender=replacement)
 
     assert stopped.status == "retry"
     levels = [(log["event"], log["log_level"]) for log in logs]
@@ -614,7 +651,8 @@ async def test_owner_stopped_after_the_freeze_leaves_the_frozen_trigger_without_
     old_client.room_send.side_effect = nio.LocalProtocolError(
         "durable sync session is poisoned; reopen with a fresh client",
     )
-    runtime = scheduled_task_runtime(runtime_paths(tmp_path), scheduling_bot(old_client), config=Config())
+    old_bot = scheduling_bot(old_client)
+    runtime = scheduled_task_runtime(runtime_paths(tmp_path), old_bot, config=Config())
     runner = scheduling._TaskRunner(runtime, ROUTER_AGENT_NAME, "!room:example.org", "daily")
     freeze = prepare_recurring_delivery
 
@@ -628,7 +666,7 @@ async def test_owner_stopped_after_the_freeze_leaves_the_frozen_trigger_without_
     occurrence = await plan_at(tmp_path, task, datetime(2026, 1, 15, 7, 0, 5, tzinfo=UTC))
 
     with capture_logs() as logs:
-        stopped = await runner._execute(task, occurrence)
+        stopped = await runner._execute(task, occurrence, sender=old_bot)
 
     assert stopped.status == "retry"
     levels = [(log["event"], log["log_level"]) for log in logs]

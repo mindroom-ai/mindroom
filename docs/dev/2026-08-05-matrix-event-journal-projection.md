@@ -54,11 +54,6 @@ A worker that skips revisions already superseded was rejected because it cannot 
 Approvals needed their exact-call identity kept durably, but neither existing owner could hold it: `visible_messages` models conversation messages, and the journal clears a settled event's payload on purpose.
 They got their own small durable projection instead of widening either.
 
-### A changed sending device reconciles against the room
-
-Recovery was first framed as a choice between refusing to resend after a device change, which loses the answer silently, and resending under a fresh transaction ID, which duplicates if the original landed and breaks the deterministic-ID invariant.
-Keeping the deterministic ID and reading the room for an answer already there avoids both, because reusing the string on a new device is still deterministic and still deduplicates that device's later retries.
-
 ## First fixes that were themselves the bug
 
 Several fixes over-corrected past the defect they targeted and produced something worse, each reasoned from the one ordering that had been demonstrated.
@@ -198,4 +193,5 @@ An attempted outbox row is resent across a rejoin, so when its first send never 
 That was preferred to deriving a fresh transaction, which posts the answer twice if the first send landed, or refreshing the payload, which leaves the durable record and the room disagreeing about what was said.
 PR #1836 later replaced the resend: an old-membership row is reconciled against the room, adopting an event already there or retiring the row, and is never sent; both rejected alternatives still stand.
 
-A permanently failing send has no retry horizon and is retried after every sync response, deliberately: every available terminal state drops the answer, the membership fence already withdraws rows for rooms the bot has left, and recording the sending device before each send bounds the duplicate scan to once per device change.
+A permanently failing send has no retry horizon and is retried after every sync response, deliberately: every available terminal state drops the answer, and the membership fence already withdraws rows for rooms the bot has left.
+At the cutover, recording the sending device before each send also bounded a search for duplicates to once per device change; both were deleted later, because an agent keeps one device for good.

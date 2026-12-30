@@ -1,0 +1,29 @@
+.progress {
+  display: block;
+  inline-size: 100%;
+  block-size: 0.375rem;
+}
+
+@media (forced-colors: none) {
+  .progress {
+    appearance: none;
+    overflow: hidden;
+    border: 0;
+    border-radius: 999px;
+    background-color: color-mix(in srgb, currentColor 20%, transparent);
+  }
+
+  .progress::-webkit-progress-bar {
+    background: transparent;
+  }
+
+  .progress::-webkit-progress-value {
+    border-radius: 999px;
+    background-color: currentColor;
+  }
+
+  .progress::-moz-progress-bar {
+    border-radius: 999px;
+    background-color: currentColor;
+  }
+}

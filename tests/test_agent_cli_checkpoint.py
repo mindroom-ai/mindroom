@@ -21,13 +21,13 @@ from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.agent_cli.session import CliTurnOwner
 from mindroom.agent_cli.shell_contract import AgentCliShellEnv
 from mindroom.agent_loop.tools import _NO_OUTPUT_TEXT, PlannedCall
-from mindroom.constants import SUBAGENT_COST_RUN_METADATA_KEY
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT, recover_interrupted_run
 from mindroom.history.run_visibility import is_model_history_visible_run
 from mindroom.llm.media import Audio, Image
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
+from mindroom.run_metadata_keys import SUBAGENT_COST_RUN_METADATA_KEY
 from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.store import ConversationStore, persist_to, write_with_session_state
 from mindroom.session_storage.types import ConversationSession, session_state_snapshot
@@ -381,7 +381,8 @@ async def test_a_minimal_checkpoint_recovers_as_a_turn_with_every_bash_call_answ
         output_file_policy=None,
     )
     owner.shell_env = AgentCliShellEnv("http://127.0.0.1:9", "test-grant")
-    history = [Message(role="user", content="do work"), _assistant("done", "running")]
+    goal = Message(role="user", content="<objective>old goal</objective>", is_turn_context=True, ephemeral=True)
+    history = [goal, Message(role="user", content="do work"), _assistant("done", "running")]
     await _capture(owner.checkpoint, _record(), history)
     key = ToolKey("shell", "run_shell_command")
     async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
@@ -400,6 +401,8 @@ async def test_a_minimal_checkpoint_recovers_as_a_turn_with_every_bash_call_answ
     assert recovered is not None
     assert is_model_history_visible_run(recovered)
     assert recovered.messages[:3] == saved.messages
+    assert recovered.messages[0].content == "do work"
+    assert all(message.content != goal.content for message in recovered.messages)
     assert [(message.role, message.tool_call_id, message.content) for message in recovered.messages[2:]] == [
         ("tool", "done", "real sibling result"),
         ("tool", "running", INTERRUPTED_CALL_RESULT),

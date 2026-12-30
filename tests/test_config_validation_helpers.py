@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -16,9 +17,9 @@ from mindroom.config.auth import AuthorizationConfig
 from mindroom.config.calls import CascadedCallProfile, LiveCallProfile, LiveCustomVoice, RealtimeCallProfile
 from mindroom.config.judgment import OpenAIDecisionsJudgmentConfig
 from mindroom.config.knowledge import KnowledgeRerankerConfig
-from mindroom.config.main import Config, config_validation_issues
+from mindroom.config.main import Config, ConfigRuntimeValidationError, config_validation_issues
 from mindroom.config.models import DefaultsConfig, EmbedderConfig, ToolConfigEntry, ToolTracePreviewConfig
-from mindroom.config.runtime import validate_config_with_runtime
+from mindroom.config.runtime import load_config, validate_config_with_runtime
 from mindroom.config.triggers import TriggersConfig
 from mindroom.config.validation import duplicate_items, validate_history_limit_choice
 from mindroom.config.voice import SpeechServiceConfig, VoiceSTTConfig
@@ -29,6 +30,70 @@ from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+
+@pytest.mark.parametrize(
+    ("tools", "private_per", "paired"),
+    [
+        (["browser"], "user_agent", True),
+        (["browser_mcp", "shell"], "user_agent", True),
+        (["browser", "shell"], "user", False),
+        (["shell"], "user_agent", False),
+    ],
+    ids=["browser-only", "mixed-computer", "private-user", "no-browser"],
+)
+def test_thread_workers_exclude_only_agents_providing_computer(
+    tmp_path: Path,
+    tools: list[str],
+    private_per: str,
+    paired: bool,
+) -> None:
+    """Validate the actual Computer provider, not a deployment flag or the browser toolkit alone."""
+    paths = test_runtime_paths(tmp_path)
+    paths = replace(
+        paths,
+        process_env={
+            **paths.process_env,
+            "MINDROOM_WORKER_BACKEND": "kubernetes",
+            "MINDROOM_WORKER_COMPUTER_ENABLED": "true",
+        },
+    )
+    data = {
+        "models": {"default": {"provider": "openai", "id": "default-model"}},
+        "agents": {
+            "code": {
+                "display_name": "Code",
+                "include_default_tools": False,
+                "tools": tools,
+                "worker_tools": tools,
+                "private": {"per": private_per},
+                "thread_workers": True,
+            },
+        },
+    }
+    if paired:
+        with pytest.raises(ConfigRuntimeValidationError, match=r"agents\.code\.thread_workers.*Computer.*disable"):
+            validate_config_with_runtime(data, paths)
+    else:
+        assert validate_config_with_runtime(data, paths).agents["code"].thread_workers
+
+
+def test_config_source_rejects_thread_workers_on_scratch_only_kubernetes(tmp_path: Path) -> None:
+    """The YAML loader refuses incompatible placement instead of silently offering local tools."""
+    paths = test_runtime_paths(tmp_path)
+    paths = replace(
+        paths,
+        process_env={
+            **paths.process_env,
+            "MINDROOM_WORKER_BACKEND": "kubernetes",
+            "MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE": "https://{worker}.example.org",
+        },
+    )
+    paths.config_path.write_text(
+        "models:\n  default: {provider: openai, id: test}\nagents:\n  code: {display_name: Code, thread_workers: true}\n",
+    )
+    with pytest.raises(ConfigRuntimeValidationError, match=r"agents\.code\.thread_workers.*scratch-only"):
+        load_config(paths)
 
 
 def test_tool_trace_preview_config_defaults_and_independent_overrides() -> None:
@@ -643,6 +708,43 @@ def test_realtime_and_live_call_profiles_reject_invalid_speed(bad_speed: object)
     ):
         with pytest.raises(ValidationError):
             model_cls.model_validate(payload)
+
+
+@pytest.mark.parametrize(
+    ("model", "options", "expected"),
+    [
+        ("gpt-live-1.2", {}, False),
+        ("gpt-live-1.2", {"native_video": True}, True),
+        ("gpt-live-1.1", {"native_video": False}, False),
+    ],
+)
+def test_live_call_profile_native_video_opt_in(model: str, options: dict[str, bool], expected: bool) -> None:
+    """Native video requires explicit opt-in; voice-only profiles still accept other models."""
+    profile = LiveCallProfile.model_validate(
+        {"backend": "live", "model": model, "voice": "marin", "credentials_service": "openai", **options},
+    )
+    assert profile.native_video is expected
+
+
+@pytest.mark.parametrize("model", ["gpt-live-1.1", "gpt-live-1.2-preview", "gpt-live-1.2 "])
+def test_live_call_profile_rejects_native_video_for_other_models(model: str) -> None:
+    """The verified native video model must match exactly, without aliases or normalization."""
+    with pytest.raises(ValidationError, match=r"native_video requires model gpt-live-1\.2"):
+        LiveCallProfile(backend="live", model=model, voice="marin", credentials_service="openai", native_video=True)
+
+
+def test_live_call_profile_rejects_coerced_native_video_opt_in() -> None:
+    """A string does not count as explicit native video opt-in."""
+    with pytest.raises(ValidationError, match="valid boolean"):
+        LiveCallProfile.model_validate(
+            {
+                "backend": "live",
+                "model": "gpt-live-1.2",
+                "voice": "marin",
+                "credentials_service": "openai",
+                "native_video": "true",
+            },
+        )
 
 
 def test_live_call_profile_custom_voice_validation() -> None:

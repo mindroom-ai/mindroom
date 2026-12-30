@@ -21,15 +21,17 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.agent_message_snapshot import AgentMessageSnapshot
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage, replace_visible_message
 from mindroom.matrix.conversation_hydration import HYDRATED_PROMPT_WINDOW_MESSAGES, ConversationReadError
+from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
 from mindroom.matrix.thread_diagnostics import (
     THREAD_HISTORY_DEGRADED_DIAGNOSTIC,
+    THREAD_HISTORY_ROOM_RECOVERY_TRUNCATED_DIAGNOSTIC,
     THREAD_HISTORY_SOURCE_DEGRADED,
     THREAD_HISTORY_SOURCE_DIAGNOSTIC,
 )
 from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterator, Sequence
+    from collections.abc import Collection, Iterable, Iterator, Sequence
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -44,10 +46,12 @@ __all__ = [
     "ThreadReadMode",
     "complete_thread_history",
     "consecutive_agent_messages",
+    "count_consecutive_agent_senders",
     "latest_agent_message_snapshot",
     "projected_thread_history",
     "projected_visible_message",
     "projected_visible_messages",
+    "read_reply_senders",
     "refetched_thread_history",
     "with_delivered_response",
 ]
@@ -101,6 +105,7 @@ def projected_visible_message(projected: VisibleMessage) -> ResolvedVisibleMessa
         },
         thread_id=projected.thread_id,
         latest_event_id=projected.revision_event_id,
+        event_type=projected.event_type,
     )
     if projected.revision_event_id != projected.logical_event_id:
         message.edited_timestamp = projected.revision_ts
@@ -117,10 +122,9 @@ def projected_thread_history(
 ) -> ThreadHistoryResult:
     """Render one projected page as the history shape the prompt path consumes.
 
-    ``complete`` is the caller's guarantee, not something the page can report:
-    a strict read has hydrated and resolved every refresh, a non-blocking read
-    has done neither. It stays separate because a page that omitted a message
-    and a conversation that never had one look identical from here.
+    ``complete`` applies the caller's history requirements to the page's
+    hydration state and any known source degradation. Pending refreshes and
+    pagination make the result incomplete for every caller.
     """
     messages = projected_visible_messages(page)
     diagnostics = (
@@ -129,12 +133,14 @@ def projected_thread_history(
             THREAD_HISTORY_DEGRADED_DIAGNOSTIC: True,
         }
         if source_degraded
-        else None
+        else {}
     )
     if page.refresh_pending:
         # A withheld revision is repairable. Dispatch must resolve it before
         # counting participants, even when the rest of the source is current.
-        diagnostics = {**(diagnostics or {}), THREAD_HISTORY_DEGRADED_DIAGNOSTIC: True}
+        diagnostics[THREAD_HISTORY_DEGRADED_DIAGNOSTIC] = True
+    if page.room_recovery_truncated:
+        diagnostics[THREAD_HISTORY_ROOM_RECOVERY_TRUNCATED_DIAGNOSTIC] = True
     return thread_history_result(
         messages,
         # A page with more behind it is not the whole conversation, however
@@ -244,21 +250,6 @@ class ConversationReader:
         """
         return not await self.store.conversation_is_hydrated(room_id=room_id, thread_id=thread_id)
 
-    async def hydration_was_truncated(self, *, room_id: str, thread_id: str | None) -> bool:
-        """Return whether a walk ran for this conversation and gave up early.
-
-        A bounded walk that stopped at a ceiling installs a hydration marker
-        over a partial conversation, and its last page is shaped exactly like
-        the last page of a whole one. Nothing about the page distinguishes
-        them, so a caller reporting completeness has to ask.
-
-        Asked this way round on purpose. A conversation with no hydration row
-        is not complete, but nothing is missing from it either -- there was
-        never anything to walk, which is every brand-new room. Only a walk that
-        ran and gave up proves the page is a suffix.
-        """
-        return await self.store.conversation_hydration_was_truncated(room_id=room_id, thread_id=thread_id)
-
     async def latest_thread_event_id(
         self,
         *,
@@ -299,6 +290,7 @@ class ConversationReader:
         thread_id: str | None,
         limit: int,
         before: ConversationCursor | None = None,
+        exclude_event_types: tuple[str, ...] = (),
     ) -> ConversationPage:
         """Return a bounded page without waiting for anything.
 
@@ -310,6 +302,7 @@ class ConversationReader:
             thread_id=thread_id,
             limit=limit,
             before=before,
+            exclude_event_types=exclude_event_types,
         )
 
     async def read_room_after(
@@ -319,16 +312,27 @@ class ConversationReader:
         limit: int,
         until_ts: int,
     ) -> RoomPage:
-        """Return up to ``limit`` visible messages of a whole room after a cursor, oldest first, stamped by ``until_ts``.
+        """Page room-message work after a cursor and through ``until_ts``, oldest first.
 
         Every thread and the room level are read together, without waiting for
-        a hydration or a refetch: a message owing one is left out.
+        hydration or refetch. Passive polls stay in history but do not take dispatch page slots.
         """
-        return await self.store.read_room_after(room_id=room_id, after=after, limit=limit, until_ts=until_ts)
+        return await self.store.read_room_after(
+            room_id=room_id,
+            after=after,
+            limit=limit,
+            until_ts=until_ts,
+            exclude_event_types=POLL_START_EVENT_TYPES,
+        )
 
-    async def latest_room_cursor(self, room_id: str) -> ConversationCursor | None:
-        """Return the position of a room's newest visible message, in any thread, or nothing when it has none."""
-        return await self.store.latest_room_cursor(room_id=room_id)
+    async def latest_room_cursor(
+        self,
+        room_id: str,
+        *,
+        exclude_event_types: tuple[str, ...] = (),
+    ) -> ConversationCursor | None:
+        """Return the position of a room's newest visible message of a non-excluded type, in any thread."""
+        return await self.store.latest_room_cursor(room_id=room_id, exclude_event_types=exclude_event_types)
 
     async def room_thread_activity(
         self,
@@ -451,19 +455,43 @@ async def consecutive_agent_messages(
     limit: int,
     agent_ids: frozenset[str] = frozenset(),
 ) -> int:
-    """Count the newest messages in one conversation that agents or teams wrote, looking back at most ``limit``.
+    """Count the newest messages in one conversation that agents or teams wrote, looking back at most ``limit``."""
+    senders = await read_reply_senders(reader, room_id=room_id, thread_id=thread_id, limit=limit)
+    return count_consecutive_agent_senders(senders, config, runtime_paths, agent_ids=agent_ids)
 
-    ``agent_ids`` are agents this deployment does not run that count too. Any other sender, the router included, ends
-    the run: it writes only for a person.
+
+async def read_reply_senders(
+    reader: ConversationReader,
+    *,
+    room_id: str,
+    thread_id: str | None,
+    limit: int,
+) -> Iterator[str]:
+    """Read a bounded page of reply senders, newest first. Passive polls are not replies."""
+    page = await reader.read(
+        room_id=room_id,
+        thread_id=thread_id,
+        limit=limit,
+        exclude_event_types=POLL_START_EVENT_TYPES,
+    )
+    return (message.sender for message in reversed(page.messages))
+
+
+def count_consecutive_agent_senders(
+    newest_first_senders: Iterable[str],
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *,
+    agent_ids: frozenset[str] = frozenset(),
+) -> int:
+    """Count managed and explicitly supplied external agent senders until the first other sender.
+
+    The router ends the run: it writes only for a person.
     """
-    page = await reader.read(room_id=room_id, thread_id=thread_id, limit=limit)
     registry = entity_identity_registry(config, runtime_paths)
     count = 0
-    for message in reversed(page.messages):
-        if (
-            message.sender not in agent_ids
-            and registry.current_entity_name_for_user_id(message.sender, include_router=False) is None
-        ):
+    for sender in newest_first_senders:
+        if sender not in agent_ids and registry.current_entity_name_for_user_id(sender, include_router=False) is None:
             break
         count += 1
     return count
@@ -473,24 +501,24 @@ async def complete_thread_history(
     reader: ConversationReader,
     room_id: str,
     thread_id: str,
+    *,
+    allow_truncated_room_recovery: bool = False,
 ) -> ThreadHistoryResult:
-    """Return one thread's history, strictly read and bounded, for a caller outside the turn path.
+    """Return one thread's history, strictly read and bounded.
 
     ``is_full_history`` says whether the page is the whole thread.
 
-    Summaries, schedulers, and Matrix tools all want the same thing the prompt
-    path wants -- a conversation with nothing missing from it -- without also
-    wanting the resolver's thread-identity machinery.
+    Turns can rely on a complete thread walk after the gap. Copies and
+    summaries must also rule out missed redactions: a thread walk can find
+    surviving messages, but cannot tell which cached messages were deleted.
     """
     page = await reader.read_strict(
         room_id=room_id,
         thread_id=thread_id,
         limit=HYDRATED_PROMPT_WINDOW_MESSAGES,
     )
-    # A strict read proves nothing is pending. It does not prove the walk that
-    # populated the conversation reached the beginning of it.
-    truncated = await reader.hydration_was_truncated(room_id=room_id, thread_id=thread_id)
-    return projected_thread_history(page, complete=not truncated)
+    recovery_blocks_history = page.room_recovery_truncated and not allow_truncated_room_recovery
+    return projected_thread_history(page, complete=not (page.hydration_truncated or recovery_blocks_history))
 
 
 async def refetched_thread_history(

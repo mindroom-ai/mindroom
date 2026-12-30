@@ -77,6 +77,8 @@ class TurnOrigin:
     automation_origin: str | None = None
     restrictions: TurnRestrictions = field(default_factory=TurnRestrictions)
     silent: bool = False
+    # Matrix ingress verified this one direct physical author for the whole turn.
+    _human_authored: bool = field(default=False, kw_only=True, repr=False)
 
     # LEGACY_COMPAT: Silent schedule origins encoded quiet delivery in the source kind.
     # Legacy format: `source_kind="silent_scheduled"` without `silent` (Last legacy release: v2026.12.166).
@@ -86,6 +88,10 @@ class TurnOrigin:
         """Keep silent schedules quiet even in reconstructed origins that predate the flag."""
         if self.source_kind == SILENT_SCHEDULE_SOURCE_KIND:
             object.__setattr__(self, "silent", True)
+
+    def silent_reply_metadata(self, source: dict[str, str] | None) -> dict[str, str] | None:
+        """Stamp replies only for silent wakes; visible automation attribution is for audits only."""
+        return source if self.silent else None
 
     @property
     def may_dispatch_without_mention(self) -> bool:
@@ -136,7 +142,7 @@ class TurnOrigin:
     @property
     def may_be_superseded_by_newer_requester_turn(self) -> bool:
         """Return whether replay guards may skip this turn when a newer requester prompt exists."""
-        return self.may_answer_interactive_prompt
+        return self.automation_origin is None and self.may_answer_interactive_prompt
 
     @property
     def effective_automation_origin(self) -> str | None:

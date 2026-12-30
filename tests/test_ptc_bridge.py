@@ -192,7 +192,7 @@ PY
     with tool_runtime_context(runtime):
         response = await ai.ai_response(_turn(runtime, "minimal"), runtime.runtime_paths, runtime.config)
     assert "done" in response.text
-    assert offered_tools(provider.requests[0]) == ["bash"]
+    assert offered_tools(provider.requests[0]) == ["bash", "start_goal"]
     output = _tool_output(provider)
     assert json.loads(output.strip()) == {"answer": 42}, output
     assert not running_api._owners
@@ -217,7 +217,9 @@ async def test_raw_delegation_keeps_child_bash_output_and_bounds_parent_trace(
     child_report = "Report: " + "y" * (8 * 1024) + "end of child report"
     child = ScriptedProvider(steps=[[("bash", {"command": f"printf %s {shlex.quote(bash_output)}"})], child_report])
     code = """\
-report = tool("delegate", "run_subagent", agent_name="helper", task="Report", title="Report", minimal=True)
+import json
+delivery = tool("delegate", "run_subagent", agent_name="helper", task="Report", title="Report", minimal=True)
+report = json.loads(delivery)["result"]
 assert report.startswith("Report: ") and "end of child report" in report, report
 "child report received"
 """

@@ -17,8 +17,7 @@ vi.mock("@/components/ui/use-toast", () => ({
 
 // ModelAccounts owns its own request tests; this suite uses ordered raw-editor fetch mocks.
 vi.mock("@/connections/ModelAccounts", () => ({
-  ModelAccounts: ({ shared }: { shared: boolean }) =>
-    shared ? <div data-testid="shared-model-connections" /> : null,
+  ModelAccounts: () => <div data-testid="shared-model-connections" />,
 }));
 
 // The egress panel has its own tests and fetches on mount, which would consume

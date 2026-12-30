@@ -17,6 +17,7 @@ from mindroom.shell.background_log import BackgroundLogPolicy
 from mindroom.shell.process import ManagedProcess
 from mindroom.shell.registry import ProcessRegistry
 from mindroom.shell.runner import ActiveCommand
+from tests.process_helpers import fork_child_holding_stdio_script
 from tests.test_shell_async import _get_toolkit
 
 if TYPE_CHECKING:
@@ -56,26 +57,6 @@ async def _assert_pid_dead(pid: int) -> None:
         await asyncio.sleep(0.05)
     message = f"Subprocess {pid} is still alive"
     raise AssertionError(message)
-
-
-def _fork_child_holding_stdio_script() -> str:
-    return (
-        "import os\n"
-        "import pathlib\n"
-        "import signal\n"
-        "import sys\n"
-        "import time\n"
-        "stop_file = pathlib.Path(sys.argv[2])\n"
-        "def stop_child(signum, frame):\n"
-        "    stop_file.write_text('stopped', encoding='utf-8')\n"
-        "    os._exit(0)\n"
-        "pid = os.fork()\n"
-        "if pid:\n"
-        "    pathlib.Path(sys.argv[1]).write_text(str(pid), encoding='utf-8')\n"
-        "    sys.exit(0)\n"
-        "signal.signal(signal.SIGTERM, stop_child)\n"
-        "time.sleep(30)\n"
-    )
 
 
 async def _stop_recorded_child(pid: int, stop_file: Path) -> None:
@@ -253,7 +234,7 @@ async def test_run_shell_command_cancellation_after_foreground_exit_does_not_ter
     run_shell_command = _get_run_shell_command(tmp_path)
     pid_file = tmp_path / "inherited-child.pid"
     stop_file = tmp_path / "inherited-child.stopped"
-    command = [sys.executable, "-c", _fork_child_holding_stdio_script(), str(pid_file), str(stop_file)]
+    command = [sys.executable, "-c", fork_child_holding_stdio_script(), str(pid_file), str(stop_file)]
     grace_entered = asyncio.Event()
     release_grace = asyncio.Event()
 

@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import nio
 import pytest
@@ -96,6 +97,50 @@ async def test_icons_are_content_cached_and_matrix_only(tmp_path: Path) -> None:
     changed, revision = await catalog.snapshot(config)
     assert changed[0]["icon_url"] == "mxc://example.org/next"
     assert revision != first[1]
+
+
+@pytest.mark.asyncio
+async def test_warm_picker_batches_shared_local_icons(tmp_path: Path) -> None:
+    """Reopening the picker batches reads, but the next snapshot still sees edited bytes."""
+    paths = test_runtime_paths(tmp_path)
+    directory = paths.config_path.parent
+    directory.mkdir(parents=True, exist_ok=True)
+    icons = [directory / "a.png", directory / "b.png"]
+    Image.new("RGB", (2, 2), "red").save(icons[0])
+    Image.new("RGB", (2, 2), "green").save(icons[1])
+    config = Config(
+        models={
+            f"model-{i:02}": ModelConfig(provider="openai", id="example", icon=icons[i % 2].name)
+            for i in reversed(range(32))
+        },
+    )
+    client = AsyncMock(spec=nio.AsyncClient)
+    client.upload.side_effect = [
+        (nio.UploadResponse(f"mxc://example.org/{name}"), None) for name in ("a", "b", "edited")
+    ]
+    catalog = ModelCatalog(client=client, runtime_paths=paths)
+    first = await catalog.snapshot(config)
+
+    with (
+        patch.object(asyncio, "to_thread", wraps=asyncio.to_thread) as offloads,
+        patch.object(type(directory), "open", autospec=True, side_effect=type(directory).open) as opens,
+    ):
+        assert await catalog.snapshot(config) == first
+    assert offloads.await_count == 1
+    assert sorted(call.args[0] for call in opens.call_args_list if call.args[0] in icons) == icons
+    assert client.upload.await_count == 2
+
+    before = icons[0].stat()
+    Image.new("RGB", (2, 2), "blue").save(icons[0])
+    assert icons[0].stat().st_size == before.st_size
+    os.utime(icons[0], ns=(before.st_atime_ns, before.st_mtime_ns))
+    config.models["model-00"].display_name = "Renamed"
+    changed, revision = await catalog.snapshot(config)
+    assert [entry["key"] for entry in changed] == [f"model-{i:02}" for i in range(32)]
+    assert changed[0]["display_name"] == "Renamed"
+    assert [entry["icon_url"] for entry in changed] == ["mxc://example.org/edited", "mxc://example.org/b"] * 16
+    assert revision != first[1]
+    assert client.upload.await_count == 3
 
 
 @pytest.mark.parametrize("kind", ["missing", "svg", "oversize", "directory", "external", "bad_mxc"])

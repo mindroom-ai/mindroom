@@ -10,13 +10,13 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from mindroom.api.app_state import app_state
-from mindroom.api.auth import require_connections_user, require_same_origin
 from mindroom.api.config_lifecycle import rebind_current_request_snapshot
 from mindroom.api.connection_agents import (
     CONNECTIONS_HEADERS,
     SHARED_CREDENTIALS_GATEWAY_MESSAGE,
     resolve_connection_user,
 )
+from mindroom.api.connections_api_session import require_connections_api_mutation, require_connections_api_user
 from mindroom.api.mcp_identity import resolve_gateway_connections_owner
 from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.mcp_gateway.selection import SelectionAccessDeniedError
@@ -49,7 +49,7 @@ class _SelectionRuntime(Protocol):
 
 
 async def _selection_choices(request: Request, origin: str) -> AgentSelections:
-    require_same_origin(request, origin, detail="Selection changes require a same-origin request")
+    require_connections_api_mutation(request, origin=origin, detail="Selection changes require a same-origin request")
     if request.headers.get("content-type", "").split(";", 1)[0] != "application/json":
         raise HTTPException(415, "JSON content required")
     try:
@@ -108,7 +108,7 @@ async def _handle_selection(
     request: Request,
     runtime_for_request: Callable[[Request], _SelectionRuntime],
 ) -> JSONResponse:
-    user = await require_connections_user(request)
+    user = await require_connections_api_user(request)
     try:
         runtime = runtime_for_request(request)
     except HTTPException as exc:
@@ -158,7 +158,7 @@ def selection_routes(runtime_for_request: Callable[[Request], _SelectionRuntime]
             return JSONResponse(
                 {"detail": exc.detail},
                 status_code=exc.status_code,
-                headers=CONNECTIONS_HEADERS,
+                headers={**(exc.headers or {}), **CONNECTIONS_HEADERS},
             )
         except SelectionAccessDeniedError:
             return JSONResponse(

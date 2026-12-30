@@ -1,11 +1,48 @@
-"""Regression tests for Linux procfs liveness checks."""
+"""Regression tests for subprocess helpers."""
 
+import os
+import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
-from tests.process_helpers import assert_linux_pid_not_running, linux_pid_is_running
+from tests.process_helpers import assert_linux_pid_not_running, linux_pid_is_running, with_sigterm_wait
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Signal waits require POSIX")
+@pytest.mark.parametrize("delivery", ["missing", "pending", "during", "unbounded"])
+def test_sigterm_wait(delivery: str) -> None:
+    """Only TERM can reach cleanup, including TERM queued before entering the wait."""
+    script = with_sigterm_wait("""\
+import os, sys, threading
+
+block_sigterm()
+delivery = sys.argv[1]
+wait = wait_for_sigterm if delivery == 'unbounded' else arm_sigterm_timeout(1 if delivery == 'missing' else 5)
+if delivery == 'pending':
+    os.kill(os.getpid(), signal.SIGTERM)
+elif delivery in {'during', 'unbounded'}:
+    threading.Timer(0.1, os.kill, (os.getpid(), signal.SIGTERM)).start()
+wait()
+print('cleaned up')
+""")
+    # This probe has no descendants; subprocess.run kills and reaps it on timeout.
+    result = subprocess.run(
+        [sys.executable, "-c", script, delivery],
+        capture_output=True,
+        text=True,
+        timeout=3,
+        check=False,
+    )
+    if delivery == "missing":
+        assert result.returncode != 0
+        assert "timed out waiting for SIGTERM" in result.stderr
+        assert not result.stdout
+    else:
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == "cleaned up\n"
 
 
 @pytest.mark.parametrize("error", [FileNotFoundError, ProcessLookupError])

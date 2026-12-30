@@ -221,15 +221,13 @@ class _AppResponse(StreamingResponse):
                 _SERVER_HEADERS,
             )
         ]
-        self._upstream = upstream
-        self._held = held
+        self._held = held.pop_all()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         """Stream the answer, then close the app connection."""
         try:
             await super().__call__(scope, receive, send)
         finally:
-            self._upstream.close()
             await self._held.aclose()
 
 
@@ -254,6 +252,7 @@ async def _service_in_use(app: FastAPI, plugin: str, name: str, idle_timeout_sec
         yield
     finally:
         task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 async def _relay(
@@ -267,22 +266,22 @@ async def _relay(
     headers = _end_to_end(request.headers.items(), frozenset({"host", _TOKEN_HEADER, _SERVICE_SECRET_HEADER}))
     if secret is not None:
         headers.append((_SERVICE_SECRET_HEADER, secret))
-    held = AsyncExitStack()
-    await held.enter_async_context(in_use)
-    session = await held.enter_async_context(aiohttp.ClientSession(auto_decompress=False, timeout=_TIMEOUT))
-    try:
-        upstream = await session.request(
-            request.method,
-            url,
-            headers=headers,
-            data=request.stream() if has_body else None,
-            allow_redirects=False,
-            skip_auto_headers=(*_AIOHTTP_DEFAULT_HEADERS, "Content-Type"),
-        )
-    except (aiohttp.ClientError, TimeoutError, OSError):
-        await held.aclose()
-        raise _refused(502, f"The app on port {url.port} did not answer.") from None
-    return _AppResponse(upstream, held)
+    async with AsyncExitStack() as held:
+        await held.enter_async_context(in_use)
+        session = await held.enter_async_context(aiohttp.ClientSession(auto_decompress=False, timeout=_TIMEOUT))
+        try:
+            upstream = await session.request(
+                request.method,
+                url,
+                headers=headers,
+                data=request.stream() if has_body else None,
+                allow_redirects=False,
+                skip_auto_headers=(*_AIOHTTP_DEFAULT_HEADERS, "Content-Type"),
+            )
+        except (aiohttp.ClientError, TimeoutError, OSError):
+            raise _refused(502, f"The app on port {url.port} did not answer.") from None
+        held.callback(upstream.close)
+        return _AppResponse(upstream, held)
 
 
 async def _send_denial(websocket: WebSocket, response: Response) -> None:

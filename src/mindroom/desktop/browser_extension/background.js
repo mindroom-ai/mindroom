@@ -1,3 +1,5 @@
+import { TAB_OWNERSHIP_STORAGE_KEY, INSTANCE_ID_STORAGE_KEY, RELOAD_HANDOFF_STORAGE_KEY, storedReloadState } from "./reload_handoff.js";
+
 const HOST_NAME = "chat.mindroom.browser";
 const DEBUGGER_VERSION = "1.3";
 const KEEPALIVE_ALARM = "mindroom-keepalive";
@@ -12,10 +14,7 @@ const MINDROOM_GROUP_TITLE = "MindRoom";
 const MINDROOM_GROUP_COLOR = "blue";
 const TAB_EDIT_RETRY_MS = 150;
 const TAB_GROUP_ID_NONE = chrome.tabGroups?.TAB_GROUP_ID_NONE ?? -1;
-const TAB_OWNERSHIP_STORAGE_KEY = "mindroomTabOwnership";
-const INSTANCE_ID_STORAGE_KEY = "mindroomInstanceId";
 const PAUSED_STORAGE_KEY = "mindroomPaused";
-const RELOAD_HANDOFF_STORAGE_KEY = "mindroomReloadHandoff";
 const localStorageArea = chrome.storage?.local;
 const sessionStorageArea = chrome.storage?.session;
 const BLOCKED_PREFIXES = [
@@ -145,7 +144,7 @@ function ensureOwnershipLoaded() {
     if (paused) updateBadge();
     const stored = session.status === "fulfilled" ? session.value : undefined;
     const handoff = local.status === "fulfilled" ? local.value?.[RELOAD_HANDOFF_STORAGE_KEY] : undefined;
-    const savedId = stored?.[INSTANCE_ID_STORAGE_KEY] ?? handoff?.instanceId;
+    const { ownership: saved, instanceId: savedId } = storedReloadState(stored, handoff);
     instanceId = typeof savedId === "string" && savedId ? savedId : crypto.randomUUID();
     if (handoff) {
       try { await localStorageArea.remove(RELOAD_HANDOFF_STORAGE_KEY); } catch { /* best-effort */ }
@@ -154,27 +153,32 @@ function ensureOwnershipLoaded() {
       if (instanceId !== stored?.[INSTANCE_ID_STORAGE_KEY]) {
         await sessionStorageArea?.set({ [INSTANCE_ID_STORAGE_KEY]: instanceId });
       }
-      const sessionSaved = stored?.[TAB_OWNERSHIP_STORAGE_KEY];
-      const saved = sessionSaved && typeof sessionSaved === "object" ? sessionSaved : handoff;
       if (!saved || typeof saved !== "object") return;
       const liveTabs = await chrome.tabs.query({});
-      const liveIds = new Set(
-        (Array.isArray(liveTabs) ? liveTabs : []).map((tab) => tab?.id).filter((id) => typeof id === "number"),
+      const liveGroupIds = new Map(
+        (Array.isArray(liveTabs) ? liveTabs : []).filter((tab) => typeof tab?.id === "number").map((tab) => [tab.id, tab.groupId]),
       );
       let pruned = false;
       for (const id of Array.isArray(saved.userKeptTabs) ? saved.userKeptTabs : []) {
-        if (typeof id !== "number" || !liveIds.has(id)) pruned = true;
+        if (typeof id !== "number" || !liveGroupIds.has(id)) pruned = true;
         else if (!agentCreatedTabs.has(id)) userKeptTabs.add(id);
       }
       const popupIds = new Set(Array.isArray(saved.agentPopupTabs) ? saved.agentPopupTabs : []);
       for (const id of Array.isArray(saved.agentCreatedTabs) ? saved.agentCreatedTabs : []) {
-        if (typeof id !== "number" || !liveIds.has(id)) pruned = true;
+        if (typeof id !== "number" || !liveGroupIds.has(id)) pruned = true;
         else if (!userKeptTabs.has(id)) agentCreatedTabs.set(id, { popup: popupIds.has(id) });
       }
       for (const entry of Array.isArray(saved.agentTabGroupIds) ? saved.agentTabGroupIds : []) {
         const [id, gid] = Array.isArray(entry) ? entry : [];
-        if (typeof id !== "number" || typeof gid !== "number" || !liveIds.has(id) || !isAgentOwnedTab(id)) pruned = true;
-        else if (!agentTabGroupIds.has(id)) agentTabGroupIds.set(id, gid);
+        const liveGroupId = liveGroupIds.get(id);
+        if (typeof id !== "number" || typeof gid !== "number" || !liveGroupIds.has(id) || !isAgentOwnedTab(id)) pruned = true;
+        else if (!agentTabGroupIds.has(id)) {
+          // The worker may have missed tabs.onUpdated when the tab left its group.
+          if (gid !== TAB_GROUP_ID_NONE && typeof liveGroupId === "number" && liveGroupId !== gid) {
+            promoteAgentTab(id, { persist: false });
+            pruned = true;
+          } else agentTabGroupIds.set(id, gid);
+        }
       }
       if (pruned || handoff) await persistTabOwnership();
     } catch { /* best-effort */ }
@@ -281,11 +285,11 @@ function groupAgentTab(tabId, windowId) {
   return next;
 }
 
-function promoteAgentTab(tabId) {
+function promoteAgentTab(tabId, { persist = true } = {}) {
   if (!agentCreatedTabs.delete(tabId)) return false;
   agentTabGroupIds.delete(tabId);
   userKeptTabs.add(tabId);
-  persistTabOwnership();
+  if (persist) persistTabOwnership();
   return true;
 }
 
@@ -823,6 +827,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     await ensureOwnershipLoaded();
     switch (message?.action) {
       case "getStatus":
+        updateBadge(); // Restore the badge if the popup cleared it while the worker was unreachable.
         return await buildPopupStatus();
       case "checkReload":
         return { reloadVersion: await availableReloadVersion() };

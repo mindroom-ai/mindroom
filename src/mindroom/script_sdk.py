@@ -98,19 +98,22 @@ class MindRoomTools:
         self._structured_shell = structured_shell
         self._next_warning_at = -math.inf
 
-    def call(self, toolkit_name: str, function_name: str, /, **arguments: object) -> object:
+    def call(self, toolkit_name: str | None, function_name: str, /, **arguments: object) -> object:
         """Execute one logical governed call and poll only its stable call ID."""
         call_id = uuid.uuid4().hex
         wire_arguments = json_wire_arguments(arguments, call_id=call_id)
-        structured_shell = self._structured_shell and (toolkit_name, function_name) == ("shell", "run_shell_command")
+        structured_shell = (
+            self._structured_shell and toolkit_name in (None, "shell") and function_name == "run_shell_command"
+        )
         arguments_digest = digest_arguments(wire_arguments, structured_shell=structured_shell)
         payload: dict[str, object] = {
             "run_id": self._transport.run_id,
             "call_id": call_id,
-            "toolkit_name": toolkit_name,
             "function_name": function_name,
             "arguments": wire_arguments,
         }
+        if toolkit_name is not None:
+            payload["toolkit_name"] = toolkit_name
         if structured_shell:
             payload["structured_shell"] = True
         run_id = urllib.parse.quote(self._transport.run_id, safe="")
@@ -122,7 +125,7 @@ class MindRoomTools:
                 path,
                 payload if method == "POST" else None,
                 call_id=call_id,
-                toolkit_name=toolkit_name,
+                toolkit_name="" if toolkit_name is None else toolkit_name,
                 function_name=function_name,
                 arguments_digest=arguments_digest,
             )

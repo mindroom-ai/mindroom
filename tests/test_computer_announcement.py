@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock
 
@@ -15,7 +14,6 @@ from mindroom.agents import create_agent
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
-from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools import computer_announcement
 from mindroom.custom_tools.browser import BrowserTools
@@ -31,6 +29,7 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.toolkits import adapt_toolkit
 from tests.agent_tool_helpers import detached_policy
+from tests.bot_helpers import _hook_plugin
 from tests.chat_ui_contract_fixture import make_chat_ui_context
 from tests.fakes.scripted_model import ScriptedModel
 from tests.runtime_fixture_helpers import bind_runtime_paths
@@ -355,14 +354,7 @@ async def test_announcement_runs_inside_the_tool_hook_policy(
     async def decline(ctx: ToolBeforeCallContext) -> None:
         ctx.decline("browsing is paused")
 
-    plugin = SimpleNamespace(
-        name="policy",
-        discovered_hooks=(decline,),
-        discovered_automations=(),
-        entry_config=PluginEntryConfig(path="./plugins/policy", settings={}),
-        plugin_order=0,
-    )
-    registry = HookRegistry.from_plugins([plugin])
+    registry = HookRegistry.from_plugins([_hook_plugin("policy", [decline])])
     bridge = detached_policy(registry)
     config, runtime_paths = _agent(tmp_path, ["browser", "chat_ui"])
     toolkit = _fake_browser(events)

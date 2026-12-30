@@ -9,7 +9,7 @@ import nio
 import pytest
 
 from mindroom import interactive
-from mindroom.interactive_models import InteractiveSelection
+from mindroom.interactive_models import InteractiveSelection, interactive_prompt_from_content
 from mindroom.matrix.message_builder import markdown_to_html
 from tests.cpu_budget_helpers import cpu_budget
 from tests.runtime_fixture_helpers import make_matrix_client_mock
@@ -39,6 +39,108 @@ def test_parse_and_format_interactive_handles_many_unclosed_openers() -> None:
             response = interactive.parse_and_format_interactive(text, extract_mapping=True)
         assert response.interactive_metadata is not None
         assert response.formatted_text.startswith("Pick one\n")
+
+
+def test_nonfirst_recommendation_round_trips_through_frozen_metadata_and_matrix_content() -> None:
+    """The hint identifies a reaction, not an answer or a change to the fallback text."""
+    text = """```interactive
+{"question":"Which format?","options":[{"emoji":"📄","label":"PDF","value":"pdf"},
+{"emoji":"🗂️","label":"Archive","value":"zip","recommended":true}]}
+```"""
+    response = interactive.parse_and_format_interactive(text, extract_mapping=True)
+    plain = interactive.parse_and_format_interactive(text.replace(',"recommended":true', ""), extract_mapping=True)
+    assert response.formatted_text == plain.formatted_text
+    assert response.interactive_metadata is not None
+    assert plain.interactive_metadata is not None
+    assert response.interactive_metadata.options_list == plain.interactive_metadata.options_list
+    frozen = json.loads(json.dumps(response.interactive_metadata.to_metadata()))
+    restored = interactive.InteractiveMetadata.from_metadata(frozen)
+    assert restored is not None
+    assert restored == response.interactive_metadata
+    content = interactive.build_prompt_content(restored, creator_agent="exporter", source_event_id="$request")
+    payload = {
+        "creator_agent": "exporter",
+        "option_labels": {"1": "PDF", "2": "Archive", "📄": "PDF", "🗂️": "Archive"},
+        "options": {"1": "pdf", "2": "zip", "📄": "pdf", "🗂️": "zip"},
+        "question_text": "Which format?",
+        "source_event_id": "$request",
+        "recommended_key": "🗂️",
+    }
+    assert content["io.mindroom.interactive"] == payload
+    prompt = interactive_prompt_from_content(content)
+    assert prompt is not None
+    assert prompt.recommended_key == "🗂️"
+
+    # Old payloads and corrupt hints must still decode as the same answerable question.
+    old_content = interactive.build_prompt_content(
+        plain.interactive_metadata,
+        creator_agent="exporter",
+        source_event_id="$request",
+    )
+    assert old_content["io.mindroom.interactive"] == {
+        key: value for key, value in payload.items() if key != "recommended_key"
+    }
+    old_prompt = interactive_prompt_from_content(old_content)
+    assert old_prompt is not None
+    assert old_prompt.recommended_key is None
+    old_frozen = plain.interactive_metadata.to_metadata()
+    assert "recommended_key" not in old_frozen
+    assert interactive.InteractiveMetadata.from_metadata(old_frozen) == plain.interactive_metadata
+    for bad_key in (True, "2", "zip", "🗂", "🔍"):
+        frozen["recommended_key"] = bad_key
+        bad_content = {"io.mindroom.interactive": {**payload, "recommended_key": bad_key}}
+        assert interactive.InteractiveMetadata.from_metadata(frozen) == plain.interactive_metadata
+        assert interactive_prompt_from_content(bad_content) == old_prompt
+
+
+@pytest.mark.parametrize(
+    ("emojis", "hints"),
+    [
+        pytest.param(["📄", "🗂️"], {1: "true"}, id="truthy-string"),
+        pytest.param(["📄", "🗂️"], {1: 1}, id="truthy-number"),
+        pytest.param(["📄", "🗂️"], {0: True, 1: True}, id="multiple"),
+        pytest.param(["☎", "☎️"], {0: True}, id="first-duplicate"),
+        pytest.param(["☎", "☎️"], {1: True}, id="rewritten-duplicate"),
+        pytest.param(["📄", "1️"], {1: True}, id="numeric-alias"),
+        pytest.param(["📄", None], {1: True}, id="default-emoji"),
+        pytest.param(["📄", "🗂️", "🔍", "📊", "📦", "🖨️"], {5: True}, id="truncated"),
+    ],
+)
+def test_unusable_recommendations_leave_the_question_unchanged(
+    emojis: list[str | None],
+    hints: dict[int, object],
+) -> None:
+    """Malformed or ambiguous advice must not change rendering, answers or registration."""
+    options: list[dict[str, object]] = [{"emoji": key, "label": f"Choice {i}"} for i, key in enumerate(emojis)]
+    advised = [{**opt, "recommended": hints.get(i, False)} for i, opt in enumerate(options)]
+
+    def block(items: list[dict[str, object]]) -> str:
+        return f"```interactive\n{json.dumps({'options': items})}\n```"
+
+    plain = interactive.parse_and_format_interactive(block(options), extract_mapping=True)
+    assert plain.interactive_metadata is not None
+    assert plain.interactive_metadata.recommended_key is None
+    assert interactive.parse_and_format_interactive(block(advised), extract_mapping=True) == plain
+
+
+def test_only_the_recommendation_is_dropped_if_it_overflows_the_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Budget for the escaped key exactly; one byte less still keeps the whole question."""
+    text = '```interactive\n{"options":[{"emoji":"🗂️","label":"Archive","recommended":true}]}\n```'
+    hinted = interactive.parse_and_format_interactive(text, extract_mapping=True)
+    assert hinted.interactive_metadata is not None
+    assert hinted.interactive_metadata.recommended_key == "🗂️"
+    payload = {
+        "question_text": hinted.interactive_metadata.question_text,
+        "options": hinted.interactive_metadata.option_map,
+        "option_labels": hinted.interactive_metadata.option_labels,
+        "recommended_key": "🗂️",
+    }
+    size = len(json.dumps(payload, ensure_ascii=True, separators=(",", ":")))
+    monkeypatch.setattr(interactive, "_MAX_PROMPT_METADATA_BYTES", size)
+    assert interactive.parse_and_format_interactive(text, extract_mapping=True) == hinted
+    monkeypatch.setattr(interactive, "_MAX_PROMPT_METADATA_BYTES", size - 1)
+    plain = interactive.parse_and_format_interactive(text.replace(',"recommended":true', ""), extract_mapping=True)
+    assert interactive.parse_and_format_interactive(text, extract_mapping=True) == plain
 
 
 @pytest.fixture

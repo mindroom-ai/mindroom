@@ -107,6 +107,10 @@ class ApprovalStore(PrincipalRows):
             grant_scope=grant_scope,
         )
 
+    async def detached_arguments_match(self, call: CallKey, arguments_digest: str | None) -> bool:
+        """Verify approval binding before a replayed policy approval can bypass asking again."""
+        return await self._read(approval_calls.detached_arguments_match, call=call, arguments_digest=arguments_digest)
+
     async def detached_decision(self, call: CallKey) -> BackgroundApprovalDecision | None:
         """Return one detached call's decision, if it has one."""
         return await self._read(approval_calls.detached_decision, call)
@@ -328,6 +332,20 @@ class ApprovalStore(PrincipalRows):
     async def approval_continuation(self, approval_id: str) -> ApprovalContinuation | None:
         """Return one principal-owned paused run by its stable identity."""
         return await self._read(approval_continuations.get, approval_id=approval_id)
+
+    async def checkpoint_memory_exposures(
+        self,
+        continuation: ApprovalContinuation,
+        exposures: tuple[tuple[str, str], ...],
+        destination: str,
+    ) -> bool:
+        """Checkpoint a resumed reply's memory only while its span still owns this generation."""
+        return await self._write(
+            approval_continuations.checkpoint_memory_exposures,
+            continuation,
+            exposures,
+            destination,
+        )
 
     async def claim_approval_resume(
         self,

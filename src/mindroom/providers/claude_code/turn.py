@@ -28,7 +28,6 @@ from mindroom.llm.usage import add_usage
 from mindroom.logging_config import get_logger
 from mindroom.providers.anthropic.wire import parse_claude_usage, stop_reason_of
 from mindroom.providers.assistant_turn import finished_turn
-from mindroom.providers.claude_code.session import NOT_SIGNED_IN
 from mindroom.providers.claude_code.tool_naming import TOOL_PREFIX
 from mindroom.providers.errors import classify_provider_error
 from mindroom.providers.session_prompt import answer_of
@@ -37,11 +36,10 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
     from claude_agent_sdk import Message as ClaudeMessage
-    from claude_agent_sdk import RateLimitInfo
 
     from mindroom.llm.provider import ModelIdentity, StopReason
     from mindroom.llm.provider import StreamEvent as ModelEvent
-    from mindroom.llm.usage import MessageMetrics
+    from mindroom.llm.usage import MessageMetrics, TokenCounts
     from mindroom.providers.assistant_turn import TurnTimer
     from mindroom.providers.claude_code.session import LiveSession
 
@@ -84,6 +82,7 @@ class _Step:
     reasoning: list[str] = field(default_factory=list)
     calls: list[dict[str, Any]] = field(default_factory=list)
     usage: MessageMetrics | None = None
+    request_tokens: list[TokenCounts] = field(default_factory=list)
     current: dict[str, Any] | None = None
     seen: dict[str | None, bool] = field(default_factory=dict)
     streaming: str | None = None
@@ -100,8 +99,12 @@ class _Step:
     saw_thinking: bool = False
 
     def _reported(self) -> list[ModelEvent]:
-        partial = add_usage(self.usage, None if self.current is None else _metrics(self.current))
-        return [] if partial is None else [UsageReported(partial, final=False)]
+        current = None if self.current is None else _metrics(self.current)
+        partial = add_usage(self.usage, current)
+        if partial is None:
+            return []
+        requests = tuple(self.request_tokens) if current is None else (*self.request_tokens, current.tokens)
+        return [UsageReported(partial, final=False, request_tokens=requests)]
 
     def _say(self, text: str, message_id: str | None) -> list[ModelEvent]:
         """Keep a piece of the answer's text, a blank line after the text of an earlier model message."""
@@ -117,7 +120,9 @@ class _Step:
 
     def _count(self, usage: dict[str, Any], session: LiveSession) -> None:
         """Add the usage of a model message that ended."""
-        self.usage = add_usage(self.usage, _metrics(usage))
+        metrics = _metrics(usage)
+        self.usage = add_usage(self.usage, metrics)
+        self.request_tokens.append(metrics.tokens)
         for counter in _COUNTERS:
             session.counted[counter] = session.counted.get(counter, 0) + (usage.get(counter) or 0)
 
@@ -151,7 +156,7 @@ class _Step:
 
     def _end(self, result: ResultMessage, session: LiveSession) -> None:
         """End the step with the result of Claude Code's turn, raising for a turn that failed."""
-        failure = _turn_failure(result, error=self.error, rejected=session.rejected, provider=session.provider)
+        failure = _turn_failure(result, error=self.error, session=session)
         if failure is None and self.calls:
             # Without the end of the model message that made them, the process never waited on these calls.
             msg = "Claude Code ended its turn without waiting for MindRoom's tool results."
@@ -244,11 +249,12 @@ class _Step:
             # The text of a request that failed is Claude Code's diagnostic, not an answer.
             self.error = message.error
             return []
+        events: list[ModelEvent] = []
         if message.message_id not in self.seen:
             self.seen[message.message_id] = False
             if message.usage is not None:
                 self._count(message.usage, session)
-        events: list[ModelEvent] = []
+                events = self._reported()
         unoffered = False
         for block in message.content:
             self.saw_thinking |= isinstance(block, ThinkingBlock)
@@ -288,8 +294,7 @@ def _turn_failure(
     result: ResultMessage,
     *,
     error: str | None,
-    rejected: RateLimitInfo | None,
-    provider: str,
+    session: LiveSession,
 ) -> ProviderError | None:
     """Return the error of a Claude Code turn that ``result`` ended in failure, or None for one that succeeded.
 
@@ -299,12 +304,18 @@ def _turn_failure(
     status = result.api_error_status
     if not result.is_error and (status is None or status < 400):
         return None
+    provider, rejected = session.provider, session.rejected
     text = result.result or "\n".join(result.errors or ()) or "Claude Code could not finish its reply"
+    text = session.target.redact(text)
     if error == "authentication_failed" or "/login" in text:
-        return AuthenticationFailed(NOT_SIGNED_IN, provider=provider, status_code=401)
+        return AuthenticationFailed(
+            f"Claude Code is not signed in. {session.target.sign_in_hint}",
+            provider=provider,
+            status_code=401,
+        )
     rejected = rejected if rejected is not None and rejected.status == "rejected" else None
     if error == "rate_limit" or (rejected is not None and status == 429):
-        window = (rejected.rate_limit_type or "").replace("_", " ") if rejected is not None else ""
+        window = session.target.redact(rejected.rate_limit_type or "").replace("_", " ") if rejected is not None else ""
         message = f"Claude subscription limit reached ({window})." if window else "Claude subscription limit reached."
         reset_in: float | None = None
         if rejected is not None and rejected.resets_at:
@@ -350,8 +361,10 @@ async def read_step(session: LiveSession, identity: ModelIdentity, timer: TurnTi
     while step.stop_reason is None:
         message = await session.process.messages.get()
         if isinstance(message, Exception):
-            msg = f"Claude Code stopped: {message}"
-            raise ProviderUnavailable(msg, provider=identity.provider) from message
+            msg = f"Claude Code stopped: {session.target.redact(str(message))}"
+            raise ProviderUnavailable(msg, provider=identity.provider) from (
+                None if session.target.profile else message
+            )
         for event in timer.chunk(step.accept(message, session)):
             yield event
     if (failure := session.bridge.failure) is not None:
@@ -379,5 +392,6 @@ async def read_step(session: LiveSession, identity: ModelIdentity, timer: TurnTi
         usage=step.usage,
         stop_reason=step.stop_reason,
         raw_stop_reason=step.raw_stop_reason,
+        request_tokens=tuple(step.request_tokens),
     ):
         yield event

@@ -26,6 +26,7 @@ from mindroom.judgment.answers import (
 )
 from mindroom.judgment.execution import SHARED_CAPACITY, JudgmentCapacity, run_judgment
 from mindroom.judgment.state import MAX_BATCH_REQUEST_BYTES
+from mindroom.llm.errors import is_transient_status
 from mindroom.llm.usage import ProviderCall, TokenCounts
 
 if TYPE_CHECKING:
@@ -89,6 +90,7 @@ class JudgmentWire:
     encode: Callable[[dict[str, Any]], dict[str, object]]
     decode_probabilities: Callable[[object, tuple[str, ...]], WireAnswer[tuple[float | None, ...]]]
     decode_choice: Callable[[object, str], WireAnswer[WireChoice]]
+    auth_header: Callable[[str], dict[str, str]] = lambda key: {"Authorization": f"Bearer {key}"}
 
 
 def _reject_constant(_value: str) -> object:
@@ -191,14 +193,16 @@ def _closed_failures() -> Iterator[None]:
     try:
         yield
     except httpx.TimeoutException as error:
-        raise JudgmentError(failure="timeout") from error
+        raise JudgmentError(failure="timeout", retryable=True) from error
     except _ResponseTooLargeError as error:
         raise JudgmentError(failure="response_too_large") from error
     except httpx.HTTPStatusError as error:
-        failure = "rate_limited" if error.response.status_code in {429, 529} else "http_error"
-        raise JudgmentError(failure) from error
+        status = error.response.status_code
+        if status in {429, 529}:
+            raise JudgmentError(failure="rate_limited", retryable=True) from error
+        raise JudgmentError(failure="http_error", retryable=is_transient_status(status)) from error
     except httpx.HTTPError as error:
-        raise JudgmentError(failure="transport_error") from error
+        raise JudgmentError(failure="transport_error", retryable=True) from error
     except JudgmentModelDriftError as error:
         raise JudgmentError(failure="model_drift") from error
     except InvalidJudgmentResponseError as error:
@@ -258,7 +262,7 @@ class JudgmentClient:
             outbound = client.build_request(
                 "POST",
                 self._wire.endpoint,
-                headers={"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json"},
+                headers={**self._wire.auth_header(self._api_key), "Content-Type": "application/json"},
                 content=body,
                 timeout=self._timeout_seconds,
             )

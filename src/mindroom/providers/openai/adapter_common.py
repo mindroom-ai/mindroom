@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
+
+from pydantic import TypeAdapter, ValidationError
 
 from mindroom.llm.errors import ToolFreeRequestUnsupported
 from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT
@@ -14,7 +16,7 @@ from mindroom.providers.tool_policy import disables_tools
 from mindroom.providers.wire_options import merge_headers, non_secret_routing_headers
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection
+    from collections.abc import AsyncIterator, Callable, Collection
 
     from openai import AsyncOpenAI
 
@@ -26,8 +28,10 @@ __all__ = [
     "dynamic_routing_headers",
     "is_openrouter_endpoint",
     "native_tool_kind",
+    "raw_stream",
     "reject_native_tools",
     "request_settings",
+    "stream_int",
     "uses_openai_local_tokenizer",
     "with_large_fields_untyped",
 ]
@@ -35,6 +39,7 @@ __all__ = [
 
 # Groq Compound runs hosted tools on its own, which a decision that must not run tools cannot allow.
 _GROQ_COMPOUND_MODELS = frozenset({"groq/compound", "groq/compound-mini", "compound-beta", "compound-beta-mini"})
+_STREAM_INT = TypeAdapter(int)
 
 
 def is_openrouter_endpoint(route: str, endpoint: str | None) -> bool:
@@ -114,6 +119,26 @@ def with_large_fields_untyped(kwargs: Mapping[str, Any], large: Collection[str])
     """
     moved = {key: kwargs[key] for key in large if key in kwargs}
     return {**kwargs, **dict.fromkeys(moved, ()), "extra_body": {**moved, **(kwargs.get("extra_body") or {})}}
+
+
+def raw_stream(stream: Any) -> AsyncIterator[object]:  # noqa: ANN401 - heterogeneous SDK streams
+    """Use the SDK's raw JSON fast path for this stream, without changing SSE decoding or the client."""
+    from openai import AsyncStream  # noqa: PLC0415 - keep the SDK out of module import time
+
+    if isinstance(stream, AsyncStream):
+        # The SDK reads this once on first iteration; ``object`` bypasses model construction.
+        stream._cast_to = object
+    return cast("AsyncIterator[object]", stream)
+
+
+def stream_int(value: object) -> int | None:
+    """Keep the SDK's lax integer coercion for a raw SSE field without constructing its model."""
+    if type(value) is int or value is None:
+        return value
+    try:
+        return _STREAM_INT.validate_python(value)
+    except ValidationError:
+        return None
 
 
 @dataclass(frozen=True, slots=True)

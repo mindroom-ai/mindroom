@@ -24,7 +24,6 @@ from mindroom.active_runs import pause_current_active_run
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.constants import ROOM_THREAD_MODE_EVENT_TYPE
 from mindroom.custom_tools.attachment_helpers import resolve_requested_room_id, room_access_allowed
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.custom_tools.matrix_room import MatrixRoomTools
@@ -36,10 +35,14 @@ from mindroom.event_sources import EventSourceAccessDenial, EventSourceRegistry
 from mindroom.interactive_models import InteractivePrompt, interactive_prompt_content
 from mindroom.matrix import room_thread_reads
 from mindroom.matrix.client_visible_messages import RawRoomEventResponse, ResolvedVisibleMessage, latest_visible_sources
+from mindroom.matrix.event_types import BACKGROUND_JOBS_EVENT_TYPE
 from mindroom.matrix.room_thread_pages import RoomThreadsPageError
 from mindroom.matrix.state import MatrixState
+from mindroom.matrix_content_keys import ROOM_THREAD_MODE_EVENT_TYPE, SCHEDULED_TASK_EVENT_TYPES
+from mindroom.matrix_filtered_state import AUTHORIZATION_STATE_TYPES
 from mindroom.message_target import MessageTarget
 from mindroom.reactive_triggers.store import ReactiveTriggerStore
+from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
@@ -1801,10 +1804,14 @@ async def test_threads_omit_summary_when_thread_history_is_incomplete(failure: s
     tool = MatrixRoomTools()
     ctx = _make_context()
     history = [_summary_notice("$auto", "Automatic title", 3000)]
-    serve_conversation_reader(ctx.conversation_reader, history, room_id="!room:localhost", thread_id="$thread1")
-    if failure == "truncated":
-        ctx.conversation_reader.hydration_was_truncated.return_value = True
-    else:
+    serve_conversation_reader(
+        ctx.conversation_reader,
+        history,
+        room_id="!room:localhost",
+        thread_id="$thread1",
+        hydration_truncated=failure == "truncated",
+    )
+    if failure == "read-error":
         ctx.conversation_reader.read_strict.side_effect = RuntimeError("history unavailable")
 
     with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([_thread_event("$thread1")], None, False)):
@@ -1993,6 +2000,42 @@ def _four_roots() -> tuple[list[nio.Event], list[dict[str, object]]]:
         _tag_event("$busy", "snoozed", _SNOOZE),
     ]
     return roots, state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow", [None, "all"])
+async def test_threads_requests_only_state_the_listing_uses(workflow: str | None) -> None:
+    """Room mode always controls the listing; labels additionally need tag and task facts."""
+    resolved = _thread_event("$resolved")
+    ctx = _workflow_context([_ROOM_MODE_STATE, _tag_event("$resolved", "resolved")])
+    assert ctx.orchestrator is not None
+    ctx.orchestrator.reactive_triggers.event_sources = EventSourceRegistry(lambda: ctx.config, AsyncMock())
+    full_state = ctx.client.room_get_state.return_value
+
+    async def select(_client: nio.AsyncClient, room_id: str, event_types: tuple[str, ...]) -> nio.RoomGetStateResponse:
+        return nio.RoomGetStateResponse([event for event in full_state.events if event["type"] in event_types], room_id)
+
+    read = AsyncMock(side_effect=select)
+    with (
+        patch.object(type(ctx.client), "room_get_filtered_state", read, create=True),
+        tool_runtime_context(ctx),
+        patch(_MOCK_TARGET, return_value=([resolved], None, False)) as listing,
+    ):
+        payload = json.loads(await MatrixRoomTools().matrix_room(action="threads", workflow=workflow))
+    assert listing.await_args.kwargs["include_standalone_roots"] is False
+    types = (*AUTHORIZATION_STATE_TYPES, ROOM_THREAD_MODE_EVENT_TYPE)
+    if workflow is not None:
+        types += (
+            "m.room.pinned_events",
+            THREAD_TAGS_EVENT_TYPE,
+            BACKGROUND_JOBS_EVENT_TYPE,
+            *SCHEDULED_TASK_EVENT_TYPES,
+        )
+        assert payload["threads"][0]["workflow"] == "done"
+    else:
+        assert "workflow" not in payload["threads"][0]
+    read.assert_awaited_once_with(ctx.client, ctx.room_id, types)
+    ctx.client.room_get_state.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -2206,7 +2249,8 @@ async def test_threads_workflow_respects_registered_trigger_visibility_and_pause
         }
         for user in (owner, other)
     ]
-    ctx = _workflow_context([_ROOM_MODE_STATE, *members])
+    arbitrary_state = {"type": "com.example.source", "state_key": "", "content": {"enabled": True}}
+    ctx = _workflow_context([_ROOM_MODE_STATE, arbitrary_state, *members])
     registry = EventSourceRegistry(lambda: ctx.config, AsyncMock())
     private = FakeEventSource("private", private_room_only=True)
     paused = FakeEventSource("paused", delivery_decision=EventSourceAccessDenial(reason="account changed"))
@@ -2225,9 +2269,15 @@ async def test_threads_workflow_respects_registered_trigger_visibility_and_pause
             payload = json.loads(await MatrixRoomTools().matrix_room(action="threads", workflow="all"))
         return {row["thread_id"]: (row["workflow"], row.get("why")) for row in payload["threads"]}
 
-    assert await labels(owner) == {"$private": ("later", None), "$paused": ("needs_you", "your_turn")}
-    assert await labels(other) == {"$private": ("needs_you", "your_turn"), "$paused": ("later", None)}
-    assert [call.owner_user_id for call in private.delivery_contexts + paused.delivery_contexts] == [owner, owner]
+    filtered = AsyncMock(side_effect=AssertionError("plugin source must see full state"))
+    with patch.object(type(ctx.client), "room_get_filtered_state", filtered, create=True):
+        assert await labels(owner) == {"$private": ("later", None), "$paused": ("needs_you", "your_turn")}
+        assert await labels(other) == {"$private": ("needs_you", "your_turn"), "$paused": ("later", None)}
+    contexts = private.delivery_contexts + paused.delivery_contexts
+    assert [call.owner_user_id for call in contexts] == [owner, owner]
+    for call in contexts:
+        assert call.target_room_state is not None
+        assert call.target_room_state.events["com.example.source", ""] == {"enabled": True}
     assert ctx.client.room_get_state.await_count == 2
     ctx.client.room_get_state_event.assert_not_awaited()
 

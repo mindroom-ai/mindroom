@@ -7,8 +7,9 @@ from typing import Any
 
 import pytest
 
-from mindroom.constants import SILENT_SCHEDULE_RUN_CONTENT_KEY, TOOL_TRACE_CONTENT_KEY
 from mindroom.matrix.large_messages import fit_silent_run_content
+from mindroom.matrix_content_keys import SILENT_SCHEDULE_RUN_CONTENT_KEY, TOOL_TRACE_CONTENT_KEY
+from mindroom.tool_system.events import message_tool_trace
 
 
 @pytest.mark.parametrize("args_length", [10, 3_000])
@@ -36,6 +37,30 @@ def test_silent_run_fit_trims_results_before_args_without_omitting_calls(args_le
     assert all(entry["truncated"] is True and "result_preview" not in entry for entry in entries)
     assert all(("args_preview" in entry) == (args_length == 10) for entry in entries)
     assert all("result_preview" in entry for entry in events)  # The original trace was not mutated.
+
+
+def test_silent_run_fit_preserves_required_handoff_identity() -> None:
+    """When fitting strips optional IDs, the handoff retains its identity and still round-trips."""
+    handoff = {
+        "type": "tool_call_completed",
+        "tool_name": "demo",
+        "tool_call_id": "child",
+        "background_job_id": "a" * 16,
+    }
+    ordinary = {"type": "tool_call_completed", "tool_name": "other", "tool_call_id": "optional"}
+    content = {
+        SILENT_SCHEDULE_RUN_CONTENT_KEY: {"version": 1, "task_id": "poll"},
+        TOOL_TRACE_CONTENT_KEY: {"version": 2, "events": [handoff, ordinary]},
+    }
+
+    def fits_wire(candidate: dict[str, Any]) -> bool:
+        events = candidate.get(TOOL_TRACE_CONTENT_KEY, {}).get("events", [])
+        return all(e.get("tool_call_id") != "optional" for e in events)
+
+    fitted = fit_silent_run_content(content, fits_wire=fits_wire)
+    entries = message_tool_trace(fitted)
+    assert entries is not None
+    assert [(entry.tool_call_id, entry.background_job_id) for entry in entries] == [("child", "a" * 16), (None, None)]
 
 
 def test_silent_run_fit_can_send_an_audit_without_any_tool_entries() -> None:

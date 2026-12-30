@@ -114,6 +114,7 @@ def _catalog(runtime: ToolRuntimeContext) -> PreparedAgentToolCatalog:
 _NON_CATALOG_EDITS: dict[str, Callable[[Config], object]] = {
     "config.database": lambda c: setattr(c.database, "postgres_schema", "shared"),
     "config.judgments": lambda c: c.judgments.__setitem__("fast", LLMJudgmentConfig(provider="llm", model="default")),
+    "config.recall": lambda c: setattr(c.recall, "enabled", True),
     "config.room_defaults": lambda c: setattr(c.room_defaults, "listed", True),
     "config.rooms": lambda c: c.rooms.__setitem__("lobby", RoomConfig(display_name="Lobby")),
     "config.session_storage": lambda c: setattr(c.session_storage, "postgres_schema", "sessions"),
@@ -152,6 +153,11 @@ _NON_CATALOG_EDITS: dict[str, Callable[[Config], object]] = {
     ),
     "agent.automations": lambda c: setattr(c.agents["helper"], "automations", [DreamingAutomation()]),
     "agent.cold_cache": lambda c: setattr(c.agents["helper"], "cold_cache", ColdCacheConfig(enabled=True)),
+    "agent.desktop_pairing_users": lambda c: setattr(
+        c.agents["helper"],
+        "desktop_pairing_users",
+        ["@guest:example.test"],
+    ),
     "agent.default_subagent_model": lambda c: setattr(c.agents["helper"], "default_subagent_model", "default"),
     "agent.max_tool_calls_from_history": lambda c: setattr(c.agents["helper"], "max_tool_calls_from_history", 4),
     "agent.mid_turn": lambda c: setattr(c.agents["helper"], "mid_turn", MidTurnConfig(enabled=True)),
@@ -281,6 +287,7 @@ _AUTHORITY_EDITS: dict[str, Callable[[Config], object]] = {
     "agent.skills": lambda c: setattr(c.agents["helper"], "skills", ["demo"]),
     "agent.tailnet_ssh": lambda c: setattr(c.agents["helper"], "tailnet_ssh", True),
     "agent.terminals": lambda c: setattr(c.agents["helper"], "terminals", "watch"),
+    "agent.thread_workers": lambda c: setattr(c.agents["helper"], "thread_workers", True),
     "agent.tools": lambda c: setattr(c.agents["helper"], "tools", ["calculator"]),
     "agent.worker_scope": lambda c: setattr(c.agents["helper"], "worker_scope", "user"),
     "agent.worker_tools": lambda c: setattr(c.agents["helper"], "worker_tools", ["shell"]),
@@ -306,7 +313,8 @@ def test_non_catalog_field_exclusions_match_model_schemas_and_fail_closed() -> N
     assert (tool_owners._PROVENANCE_PRIVATE_FIELDS | tool_owners._PER_AGENT_PRIVATE_FIELDS).issubset(private_fields)
 
     # Fail-closed guard: any field not explicitly excluded (including future fields) appears in `_catalog_authority`.
-    config = Config(agents={"helper": AgentConfig(display_name="Helper")})
+    # Enable thread workers here: serialization omits false to preserve existing timed grant hashes.
+    config = Config(agents={"helper": AgentConfig(display_name="Helper", thread_workers=True)})
     authority = tool_owners._catalog_authority(config, "helper")
     assert authority is not None
     expected_root = config_fields - tool_owners._SCOPED_CONFIG_FIELDS - tool_owners._NON_CATALOG_CONFIG_FIELDS
@@ -339,6 +347,11 @@ def test_security_and_tool_config_edits_invalidate_catalog_authority(tmp_path: P
     catalog = _catalog(replace(runtime, config_provider=lambda: current))
     with pytest.raises(PermissionError, match="no longer permits"):
         tool_owners.check_prepared_catalog_authority(catalog, key=ToolKey("calculator", "calculate"))
+
+    if edit_name == "agent.thread_workers":
+        catalog = _catalog(replace(runtime, config=current, config_provider=lambda: runtime.config))
+        with pytest.raises(PermissionError, match="no longer permits"):
+            tool_owners.check_prepared_catalog_authority(catalog, key=ToolKey("calculator", "calculate"))
 
 
 @pytest.mark.parametrize("use_override", [False, True], ids=["template", "user-override"])

@@ -11,13 +11,25 @@ from importlib import util
 from types import ModuleType
 from typing import TYPE_CHECKING
 
+import pytest
+
 from mindroom.tool_system import plugin_imports
 from mindroom.tool_system.registry import PLUGIN_MODULE_PREFIX
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    import pytest
+
+@pytest.mark.parametrize(
+    ("module", "reason"),
+    [(123, "memory_module must be a string"), ("absent.py", "memory module not found")],
+)
+def test_memory_module_uses_manifest_path_validation(tmp_path: Path, module: object, reason: str) -> None:
+    """Reject malformed memory declarations before any imports."""
+    manifest = {"name": "notes", "memory_module": module}
+    (tmp_path / "mindroom.plugin.json").write_text(json.dumps(manifest))
+    with pytest.raises(plugin_imports.PluginValidationError, match=reason):
+        plugin_imports.load_plugin_base(tmp_path)
 
 
 _PLUGIN_PROCESS_SCRIPT = textwrap.dedent(

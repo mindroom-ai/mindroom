@@ -67,6 +67,7 @@ def test_the_leader_prompt_keeps_its_roster_stable_and_its_date_in_the_turn_part
             TeamMode.COORDINATE,
             identity="You are Squad.",
             markdown=False,
+            meter_instructions="Meter guidance.",
             tool_instructions=(),
             turn_context=day,
         )
@@ -75,7 +76,7 @@ def test_the_leader_prompt_keeps_its_roster_stable_and_its_date_in_the_turn_part
 
     assert monday[0].content == tuesday[0].content
     assert str(monday[0].content).startswith("<your_role>\nYou are Squad.\n</your_role>\n\n<team>\n")
-    assert str(monday[0].content).endswith("</team>")
+    assert str(monday[0].content).endswith("</team>\n\nMeter guidance.")
     assert (monday[1].content, tuesday[1].content) == ("Monday.", "Tuesday.")
 
 

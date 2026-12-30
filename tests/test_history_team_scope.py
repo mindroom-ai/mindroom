@@ -3,8 +3,9 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -16,18 +17,20 @@ from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
 from mindroom.dispatch_source import ScheduledHistoryBudget
-from mindroom.execution_preparation import prepare_bound_team_run_context, render_prepared_messages_text
+from mindroom.execution_preparation import prepare_execution_context, render_prepared_messages_text
 from mindroom.history.runtime import prepare_scope_history
 from mindroom.history.session_context import (
     ScopeSessionContext,
     load_bound_scope_session,
     resolve_bound_team_scope,
 )
+from mindroom.history.tool_pruning import PRUNED_TOOL_OUTPUT_VERSION
 from mindroom.history.types import (
     PreparedHistoryState,
 )
 from mindroom.llm.media import File, Image
 from mindroom.llm.messages import Message
+from mindroom.llm.provider import ModelRequest
 from mindroom.media_inputs import MediaInputs
 from mindroom.response_turn import CompletedApprovalRun, ResponsePausedForApproval
 from mindroom.teams.envelope import _prepare_materialized_team_execution
@@ -58,9 +61,6 @@ from tests.team_turn_helpers import (
 )
 from tests.teams.squad import start_team
 from tests.turn_model_helpers import turn_model
-
-if TYPE_CHECKING:
-    from mindroom.llm.provider import ModelRequest
 
 _PAIR = TeamConfig(
     display_name="Pair",
@@ -146,22 +146,22 @@ async def test_a_team_turn_prepares_its_scope_once_on_the_leader_model(
     timing = DispatchPipelineTiming(source_event_id="$current", room_id="!room:localhost")
     budget = ScheduledHistoryBudget(limit=5, source_event_id="$current") if scheduled else None
 
-    prepared = await prepare_bound_team_run_context(
-        make_turn_context("team_alpha+zeta", session_id="session-1", scheduled_history_budget=budget),
+    ctx = make_turn_context("team_alpha+zeta", session_id="session-1", scheduled_history_budget=budget)
+    prepared = await prepare_execution_context(
+        replace(ctx, compaction_lifecycle=lifecycle, pipeline_timing=timing),
         scope_context=scope_context,
-        leader_system_messages=built.spec.leader.system_messages,
-        leader_tools=leader_tool_specs(built.spec),
         model=built.spec.leader.model,
-        prompt="Current prompt",
-        thread_history=None,
-        runtime_paths=runtime_paths,
-        config=config,
-        timezone="UTC",
+        runtime_model=replace(turn_model(config, runtime_paths, "zeta", "default"), context_window=1_500),
+        request_template=ModelRequest(messages=(), tools=leader_tool_specs(built.spec)),
+        system_messages=built.spec.leader.system_messages,
         history_settings=built.history_settings,
-        active_model_name="default",
-        active_context_window=1_500,
-        compaction_lifecycle=lifecycle,
-        pipeline_timing=timing,
+        prompt="Current prompt",
+        transient_context_messages=(),
+        response_sender_id=None,
+        config=config,
+        runtime_paths=runtime_paths,
+        timezone="UTC",
+        pruned_tool_output_version=PRUNED_TOOL_OUTPUT_VERSION,
     )
 
     assert prepare.await_count == 1
@@ -209,17 +209,15 @@ async def test_the_team_turn_frames_its_requests_with_the_leader_prompt_and_ever
     handoffs = tuple(Message(role="user", content=text, is_turn_context=True) for text in ("Ended job", "A blocker"))
     start_notes = AsyncMock(return_value=handoffs)
     monkeypatch.setattr("mindroom.teams.envelope.turn_start_job_context_messages", start_notes)
-    prepared = await _prepare_materialized_team_execution(
+    prepared, _run_metadata = await _prepare_materialized_team_execution(
         make_turn_context("pair", session_id="session-1"),
         scope_context=scope_context,
         built=built,
         message="Current prompt",
-        thread_history=None,
         config=config,
         runtime_paths=runtime_paths,
         runtime_model=turn_model(config, runtime_paths, "pair", "default"),
         response_sender_id=None,
-        current_sender_id=None,
     )
     start_notes.assert_awaited_once_with()
     assert prepared.turn.transient == handoffs

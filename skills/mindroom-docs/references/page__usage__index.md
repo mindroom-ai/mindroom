@@ -25,6 +25,12 @@ Cache tokens may already be included in input counts, depending on the provider.
 The tab waits automatically while a report is prepared.
 **Refresh** requests the latest report; completed reports can be up to one minute old.
 
+### Provider limits
+
+The **Provider limits** panel in **Usage** shows limits reported for configured provider accounts separately from the organization-wide usage report.
+Choose **Refresh limits** to update this panel without refreshing the report.
+Its seven-day token totals and cost estimates can be incomplete and are not a bill from the provider.
+
 ## Token Usage
 
 This section describes what every usage view counts.
@@ -72,12 +78,12 @@ Totals support cost estimates, but provider-specific charging rules and calls ou
 
 ## Reply Cost
 
-<video controls playsinline preload="metadata" aria-label="The Reply details panel shows a reply's model, tokens, and cost, then the thread's model is switched" style="width: 100%" poster="https://github.com/user-attachments/assets/5aeea956-92af-4bb6-aa9a-9cd8da1820d6">
+<video controls playsinline preload="metadata" aria-label="The Reply stats panel shows a reply's model, tokens, and cost, then the thread's model is switched" style="width: 100%" poster="https://github.com/user-attachments/assets/5aeea956-92af-4bb6-aa9a-9cd8da1820d6">
   <source src="https://github.com/user-attachments/assets/f0eb0ba5-78cc-46c8-a3b6-c2534fdcbb9d" type="video/mp4">
 </video>
 
 With [prices](https://docs.mindroom.chat/configuration/models/#model-config-fields) set on a model, each agent or team reply that uses it records its cost in USD, priced the same way as [budget spend](https://docs.mindroom.chat/budgets/#how-spend-is-counted).
-In MindRoom Chat, open **Reply details** from a reply's ⓘ button or message menu to see its cost and the conversation's cost up to that reply.
+In MindRoom Chat, open **Reply stats** from a reply's ⓘ button or message menu to see its cost and the conversation's cost up to that reply.
 A reply's cost covers every model call made within the reply, including team members on other models and [native compaction](https://docs.mindroom.chat/configuration/history/#native-compaction).
 Separate helper work, such as text compaction summaries, memory-backend extraction, and thread titles, is left out of it but still counts toward budgets.
 The subagents whose results the reply received, including the subagents those ran, have their cost recorded beside the reply's own; a background subagent counts on the reply that waited for or collected its result, and one whose result is never read counts on no reply.

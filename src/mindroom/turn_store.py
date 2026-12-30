@@ -8,17 +8,22 @@ on a turn right now: the claim registry every ``TurnStore`` of one agent shares.
 from __future__ import annotations
 
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
-from mindroom import constants
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.event_journal import turn_rows
 from mindroom.event_journal.legacy_ledger import import_legacy_ledger_file, legacy_summary_sources
 from mindroom.history.session_context import load_scope_session_from_storage, load_scrubbed_scope_session
 from mindroom.history.storage import remove_runs_answering
 from mindroom.logging_config import get_logger
+from mindroom.run_metadata_keys import (
+    MATRIX_SOURCE_EVENT_IDS_METADATA_KEY,
+    MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY,
+    MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY,
+    MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY,
+)
 from mindroom.turn_record import (
     PreparedVoiceSource,
     RevisionSnapshotChangedError,
@@ -29,15 +34,14 @@ from mindroom.turn_record import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Collection, Sequence
+    from collections.abc import Callable, Collection, Sequence
     from pathlib import Path
 
     from mindroom.conversation_state_writer import ConversationStateWriter
     from mindroom.event_journal.backend import Transaction
-    from mindroom.event_journal.models import ResponseRecoveryState
     from mindroom.history.types import HistoryScope
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
-    from mindroom.message_target import MessageTarget
+    from mindroom.message_target import MessageTarget, ResponseLifecycleKey
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.runtime_context import ToolRuntimeSupport
     from mindroom.turn_policy import ResponseAction
@@ -65,9 +69,6 @@ class TurnStoreDeps:
     legacy_responses_file: Path | None
     state_writer: ConversationStateWriter
     tool_runtime: ToolRuntimeSupport
-    # One consistent read of everything that can still own a response after its
-    # task exits: the journal, the outbox, reply rows, and the stored turns.
-    response_recovery_state: Callable[[TurnRecord], Awaitable[ResponseRecoveryState]]
     # Hands sources back to the journal: those a claim contention deferred, once their
     # blocking claim releases, and those a refused batch merge leaves unowned.
     retry_dispatch_sources: Callable[[str, tuple[str, ...]], None]
@@ -84,9 +85,21 @@ class TurnClaim:
     source_event_ids: frozenset[str]
     discovery_event_ids: frozenset[str]
     _registry: _ClaimRegistry = field(repr=False)
+    replay_preparations: list[tuple[ResponseLifecycleKey, Callable[[], None]]] = field(default_factory=list, repr=False)
+
+    def prepares_replay(self, room_id: str, thread_id: str | None) -> bool:
+        """Return whether waiting on this conversation's preparation would put the claim behind itself."""
+        return any((target.room_id, target.thread_id) == (room_id, thread_id) for target, _ in self.replay_preparations)
+
+    def finish_replay_preparation(self) -> None:
+        """Give up any hold, at lifecycle handoff or release of the claim."""
+        preparations, self.replay_preparations = self.replay_preparations, []
+        for _, finish in preparations:
+            finish()
 
     def release(self) -> None:
         """Give the claimed events up; a released or replaced handle does nothing."""
+        self.finish_replay_preparation()
         self._registry.release(self)
 
 
@@ -158,6 +171,9 @@ class _ClaimRegistry:
         """Publish one new live claim, retiring the claims it replaces and moving their deferred sources onto it."""
         claim = TurnClaim(source_event_ids, discovery_event_ids, self)
         self._live[claim] = [deferred for replaced in replacing for deferred in self._live.pop(replaced, ())]
+        for replaced in replacing:
+            claim.replay_preparations.extend(replaced.replay_preparations)
+            replaced.replay_preparations.clear()
         return claim
 
     def release(self, claim: TurnClaim) -> None:
@@ -189,26 +205,6 @@ _CLAIM_REGISTRIES: dict[str, _ClaimRegistry] = {}
 
 
 @dataclass(frozen=True)
-class _TurnMismatchCounts:
-    """How the stored turn records disagree with a turn's acknowledged final answer."""
-
-    missing_completed_turn_count: int
-    incomplete_completed_turn_count: int
-    source_identity_mismatch_count: int
-    anchor_mismatch_count: int
-    response_event_mismatch_count: int
-
-
-@dataclass(frozen=True)
-class _RecoveryGap:
-    """Why a response is neither complete nor still durably owned, with the counts its diagnostic logs."""
-
-    reason: str
-    pending_source_count: int | None = 0
-    turn_mismatches: _TurnMismatchCounts | None = None
-
-
-@dataclass(frozen=True)
 class SourcePreparation:
     """Which of a pending response's sources became terminal while it waited, and which still owe an answer.
 
@@ -226,11 +222,6 @@ class TurnStore:
 
     deps: TurnStoreDeps
     _claims: _ClaimRegistry = field(init=False, repr=False)
-    _recovery_diagnostic_classes: set[tuple[str, tuple[str, ...], str | None]] = field(
-        default_factory=set,
-        init=False,
-        repr=False,
-    )
 
     def __post_init__(self) -> None:
         """Bind the agent's shared claims."""
@@ -549,34 +540,6 @@ class TurnStore:
         """
         return self._claims.owns(event_id)
 
-    async def response_recovery_ready(self, turn_record: TurnRecord) -> bool:
-        """Prove that a terminal response is complete or still durably owned."""
-        if any(self.has_live_turn_claim(event_id) for event_id in turn_record.indexed_event_ids):
-            gap = _RecoveryGap("live_turn_claim", pending_source_count=None)
-        else:
-            gap = _recovery_gap(turn_record, await self.deps.response_recovery_state(turn_record))
-        if gap is None:
-            return True
-        self._log_recovery_gap(turn_record, gap)
-        return False
-
-    def _log_recovery_gap(self, turn_record: TurnRecord, gap: _RecoveryGap) -> None:
-        """Log each non-sensitive recovery boundary once per store lifetime."""
-        identity = (gap.reason, turn_record.source_event_ids, turn_record.anchor_event_id)
-        if identity in self._recovery_diagnostic_classes:
-            return
-        self._recovery_diagnostic_classes.add(identity)
-        logger.info(
-            "response_recovery_proof_not_ready",
-            agent=self.deps.turn_records.agent_name,
-            reason=gap.reason,
-            source_count=len(turn_record.source_event_ids),
-            source_event_ids=turn_record.source_event_ids,
-            anchor_event_id=turn_record.anchor_event_id,
-            pending_source_count=gap.pending_source_count,
-            **(asdict(gap.turn_mismatches) if gap.turn_mismatches is not None else {}),
-        )
-
     async def prepare_edit_snapshot(
         self,
         *,
@@ -676,14 +639,14 @@ class TurnStore:
         if not turn_record.source_event_ids:
             return None
         metadata: dict[str, Any] = {
-            constants.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: list(turn_record.source_event_ids),
+            MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: list(turn_record.source_event_ids),
         }
         if turn_record.discovery_event_ids:
-            metadata[constants.MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY] = list(turn_record.discovery_event_ids)
+            metadata[MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY] = list(turn_record.discovery_event_ids)
         if turn_record.source_event_prompts is not None:
-            metadata[constants.MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY] = dict(turn_record.source_event_prompts)
+            metadata[MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY] = dict(turn_record.source_event_prompts)
         if turn_record.source_event_revisions is not None:
-            metadata[constants.MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY] = {
+            metadata[MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY] = {
                 event_id: list(revision) for event_id, revision in turn_record.source_event_revisions.items()
             }
         if turn_record.requester_id is not None:
@@ -731,53 +694,6 @@ class TurnStore:
                 session_id=target.session_id,
                 history_scope=scope.key,
             )
-
-
-def _recovery_gap(turn_record: TurnRecord, state: ResponseRecoveryState) -> _RecoveryGap | None:
-    """Return why one recovery snapshot proves neither a complete response nor a durable owner, if it does not."""
-    pending_sources = state.pending_sources
-    if all(pending or redacted for pending, redacted in zip(pending_sources, state.redacted_sources, strict=True)) or (
-        turn_record.anchor_event_id is not None and state.sources_settled_by_departure
-    ):
-        return None
-    if any(pending_sources):
-        return _RecoveryGap("mixed_source_pending", pending_source_count=sum(pending_sources))
-    reply = state.reply
-    if reply is not None:
-        # The reply's records own an AI turn's outcome, and recovery sends any row it still owes.
-        return None if reply.terminal else _RecoveryGap("reply_unfinished")
-    return _unreplied_turn_recovery_gap(turn_record, state)
-
-
-def _unreplied_turn_recovery_gap(turn_record: TurnRecord, state: ResponseRecoveryState) -> _RecoveryGap | None:
-    """Return why a turn no reply answers is neither complete nor still owned by its outbox row, if it is not."""
-    if turn_record.anchor_event_id is None:
-        return _RecoveryGap("missing_turn_anchor")
-    final_delivery = state.final_delivery
-    if final_delivery is None:
-        return _RecoveryGap("missing_final_delivery")
-    if final_delivery.acknowledged_event_id is None:
-        return None
-    completed_response_event_ids = {
-        event_id
-        for event_id in (final_delivery.acknowledged_event_id, final_delivery.edits_event_id)
-        if event_id is not None
-    }
-    loaded = tuple(record for record in state.turn_records if record is not None)
-    mismatches = _TurnMismatchCounts(
-        missing_completed_turn_count=len(state.turn_records) - len(loaded),
-        incomplete_completed_turn_count=sum(not record.completed for record in loaded),
-        source_identity_mismatch_count=sum(
-            record.source_event_ids != turn_record.source_event_ids for record in loaded
-        ),
-        anchor_mismatch_count=sum(record.anchor_event_id != turn_record.anchor_event_id for record in loaded),
-        response_event_mismatch_count=sum(
-            record.response_event_id not in completed_response_event_ids for record in loaded
-        ),
-    )
-    if not any(asdict(mismatches).values()):
-        return None
-    return _RecoveryGap("terminal_turn_mismatch", turn_mismatches=mismatches)
 
 
 def _remove_runs_for_sources(

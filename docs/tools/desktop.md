@@ -54,19 +54,23 @@ agents:
 | `timeout_seconds` | number | `30` | From 1 to 120; bounds each call and each shell-output download. `run_desktop_shell` command starts always wait up to 120 seconds so the person at the computer has time to decide. |
 
 By default, `defaults.desktop_pairing` is `self_service`, so authorized users can pair their computer with any concrete agent without statically listing `desktop` in `tools` (the tool activates automatically once paired).
+On `mindroom.chat`, `self_service` does not bypass the [linked-owner or explicit guest requirement](../deployment/hosted-matrix.md#share-a-linked-agent-for-desktop-pairing) for ordinary agents.
 Set `defaults.desktop_pairing: explicit_only` to restrict pairing to agents that explicitly configure `desktop`, or `disabled` to refuse new pairings while still allowing existing pairings to disconnect.
 
 Never put device identity fields in agent YAML for the `desktop` tool; each user pairs their own computer through chat.
 Pairings are already scoped to one requester and one agent, so add `private: {per: user_agent}` only when the agent's whole runtime and state should also be requester-private.
 The tool needs a live Matrix room and runs in the primary agent process, so it is unavailable in [OpenAI-compatible API](../openai-api.md) runs.
-To drive the user's signed-in browser, also configure the [`browser`](web-scraping-and-browser.md#browser) tool with the bridge's device identity and follow [Use the Signed-In Browser Profile](#use-the-signed-in-browser-profile).
+To drive the user's signed-in browser, also enable the [`browser`](web-scraping-and-browser.md#browser) tool and follow [Use the Signed-In Browser Profile](#use-the-signed-in-browser-profile).
 
 ## 2. Pair the Computer
 
-**In MindRoom Chat for macOS**, click the **Give Mac Access** button (shown as **Mac Access** once connected) in the room header, or send `/desktop` with no subcommand.
+**In MindRoom Chat for Mac on Apple silicon**, click the **Give Mac Access** button (shown as **Mac Access** once connected) in the room header, or send `/desktop` with no subcommand.
 Follow the prompts in the access sheet; there is no setup command or pairing code to copy.
 
-**In a browser or another client**, or if you prefer the terminal, use the manual pairing flow:
+**In web Chat**, **Give Mac Access** can send a pairing request to a registered Mac signed in to the same Matrix account.
+Confirm the six-digit code and choose access on the Mac, not in the browser.
+
+If web Chat cannot relay to your Mac, you use another client, or you prefer the terminal, use the manual pairing flow:
 
 1. In a private Matrix room containing only you and one Desktop-enabled agent, plus the owner account if it is in the room, send `!desktop setup`.
    The reply contains a `mindroom desktop setup` command with a short-lived pairing code.
@@ -132,7 +136,7 @@ For a session saved without it, `mindroom desktop run --cloudflare-access` enabl
 
 Two environment variables on the MindRoom server change what `!desktop setup` prints:
 
-- `MINDROOM_DESKTOP_MATRIX_HOMESERVER`: the public Matrix URL local Desktop clients should use when the server reaches Matrix through an internal address; server traffic keeps using `MATRIX_HOMESERVER`.
+- [`MATRIX_PUBLIC_HOMESERVER`](../configuration/index.md#matrix) sets the homeserver URL for Desktop pairing when the runtime uses an internal address; `MINDROOM_DESKTOP_MATRIX_HOMESERVER` still works when the new setting is unset.
 - `MINDROOM_DESKTOP_CLOUDFLARE_ACCESS=true`: add `--cloudflare-access` to the printed setup command.
 
 For unattended proxies that issue machine credentials instead, put the exact request headers the proxy requires in a JSON object of string keys and values:
@@ -174,7 +178,11 @@ mdls -name kMDItemCFBundleIdentifier /System/Applications/TextEdit.app
 ```
 
 Add only the applications needed for the current task.
-The special app ID `primary-screen` exposes the whole primary display without semantic elements; on Linux and Windows it is the only usable target.
+The special app ID `primary-screen` exposes the primary display without semantic elements; on Linux and Windows it is the only usable target.
+On a Mac with multiple displays, only active whole-computer control permits `desktop_read` to show an overview or select a `display_id` for `get_app_state` or `screenshot`.
+The overview shows the cursor display (otherwise the primary) on the left, plus up to six numbered previews; use the ID from `coordinates.displays` or `status` to inspect one display at full configured width.
+Normalize points against the entire image and stay inside `coordinates.active_view_normalized`; the thumbnail rail is not clickable.
+If displays move, disconnect, or change scale, request fresh state before continuing.
 Controlling `primary-screen`, a terminal emulator, a scripting or automation app, or a browser or Matrix client signed in as you hands the agent your own authority, as the [Security Model](#security-model) warning explains.
 
 ### Choose Folders and Shell Access from the Terminal
@@ -283,13 +291,48 @@ Restricted pages, such as browser settings and the Chrome Web Store, cannot be a
   Enable Browser Control in **Browser extension** mode in MindRoom Chat or run `mindroom desktop install-browser-extension`, then reload the extension or restart the browser.
 - **Waiting for MindRoom**: The extension has reached the local Native Messaging host but is waiting for the bridge.
   Start computer access in MindRoom Chat or run `mindroom desktop run` with browser control enabled.
+- **Not responding**: Keep the popup open while it retries, or click **Reload extension** if it does not recover.
 - **Updates**: Chrome Web Store installs update automatically through the browser.
   For an unpacked install in the default folder, start computer access with **Browser extension** enabled or run `mindroom desktop install-browser-extension` to sync newer files.
   Then click **Reload** when the update banner appears in the popup. If the running unpacked version predates this check and shows no banner, reload it once from the browser's extensions page. Later updates can be detected directly from the unpacked files, whether Chat or the CLI staged them.
 
 See [`browser`](web-scraping-and-browser.md#browser) for desktop target configuration and supported actions, and the [Privacy Policy](../privacy.md#browser-extension) for what data the extension handles.
+A standalone Browser pin applies only before you pair Desktop for that agent.
+If you disconnect the last paired computer, Browser returns `setup_required` instead of falling back to the static pin.
 To allow loopback destinations (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`) in the [desktop browser network checks](#security-model) without also allowing other private destinations, turn on **Allow localhost and loopback sites** in **Settings → This Mac → Browser Control** or set `browser.allow_loopback: true` in the desktop native config and restart the desktop bridge.
 For app-level control of the browser window, or for Safari and other browsers, allowlist the browser as an application.
+
+### Live Window Assistance in a Private Call
+
+Screen sharing by itself is read-only.
+For live actions, use a supported [private GPT-Live call](../voice-calls.md#showing-the-agent-a-screen) in MindRoom Chat on your Mac with one caller device, one agent device, one active local account, and one computer already paired with that agent.
+The agent must already be allowed to use both Desktop tools in the call.
+A native view can work without an image-capable delegate, but paired actions require a delegate that meets the [image eligibility requirements for stills](../voice-calls.md#stills-for-delegated-questions).
+A policy requiring approval in Matrix cannot be satisfied by voice or by a local click.
+
+1. Grant local control of the application as usual, then share **one application window** with the agent.
+   A shared display cannot be controlled this way.
+2. Separately request live actions and confirm at the Mac within ten seconds.
+   This does not grant Full Access or extend an existing lease.
+   If the local prompt or either encrypted route is unavailable, continue by voice.
+3. Ask for one action using the [spoken request format for your call profile](../voice-calls.md#spoken-requests-for-paired-window-actions).
+   With native video disabled, ask naturally, for example “Point out the Save button” or “Click Save”.
+   Each delegated response can use at most one action against a fresh image of that exact window from the paired helper, never a frame from the speech model's live view.
+   Clicks and drags require an additional physical confirmation.
+   The image must still be less than three seconds old when input is delivered, so a slow response or confirmation can fail.
+   Check the window before giving a new instruction; an interrupted action may already have started.
+
+Speaking over a pending action interrupts it and dismisses its prompt.
+Press **Escape**, revoke control, or stop sharing to end live actions without hanging up.
+Losing the participant, share, helper, or grant requires a fresh opt-in.
+Once authenticated sharing or live-control negotiation starts, ordinary Desktop commands (including desktop browser, file, and shell commands) stay unavailable for the rest of that call, even if you decline live control or stop sharing.
+A separate text chat is not affected.
+
+For live actions, the paired devices exchange ephemeral public keys through encrypted Matrix messages.
+Even when the media server can read or alter call audio and screen video, the paired devices separately authenticate and end-to-end encrypt commands, replies, cancellations and fresh window images sent through LiveKit.
+The delegated model provider receives the image, not a Matrix attachment.
+MindRoom does not save the live image in the desktop journal, call transcript, or tool history.
+The model may describe what it sees in ordinary responses, and tool arguments and outcomes may appear in history; do not share secrets.
 
 ## Security Model
 
@@ -308,6 +351,12 @@ For app-level control of the browser window, or for Safari and other browsers, a
 - **No remote authority**: Cloud configuration, chat messages, and model output cannot enable control or full control, extend a lease, change local allowlists or folders, enable shell commands, or approve one.
 - **Ending or interrupting control**: Revoking access in MindRoom Chat or stopping the terminal bridge ends a control lease; the pointer position never does.
   On macOS, when Accessibility event-tap monitoring is available, pressing physical `Esc` during an active desktop control action or batch immediately aborts in-flight control and returns `interrupted_by_user` with `requires_requery` so the agent stops and re-observes before resuming, without revoking idle leases or triggering on MindRoom's own synthetic `Esc` keypresses.
+  Mac `primary-screen` input requires verified keyboard monitoring. If unavailable, the helper refuses foreground input rather than delivering it without Escape protection. Check Input Monitoring and Accessibility under System Settings > Privacy & Security, then restart the helper and re-observe.
+  With this monitoring, `primary-screen` input briefly yields when you move the pointer, click, scroll, or type.
+  Continued activity for up to 2.5 seconds, held modifiers or buttons, or a change of focus during the pause or an explicit batch wait can stop the action with `user_takeover`; the agent must re-observe rather than replaying the action.
+  Delayed keyboard input must still target the same focused app, window, and control. If the helper cannot verify the recipient, it refuses the input.
+  Input targeted at a background app does not wait for the pointer or keyboard to go quiet.
+  A pointer action cannot click through an interactive MindRoom control such as **Stop**. Make the target visible and request a fresh observation.
 - **Local audit log**: The bridge logs each completed or rejected command without its parameters, values, or typed text.
 - **One bridge per session**: While a shell command waits for local approval, the bridge refuses GUI input, app launches, and browser control so its own agents cannot interfere with the approval.
   Another bridge's agents could, so run at most one bridge in each logged-in graphical session.
@@ -353,6 +402,8 @@ These checks do not cover all browser traffic and are not a network sandbox.
 
 The Matrix homeserver sees routing metadata, timing, and encrypted media size, but not commands, screenshots, file contents, or output.
 Accessibility state, screenshots, file contents, and command output become model input in the cloud, so your model provider receives them.
+During a turn or on replay, MindRoom drops older screenshots in a batch with a notice once that group exceeds 30 screenshots or 4 MiB, aiming to keep at most 2 screenshots and 1 MiB.
+In-turn pruning is skipped on routes with strict thinking-prefix checks or after a fallback model has answered.
 Accessibility data can include labels, document text, and form values not obvious from the screenshot; macOS secure text fields are suppressed and cannot be changed semantically.
 Accessibility text fields (element names, values, descriptions, placeholders, and window titles) are also redacted locally for common secrets—API keys, AWS access keys, Bearer tokens, Luhn-validated credit card numbers, and inline secret assignments—before leaving the computer, though screenshots can still capture secrets visually.
 Screenshots and other results can remain in agent session storage, tool traces, and automatically saved workspace files, so protect and expire that storage according to the sensitivity of the controlled applications.
@@ -368,6 +419,13 @@ On macOS, app screenshots and routine input run in the background without bringi
 App-targeted Command shortcuts and paste stay in the background.
 A disabled menu item is not invoked; if the app exposes no matching menu item, a shortcut can use guarded input sent directly to the app. In a separately owned Open or Save panel, Command+A uses guarded keyboard input rather than native Accessibility selection.
 An app that has not been brought to the front may report rich paste, Save, or Undo as disabled; MindRoom will not activate it or replace rich paste with plain text automatically.
+
+While macOS Secure Event Input is active, MindRoom refuses foreground keystrokes, including clipboard paste.
+It also refuses background keystrokes and any clipboard-backed paste to the app macOS identifies as the owner, even if its Paste menu item is enabled.
+For app-targeted plain-text paste, MindRoom tries direct Accessibility insertion first when supported.
+To retry after a Secure Event Input refusal, leave the password or other secure input field first.
+If you take over with the mouse or keyboard, the agent must stop. Release any held buttons or modifiers, check what happened, and ask the agent to observe the current state before giving a new instruction. Do not replay the interrupted action.
+
 If paste is sent but the bridge cannot verify that it changed the target editor, it reports `action_outcome: unknown` instead of completion. This can happen on the primary screen or in a web area that does not expose an editable value through Accessibility.
 If a receipt reports `refusal_reason: blocking_sheet`, use `get_app_state` to re-observe the window and sheet before retrying an action marked `not_sent`.
 A native scroll into view can leave an action `partial` without Esc if the bridge cannot safely send the follow-up click or wheel input.
@@ -381,11 +439,26 @@ With `return_attachment=true`, `screenshot` also returns an `att_*` handle that 
 - `launch_app` launches one allowlisted app in the background (or unhides it if hidden) without stealing foreground focus.
 - `click_element`, `perform_action`, `scroll_element`, and `set_value` act on an element from the latest state; `set_value` works only on elements that report they are writable.
 - `click`, `double_click`, `hover`, and `drag` use coordinates from `0` to `1000` inside the app window, not raw screen pixels, and `scroll` scrolls a bounded number of pages.
+  On macOS, `drag` can follow up to 16 intermediate `waypoints` such as `[{"x": 800, "y": 200}]` without releasing the button.
+  For finer macOS scrolling, supply `direction` and `pixels` (1–2,000) instead of `pages` (default 1); the app determines how far the content moves.
+  On MindRoom Chat for macOS, `confirm=true` on a standalone `click`, `double_click`, or `drag` additionally requires a physical click on the local approval button for that action.
+  Confirmed drags must be straight: omit `waypoints` so the approval shows the entire path.
+  This does not replace any configured Matrix approval, and it cannot be requested inside a batch.
+  If the HUD is unavailable, the target changes, the countdown expires, or you press `Esc`, the action is not sent.
+- On MindRoom Chat for macOS, `annotate` uses `app` and a fresh `state_id` to draw up to ten rectangles, circles, arrows, or plain-text labels without clicking.
+  For example, `primitives=[{"kind":"label","x":500,"y":500,"text":"Start here"}]` places a label at the center of the observed image.
+  Keep secrets out of labels.
+  Drawings last 10 seconds by default (`ttl_ms` from `1000` to `60000`), or until dismissed, interrupted, or control ends.
+  Reuse an `annotation_id` to replace a group, or pass it to `clear_annotations` to remove that group without an `app` or `state_id`.
+  Omitting the ID on `clear_annotations` removes only this caller's groups in the current session.
+  Both actions require control, return a receipt without a follow-up observation, and do not accept `settle_ms`.
 - `type_text` types up to 2,000 characters; line breaks and tabs need an element target, otherwise send Enter or Tab with `keypress`.
 - `keypress` supports navigation keys and Shift plus navigation, Tab, Enter, or Return.
   Use Cmd or Ctrl with A, C, X, V, Z, F, S, L, K, Enter, or Return, or with Shift+Z or Shift+F.
   Cmd+L and Ctrl+L are subject to the same window, focus, and secure-input checks as other app-targeted chords.
-  App-switching, quit, and launch shortcuts are rejected because they could reach apps outside the allowlist.
+  App-local input rejects app-switching, quit, and launch shortcuts because they could reach apps outside the allowlist.
+  With whole-computer control on macOS, `keypress` on `primary-screen` accepts `symbolic_hotkey` instead of `keys` for `next_window`, `input_source_prev`, `input_source_next`, or `spotlight`.
+  If the shortcut is disabled, missing or mapped to an unsupported chord, check System Settings → Keyboard → Keyboard Shortcuts; the helper never guesses a default.
 
 Pass `observation="tree"` to skip the screenshot when semantic state is enough, `observation="screenshot"` to omit the element list, or `observation="none"` on intermediate `desktop_control` actions (reusing `state_id`) to skip follow-up capture altogether; `action="screenshot"` defaults to `observation="screenshot"` and other app actions default to `both`. On `desktop_control` actions that capture a follow-up observation, optional `settle_ms` (`0`–`2000`) waits after input before taking the fresh observation. If the paired desktop helper is an older version without `observation="none"` or `settle_ms`, MindRoom transparently downgrades those optimization flags with a non-fatal notice rather than failing the action; `desktop_read(action="status")` reports `bridge.version`, `observation_modes`, and `max_settle_ms`.
 
@@ -476,7 +549,10 @@ MindRoom's normal [tool output files](execution-and-coding.md#workspace-and-tool
 ## Uncertain Outcomes
 
 A timeout returns the original `request_id` and an unknown outcome; the action may still be queued or may have run (and `run_desktop_shell` automatically recovers uncertain transport replies via `request_status` without replaying commands).
-Call `desktop_read(action="request_status", request_id="...")` to read `queued`, `running`, `completed`, `unknown`, or `not_found`, including after the bridge restarts.
+For paired computers, call `desktop_read(action="request_status", request_id="...")` to read `queued`, `running`, `completed`, `unknown`, or `not_found`, including after the bridge restarts.
+Pass the original result's canonical `pair:<ref>` as `computer` so Desktop or Browser recovery goes back to the same pairing even if a label changed.
+If that pairing has been removed or replaced, do not retry the original action on another computer.
+For a standalone Browser pin without a Desktop pairing, inspect the same computer with a Browser read instead of polling or repeating the uncertain action.
 Only the requester and agent that sent the action can read its outcome; other callers get `not_found`, and `not_found` does not prove that the action never ran.
 Do not repeat an uncertain action automatically; observe current state first, because some apps change their UI and still report an error.
 Work interrupted by a bridge restart is never replayed and can report `unknown`.
@@ -515,12 +591,16 @@ tool_approval:
 Observation and read-only folder access (`desktop_read`) stay immediate while matched app-control actions (`desktop_control`) wait for the original requester's approval in Matrix.
 Matrix approval does not replace an absent or expired local lease, and it does not cover the separate `browser` tool.
 Adding a rule matching `run_desktop_shell` adds a chat confirmation before a shell request is sent, and the command still waits for approval on the computer.
+Timed grants from approval cards are unavailable for `desktop_read`, `desktop_control`, `run_desktop_shell`, and desktop-targeted `browser_*` calls so a grant cannot carry over to another computer or a rotated pairing.
+An explicitly enabled conversation-wide `/auto_approve` window still applies to these calls.
+Local per-controller shell approvals on each paired Mac are unchanged.
 
 ## Operations
 
-- **Rotate the local device**: Run `mindroom desktop login --replace`, revoke the old device in your Matrix account settings, then run `!desktop rotate` in the agent chat and follow its pairing command.
+- **Rotate the local device**: Run `mindroom desktop login --replace` and revoke the old device in your Matrix account settings.
   `--replace` does not revoke the old device by itself.
-  If a `browser` tool uses the desktop target, update its `device_id` and `device_ed25519` settings to the new device, or its calls fail.
+  For a paired computer, then run `!desktop rotate --computer <selector>` in the agent chat and follow its pairing command.
+  For a standalone Browser pin without a Desktop pairing, update the Browser pin's `device_id` and `device_ed25519` to the new device directly instead of running `!desktop rotate`.
 - **Add or change cloud controllers**: The v2 command journal (`commands.sqlite3`) and `v: 2` native config isolate command history and allowlists per controller inside one storage directory, so a single bridge can serve multiple paired cloud controllers or rotate an existing controller device without switching `--storage-path`.
   In MindRoom Chat, use **Give Mac Access** in the new agent's room to add another pairing without removing existing access.
   Run `mindroom desktop setup` to re-pair or rotate an existing terminal controller in place, or to replace a single-controller terminal setup.
@@ -533,25 +613,39 @@ Adding a rule matching `run_desktop_shell` adds a chat confirmation before a she
 
 ### `!desktop`
 
-Manage your Desktop pairing for one Desktop-enabled agent.
+Manage your paired computers for one Desktop-enabled agent.
 Run these commands in a private Matrix room containing only you and one Desktop-enabled agent, plus the owner account if it is in the room:
 
 ```text
 !desktop setup
 !desktop status
-!desktop confirm <code> <verification>
-!desktop rotate
-!desktop disconnect
-!desktop disconnect confirm
+!desktop list
+!desktop confirm <code> <verification> [--label <name>]
+!desktop rotate [--computer <selector>]
+!desktop rename [--computer <selector>] --label <name>
+!desktop disconnect [--computer <selector>]
+!desktop disconnect --computer <selector> confirm
 ```
 
-`!desktop setup` starts manual pairing, and `!desktop confirm` completes it with the exact command that local setup prints.
-`!desktop rotate` starts the same flow while leaving the current pairing active until confirmation.
-`!desktop status`, or `!desktop` alone, reports whether a Desktop target is configured for you and this agent.
+To add another computer without removing existing pairings, use the terminal command from `!desktop setup` or a multi-computer-capable MindRoom Chat client.
+Older MindRoom Chat versions replace a sole legacy pairing instead of adding a second computer.
+Complete each setup with the confirmation command that local setup prints.
+`!desktop list` lists paired computers and their canonical `pair:<ref>` selectors, and `!desktop status` reports whether Desktop is configured for you and this agent.
+Use `--computer <selector>` to rotate, rename, or disconnect a specific computer by its label, hostname, device ID, or canonical selector.
+Rotation replaces only the selected pairing and leaves it active until confirmation.
+Give each computer a distinct name with a command such as `!desktop rename --computer pair:<ref> --label "Office Mac"`.
+Custom labels cannot start with `pair:` (case-insensitive).
+For tool calls, use `desktop_read(action="list_computers")` to see the choices, then pass the selector as `computer` to Desktop tools, shell, or Browser with `target="desktop"`.
+A selector is required when more than one computer is paired; if a name is ambiguous, use the canonical selector from the list.
 In MindRoom Chat for macOS, bare `/desktop` opens the access sheet instead of reporting status. Subcommands such as `/desktop status` still go to the agent.
-`!desktop disconnect` asks for confirmation, and `!desktop disconnect confirm` removes your pairing for this agent, so its `desktop` calls need setup again.
+`!desktop disconnect` prints a confirmation command that removes only the selected pairing.
 The agent can report setup status, but it cannot start, confirm, rotate, or disconnect pairing on your behalf.
 
 ## Current Limits
 
-There is no live screen stream, multi-monitor selector, or unattended service installer.
+Ordinary Desktop requests return individual observations, not a continuous screen stream.
+On a Mac, `desktop_read` can select a display only while whole-computer control is active.
+Live screen sharing requires a supported private GPT-Live call in MindRoom Chat and a separate sharing decision.
+Sharing alone never grants control.
+
+There is no unattended service installer.

@@ -63,8 +63,9 @@ class _ReceiptBroker:
         state: dict[str, object],
         state_changed: bool,
         error: str | None,
+        error_call_id: str | None = None,
     ) -> None:
-        raise AssertionError((run_id, authorization, result, state, state_changed, error))
+        raise AssertionError((run_id, authorization, result, state, state_changed, error, error_call_id))
 
 
 class _CliOwner:
@@ -114,6 +115,8 @@ def _listener(
     tmp_path: Path,
     broker: _ReceiptBroker | None = None,
     agent_cli_registry: _CliRegistry | None = None,
+    *,
+    stop_event: asyncio.Event | None = None,
 ) -> tuple[int, AbstractAsyncContextManager[None]]:
     """Return a free port and the gateway listener context configured to serve it."""
     with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as probe:
@@ -127,6 +130,7 @@ def _listener(
         log_level="INFO",
         agent_cli_registry=cast("TurnToolRegistry", agent_cli_registry),
         workflow_engine=None,
+        stop_event=stop_event,
     )
 
 
@@ -266,7 +270,7 @@ async def test_listener_shutdown_is_bounded_while_a_request_hangs(
             serving.set()
             await asyncio.Event().wait()
 
-    with patch("mindroom.api.listener._LISTENER_SHUTDOWN_GRACE_SECONDS", 1):
+    with patch("mindroom.api.listener.LISTENER_SHUTDOWN_GRACE_SECONDS", 1):
         owner = asyncio.create_task(own_listener())
         await serving.wait()
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
@@ -285,6 +289,18 @@ async def test_listener_shutdown_is_bounded_while_a_request_hangs(
             assert (await reader.read()).startswith(b"HTTP/1.1 500")
         finally:
             writer.close()
+
+
+@pytest.mark.asyncio
+async def test_listener_stops_on_event_set_before_startup(tmp_path: Path, check_closed: Callable[[int], None]) -> None:
+    """Even an already set stop event goes through Uvicorn's startup and socket cleanup."""
+    stop = asyncio.Event()
+    stop.set()
+    port, listener = _listener(tmp_path, stop_event=stop)
+    async with listener:
+        (server,) = [task for task in asyncio.all_tasks() if task.get_name() == "script_gateway_listener"]
+        await asyncio.wait_for(asyncio.shield(server), timeout=3)
+        check_closed(port)
 
 
 @pytest.mark.asyncio

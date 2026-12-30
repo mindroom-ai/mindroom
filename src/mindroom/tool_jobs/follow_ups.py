@@ -8,11 +8,17 @@ from typing import TYPE_CHECKING
 
 from mindroom.delegation.parent_updates import latest_blocker_seq
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
-from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
+from mindroom.event_journal.models import (
+    FOLLOW_UP_ID_PREFIX,
+    WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX,
+    EventClass,
+    EventKind,
+    InboundEvent,
+)
 from mindroom.hooks.context import MessageEnvelope
 from mindroom.message_target import MessageTarget
 from mindroom.tool_jobs.conversation_key import ConversationKey
-from mindroom.tool_jobs.runtime import FOLLOW_UP_ID_PREFIX, job_turn_restrictions, parent_channel
+from mindroom.tool_jobs.runtime import job_turn_restrictions, parent_channel
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
 from mindroom.turn_restrictions import UNATTENDED_TURN_RESTRICTIONS, TurnRestrictions
 
@@ -33,6 +39,7 @@ __all__ = [
     "held_notice",
     "next_blocker_follow_up_id",
     "next_follow_up_id",
+    "workflow_control_follow_up_id",
 ]
 
 # How many follow-ups run in a row in a conversation without a human message; after that, results wait for one.
@@ -67,6 +74,12 @@ def next_follow_up_id(key: ConversationKey, jobs: Sequence[BackgroundJob]) -> st
     return _follow_up_event_id(key, jobs, 1 + max(_follow_up_streak(job.source_event_id) for job in jobs))
 
 
+def workflow_control_follow_up_id(run_id: str, op_id: str) -> str:
+    """Name the one reply source for a live control, regardless of when its handoff is retried."""
+    digest = hashlib.sha256(f"{run_id}\n{op_id}".encode()).hexdigest()
+    return f"{WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX}{digest}:1"
+
+
 def next_blocker_follow_up_id(key: ConversationKey, jobs: Sequence[BackgroundJob]) -> str:
     """Name the follow-up for these jobs' latest blocker sequences."""
     return _follow_up_event_id(
@@ -89,6 +102,7 @@ def follow_up_event(
     sender_id: str,
     now_ms: int,
     subagent_update: bool = False,
+    workflow_control: str | None = None,
     turn_restrictions: TurnRestrictions | None = None,
 ) -> InboundEvent:
     """Return a follow-up's journal source, which is not a Matrix event."""
@@ -97,6 +111,8 @@ def follow_up_event(
         source["silent"] = True
     if subagent_update:
         source["subagent_update"] = True
+    if workflow_control is not None:
+        source["workflow_control"] = workflow_control
     if turn_restrictions is not None and (payload := turn_restrictions.derived().to_dict()) is not None:
         source["turn_restrictions"] = payload
     return InboundEvent(

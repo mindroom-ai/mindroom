@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import unicodedata
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Literal, Self, cast
 from urllib.parse import urlsplit
 
 from mindroom.desktop.input import (
+    ALLOWED_SYMBOLIC_HOTKEYS,
     CLICK_MODIFIERS,
     DESKTOP_SAFE_KEYS,
     DESKTOP_SCROLL_DIRECTIONS,
+    MAX_DRAG_WAYPOINTS,
+    MAX_SCROLL_PIXELS,
     PASTE_FORMATS,
     normalize_click_modifiers,
     normalize_key_chord,
@@ -29,6 +33,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
 DESKTOP_COMMAND_EVENT_TYPE = "io.mindroom.desktop.command.v2"
+DESKTOP_LIVE_SESSION_EVENT_TYPE = "io.mindroom.desktop.live_session.v1"
 DESKTOP_RESPONSE_EVENT_TYPE = "io.mindroom.desktop.response.v2"
 DESKTOP_PAIRING_CLAIM_EVENT_TYPE = "io.mindroom.desktop.pairing_claim.v1"
 DESKTOP_PAIRING_ACCEPTED_EVENT_TYPE = "io.mindroom.desktop.pairing_accepted.v1"
@@ -38,6 +43,12 @@ DESKTOP_PAIRING_CONFIRM_EVENT_TYPE = "io.mindroom.desktop.pairing_confirm.v1"
 DESKTOP_PAIRING_CONFIRMED_EVENT_TYPE = "io.mindroom.desktop.pairing_confirmed.v1"
 DESKTOP_DISCONNECT_REQUEST_EVENT_TYPE = "io.mindroom.desktop.disconnect_request.v1"
 DESKTOP_DISCONNECT_CONFIRMED_EVENT_TYPE = "io.mindroom.desktop.disconnect_confirmed.v1"
+DESKTOP_COMPUTERS_REQUEST_EVENT_TYPE = "io.mindroom.desktop.computers_request.v1"
+DESKTOP_COMPUTERS_RESULT_EVENT_TYPE = "io.mindroom.desktop.computers_result.v1"
+DESKTOP_DISCONNECT_REQUEST_V2_EVENT_TYPE = "io.mindroom.desktop.disconnect_request.v2"
+DESKTOP_DISCONNECT_CONFIRMED_V2_EVENT_TYPE = "io.mindroom.desktop.disconnect_confirmed.v2"
+DESKTOP_DEVICE_UPDATE_REQUEST_EVENT_TYPE = "io.mindroom.desktop.device_update_request.v1"
+DESKTOP_DEVICE_UPDATE_CONFIRMED_EVENT_TYPE = "io.mindroom.desktop.device_update_confirmed.v1"
 _DESKTOP_PROTOCOL_VERSION = 2
 DESKTOP_SHELL_PROTOCOL_VERSION = 2
 _PAIRING_V1_VERSION = 1
@@ -59,11 +70,11 @@ _GUI_ACTION_SPECS: dict[str, tuple[Literal["semantic", "pointer", "input"], froz
     "click": ("pointer", frozenset({"x", "y", "button", "click_count", "modifiers"})),
     "double_click": ("pointer", frozenset({"x", "y", "button"})),
     "hover": ("pointer", frozenset({"x", "y"})),
-    "drag": ("pointer", frozenset({"start_x", "start_y", "end_x", "end_y", "duration_ms"})),
+    "drag": ("pointer", frozenset({"start_x", "start_y", "end_x", "end_y", "duration_ms", "waypoints"})),
     "type_text": ("input", frozenset({"text", "element_ref", "element_index"})),
     "paste": ("input", frozenset({"text", "format", "element_ref", "element_index"})),
-    "scroll": ("input", frozenset({"direction", "pages", "x", "y", "element_ref", "element_index"})),
-    "keypress": ("input", frozenset({"keys", "element_ref", "element_index"})),
+    "scroll": ("input", frozenset({"direction", "pages", "pixels", "x", "y", "element_ref", "element_index"})),
+    "keypress": ("input", frozenset({"keys", "symbolic_hotkey", "element_ref", "element_index"})),
 }
 _BATCH_GUI_EXTRA_KEYS = frozenset({"action", "state_id"})
 _BATCH_NON_GUI_ALLOWED_KEYS: dict[str, frozenset[str]] = {
@@ -76,6 +87,21 @@ DESKTOP_SEMANTIC_CONTROL_ACTIONS = frozenset(
     action for action, (kind, _) in _GUI_ACTION_SPECS.items() if kind == "semantic"
 )
 DESKTOP_GUI_CONTROL_ACTIONS = frozenset(_GUI_ACTION_SPECS)
+DESKTOP_OVERLAY_ACTIONS = frozenset({"annotate", "clear_annotations"})
+_OVERLAY_COORDINATES = {
+    "rect": ("x", "y", "width", "height"),
+    "circle": ("cx", "cy", "r"),
+    "arrow": ("x1", "y1", "x2", "y2"),
+    "label": ("x", "y"),
+}
+_OVERLAY_COORDINATE_SCHEMAS: dict[str, dict[str, object]] = {
+    key: {"type": "integer", "minimum": 1 if key in {"width", "height", "r"} else 0, "maximum": 1000}
+    for coordinates in _OVERLAY_COORDINATES.values()
+    for key in coordinates
+}
+_OVERLAY_COLORS = ("blue", "amber", "red", "green", "violet", "neutral")
+_OVERLAY_STYLES = {"strokeWidth": (1, 8, 3), "fillAlpha": (0, 0.35, 0)}
+_ANNOTATION_ID_PATTERN = r"[A-Za-z0-9_-]{1,64}"
 _GUI_BUTTONS = ("left", "middle", "right")
 _GUI_KEY_ENUM = sorted(
     DESKTOP_SAFE_KEYS | {"command", "cmd", "ctrl", "shift", "a", "c", "x", "v", "z", "f", "s", "l", "k"},
@@ -85,8 +111,8 @@ _GUI_PARAMETER_SCHEMAS: dict[str, dict[str, object]] = {
     "element_index": {"type": "integer", "minimum": 0},
     "action_name": {"type": "string"},
     "value": {"type": "string", "maxLength": 2000},
-    "x": {"type": "integer", "minimum": 0, "maximum": 1000},
-    "y": {"type": "integer", "minimum": 0, "maximum": 1000},
+    **_OVERLAY_COORDINATE_SCHEMAS,
+    "ttl_ms": {"type": "integer", "minimum": 1000, "maximum": 60000},
     "button": {"type": "string", "enum": list(_GUI_BUTTONS)},
     "click_count": {"type": "integer", "minimum": 1, "maximum": 3},
     "modifiers": {
@@ -99,12 +125,34 @@ _GUI_PARAMETER_SCHEMAS: dict[str, dict[str, object]] = {
     "end_x": {"type": "integer", "minimum": 0, "maximum": 1000},
     "end_y": {"type": "integer", "minimum": 0, "maximum": 1000},
     "duration_ms": {"type": "integer", "minimum": 100, "maximum": 2000},
+    "waypoints": {
+        "type": "array",
+        "maxItems": MAX_DRAG_WAYPOINTS,
+        "items": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {axis: {"type": "integer", "minimum": 0, "maximum": 1000} for axis in ("x", "y")},
+            "required": ["x", "y"],
+        },
+        "description": "macOS drag: intermediate points in the same normalized image as both endpoints.",
+    },
     "text": {"type": "string", "minLength": 1, "maxLength": 2000},
     "format": {"type": "string", "enum": sorted(PASTE_FORMATS)},
     "start": {"type": "integer", "minimum": 0},
     "end": {"type": "integer", "minimum": 0},
     "direction": {"type": "string", "enum": sorted(DESKTOP_SCROLL_DIRECTIONS)},
     "pages": {"type": "integer", "minimum": 1, "maximum": 10},
+    "pixels": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": MAX_SCROLL_PIXELS,
+        "description": "macOS scroll: pixel delta instead of pages. Omit pages.",
+    },
+    "symbolic_hotkey": {
+        "type": "string",
+        "enum": sorted(ALLOWED_SYMBOLIC_HOTKEYS),
+        "description": "macOS keypress instead of keys: primary-screen under computer control only; no element.",
+    },
     "keys": {
         "type": "array",
         "items": {"type": "string", "enum": _GUI_KEY_ENUM},
@@ -183,6 +231,8 @@ type DesktopAction = Literal[
     "scroll",
     "keypress",
     "batch",
+    "annotate",
+    "clear_annotations",
     "browser_observe",
     "browser_control",
     "list_folders",
@@ -193,10 +243,10 @@ type DesktopAction = Literal[
     "kill_shell",
 ]
 
-DESKTOP_NATIVE_CONTROL_ACTIONS = ("launch_app", *_GUI_ACTION_SPECS, "batch")
+DESKTOP_NATIVE_CONTROL_ACTIONS = ("launch_app", *_GUI_ACTION_SPECS, "batch", *sorted(DESKTOP_OVERLAY_ACTIONS))
 DESKTOP_CONTROL_ACTIONS = frozenset((*DESKTOP_NATIVE_CONTROL_ACTIONS, "browser_control"))
 DESKTOP_BROWSER_ACTIONS = frozenset({"browser_observe", "browser_control"})
-DESKTOP_APP_CONTROL_ACTIONS = DESKTOP_CONTROL_ACTIONS - DESKTOP_BROWSER_ACTIONS
+DESKTOP_APP_CONTROL_ACTIONS = DESKTOP_CONTROL_ACTIONS - DESKTOP_BROWSER_ACTIONS - {"clear_annotations"}
 DESKTOP_FILE_ACTIONS = frozenset({"list_folders", "list_directory", "read_file"})
 DESKTOP_SHELL_ACTIONS = frozenset({"run_shell", "check_shell", "kill_shell"})
 DESKTOP_APP_ACTIONS = frozenset({"get_app_state", "wait_for", "screenshot", *DESKTOP_APP_CONTROL_ACTIONS})
@@ -206,6 +256,7 @@ _DESKTOP_ACTIONS = frozenset(
         "request_status",
         "list_apps",
         *DESKTOP_APP_ACTIONS,
+        *DESKTOP_OVERLAY_ACTIONS,
         *DESKTOP_BROWSER_ACTIONS,
         *DESKTOP_FILE_ACTIONS,
         *DESKTOP_SHELL_ACTIONS,
@@ -235,6 +286,9 @@ def desktop_observation_mode(action: str, value: object = "both") -> DesktopObse
         case _:
             msg = "Desktop observation must be none, tree, screenshot, or both."
             raise DesktopProtocolError(msg)
+    if mode != "both" and action in DESKTOP_OVERLAY_ACTIONS:
+        msg = "Desktop overlays do not take a follow-up observation. Omit observation."
+        raise DesktopProtocolError(msg)
     if mode != "both" and action not in DESKTOP_APP_ACTIONS:
         msg = "Desktop observation selection requires an application action."
         raise DesktopProtocolError(msg)
@@ -262,6 +316,9 @@ def desktop_settle_ms(
         return 0
     if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= MAX_SETTLE_MS:
         msg = f"Desktop settle_ms must be an integer from 0 to {MAX_SETTLE_MS}."
+        raise DesktopProtocolError(msg)
+    if action in DESKTOP_OVERLAY_ACTIONS:
+        msg = "Desktop overlays do not support settle_ms."
         raise DesktopProtocolError(msg)
     if supplied or value > 0:
         if action not in DESKTOP_APP_CONTROL_ACTIONS:
@@ -292,6 +349,24 @@ def desktop_wait_for_timeout_ms(value: object = None, *, supplied: bool = False)
         return DEFAULT_WAIT_FOR_TIMEOUT_MS
     if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_WAIT_FOR_TIMEOUT_MS:
         msg = f"Desktop timeout_ms must be an integer from 1 to {MAX_WAIT_FOR_TIMEOUT_MS}."
+        raise DesktopProtocolError(msg)
+    return value
+
+
+def desktop_display_id(action: str, parameters: Mapping[str, object]) -> str | None:
+    """Only a new whole-screen read can choose a display; controls use the observed binding."""
+    if "display_id" not in parameters:
+        return None
+    if (
+        action not in {"get_app_state", "screenshot"}
+        or parameters.get("app") != "primary-screen"
+        or "window_id" in parameters
+    ):
+        msg = "Desktop display_id requires get_app_state or screenshot of primary-screen without window_id."
+        raise DesktopProtocolError(msg)
+    value = parameters["display_id"]
+    if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9_:-]{1,64}", value):
+        msg = "Desktop display_id must contain 1 to 64 ASCII letters, digits, underscores, hyphens or colons."
         raise DesktopProtocolError(msg)
     return value
 
@@ -395,6 +470,42 @@ def desktop_full_state(action: str, value: object = False, *, supplied: bool = F
     return value
 
 
+def _overlay_properties() -> dict[str, object]:
+    return {
+        "annotation_id": {
+            "type": "string",
+            "pattern": f"^{_ANNOTATION_ID_PATTERN}$",
+            "description": "Group ID (generated by annotate if omitted; omit on clear_annotations to clear all yours).",
+        },
+        "ttl_ms": {**_GUI_PARAMETER_SCHEMAS["ttl_ms"], "description": "Annotation lifetime (default 10000)."},
+        "primitives": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 10,
+            "description": (
+                "annotate: rect(x,y,width,height), circle(cx,cy,r), arrow(x1,y1,x2,y2), label(x,y,text). "
+                "Keep shapes inside the observed image (0-1000); no secrets. strokeWidth except labels; "
+                "fillAlpha only on rectangles and circles."
+            ),
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["kind"],
+                "properties": {
+                    "kind": {"type": "string", "enum": list(_OVERLAY_COORDINATES)},
+                    "color": {"type": "string", "enum": list(_OVERLAY_COLORS)},
+                    "text": {"type": "string", "minLength": 1, "maxLength": 160},
+                    **_OVERLAY_COORDINATE_SCHEMAS,
+                    **{
+                        key: {"type": "number", "minimum": low, "maximum": high}
+                        for key, (low, high, _) in _OVERLAY_STYLES.items()
+                    },
+                },
+            },
+        },
+    }
+
+
 def gui_control_parameter_properties() -> dict[str, object]:
     """Expose the protocol's GUI parameters and batch step schema for desktop_control."""
     step_schema = {
@@ -410,7 +521,13 @@ def gui_control_parameter_properties() -> dict[str, object]:
     properties: dict[str, object] = {
         "state_id": {
             "type": "string",
-            "description": "App state ID (required except launch_app; default for batch steps; expires after 120s).",
+            "description": "App state ID (required except launch_app and clear_annotations; batch default; expires in 120s).",
+        },
+        **_overlay_properties(),
+        "confirm": {
+            "type": "boolean",
+            "enum": [True],
+            "description": "Require local approval for a standalone click, double_click or drag without waypoints.",
         },
         **{
             key: {**schema, **_GUI_CONTROL_PARAMETER_OVERRIDES.get(key, {})}
@@ -461,6 +578,87 @@ def _gui_parse_context(*, allow_element_ref: bool = True, batch_step_index: int 
     return _GuiParseContext(allow_element_ref, prefix, prefix, batch_step_index)
 
 
+def _overlay_text(parameters: Mapping[str, object], key: str, *, limit: int = 256) -> str:
+    # Keep the native safety module's logging stack out of slim protocol imports.
+    from mindroom.desktop.os_safety import redact_sensitive_text  # noqa: PLC0415
+
+    text = _gui_str(parameters, key, _gui_parse_context(), max_length=limit)
+    if not text.isprintable() or not text.strip() or redact_sensitive_text(text) != text:
+        msg = f"Desktop overlay {key} must be printable, single-line, non-sensitive text."
+        raise DesktopProtocolError(msg)
+    return text
+
+
+def _overlay_coordinates(kind: str, shape: dict[str, object]) -> dict[str, int]:
+    ctx = _gui_parse_context()
+    coords = {key: _gui_int(shape, key, ctx) for key in _OVERLAY_COORDINATES[kind]}
+    if kind == "rect" and (coords["x"] + coords["width"] > 1000 or coords["y"] + coords["height"] > 1000):
+        msg = "Desktop rectangle must fit inside the observed image."
+        raise DesktopProtocolError(msg)
+    if kind == "circle" and any(not coords["r"] <= coords[key] <= 1000 - coords["r"] for key in ("cx", "cy")):
+        msg = "Desktop circle must fit inside the observed image."
+        raise DesktopProtocolError(msg)
+    if kind == "arrow" and (coords["x1"], coords["y1"]) == (coords["x2"], coords["y2"]):
+        msg = "Desktop arrow requires distinct endpoints."
+        raise DesktopProtocolError(msg)
+    return coords
+
+
+def _overlay_primitive(raw: object) -> dict[str, object]:
+    shape = _object_mapping(raw, "Desktop overlay primitive")
+    kind = shape.get("kind")
+    if not isinstance(kind, str) or kind not in _OVERLAY_COORDINATES:
+        msg = "Desktop primitive kind must be rect, circle, arrow or label."
+        raise DesktopProtocolError(msg)
+    color = shape.get("color", "blue")
+    if color not in _OVERLAY_COLORS:
+        msg = "Unsupported desktop overlay color."
+        raise DesktopProtocolError(msg)
+    normalized: dict[str, object] = {"kind": kind, "color": color, **_overlay_coordinates(kind, shape)}
+    if kind == "label":
+        normalized["text"] = _overlay_text(shape, "text", limit=160)
+    else:
+        for key, (low, high, default) in _OVERLAY_STYLES.items():
+            if kind == "arrow" and key == "fillAlpha":
+                continue
+            value = shape.get(key, default)
+            if isinstance(value, bool) or not isinstance(value, int | float) or not low <= value <= high:
+                msg = f"Desktop primitive {key} must be between {low} and {high}."
+                raise DesktopProtocolError(msg)
+            normalized[key] = value
+    if shape.keys() - normalized.keys():
+        msg = f"Unexpected fields for desktop {kind} primitive."
+        raise DesktopProtocolError(msg)
+    return normalized
+
+
+def normalize_overlay_action(action: str, parameters: Mapping[str, object]) -> dict[str, object]:
+    """Validate an entire standalone overlay request before mapping any geometry or clearing groups."""
+    normalized: dict[str, object] = {}
+    if action not in DESKTOP_OVERLAY_ACTIONS:
+        msg = "Unsupported desktop overlay action."
+        raise DesktopProtocolError(msg)
+    if "annotation_id" in parameters:
+        annotation_id = _overlay_text(parameters, "annotation_id", limit=64)
+        if not re.fullmatch(_ANNOTATION_ID_PATTERN, annotation_id):
+            msg = "Desktop annotation_id must use ASCII letters, digits, underscores or hyphens."
+            raise DesktopProtocolError(msg)
+        normalized["annotation_id"] = annotation_id
+    if action == "annotate":
+        normalized["app"] = _overlay_text(parameters, "app")
+        normalized["state_id"] = _overlay_text(parameters, "state_id")
+        normalized["ttl_ms"] = _gui_int(parameters, "ttl_ms", _gui_parse_context(), default=10000)
+        primitives = parameters.get("primitives")
+        if not isinstance(primitives, list) or not 1 <= len(primitives) <= 10:
+            msg = "Desktop annotate requires a list of 1 to 10 primitives."
+            raise DesktopProtocolError(msg)
+        normalized["primitives"] = [_overlay_primitive(shape) for shape in primitives]
+    if parameters.keys() - normalized.keys():
+        msg = f"Unexpected desktop parameters for {action}."
+        raise DesktopProtocolError(msg)
+    return normalized
+
+
 def normalize_gui_control_action(
     action: str,
     parameters: Mapping[str, object],
@@ -476,6 +674,15 @@ def normalize_gui_control_action(
         raise DesktopProtocolError(msg)
     kind, allowed_base = spec
     allowed = (allowed_base if allow_element_ref else allowed_base - {"element_ref"}) | allowed_extra_keys
+    if "confirm" in parameters:
+        if (
+            batch_step_index is not None
+            or action not in {"click", "double_click", "drag"}
+            or parameters["confirm"] is not True
+        ):
+            msg = "Desktop confirm must be true on a standalone click, double_click or drag."
+            raise DesktopProtocolError(msg)
+        allowed |= {"confirm"}
     unexpected = sorted(set(parameters) - allowed)
     if unexpected:
         label = (
@@ -489,7 +696,13 @@ def normalize_gui_control_action(
     if kind == "semantic":
         return _normalize_semantic_gui_action(action, parameters, ctx)
     if kind == "pointer":
-        return _normalize_pointer_gui_action(action, parameters, ctx)
+        normalized = _normalize_pointer_gui_action(action, parameters, ctx)
+        if "confirm" in parameters:
+            if normalized.get("waypoints"):
+                msg = "Desktop confirm does not support drag waypoints; use a straight drag."
+                raise DesktopProtocolError(msg)
+            normalized["confirm"] = True
+        return normalized
     return _normalize_input_gui_action(action, parameters, ctx)
 
 
@@ -611,6 +824,20 @@ def _normalize_select_text_args(parameters: Mapping[str, object], ctx: _GuiParse
     return {"start": start, "end": end}
 
 
+def _drag_waypoints(raw: object, ctx: _GuiParseContext) -> list[dict[str, int]]:
+    if not isinstance(raw, list) or len(raw) > MAX_DRAG_WAYPOINTS:
+        msg = f"{ctx.param_prefix}waypoints must be a list of at most {MAX_DRAG_WAYPOINTS} points."
+        raise DesktopProtocolError(msg)
+    points = []
+    for item in raw:
+        point = _object_mapping(item, "drag waypoint")
+        if point.keys() != {"x", "y"}:
+            msg = f"{ctx.param_prefix}waypoints must contain only x and y."
+            raise DesktopProtocolError(msg)
+        points.append({axis: _gui_int(point, axis, ctx) for axis in ("x", "y")})
+    return points
+
+
 def _normalize_pointer_gui_action(
     action: str,
     parameters: Mapping[str, object],
@@ -620,6 +847,7 @@ def _normalize_pointer_gui_action(
         return {
             **{key: _gui_int(parameters, key, ctx) for key in ("start_x", "start_y", "end_x", "end_y")},
             "duration_ms": _gui_int(parameters, "duration_ms", ctx, default=500),
+            **({"waypoints": _drag_waypoints(parameters["waypoints"], ctx)} if "waypoints" in parameters else {}),
         }
     normalized: dict[str, object] = {
         "x": _gui_int(parameters, "x", ctx),
@@ -650,25 +878,21 @@ def _normalize_paste_action(parameters: Mapping[str, object], ctx: _GuiParseCont
 
 
 def _normalize_scroll_action(parameters: Mapping[str, object], ctx: _GuiParseContext) -> dict[str, object]:
-    target = _gui_element_target(parameters, ctx, required=False)
-    if target:
-        if "x" in parameters or "y" in parameters:
-            msg = f"{ctx.action_prefix}scroll cannot combine element target with x or y coordinates."
+    normalized = _gui_element_target(parameters, ctx, required=False)
+    if normalized and ("x" in parameters or "y" in parameters):
+        msg = f"{ctx.action_prefix}scroll cannot combine element target with x or y coordinates."
+        raise DesktopProtocolError(msg)
+    if "pages" in parameters and "pixels" in parameters:
+        msg = f"{ctx.action_prefix}scroll cannot combine pages and pixels."
+        raise DesktopProtocolError(msg)
+    unit = "pixels" if "pixels" in parameters else "pages"
+    if normalized and "direction" not in parameters:
+        if unit in parameters:
+            msg = f"{ctx.action_prefix}scroll {unit} requires direction."
             raise DesktopProtocolError(msg)
-        if "direction" in parameters:
-            return {
-                **target,
-                "direction": _gui_direction(parameters, ctx),
-                "pages": _gui_int(parameters, "pages", ctx, default=1),
-            }
-        if "pages" in parameters:
-            msg = f"{ctx.action_prefix}scroll pages requires direction."
-            raise DesktopProtocolError(msg)
-        return target
-    normalized: dict[str, object] = {
-        "direction": _gui_direction(parameters, ctx),
-        "pages": _gui_int(parameters, "pages", ctx, default=1),
-    }
+        return normalized
+    normalized["direction"] = _gui_direction(parameters, ctx)
+    normalized[unit] = _gui_int(parameters, unit, ctx, default=1)
     if ("x" in parameters) != ("y" in parameters):
         msg = f"{ctx.action_prefix}scroll x and y must be supplied together."
         raise DesktopProtocolError(msg)
@@ -680,6 +904,12 @@ def _normalize_scroll_action(parameters: Mapping[str, object], ctx: _GuiParseCon
 
 def _normalize_keypress_action(parameters: Mapping[str, object], ctx: _GuiParseContext) -> dict[str, object]:
     target = _gui_element_target(parameters, ctx, required=False)
+    if "symbolic_hotkey" in parameters:
+        name = parameters["symbolic_hotkey"]
+        if target or "keys" in parameters or not isinstance(name, str) or name not in ALLOWED_SYMBOLIC_HOTKEYS:
+            msg = f"{ctx.param_prefix}symbolic_hotkey requires one allowed name without keys or an element target."
+            raise DesktopProtocolError(msg)
+        return {"symbolic_hotkey": name}
     raw_keys = parameters.get("keys")
     if not isinstance(raw_keys, list) or any(not isinstance(item, str) for item in raw_keys):
         msg = f"{ctx.param_prefix}keys must contain a safe app-local key chord."
@@ -850,22 +1080,70 @@ class DesktopSetupDescriptor:
         )
 
 
+def desktop_metadata_text(raw: object, field_name: str) -> str | None:
+    """Validate optional human-readable pairing metadata, without echoing untrusted values."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.isprintable() or not raw.strip() or len(raw) > 255:
+        msg = f"Desktop {field_name} must be non-blank, printable text up to 255 characters."
+        raise DesktopProtocolError(msg)
+    text = raw.strip()
+    if field_name == "label" and text.casefold().startswith("pair:"):
+        msg = "Desktop label cannot start with 'pair:'."
+        raise DesktopProtocolError(msg)
+    return text
+
+
+def _desktop_pairing_ref(raw: object) -> str:
+    """Validate the opaque, case-sensitive part of a canonical computer selector."""
+    if not isinstance(raw, str) or re.fullmatch(r"[A-Za-z0-9_-]{1,64}", raw) is None:
+        msg = "Desktop pairing_ref must be a short URL-safe identifier."
+        raise DesktopProtocolError(msg)
+    return raw
+
+
+@dataclass(frozen=True, slots=True)
+class DesktopPairingMetadata:
+    """Optional display metadata common to pairing claims and confirms."""
+
+    label: str | None = None
+    hostname: str | None = None
+    platform: str | None = None
+
+    def to_content(self) -> dict[str, object]:
+        """Serialize only supplied metadata, keeping older payloads unchanged."""
+        return {name: value for name, value in asdict(self).items() if value is not None}
+
+    @classmethod
+    def from_content(cls, content: Mapping[str, object]) -> DesktopPairingMetadata:
+        """Parse and sanitize optional metadata fields."""
+        return cls(
+            label=desktop_metadata_text(content.get("label"), "label"),
+            hostname=desktop_metadata_text(content.get("hostname"), "hostname"),
+            platform=desktop_metadata_text(content.get("platform"), "platform"),
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class DesktopPairingClaim:
     """One short-lived pairing token presented by an authenticated local device."""
 
     token: str
+    metadata: DesktopPairingMetadata = DesktopPairingMetadata()
 
     def to_content(self) -> dict[str, object]:
         """Serialize one pairing claim without duplicating device identity fields."""
-        return {"v": _DESKTOP_PROTOCOL_VERSION, "token": self.token}
+        return {"v": _DESKTOP_PROTOCOL_VERSION, "token": self.token, **self.metadata.to_content()}
 
     @classmethod
     def from_content(cls, raw: object) -> DesktopPairingClaim:
         """Parse one strict pairing claim."""
         content = _object_mapping(raw, "pairing claim")
         _require_protocol_version(content)
-        return cls(token=_bounded_str(content, "token", "pairing claim", max_length=256))
+        return cls(
+            token=_bounded_str(content, "token", "pairing claim", max_length=256),
+            metadata=DesktopPairingMetadata.from_content(content),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -911,7 +1189,7 @@ class DesktopSetupRequest:
         return {"v": _PAIRING_V1_VERSION, "nonce": self.nonce, "agent_name": self.agent_name}
 
     @classmethod
-    def from_content(cls, raw: object) -> DesktopSetupRequest:
+    def from_content(cls, raw: object) -> Self:
         """Parse one strict setup request."""
         nonce, agent_name = _pairing_agent_request_fields(raw, "setup request")
         return cls(nonce=nonce, agent_name=agent_name)
@@ -929,6 +1207,7 @@ class DesktopSetupOffer:
     code: str | None = None
     cloudflare_access: bool = False
     error: str | None = None
+    multi_computer: bool = False
 
     def to_content(self) -> dict[str, object]:
         """Serialize one setup offer for Olm delivery."""
@@ -939,6 +1218,8 @@ class DesktopSetupOffer:
             "eligible": self.eligible,
             "cloudflare_access": self.cloudflare_access,
         }
+        if self.multi_computer:
+            content["multi_computer"] = True
         if self.homeserver is not None:
             content["homeserver"] = self.homeserver
         if self.user_id is not None:
@@ -953,7 +1234,7 @@ class DesktopSetupOffer:
     def from_content(cls, raw: object) -> DesktopSetupOffer:
         """Parse one strict setup offer enforcing eligibility invariants."""
         content = _object_mapping(raw, "setup offer")
-        _require_pairing_v1_version(content, "setup offer")
+        _require_pairing_version(content, "setup offer")
         nonce = _pairing_nonce(content, "setup offer")
         agent_name = _bounded_identifier(content, "agent_name", "setup offer")
         eligible = _required_bool(content, "eligible", "setup offer")
@@ -992,6 +1273,7 @@ class DesktopSetupOffer:
             code=code,
             cloudflare_access=cloudflare_access_raw,
             error=error,
+            multi_computer=_required_bool({"multi_computer": False, **content}, "multi_computer", "setup offer"),
         )
 
 
@@ -1004,29 +1286,37 @@ class DesktopPairingConfirm:
     verification: str
     device_id: str
     device_ed25519: str
+    metadata: DesktopPairingMetadata = DesktopPairingMetadata()
+    multi_computer: bool = False
 
     def to_content(self) -> dict[str, object]:
         """Serialize one pairing confirmation request for Olm delivery."""
-        return {
+        content: dict[str, object] = {
             "v": _PAIRING_V1_VERSION,
             "nonce": self.nonce,
             "token": self.token,
             "verification": self.verification,
             "device_id": self.device_id,
             "device_ed25519": self.device_ed25519,
+            **self.metadata.to_content(),
         }
+        if self.multi_computer:
+            content["multi_computer"] = True
+        return content
 
     @classmethod
     def from_content(cls, raw: object) -> DesktopPairingConfirm:
         """Parse one strict pairing confirmation request."""
         content = _object_mapping(raw, "pairing confirm")
-        _require_pairing_v1_version(content, "pairing confirm")
+        _require_pairing_version(content, "pairing confirm")
         return cls(
             nonce=_pairing_nonce(content, "pairing confirm"),
             token=_bounded_str(content, "token", "pairing confirm", max_length=256),
             verification=_bounded_str(content, "verification", "pairing confirm", max_length=64),
             device_id=_bounded_str(content, "device_id", "pairing confirm", max_length=256),
             device_ed25519=_bounded_str(content, "device_ed25519", "pairing confirm", max_length=256),
+            metadata=DesktopPairingMetadata.from_content(content),
+            multi_computer=_required_bool({"multi_computer": False, **content}, "multi_computer", "pairing confirm"),
         )
 
 
@@ -1086,6 +1376,129 @@ class DesktopDisconnectConfirmed:
         """Parse one strict disconnect confirmation reply."""
         nonce, agent_name, ok, error = _pairing_status_fields(raw, "disconnect confirmation")
         return cls(nonce=nonce, agent_name=agent_name, ok=ok, error=error)
+
+
+@dataclass(frozen=True, slots=True)
+class DesktopComputersRequest(DesktopSetupRequest):
+    """Requester-scoped computer list request (same envelope as setup, distinct event type)."""
+
+
+@dataclass(frozen=True, slots=True)
+class DesktopTargetedDeviceRequest:
+    """Exact target for disconnect.v2 or device_update.v1; a null label clears on update."""
+
+    nonce: str
+    agent_name: str
+    device_id: str
+    pairing_ref: str
+    label: str | None = None
+
+    def to_content(self, *, update_label: bool = False) -> dict[str, object]:
+        """Serialize the dedicated version for the requested operation."""
+        content: dict[str, object] = {
+            "v": 1 if update_label else 2,
+            "nonce": self.nonce,
+            "agent_name": self.agent_name,
+            "device_id": self.device_id,
+            "pairing_ref": self.pairing_ref,
+        }
+        if update_label:
+            content["label"] = self.label
+        return content
+
+    @classmethod
+    def from_content(cls, raw: object, *, update_label: bool = False) -> DesktopTargetedDeviceRequest:
+        """Require both exact target fields, and an explicit label (possibly null) on update."""
+        kind = "device update request" if update_label else "targeted disconnect request"
+        content = _object_mapping(raw, kind)
+        nonce, agent_name = _pairing_agent_request_fields(content, kind, version=1 if update_label else 2)
+        device_id = _bounded_str(content, "device_id", kind, max_length=256)
+        if not device_id.isprintable() or (update_label and "label" not in content):
+            msg = f"Invalid device ID or missing label in {kind}."
+            raise DesktopProtocolError(msg)
+        label = desktop_metadata_text(content.get("label"), "label") if update_label else None
+        return cls(nonce, agent_name, device_id, _desktop_pairing_ref(content.get("pairing_ref")), label)
+
+
+@dataclass(frozen=True, slots=True)
+class DesktopComputerSummary:
+    """Public roster row: intentionally cannot carry keys or credentials."""
+
+    pairing_ref: str
+    device_user_id: str
+    device_id: str
+    paired_at_ms: int
+    updated_at_ms: int
+    label: str | None = None
+    hostname: str | None = None
+    platform: str | None = None
+
+    @property
+    def selector(self) -> str:
+        """Return the canonical, exact selector for this pairing generation."""
+        return f"pair:{self.pairing_ref}"
+
+    def to_content(self) -> dict[str, object]:
+        """Serialize public fields only."""
+        return asdict(self)
+
+    @classmethod
+    def from_content(cls, raw: object) -> DesktopComputerSummary:
+        """Parse the public fields shared by roster rows and computer list replies."""
+        kind = "Desktop computer"
+        content = _object_mapping(raw, kind)
+        paired = _required_int(content, "paired_at_ms", kind)
+        updated = _required_int(content, "updated_at_ms", kind)
+        if not 0 <= paired <= updated:
+            msg = "Desktop computer timestamps must be non-negative and ordered."
+            raise DesktopProtocolError(msg)
+        return cls(
+            _desktop_pairing_ref(content.get("pairing_ref")),
+            _required_str(content, "device_user_id", kind),
+            _required_str(content, "device_id", kind),
+            paired,
+            updated,
+            **asdict(DesktopPairingMetadata.from_content(content)),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class DesktopRosterResult:
+    """Computer list, targeted disconnect, or label update reply."""
+
+    nonce: str
+    agent_name: str
+    ok: bool
+    error: str | None = None
+    code: str | None = None
+    computers: tuple[DesktopComputerSummary, ...] | None = None
+
+    def to_content(self, *, version: int = 1) -> dict[str, object]:
+        """Serialize the reply without exposing private credential fields."""
+        content = _pairing_status_content(self.nonce, self.agent_name, ok=self.ok, error=self.error)
+        content["v"] = version
+        if self.code is not None:
+            content["code"] = self.code
+        if self.computers is not None:
+            content["computers"] = [computer.to_content() for computer in self.computers]
+            content["multi_computer"] = True
+        return content
+
+    @classmethod
+    def from_content(cls, raw: object, *, version: int = 1, listing: bool = False) -> DesktopRosterResult:
+        """Parse a reply at the version and shape expected by its event type."""
+        kind = "Desktop roster result"
+        content = _object_mapping(raw, kind)
+        nonce, agent, ok, error = _pairing_status_fields(content, kind, version=version)
+        code = _bounded_identifier(content, "code", kind) if "code" in content else None
+        computers = None
+        if listing and ok:
+            rows = content.get("computers")
+            if not isinstance(rows, list) or content.get("multi_computer") is not True:
+                msg = "Desktop computers result must include a computer list and multi_computer capability."
+                raise DesktopProtocolError(msg)
+            computers = tuple(DesktopComputerSummary.from_content(row) for row in rows)
+        return cls(nonce, agent, ok, error, code, computers)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1346,10 +1759,10 @@ def _require_protocol_version(content: dict[str, object]) -> None:
         raise DesktopProtocolError(msg)
 
 
-def _require_pairing_v1_version(content: dict[str, object], label: str) -> None:
-    version = _required_int(content, "v", label)
-    if version != _PAIRING_V1_VERSION:
-        msg = f"Unsupported {label} version: {version}."
+def _require_pairing_version(content: dict[str, object], label: str, *, version: int = _PAIRING_V1_VERSION) -> None:
+    received = _required_int(content, "v", label)
+    if received != version:
+        msg = f"Unsupported {label} version: {received}."
         raise DesktopProtocolError(msg)
 
 
@@ -1379,9 +1792,9 @@ def _optional_error(content: dict[str, object], label: str) -> str | None:
     return error
 
 
-def _pairing_agent_request_fields(raw: object, label: str) -> tuple[str, str]:
+def _pairing_agent_request_fields(raw: object, label: str, *, version: int = 1) -> tuple[str, str]:
     content = _object_mapping(raw, label)
-    _require_pairing_v1_version(content, label)
+    _require_pairing_version(content, label, version=version)
     return _pairing_nonce(content, label), _bounded_identifier(content, "agent_name", label)
 
 
@@ -1397,9 +1810,9 @@ def _pairing_status_content(nonce: str, agent_name: str, *, ok: bool, error: str
     return content
 
 
-def _pairing_status_fields(raw: object, label: str) -> tuple[str, str, bool, str | None]:
+def _pairing_status_fields(raw: object, label: str, *, version: int = 1) -> tuple[str, str, bool, str | None]:
     content = _object_mapping(raw, label)
-    _require_pairing_v1_version(content, label)
+    _require_pairing_version(content, label, version=version)
     nonce = _pairing_nonce(content, label)
     agent_name = _bounded_identifier(content, "agent_name", label)
     ok = _required_bool(content, "ok", label)
@@ -1420,12 +1833,20 @@ __all__ = [
     "DESKTOP_APP_STATE_FILTER_PARAMETERS",
     "DESKTOP_BROWSER_ACTIONS",
     "DESKTOP_COMMAND_EVENT_TYPE",
+    "DESKTOP_COMPUTERS_REQUEST_EVENT_TYPE",
+    "DESKTOP_COMPUTERS_RESULT_EVENT_TYPE",
     "DESKTOP_CONTROL_ACTIONS",
+    "DESKTOP_DEVICE_UPDATE_CONFIRMED_EVENT_TYPE",
+    "DESKTOP_DEVICE_UPDATE_REQUEST_EVENT_TYPE",
     "DESKTOP_DISCONNECT_CONFIRMED_EVENT_TYPE",
+    "DESKTOP_DISCONNECT_CONFIRMED_V2_EVENT_TYPE",
     "DESKTOP_DISCONNECT_REQUEST_EVENT_TYPE",
+    "DESKTOP_DISCONNECT_REQUEST_V2_EVENT_TYPE",
     "DESKTOP_FILE_ACTIONS",
     "DESKTOP_GUI_CONTROL_ACTIONS",
+    "DESKTOP_LIVE_SESSION_EVENT_TYPE",
     "DESKTOP_NATIVE_CONTROL_ACTIONS",
+    "DESKTOP_OVERLAY_ACTIONS",
     "DESKTOP_PAIRING_ACCEPTED_EVENT_TYPE",
     "DESKTOP_PAIRING_CLAIM_EVENT_TYPE",
     "DESKTOP_PAIRING_CONFIRMED_EVENT_TYPE",
@@ -1448,6 +1869,8 @@ __all__ = [
     "DesktopAction",
     "DesktopAppStateOptions",
     "DesktopCommand",
+    "DesktopComputerSummary",
+    "DesktopComputersRequest",
     "DesktopDisconnectConfirmed",
     "DesktopDisconnectRequest",
     "DesktopMediaKind",
@@ -1456,16 +1879,21 @@ __all__ = [
     "DesktopPairingClaim",
     "DesktopPairingConfirm",
     "DesktopPairingConfirmed",
+    "DesktopPairingMetadata",
     "DesktopProtocolError",
     "DesktopResponse",
+    "DesktopRosterResult",
     "DesktopSetupDescriptor",
     "DesktopSetupOffer",
     "DesktopSetupRequest",
+    "DesktopTargetedDeviceRequest",
     "DesktopWaitState",
     "EncryptedDesktopMedia",
     "batch_duration_ms",
     "desktop_app_state_options",
+    "desktop_display_id",
     "desktop_full_state",
+    "desktop_metadata_text",
     "desktop_observation_mode",
     "desktop_pairing_verification",
     "desktop_settle_ms",
@@ -1475,5 +1903,6 @@ __all__ = [
     "event_content",
     "gui_control_parameter_properties",
     "normalize_gui_control_action",
+    "normalize_overlay_action",
     "validate_batch_steps",
 ]

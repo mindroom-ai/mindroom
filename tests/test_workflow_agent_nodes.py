@@ -15,28 +15,34 @@ from datetime import timedelta
 from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
 import pytest_asyncio
 
+from mindroom import loop_hooks
 from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.approval import manager as approval_manager
 from mindroom.config.models import ModelConfig, ModelPricing
-from mindroom.delegation.background import DELEGATION_VETOED_KEY, delegation_child
-from mindroom.delegation.recovery import read_child_run
-from mindroom.delegation.state import SPENT_RUNS_KEY
+from mindroom.delegation import lifecycle
+from mindroom.delegation.background import delegation_child
+from mindroom.delegation.lifecycle import running_child_run
+from mindroom.delegation.recovery import read_child_evidence, read_child_run
+from mindroom.delegation.state import DELEGATION_VETOED_KEY, SPENT_RUNS_KEY
 from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.live_frames import subagents as subagent_frames
 from mindroom.llm.errors import ProviderError
+from mindroom.llm.provider import TextDelta, TurnCompleted
+from mindroom.llm.usage import Decoded
 from mindroom.orchestration import workflow_runtime
 from mindroom.orchestration.workflow_runtime import WorkflowRuntimeLifecycle
 from mindroom.script_runs import manager as script_manager
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.models import ScriptRunState
 from mindroom.script_runs.reasons import PLUGIN_TOOLS_CHANGED
+from mindroom.tool_jobs import control as job_control
 from mindroom.tool_jobs import runtime as tool_job_runtime
 from mindroom.tool_jobs.client_cancel import conversation_jobs
 from mindroom.tool_jobs.conversation_key import ConversationKey
@@ -65,7 +71,7 @@ from tests.scripted_agent_helpers import raising
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.turn_mocks import install_model_providers
 from tests.tool_job_helpers import JobApprovalCards, wait_for_status
-from tests.workflow_helpers import NodeFailed, WorkflowStack, set_run, tool_args, workflow_stack
+from tests.workflow_helpers import NodeFailed, WorkflowStack, maintenance_deadline, set_run, tool_args, workflow_stack
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Mapping
@@ -102,8 +108,12 @@ async def stack(
 
 
 @pytest.mark.asyncio
-async def test_agent_node_runs_a_child_job_and_saves_the_raw_answer_and_usage(stack: WorkflowStack) -> None:
+async def test_agent_node_runs_a_child_job_and_saves_the_raw_answer_and_usage(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The node's result is what the child wrote, with no receipt after it; its job is the run's, at the owner's depth."""
+    monkeypatch.setattr(stack.jobs, "child_start_slot", MagicMock(side_effect=AssertionError("Workflow took a slot")))
     stack.child_script(answer("hi", usage(11, 3)))
 
     assert await stack.result("@0", "agent", {"prompt": "Say hi"}) == "hi"
@@ -359,7 +369,7 @@ async def test_failed_node_reruns_on_resume_as_a_new_job(
     if before_run:
         assert not model.requests
         assert DELEGATION_VETOED_KEY not in first.adapter
-        assert stack.tree_usage_entries() == [{"cost_usd": None, "cost_unknown": True}]
+        assert stack.tree_usage_entries() == [{"cost_usd": None, "cost_unknown": True, "cost_unreadable": False}]
     await stack.end_attempt(ScriptRunState.FAILED)
     await stack.resume(stack.run_id)
     stack.child_script(answer("ok"))
@@ -453,7 +463,11 @@ async def test_replayed_agent_uses_current_label_for_schema_correction(
 ) -> None:
     """A new schema-correction job must not republish a label withdrawn on resume."""
     gate = asyncio.Event()
-    stack.child_script([Await(gate.wait), *answer("no JSON")], answer("true"))
+    stack.child_script(
+        [Await(gate.wait), *answer("no JSON")],
+        calls(tool_call("text", "inspect", size=3), content="Checking before final JSON"),
+        answer("true"),
+    )
     request = _PROMPT | {"schema": {"type": "boolean"}}
     await stack.submit("@0", "agent", request, {"label": "Old"})
     await _replayed(stack)
@@ -468,6 +482,61 @@ async def test_replayed_agent_uses_current_label_for_schema_correction(
         gate.set()
     assert await stack.result("@0", "agent", request) is True
     assert delegation_child(stack.node_job("@0")).task == "Say hi"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fragment", "turn"),
+    [('{"ok":', 1), ('```json\n{"ok": false}\n```\nMore to come:', 1), ('{"ok":', SCHEMA_TURNS)],
+    ids=["partial-json", "parseable-block", "last-turn"],
+)
+async def test_schema_correction_rejects_output_limited_text(stack: WorkflowStack, fragment: str, turn: int) -> None:
+    """Only a later complete answer can satisfy the schema, even if a cut-off draft contains a valid block."""
+    *steps, completed = answer(fragment)
+    assert isinstance(completed, TurnCompleted)
+    cut_off = [*steps, replace(completed, stop_reason="output_limit")]
+    earlier = [answer("not JSON") for _ in range(turn - 1)]
+    model = stack.child_script(*earlier, cut_off, answer('{"ok": true}'))
+    request = _PROMPT | {"schema": {"type": "object", "required": ["ok"]}}
+
+    if turn == SCHEMA_TURNS:
+        with pytest.raises(NodeFailed, match="output limit cut off the answer") as failed:
+            await stack.result("@0", "agent", request)
+        assert failed.value.kind == "schema"
+        assert f"Partial text (not a final answer):\n{fragment}" in str(failed.value)
+        node = stack.store.get_node(stack.run_id, "@0")
+        assert node is not None
+        assert node.result is None
+        assert len(model.requests) == SCHEMA_TURNS
+    else:
+        assert await stack.result("@0", "agent", request) == {"ok": True}
+        assert len(model.requests) == 2
+        assert any("output limit cut off the answer" in str(message.content) for message in model.requests[-1].messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("corrected", [True, False], ids=["corrected", "correction-fails"])
+async def test_output_limited_schema_correction_keeps_settled_write(stack: WorkflowStack, corrected: bool) -> None:
+    """The correction continues after a settled write, and a failed correction does not replay the write."""
+    *steps, completed = answer('{"ok":')
+    assert isinstance(completed, TurnCompleted)
+    model = stack.child_script(
+        calls(tool_call("append", "write", line="once")),
+        [*steps, replace(completed, stop_reason="output_limit")],
+        *([answer('{"ok": true}')] if corrected else [answer("not JSON")] * (SCHEMA_TURNS - 1)),
+    )
+    request = _PROMPT | {"schema": {"type": "object", "required": ["ok"]}}
+
+    if corrected:
+        assert await stack.result("@0", "agent", request) == {"ok": True}
+        assert len(model.requests) == 3
+    else:
+        with pytest.raises(NodeFailed) as failed:
+            await stack.result("@0", "agent", request)
+        assert failed.value.kind == "indeterminate"
+        assert len(model.requests) == SCHEMA_TURNS + 1
+    assert any("output limit cut off the answer" in str(message.content) for message in model.requests[2].messages)
+    assert stack.counting_tool.lines == ["once"]
 
 
 @pytest.mark.asyncio
@@ -495,6 +564,7 @@ async def test_schema_correction_uses_the_model_the_child_switched_to(stack: Wor
     assert await stack.result("@0", "agent", _PROMPT | {"model": "default", "schema": {"type": "boolean"}}) is True
     assert delegation_child(stack.node_job("@0")).requested_model_name == "alternate"
     assert len(model.requests) == 3
+    assert "not JSON" in [m.content for m in model.requests[-1].messages if m.role == "assistant"]
 
 
 @pytest.mark.asyncio
@@ -630,7 +700,12 @@ async def test_outcome_that_the_node_could_not_take_is_given_back_to_its_job(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("read", "diagnostic"),
-    [("fails", "The session store is locked."), ("finds nothing", "The agent's turn left no record of how it ended.")],
+    [
+        ("sqlite", "The session store is locked."),
+        ("postgres", "The session store connection failed."),
+        ("identity", "Delegation session contains an outcome outside its requester identity"),
+        ("missing", "The agent's turn left no record of how it ended."),
+    ],
 )
 async def test_agent_whose_record_cannot_be_read_after_it_wrote_is_not_run_again(
     stack: WorkflowStack,
@@ -643,13 +718,16 @@ async def test_agent_whose_record_cannot_be_read_after_it_wrote_is_not_run_again
     A read that failed took nothing from the job, whose outcome stays the next reader's; a record that is not there
     is the job's whole outcome, which the node has taken.
     """
+    errors: dict[str, type[Exception]] = {"sqlite": sqlite3.OperationalError, "identity": RuntimeError}
+    if read == "postgres":
+        errors[read] = pytest.importorskip("psycopg").OperationalError
 
-    async def unreadable(*_args: object, **_options: object) -> None:
-        if read == "fails":
-            msg = "The session store is locked."
-            raise sqlite3.OperationalError(msg)
+    async def unreadable(*_args: object, **_options: object) -> Decoded[RunRecord | None]:
+        if read in errors:
+            raise errors[read](diagnostic)
+        return Decoded(None)
 
-    monkeypatch.setattr(agent_nodes, "read_child_run", unreadable)
+    monkeypatch.setattr(agent_nodes, "read_child_evidence", unreadable)
     stack.context.config.models["default"].pricing = ModelPricing(input=1, output=1)
     stack.child_script(calls(tool_call("append", "c1", line="a")), answer("appended it", usage(11, 3)))
 
@@ -665,9 +743,12 @@ async def test_agent_whose_record_cannot_be_read_after_it_wrote_is_not_run_again
     )
     await stack.until(lambda: not (stack.engine._runs.get(stack.run_id) and stack.engine._runs[stack.run_id].tasks))
     waited = await stack.jobs.wait(stack.node_job("@0").job_id, owner=stack.context.execution_identity, depth=0)
-    assert (waited.claim is not None, waited.job.consumed) == (True, read == "finds nothing")
+    assert (waited.claim is not None, waited.job.consumed) == (True, read == "missing")
     await stack.jobs.release_wait(waited.job.job_id, waited.claim)
-    unknown_spend = [{"cost_usd": 0.000014, "cost_unknown": True}]
+    unknown_spend = [{"cost_usd": 0.000014, "cost_unknown": True, "cost_unreadable": True, "provider_calls": []}]
+    if read == "identity":
+        # A snapshot cannot stand in for a record that failed its identity check.
+        unknown_spend = [{"cost_usd": None, "cost_unknown": True, "cost_unreadable": True}]
     assert stack.tree_usage_entries() == unknown_spend
     await stack.end_attempt(ScriptRunState.FAILED)
     await stack.resume(stack.run_id)
@@ -704,15 +785,17 @@ async def test_continued_agent_with_missing_spent_run_is_not_safe_to_replay(
         paths: RuntimePaths,
         *,
         tool_evidence: ChildToolEvidence | None = None,
-    ) -> RunRecord | None:
-        return None if turn.run_id == spent else await read_child_run(turn, config, paths, tool_evidence=tool_evidence)
+    ) -> Decoded[RunRecord | None]:
+        if turn.run_id == spent:
+            return Decoded(None)
+        return await read_child_evidence(turn, config, paths, tool_evidence=tool_evidence)
 
-    monkeypatch.setattr(agent_nodes, "read_child_run", read)
+    monkeypatch.setattr(agent_nodes, "read_child_evidence", read)
     await stack.continue_agents()
     (job,) = _node_jobs(stack)
     assert (job.job_id, job.adapter[SPENT_RUNS_KEY]) == (before.job_id, [spent])
     assert await stack.recover() == [stack.run_id]
-    unknown_spent = {"cost_usd": None, "cost_unknown": True, "mutation_unknown": True}
+    unknown_spent = {"cost_usd": None, "cost_unknown": True, "cost_unreadable": True, "mutation_unknown": True}
     if valid:
         assert await stack.result("@0", "agent", request) is True
         assert _node(stack).state is WorkflowNodeState.COMPLETED
@@ -771,7 +854,7 @@ async def test_job_that_was_started_and_is_gone_leaves_its_call_indeterminate(
     assert "job record is no longer retained" in str(receipt.error["message"])
     assert "A resume runs it again" not in str(receipt.error["message"])
     assert (_node(stack).state, _node(stack).generation) == (WorkflowNodeState.INDETERMINATE, 1)
-    assert stack.tree_usage_entries() == [{"cost_usd": None, "cost_unknown": True}]
+    assert stack.tree_usage_entries() == [{"cost_usd": None, "cost_unknown": True, "cost_unreadable": True}]
 
 
 @pytest.mark.asyncio
@@ -854,22 +937,39 @@ async def test_a_stopped_agent_that_made_a_call_is_not_run_again_without_rerun(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("wrote", "lines"), [(True, ["sent"]), (False, ["sent"])])
+@pytest.mark.parametrize(
+    ("wrote", "payload_missing"),
+    [(True, False), (False, False), (False, True)],
+    ids=["unsafe-replay", "safe-replay", "missing-payload"],
+)
 async def test_agent_that_failed_after_it_called_a_tool_is_not_run_again_without_rerun(
     stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
     wrote: bool,
-    lines: list[str],
+    payload_missing: bool,
 ) -> None:
     """A provider error after the agent's write leaves the write made: only an agent that had called no tool reruns.
 
     The reproducer of the second full review (Astra B5).
     """
-    lost = [raising(ProviderError("The request failed.", provider="Synthetic"))]
+    suffix = "The provider aborted synthesis."
+    diagnostic = "The request failed. " + "Synthetic detail. " * 30 + suffix
+    lost = [raising(ProviderError(diagnostic, provider="Synthetic"))]
     stack.child_script(*([calls(tool_call("append", "c1", line="sent"))] if wrote else []), lost)
+    if payload_missing:
+        monkeypatch.setattr(
+            stack.jobs,
+            "read_payload",
+            AsyncMock(side_effect=tool_job_runtime.JobUnavailableError("Result expired.")),
+        )
     with pytest.raises(NodeFailed) as failed:
         await stack.result("@0", "agent", _PROMPT)
+    job = stack.node_job("@0")
+    assert (job.status, job.summary_truncated) == ("failed", True)
+    assert suffix not in (job.result or "")
     assert failed.value.kind == ("indeterminate" if wrote else "failed")
-    assert "The request failed." in str(failed.value)
+    assert diagnostic in str(failed.value)
     assert "cause" not in (failed.value.receipt.error or {})
 
     await stack.end_attempt(ScriptRunState.FAILED)
@@ -878,7 +978,7 @@ async def test_agent_that_failed_after_it_called_a_tool_is_not_run_again_without
     with suppress(NodeFailed):
         await stack.result("@0", "agent", _PROMPT)
 
-    assert (stack.counting_tool.lines, _node(stack).generation) == (lines, 1 if wrote else 2)
+    assert (stack.counting_tool.lines, _node(stack).generation) == (["sent"], 1 if wrote else 2)
 
 
 @pytest.mark.asyncio
@@ -927,7 +1027,8 @@ async def test_agent_that_timed_out_after_it_called_a_tool_is_not_run_again_with
         await asyncio.wait_for(post_write.wait(), SETTLE_TIMEOUT_SECONDS)
         return await await_child(*args, **kwargs)
 
-    stack.child_script(calls(tool_call("append", "c1", line="a")), [Await(hang_after_write), *answer("done")])
+    partial_text = "The write succeeded. " + "Here is a detail. " * 30 + "I was about to explain"
+    stack.child_script(calls(tool_call("append", "c1", line="a")), [TextDelta(partial_text), Await(hang_after_write)])
     with monkeypatch.context() as patch:
         # Keep startup off the wall-clock budget; the real job wait still uses the event loop's clock.
         patch.setattr(agent_nodes, "time", SimpleNamespace(time=lambda: 1_000_000.0))
@@ -938,9 +1039,13 @@ async def test_agent_that_timed_out_after_it_called_a_tool_is_not_run_again_with
     node = _node(stack)
     assert node.state is WorkflowNodeState.INDETERMINATE
     assert node.error is not None
-    assert str(node.error["message"]).startswith(agent_nodes._TIMED_OUT)
+    message = str(node.error["message"])
+    assert message.startswith(f"{agent_nodes._TIMED_OUT}\n\nPartial text (not a final answer):\n{partial_text}\n\n")
+    assert message.count("Partial text (not a final answer):") == 1
+    assert "Delegation cancelled." not in message
     assert node.error["cause"] == "timeout"
-    assert stack.node_job("@0").status == "cancelled"
+    job = stack.node_job("@0")
+    assert (job.status, job.summary_truncated) == ("cancelled", True)
 
     await stack.engine.cancel(stack.run_id, reason="Stopped.")
     await stack.resume(stack.run_id)
@@ -1080,13 +1185,8 @@ async def test_the_pass_that_ends_a_stopped_jobs_run_neither_cuts_that_end_short
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The maintenance pass has less time than the end of a run may take, so that end is the engine's own task.
-
-    The reproducer of the second full review (Sol Major 2, Opus Minor 1), through the real wrapper: the run the
-    pass comes to first has a stopped job and an agent that does not end, and the other run only waits for its
-    next attempt.
-    """
-    monkeypatch.setattr(engine_module, "_STOP_SECONDS", 2.5)
+    """Maintenance starts the next run before waiting for a stopped run's engine-owned end."""
+    monkeypatch.setattr(engine_module, "_STOP_SECONDS", 0.05)
     second = stack.run_id
     await stack.scripts.end(stack.attempt.run_id, ScriptRunState.INTERRUPTED, reason=PLUGIN_TOOLS_CHANGED)
     first = (await stack.start()).run_id
@@ -1095,12 +1195,26 @@ async def test_the_pass_that_ends_a_stopped_jobs_run_neither_cuts_that_end_short
     set_run(stack.store, first, job_id="a-stopped-job")
     assert [run.run_id for run in stack.store.list_runs(include_finished=False)] == [first, second]
 
+    stop_asked, release_stop, second_launched = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    real_launch = stack.engine.launch
+
     async def ignored(_job_id: str, **_options: object) -> None:
-        return None
+        stop_asked.set()
+        await release_stop.wait()
+
+    async def observed_launch(*args: Any, **kwargs: Any) -> object:  # noqa: ANN401 - forward launch options.
+        run = await real_launch(*args, **kwargs)
+        if run.run_id == second:
+            second_launched.set()
+        return run
 
     monkeypatch.setattr(stack.jobs, "request_cancel", ignored)
-    standing = lambda _paths, job_id: "stopped" if job_id == "a-stopped-job" else "ended"  # noqa: E731
-    monkeypatch.setattr(workflow_runtime, "workflow_job_standing", standing)
+    monkeypatch.setattr(stack.engine, "launch", observed_launch)
+    monkeypatch.setattr(
+        workflow_runtime,
+        "workflow_job_standing",
+        lambda _paths, job_id: "stopped" if job_id == "a-stopped-job" else "ended",
+    )
     script_runtime = SimpleNamespace(
         pass_timeout_seconds=2.0,
         runtime_paths=stack.context.runtime_paths,
@@ -1108,12 +1222,25 @@ async def test_the_pass_that_ends_a_stopped_jobs_run_neither_cuts_that_end_short
     )
     lifecycle = WorkflowRuntimeLifecycle(engine=stack.engine, script_runtime=script_runtime)  # type: ignore[arg-type]
 
-    await asyncio.wait_for(lifecycle._maintain(), 10)
+    with maintenance_deadline(monkeypatch) as (deadline, budgets):
+        passing = asyncio.create_task(lifecycle._maintain())
+        try:
+            await asyncio.wait_for(asyncio.gather(stop_asked.wait(), second_launched.wait()), SETTLE_TIMEOUT_SECONDS)
+            assert not passing.done()
+            assert stack.store.get_run(first).state is not WorkflowRunState.CANCELLED
 
-    # The pass gave up after its half of 2 seconds, and the second run has its attempt by then.
-    assert [stack.store.get_run(run_id).attempt for run_id in (first, second)] == [1, 2]
+            deadline.reschedule(asyncio.get_running_loop().time())
+            await asyncio.wait_for(passing, SETTLE_TIMEOUT_SECONDS)
+            assert deadline.expired()
+            assert budgets == [script_runtime.pass_timeout_seconds / 2]
+            assert [stack.store.get_run(run_id).attempt for run_id in (first, second)] == [1, 2]
+            assert stack.store.get_run(first).state is not WorkflowRunState.CANCELLED
+        finally:
+            release_stop.set()
+            passing.cancel()
+            await asyncio.gather(passing, return_exceptions=True)
+
     await stack.until(lambda: stack.store.get_run(first).state is WorkflowRunState.CANCELLED)
-    stack.run_id = first
     assert _node(stack).state is WorkflowNodeState.INDETERMINATE
 
 
@@ -1148,7 +1275,7 @@ async def test_agent_whose_job_wrote_before_its_handle_was_stamped_is_not_run_ag
     await stack.engine.cancel(stack.run_id, reason="Stopped while jobs were off.")
 
     assert _node(stack).state is WorkflowNodeState.INDETERMINATE
-    unknown_spend = [{"cost_usd": None, "cost_unknown": True}]
+    unknown_spend = [{"cost_usd": None, "cost_unknown": True, "cost_unreadable": True}]
     assert stack.tree_usage_entries() == unknown_spend
     monkeypatch.undo()
     await stack.resume(stack.run_id)
@@ -1356,7 +1483,7 @@ async def test_unreadable_deadline_job_keeps_timeout_cause_only_after_cancellati
     async def cleanup(_entry: tool_job_runtime._Entry) -> BackgroundOutcome:
         return tool_job_runtime.BackgroundOutcome(status, cleanup_error if status == "failed" else "The job ended.")
 
-    monkeypatch.setattr(agent_nodes, "read_child_run", unreadable)
+    monkeypatch.setattr(agent_nodes, "read_child_evidence", unreadable)
     monkeypatch.setattr(stack.jobs, "_cleanup", cleanup)
     _hanging(stack)
     with pytest.raises(NodeFailed) as failed:
@@ -1442,6 +1569,74 @@ async def test_timeout_counts_the_work_before_and_after_an_approval_and_not_the_
 
 
 @pytest.mark.asyncio
+async def test_work_meter_excludes_human_waits_and_rebases_after_approval(
+    gated: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The meter pauses for the union of in-turn waits and counts only new work in a resumed leg."""
+    cards: JobApprovalCards = gated.cards  # type: ignore[attr-defined]
+    now = 0.0
+
+    def monotonic() -> float:
+        return now
+
+    clock = SimpleNamespace(monotonic=monotonic)
+    monkeypatch.setattr(job_control, "time", clock)
+    monkeypatch.setattr(loop_hooks, "time", clock)
+    monkeypatch.setattr(lifecycle, "monotonic", monotonic)
+    first_leg: list[tuple[float, float]] = []
+    resumed: list[tuple[float, float]] = []
+
+    def sample(samples: list[tuple[float, float]], seconds: float = 0) -> None:
+        nonlocal now
+        now += seconds
+        observation = running_child_run()
+        assert observation is not None
+        assert observation.running is not None
+        meter = loop_hooks._child_meter_limits(observation.running)
+        assert meter is not None
+        assert meter.work_time is not None
+        samples.append(meter.work_time)
+
+    async def wait_in_turn() -> None:
+        job_id = job_control.current_job_id()
+        assert job_id is not None
+        sample(first_leg, 3)
+        async with gated.jobs.human_decision_wait(job_id, kind="user"):
+            sample(first_leg, 100)
+        sample(first_leg, 3)
+        async with gated.jobs.human_decision_wait(job_id, kind="desktop"):
+            sample(first_leg, 10)
+            async with gated.jobs.human_decision_wait(job_id, kind="secret"):
+                sample(first_leg, 10)
+            sample(first_leg, 10)
+        sample(first_leg, 4)
+
+    async def after_approval() -> None:
+        sample(resumed)
+        sample(resumed, 4)
+
+    gated.child_script(
+        [Await(wait_in_turn), *calls(tool_call("append", "c1", line="a"))],
+        [Await(after_approval), *answer("done")],
+    )
+    receipt = await gated.submit("@0", "agent", _PROMPT, {"timeout": 30.0})
+    await asyncio.wait_for(cards.posted.wait(), SETTLE_TIMEOUT_SECONDS)
+    await gated.until(lambda: _node(gated).waiting_on == "approval")
+    handle = _node(gated).handle
+    assert handle is not None
+    assert handle.work_left is not None
+    now += 200
+    cards.decision.set_result(BackgroundApprovalDecision("approved", None))
+
+    assert (await gated.settled(receipt)).result == "done"
+    assert first_leg == [(3, 30), (3, 30), (6, 30), (6, 30), (6, 30), (6, 30), (10, 30)]
+    assert [elapsed for elapsed, _ in resumed] == [0, 4]
+    assert resumed[0][1] == resumed[1][1]
+    assert 0 < resumed[0][1] <= handle.work_left
+
+
+@pytest.mark.asyncio
 async def test_approval_wait_does_not_exhaust_schema_correction_working_time(
     gated: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
@@ -1452,15 +1647,23 @@ async def test_approval_wait_does_not_exhaust_schema_correction_working_time(
     monkeypatch.setattr(engine_module, "time", SimpleNamespace(time=lambda: clock[0], monotonic=time.monotonic))
     monkeypatch.setattr(agent_nodes, "time", SimpleNamespace(time=lambda: clock[0]))
     correction_started, release_correction = asyncio.Event(), asyncio.Event()
+    leg_bounds: list[float] = []
+
+    async def observe_bound() -> None:
+        observation = running_child_run()
+        assert observation is not None
+        assert observation.child.node_timeout_seconds is not None
+        leg_bounds.append(observation.child.node_timeout_seconds)
 
     async def hold_correction() -> None:
+        await observe_bound()
         correction_started.set()
         await release_correction.wait()
 
     schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}
     gated.child_script(
         calls(tool_call("append", "c1", line="a")),
-        answer("not json"),
+        [Await(observe_bound), *answer("not json")],
         [Await(hold_correction), *answer('```json\n{"ok": true}\n```')],
     )
     receipt = await gated.submit("@0", "agent", _PROMPT | {"schema": schema}, {"timeout": 5.0})
@@ -1472,6 +1675,9 @@ async def test_approval_wait_does_not_exhaust_schema_correction_working_time(
             and node.handle.work_left is not None
         ),
     )
+    paused_handle = _node(gated).handle
+    assert paused_handle is not None
+    assert paused_handle.work_left is not None
     # Advance the wall clock past turn 1's original deadline while waiting for approval.
     clock[0] += 10.0
     cards.decision.set_result(BackgroundApprovalDecision("approved", None))
@@ -1481,6 +1687,7 @@ async def test_approval_wait_does_not_exhaust_schema_correction_working_time(
     assert handle is not None
     assert handle.work_until is not None
     assert handle.work_until > clock[0] + 1.0
+    assert leg_bounds == pytest.approx([paused_handle.work_left, handle.work_until - clock[0]])
     release_correction.set()
 
     while receipt.state in ("running", "waiting"):
@@ -1884,12 +2091,12 @@ async def test_call_is_waited_for_also_when_the_look_at_its_run_failed_as_it_sta
     stack.child_script(answer("done"))
     states, failed = stack.store.node_states, []
 
-    def fails_once(run_id: str) -> object:
+    def fails_once(run_id: str, attempt: int) -> object:
         if not failed:
             failed.append(run_id)
             msg = "database is locked"
             raise sqlite3.OperationalError(msg)
-        return states(run_id)
+        return states(run_id, attempt)
 
     monkeypatch.setattr(stack.store, "node_states", fails_once)
 
@@ -2076,6 +2283,8 @@ async def test_workflow_agent_persists_provider_call_attribution_across_approval
         cards.decision.set_result(BackgroundApprovalDecision("approved", None))
         assert await gated.result("@0", "agent", _PROMPT) == "sent"
 
+    detail = json.loads(await gated.call("workflow_read", action="node", run_id=gated.run_id, node_id="n1"))
+    assert detail["runtime"]["steps"] == 2
     child = delegation_child(gated.node_job("@0"))
     run = await read_child_run(child, gated.context.config, gated.context.runtime_paths)
     assert run is not None
@@ -2166,13 +2375,20 @@ async def test_large_workflow_agent_answer_is_not_auto_saved_to_workspace(
 @pytest.mark.asyncio
 async def test_agent_output_path_writes_exact_raw_answer(stack: WorkflowStack) -> None:
     """Workflow agent output_path holds only the raw answer the script receives, with no receipt or subagent ID."""
-    text = '{"value": 17}'
-    stack.child_script(answer(text))
+    text = '{"value": 17}\n'
+    stack.child_script(
+        calls(tool_call("append", "write", line="a"), content="Draft plan", metrics=usage(200, 10)),
+        answer(text, usage(150, 7)),
+    )
 
     result = await stack.result("@0", "agent", {"prompt": "Give JSON.", "output_path": "object.json"})
 
     (output,) = list(stack.tmp_path.rglob("object.json"))
-    assert output.read_text() == result == text
+    assert output.read_bytes() == text.encode()
+    assert result == text
+    [node] = json.loads(await stack.call("workflow_read", action="get", run_id=stack.run_id, nodes="all"))["nodes"]
+    assert node["runtime"]["steps"] == 2
+    assert node["runtime"]["ctx_peak_tokens"] == 200
 
 
 @pytest.mark.asyncio

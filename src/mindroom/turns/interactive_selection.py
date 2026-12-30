@@ -12,7 +12,6 @@ from mindroom import interactive
 from mindroom.ai_run_metadata import build_terminal_note_ai_run_metadata_content
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.coalescing.batch import PendingEvent, requester_coalescing_key
-from mindroom.constants import STREAM_STATUS_ERROR, STREAM_STATUS_KEY
 from mindroom.delivery_gateway import SendTextRequest
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import INTERACTIVE_SELECTION_SOURCE_KIND, MESSAGE_SOURCE_KIND
@@ -20,6 +19,7 @@ from mindroom.error_handling import log_reply_error
 from mindroom.hooks.context import MessageEnvelope
 from mindroom.matrix.member_display_names import room_member_display_names
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
+from mindroom.matrix_content_keys import STREAM_STATUS_ERROR, STREAM_STATUS_KEY
 from mindroom.reply_presentation import PROGRESS_PLACEHOLDER
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_lifecycle import response_lifecycle_reservation_context
@@ -58,11 +58,12 @@ _SELECTION_RESPONSE_SOURCE_KIND = MESSAGE_SOURCE_KIND
 class InteractiveSelectionDispatch:
     """One admitted selection carried through receipt-ordered coalescing, which dispatch then runs.
 
-    Its barrier event is the answering event, whose turn carries that event's facts with the selection source kind.
+    The barrier has its own source kind; keep the answering event's for classifying the response origin.
     """
 
     selection: InteractiveSelection
     response_target: MessageTarget
+    answer_source_kind: str
 
 
 def _allow_active_run(_room_id: str) -> bool:
@@ -104,6 +105,12 @@ class InteractiveSelections:
         selected_value: str,
     ) -> MessageEnvelope:
         """Build the canonical response envelope for one interactive selection."""
+        # A trusted relay speaks as the requester even though its response is treated as a message.
+        origin = (
+            replace(facts.origin, source_kind=_SELECTION_RESPONSE_SOURCE_KIND)
+            if facts.trusted_user_relay
+            else replace(facts, source_kind=_SELECTION_RESPONSE_SOURCE_KIND).origin
+        )
         return MessageEnvelope(
             source_event_id=source_event_id,
             target=target,
@@ -111,28 +118,7 @@ class InteractiveSelections:
             attachment_ids=(),
             mentioned_agents=(),
             agent_name=self.deps.agent_name,
-            origin=replace(facts, source_kind=_SELECTION_RESPONSE_SOURCE_KIND).origin,
-        )
-
-    def _selection_turn_record(
-        self,
-        selection: InteractiveSelection,
-        *,
-        facts: IngressFacts,
-        source_event_id: str,
-        response_target: MessageTarget,
-    ) -> TurnRecord:
-        """Build the canonical turn record for one interactive selection."""
-        return self.deps.turn_store.attach_response_context(
-            TurnRecord.create(
-                [source_event_id],
-                discovery_event_ids=(
-                    (selection.question_event_id,) if source_event_id != selection.question_event_id else ()
-                ),
-                requester_id=facts.run_requester_id,
-            ),
-            history_scope=self.deps.turn_store.response_history_scope(ResponseAction(kind="individual")),
-            conversation_target=response_target,
+            origin=origin,
         )
 
     async def _start_interactive_selection(
@@ -145,12 +131,6 @@ class InteractiveSelections:
     ) -> None:
         """Transfer one selection response from journal dispatch to runner ownership."""
         response_target = dispatch.response_target
-        selection_turn = self._selection_turn_record(
-            dispatch.selection,
-            facts=facts,
-            source_event_id=source_event_id,
-            response_target=response_target,
-        )
         response_envelope = self._interactive_selection_response_envelope(
             target=response_target,
             facts=facts,
@@ -201,7 +181,6 @@ class InteractiveSelections:
                 owned_response,
                 name=f"interactive_selection_response:{source_event_id}",
                 room_id=response_target.room_id,
-                recovery_proof_ready=lambda: self.deps.turn_store.response_recovery_ready(selection_turn),
                 source_event_ids=(source_event_id,),
             )
         except BaseException:
@@ -238,7 +217,6 @@ class InteractiveSelections:
         ``facts`` classify the answering event: a digit message or a reaction.
         """
         response_target = self._interactive_selection_target(room.room_id, selection)
-        facts = replace(facts, source_kind=INTERACTIVE_SELECTION_SOURCE_KIND)
         pending_event = PendingEvent(
             event=PreparedIngress(
                 sender=facts.physical_sender,
@@ -247,8 +225,12 @@ class InteractiveSelections:
                 source={},
             ),
             room=room,
-            facts=facts,
-            selection=InteractiveSelectionDispatch(selection=selection, response_target=response_target),
+            facts=replace(facts, source_kind=INTERACTIVE_SELECTION_SOURCE_KIND),
+            selection=InteractiveSelectionDispatch(
+                selection=selection,
+                response_target=response_target,
+                answer_source_kind=facts.source_kind,
+            ),
         )
         ticket.admit(
             requester_coalescing_key(
@@ -270,7 +252,7 @@ class InteractiveSelections:
         await self._start_interactive_selection(
             turn.room,
             dispatch,
-            facts=turn.facts,
+            facts=replace(turn.facts, source_kind=dispatch.answer_source_kind),
             source_event_id=turn.event.event_id,
         )
         return True
@@ -319,11 +301,16 @@ class InteractiveSelections:
         """Execute one authorized selection while replacement admission remains reserved."""
         if await self._interactive_selection_is_durably_terminal(room.room_id, source_event_id):
             return False
-        selection_handled_turn = self._selection_turn_record(
-            selection,
-            facts=facts,
-            source_event_id=source_event_id,
-            response_target=response_target,
+        selection_handled_turn = self.deps.turn_store.attach_response_context(
+            TurnRecord.create(
+                [source_event_id],
+                discovery_event_ids=(
+                    (selection.question_event_id,) if source_event_id != selection.question_event_id else ()
+                ),
+                requester_id=facts.run_requester_id,
+            ),
+            history_scope=self.deps.turn_store.response_history_scope(ResponseAction(kind="individual")),
+            conversation_target=response_target,
         )
         pending_turn = await self.deps.turn_store.record_pending_turn(selection_handled_turn)
         if pending_turn is None or pending_turn.deleted_sources:
@@ -405,7 +392,7 @@ class InteractiveSelections:
                     await self._require_durable_interactive_selection(room.room_id, source_event_id)
                     return False
                 raise self._interactive_selection_retry_error(source_event_id) from error
-            fate = await self.deps.response_runner.generate_response(request)
+            fate = await self.deps.response_runner.generate_owner_response(request)
             # A reply's records, a refused claim, or an approval owns the selection; any other ending leaves it here.
             if isinstance(fate, Owned):
                 return True

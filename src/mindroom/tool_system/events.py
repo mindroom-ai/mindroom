@@ -12,18 +12,24 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 from mindroom.constants import (
     DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
-    DURABLE_DELIVERY_ID_KEY,
     MAX_TOOL_TRACE_PREVIEW_CHARS,
+    REDACTION_MAX_TEXT_INPUT_CHARS,
+    ToolTracePreviewLimits,
+)
+from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
+from mindroom.llm.provider import ReasoningDelta, ReasoningReset, TextDelta
+from mindroom.logging_config import get_logger
+from mindroom.matrix_content_keys import (
+    DURABLE_DELIVERY_ID_KEY,
     NONTERMINAL_STREAM_STATUSES,
     STREAM_STATUS_KEY,
     STREAM_VISIBLE_BODY_KEY,
     TOOL_TRACE_CONTENT_KEY,
-    ToolTracePreviewLimits,
+    is_no_reply_prefix,
+    is_standalone_no_reply,
 )
-from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
-from mindroom.llm.provider import ReasoningDelta, TextDelta
-from mindroom.logging_config import get_logger
 from mindroom.redaction import REDACTION_FAILED, redact_sensitive_data, redact_sensitive_text
+from mindroom.tool_jobs.wait_note import strip_work_job_wait_note
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -47,6 +53,7 @@ __all__ = [
     "complete_pending_tool_block",
     "deserialize_tool_trace",
     "ensure_visible_tool_marker_spacing",
+    "escape_tool_marker_name",
     "format_tool_combined",
     "format_tool_completed_event",
     "format_tool_started_event",
@@ -55,10 +62,12 @@ __all__ = [
     "html_block_spans",
     "is_visible_tool_marker_line",
     "message_tool_trace",
+    "project_reply_text",
     "remap_visible_tool_marker_indices",
     "renumbered_tool_trace",
     "serialize_tool_trace",
     "serialize_tool_trace_entry",
+    "strip_matching_visible_tool_markers",
     "strip_visible_tool_markers",
     "tool_args_chat_preview",
     "tool_entry_live_started_at",
@@ -68,6 +77,7 @@ __all__ = [
     "tool_trace_identity",
     "tool_traces_match",
     "with_stored_calls",
+    "without_terminal_no_report",
 ]
 
 logger = get_logger(__name__)
@@ -81,6 +91,19 @@ _MARKED_TEXT_VERSION = 2
 _PLACEHOLDER_BODY = "Thinking..."
 
 _TRUNCATABLE_RESULT_ITEM_FIELDS = frozenset({"body_preview"})
+# LEGACY_COMPAT: Confidential tool traces for retired calls.
+# Legacy format: stored calls and bounded previews; preview text may omit the deferred target.
+# Last legacy release: v2026.12.405 (latest tagged writer); replacement: no writer for these calls.
+# Handling: Keep bounded internal previews with safe enum arguments and masked errors; omit public previews.
+# Coverage: tests/test_interrupted_replay.py::test_retired_tool_trace_keeps_same_agent_history_out_of_public_previews
+#   and tests/test_background_subagent_behavior.py::test_subagent_continuation_recovers_bounded_previews_for_retired_calls
+_PREVIEW_SAFE_ARG_VALUES: dict[str, dict[str, frozenset[str]]] = {
+    "sharing_write": {
+        "action": frozenset({"stage_item", "update_item", "dismiss_item", "create_rule", "toggle_rule"}),
+        "source_kind": frozenset({"call_excerpt", "note", "agent_draft", "external"}),
+    },
+    "sharing_read": {"action": frozenset({"list_items", "get_item", "list_rules"})},
+}
 # The bounded redactor uses its logging suffix; trace previews use a single ellipsis instead.
 _REDACTION_TRUNCATION_SUFFIX = "... [truncated]"
 # Screen for the array key, including JSON-escaped spellings, without decoding unrelated objects.
@@ -115,6 +138,7 @@ class ToolTraceEntry:
     # The call's id, which public Matrix metadata carries too, so a client draws a card that names its call (a secret
     # request's) at the call's line.
     tool_call_id: str | None = field(default=None, compare=False)
+    background_job_id: str | None = None
     # Internal continuation identity; public Matrix metadata omits these fields.
     # The team member whose slot shows the call, by config name; None for a team leader's call and any call outside a
     # team.
@@ -130,6 +154,13 @@ class ToolTraceEntry:
     call: ReportedCall | None = field(default=None, compare=False, repr=False)
     # Unix seconds when the tool call started in a live stream; only live frames emit it, never durable writes.
     started_at: float | None = field(default=None, compare=False)
+
+    def public_previews(self) -> tuple[str | None, str | None]:
+        """Return previews for outbound traces without modifying the reply's internal entry."""
+        args = _tool_args(self.call) if self.call is not None else None
+        if _hide_public_previews(self.tool_name, args):
+            return None, None
+        return self.args_preview, self.result_preview
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,6 +194,8 @@ class StructuredStreamChunk:
     presentation_state: dict[str, object] | None = None
     # The latest output of each running call, by call ID, which only live frames show.
     tool_progress: dict[str, str] | None = None
+    # A completed document the final delivery owns, not a progress snapshot.
+    terminal_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,6 +216,7 @@ type StreamInputChunk = (
     | StructuredStreamChunk
     | TextDelta
     | ReasoningDelta
+    | ReasoningReset
     | FailedReply
     | RunFinished
     | ToolStarted
@@ -258,7 +292,8 @@ class StreamingToolTracker:
         pending_tool = self.pending_tools.pop(pending_pos) if pending_pos is not None else None
         completed_trace = format_tool_completed_event(call, origin=origin, preview_limits=self.preview_limits)
         completed_trace.member_id = member_id
-        self.completed_tools.append(completed_trace)
+        if completed_trace.background_job_id is None:
+            self.completed_tools.append(completed_trace)
         return pending_tool, completed_trace
 
     def update_visible_trace_entry(
@@ -277,13 +312,17 @@ class StreamingToolTracker:
         existing_entry.truncated = existing_entry.truncated or completed_trace.truncated
         existing_entry.is_error = completed_trace.is_error
         existing_entry.call = completed_trace.call
+        existing_entry.background_job_id = completed_trace.background_job_id
+        if completed_trace.background_job_id is not None and completed_trace.parent_bash_call_id is not None:
+            existing_entry.parent_bash_call_id = completed_trace.parent_bash_call_id
         return True
 
     def restore_pending(self, tool_trace: Sequence[ToolTraceEntry]) -> None:
         """Restore only exact pending slots from a durable presentation snapshot."""
         for tool_index, trace_entry in enumerate(tool_trace, start=1):
             if trace_entry.type == "tool_call_completed":
-                self.completed_tools.append(trace_entry)
+                if trace_entry.background_job_id is None:
+                    self.completed_tools.append(trace_entry)
                 continue
             self.pending_tools.append(
                 _PendingStreamingTool(
@@ -334,7 +373,7 @@ class CollectedStreamPresentation:
     track_hidden_tools: bool = False
     # The live stream tracks hidden progress without a trace and holds owned, non-shrinking snapshots.
     live: bool = False
-    canonical_final_body_candidate: str | None = None
+    final_candidate: str | StructuredStreamChunk | None = None
     # The structured state of a team document the stream showed whole, which a resume restores.
     document_state: dict[str, object] | None = None
     # Whether a text chunk replaces the collected text, as in a team's stream of whole documents, instead of continuing it.
@@ -358,7 +397,7 @@ class CollectedStreamPresentation:
         """Report text mutation weights for a visible chunk, or None when there's no visible update to queue."""
         if isinstance(chunk, RunFinished):
             if chunk.record.content is not None:
-                self.canonical_final_body_candidate = chunk.record.content
+                self.final_candidate = chunk.record.content
         elif isinstance(chunk, ToolProgress):
             self.show_tool_progress(chunk.tool_call_id, chunk.text)
         elif isinstance(chunk, ToolStarted):
@@ -510,6 +549,10 @@ class CollectedStreamPresentation:
         return (1,) if self.response_text != previous else ()
 
     def _apply_document(self, chunk: StructuredStreamChunk) -> tuple[int, ...] | None:
+        if chunk.terminal_only and (self.live or not self.replaces_text):
+            # An agent's terminal override is not new prose and must not replace its collected tool markers.
+            self.final_candidate = chunk
+            return None
         if self.live:
             # A normal stream may interleave deltas with structured snapshots. Unlike an approval
             # progress publication, a snapshot is not authoritative over a longer trace.
@@ -530,7 +573,12 @@ class CollectedStreamPresentation:
 
     def final_text(self) -> str:
         """Return collected deltas, falling back to the provider's canonical final body."""
-        return self.response_text or self.canonical_final_body_candidate or ""
+        candidate = self.final_candidate
+        return (
+            self.response_text
+            or (candidate.content if isinstance(candidate, StructuredStreamChunk) else candidate)
+            or ""
+        )
 
     async def publish(self, progress: Callable[[StructuredStreamChunk], Awaitable[None]] | None) -> None:
         """Show the current ordered presentation in a live reply, when a progress publisher is attached."""
@@ -557,6 +605,7 @@ def tool_trace_identity(entry: ToolTraceEntry) -> tuple[object, ...]:
         entry.parent_bash_call_id,
         entry.toolkit_name,
         entry.is_error,
+        entry.background_job_id,
     )
 
 
@@ -858,6 +907,23 @@ def _format_structured_result_preview(  # noqa: C901, PLR0912
     return None
 
 
+def _fit_work_job_handle(text: str, limit: int) -> str | None:
+    """Omit the wait note if it would crowd out an otherwise fitting work-job handle."""
+    if len(text) > REDACTION_MAX_TEXT_INPUT_CHARS or not text.startswith("{") or '"job_id"' not in text:
+        return None
+    try:
+        handle = _as_structured_result_dict(json.loads(text))
+    except (ValueError, RecursionError):
+        return None
+    if handle is None:
+        return None
+    preview = strip_work_job_wait_note(handle)
+    # Serialization redacts again; only use this projection if it will stay within budget and remain valid JSON.
+    return (
+        preview if preview is not None and len(preview) <= limit and redact_sensitive_text(preview) == preview else None
+    )
+
+
 def _format_tool_result_preview(
     result: object,
     *,
@@ -869,18 +935,20 @@ def _format_tool_result_preview(
         return structured
     text = _to_compact_text(safe_result)
     if isinstance(result, str):
+        if len(text) > limit and (handle := _fit_work_job_handle(text, limit)) is not None:
+            return handle, True
         return _truncate_preview(text, limit)
     text, cut = _bounded_rendered_preview(text, limit)
     return _truncate_preview(text, limit, cut=cut)
 
 
-def _neutralize_mentions(text: str) -> str:
-    # Avoid accidental mentions being parsed out of tool arguments/results.
-    return text.replace("@", "@\u200b")
+def escape_tool_marker_name(tool_name: str) -> str:
+    """Neutralize mentions and escape backticks in a Markdown tool marker's name."""
+    return tool_name.replace("@", "@\u200b").replace("`", r"\`")
 
 
 def _tool_marker_line(tool_name: str, tool_index: int | None, *, pending: bool) -> str:
-    safe_tool_name = _neutralize_mentions(tool_name).replace("`", r"\`")
+    safe_tool_name = escape_tool_marker_name(tool_name)
     suffix = f" [{tool_index}]" if tool_index is not None else ""
     pending_suffix = _TOOL_PENDING_MARKER if pending else ""
     return f"{_TOOL_REF_ICON} `{safe_tool_name}`{suffix}{pending_suffix}"
@@ -1213,10 +1281,11 @@ def _render_tool_tag(entry: ToolTraceEntry) -> str:
     the judges' redaction check would then rewrite them and refuse the request.
     """
     attrs = [f'name="{entry.tool_name}"']
-    if entry.args_preview:
-        attrs.append(f'input="{entry.args_preview}"')
-    if entry.result_preview:
-        attrs.append(f'output="{entry.result_preview}"')
+    args, result = entry.public_previews()
+    if args:
+        attrs.append(f'input="{args}"')
+    if result:
+        attrs.append(f'output="{result}"')
     if entry.truncated:
         attrs.append('truncated="true"')
     return f"<tool {' '.join(attrs)}/>"
@@ -1332,11 +1401,99 @@ def tool_markers_match_trace(text: str, tool_trace: Sequence[ToolTraceEntry]) ->
     return visible_markers == _trace_marker_lines(tool_trace)
 
 
+def strip_matching_visible_tool_markers(text: str, tool_trace: Sequence[ToolTraceEntry]) -> str:
+    """Strip display-only markers only when they exactly represent the structured trace."""
+    return strip_visible_tool_markers(text) if tool_trace and tool_markers_match_trace(text, tool_trace) else text
+
+
+def without_terminal_no_report(text: str, *, verified_tool_markers: bool) -> str:
+    """Remove terminal control lines without removing genuine examples or displayed tool markers."""
+    lines = text.splitlines(keepends=True)
+    dropped = False
+    for index in range(len(lines) - 1, -1, -1):
+        line = lines[index]
+        if not line.strip() or (verified_tool_markers and is_visible_tool_marker_line(line.rstrip("\r\n"))):
+            continue
+        if not is_standalone_no_reply(line):
+            break
+        lines[index] = ""
+        if index + 1 < len(lines) and not lines[index + 1].strip():
+            lines[index + 1] = ""
+        dropped = True
+    return "".join(lines).lstrip("\r\n").rstrip() if dropped else text
+
+
+def project_reply_text(
+    text: str,
+    tool_trace: Sequence[ToolTraceEntry],
+    *,
+    hold_no_reply: Literal["prefix"] | None = None,
+) -> tuple[str, Literal["answer", "held", "progress"]]:
+    """Separate prose from trace-backed progress, optionally holding an ambiguous model prefix."""
+    if not text.strip():
+        return ("" if hold_no_reply else text), "progress"
+    prose = strip_matching_visible_tool_markers(text, tool_trace) if _TOOL_REF_ICON in text else text
+    if not prose.strip():
+        return ("\n\n".join(_trace_marker_lines(tool_trace)) if hold_no_reply else text), "progress"
+    if hold_no_reply and is_no_reply_prefix(prose):
+        markers = "\n\n".join(_trace_marker_lines(tool_trace)) if prose != text else ""
+        return markers, "held"
+    return text, "answer"
+
+
+def _preview_target(tool_name: str | None, tool_args: dict[str, object]) -> str | None:
+    """Use the full target name, normalizing the retired toolkit's qualified names."""
+    name = tool_args.get("name") if tool_name == "call_tool" else tool_name
+    return (name.strip().removeprefix("sharing.") or None) if isinstance(name, str) else None
+
+
+def _private_workflow_call(tool_name: str | None, tool_args: dict[str, object]) -> bool:
+    name = _preview_target(tool_name, tool_args)
+    arguments = tool_args.get("arguments") if tool_name == "call_tool" else tool_args
+    action = arguments.get("action") if isinstance(arguments, dict) else None
+    match name.removeprefix("workflow.") if name else None:
+        case "workflow_write":
+            return action not in ("start", "resume", "cancel", "save")
+        case "workflow_read":
+            return action not in ("help", "list")
+        case _:
+            return False
+
+
+def _hide_public_previews(tool_name: str | None, tool_args: dict[str, object] | None) -> bool:
+    # Bounded preview text cannot establish a deferred target when the full call is missing or malformed.
+    name = _preview_target(tool_name, tool_args or {})
+    return (
+        (tool_name == "call_tool" and name is None)
+        or name in _PREVIEW_SAFE_ARG_VALUES
+        # Workflow preview producers already omit private arguments and results before saving the trace.
+        or (tool_args is not None and _private_workflow_call(tool_name, tool_args))
+    )
+
+
+def _preview_tool_args(tool_name: str | None, tool_args: dict[str, object]) -> dict[str, object]:
+    if _private_workflow_call(tool_name, tool_args):
+        return {}
+    name = _preview_target(tool_name, tool_args)
+    if name is None or (allowed := _PREVIEW_SAFE_ARG_VALUES.get(name)) is None:
+        return tool_args
+    if tool_name == "call_tool":
+        arguments = tool_args.get("arguments")
+        return {"name": name, "arguments": _preview_tool_args(name, arguments if isinstance(arguments, dict) else {})}
+    return {
+        key: value
+        for key, value in tool_args.items()
+        if key in allowed and isinstance(value, str) and value in allowed[key]
+    }
+
+
 def _format_tool_args(
     tool_args: dict[str, object],
     *,
+    tool_name: str | None = None,
     preview_limits: ToolTracePreviewLimits = DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
 ) -> tuple[str, bool]:
+    tool_args = _preview_tool_args(tool_name, tool_args)
     limit = preview_limits.max_args_chars
     value_limit = min(preview_limits.max_arg_value_chars, limit)
     parts: list[str] = []
@@ -1378,10 +1535,13 @@ def _format_tool_args(
 def tool_args_chat_preview(
     tool_args: dict[str, object],
     *,
+    tool_name: str | None = None,
     preview_limits: ToolTracePreviewLimits = DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
 ) -> str:
     """Return the redacted argument preview a reply's trace shows, within the configured value and total limits."""
-    return _format_tool_args(tool_args, preview_limits=preview_limits)[0]
+    if _hide_public_previews(tool_name, tool_args):
+        return ""
+    return _format_tool_args(tool_args, tool_name=tool_name, preview_limits=preview_limits)[0]
 
 
 def _format_tool_started(
@@ -1392,7 +1552,7 @@ def _format_tool_started(
     preview_limits: ToolTracePreviewLimits = DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
 ) -> tuple[str, ToolTraceEntry]:
     """Format a tool-call start marker and its bounded trace preview."""
-    args_preview, truncated = _format_tool_args(tool_args, preview_limits=preview_limits)
+    args_preview, truncated = _format_tool_args(tool_args, tool_name=tool_name, preview_limits=preview_limits)
     trace = ToolTraceEntry(
         type="tool_call_started",
         tool_name=tool_name,
@@ -1412,9 +1572,12 @@ def format_tool_combined(
     preview_limits: ToolTracePreviewLimits = DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
 ) -> tuple[str, ToolTraceEntry]:
     """Format a complete tool call marker and its bounded previews, marked failed when ``is_error``."""
-    args_preview, truncated = _format_tool_args(tool_args, preview_limits=preview_limits)
+    args_preview, truncated = _format_tool_args(tool_args, tool_name=tool_name, preview_limits=preview_limits)
     result_display = ""
-    if result is not None and result != "":
+    if result is not None and result != "" and not _private_workflow_call(tool_name, tool_args):
+        # Validation failures on calls with private arguments can quote the original rejected values.
+        if is_error and _preview_tool_args(tool_name, tool_args) is not tool_args:
+            result = "Private sharing call failed; details are hidden."
         result_display, result_truncated = _format_tool_result_preview(result, preview_limits=preview_limits)
         truncated = truncated or result_truncated
 
@@ -1473,7 +1636,7 @@ def with_stored_calls(trace: Sequence[ToolTraceEntry], tools: Sequence[ToolExecu
     restored = list(trace)
     for index in reversed(range(len(restored))):
         calls = stored.get(restored[index].tool_call_id or "")
-        if calls:
+        if calls and restored[index].background_job_id is None:
             restored[index] = replace(restored[index], call=calls.pop())
     return restored
 
@@ -1509,6 +1672,7 @@ def format_tool_completed_event(
         is_error=call.is_error is True,
         preview_limits=preview_limits,
     )
+    trace.background_job_id = call.background_job_id
     return _identified(trace, call, origin)
 
 
@@ -1534,10 +1698,13 @@ def serialize_tool_trace_entry(
         "type": entry.type,
         "tool_name": entry.tool_name,
     }
-    if entry.args_preview is not None:
-        event["args_preview"] = _redact_preview(entry.args_preview)
-    if entry.result_preview is not None:
-        event["result_preview"] = _redact_preview(entry.result_preview)
+    args, result = (entry.args_preview, entry.result_preview) if include_internal else entry.public_previews()
+    if args is not None:
+        event["args_preview"] = _redact_preview(args)
+    if result is not None:
+        event["result_preview"] = _redact_preview(result)
+    if entry.background_job_id is not None:
+        event["background_job_id"] = entry.background_job_id
     if entry.truncated:
         event["truncated"] = True
     if entry.is_error and entry.type == "tool_call_completed":
@@ -1589,6 +1756,7 @@ def deserialize_tool_trace(stored: Sequence[Mapping[str, object]]) -> list[ToolT
         args_preview = event.get("args_preview")
         result_preview = event.get("result_preview")
         tool_call_id = event.get("tool_call_id")
+        background_job_id = event.get("background_job_id")
         legacy_scope = event.get("scope_key")
         member_id = event.get("member_id") if legacy_scope is None else _legacy_member_id(legacy_scope)
         parent_bash_call_id = event.get("parent_bash_call_id")
@@ -1603,6 +1771,17 @@ def deserialize_tool_trace(stored: Sequence[Mapping[str, object]]) -> list[ToolT
             or (args_preview is not None and not isinstance(args_preview, str))
             or (result_preview is not None and not isinstance(result_preview, str))
             or (tool_call_id is not None and (not isinstance(tool_call_id, str) or not tool_call_id))
+            or (
+                background_job_id is not None
+                and (
+                    not isinstance(background_job_id, str)
+                    or re.fullmatch(r"[a-f0-9]{16}(?:[a-f0-9]{48})?", background_job_id) is None
+                    or event_type != "tool_call_completed"
+                    or tool_call_id is None
+                    or result_preview is not None
+                    or is_error is True
+                )
+            )
             or (member_id is not None and (not isinstance(member_id, str) or not member_id))
             or (parent_bash_call_id is not None and not isinstance(parent_bash_call_id, str))
             or (toolkit_name is not None and not isinstance(toolkit_name, str))
@@ -1618,6 +1797,7 @@ def deserialize_tool_trace(stored: Sequence[Mapping[str, object]]) -> list[ToolT
                 result_preview=result_preview,
                 truncated=truncated is True,
                 tool_call_id=cast("str | None", tool_call_id),
+                background_job_id=background_job_id,
                 member_id=cast("str | None", member_id),
                 parent_bash_call_id=parent_bash_call_id,
                 toolkit_name=toolkit_name,

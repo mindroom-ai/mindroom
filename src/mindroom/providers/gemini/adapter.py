@@ -9,6 +9,8 @@ credentials file from the config, else ``GOOGLE_CLOUD_PROJECT``, ``GOOGLE_CLOUD_
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from collections.abc import Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, field, replace
@@ -115,6 +117,7 @@ class GeminiProvider:
     capabilities: Capabilities
     settings: GeminiSettings
     _client: Client | None = field(default=None, init=False, repr=False)
+    _client_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
     # Gemini keeps no history of its own; every request replays it.
     native_history_route: ClassVar[None] = None
 
@@ -236,19 +239,19 @@ class GeminiProvider:
         provider = self.identity.provider
         # Client construction reads credentials from disk; its failures are configuration errors, not transient.
         try:
-            client = self._sdk_client()
+            client = self._client if self._client is not None else await asyncio.to_thread(self._sdk_client)
         except ValueError as error:
             # A Gemini API client finds no key in the config, the dashboard, or the variables the SDK reads.
             if not str(error).startswith(_NO_API_KEY_ERROR):
                 raise
             raise missing_api_key_error(PROVIDER_ENV_KEYS["google"], provider=provider) from error
         # The client, which ``client_params`` can switch to Vertex AI, names the route; Vertex AI has no Files API.
-        upload = None if client.vertexai else partial(uploaded_file_uri, client, provider=provider)
+        upload = partial(uploaded_file_uri, client, provider=provider, check=request.check_dispatch)
         try:
             config = self._request_config(request, system_text(request.messages) or None)
             contents = await format_contents(
                 request.messages,
-                MediaRoute(provider, upload),
+                MediaRoute(provider, None if client.vertexai else upload),
                 # A decision request asks for no server-side tool parts (``without_tool_selection``).
                 server_tool_parts=self._sends_server_tool_parts(request),
                 fallback_model=request.fallback_model,
@@ -256,7 +259,8 @@ class GeminiProvider:
             routing = self._dispatch_routing(config, warm_only=request.overrides.warm_cache_only)
             # The request dicts use google-genai's field names; the SDK validates them into its types.
             call = {"model": self.identity.id, "contents": cast("Any", contents), "config": cast("Any", config or None)}
-            await request.on_send(_sent_body(call))
+            overrides = self.settings.effective_http_extra_body()
+            await request.on_send(_sent_body(call) | ({"extra_body": overrides} if overrides else {}))
             chunks = await client.aio.models.generate_content_stream(**call)
             async with aclosing(cast("AsyncGenerator[GenerateContentResponse]", chunks)) as responses:
                 async for chunk in responses:
@@ -291,7 +295,9 @@ class GeminiProvider:
             meta=MessageMeta(cache_routing=cache_routing),
             usage=reply.usage,
             stop_reason=resolved_stop,
-            raw_stop_reason=reply.finish_reason if resolved_stop in ABNORMAL_STOP_REASONS else None,
+            raw_stop_reason=(
+                (reply.prompt_block_reason or reply.finish_reason) if resolved_stop in ABNORMAL_STOP_REASONS else None
+            ),
         )
 
     def _dispatch_routing(
@@ -422,11 +428,36 @@ class GeminiProvider:
 
     def _sdk_client(self) -> Client:
         if self._client is None:
-            self._client = genai.Client(**self._client_params())
+            with self._client_lock:
+                if self._client is None:
+                    self._client = genai.Client(**self._client_params())
         return self._client
 
     def _client_params(self) -> dict[str, Any]:
         return self.settings.client_options
+
+
+def _api_error_names(error: APIError) -> tuple[str | None, str | None]:
+    """Read a Google RPC ErrorInfo reason as well as the enclosing status or code."""
+    body = error.details if isinstance(error.details, Mapping) else {}
+    fields = nested if isinstance(nested := body.get("error"), Mapping) else body
+    details = fields.get("details")
+    reason = fields.get("reason")
+    if not isinstance(reason, str) and isinstance(details, list):
+        reason = next(
+            (
+                name
+                for item in details
+                if isinstance(item, Mapping)
+                for name in (item.get("reason"), item.get("code"))
+                if isinstance(name, str)
+            ),
+            None,
+        )
+    code = fields.get("code")
+    status = error.status if isinstance(error.status, str) else None
+    symbolic_code = code if isinstance(code, str) and not code.isdecimal() else None
+    return (reason if isinstance(reason, str) else symbolic_code), status
 
 
 def _provider_error(error: Exception, *, provider: str) -> ProviderError:
@@ -438,7 +469,14 @@ def _provider_error(error: Exception, *, provider: str) -> ProviderError:
     if (failure := provider_failure(error, provider=provider)) is not None:
         return failure
     if isinstance(error, APIError):
-        failure = classify_provider_error(str(error), provider=provider, status_code=error.code)
+        code, error_type = _api_error_names(error)
+        failure = classify_provider_error(
+            str(error),
+            provider=provider,
+            status_code=error.code,
+            code=code,
+            error_type=error_type,
+        )
         return quota_display_error(failure, message=error.message, body=error.details)
     if isinstance(error, ValidationError):
         # The SDK rejected an authored generation setting; the same request cannot succeed.

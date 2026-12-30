@@ -610,7 +610,7 @@ class CallSession:
 def call() -> CallSession:
     """Attach the GPT-Live backlog drop to a stub session."""
     call = CallSession()
-    _drop_live_backlog_on_caller_speech(call.session)
+    _drop_live_backlog_on_caller_speech(call.session, native=False)
     return call
 
 
@@ -801,6 +801,36 @@ async def test_speech_interrupted_during_the_cushion_has_no_playout_to_wait_for(
     call.output.flush()
     await asyncio.wait_for(call.output.wait_for_playout(), timeout=SETTLE_TIMEOUT_SECONDS)
     assert call.sink.values == [1]
+
+
+@pytest.mark.asyncio
+async def test_native_shutdown_drops_a_frame_already_waiting_in_the_cushion(
+    output_clock: OutputClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A waiting capture cannot submit PCM even if it resumes without SDK cancellation."""
+    call = CallSession()
+    call.session.output.audio_enabled = True
+    _drop_live_backlog_on_caller_speech(call.session, native=True)
+    held, release = asyncio.Event(), asyncio.Event()
+
+    async def hold_cushion(_delay: float) -> None:
+        held.set()
+        await release.wait()
+
+    monkeypatch.setattr(output_clock, "sleep", hold_cushion)
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        delivery = asyncio.create_task(call.output.capture_frame(delta(1)))
+        try:
+            await held.wait()
+            call.session.output.audio_enabled = False
+            call.output.clear_buffer()
+        finally:
+            release.set()
+            await delivery
+        assert not call.sink.values
+        assert call.output.captured_playout_segments == 0
+        await call.output.wait_for_playout()
 
 
 @pytest.mark.asyncio

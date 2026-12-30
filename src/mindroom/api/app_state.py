@@ -15,6 +15,8 @@ if TYPE_CHECKING:
     import nio
     from fastapi import FastAPI
 
+    from mindroom.agent_activity.store import ActivityStore
+    from mindroom.agent_activity.visibility import RedactionReader
     from mindroom.agent_cli.session import TurnToolRegistry
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
     from mindroom.api.auth import ApiAuthState
@@ -24,6 +26,8 @@ if TYPE_CHECKING:
     from mindroom.api.config_lifecycle import ApiState
     from mindroom.api.dictation import DictationLimiter
     from mindroom.api.mcp_gateway import GatewayRuntime
+    from mindroom.api.recall import RecallLimiter
+    from mindroom.api.run_service import RunService
     from mindroom.api.usage_export import UsageExportRunner
     from mindroom.bot import AgentBot
     from mindroom.budgets.monitor import BudgetMonitor
@@ -33,12 +37,14 @@ if TYPE_CHECKING:
     from mindroom.matrix.history_visibility import RoomHistory
     from mindroom.matrix.room_reconciliation import RoomStateSnapshot
     from mindroom.reactive_triggers.service import ReactiveTriggerService
+    from mindroom.reminders.runtime import ReminderRuntimeService
     from mindroom.response_activity import ActiveResponseIdentity, ActiveScriptRunInfo
     from mindroom.response_admission import ResponseAdmissionGate
     from mindroom.scheduling.runtime import ScheduledTaskRuntime
     from mindroom.script_runs.broker import ScriptToolBroker
     from mindroom.tailnet_ssh.links import GatewayStatus
     from mindroom.thread_export.workspace_sync import WorkspaceThreadExportRunner
+    from mindroom.usage.codex_connections import CodexUsageReader
     from mindroom.worker_computer.sessions import ComputerSessionStore
     from mindroom.workers.backend import WorkerBackend
     from mindroom.workflow_runs.engine import WorkflowEngine
@@ -88,7 +94,10 @@ class EmbeddedRuntime:
     # A room as the agent answering calls in it reads it, with that agent's call there; None if no agent answers there.
     agent_call_room: Callable[[str], AgentCallRoom | None]
     reactive_triggers: ReactiveTriggerService
+    reminders: ReminderRuntimeService
     owner_client: Callable[[], nio.AsyncClient | None] | None = None
+    activity_store: ActivityStore | None = None
+    redacted_event_ids: RedactionReader | None = None
 
 
 @dataclass(frozen=True)
@@ -121,25 +130,31 @@ class _MindroomAppState:
     # The runtime's registry for the primary app, and the gateway listener app's own binding of the same registry.
     agent_cli_registry: TurnToolRegistry | None = None
     agent_cli_gateway: bool = False
+    run_service: RunService | None = None
     openai_responses: set[ActiveResponseIdentity] = field(default_factory=set)
     mcp_gateway_runtime: GatewayRuntime | None = None
     computer_sessions: ComputerSessionStore | None = None
     # The tailnet SSH gateway's last report, held while its listener serves; None while tailnet SSH is off.
     tailnet_ssh_status: GatewayStatus | None = None
     client_sessions: ClientSessionStore | None = None
+    connections_sessions: ClientSessionStore | None = None
     # Bound while `mindroom run` serves this app; plugin routes read live room membership through it, each joined
     # user with their display name in the room, and read a room's state, whether it is a direct message, and where a
     # member's view of its history begins, None once that member is not joined.
     room_members: Callable[[str], Awaitable[Mapping[str, str | None]]] | None = None
+    room_members_for_listing: Callable[[str], Awaitable[Mapping[str, str | None]]] | None = None
     room_state: Callable[[str], Awaitable[RoomStateSnapshot]] | None = None
+    room_power_state: Callable[[str], Awaitable[RoomStateSnapshot]] | None = None
     room_direct: Callable[[str], Awaitable[bool]] | None = None
     room_history: Callable[[str, str], Awaitable[RoomHistory | None]] | None = None
     # The runtime's live bots, among which plugin routes pick a room's steward and poster.
     room_bots: Mapping[str, AgentBot] | None = None
     usage_export_runner: UsageExportRunner | None = None
+    codex_usage: CodexUsageReader | None = None
     dictation_http_client: httpx.AsyncClient | None = None
     dictation_limiter: DictationLimiter | None = None
     composer_limiter: ComposerLimiter | None = None
+    recall_limiter: RecallLimiter | None = None
 
     @property
     def runtime(self) -> EmbeddedRuntime:

@@ -1043,7 +1043,7 @@ def test_chat_session_approves_clients_without_trusted_upstream_auth(gateway_app
         assert refused.status_code == 401
         # A browser without a session gets a page that says how to sign in, not a JSON refusal.
         assert refused.headers["content-type"].startswith("text/html")
-        assert "opening Connections from MindRoom Chat" in refused.text
+        assert "choose Open in Browser. Then reload this page." in refused.text
         assert "no-store" in refused.headers["cache-control"]
         assert client.get("/api/connections/mcp/clients", headers=forged).status_code == 401
 

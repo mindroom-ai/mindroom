@@ -152,7 +152,15 @@ class _Homeserver:
         self.rooms[room_id] = _Room(creator=user_id, members={user_id})
         return nio.RoomCreateResponse(room_id)
 
-    async def _invite(self, inviter: str, room_id: str, user_id: str) -> nio.RoomInviteResponse | nio.RoomInviteError:
+    async def _invite(
+        self,
+        inviter: str,
+        room_id: str,
+        user_id: str,
+        *,
+        reason: str | None = None,
+    ) -> nio.RoomInviteResponse | nio.RoomInviteError:
+        del reason
         room = self.rooms[room_id]
         if inviter not in room.members or user_id in room.members:
             return nio.RoomInviteError("not allowed", "M_FORBIDDEN")

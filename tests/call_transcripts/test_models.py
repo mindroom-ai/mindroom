@@ -6,12 +6,14 @@ import json
 import re
 import sqlite3
 from contextlib import closing
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import httpx
 import pytest
 
-from mindroom.call_transcripts.notes import ModelNotesWriter
+from mindroom.call_transcripts.notes import ModelNotesWriter, _prompt
+from mindroom.call_transcripts.segments import SpeechResult
 from mindroom.call_transcripts.service import CallTranscript, _Turn
 from mindroom.call_transcripts.transcriber import SpeechTranscriber
 from mindroom.config.calls import CallsConfig, CallTranscriptsConfig
@@ -167,6 +169,22 @@ async def test_the_notes_model_reads_the_transcript_under_each_speakers_name(
     assert prompt.count("</transcript>") == 1
 
 
+@pytest.mark.parametrize("name", ["Others", *(f"Speaker {i}" for i in range(1, 17)), "  sPeAkEr  1 "])
+def test_external_notes_reserve_remote_labels_and_keep_commitments_separate(name: str) -> None:
+    """A recorder cannot be mistaken for an anonymous speaker in notes or plain transcript text."""
+    turns = (
+        _Turn(sender=ANN, text="I will ask."),
+        _Turn(sender=ANN, text="I will book it.", speaker="others", remote_speaker=1),
+        _Turn(sender=ANN, text="I will check.", speaker="others"),
+    )
+    transcript = replace(_transcript(turns), names={ANN: name}, source_kind="external")
+    prompt = _prompt(transcript)
+    assert f"{ANN}: I will ask.\nSpeaker 1: I will book it.\nOthers: I will check." in prompt
+    assert '"Speaker 1" through "Speaker 16" are anonymous speaker estimates within this call' in prompt
+    assert "Do not infer identities." in prompt
+    assert "commitments under their shown label, never the recorder's." in prompt
+
+
 @pytest.mark.asyncio
 async def test_notes_are_cut_at_4000_characters(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """However long the model writes, the notes stay short enough that they alone never make the message too large."""
@@ -273,11 +291,17 @@ async def test_a_stretch_is_transcribed_with_the_voice_settings_and_the_first_la
     """The stretch goes to ``voice.stt`` as WAV with the first configured language, and its text comes back."""
     paths = test_runtime_paths(tmp_path)
     requests = _patch_stt(monkeypatch, httpx.Response(200, json=_STT_REPLY))
-    transcriber = SpeechTranscriber(lambda: _config(paths, languages=["nl", "en"]), paths)
+    transcriber = SpeechTranscriber(paths)
 
-    text = await transcriber.transcribe(b"RIFF-audio", call_id="call1", user_id=ANN, seconds=2.5)
+    result = await transcriber.transcribe(
+        b"RIFF-audio",
+        config=_config(paths, languages=["nl", "en"]),
+        call_id="call1",
+        user_id=ANN,
+        seconds=2.5,
+    )
 
-    assert text == "we ship on Friday"
+    assert result == SpeechResult("we ship on Friday")
     [request] = requests
     fields = _form_fields(request)
     assert fields["model"] == "gpt-transcribe"
@@ -291,7 +315,7 @@ async def test_without_languages_no_language_is_hinted(monkeypatch: pytest.Monke
     paths = test_runtime_paths(tmp_path)
     requests = _patch_stt(monkeypatch, httpx.Response(200, json=_STT_REPLY))
 
-    await SpeechTranscriber(lambda: _config(paths), paths).transcribe(b"RIFF", call_id="c", user_id=ANN, seconds=1.0)
+    await SpeechTranscriber(paths).transcribe(b"RIFF", config=_config(paths), call_id="c", user_id=ANN, seconds=1.0)
 
     assert "language" not in _form_fields(requests[0])
 
@@ -305,7 +329,7 @@ async def test_transcription_usage_is_recorded_as_call_transcript_work(
     paths = test_runtime_paths(tmp_path)
     _patch_stt(monkeypatch, httpx.Response(200, json=_STT_REPLY))
 
-    await SpeechTranscriber(lambda: _config(paths), paths).transcribe(b"RIFF", call_id="c", user_id=ANN, seconds=1.0)
+    await SpeechTranscriber(paths).transcribe(b"RIFF", config=_config(paths), call_id="c", user_id=ANN, seconds=1.0)
 
     [stored] = _stored_usage(paths)
     assert stored["kind"] == "call_transcript"
@@ -321,8 +345,9 @@ async def test_a_failed_transcription_is_none_and_records_nothing(
     paths = test_runtime_paths(tmp_path)
     _patch_stt(monkeypatch, httpx.Response(500, json={"error": "down"}))
 
-    text = await SpeechTranscriber(lambda: _config(paths), paths).transcribe(
+    text = await SpeechTranscriber(paths).transcribe(
         b"RIFF",
+        config=_config(paths),
         call_id="c",
         user_id=ANN,
         seconds=1.0,

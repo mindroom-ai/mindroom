@@ -34,8 +34,11 @@ from mindroom.credentials.service_names import validate_service_name
 from mindroom.logging_config import get_logger
 from mindroom.origins import configured_public_url, local_api_origin
 from mindroom.server_fetch_url import ServerFetchUrlError
+from mindroom.tool_system.tool_function import OAUTH_CONNECTION_REQUIRED_KEY
 
 if TYPE_CHECKING:
+    from typing import Self
+
     import httpx2
 
     from mindroom.constants import RuntimePaths
@@ -48,6 +51,8 @@ __all__ = [
     "OAuthClaimValidationError",
     "OAuthClientConfig",
     "OAuthClientConfigResolution",
+    "OAuthClientRegistrationRefusedError",
+    "OAuthClientSetupUnavailableError",
     "OAuthConnectionIssue",
     "OAuthConnectionRequired",
     "OAuthConsentGroup",
@@ -61,10 +66,10 @@ __all__ = [
     "OAuthTokenResponseBodyError",
     "OAuthTokenResult",
     "OAuthUserFacingError",
-    "is_oauth_connection_required_result",
     "is_oauth_loopback_hostname",
     "is_terminal_oauth_refresh_error_code",
     "is_valid_hosted_oauth_callback_for_request",
+    "oauth_access_token_expires_soon",
     "oauth_connect_url_requires_host_browser",
     "oauth_connection_required_payload",
     "oauth_consent_group_provider",
@@ -93,6 +98,7 @@ _REFRESH_GRANT_DEADLINE_SECONDS = 25.0
 _REFRESH_REPEAT_MIN_SECONDS = 2.0
 _DEFAULT_TOKEN_ENDPOINT_AUTH_METHOD: _TokenEndpointAuthMethod = "client_secret_post"  # noqa: S105
 _PUBLIC_TOKEN_ENDPOINT_AUTH_METHOD: _TokenEndpointAuthMethod = "none"  # noqa: S105
+_CUSTOM_OAUTH_CLIENT_GUIDANCE = "An administrator can configure a custom OAuth client in the MindRoom dashboard."
 _SUPPORTED_TOKEN_ENDPOINT_AUTH_METHODS = frozenset(
     {_PUBLIC_TOKEN_ENDPOINT_AUTH_METHOD, "client_secret_post", "client_secret_basic"},
 )
@@ -246,7 +252,29 @@ class OAuthUserFacingError(OAuthProviderError):
     """Raised when a provider cannot connect for a reason the person can act on; the message is safe to show."""
 
 
-class OAuthCallbackRefusedError(OAuthUserFacingError):
+class OAuthClientSetupUnavailableError(OAuthUserFacingError):
+    """Automatic setup cannot proceed without administrator action, not a failure to reach the server."""
+
+    public_detail = f"Automatic OAuth client setup is unavailable. {_CUSTOM_OAUTH_CLIENT_GUIDANCE}"
+
+    def __init__(self, message: str | None = None) -> None:
+        super().__init__(message or self.public_detail)
+
+    @classmethod
+    def for_unsupported_method(cls, reason: str) -> Self:
+        """Include the reason in the dashboard without exposing it in the Connections portal."""
+        return cls(f"{reason.rstrip('.')}. {_CUSTOM_OAUTH_CLIENT_GUIDANCE}")
+
+
+class OAuthClientRegistrationRefusedError(OAuthClientSetupUnavailableError):
+    """Raised on an explicit client registration refusal, not a transport or server failure."""
+
+    public_detail = (
+        f"The authorization server refused automatic OAuth client registration. {_CUSTOM_OAUTH_CLIENT_GUIDANCE}"
+    )
+
+
+class OAuthCallbackRefusedError(OAuthClientRegistrationRefusedError):
     """Raised when the authorization server refuses a client for MindRoom's new callback."""
 
 
@@ -302,24 +330,11 @@ class OAuthConnectionRequired(OAuthProviderError):  # noqa: N818
         self.reset_required = reset_required
 
 
-def is_oauth_connection_required_result(result: object) -> bool:
-    """Return whether a tool answered with an OAuth connection prompt: the payload, or its JSON as a tool returns it."""
-    if isinstance(result, str):
-        # Most tool text is not a prompt; parse only text that could be one.
-        if "oauth_connection_required" not in result:
-            return False
-        try:
-            result = json.loads(result)
-        except ValueError:
-            return False
-    return isinstance(result, Mapping) and cast("Mapping[str, object]", result).get("oauth_connection_required") is True
-
-
 def oauth_connection_required_payload(exc: OAuthConnectionRequired) -> dict[str, object]:
     """Return the structured tool payload for one OAuth connection prompt."""
     payload: dict[str, object] = {
         "error": str(exc),
-        "oauth_connection_required": True,
+        OAUTH_CONNECTION_REQUIRED_KEY: True,
         "provider": exc.provider_id,
         "connect_url": exc.connect_url,
     }
@@ -340,6 +355,11 @@ class OAuthClientConfig:
     client_secret: str | None
     redirect_uri: str
 
+    def matches_credentials(self, credentials: Mapping[str, object]) -> bool:
+        """Return whether token credentials were issued for this OAuth client ID."""
+        stored_client_id = credentials.get("client_id")
+        return isinstance(stored_client_id, str) and stored_client_id.strip() == self.client_id
+
 
 @dataclass(frozen=True, slots=True)
 class OAuthRuntimeEndpoints:
@@ -353,6 +373,8 @@ class OAuthRuntimeEndpoints:
     # Registers a client for the current callback when the stored dynamic registration names another one. Only status
     # and connect, which hand out the callback, run it; a token refresh never needs the callback.
     register_moved_callback: Callable[[], Awaitable[None]] | None = field(default=None, compare=False, repr=False)
+    prepare_authorization_state: Callable[[str], str] | None = field(default=None, compare=False, repr=False)
+    omitted_auth_params: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -365,6 +387,9 @@ class OAuthClientConfigResolution:
     dynamically_registered: bool = False
     registered_redirect_uri: str | None = None
     registered_token_url: str | None = None
+    platform_relayed: bool = False
+    # A fixed-endpoint client may still resolve differently by runtime (e.g. direct Google vs. the platform relay).
+    bound_token_url: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -399,10 +424,12 @@ _OAuthRuntimeResolver = Callable[["OAuthProvider", "RuntimePaths"], Awaitable[OA
 
 @dataclass(frozen=True, slots=True)
 class OAuthRuntimeBootstrapper:
-    """Async endpoint resolver with a local-only check for first-time client setup."""
+    """Async endpoint resolver with an offline check for first-time client setup."""
 
     resolve: _OAuthRuntimeResolver
     can_attempt_client_setup: Callable[[RuntimePaths, bool], bool]
+    # Use a separate resolver when connection setup can replace a client that still owns active grants.
+    resolve_for_refresh: _OAuthRuntimeResolver | None = None
 
     async def __call__(self, provider: OAuthProvider, runtime_paths: RuntimePaths) -> OAuthRuntimeEndpoints:
         """Resolve endpoints and provision the client if needed."""
@@ -552,6 +579,11 @@ def _token_data_needs_refresh(token_data: Mapping[str, Any]) -> bool:
     token = token_data.get("token") or token_data.get("access_token")
     if not isinstance(token, str) or not token:
         return True
+    return oauth_access_token_expires_soon(token_data)
+
+
+def oauth_access_token_expires_soon(token_data: Mapping[str, object]) -> bool:
+    """Check whether a stored access token's expiry falls within the refresh window."""
     expires_at = token_data.get("expires_at")
     if isinstance(expires_at, bool) or not isinstance(expires_at, int | float) or not math.isfinite(expires_at):
         return False
@@ -827,6 +859,11 @@ class OAuthProvider:
         return (*self.client_config_services, *self.shared_client_config_services)
 
     @property
+    def client_config_secret_required(self) -> bool:
+        """Return whether an operator-supplied client must have a secret."""
+        return self.token_endpoint_auth_method != _PUBLIC_TOKEN_ENDPOINT_AUTH_METHOD
+
+    @property
     def redirect_path(self) -> str:
         """Return the relative MindRoom callback path for this provider."""
         return self.default_redirect_path or f"/api/oauth/{self.id}/callback"
@@ -861,14 +898,25 @@ class OAuthProvider:
                 )
         for service in self.shared_client_config_services:
             credentials = manager.load_credentials(service)
-            config = self._stored_client_config_from_service(runtime_paths, credentials, False)
-            if config is not None:
-                return OAuthClientConfigResolution(
-                    config=config,
-                    service=service,
-                    custom=(credentials or {}).get(RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY) is not True,
-                )
+            resolution = self._shared_client_config_resolution(runtime_paths, service, credentials or {})
+            if resolution is not None:
+                return resolution
         return None
+
+    def _shared_client_config_resolution(
+        self,
+        runtime_paths: RuntimePaths,
+        service: str,
+        credentials: Mapping[str, Any],
+    ) -> OAuthClientConfigResolution | None:
+        config = self._stored_client_config_from_service(runtime_paths, credentials, False)
+        if config is None:
+            return None
+        return OAuthClientConfigResolution(
+            config=config,
+            service=service,
+            custom=credentials.get(RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY) is not True,
+        )
 
     async def client_config_resolution_async(
         self,
@@ -919,9 +967,7 @@ class OAuthProvider:
         client_secret = credentials.get("client_secret")
         if not isinstance(client_id, str) or not client_id.strip():
             return None
-        if self.token_endpoint_auth_method != _PUBLIC_TOKEN_ENDPOINT_AUTH_METHOD and (
-            not isinstance(client_secret, str) or not client_secret.strip()
-        ):
+        if self.client_config_secret_required and (not isinstance(client_secret, str) or not client_secret.strip()):
             return None
         redirect_uri = credentials.get("redirect_uri") if use_stored_redirect_uri else None
         return OAuthClientConfig(
@@ -932,12 +978,19 @@ class OAuthProvider:
             else self.default_redirect_uri(runtime_paths),
         )
 
-    async def require_client_config_async(self, runtime_paths: RuntimePaths) -> OAuthClientConfig:
-        """Return client settings after lazy bootstrap or raise a safe configuration error."""
+    async def require_client_config_async(
+        self,
+        runtime_paths: RuntimePaths,
+        *,
+        token_url: str | None = None,
+    ) -> OAuthClientConfig:
+        """Return client settings after lazy bootstrap, enforcing endpoint binding if a URL is supplied."""
         resolution = await self.client_config_resolution_async(runtime_paths)
-        if resolution is not None:
-            return resolution.config
-        raise self._missing_client_config_error()
+        if resolution is None:
+            raise self._missing_client_config_error()
+        if token_url is not None and resolution.bound_token_url is not None and resolution.bound_token_url != token_url:
+            raise OAuthTokenEndpointChangedError(resolution.bound_token_url, token_url)
+        return resolution.config
 
     async def _require_client_config_for_token_url(
         self,
@@ -946,31 +999,37 @@ class OAuthProvider:
     ) -> OAuthClientConfig:
         """Return the stored client settings for a token request, refusing a registration for another token endpoint.
 
-        The caller has resolved `runtime_endpoints`, which bootstraps a missing client; token requests never register a
-        client for a moved callback, so connections keep refreshing whatever the current callback is.
+        The caller has resolved `runtime_endpoints`. Token requests never register a client for a moved callback,
+        so connections keep refreshing whatever the current callback is.
         """
         resolution = await asyncio.to_thread(self.client_config_resolution, runtime_paths)
         if resolution is None:
             raise self._missing_client_config_error()
         if resolution.dynamically_registered and resolution.registered_token_url != token_url:
             raise OAuthTokenEndpointChangedError(resolution.registered_token_url, token_url)
+        if resolution.bound_token_url is not None and resolution.bound_token_url != token_url:
+            raise OAuthTokenEndpointChangedError(resolution.bound_token_url, token_url)
         return resolution.config
 
     def _missing_client_config_error(self) -> _OAuthProviderNotConfiguredError:
         """Build one safe client-configuration error."""
         services = ", ".join(self.all_client_config_services) or "a *_oauth_client credential service"
-        required_fields = (
-            "client_id"
-            if self.token_endpoint_auth_method == _PUBLIC_TOKEN_ENDPOINT_AUTH_METHOD
-            else "client_id and client_secret"
-        )
+        required_fields = "client_id and client_secret" if self.client_config_secret_required else "client_id"
         msg = f"OAuth provider '{self.id}' is not configured. Store {required_fields} in {services}."
         return _OAuthProviderNotConfiguredError(msg)
 
-    async def runtime_endpoints(self, runtime_paths: RuntimePaths) -> OAuthRuntimeEndpoints:
+    async def runtime_endpoints(
+        self,
+        runtime_paths: RuntimePaths,
+        *,
+        for_refresh: bool = False,
+    ) -> OAuthRuntimeEndpoints:
         """Return OAuth endpoints, resolving dynamic provider metadata when configured."""
-        if self.runtime_bootstrapper is not None:
-            endpoints = await self.runtime_bootstrapper(self, runtime_paths)
+        bootstrapper = self.runtime_bootstrapper
+        if for_refresh and isinstance(bootstrapper, OAuthRuntimeBootstrapper):
+            bootstrapper = bootstrapper.resolve_for_refresh or bootstrapper
+        if bootstrapper is not None:
+            endpoints = await bootstrapper(self, runtime_paths)
         else:
             endpoints = OAuthRuntimeEndpoints(
                 authorization_url=self.authorization_url,
@@ -1009,7 +1068,7 @@ class OAuthProvider:
         include_optional_scopes: bool = False,
     ) -> str:
         """Build the provider authorization URL from endpoints the caller resolved and bound to the state."""
-        client_config = await self.require_client_config_async(runtime_paths)
+        client_config = await self.require_client_config_async(runtime_paths, token_url=endpoints.token_url)
         from authlib.integrations.requests_client import OAuth2Session  # noqa: PLC0415
 
         client = OAuth2Session(
@@ -1020,6 +1079,10 @@ class OAuthProvider:
             token_endpoint_auth_method=self._runtime_token_endpoint_auth_method(endpoints),
         )
         auth_params = dict(self.extra_auth_params)
+        for key in endpoints.omitted_auth_params:
+            auth_params.pop(key, None)
+        if endpoints.prepare_authorization_state is not None:
+            state = endpoints.prepare_authorization_state(state)
         if self.pkce_code_challenge_method is not None:
             if not code_verifier:
                 msg = "OAuth provider requires a PKCE code verifier"
@@ -1181,7 +1244,7 @@ class OAuthProvider:
             return None
         refresh_token = cast("str", token_data["refresh_token"])
 
-        endpoints = await self.runtime_endpoints(runtime_paths)
+        endpoints = await self.runtime_endpoints(runtime_paths, for_refresh=True)
         stored_token_url = token_data.get("token_uri")
         # LEGACY_COMPAT: OAuth credentials stored without a `token_uri` endpoint binding.
         # Legacy format: stored credentials whose mapping has no `token_uri`, produced by plugin `token_exchanger` or
@@ -1194,6 +1257,9 @@ class OAuthProvider:
         if stored_token_url != endpoints.token_url:
             raise OAuthTokenEndpointChangedError(stored_token_url, endpoints.token_url)
         client_config = await self._require_client_config_for_token_url(runtime_paths, endpoints.token_url)
+        if not client_config.matches_credentials(token_data):
+            msg = "OAuth refresh grant belongs to a different client"
+            raise OAuthProviderError(msg)
         from authlib.integrations.httpx_client import AsyncOAuth2Client  # noqa: PLC0415
 
         async with AsyncOAuth2Client(

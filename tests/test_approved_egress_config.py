@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from mindroom.approval.tool_approval import evaluate_tool_approval
+from mindroom.approval.tool_approval import evaluate_tool_approval, tool_may_require_approval
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.tool_system.automation_approval import build_automation_approval_config
@@ -68,6 +68,7 @@ async def test_request_network_access_always_needs_approval_while_the_switch_is_
 ) -> None:
     """Only an authored rule that itself requires approval governs the call; every other rule is overridden."""
     config, runtime_paths = _config(tmp_path, tool_approval={"rules": rules})
+    assert tool_may_require_approval(config, "request_network_access", agent_name="code")
     assert (
         await evaluate_tool_approval(config, runtime_paths, "request_network_access", _REQUEST, "code", None)
         == expected
@@ -103,6 +104,7 @@ async def test_switch_off_leaves_authored_rules_alone(tmp_path: Path) -> None:
         enabled=False,
         tool_approval={"rules": [{"match": "*", "action": "auto_approve"}]},
     )
+    assert not tool_may_require_approval(config, "request_network_access", agent_name="code")
     requires, _ = await evaluate_tool_approval(config, runtime_paths, "request_network_access", _REQUEST, "code", None)
     assert requires is False
 

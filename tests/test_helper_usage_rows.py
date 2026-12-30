@@ -53,7 +53,7 @@ from mindroom.llm.usage import TokenCounts
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix_rtc.call_tools import record_call_token_usage, record_call_voice_usage
 from mindroom.matrix_rtc.voice_agent import LiveVoiceUsage, RealtimeCallUsage, _RealtimeResponseUsage
-from mindroom.memory._mem0_backend import Mem0MemoryBackend
+from mindroom.memory._mem0_backend import _record_extraction_usage
 from mindroom.memory._mem0_usage import counted_mem0_usage, install_mem0_usage_capture
 from mindroom.memory.auto_flush import _extract_memory_summary
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -237,7 +237,7 @@ async def _call_transcript(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> P
         paths,
     )
     _transcription_reply(monkeypatch)
-    await SpeechTranscriber(lambda: config, paths).transcribe(b"audio", call_id="call", user_id="@a:x", seconds=1.0)
+    await SpeechTranscriber(paths).transcribe(b"audio", config=config, call_id="call", user_id="@a:x", seconds=1.0)
     notes = {"summary": "A call.", "decisions": [], "action_items": [], "open_questions": []}
     _scripted(monkeypatch, json.dumps(notes))
     transcript = CallTranscript(
@@ -302,8 +302,7 @@ async def _memory_extraction(tmp_path: Path, *, owned: bool) -> Path:
     with counted_mem0_usage() as calls:
         llm.client.chat.completions.create()
         llm.client.chat.completions.create()
-    backend = Mem0MemoryBackend(runtime_paths=paths, create_memory=MagicMock())
-    await backend._record_extraction_usage(calls, owner if owned else None, "@user:localhost")
+    await _record_extraction_usage(paths, calls, owner if owned else None, "@user:localhost")
     return paths.storage_root
 
 
@@ -311,7 +310,7 @@ async def _claude_agent(tmp_path: Path, _monkeypatch: pytest.MonkeyPatch) -> Pat
     _config, paths, owner, _context = _conversation(tmp_path)
     response = AssistantMessage(
         content=[TextBlock(text="Fixed it")],
-        model="claude-sonnet-5-5",
+        model="claude-sonnet-5-6",
         usage={"input_tokens": 40, "output_tokens": 1, "cache_read_input_tokens": 5, "cache_creation_input_tokens": 2},
         message_id="msg-1",
     )

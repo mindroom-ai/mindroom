@@ -27,6 +27,7 @@ from mindroom.desktop.command_journal import (
 from mindroom.desktop.login_method import DesktopLoginMethod
 from mindroom.desktop.native_config import MAX_JPEG_QUALITY, MIN_JPEG_QUALITY
 from mindroom.desktop.native_messaging_framing import MINDROOM_CHROME_WEB_STORE_URL
+from mindroom.desktop.protocol import DesktopProtocolError, desktop_metadata_text
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -48,12 +49,12 @@ _MACOS_DESKTOP_DEPENDENCIES = [
 ]
 
 _SETUP_MISSING = (
-    "For GUI setup, open Computer access in MindRoom Chat. For CLI setup, run the `mindroom desktop setup` "
-    "command shown in your agent chat."
+    "For GUI setup in MindRoom Chat for Mac on Apple silicon, choose Give Mac Access or send `/desktop` in the "
+    "agent's room. For CLI setup, run the `mindroom desktop setup` command shown in your agent chat."
 )
 _SETUP_DISABLED = (
     "Desktop access is disabled in the saved configuration. Rerun `mindroom desktop setup` for CLI use, "
-    "or use Computer access in MindRoom Chat for GUI setup."
+    "or choose Give Mac Access or send `/desktop` in the agent's room in MindRoom Chat for Mac on Apple silicon."
 )
 _SHELL_WARNING = (
     "Warning: shell commands run as your user account with its full access, including files outside the "
@@ -391,6 +392,7 @@ def _claim_pairing(
     *,
     runtime_paths: RuntimePaths,
     code: str,
+    label: str | None = None,
     controller_user_id: str,
     controller_device_id: str,
     controller_ed25519: str,
@@ -418,6 +420,7 @@ def _claim_pairing(
                 runtime_paths=runtime_paths,
                 session=session,
                 code=code,
+                label=label,
                 controller_user_id=controller_user_id,
                 controller_device_id=controller_device_id,
                 controller_ed25519=controller_ed25519,
@@ -463,6 +466,7 @@ def desktop_pair(
 @desktop_app.command("setup", rich_help_panel="Set up and run")
 def desktop_setup(
     code: str = _CODE_OPTION,
+    label: str | None = typer.Option(None, "--label", help="Display name for this computer in the agent chat."),
     controller_user_id: str = _CONTROLLER_USER_ID_OPTION,
     controller_device_id: str = _CONTROLLER_DEVICE_ID_OPTION,
     controller_ed25519: str = _CONTROLLER_ED25519_OPTION,
@@ -481,7 +485,10 @@ def desktop_setup(
     allow_app: list[str] | None = typer.Option(  # noqa: B008
         None,
         "--allow-app",
-        help="Save allowed app IDs for CLI runs. Use Computer access in MindRoom Chat for GUI setup.",
+        help=(
+            "Save allowed app IDs for CLI runs. For GUI setup, use Give Mac Access or bare /desktop "
+            "in MindRoom Chat for Mac on Apple silicon."
+        ),
         rich_help_panel="Access",
     ),
     user_id: str | None = _USER_ID_OPTION,
@@ -510,6 +517,11 @@ def desktop_setup(
     )
     from mindroom.matrix.device_identity import PinnedMatrixDevice  # noqa: PLC0415
 
+    try:
+        label = desktop_metadata_text(label, "label")
+    except DesktopProtocolError as exc:
+        print_literal("[red]Desktop setup failed:[/red] ", exc, console=_error_console)
+        raise typer.Exit(1) from None
     if allow_agent is None:
         allow_agent = [typer.prompt("Agent name from the setup message").strip()]
     runtime_paths = _activate_desktop_runtime(config_path, storage_path=storage_path)
@@ -550,6 +562,7 @@ def desktop_setup(
         verification = _claim_pairing(
             runtime_paths=runtime_paths,
             code=code,
+            label=label,
             controller_user_id=controller_user_id,
             controller_device_id=controller_device_id,
             controller_ed25519=controller_ed25519,
@@ -587,7 +600,10 @@ def desktop_setup(
             "`mindroom desktop access --shell`.",
         )
     _console.print("After confirming in chat, run `mindroom desktop run` to start this connection.")
-    _console.print("To start from MindRoom Chat instead, set up a separate connection under Computer access.")
+    _console.print(
+        "To set up a separate connection in MindRoom Chat for Mac on Apple silicon, "
+        "choose Give Mac Access or send `/desktop` in the agent's room.",
+    )
 
 
 def _load_setup_config(path: Path) -> tuple[NativeDesktopConfig | None, int]:
@@ -677,6 +693,7 @@ async def _pair_desktop(
     runtime_paths: RuntimePaths,
     session: DesktopMatrixSession,
     code: str,
+    label: str | None = None,
     controller_user_id: str,
     controller_device_id: str,
     controller_ed25519: str,
@@ -697,6 +714,7 @@ async def _pair_desktop(
             owner,
             controller,
             code=code,
+            label=label,
         )
     finally:
         await owner.close()
@@ -939,7 +957,7 @@ def desktop_run(
     setup_logging(level=log_level.upper(), runtime_paths=runtime_paths)
     try:
         with desktop_host_lock(runtime_paths.storage_root):
-            config, preserved_controller_keys, defer_legacy_import = _resolve_run_config(
+            config, preserved_controller_keys = _resolve_run_config(
                 runtime_paths.storage_root,
                 controller_fields=(controller_user_id, controller_device_id, controller_ed25519),
                 allow_requester=allow_requester,
@@ -971,7 +989,6 @@ def desktop_run(
                     session=session,
                     config=config,
                     preserved_controller_keys=preserved_controller_keys,
-                    defer_legacy_import=defer_legacy_import,
                     allow_control=allow_control,
                     lease_minutes=lease_minutes,
                     shell_auto_approve_minutes=shell_auto_approve_minutes,
@@ -1005,8 +1022,8 @@ def _resolve_run_config(
     browser_extension: bool | None,
     browser_executable: Path | None,
     browser_timeout_seconds: int | None,
-) -> tuple[NativeDesktopConfig, frozenset[str], bool]:
-    """Resolve a run, which saved pins to preserve, and whether to defer legacy receipt import."""
+) -> tuple[NativeDesktopConfig, frozenset[str]]:
+    """Resolve a run and which saved pins to preserve."""
     from mindroom.desktop.native_config import (  # noqa: PLC0415
         NativeBrowserConfig,
         NativeCaptureConfig,
@@ -1025,7 +1042,6 @@ def _resolve_run_config(
             raise
         config = None
     saved_keys = _config_controller_keys(config)
-    saved_primary = controller_journal_key(config.controller) if config is not None and config.controllers else None
     if any(field is not None for field in controller_fields):
         user_id, device_id, fingerprint = controller_fields
         if user_id is None or device_id is None or fingerprint is None:
@@ -1089,13 +1105,13 @@ def _resolve_run_config(
     )
     if not config.has_local_capability:
         msg = (
-            "Choose and save apps, folders, or shell access in MindRoom Chat > Computer access, use "
+            "To choose and save access in MindRoom Chat for Mac on Apple silicon, open Give Mac Access or send "
+            "`/desktop` in the agent's room. For CLI use, run "
             "`mindroom desktop run --allow-app APPLICATION_ID` for one run, or save folder or shell access with "
             "`mindroom desktop access --allow-folder PATH` or `mindroom desktop access --shell` before `mindroom desktop run`."
         )
         raise NativeConfigError("configuration_missing", msg)
-    defer_legacy_import = saved_primary is not None and saved_primary != controller_journal_key(config.controller)
-    return config, saved_keys - _config_controller_keys(config), defer_legacy_import
+    return config, saved_keys - _config_controller_keys(config)
 
 
 def _require_saved_shell_for_auto_approval(config: NativeDesktopConfig, minutes: int | None) -> None:
@@ -1141,7 +1157,6 @@ async def _run_bridge(
     lease_minutes: int,
     shell_auto_approve_minutes: int | None = None,
     preserved_controller_keys: frozenset[str] = frozenset(),
-    defer_legacy_import: bool = False,
     http_headers: Mapping[str, str] | None = None,
     deps: _BridgeRunDeps = _DEFAULT_BRIDGE_RUN_DEPS,
 ) -> None:
@@ -1157,7 +1172,6 @@ async def _run_bridge(
         runtime_paths=runtime_paths,
         http_headers=http_headers,
         preserved_controller_keys=preserved_controller_keys,
-        defer_legacy_import=defer_legacy_import,
         control_lease_seconds=lease_minutes * 60 if allow_control else None,
         shell_auto_approve_seconds=None if shell_auto_approve_minutes is None else shell_auto_approve_minutes * 60,
         deps=deps.session,

@@ -20,8 +20,8 @@ export default async function LoginPage({ searchParams }: { searchParams: Promis
     <AuthShell
       title="Welcome back"
       subtitle="Sign in to open your hosted MindRoom workspace."
-      switchText="Don't have an account?"
-      switchHref={`/auth/signup${switchQuery}`}
+      switchText="Have a workspace invitation?"
+      switchHref={`/auth/signup${switchQuery || '?redirect_to=/dashboard'}`}
       switchLabel="Sign up"
     >
       <AuthWrapper view="sign_in" redirectTo={callback} />

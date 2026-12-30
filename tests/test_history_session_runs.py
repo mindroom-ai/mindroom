@@ -7,7 +7,6 @@ from unittest.mock import Mock
 
 import pytest
 
-from mindroom.constants import MATRIX_EVENT_ID_METADATA_KEY, MATRIX_SEEN_EVENT_IDS_METADATA_KEY
 from mindroom.history import session_runs
 from mindroom.history.session_runs import (
     Cursor,
@@ -20,6 +19,7 @@ from mindroom.history.session_runs import (
 )
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.run_metadata_keys import MATRIX_EVENT_ID_METADATA_KEY, MATRIX_SEEN_EVENT_IDS_METADATA_KEY
 from mindroom.session_storage import summary_rows
 from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.schema import quote_identifier

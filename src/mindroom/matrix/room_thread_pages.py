@@ -12,16 +12,18 @@ from aiohttp import ClientError
 from nio.responses import Response, RoomThreadsError, RoomThreadsResponse, verify
 from nio.schemas import Schemas
 
-from mindroom.constants import CALL_CONTENT_KEY, CONVERSATION_CONTENT_KEY, ROOM_THREAD_MODE_EVENT_TYPE
 from mindroom.matrix.client_visible_messages import (
     RawRoomEventResponse,
     decrypt_bundled_replacement,
     has_redaction_marker,
+    is_visible_poll_start_event,
 )
 from mindroom.matrix.conversation_hydration import readable_event
 from mindroom.matrix.event_info import EventInfo
+from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
 from mindroom.matrix.state_failures import StateFailure, state_failure
-from mindroom.matrix_identifiers import has_agent_username, is_concrete_matrix_user_id
+from mindroom.matrix_content_keys import CALL_CONTENT_KEY, CONVERSATION_CONTENT_KEY, ROOM_THREAD_MODE_EVENT_TYPE
+from mindroom.matrix_identifiers import is_concrete_matrix_user_id
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
@@ -38,6 +40,7 @@ __all__ = [
     "is_standalone_thread_root",
     "is_thread_root_event",
     "message_tail_ts",
+    "raw_room_event",
     "raw_room_messages_page",
     "read_room_thread_mode",
     "refresh_buffered_standalone_roots",
@@ -188,20 +191,21 @@ async def raw_room_messages_page(
     room_id: str,
     *,
     start: str | None,
+    event_types: Sequence[str] = (*ROOM_HISTORY_MESSAGE_TYPES, *POLL_START_EVENT_TYPES),
 ) -> _RawRoomMessagesResponse:
-    """Fetch one backward history page without automatic Megolm decryption."""
+    """Fetch one backward, type-filtered history page without automatic Megolm decryption."""
     method, path = nio.Api.room_messages(
         client.access_token,
         room_id,
         start=start,
         limit=100,
         direction=nio.MessageDirection.back,
-        message_filter={"types": list(ROOM_HISTORY_MESSAGE_TYPES)},
+        message_filter={"types": list(event_types)},
     )
     return await _send_thread_page(client, _RawRoomMessagesResponse, method, path, room_id)
 
 
-async def _raw_room_event(client: nio.AsyncClient, room_id: str, event_id: str) -> nio.Event | BadEventType | None:
+async def raw_room_event(client: nio.AsyncClient, room_id: str, event_id: str) -> nio.Event | BadEventType | None:
     """Fetch an event with current redactions, edits, and reply metadata; skip missing or ignored events."""
     method, path = nio.Api.room_get_event(client.access_token, room_id, event_id)
     try:
@@ -223,7 +227,7 @@ async def refresh_buffered_standalone_roots(
 
     async def read(event_id: str) -> ThreadRootEvent | None:
         async with reads:
-            event = await _raw_room_event(client, room_id, event_id)
+            event = await raw_room_event(client, room_id, event_id)
         if not is_thread_root_event(event) or event.event_id != event_id:
             return None
         if (
@@ -260,22 +264,23 @@ def is_standalone_thread_root(client: nio.AsyncClient, room_id: str, event: nio.
         or not _object(source.get("content"))
         or has_redaction_marker(source)
         or not EventInfo.from_event(source).can_be_thread_root
+        or _has_bundled_thread_replies(source)
     ):
-        return False
-    if _has_bundled_thread_replies(source):
         return False
     clear = readable_event(client, event)
     if (
         clear is None
         or isinstance(clear, nio.RedactedEvent)
-        or clear.source.get("type") != "m.room.message"
         or not EventInfo.from_event(clear.source).can_be_thread_root
     ):
         return False
+    if clear.source.get("type") != "m.room.message":
+        return is_visible_poll_start_event(clear)
     edit, _unreadable = decrypt_bundled_replacement(
         client,
         source,
         sender=event.sender,
+        event_type="m.room.message",
         event_id=event.event_id,
         room_id=room_id,
     )
@@ -285,8 +290,7 @@ def is_standalone_thread_root(client: nio.AsyncClient, room_id: str, event: nio.
         return True
     user_id = getattr(client, "user_id", None)
     if (
-        not has_agent_username(event.sender)
-        or not isinstance(user_id, str)
+        not isinstance(user_id, str)
         or not is_concrete_matrix_user_id(user_id)
         or event.sender.partition(":")[2] != user_id.partition(":")[2]
     ):

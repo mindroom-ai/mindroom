@@ -7,7 +7,6 @@ import json
 import math
 import os
 import threading
-import time
 from concurrent.futures import Future as ConcurrentFuture
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
@@ -38,6 +37,7 @@ from mindroom.oauth.providers import (
     OAuthTokenResult,
     OAuthUserFacingError,
     is_terminal_oauth_refresh_error_code,
+    oauth_access_token_expires_soon,
 )
 from mindroom.requester_identity import resolve_human_requester_alias
 from mindroom.tool_system.worker_routing import resolve_worker_target
@@ -48,7 +48,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.credentials.manager import CredentialsManager
-    from mindroom.oauth.providers import OAuthClientConfig, OAuthProvider
+    from mindroom.oauth.providers import OAuthProvider
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity, WorkerScope
 
 __all__ = [
@@ -70,7 +70,6 @@ __all__ = [
     "oauth_credential_generation",
     "oauth_credentials_have_required_scopes",
     "oauth_credentials_have_scopes",
-    "oauth_credentials_match_client_id",
     "oauth_credentials_satisfy_identity_policy",
     "oauth_credentials_usable",
     "oauth_credentials_worker_target",
@@ -86,7 +85,6 @@ __all__ = [
     "verify_oauth_access",
 ]
 
-_OAUTH_ACCESS_TOKEN_EXPIRY_SKEW_SECONDS = 60
 _OAUTH_REFRESH_FAILED_MESSAGE = "OAuth credential refresh failed"
 _OAUTH_TRANSACTION_REENTRY_MESSAGE = "OAuth provider adapters cannot re-enter the credential lifecycle"
 _MISSING_ACCESS_TOKEN = OAuthAccessVerificationResult("reauth_required", "Reconnect to obtain an access token.")
@@ -1148,7 +1146,7 @@ def oauth_credentials_usable(
     if not credentials:
         return False
     client_config = provider.client_config(runtime_paths)
-    if client_config is None or not oauth_credentials_match_client_id(client_config, credentials):
+    if client_config is None or not client_config.matches_credentials(credentials):
         return False
     if not (
         scope_validator(credentials)
@@ -1161,23 +1159,9 @@ def oauth_credentials_usable(
 
     token = credentials.get("token") or credentials.get("access_token")
     has_refresh_token = _refresh_token_value(credentials) is not None
-    expires_at = _oauth_credentials_expires_at(credentials)
     if isinstance(token, str) and token:
-        return (
-            expires_at is None
-            or expires_at > time.time() + _OAUTH_ACCESS_TOKEN_EXPIRY_SKEW_SECONDS
-            or has_refresh_token
-        )
-    return expires_at is not None and has_refresh_token
-
-
-def oauth_credentials_match_client_id(
-    client_config: OAuthClientConfig,
-    credentials: dict[str, object],
-) -> bool:
-    """Return whether token credentials belong to the active OAuth app client."""
-    stored_client_id = credentials.get("client_id")
-    return isinstance(stored_client_id, str) and stored_client_id.strip() == client_config.client_id
+        return has_refresh_token or not oauth_access_token_expires_soon(credentials)
+    return has_refresh_token and _oauth_credentials_expires_at(credentials) is not None
 
 
 def oauth_credentials_have_scopes(

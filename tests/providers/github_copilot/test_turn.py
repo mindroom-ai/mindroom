@@ -18,6 +18,7 @@ from mindroom.llm.errors import (
     AuthenticationFailed,
     ContextWindowExceeded,
     InvalidRequest,
+    ModelSafeguardRefusal,
     ProviderError,
     ProviderUnavailable,
     RateLimited,
@@ -113,21 +114,65 @@ async def test_repeated_unoffered_batches_fail_without_waiting_for_idle() -> Non
 
 
 @pytest.mark.asyncio
-async def test_runtime_policy_code_is_not_masked_by_upstream_code() -> None:
+@pytest.mark.parametrize(
+    ("code", "public_code"),
+    [
+        ("misalignment_policy_violation", "misalignment_policy_violation"),
+        ("MODERATION_BLOCKED", "MODERATION_BLOCKED"),
+        ("prohibited_content", "prohibited_content"),
+        ("content_filter:/private/path", None),
+    ],
+)
+async def test_runtime_policy_code_is_not_masked_by_upstream_code(code: str, public_code: str | None) -> None:
     event = _event(
         "session.error",
         errorType="query",
-        errorCode="misalignment_policy_violation",
+        errorCode=code,
         providerErrorCode="invalid_request",
         statusCode=403,
         message="Rejected by the runtime.",
     )
 
-    with pytest.raises(ProviderError, match="under its policy") as raised:
+    with pytest.raises(ModelSafeguardRefusal, match="under its policy") as raised:
         await _handoff(event)
 
     assert raised.value.code == SAFEGUARD_REFUSAL
-    assert fails_over(raised.value) is False
+    assert raised.value.provider_code == public_code
+    assert fails_over(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_policy_refusal_preserves_uppercase_upstream_error_type() -> None:
+    event = _event(
+        "session.error",
+        errorType="query",
+        providerErrorType="CONTENT_FILTER",
+        statusCode=400,
+        message="Rejected upstream.",
+    )
+
+    with pytest.raises(ModelSafeguardRefusal, match="under its policy") as raised:
+        await _handoff(event)
+
+    assert raised.value.provider_code == "CONTENT_FILTER"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("error_type", "message"), [("policy", "Rejected"), ("query", "Violates our usage policy")])
+async def test_policy_refusal_drops_unrecognized_runtime_codes(error_type: str, message: str) -> None:
+    event = _event(
+        "session.error",
+        errorType=error_type,
+        errorCode="runtime_internal_diagnostic",
+        providerErrorCode="upstream_internal_diagnostic",
+        statusCode=400,
+        message=message,
+    )
+
+    with pytest.raises(ModelSafeguardRefusal, match="under its policy") as raised:
+        await _handoff(event)
+
+    assert raised.value.provider_code is None
 
 
 @pytest.mark.asyncio

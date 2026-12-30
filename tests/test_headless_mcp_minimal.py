@@ -55,6 +55,7 @@ from mindroom.tool_system.worker_routing import ToolExecutionIdentity, durable_c
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.listener_helpers import record_listener_sockets
 from tests.minimal_agent_fixtures import ScriptedProvider, offered_tools
+from tests.process_helpers import with_sigterm_wait
 from tests.support.turn_mocks import install_model_providers
 from tests.test_headless import _header_config, _model_server, _run_headers, _sent, _sent_run
 
@@ -193,24 +194,24 @@ async def test_stdio_mcp_default_timeout_preserves_the_sdk_grace_periods(
 ) -> None:
     """Allow slow cooperative exits without escalating past EOF or SIGTERM unnecessarily."""
     shutdown = textwrap.dedent("""\
-        def finish():
-            time.sleep(1.8)
-            Path(pidfile).with_suffix(".exited").touch()
-            sys.exit(0)
-
-        def handle_sigterm(*_):
+        def mark_terminated(*_):
             Path(pidfile).with_suffix(".terminated").touch()
-            if value == "sigterm":
-                finish()
 
-        signal.signal(signal.SIGTERM, handle_sigterm)
+        if value == "sigterm":
+            block_sigterm()
+        else:
+            # Record any unexpected TERM during the EOF phase, even while finishing.
+            signal.signal(signal.SIGTERM, mark_terminated)
         server.run()
-        if value == "eof":
-            finish()
-        while True:
-            signal.pause()
+        if value == "sigterm":
+            wait_for_sigterm()
+            mark_terminated()
+        time.sleep(1.8)
+        Path(pidfile).with_suffix(".exited").touch()
+        sys.exit(0)
         """)
-    mcp_script.write_text("import signal\nimport time\n" + mcp_script.read_text().replace("server.run()", shutdown))
+    source = mcp_script.read_text().replace("server.run()", shutdown)
+    mcp_script.write_text(with_sigterm_wait("import time\n" + source))
     pidfile = tmp_path / "server.pid"
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env={})
     config = validate_config_with_runtime({"mcp_servers": {"echo": _stdio(mcp_script, pidfile, phase)}}, paths)

@@ -92,7 +92,6 @@ class DiesAfterAcknowledgement:
         result: Mapping[str, object] | None = None,
         event_type: str = "m.room.message",
         edits_event_id: str | None = None,
-        permanent_failure_reason: str | None = None,
     ) -> str | None:
         """Record delivery intent."""
         return await self.inner.enqueue_matrix_delivery(
@@ -105,7 +104,6 @@ class DiesAfterAcknowledgement:
             result=result,
             event_type=event_type,
             edits_event_id=edits_event_id,
-            permanent_failure_reason=permanent_failure_reason,
         )
 
     async def enqueue_final_answer(
@@ -120,7 +118,6 @@ class DiesAfterAcknowledgement:
         result: Mapping[str, object] | None = None,
         event_type: str = "m.room.message",
         edits_event_id: str | None = None,
-        permanent_failure_reason: str | None = None,
     ) -> FinalAnswerEnqueue | None:
         """Record a FINAL answer and its handoff."""
         return await self.inner.enqueue_final_answer(
@@ -133,7 +130,6 @@ class DiesAfterAcknowledgement:
             result=result,
             event_type=event_type,
             edits_event_id=edits_event_id,
-            permanent_failure_reason=permanent_failure_reason,
         )
 
     async def turn_membership_is_current(self, *, turn_id: str, room_id: str) -> bool:
@@ -145,27 +141,11 @@ class DiesAfterAcknowledgement:
         *,
         delivery_id: str,
         stage: DeliveryStage,
-        sending_device_id: str | None = None,
     ) -> MatrixDelivery | None:
         """Freeze one delivery before network I/O and return what to send."""
         return await self.inner.claim_matrix_delivery(
             delivery_id=delivery_id,
             stage=stage,
-            sending_device_id=sending_device_id,
-        )
-
-    async def record_matrix_delivery_device(
-        self,
-        *,
-        delivery_id: str,
-        stage: DeliveryStage,
-        device_id: str | None,
-    ) -> None:
-        """Record the device namespace this delivery is about to send under."""
-        await self.inner.record_matrix_delivery_device(
-            delivery_id=delivery_id,
-            stage=stage,
-            device_id=device_id,
         )
 
     async def load_matrix_delivery(self, *, delivery_id: str, stage: DeliveryStage) -> MatrixDelivery | None:

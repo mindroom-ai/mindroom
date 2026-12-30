@@ -4,12 +4,73 @@ Use this page when upgrading an existing deployment across a release that needs 
 Each section names the change, what to do before or after the upgrade, and what does not carry over.
 Always back up configuration and persistent storage before replacing the running version, and never run two backend versions against the same storage at once.
 
+## Requester-only goal waits
+
+On first startup, the new backend adds goal-wait columns and builds a receipt index in the SQLite or PostgreSQL event journal.
+Before upgrading, stop all writers and take a coordinated offline backup of configuration and persistent storage, including the event journal.
+Do not mix backend versions, downgrade in place, or allow automatic rollback, even if no requester-only waits have been used: older backends cannot read goal rows with the added columns.
+To roll back, stop all writers, preserve a separate offline copy of the upgraded state, and restore the coordinated pre-upgrade backup before running the older backend.
+The pre-upgrade backup does not include work done after it was taken.
+
+## Scheduled named-shell commands
+
+After upgrading to [explicit named-worker commands](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers), `run_shell_command` no longer accepts `worker`, `resource_profile`, `sandbox`, `mount_dir`, or `mount_read_only`, even with values such as `{"worker": null}` or `{"sandbox": false}`.
+For an ordinary shell task that included any of those arguments, cancel it and reschedule with `run_shell_command` without the removed arguments, obtaining fresh approval if required.
+For a task that selected a named worker, cancel it and reschedule with `run_worker_command`, then have the requester approve the new task.
+The old approval cannot transfer to either replacement task, even if it allowed any arguments.
+
+## Timed approvals for plugin worker commands
+
+If an existing plugin exposes a function named `run_worker_command`, timed approval grants and offers for that function do not carry across the upgrade, even if they were scoped to an action.
+Choose one-time approval on an otherwise-current pending card, or request fresh approval.
+
+## External call transcription
+
+Mixed Core versions within one deployment are unsupported: the old Core can interpret an external start as a native join.
+Before upgrading, close call transcript ingress over both direct HTTP and Matrix HTTP, stop all writers, and take a coordinated offline backup of configuration and persistent volumes, including `call_transcripts/` with its SQLite companion files.
+Reopen ingress only after all Core processes serving the deployment are on the new version.
+Do not downgrade in place or allow automatic rollback to an older Core against the upgraded transcript database, even with HTTP closed: the older background worker can settle external calls as native calls.
+To roll back, stop all writers and restore the coordinated pre-upgrade backup before starting the older Core.
+
+## Workflow reviewer skips
+
+Once a reviewer skip has been used, keep a skip-capable backend for that storage, even after the run ends.
+Do not downgrade in place or allow automatic rollback to a backend without skip support: ordinary resume can dispatch the same reviewer again, and recovery after interruption can lose a queued amendment.
+If rollback is required, stop all writers and restore the coordinated offline pre-upgrade backup of configuration and persistent storage before starting the older backend.
+Restoring storage does not undo external effects.
+
+## Workflow session forks
+
+New delegation snapshots include a fork policy field even when its value is `null`.
+Older backends cannot read those snapshots, even for ordinary jobs paused for approval, and cannot enforce fork policy pins.
+Do not mix backend versions, downgrade in place, or allow automatic rollback, even if no workflow has used a fork.
+Before upgrading, stop all writers and take a coordinated offline backup of configuration and persistent storage.
+If rollback is required, stop all writers and restore that backup before starting the older backend.
+Restoring storage does not undo external effects.
+
+## Room Files, share queue, and standing sharing rules removal
+
+Before upgrading or recovering data, stop all writers and make offline copies of the full `tracking/room_files/` and `sharing/` directories from the storage root, including the index, blobs, and any SQLite companion files.
+Recover from the copies. Do not restart the old backend against the original data to recover files: startup maintenance can purge expired Trash.
+The upgrade leaves both stores untouched; the new backend no longer serves or cleans them up, and standing rules no longer send anything automatically.
+For offline file recovery, use the copied `index.sqlite3`: join `entries` and `versions` on `room_id` and `entry_id`, and use `versions.sha256` to find the file at `blobs/<first two hex digits>/<full digest>`.
+For drafts, open the copied `sharing.db` with `sqlite3 -readonly` and read `title`, `content_markdown`, `status`, `shared_event_id`, `target_room_id`, and `target_thread_id` from `share_items`, filtering `owner_user_id` by the verified owner's Matrix ID and any aliases configured for that owner.
+Both `sending` and `failed` can mean delivery is unconfirmed: `failed` can indicate an expired deduplication window, not a failed delivery.
+Check the original Matrix room or thread for delivery before resending; never replay an unconfirmed send.
+Remove `room_files` and `sharing` from toolkit lists and delete approval rules specific to their functions.
+In each agent's `listen.tools`, remove both toolkit IDs and any `room_files.<function>` or `sharing.<function>` entries.
+If `listen.tools` becomes empty, remove the whole `listen` block to stop listening in all its configured rooms, or explicitly list another permitted tool the agent already has to keep listening. Omitting just `listen.tools` defaults to `memory` and `react`.
+If `defaults.tools` becomes empty, keep `tools: []` under `defaults`; omitting it restores `scheduler`.
+Remove the `room-files` and `sharing` package extras if used, then run the new release's `mindroom config validate`.
+Per-agent workspace files, Matrix attachments, and message forwarding are unaffected.
+
 ## Automatic startup migrations and upgrade hops
 
 MindRoom migrates storage automatically when it starts. There is no migration command to run and nothing to click.
 When a future release declares a higher supported upgrade floor, it will direct older deployments to the designated bridge release. Start MindRoom once on that bridge release and let startup finish before upgrading further. Follow the same hop when restoring a backup from before the floor.
 
 Startup adopts eligible local attachments, Slack watches, Git checkouts, and Docker worker records without requiring those features to run.
+If you restore `attachments/` from a backup without restoring `tracking/`, restored records are repaired on first load; delete `tracking/attachment_records_checked.json` to check them at the next start instead.
 Legacy knowledge indexes, including verified private knowledge and file-memory indexes, are queued for conversion at startup and can finish in the background.
 Private knowledge bases created before v2026.10.53 lack the primary's owner mirror; MindRoom adopts them on the requester's next verified turn rather than trusting worker-writable storage at startup.
 Per-room overrides from v2026.11.511 or earlier (`tracking/room_*.json`) move to Matrix room state on each room's first turn.
@@ -108,6 +169,13 @@ Upgrading from FalkorDB starts an empty RelateDB store for each scope under `kno
 The stores rebuild from conversations active within `knowledge_graph.ingest.backfill_days`, with repeated extraction charged to each conversation's requester.
 The upgrade leaves the old FalkorDB graph files and ingestion cursors untouched under `knowledge_graph/`.
 See [Knowledge Graph](https://docs.mindroom.chat/knowledge-graph/) for details.
+
+## Upgrading embedded RelateDB from 1.0.1 to 1.5.0
+
+Before upgrading, stop all MindRoom processes using the storage directory and back up `knowledge_graph/relate/` and `knowledge_graph/ingestion/` together.
+RelateDB upgrades the store format on the first writable open, even if no graph data is written.
+To roll back, stop those processes again and replace both directories with their state from the same pre-upgrade backup before restarting the older version.
+Downgrading the package alone will not reopen the upgraded stores, and restoring the backup discards graph changes made since the backup.
 
 ## Upgrading to the `filesystem` toolkit
 

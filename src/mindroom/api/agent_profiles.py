@@ -66,7 +66,7 @@ async def read_profile(request: Request, room: _Room, room_id: str, agent_user_i
     model_name, _source = resolve_inherited_model(config, runtime_paths, workspace.name, room_id)
     registry = config_plugins(config, runtime_paths).tools
     tools: list[_ProfileTool] = []
-    for entry in resolve_agent_tools(config, workspace.name, registry).candidates():
+    for entry in resolve_agent_tools(config, workspace.name, registry).ordinary_candidates(runtime_paths):
         metadata = registry.get(entry.name)
         if metadata is None:  # A preset or a toolkit MindRoom adds without a registry entry.
             continue

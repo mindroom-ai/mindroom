@@ -62,7 +62,7 @@ from mindroom.reply_presentation import Segment
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_lifecycle import ResponseHookService, ResponseLifecycle, ResponseLifecycleDeps
 from mindroom.response_sources import Owned, ResponseSources
-from mindroom.streaming import StreamCompletion
+from mindroom.streaming import StreamCompletion, TerminalStreamAnswer
 from mindroom.turn_record import TurnRecord
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import _hook_plugin as _plugin
@@ -445,6 +445,8 @@ async def _emit_after_response(service: ResponseHookService, *, response_kind: s
         response_text="final reply",
         response_event_id="$reply",
         delivery_kind="sent",
+        interactive_prompt=None,
+        revision_event_id="$reply",
     )
     assert await wait_for_background_tasks(5.0, owner=service.hook_context.runtime)
 
@@ -487,6 +489,8 @@ async def test_after_response_does_not_wait_for_the_reply_mirror(tmp_path: Path)
             response_text="final reply",
             response_event_id="$reply",
             delivery_kind="sent",
+            interactive_prompt=None,
+            revision_event_id="$reply",
         ),
         timeout=1,
     )
@@ -1002,7 +1006,7 @@ async def test_final_only_provider_runs_before_response_then_after_response_once
                     event_id="$thinking",
                     acknowledged_body="Thinking...",
                     acknowledged_visible_state="placeholder_only",
-                    canonical_final_body_candidate="final body",
+                    terminal=TerminalStreamAnswer("final body"),
                 ),
                 identity=ResponseIdentity(
                     response_kind="ai",

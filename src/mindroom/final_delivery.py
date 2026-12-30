@@ -9,9 +9,9 @@ from typing import TYPE_CHECKING, Any, Literal
 from mindroom.ai_run_metadata import reply_cost_usd
 from mindroom.approval.failure import cancelled_failure
 from mindroom.cancellation import cancel_failure_reason
-from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.event_journal.approval_continuations import ApprovalFailure
 from mindroom.reply_lifecycle import ApprovalFailureKind
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -177,6 +177,7 @@ class FinalDeliveryOutcome:
     interactive_metadata: InteractiveMetadata | None = None
     # Best-effort follow-up for a live reply; never part of its Matrix payload or durable delivery.
     login_fallback: FallbackLoginNotice | None = None
+    revision_event_id: str | None = None
 
     def __post_init__(self) -> None:  # noqa: D105
         object.__setattr__(self, "tool_trace", tuple(self.tool_trace or ()))

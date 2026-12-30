@@ -13,7 +13,7 @@ import pytest
 from mindroom.cancellation import request_task_cancel
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.models import ModelConfig, ModelPricing
-from mindroom.constants import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY, TURN_RESTRICTIONS_KEY
+from mindroom.constants import TURN_RESTRICTIONS_KEY
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
 from mindroom.history.run_visibility import replays_in_scope
 from mindroom.hooks.context import ToolAfterCallContext, ToolBeforeCallContext, ToolEnvironmentContext
@@ -28,9 +28,9 @@ from mindroom.hooks.types import (
     TurnOutcome,
 )
 from mindroom.llm.runs import RunRecord, RunStatus
-from mindroom.owner_run_options import OwnerRun, OwnerRunOption, restore_owner_run
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.reply_lifecycle import ReplyState, SpanKind
+from mindroom.run_metadata_keys import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
 from mindroom.script_runs.manager import ScriptRuntimeNotReadyError
 from mindroom.script_runs.reasons import RUNTIME_SHUTDOWN
 from mindroom.tool_jobs.instances import tool_job_instance
@@ -44,6 +44,7 @@ from mindroom.workflow_runs.saved import save_source
 from mindroom.workflow_runs.start import authorize_direct_start
 from mindroom.workflow_runs.store import WorkflowRunStoreError
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
+from tests.goal_helpers import assert_completed
 from tests.providers.golden_support import pipeline_provider
 from tests.response_runner_helpers import _plain_request, _target
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
@@ -184,7 +185,7 @@ async def test_stop_pairs_start_hooks_when_environment_is_waiting(
     collecting = asyncio.Event()
     events: list[ToolBeforeCallContext | ToolAfterCallContext] = []
 
-    @hook(EVENT_TOOL_ENVIRONMENT)
+    @hook(EVENT_TOOL_ENVIRONMENT, timeout_ms=int(SETTLE_TIMEOUT_SECONDS * 1000))
     async def environment(_ctx: ToolEnvironmentContext) -> None:
         collecting.set()
         await asyncio.Future()
@@ -216,7 +217,7 @@ async def test_a_workflow_planner_cannot_replace_the_goal_turn(
     turn, stack = direct
     plans, _ = _planner(turn)
     model = turn.models["default"]
-    model.turns.extend([calls(tool_call("complete_goal", "finish")), answer("Goal done.")])
+    model.turns.extend([calls(tool_call("complete_goal", "finish", status="achieved")), answer("Goal done.")])
     request = replace(_plain_request(_target()), prompt="/goal Check the report", disposition=SourceDisposition.GOAL)
 
     await turn.runner.generate_response(request)
@@ -225,7 +226,7 @@ async def test_a_workflow_planner_cannot_replace_the_goal_turn(
     assert stack.store.list_runs() == []
     assert "complete_goal" in {tool.name for tool in model.requests[0].tools}
     [run] = turn.agent_runs()
-    assert restore_owner_run(run) == OwnerRun(OwnerRunOption.GOAL, request.sources.delivery_id, fulfilled=True)
+    assert_completed(run, request.sources.delivery_id, "Check the report")
     assert any("Goal done." in body for body in turn.homeserver.bodies)
 
 
@@ -364,7 +365,7 @@ async def test_replay_joins_saved_run_before_plugins_and_never_reads_changed_fil
     turn, stack = direct
     ready = asyncio.Event()
 
-    @hook(EVENT_MESSAGE_BEFORE_RESPONSE)
+    @hook(EVENT_MESSAGE_BEFORE_RESPONSE, timeout_ms=int(SETTLE_TIMEOUT_SECONDS * 1000))
     async def before(_ctx: BeforeResponseContext) -> None:
         if not ready.is_set():
             ready.set()

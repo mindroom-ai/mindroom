@@ -52,6 +52,7 @@ class Trial(BaseModel):
     enabled: bool
     days: int
     applicable_plans: list[str]
+    included_ai_budget_usd: int
 
 
 class Discounts(BaseModel):

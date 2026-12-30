@@ -63,8 +63,8 @@ Deployment-wide credentials stay shared whatever the agent's scope, such as a co
 
 Users choose what the gateway exposes on the Connections page, which lists agents in a searchable table with filters for personal, shared, and MCP-enabled agents.
 Agents a user can only manage credentials for have no MCP selection controls.
-Expand an agent to see each tool with a connection, and expand **Other tools** for tools that need no setup.
-Under **MCP gateway**, select **All tools** for an agent or choose tools individually.
+Expand an agent to see tools with a connection, and expand **Other tools** for tools that do not use browser sign-in.
+In **Connections → External apps → Tool access**, open an agent and select **All tools** or choose tools individually.
 
 - Each selection applies to one agent, even when another agent has the same tool.
 - An individual selection covers a whole toolkit or MCP server, not single functions inside it.
@@ -97,7 +97,7 @@ Forward these paths to the MindRoom API:
 | `/mcp/oauth/.well-known/oauth-authorization-server` | Compatibility discovery alias |
 
 Browser consent lives at `/connections/mcp/authorize`, inside the authenticated browser prefix, so keep it out of any other frontend's service-worker navigation fallback.
-A browser that reaches it without a Connections session gets a page asking the person to sign in to Connections, for example by opening Connections from MindRoom Chat, and reload; other refusals are pages too.
+A browser that reaches it without a Connections session gets a page asking the person to sign in to the standalone Connections portal in that browser, for example by choosing **Open in Browser** from Connections in web MindRoom Chat, and then reload; other refusals are pages too.
 Machine endpoints must receive MCP and OAuth responses, not an access proxy's HTML login page.
 Preserve the public `Host` header and the `Authorization`, `Origin`, `Accept`, `Content-Type`, `MCP-Protocol-Version`, `Mcp-Method`, and `Mcp-Name` headers.
 Forward the exact `/mcp` path without adding a trailing slash.

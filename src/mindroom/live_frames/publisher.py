@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import time
-from bisect import bisect_left
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
@@ -88,9 +87,9 @@ class LivePublisher:
                 seq=self.seq,
                 delta=live_delta(self.last_sent, shown),
             )
-        if frame is None or not self._fits(frame):
+        if frame is None or not frame_fits(self.client, self.room_id, frame, event_type=LIVE_EVENT_TYPE):
             bare = self.bare
-            snapshot, fitted, snapshot_fits = self._fitted_snapshot(reply_event_id, docs)
+            snapshot, fitted, snapshot_fits = self._fitted_snapshot(reply_event_id, docs, require_fit=frame is not None)
             if frame is None or snapshot_fits:
                 snapshot_due, frame, shown = True, snapshot, fitted
             else:
@@ -112,10 +111,13 @@ class LivePublisher:
             self.running = False
         return outcome
 
-    def _fits(self, frame: dict[str, object]) -> bool:
-        return frame_fits(self.client, self.room_id, frame, event_type=LIVE_EVENT_TYPE)
-
-    def _fitted_snapshot(self, reply_event_id: str, docs: LiveDocs) -> tuple[dict[str, object], LiveDocs, bool]:
+    def _fitted_snapshot(
+        self,
+        reply_event_id: str,
+        docs: LiveDocs,
+        *,
+        require_fit: bool,
+    ) -> tuple[dict[str, object], LiveDocs, bool]:
         """Return a snapshot frame within the size limit, without the previews of the fewest more oldest tool entries.
 
         When even no previews do not fit, as when the Markdown alone is too big, the transport refuses the frame and
@@ -135,26 +137,23 @@ class LivePublisher:
         count = len(docs.tools)
         self.bare = min(self.bare, count)
         frame, shown = built(self.bare)
-        if "_fits" not in self.__dict__ and type(self)._fits is _DEFAULT_FITS:
-            plaintext_size, encrypted = frame_plaintext_size(
-                self.client,
-                self.room_id,
-                frame,
-                event_type=LIVE_EVENT_TYPE,
-            )
-            bare = self.bare
-            while bare < count and not plaintext_size_fits(plaintext_size, encrypted=encrypted):
-                plaintext_size -= self._tool_fit.bare_savings(bare)
-                bare += 1
-            if bare != self.bare:
-                self.bare = bare
-                frame, shown = built(self.bare)
-            return frame, shown, plaintext_size_fits(plaintext_size, encrypted=encrypted)
-        if self._fits(frame):
+        if not require_fit and self.bare == count:
+            # This snapshot is mandatory; the transport enforces the limit.
             return frame, shown, True
-        fitting = bisect_left(range(count + 1), True, lo=self.bare + 1, key=lambda bare: self._fits(built(bare)[0]))
-        self.bare = min(fitting, count)
-        return *built(self.bare), fitting <= count
+        plaintext_size, encrypted = frame_plaintext_size(
+            self.client,
+            self.room_id,
+            frame,
+            event_type=LIVE_EVENT_TYPE,
+        )
+        bare = self.bare
+        while bare < count and not plaintext_size_fits(plaintext_size, encrypted=encrypted):
+            plaintext_size -= self._tool_fit.bare_savings(bare)
+            bare += 1
+        if bare != self.bare:
+            self.bare = bare
+            frame, shown = built(self.bare)
+        return frame, shown, plaintext_size_fits(plaintext_size, encrypted=encrypted)
 
     async def run(
         self,
@@ -187,6 +186,3 @@ class LivePublisher:
                 # A send that fails at once, as through a proxy while the homeserver restarts, is not repeated every
                 # tick; the next frame is a snapshot.
                 await asyncio.sleep(RETRY_BACKOFF_SECONDS)
-
-
-_DEFAULT_FITS = LivePublisher._fits

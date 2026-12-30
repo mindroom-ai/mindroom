@@ -23,7 +23,7 @@ import pytest
 from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
-from mindroom import constants
+from mindroom import run_metadata_keys
 from mindroom.history.replay import current_summary_text
 from mindroom.history.storage import (
     _remove_redacted_event_from_history,
@@ -187,8 +187,8 @@ class _Runner:
             content=f"answer {run_id}",
             messages=[Message(role="user", content=f"question {run_id}")],
             metadata={
-                constants.MATRIX_EVENT_ID_METADATA_KEY: _event(run_id),
-                constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: [_event(run_id)],
+                run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: _event(run_id),
+                run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: [_event(run_id)],
             },
         )
 

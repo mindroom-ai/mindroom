@@ -53,7 +53,7 @@ __all__ = [
 logger = get_logger(__name__)
 
 # The (major, minor) plugin API version `mindroom.plugin_api` exports; docs/plugins.md says when to bump it.
-PLUGIN_API_VERSION = (1, 62)
+PLUGIN_API_VERSION = (1, 76)
 _PLUGIN_API_PATTERN = re.compile(r"([0-9]+)\.([0-9]+)")
 PLUGIN_MANIFEST = "mindroom.plugin.json"
 # One DNS label, as a plugin origin's host takes its plugin's name and a label the plugin picks.
@@ -98,6 +98,8 @@ class _PluginManifest:
     tools_module: str | None
     hooks_module: str | None
     oauth_module: str | None
+    memory_module: str | None
+    model_module: str | None
     routes_module: str | None
     lifecycle_module: str | None
     origin_module: str | None
@@ -117,6 +119,8 @@ class PluginBase:
     tools_module_path: Path | None
     hooks_module_path: Path | None
     oauth_module_path: Path | None
+    memory_module_path: Path | None
+    model_module_path: Path | None
     routes_module_path: Path | None
     lifecycle_module_path: Path | None
     origin_module_path: Path | None
@@ -197,13 +201,17 @@ def _warn_once(message: str, *, path: Path) -> None:
 def collect_plugin_bases(
     plugin_entries: list[PluginEntryConfig],
     runtime_paths: RuntimePaths,
-) -> tuple[list[tuple[PluginBase, PluginEntryConfig]], list[SkippedPlugin]]:
-    """Resolve the enabled plugin roots and manifests of one config, skipping and logging the entries that fail.
+    *,
+    retained_names: Mapping[Path, str] | None = None,
+) -> tuple[list[tuple[PluginBase, PluginEntryConfig]], list[SkippedPlugin], list[Path]]:
+    """Resolve one config's enabled plugins into fresh bases, skipped entries, and retained roots.
 
-    The skipped entries are the ones whose tool names cannot even be inspected. Two manifests with one name raise.
+    Retained roots use their published names without reading their manifests. Duplicate names raise before imports.
     """
     plugin_bases: list[tuple[PluginBase, PluginEntryConfig]] = []
     skipped: list[SkippedPlugin] = []
+    retained_roots: list[Path] = []
+    manifest_paths_by_name: dict[str, list[Path]] = {}
     for plugin_entry in plugin_entries:
         if not plugin_entry.enabled:
             continue
@@ -213,6 +221,10 @@ def collect_plugin_bases(
             root, package = _locate_plugin(plugin_entry.path, runtime_paths)
             # Before its manifest loads, so a plugin whose manifest fails still adds no built-in tools.
             record_plugin_root(root)
+            if retained_names is not None and (name := retained_names.get(root)) is not None:
+                retained_roots.append(root)
+                manifest_paths_by_name.setdefault(name, []).append(root / PLUGIN_MANIFEST)
+                continue
             plugin_base = replace(load_plugin_base(root), package=package)
         except Exception as exc:
             log_failed_plugin_entry(plugin_entry, root, exc)
@@ -220,8 +232,9 @@ def collect_plugin_bases(
             continue
 
         plugin_bases.append((plugin_base, plugin_entry))
-    _reject_duplicate_plugin_manifest_names(plugin_bases)
-    return plugin_bases, skipped
+        manifest_paths_by_name.setdefault(plugin_base.name, []).append(plugin_base.manifest_path)
+    _reject_duplicate_plugin_manifest_names(manifest_paths_by_name)
+    return plugin_bases, skipped, retained_roots
 
 
 def log_failed_plugin_entry(plugin_entry: PluginEntryConfig, root: Path | None, exc: BaseException) -> None:
@@ -254,14 +267,8 @@ def log_skipped_plugin_entry(
     logger.warning("Failed to load plugin, skipping", **log_kwargs)
 
 
-def _reject_duplicate_plugin_manifest_names(
-    plugin_bases: list[tuple[PluginBase, PluginEntryConfig]],
-) -> None:
-    """Fail plugin loading when configured manifests reuse the same plugin name."""
-    manifest_paths_by_name: dict[str, list[Path]] = {}
-    for plugin_base, _ in plugin_bases:
-        manifest_paths_by_name.setdefault(plugin_base.name, []).append(plugin_base.manifest_path)
-
+def _reject_duplicate_plugin_manifest_names(manifest_paths_by_name: Mapping[str, list[Path]]) -> None:
+    """Fail plugin loading when configured plugins reuse the same name."""
     duplicates = {name: paths for name, paths in manifest_paths_by_name.items() if len(paths) > 1}
     if not duplicates:
         return
@@ -390,6 +397,7 @@ def load_plugin_base(root: Path) -> PluginBase:
     tools_module_path = _resolve_module_path(root, manifest.tools_module, kind="tools")
     hooks_module_path = _resolve_module_path(root, manifest.hooks_module, kind="hooks")
     oauth_module_path = _resolve_module_path(root, manifest.oauth_module, kind="oauth")
+    memory_module_path = _resolve_module_path(root, manifest.memory_module, kind="memory")
     routes_module_path = _resolve_module_path(root, manifest.routes_module, kind="routes")
     lifecycle_module_path = _resolve_module_path(root, manifest.lifecycle_module, kind="lifecycle")
     origin_module_path = _resolve_module_path(root, manifest.origin_module, kind="origin")
@@ -403,6 +411,8 @@ def load_plugin_base(root: Path) -> PluginBase:
         tools_module_path=tools_module_path,
         hooks_module_path=hooks_module_path,
         oauth_module_path=oauth_module_path,
+        memory_module_path=memory_module_path,
+        model_module_path=(root / manifest.model_module).resolve() if manifest.model_module else None,
         routes_module_path=routes_module_path,
         lifecycle_module_path=lifecycle_module_path,
         origin_module_path=origin_module_path,
@@ -448,6 +458,7 @@ def _parse_manifest(path: Path) -> _PluginManifest:
     tools_module = _manifest_module(data, "tools_module", path)
     hooks_module = _manifest_module(data, "hooks_module", path)
     oauth_module = _manifest_module(data, "oauth_module", path)
+    memory_module = _manifest_module(data, "memory_module", path)
     routes_module = _manifest_module(data, "routes_module", path)
     lifecycle_module = _manifest_module(data, "lifecycle_module", path)
     origin_module = _manifest_module(data, "origin_module", path)
@@ -486,6 +497,8 @@ def _parse_manifest(path: Path) -> _PluginManifest:
         tools_module=tools_module,
         hooks_module=hooks_module,
         oauth_module=oauth_module,
+        memory_module=memory_module,
+        model_module=_manifest_module(data, "model_module", path),
         routes_module=routes_module,
         lifecycle_module=lifecycle_module,
         origin_module=origin_module,

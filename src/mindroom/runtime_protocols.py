@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from mindroom.orchestration.thread_auto_reopen_runtime import ThreadAutoReopenCoordinator
     from mindroom.orchestration.thread_snooze_runtime import ThreadSnoozeRuntimeCoordinator
     from mindroom.reactive_triggers.service import ReactiveTriggerService
+    from mindroom.reminders.runtime import ReminderRuntimeService
     from mindroom.response_admission import ResponseAdmissionGate
     from mindroom.scheduling.runtime import ScheduledTaskRuntime
     from mindroom.skill_learning.runner import SkillReviewRunner
@@ -62,6 +63,8 @@ class OrchestratorRuntime(SupportsRunningState, Protocol):
     def config(self) -> Config: ...  # noqa: D102
 
     def effective_policy_config(self) -> Config: ...  # noqa: D102
+
+    def applied_config(self) -> Config: ...  # noqa: D102
 
     @property
     def runtime_paths(self) -> RuntimePaths: ...  # noqa: D102
@@ -98,6 +101,9 @@ class OrchestratorRuntime(SupportsRunningState, Protocol):
 
     @property
     def reactive_triggers(self) -> ReactiveTriggerService: ...  # noqa: D102
+
+    @property
+    def reminders(self) -> ReminderRuntimeService: ...  # noqa: D102
 
     @property
     def script_runtime(self) -> ScriptRuntimeLifecycle: ...  # noqa: D102
@@ -137,7 +143,7 @@ class OrchestratorRuntime(SupportsRunningState, Protocol):
         ...
 
     def http_room_steward(self, room_id: str) -> AgentBot | None:
-        """Return the room's Matrix HTTP discovery peer."""
+        """Return the room's primary Matrix HTTP discovery peer."""
         ...
 
     def room_poster(self, room_id: str, sender: tuple[str | None, str] | None = None) -> AgentBot | None:

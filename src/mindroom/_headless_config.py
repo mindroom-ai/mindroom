@@ -21,16 +21,18 @@ from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.constants import resolve_runtime_paths
 from mindroom.hooks.decorators import get_hook_metadata
 from mindroom.logging_config import use_library_logging
-from mindroom.matrix.state import matrix_state_for_runtime
+from mindroom.matrix.state import has_real_matrix_accounts
 from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.placement import tool_placement
+from mindroom.tool_system.plugin_imports import PluginValidationError
 from mindroom.tool_system.plugins import (
     HeadlessPluginOwnershipError,
     load_headless_plugins,
     mask_runtime_unavailable_tools,
     raise_if_required_plugin_skipped,
+    validate_memory_plugins,
     with_toolkit_grants,
 )
 from mindroom.tool_system.registry import ToolMetadataValidationError
@@ -133,7 +135,13 @@ def _agent_problems(
     placement = tool_placement(runtime_paths, tools)
     allow_shell = config.defaults.allow_shell_without_worker
     problems = []
-    for name in sorted(reachable_agents(config, agent)):
+    # The closure can include absent delegatees when personal agents are unexpanded.
+    for name in sorted(reachable_agents(config, agent) & config.agents.keys()):
+        problems.extend(
+            f"agent {name!r}: delegates to unknown agent {target!r}"
+            for target in config.agents[name].delegate_to
+            if target not in config.agents
+        )
         if agent_knowledge_base_ids(config, name):
             problems.append(f"agent {name!r}: knowledge bases need a running MindRoom to index them")
         if memory_backend(config, name) == "file" and memory_search(config, name).mode == "semantic":
@@ -201,10 +209,7 @@ def _problems(
         problems.append("administrators is empty; add the requester to it")
     elif requester_id not in config.administrators:
         problems.append(f"requester {requester_id!r} is not in administrators")
-    if any(
-        account.password or account.access_token
-        for account in matrix_state_for_runtime(runtime_paths).accounts.values()
-    ):
+    if has_real_matrix_accounts(runtime_paths):
         problems.append(
             f"storage {runtime_paths.storage_root} holds a MindRoom instance's Matrix accounts; "
             "give headless runs a storage of their own",
@@ -328,11 +333,15 @@ def load_and_check_plugins(
 ) -> ConfigPlugins:
     try:
         plugins = load_headless_plugins(config, paths)
+        # An additive generation can contain providers outside this invocation's configured roots.
+        validate_memory_plugins(config, plugins.memory_factories())
         if local.toolkits or local.hooks:
             plugins = replace(plugins, local_toolkits=local.toolkits, local_hooks=local.hooks)
         tools = plugins.tools
     except (HeadlessPluginOwnershipError, ToolMetadataValidationError) as exc:
         raise HeadlessConfigError([str(exc)]) from exc
+    except PluginValidationError as exc:
+        raise HeadlessConfigError([f"Plugin validation failed: {exc}"]) from exc
     if problems := _agent_problems(config, paths, identity.agent_name, tools=tools):
         raise HeadlessConfigError(problems)
     _check_mode(config, paths, identity, tools, minimal=minimal, workflow=workflow)
@@ -401,6 +410,7 @@ def validated_config(
         dict(config),
         runtime_paths,
         tolerate_plugin_load_errors=True,
+        read_personal_agent_roster=False,
         tool_registry_overlay=overlay if any(local.toolkits.values()) else None,
     )
     local = scoped_extensions(validated)

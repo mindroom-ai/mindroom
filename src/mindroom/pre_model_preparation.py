@@ -97,12 +97,13 @@ async def _drain_unreturned_agent_build(
 
 async def build_agent_off_loop(build_agent: _AgentBuilder, *, agent_name: str) -> _BuiltAgent:
     """Build one agent off-loop, letting a cancelled build finish before the cancellation propagates."""
-    build_call, build_future = _start_agent_build(build_agent)
-    try:
-        return await asyncio.shield(build_future)
-    except asyncio.CancelledError:
-        await _drain_unreturned_agent_build(build_future, build_call, agent_name=agent_name)
-        raise
+    with response_shutdown_phase(ResponseShutdownPhase.AGENT_PREPARATION):
+        build_call, build_future = _start_agent_build(build_agent)
+        try:
+            return await asyncio.shield(build_future)
+        except asyncio.CancelledError:
+            await _drain_unreturned_agent_build(build_future, build_call, agent_name=agent_name)
+            raise
 
 
 async def prepare_prompt_branches(

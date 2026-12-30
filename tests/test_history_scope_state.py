@@ -9,11 +9,6 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom.constants import (
-    MATRIX_EVENT_ID_METADATA_KEY,
-    MATRIX_SEEN_EVENT_IDS_METADATA_KEY,
-    MINDROOM_HISTORY_METADATA_KEY,
-)
 from mindroom.history.interrupted_replay import (
     build_interrupted_replay_snapshot,
     is_interrupted_replay_run,
@@ -36,6 +31,11 @@ from mindroom.history.types import (
     with_pending_idle_compaction,
 )
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
+from mindroom.run_metadata_keys import (
+    MATRIX_EVENT_ID_METADATA_KEY,
+    MATRIX_SEEN_EVENT_IDS_METADATA_KEY,
+    MINDROOM_HISTORY_METADATA_KEY,
+)
 from mindroom.session_storage.agent_storage import create_agent_state_storage, create_state_storage
 from mindroom.session_storage.types import ConversationSession
 from tests.history_helpers import (

@@ -12,16 +12,16 @@ from mindroom.ai_policy import (
     check_tags_allowed,
     entity_ai_policy_scope,
     intersect_allowlists,
-    is_model_allowed,
 )
 from mindroom.config import judgment_resolution as judgments
 from mindroom.config.agent import AgentConfig
 from mindroom.config.ai_policy import AI_PURPOSES
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.knowledge import KnowledgeRerankerConfig
-from mindroom.config.models import fallback_references
-from mindroom.config.resolution import memory_backend, memory_search, team_memory_backend
+from mindroom.config.personal_agents import AI_ZONE, apply_user_overrides
+from mindroom.config.resolution import memory_backend, memory_search, team_uses_mem0
 from mindroom.embeddings.embedder_health import semantic_embedder_configured
+from mindroom.history.policy import static_compaction_fallbacks
 from mindroom.matrix_identifiers import authored_rooms_match
 from mindroom.providers.key_checks import authored_gemini_upload_endpoint, authored_model_endpoint
 from mindroom.reactive_triggers.store import active_triage_judgments
@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     from pathlib import Path
     from typing import Any
 
-    from mindroom.config.ai_policy import AIPurpose
+    from mindroom.config.ai_policy import AIPurpose, AITagAllowlist
     from mindroom.config.judgment import JudgmentConfig
     from mindroom.config.main import Config
     from mindroom.config.models import CompactionConfig
@@ -55,7 +55,7 @@ class _Site(NamedTuple):
     name: str
     purpose: AIPurpose
     target: str | _Target | None
-    fallback_model: str | None = None
+    fallbacks: tuple[str, ...] | None = None
     fallback_of: str | None = None
     owner: str | tuple[str, ...] | None = None
 
@@ -86,16 +86,12 @@ def _rows(config: Config, use: _Site) -> Iterator[dict[str, Any] | _Warning]:
     if target is None or (isinstance(target, str) and target not in config.models):
         return
 
-    refs = [(use.name, target)]
+    refs = [target]
     if isinstance(target, str):
-        refs.extend((use.name, ref) for ref in fallback_references(config.models, target))
-    if (backup := use.fallback_model) is not None and backup in config.models:
-        site = f"{use.name.removesuffix('.model')}.fallback_model"
-        refs.append((site, backup))
-        if is_model_allowed(config.ai_policy, config.models, backup, purpose=use.purpose):
-            refs.extend((site, ref) for ref in fallback_references(config.models, backup))
+        refs.extend(use.fallbacks if use.fallbacks is not None else config.fallback_references(target))
     primary_blocked = False
-    for i, (site, ref) in enumerate(refs):
+    site = use.name
+    for i, ref in enumerate(refs):
         if isinstance(ref, str):
             model = config.models[ref]
             dest, provider, tags = f"models.{ref}", model.provider, model.tags
@@ -123,7 +119,7 @@ def _rows(config: Config, use: _Site) -> Iterator[dict[str, Any] | _Warning]:
             "tags": tags,
             "verdict": verdict,
             "hint": error.hint if error else None,
-            "fallback_of": use.fallback_of or (use.name if i else None),
+            "fallback_of": use.fallback_of or (site if i else None),
         }
 
 
@@ -138,10 +134,18 @@ def _judgment(site: str, judge: JudgmentConfig | None, *, owner: str | None = No
     return _Site(site, "judgment", target, owner=owner)
 
 
-def _compaction(site: str, settings: CompactionConfig, model: str, *, owner: str | None = None) -> _Site:
+def _compaction(
+    config: Config,
+    site: str,
+    settings: CompactionConfig,
+    model: str,
+    *,
+    owner: str | None = None,
+) -> _Site:
     # Manual compaction still uses these destinations when automatic compaction is disabled.
-    ref = settings.model or (model if settings.fallback_model else None)
-    return _Site(f"{site}.compaction.model", "chat", ref, settings.fallback_model, owner=owner)
+    primary = settings.model
+    fallbacks = static_compaction_fallbacks(config, settings, primary, model) if primary is not None else ()
+    return _Site(f"{site}.compaction.model", "chat", primary, fallbacks=fallbacks, owner=owner)
 
 
 def _agent_site(name: str) -> str:
@@ -275,24 +279,25 @@ def _subagent_model_sites(
         yield _Site(f"{site}.default_subagent_model", "chat", agent.default_subagent_model, owner=name)
     if not agent.allowed_subagent_models:
         return
+    # Another agent's subagent runs under that agent's zone, not the caller's.
     caller_zone = intersect_allowlists(agent.allow_ai_tags)
-    narrowing = []
+    other_zones = []
     for target in dict.fromkeys(agent.delegate_to):
         if target == self_target or (target_agent := config.agents.get(target)) is None:
             continue
-        if intersect_allowlists(caller_zone, target_agent.allow_ai_tags) == caller_zone:
+        if intersect_allowlists(target_agent.allow_ai_tags) == caller_zone:
             uses_caller_zone = True
         else:
-            narrowing.append(target)
+            other_zones.append(target)
     for model_name in agent.allowed_subagent_models:
         if uses_caller_zone:
             yield _Site(f"{site}.allowed_subagent_models.{model_name}", "chat", model_name, owner=name)
-        for target in narrowing:
+        for target in other_zones:
             yield _Site(
                 f"{site}.delegate_to.{target}.allowed_subagent_models.{model_name}",
                 "chat",
                 model_name,
-                owner=(name, target),
+                owner=target,
             )
 
 
@@ -307,7 +312,7 @@ def _agent_sites(config: Config) -> Iterator[_Site | _Warning | tuple[str, str]]
         cheap = cold_cache[1] if cold_cache else None
         yield _Site(site, "chat", agent.model, owner=name)
         yield from _subagent_model_sites(config, agent, site, name, workflow="workflow" in resolved.tools.tool_names)
-        yield _compaction(site, resolved.history_settings.compaction_config, agent.model, owner=name)
+        yield _compaction(config, site, resolved.history_settings.compaction_config, agent.model, owner=name)
         zoned = _has_zone(config, name)
         if zoned:
             yield from _entity_room_sites(config, site, name, agent.rooms)
@@ -355,6 +360,7 @@ def _team_sites(config: Config) -> Iterator[_Site]:
     for name, team in config.teams.items():
         yield _Site(f"teams.{name}", "chat", team.model, owner=name)
         yield _compaction(
+            config,
             f"teams.{name}",
             config.resolve_scope(name).history_settings.compaction_config,
             team.model,
@@ -400,7 +406,7 @@ def _active_sites(
     ad_hoc_teams: bool,
 ) -> Iterator[_Site | _Warning | tuple[str, str]]:
     if ad_hoc_teams and (defaults := config.defaults.compaction) is not None:
-        yield _compaction("defaults", defaults, "default")
+        yield _compaction(config, "defaults", defaults, "default")
     yield from _agent_sites(config)
     yield from _team_sites(config)
     yield from _room_sites(config)
@@ -451,8 +457,8 @@ def _scoped_mem0_sites(config: Config, embedder: _Target, mem0_llm: _Target) -> 
             site = _agent_site(name)
             yield _Site(f"{site}.memory.embedder", "embedding", embedder, owner=name)
             yield _Site(f"{site}.memory.llm", "memory", mem0_llm, owner=name)
-    for name, team in config.teams.items():
-        if team_memory_backend(config, team.agents) == "mem0" and _has_zone(config, name):
+    for name in config.teams:
+        if team_uses_mem0(config, name) and _has_zone(config, name):
             yield _Site(f"teams.{name}.memory.embedder", "embedding", embedder, owner=name)
             yield _Site(f"teams.{name}.memory.llm", "memory", mem0_llm, owner=name)
 
@@ -464,10 +470,9 @@ def _memory_sites(config: Config) -> Iterator[_Site]:
     backends = {memory_backend(config, name) for name in config.agents}
     if memory.auto_flush.enabled and "file" in backends:
         yield _Site("memory.auto_flush.extractor.model", "memory", memory.auto_flush.extractor.model)
-    backends.update(team_memory_backend(config, team.agents) for team in config.teams.values())
-    uses_mem0 = "mem0" in (backends or {memory.backend})
+    uses_mem0 = "mem0" in (backends or {memory.backend}) or any(team_uses_mem0(config, name) for name in config.teams)
     graph = bool(config.knowledge_graph_agents())
-    if semantic_embedder_configured(config):
+    if config.recall.enabled or semantic_embedder_configured(config):
         yield _Site("memory.embedder", "embedding", embedder)
     if uses_mem0:
         yield _Site("memory.llm", "memory", mem0_llm)
@@ -517,13 +522,15 @@ def _voice_sites(config: Config) -> Iterator[_Site]:
         if profile.backend == "realtime":
             continue
         field, ref = ("model", profile.model) if profile.backend == "cascaded" else ("agent_model", profile.agent_model)
-        owners = (
-            (f"personal_agents.{agent}.agent", *(f"personal_agents.{agent}.users[{user}]" for user in template.users))
-            if (template := config.personal_agents.get(agent)) is not None
-            else (agent if agent in config.agents else None,)
+        template = config.personal_agents.get(agent)
+        primary_owner = f"personal_agents.{agent}.agent" if template else (agent if agent in config.agents else None)
+        user_owners = (
+            f"personal_agents.{agent}.users[{user}]"
+            for user in (template.users if template else ())
+            if (instance := config.personal_agent_name(agent, user)) is None or calls.agents.get(instance, name) == name
         )
         site = f"calls.profiles.{name}.{field}"
-        for owner in owners:
+        for owner in (primary_owner, *user_owners):
             yield _Site(f"{_agent_site(owner)}.{site}" if owner is not None else site, "chat", ref, owner=owner)
 
 
@@ -558,7 +565,7 @@ def _with_templates(config: Config) -> Config:
         agents[f"{site}.agent"] = template.agent
         base = template.agent.model_dump(exclude_unset=True)
         for user, overrides in template.users.items():
-            agents[f"{site}.users[{user}]"] = AgentConfig.model_validate(base | overrides)
+            agents[f"{site}.users[{user}]"] = AgentConfig.model_validate(apply_user_overrides(base, overrides))
     return config.model_copy(update={"agents": agents})
 
 
@@ -569,10 +576,18 @@ def _tag_findings(configured: set[str], referenced: set[str], *, active: bool) -
         yield "warning", f"Destination tags not referenced by ai_policy: {', '.join(sorted(unused))}"
 
 
+def _user_zones(config: Config) -> Iterator[AITagAllowlist | None]:
+    """Yield allow_ai_tags of every users override, including tags narrowing drops from the agent."""
+    for template in config.personal_agents.values():
+        for overrides in template.users.values():
+            yield AI_ZONE.validate_python(overrides.get("allow_ai_tags"))
+
+
 def has_ai_policy(config: Config) -> bool:
     """Return whether this config opts into instance or agent AI policy."""
     agents = (*config.agents.values(), *(template.agent for template in config.personal_agents.values()))
-    return config.ai_policy is not None or any(agent.allow_ai_tags not in (None, "any") for agent in agents)
+    zones = (*(agent.allow_ai_tags for agent in agents), *_user_zones(config))
+    return config.ai_policy is not None or any(zone not in (None, "any") for zone in zones)
 
 
 def audit_ai_policy(
@@ -590,9 +605,8 @@ def audit_ai_policy(
     accepted = {p: "any" if (tags := allowed_tags(policy, p)) is None else sorted(tags) for p in AI_PURPOSES}
     allowlists = (policy.default, *policy.purposes.values()) if policy else ()
     referenced = {tag for tags in allowlists if tags != "any" for tag in tags}
-    referenced.update(
-        tag for agent in config.agents.values() if isinstance(tags := agent.allow_ai_tags, list) for tag in tags
-    )
+    zones = (*(agent.allow_ai_tags for agent in config.agents.values()), *_user_zones(config))
+    referenced.update(tag for tags in zones if isinstance(tags, list) for tag in tags)
     configured = _configured_tags(config)
     by_tag = {
         tag: [p for p in accepted if accepted[p] == "any" or tag in accepted[p]]

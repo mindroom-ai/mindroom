@@ -13,32 +13,19 @@ from unittest.mock import AsyncMock
 import pytest
 
 from mindroom import reply_lifecycle as rl
-from mindroom.ai_run_metadata import merge_usage, prior_usage_by_run, with_prior_usage
 from mindroom.approval import manager as approval_manager
 from mindroom.cancellation import request_task_cancel
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
-from mindroom.config.models import ModelConfig, ModelPricing
-from mindroom.constants import (
-    AI_RUN_METADATA_KEY,
-    CONTINUED_RUNS_METADATA_KEY,
-    JOB_ACKNOWLEDGED_BY_KEY,
-    LEGACY_COST_ID,
-    MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
-    PRIOR_USAGE_BY_RUN_METADATA_KEY,
-    PRIOR_USAGE_RUN_METADATA_KEY,
-    SUBAGENT_COST_RUN_METADATA_KEY,
-    SUBAGENT_RECEIPTS_RUN_METADATA_KEY,
-)
+from mindroom.config.models import ModelConfig, ModelPricing, ModelPricingTier
 from mindroom.delegation import hooks as delegation_hooks
 from mindroom.delegation.background import _job_acknowledgers, delegation_child
 from mindroom.delegation.cost import (
     SubagentCost,
-    merge_by_key,
+    descendant_receipts,
     receipts_metadata,
     receive_subagent_cost,
-    received_subagent_cost_usd,
     receiving_subagent_cost,
     stored_receipts,
     subagent_cost_metadata,
@@ -62,6 +49,16 @@ from mindroom.reply_presentation import Presentation, encode_presentation
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import ResponseSources
 from mindroom.response_turn import build_matrix_run_metadata
+from mindroom.run_metadata_keys import (
+    AI_RUN_METADATA_KEY,
+    CONTINUED_RUNS_METADATA_KEY,
+    LEGACY_COST_ID,
+    MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
+    PRIOR_USAGE_BY_RUN_METADATA_KEY,
+    PRIOR_USAGE_RUN_METADATA_KEY,
+    SUBAGENT_COST_RUN_METADATA_KEY,
+    SUBAGENT_RECEIPTS_RUN_METADATA_KEY,
+)
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.schema import quote_identifier
 from mindroom.tool_jobs.conversation_key import ConversationKey
@@ -69,6 +66,8 @@ from mindroom.tool_jobs.follow_ups import follow_up_event
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, register_background_runtime
 from mindroom.tool_system.tool_hooks import dispatch_external_tool_hooks
+from mindroom.usage.turn import merge_by_key, merge_usage, prior_usage_by_run, with_prior_usage
+from mindroom.workflow_constants import JOB_ACKNOWLEDGED_BY_KEY
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import make_test_agent_bot, unique_room_send_responses
 from tests.delegation_helpers import CostProbeTools, replay_run_metadata
@@ -99,11 +98,12 @@ from tests.tool_job_helpers import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Coroutine, Iterator
+    from collections.abc import Awaitable, Callable, Coroutine, Iterator, Mapping
     from pathlib import Path
 
     from mindroom.bot import AgentBot
     from mindroom.hooks.context import BeforeResponseContext, TurnLifecycleContext
+    from mindroom.llm.provider import ModelProvider
     from mindroom.response_runner import ResponseRunner
     from mindroom.run_telemetry import RunTelemetry
     from mindroom.tool_jobs.runtime import ToolJobRuntime
@@ -1145,7 +1145,7 @@ def test_every_view_of_a_turn_s_receipts_merges_to_the_same_total() -> None:
     cost = SubagentCost(stored_receipts(second))
     with receiving_subagent_cost(cost):
         receive_subagent_cost("d3", 0.2)
-        assert received_subagent_cost_usd() == pytest.approx(0.9)
+        assert descendant_receipts(live=True).usd == pytest.approx(0.9)
         assert subagent_cost_metadata(first)[SUBAGENT_RECEIPTS_RUN_METADATA_KEY] == {"d1": 0.4, "d2": 0.3, "d3": 0.2}
     assert receipts_metadata(stored_receipts(first), stored_receipts(second)) == second
     # An older view of one id holds less, never more, whether views are merged or one is added to a turn's holder.
@@ -1166,11 +1166,12 @@ def test_two_records_of_one_attempt_merge_to_the_one_that_counted_more() -> None
     assert list(prior_usage_by_run(stored)) == ["run"]
 
 
-async def _run_subagent_job_with_restarts(
+async def _run_subagent_job_with_restarts(  # noqa: PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    worker_turns: list[Any],
+    worker_turns: list[Any] | None = None,
+    worker_providers: Callable[[AgentBot], Mapping[str, ModelProvider]] | None = None,
     restarts: int,
     expected_status: str,
     start_source: str,
@@ -1179,6 +1180,7 @@ async def _run_subagent_job_with_restarts(
     while_stopped: Callable[[AgentBot], None] | None = None,
     while_stalled: Callable[[AgentBot, ToolJobRuntime], Awaitable[None]] | None = None,
     max_cost_usd: float | None = None,
+    follow_up: bool = False,
 ) -> tuple[AgentBot, Any, dict[str, Any]]:
     """Run one background subagent job through ``restarts`` restarts, wait for ``expected_status``, and collect it.
 
@@ -1203,18 +1205,59 @@ async def _run_subagent_job_with_restarts(
         register_background_runtime(bot.runtime_paths, rt)
         return rt
 
+    workers = (
+        worker_providers(bot)
+        if worker_providers is not None
+        else {
+            "worker_model": ScriptedModel(
+                worker_turns or [],
+                identity=model_identity(bot.config.models["worker_model"]),
+            ),
+        }
+    )
+
+    async def reply(source: str, providers: Mapping[str, ModelProvider]) -> ResponseRequest:
+        install_model_providers(monkeypatch, providers)
+        await _admit_user_message(bot, source_event_id=source)
+        request = _user_request(source_event_id=source)
+        with patch_response_runner_module(
+            should_use_streaming=AsyncMock(return_value=True),
+            typing_indicator=_noop_typing,
+        ):
+            await runner.generate_response(request)
+        return request
+
+    async def seed_child(runtime: ToolJobRuntime) -> BackgroundJob:
+        (worker,) = workers.values()
+        assert isinstance(worker, ScriptedModel)
+        worker.turns.insert(0, answer("Initial answer.", metrics=_REQ_USAGE))
+        seed = _scripted_model(
+            bot,
+            [calls(tool_call("run_subagent", "seed", agent_name="worker", task="Start")), answer("Ready.")],
+        )
+        await reply("$seed-subagent", {"default": seed, **workers})
+        (job,) = runtime.retained_jobs()
+        assert job.status == "completed"
+        assert delegation_child(job).cost_usd == pytest.approx(1.2)
+        return job
+
     runtime = await start_runtime()
     try:
-        worker_model = ScriptedModel(worker_turns, identity=model_identity(bot.config.models["worker_model"]))
+        initial = await seed_child(runtime) if follow_up else None
+        if initial is None:
+            function = "run_subagent"
+            arguments = {"agent_name": "worker", "task": "Investigate"}
+        else:
+            function = "continue_subagent"
+            arguments = {"subagent_id": delegation_child(initial).subagent_id, "message": "Investigate further"}
         leader_model_1 = _scripted_model(
             bot,
             [
                 calls(
                     tool_call(
-                        "run_subagent",
+                        function,
                         "deleg-1",
-                        agent_name="worker",
-                        task="Investigate",
+                        **arguments,
                         background_after=0,
                         max_cost_usd=max_cost_usd,
                     ),
@@ -1223,14 +1266,7 @@ async def _run_subagent_job_with_restarts(
                 answer("Started worker.", metrics=_REQ_USAGE),
             ],
         )
-        install_model_providers(monkeypatch, {"default": leader_model_1, "worker_model": worker_model})
-        await _admit_user_message(bot, source_event_id=start_source)
-        request_1 = _user_request(source_event_id=start_source)
-        with patch_response_runner_module(
-            should_use_streaming=AsyncMock(return_value=True),
-            typing_indicator=_noop_typing,
-        ):
-            await runner.generate_response(request_1)
+        request_1 = await reply(start_source, {"default": leader_model_1, **workers})
         for _ in range(restarts):
             await asyncio.wait_for(CostProbeTools.stalled.wait(), 10)
             CostProbeTools.stalled = asyncio.Event()
@@ -1258,7 +1294,8 @@ async def _run_subagent_job_with_restarts(
             resolved_thread_id="$thread",
             session_id=request_1.response_envelope.target.session_id,
         )
-        [job_info] = await runtime.list_jobs(owner=leader_owner, depth=0)
+        jobs = await runtime.list_jobs(owner=leader_owner, depth=0)
+        [job_info] = [job for job in jobs if initial is None or job.job_id != initial.job_id]
         await wait_for_status(runtime, job_info.job_id, expected_status)
         settled_job = await lookup(runtime, job_info.job_id, owner=leader_owner, depth=0)
         collect_turns = [
@@ -1270,13 +1307,7 @@ async def _run_subagent_job_with_restarts(
             name: ScriptedModel(list(collect_turns), identity=model_identity(model))
             for name, model in bot.config.models.items()
         }
-        install_model_providers(monkeypatch, collectors)
-        await _admit_user_message(bot, source_event_id=collect_source)
-        with patch_response_runner_module(
-            should_use_streaming=AsyncMock(return_value=True),
-            typing_indicator=_noop_typing,
-        ):
-            await runner.generate_response(_user_request(source_event_id=collect_source))
+        await reply(collect_source, collectors)
         _, ai_run = _final_ai_run_metadata(bot)
         return bot, settled_job, ai_run
     finally:
@@ -1473,11 +1504,13 @@ async def test_restart_continued_reply_passes_undated_started_at_to_budgets_to_a
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("cap", "status"), [(3.0, "completed"), (1.2, "interrupted")])
+@pytest.mark.parametrize("follow_up", [False, True], ids=["fresh", "follow-up"])
 async def test_restart_preserves_the_remaining_explicit_child_cap(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     cap: float,
     status: str,
+    follow_up: bool,
 ) -> None:
     """Automatic continuation debits the initial spend once and won't restart an exhausted child."""
     turns = [calls(tool_call("stall", "first"), metrics=_REQ_USAGE)]
@@ -1494,11 +1527,12 @@ async def test_restart_preserves_the_remaining_explicit_child_cap(
         start_source="$start-cost-capped-subagent",
         collect_source="$collect-cost-capped-subagent",
         max_cost_usd=cap,
+        follow_up=follow_up,
     )
     child = delegation_child(ended)
     if status == "interrupted":
         assert len(turns) == 1
-        assert child.previous_delegation_id is None
+        assert (child.previous_delegation_id is not None) is follow_up
     else:
         assert child.max_cost_usd == pytest.approx(0.6)
 
@@ -1562,6 +1596,46 @@ async def test_subagent_job_refused_at_continuation_cap_still_reports_known_cost
     )
     assert delegation_child(stopped).cost_usd == pytest.approx(6.8)
     assert ai_run["cost"] == {"usd": "2.4", "subagents_usd": "6.8"}
+
+
+@pytest.mark.asyncio
+async def test_restarted_switched_subagent_carries_exact_tier_spend_to_parent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A switched background child keeps the predecessor's $1.20 tier charge in its restart receipt."""
+
+    def start_worker(bot: AgentBot) -> Mapping[str, ModelProvider]:
+        original = bot.config.models["worker_model"]
+        original.pricing = ModelPricing(
+            input=1,
+            output=0,
+            tiers=[ModelPricingTier(above_input_tokens=100_000, input=10, output=0)],
+        )
+        switched = ModelConfig(provider="openai", id="priced-alternate", pricing=ModelPricing(input=5, output=0))
+        bot.config.models["switched"] = switched
+        switch = tool_call("thread_model", "sw", action="switch", model_name="switched", when="after-toolcall")
+        first = ScriptedModel([calls(switch, metrics=usage(120_000, 0))], identity=model_identity(original))
+        next_turns = [calls(tool_call("stall", "wait"), metrics=usage(50_000, 0)), answer("Done", usage(20_000, 0))]
+        continued = ScriptedModel(next_turns, identity=model_identity(switched))
+        return {"worker_model": pipeline_provider(first), "switched": pipeline_provider(continued)}
+
+    _, done, ai_run = await _run_subagent_job_with_restarts(
+        tmp_path,
+        monkeypatch,
+        worker_tools=("thread_model",),
+        worker_providers=start_worker,
+        restarts=1,
+        expected_status="completed",
+        start_source="$start-tiered-child",
+        collect_source="$collect-tiered-child",
+        max_cost_usd=2,
+    )
+    child = delegation_child(done)
+    assert done.adapter["continuation_receipts"] == {child.previous_delegation_id: pytest.approx(1.45)}
+    assert child.cost_usd == pytest.approx(1.55)
+    assert ai_run["cost"]["subagents_usd"] == "1.55"
+    assert "cost_unknown" not in ai_run
 
 
 @pytest.mark.asyncio
@@ -1901,7 +1975,7 @@ def test_a_sum_an_earlier_release_advanced_past_its_map_resumes_with_the_differe
 
     assert stored_receipts(row) == {"d1": 1.0, LEGACY_COST_ID: 2.0}
     with receiving_subagent_cost(SubagentCost(stored_receipts(row))):
-        assert received_subagent_cost_usd() == 3.0
+        assert descendant_receipts(live=True).usd == 3.0
         assert subagent_cost_metadata(row) == receipts_metadata({"d1": 1.0, LEGACY_COST_ID: 2.0})
     assert stored_receipts(_recovered(bot, _attempt("run-a", tokens=1, **row))) == {"d1": 1.0}
 

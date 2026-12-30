@@ -27,6 +27,7 @@ import pytest
 from mindroom.history.request_messages import build_resume_request
 from mindroom.history.summary_message import is_scope_summary
 from mindroom.history.types import HistoryScope, ScopeSummary
+from mindroom.llm import messages as llm_messages
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.session_storage.agent_storage import create_agent_state_storage, create_state_storage
@@ -69,9 +70,9 @@ def _upgraded_run(tmp_path: Path, row: dict[str, Any]) -> RunRecord | TeamRunRec
     return run
 
 
-def _without_ids(messages: list[Message]) -> list[Message]:
-    """Return ``messages`` without their ids, which a rendered summary message draws anew for every request."""
-    return [replace(message, id="") for message in messages]
+def _without_summary_id_and_timestamp(messages: list[Message]) -> list[Message]:
+    """Ignore the ID and timestamp generated anew for each rendered scope summary."""
+    return [replace(message, id="", created_at=0) if is_scope_summary(message) else message for message in messages]
 
 
 def _dump(store: ConversationStore) -> list[str]:
@@ -185,7 +186,11 @@ def _paused_with_system(content: str) -> dict[str, Any]:
 
 
 @pytest.mark.parametrize("name", sorted(_SYSTEM_MESSAGES))
-def test_agno_s_summary_block_leaves_the_system_message_a_paused_run_stored(name: str, tmp_path: Path) -> None:
+def test_agno_s_summary_block_leaves_the_system_message_a_paused_run_stored(
+    name: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The system message reads as Agno rendered it without the summary, so the resume adds the scope's summary once.
 
     The resumed request is the one a run paused with that system message by a current release resumes with.
@@ -196,12 +201,14 @@ def test_agno_s_summary_block_leaves_the_system_message_a_paused_run_stored(name
     summary = ScopeSummary(text="The checker found 42.", updated_at=datetime(2026, 10, 1, tzinfo=UTC))
     history = [Message(role="user", content="earlier question"), Message(role="assistant", content="earlier answer")]
 
+    # Render the two requests on opposite sides of a clock tick.
+    monkeypatch.setattr(llm_messages, "time", lambda: 1.0)
     resumed = build_resume_request(paused=upgraded.messages, summary=summary, history=history)
+    monkeypatch.setattr(llm_messages, "time", lambda: 2.0)
+    current_request = build_resume_request(paused=current.messages, summary=summary, history=history)
 
     assert upgraded.messages[0].content == rendered["without_summary"]
-    assert _without_ids(resumed) == _without_ids(
-        build_resume_request(paused=current.messages, summary=summary, history=history),
-    )
+    assert _without_summary_id_and_timestamp(resumed) == _without_summary_id_and_timestamp(current_request)
     assert sum(is_scope_summary(message) for message in resumed) == 1
 
 

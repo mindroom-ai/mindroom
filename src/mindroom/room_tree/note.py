@@ -12,11 +12,11 @@ import asyncio
 from functools import partial
 from typing import TYPE_CHECKING, Literal
 
-from mindroom.constants import MATRIX_MESSAGE_TARGET_ENRICHMENT_KEY
 from mindroom.custom_tools.attachment_helpers import room_access_allowed
 from mindroom.hooks.types import EnrichmentItem
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_room_admin import names_canonical_parent
+from mindroom.run_metadata_keys import MATRIX_MESSAGE_TARGET_ENRICHMENT_KEY
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Coroutine, Mapping, Sequence

@@ -91,6 +91,8 @@ def _result[T](
     started: float,
     failure: JudgmentFailure | None,
     response: JudgmentResponse[T] | None = None,
+    *,
+    retryable: bool = False,
 ) -> JudgmentResult[T]:
     usage = response.usage if response is not None else None
     return JudgmentResult(
@@ -102,6 +104,7 @@ def _result[T](
         input_tokens=None if usage is None else usage.input_tokens,
         output_tokens=None if usage is None else usage.output_tokens,
         state_bytes=request.state_bytes,
+        retryable=retryable,
     )
 
 
@@ -130,26 +133,27 @@ async def run_judgment[T](
         return _result(request, started, "network_disabled")
     lease = capacity._acquire_nowait(owner)
     if lease is None:
-        return _result(request, started, "capacity_exhausted")
+        return _result(request, started, "capacity_exhausted", retryable=True)
     response: JudgmentResponse[T] | None = None
     failure: JudgmentFailure | None = None
+    retryable = False
     token = _CURRENT_LEASE.set(lease)
     try:
         async with asyncio.timeout(timeout_seconds):
             response = await evaluate(request)
         # Synchronous decoding can overrun a deadline without yielding.
         if perf_counter() - started > timeout_seconds:
-            response, failure = None, "timeout"
+            response, failure, retryable = None, "timeout", True
     except TimeoutError:
-        failure = "timeout"
+        failure, retryable = "timeout", True
     except AIPolicyError:
         failure = "policy_blocked"
     except JudgmentError as error:
-        failure = error.failure
+        failure, retryable = error.failure, error.retryable
     except Exception:
         # SDK errors can include request bodies and credentials. Only expose a category.
         failure = "provider_error"
     finally:
         _CURRENT_LEASE.reset(token)
         lease.release()
-    return _result(request, started, failure, response)
+    return _result(request, started, failure, response, retryable=retryable)

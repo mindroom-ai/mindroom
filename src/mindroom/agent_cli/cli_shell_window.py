@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 from mindroom.agent_cli.context import PYTHON_CLI_NOTE
 from mindroom.agent_cli.lifetime import current_cli_lifetime
 from mindroom.agent_cli.shell_access import minimal_shell_problems
-from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
+from mindroom.agent_cli.shell_contract import SHELL_FUNCTION, is_shell_command
 from mindroom.nested_callability import inline_nested_callable
 from mindroom.tool_system.agent_tool_calls import cli_dispatch_active
 from mindroom.tool_system.tool_function import CONFIRMATION_GATES
@@ -54,24 +54,38 @@ def standard_cli_eligible(
 
 
 def wrap_native_shell_window(toolkits: Sequence[AdaptedToolkit]) -> tuple[AdaptedToolkit, ...] | None:
-    """Return ``toolkits`` with the native `run_shell_command` running inside its own CLI window; None without one.
+    """Give each native shell command a CLI window, or return None if ordinary shell is unavailable.
 
-    ``toolkits`` are a run's, which offer each function name once; only the shell tool's own command is windowed,
+    The run offers each function name only once. Only commands from the shell toolkit get windows,
     whether the agent lists `shell` or a preset brings it in.
     """
-    for index, toolkit in enumerate(toolkits):
-        if not toolkit.model_visible:
-            continue
-        for position, function in enumerate(toolkit.functions):
-            if function.name != SHELL_FUNCTION:
-                continue
-            # An approved command resumes in a later run without this response's CLI, like a minimal subagent's.
-            if function.registered_toolkit != "shell" or function.gate in CONFIRMATION_GATES:
-                return None
-            functions = list(toolkit.functions)
-            functions[position] = replace(function, entrypoint=_windowed(function.entrypoint))
-            return (*toolkits[:index], replace(toolkit, functions=tuple(functions)), *toolkits[index + 1 :])
-    return None
+    ordinary = next(
+        (
+            function
+            for toolkit in toolkits
+            if toolkit.model_visible
+            for function in toolkit.functions
+            if function.name == SHELL_FUNCTION
+        ),
+        None,
+    )
+    if ordinary is None or ordinary.registered_toolkit != "shell" or ordinary.gate in CONFIRMATION_GATES:
+        return None
+    return tuple(
+        replace(
+            toolkit,
+            functions=tuple(
+                replace(function, entrypoint=_windowed(function.entrypoint))
+                if function.gate not in CONFIRMATION_GATES
+                and is_shell_command(function.registered_toolkit, function.name)
+                else function
+                for function in toolkit.functions
+            ),
+        )
+        if any(function.registered_toolkit == "shell" for function in toolkit.functions)
+        else toolkit
+        for toolkit in toolkits
+    )
 
 
 def _windowed(original: Callable[..., Any]) -> Callable[..., Any]:

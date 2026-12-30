@@ -65,6 +65,7 @@ class ScopeSessionContext:
     session_id: str
     storage_factory: Callable[[], ConversationStore]
     session_exists: bool = True
+    execution_identity: ToolExecutionIdentity | None = None
 
     def first_session(self) -> ConversationSession:
         """Return a new session of this scope under ``session_id``, as the scope's first run starts it."""
@@ -108,11 +109,21 @@ def load_scope_session_from_storage(
     scope: HistoryScope,
     session_id: str,
     storage_factory: Callable[[], ConversationStore],
+    *,
+    execution_identity: ToolExecutionIdentity | None = None,
 ) -> ScopeSessionContext:
     """Open one scope's conversation store and load its session context."""
     storage = storage_factory()
     session = storage.load_session(session_id)
-    return ScopeSessionContext(scope, storage, session, session_id, storage_factory, session_exists=session is not None)
+    return ScopeSessionContext(
+        scope,
+        storage,
+        session,
+        session_id,
+        storage_factory,
+        session_exists=session is not None,
+        execution_identity=execution_identity,
+    )
 
 
 def load_scope_session(
@@ -130,7 +141,7 @@ def load_scope_session(
         runtime_paths=runtime_paths,
         execution_identity=execution_identity,
     )
-    return load_scope_session_from_storage(scope, session_id, storage_factory)
+    return load_scope_session_from_storage(scope, session_id, storage_factory, execution_identity=execution_identity)
 
 
 async def load_scrubbed_scope_session(

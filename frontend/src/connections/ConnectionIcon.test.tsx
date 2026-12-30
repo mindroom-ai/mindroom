@@ -8,7 +8,12 @@ afterEach(cleanup);
 describe("configured icons", () => {
   it.each([
     ["Book", "book"],
+    ["AlarmClockCheck", "alarm-clock-check"],
+    ["alarm-clock-check", "alarm-clock-check"],
     ["AlarmCheck", "alarm-clock-check"],
+    ["LucideAlarmCheck", "alarm-clock-check"],
+    ["AlarmCheckIcon", "alarm-clock-check"],
+    ["LucideAlarmCheckIcon", "alarm-clock-check"],
   ])(
     "uses the explicit Lucide icon %s outside the generated registry",
     async (iconName, className) => {
@@ -23,7 +28,16 @@ describe("configured icons", () => {
     },
   );
 
-  it.each(["__proto__", "constructor", "toString", "icons"])(
+  it.each([
+    "__proto__",
+    "constructor",
+    "toString",
+    "icons",
+    "createLucideIcon",
+    "default",
+    "Icon",
+    "LucideProvider",
+  ])(
     "safely falls back for the non-icon name %s on both pages",
     async (iconName) => {
       let connection!: ReturnType<typeof render>;

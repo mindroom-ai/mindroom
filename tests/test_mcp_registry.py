@@ -15,6 +15,7 @@ from mindroom.mcp.config import validate_mcp_agent_overrides
 from mindroom.mcp.errors import MCPTimeoutError
 from mindroom.mcp.manager import MCPServerManager
 from mindroom.mcp.registry import (
+    cached_mcp_function_names,
     mcp_tool_entries,
     mcp_tool_name,
     with_catalog_function_names,
@@ -392,6 +393,11 @@ def test_registry_built_toolkit_does_not_trust_remote_instructions(tmp_path: Pat
     assert "demo_list_projects" in toolkit.functions
     assert toolkit.instructions is None
     assert with_catalog_function_names(registry.entries)["mcp_demo"].description == "Tools provided by this MCP server"
+
+    metadata = registry.entries["mcp_demo"]
+    assert cached_mcp_function_names(metadata) == ("demo_list_projects",)
+    manager._states["demo"].catalog = None
+    assert cached_mcp_function_names(metadata) is None
 
 
 def test_non_oauth_mcp_toolkit_builds_for_private_per_user_worker_target(tmp_path: Path) -> None:

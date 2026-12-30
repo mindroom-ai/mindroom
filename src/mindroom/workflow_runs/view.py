@@ -11,7 +11,7 @@ import hashlib
 import json
 import time
 from collections import Counter
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -22,8 +22,6 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
 from mindroom.redaction import redact_sensitive_text
 from mindroom.script_runs.faults import capture
-from mindroom.script_runs.models import TERMINAL_SCRIPT_RUN_STATES
-from mindroom.script_runs.store import ScriptRunNotFoundError
 from mindroom.workflow_runs.answers import notice, notice_fits, send_notice
 from mindroom.workflow_runs.graph import (
     AGENT_KINDS,
@@ -38,7 +36,6 @@ from mindroom.workflow_runs.graph import (
 from mindroom.workflow_runs.interactions import retry_question_cards
 from mindroom.workflow_runs.limits import run_usage
 from mindroom.workflow_runs.models import (
-    SERVED_RUN_STATES,
     TERMINAL_RUN_STATES,
     UNSETTLED_NODE_STATES,
     WorkflowRunState,
@@ -149,6 +146,7 @@ class RunViews:
     # ended, and for the card of an ended one that could not be sent, each time after twice as long.
     _due: dict[str, float] = field(default_factory=dict)
     _unsent: dict[str, int] = field(default_factory=dict)
+    _question_recovery_due: dict[str, float] = field(default_factory=dict)
     _wake: asyncio.Event = field(default_factory=asyncio.Event)
     _task: asyncio.Task[None] | None = None
     _loop: asyncio.AbstractEventLoop | None = None
@@ -178,27 +176,29 @@ class RunViews:
         self._wake.set()
 
     async def _serve(self) -> None:
-        while True:
-            with suppress(TimeoutError):
-                next_due = min(self._due.values(), default=None)
-                async with asyncio.timeout(None if next_due is None else max(0.0, next_due - time.monotonic())):
-                    await self._wake.wait()
-            await asyncio.sleep(_SETTLE_SECONDS)
-            self._wake.clear()
-            now = time.monotonic()
-            due = self._dirty | {run_id for run_id, at in self._due.items() if at <= now}
-            self._dirty = set()
-            for run_id in due:
-                try:
-                    await self.show(run_id)
-                except Exception:
-                    # A view is best effort: a bug in building or sending one never reaches the run.
-                    logger.exception("workflow_view_failed", run_id=run_id)
+        async with asyncio.TaskGroup() as recoveries:
+            while True:
+                with suppress(TimeoutError):
+                    next_due = min(self._due.values(), default=None)
+                    async with asyncio.timeout(None if next_due is None else max(0.0, next_due - time.monotonic())):
+                        await self._wake.wait()
+                await asyncio.sleep(_SETTLE_SECONDS)
+                self._wake.clear()
+                now = time.monotonic()
+                due = self._dirty | {run_id for run_id, at in self._due.items() if at <= now}
+                self._dirty = set()
+                for run_id in due:
+                    try:
+                        await self.show(run_id, recoveries=recoveries)
+                    except Exception:
+                        # A view is best effort: a bug in building or sending one never reaches the run.
+                        logger.exception("workflow_view_failed", run_id=run_id)
 
-    async def show(self, run_id: str) -> None:
+    async def show(self, run_id: str, *, recoveries: asyncio.TaskGroup | None = None) -> None:
         """Build the view of a run from what is saved, queue it as the run's next frame, and post or edit its card.
 
         A run inside a run is shown in the run around it, and a run that never got an attempt nowhere.
+        The view loop supplies a task group so history lookups cannot delay views of other runs.
         """
         built = await asyncio.to_thread(self._build, run_id)
         if built is None:
@@ -223,7 +223,11 @@ class RunViews:
             # Else the run may not act now, or nobody can post for it: its next view tries again.
             self._publish_frame(run, account, meta, graph)
             shown = await self._card(run, meta, graph, client)
-            await retry_question_cards(self.engine, run_id)
+            recover = time.monotonic() >= self._question_recovery_due.get(run_id, 0.0)
+            async with nullcontext(recoveries) if recoveries is not None else asyncio.TaskGroup() as tasks:
+                queried = await retry_question_cards(self.engine, run_id, recover=recover, recoveries=tasks)
+            if queried:
+                self._question_recovery_due[run_id] = time.monotonic() + _REFRESH_SECONDS
         else:
             self._stop_frame(run_id)
         if run.state not in TERMINAL_RUN_STATES:
@@ -265,7 +269,7 @@ class RunViews:
 
     def _forget(self, run_id: str) -> None:
         """Keep nothing of a run whose card says how it ended, or that is gone."""
-        for kept in (self._due, self._unsent, self._cards, self._streams):
+        for kept in (self._due, self._unsent, self._cards, self._streams, self._question_recovery_due):
             kept.pop(run_id, None)
 
     def _mark_large(self, run: WorkflowRun, text: str) -> None:
@@ -314,21 +318,7 @@ class RunViews:
             omitted_messages=omitted_messages,
             previews=store.node_previews(run_id),
         )
-        return run, nodes, usage, graph, run.status_text is not None and self._attempt_is_live(run)
-
-    def _attempt_is_live(self, run: WorkflowRun) -> bool:
-        """An attempt must still belong to this engine and not have stopped before recovery."""
-        script_run_id = run.script_run_id
-        if (
-            run.state not in SERVED_RUN_STATES
-            or script_run_id is None
-            or self.engine.launched.get(script_run_id) != run.epoch
-        ):
-            return False
-        with suppress(ScriptRunNotFoundError):
-            attempt = self.engine.scripts.store.get_run(script_run_id)
-            return attempt.state not in TERMINAL_SCRIPT_RUN_STATES
-        return False
+        return run, nodes, usage, graph, run.status_text is not None and self.engine.attempt_is_live(run)
 
     async def _card(self, run: WorkflowRun, meta: dict[str, Any], graph: Graph, client: nio.AsyncClient) -> bool:
         """Post the run's card, once, or edit it; return whether the card now says what there is to say.

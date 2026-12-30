@@ -315,17 +315,16 @@ async def test_control_timeout_reports_unknown_outcome(monkeypatch: pytest.Monke
 
 
 @pytest.mark.asyncio
-async def test_browser_control_timeout_requests_browser_observation(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Browser timeouts direct the agent to fresh tab state rather than desktop accessibility state."""
+async def test_browser_control_timeout_keeps_receipt_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Browser timeouts keep receipt identity for the tool to make an exact recovery hint."""
     client = FakeClient()
     router = DesktopResponseRouter(client)
     monkeypatch.setattr("mindroom.desktop.client.send_encrypted_to_device", AsyncMock())
 
-    with pytest.raises(
-        DesktopRequestError,
-        match=r"browser_read\(action='tabs' or 'snapshot', target='desktop'\)",
-    ):
+    with pytest.raises(DesktopRequestError, match="do not repeat") as exc_info:
         await router.request(TARGET, _command(action="browser_control"), timeout_seconds=0.001)
+
+    assert exc_info.value.request_id == "request-1"
 
 
 @pytest.mark.asyncio
@@ -376,7 +375,7 @@ async def test_shell_start_timeout_never_advises_running_the_command_again(monke
 
     message = str(exc_info.value)
     assert "do not run the command again" in message
-    assert "request_status with request_id='request-1'" in message
+    assert exc_info.value.request_id == "request-1"
     assert exc_info.value.action_outcome == "unknown"
 
 
@@ -392,7 +391,7 @@ async def test_handle_check_timeout_recovers_through_request_status(monkeypatch:
 
     message = str(exc_info.value)
     assert "do not call check_shell again" in message
-    assert "only if request_status reports not_found" in message
+    assert "unless its recorded outcome shows it was not found" in message
 
 
 @pytest.mark.asyncio

@@ -19,15 +19,6 @@ from mindroom import reply_lifecycle as rl
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.matrix import MindRoomUserConfig
-from mindroom.constants import (
-    DURABLE_DELIVERY_ID_KEY,
-    INLINE_MEDIA_CONTENT_KEY,
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_PENDING,
-    STREAM_STATUS_STREAMING,
-    STREAM_VISIBLE_BODY_KEY,
-)
 from mindroom.custom_tools.matrix_conversation_operations import _message_payload
 from mindroom.custom_tools.matrix_user_reads import _message_lines
 from mindroom.delivery_gateway import SendTextRequest, _reply_row_wire_content
@@ -70,9 +61,18 @@ from mindroom.matrix.message_content import (
 from mindroom.matrix.provenance import FrozenContent
 from mindroom.matrix.room_history_reads import (
     find_outbox_delivery_event_id_via_room_messages,
-    missing_outbox_delivery_copy_indices_via_room_messages,
 )
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
+from mindroom.matrix_content_keys import (
+    DURABLE_DELIVERY_ID_KEY,
+    INLINE_MEDIA_CONTENT_KEY,
+    REPLY_ID_CONTENT_KEY,
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_PENDING,
+    STREAM_STATUS_STREAMING,
+    STREAM_VISIBLE_BODY_KEY,
+)
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn import MidTurnGate, MidTurnOutcome, QueuedMessage
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
@@ -160,7 +160,7 @@ def _readers(message: ResolvedVisibleMessage) -> list[object]:
         _context_body_from_visible_message(message, response_sender_id=None),
         message_judgment_text(message),
         body_without_tool_markers(message.body, message.content),
-        json.dumps({key: _message_payload(message)[key] for key in ("body", "content")}, sort_keys=True),
+        json.dumps(_message_payload(message, trusted_sender_ids=frozenset()), sort_keys=True),
     ]
 
 
@@ -570,8 +570,13 @@ async def test_a_stream_that_opens_with_a_call_creates_its_reply_as_it_was_built
     row = await outbox.load_matrix_delivery(delivery_id="$cause", stage=DeliveryStage.INITIAL)
     assert row is not None
     assert row.acknowledged_event_id == "$reply"
+    expected = {
+        **built,
+        DURABLE_DELIVERY_ID_KEY: row.payload[DURABLE_DELIVERY_ID_KEY],
+        REPLY_ID_CONTENT_KEY: handle.reply_id,
+    }
     (wire,) = _sent_events(room_send)
-    assert wire == row.payload == {**built, DURABLE_DELIVERY_ID_KEY: row.payload[DURABLE_DELIVERY_ID_KEY]}
+    assert wire == row.payload == expected
 
 
 @pytest.mark.asyncio
@@ -947,7 +952,6 @@ async def test_every_way_into_the_backend_reads_an_agents_reply_as_it_was_built(
     views = ingestion_timeline_views(
         room_id=_ROOM,
         source=_event(wire),
-        self_sender="@mindroom_other:localhost",
         provenance=nio.TimelineEventProvenance.LIVE,
     )
     assert views is not None
@@ -991,7 +995,6 @@ async def test_no_way_into_the_backend_puts_markers_in_a_message_that_is_no_agen
     views = ingestion_timeline_views(
         room_id=_ROOM,
         source=event,
-        self_sender=_AGENT,
         provenance=nio.TimelineEventProvenance.LIVE,
         sender_is_managed=lambda _sender: True,
     )
@@ -1020,7 +1023,10 @@ async def test_a_read_puts_markers_back_for_just_the_accounts_a_send_takes_them_
     An agent with a username of its own sends its reply as it was built, so positions in its trace are its own writing.
     """
     paths = test_runtime_paths(tmp_path)
-    agents = {"general": AgentConfig(display_name="General"), "helper": AgentConfig(display_name="Helper")}
+    agents = {
+        "general": AgentConfig(display_name="General"),
+        "helper": AgentConfig(display_name="Helper", matrix_username="helper"),
+    }
     config = bind_runtime_paths(Config(agents=agents, mindroom_user=MindRoomUserConfig()), paths)
     persist_entity_accounts(config, paths, usernames={"helper": "helper"})
     registry = entity_identity_registry(config, paths)
@@ -1034,20 +1040,19 @@ async def test_a_read_puts_markers_back_for_just_the_accounts_a_send_takes_them_
     wire_edit = tool_markers_out_of_text(edit)
     assert wire_edit["m.new_content"] == wire
 
-    async def sends_without_markers(sender: str) -> bool:
+    async def send(sender: str) -> dict[str, Any]:
         client = _client()
         client.user_id = sender
         await send_message_result(client, _ROOM, sent, provenance=SYSTEM_OUTPUT)
-        return _on_the_wire(client) == wire
+        return _on_the_wire(client)
 
-    async def read(sender: str) -> list[object]:
-        event, its_edit = _event(wire, sender=sender), _event(wire_edit, "$edit", sender)
+    async def read(sender: str, reply: dict[str, Any], replacement: dict[str, Any]) -> list[object]:
+        event, its_edit = _event(reply, sender=sender), _event(replacement, "$edit", sender)
         edited = {**_event({"msgtype": "m.text", "body": "Before."}, sender=sender)}
         edited["unsigned"] = {"m.relations": {"m.replace": {"latest_event": its_edit}}}
         views = ingestion_timeline_views(
             room_id=_ROOM,
             source=event,
-            self_sender="@mindroom_other:localhost",
             provenance=nio.TimelineEventProvenance.LIVE,
             sender_is_managed=registry.is_managed_user_id,
         )
@@ -1066,11 +1071,12 @@ async def test_a_read_puts_markers_back_for_just_the_accounts_a_send_takes_them_
 
     built = [sent, sent, sent, sent, "After.", "After.", _message_lines([_event(sent), _event(edit, "$edit")])]
     for sender in (agent, _INTERNAL_USER, _ELSEWHERE, _FORMER):
-        assert await sends_without_markers(sender)
-        assert await read(sender) == [*built[:6], [line.replace(_AGENT, sender) for line in built[6]]]
+        assert await send(sender) == wire
+        assert await read(sender, wire, wire_edit) == [*built[:6], [line.replace(_AGENT, sender) for line in built[6]]]
     for sender in (own_name, _PERSON):
-        assert not await sends_without_markers(sender)
-        assert all(content == wire for content in (await read(sender))[:4])
+        assert await send(sender) == sent
+        assert (await read(sender, sent, edit))[:4] == built[:4]
+        assert (await read(sender, wire, wire_edit))[:4] == [wire] * 4
 
 
 @pytest.mark.asyncio
@@ -1085,7 +1091,6 @@ async def test_a_reply_of_calls_alone_by_an_agent_this_runtime_does_not_run_leav
     """
     config, paths = runtime.config, runtime.runtime_paths
     registry = entity_identity_registry(config, paths)
-    agent = registry.current_ids["general"].full_id
     case = _case("a reply of calls alone")
     built, held = _sent(case), _wire(case)
     streaming_held = _wire(_case("a streaming reply of calls alone"))
@@ -1098,14 +1103,23 @@ async def test_a_reply_of_calls_alone_by_an_agent_this_runtime_does_not_run_leav
         views = ingestion_timeline_views(
             room_id=_ROOM,
             source={**_event({**content, **thread}, event_id, sender), "origin_server_ts": ts},
-            self_sender=agent,
             provenance=nio.TimelineEventProvenance.LIVE,
             sender_is_managed=registry.is_managed_user_id,
         )
         assert views is not None
         projected = views[1]
         assert projected is not None
-        return VisibleMessage(event_id, _ROOM, "$root", sender, ts, event_id, ts, projected.content)
+        return VisibleMessage(
+            event_id,
+            _ROOM,
+            "$root",
+            sender,
+            ts,
+            event_id,
+            ts,
+            projected.content,
+            event_type=projected.event_type,
+        )
 
     async def judged(reply: dict[str, Any]) -> tuple[MidTurnOutcome, int]:
         """Return what a message queued in the turn after ``reply`` comes to, and how often the judge was asked."""
@@ -1163,7 +1177,6 @@ async def test_a_reply_stored_as_matrix_holds_it_is_read_with_its_markers_in_its
         views = ingestion_timeline_views(
             room_id=_ROOM,
             source={**_event(content, event_id, sender), "origin_server_ts": ts},
-            self_sender="@mindroom_other:localhost",
             provenance=nio.TimelineEventProvenance.LIVE,
         )
         assert views is not None
@@ -1237,7 +1250,7 @@ async def test_only_an_account_mindroom_chat_takes_for_an_agent_sends_its_reply_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("edit", [False, True])
-async def test_recovery_finds_in_the_room_the_reply_an_earlier_device_sent(edit: bool) -> None:
+async def test_recovery_finds_in_the_room_the_reply_an_earlier_membership_sent(edit: bool) -> None:
     """Recovery looks in the room for the exact content of an outbox row, which Matrix got without its markers."""
     sent = _sent(_case(_BETWEEN))
     frozen = build_edit_event_content(event_id="$reply", new_content=sent, new_text=sent["body"]) if edit else sent
@@ -1256,16 +1269,8 @@ async def test_recovery_finds_in_the_room_the_reply_an_earlier_device_sent(edit:
         delivery_content=frozen,
         delivery_event_type="m.room.message",
     )
-    missing = await missing_outbox_delivery_copy_indices_via_room_messages(
-        client,
-        _ROOM,
-        delivery_sender=_AGENT,
-        delivery_contents=[frozen, frozen],
-        delivery_event_type="m.room.message",
-    )
 
     assert found == "$sent"
-    assert missing == [1]
 
 
 @pytest.mark.parametrize("place", [True, 1.0, -1, 9, None, "1"])

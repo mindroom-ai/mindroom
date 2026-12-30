@@ -14,6 +14,8 @@ def test_call_transcripts_are_off_by_default() -> None:
     transcripts = Config().calls.transcripts
 
     assert transcripts == CallTranscriptsConfig(enabled=False, notes_model=None, languages=[])
+    assert not transcripts.ogg_opus_uploads
+    assert not transcripts.participant_name_hints
 
 
 def test_call_transcripts_accept_a_configured_notes_model_and_language_hints() -> None:

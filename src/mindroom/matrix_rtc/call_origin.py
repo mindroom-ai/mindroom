@@ -16,6 +16,7 @@ from mindroom.dispatch_source import hook_source_from_content
 from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.logging_config import get_logger
 from mindroom.matrix.conversation_reads import complete_thread_history, projected_thread_history
+from mindroom.matrix.event_types import AGENT_CALL_STATE_EVENT_TYPE
 from mindroom.thread_summary.state import current_thread_summary_from_history, trusted_summary_metadata
 from mindroom.token_counting.counts import count
 from mindroom.tool_system.events import body_without_tool_markers
@@ -31,12 +32,12 @@ if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 __all__ = [
-    "AGENT_CALL_STATE_EVENT_TYPE",
     "CALL_BRIEF_TOKEN_BUDGET",
     "CallOrigin",
     "CallOriginContext",
     "build_call_brief",
     "build_call_handoff_note",
+    "is_agent_call",
     "member_label",
     "parse_call_origin",
     "resolve_call_origin_context",
@@ -45,7 +46,6 @@ __all__ = [
 
 logger = get_logger(__name__)
 
-AGENT_CALL_STATE_EVENT_TYPE = "io.mindroom.agent_call"
 CALL_BRIEF_TOKEN_BUDGET = 6_000
 _BRIEF_MESSAGE_MAX_CHARS = 2_000
 _ROOM_ORIGIN_READ_LIMIT = 200
@@ -91,21 +91,30 @@ def parse_call_origin(
     return None
 
 
+def is_agent_call(event: Mapping[str, Any], *, requester_id: str, agent_user_id: str) -> bool:
+    """Validate the caller's private-call marker independently of any optional thread origin."""
+    content = event.get("content")
+    return (
+        event.get("type") == AGENT_CALL_STATE_EVENT_TYPE
+        and event.get("state_key") == ""
+        and event.get("sender") == requester_id
+        and isinstance(content, dict)
+        and type(content.get("version")) is int
+        and content["version"] == 1
+        and content.get("creator_user_id") == requester_id
+        and content.get("agent_user_id") == agent_user_id
+    )
+
+
 def _origin_from_event(
     event: Mapping[str, Any],
     *,
     requester_id: str,
     agent_user_id: str,
 ) -> CallOrigin | None:
-    content = event.get("content")
-    if not isinstance(content, dict) or content.get("version") != 1:
+    if not is_agent_call(event, requester_id=requester_id, agent_user_id=agent_user_id):
         return None
-    if (
-        event.get("sender") != requester_id
-        or content.get("creator_user_id") != requester_id
-        or content.get("agent_user_id") != agent_user_id
-    ):
-        return None
+    content = event["content"]
     origin = content.get("origin")
     if not isinstance(origin, dict):
         return None

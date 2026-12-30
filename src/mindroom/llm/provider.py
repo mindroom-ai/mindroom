@@ -10,7 +10,7 @@ import json
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
-from mindroom.llm.errors import incomplete_stream_error
+from mindroom.llm.errors import ModelSafeguardRefusal, incomplete_stream_error
 from mindroom.llm.prompt_cache import FIXED_5M_PROMPT_CACHE, PromptCachePolicy
 from mindroom.llm.usage import add_usage
 
@@ -21,8 +21,9 @@ if TYPE_CHECKING:
     from pydantic import BaseModel
 
     from mindroom.llm.errors import ProviderError
+    from mindroom.llm.live_vision import LiveVision
     from mindroom.llm.messages import Message
-    from mindroom.llm.usage import MessageMetrics, ProviderCall, RunMetrics
+    from mindroom.llm.usage import MessageMetrics, ProviderCall, RunMetrics, TokenCounts
 
 type MediaKind = Literal["audio", "image", "file", "video"]
 type PromptCacheTtl = Literal["5m", "1h"]
@@ -53,7 +54,8 @@ class Capabilities:
     """What a provider route supports, so policy code stops probing adapter classes.
 
     ``url_media`` holds the media kinds whose URLs the route sends for the provider to fetch; the pipeline downloads
-    the URLs of every other kind (``providers/pipeline/remote_media.py``). ``system_updates`` is set on a route that
+    the URLs of every other kind (``providers/pipeline/remote_media.py``). ``media_protocol`` separates learned media
+    restrictions for providers that offer multiple wires at the same endpoint. ``system_updates`` is set on a route that
     sends a system prompt update (``providers/pipeline/prompt_hold.py``) as a system message where it stands in the
     conversation, which its model follows over the earlier system prompt; it tells whether a request caches its system
     prompt, without which an update keeps no prefix. ``sticky_replay_recovery`` returns a copy of a failed request
@@ -69,6 +71,13 @@ class Capabilities:
     structured_output: StructuredOutput = "json_mode"
     omitted_media: frozenset[MediaKind] = frozenset()
     url_media: frozenset[MediaKind] = frozenset()
+    media_protocol: str | None = None
+    # Azure can serve the same model body through different deployments and API versions.
+    media_azure_route: tuple[str | None, str | None] | None = None
+    # Learn against the model sent on the wire, and only if the route pins that model.
+    media_model_id: str | None = None
+    media_learning: bool = True
+    live_screen: bool = False
     native_tool_search: bool = False
     native_compaction: bool = False
     native_compaction_on_demand: bool = False
@@ -81,6 +90,11 @@ class Capabilities:
     replay_reset_scope: str | None = None
     prompt_cache: PromptCachePolicy | None = FIXED_5M_PROMPT_CACHE
 
+    @property
+    def may_bind_prefix(self) -> bool:
+        """Return whether tool continuation or signed thinking can bind a request, even if inactive now."""
+        return self.strict_tool_continuation or self.strict_thinking_prefix is not None
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class TokenCounter:
@@ -88,10 +102,12 @@ class TokenCounter:
 
     ``estimate`` counts locally, never over the network, and returns None while its encoder is still loading.
     ``pdf_page_tokens`` is the most the model charges for a PDF page, when that is less than the media allowance.
+    ``image_patch_size`` is the width and height in pixels of a one-token image tile when the route prices by tiles.
     """
 
     estimate: Callable[[str], int | None]
     pdf_page_tokens: int | None = None
+    image_patch_size: int | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -142,7 +158,7 @@ def structured_output_tools(
     )
 
 
-type TransientRetries = Literal["pipeline", "caller", "fallback"]
+type TransientRetries = Literal["pipeline", "caller"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -152,10 +168,9 @@ class RequestOverrides:
     ``transient_retries`` selects who handles transient retryable failures (the SDK clients' configurable retries stay
     off): ``"pipeline"`` (default) lets the pipeline's retry stage reissue the request and advances the fallback chain
     once exhausted; ``"caller"`` bypasses the pipeline retry stage and defers retryable errors to the caller's own
-    retry loop while still failing over immediately on non-retryable availability errors (quota, credentials);
-    ``"fallback"`` bypasses the pipeline retry stage and advances the fallback chain immediately on retryable errors
-    too (such as compaction's final attempt). ``warm_cache_only`` lets the pipeline send only on the selected model
-    and with the route's expected cache policy. ``prompt_cache=False`` turns the route's configured prompt caching off
+    retry loop. ``allow_fallbacks=False`` pins the request to its selected route, skipping the fallback chain and
+    cooldown ordering. ``warm_cache_only`` lets the pipeline send only on the
+    selected model and with the route's expected cache policy. ``prompt_cache=False`` turns configured prompt caching off
     for the request. ``prompt_cache_ttl`` overrides only automatic Claude cache markers; None inherits the route TTL.
     ``omit_thinking_setting`` sends a Claude request no thinking setting, neither the authored one nor
     the default ``drop_block`` binding, so a model that thinks by default, such as every Claude 5 model, still thinks;
@@ -165,6 +180,7 @@ class RequestOverrides:
 
     temperature: float | None = None
     transient_retries: TransientRetries = "pipeline"
+    allow_fallbacks: bool = True
     prompt_cache: bool = True
     prompt_cache_ttl: PromptCacheTtl | None = None
     omit_thinking_setting: bool = False
@@ -216,6 +232,13 @@ class ProviderCallSink:
     workflow_run_id: str | None = None
 
 
+@dataclass(slots=True)
+class AttemptDeadlineError:
+    """An adapter's pending terminal error, read only when the attempt's owner times out."""
+
+    error: ProviderError | None = None
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ModelRequest:
     """One provider request.
@@ -228,11 +251,14 @@ class ModelRequest:
     ``strip_encrypted_replay`` replays the history without provider-encrypted state, which the pipeline sets on the
     resend after a sticky-upstream failure (``Capabilities.sticky_replay_recovery``), with the ``retry_budget``
     the retry stage has left for a request it already sent that way.
+    ``force_fresh_allowance`` bypasses a cached Codex grant on retries without changing the sent body.
     ``optional_tail_id`` marks the last input message as omittable when a fallback route cannot fit it, unless
     ``requires_optional_tail`` says the request was made solely to answer that input.
     The adapter awaits ``on_send`` with the body it hands its SDK just before sending it, without request options such
     as headers, query parameters, or timeouts; the request log composes it with its dispatch hook. An optional
     ``provider_call_sink`` receives content-free attempt telemetry and does not affect the rendered request.
+    ``refused_routes`` carries non-rendered cooldown keys for routes that refused in the current model loop;
+    independent requests leave it unset.
     ``prompt_hold`` is the file that holds the system prompt of the request's conversation, which the pipeline sends
     in place of the request's own while the conversation's prompt cache is warm (``providers/pipeline/prompt_hold.py``);
     None sends the request's own. A request with a ``prompt_hold_pin``, the list every request of a fork or a resumed
@@ -253,12 +279,44 @@ class ModelRequest:
     fallback_model: str | None = None
     # The retry stage's internal budget, typed ``object`` to keep ``providers.pipeline`` out of this module.
     retry_budget: object | None = None
+    live_vision: LiveVision | None = field(default=None, compare=False, repr=False)
+    check_dispatch: Callable[[], None] | None = field(default=None, compare=False, repr=False)
     on_send: Callable[[Mapping[str, Any]], Awaitable[None]] = field(default=_unobserved, compare=False, repr=False)
     provider_call_sink: ProviderCallSink | None = field(default=None, compare=False, repr=False)
+    deadline_error: AttemptDeadlineError | None = field(default=None, compare=False, repr=False)
+    force_fresh_allowance: bool = field(default=False, compare=False, repr=False)
+    refused_routes: set[str] | None = field(default=None, compare=False, repr=False)
+    # Model-loop-local inline file omissions, keyed by dispatch route and fallback alias (None for the primary).
+    rejected_inline_files: dict[tuple[str, str | None], frozenset[str]] | None = field(
+        default=None,
+        compare=False,
+        repr=False,
+    )
+    # Only a targeted inline-file retry needs its unchanged dispatch route stamped on success.
+    stamp_inline_retry_route: bool = field(default=False, compare=False, repr=False)
+    cache_anchor_id: str | None = field(default=None, compare=False, repr=False)
     prompt_hold: Path | None = None
     prompt_hold_pin: list[dict[str, Any] | None] | None = None
     optional_tail_id: str | None = None
     requires_optional_tail: bool = False
+
+    def __post_init__(self) -> None:
+        """Guard against ephemeral input added after history planning by resumes or mid-turn notices."""
+        if self.live_vision is not None and (
+            self.fallback_model is not None
+            or self.overrides.warm_cache_only
+            or self.native_compaction is not None
+            or self.compact_on_demand
+        ):
+            object.__setattr__(self, "live_vision", None)
+        if (self.native_compaction is not None or self.compact_on_demand) and self.has_ephemeral_messages:
+            object.__setattr__(self, "native_compaction", None)
+            object.__setattr__(self, "compact_on_demand", False)
+
+    @property
+    def has_ephemeral_messages(self) -> bool:
+        """Whether a checkpoint of this request would persist turn-local input."""
+        return any(message.ephemeral for message in self.messages)
 
     def without_optional_tail(self) -> ModelRequest:
         """Drop the optional input, even if another stage has rewritten the surrounding messages."""
@@ -298,6 +356,11 @@ class ReasoningDelta:
 
 
 @dataclass(frozen=True, slots=True)
+class ReasoningReset:
+    """Discard the open reasoning segment of an attempt abandoned before it committed output."""
+
+
+@dataclass(frozen=True, slots=True)
 class ToolCallReady:
     """A complete tool call in the stored shape ``{"id", "type": "function", "function": {"name", "arguments"}}``."""
 
@@ -312,11 +375,16 @@ class UsageReported:
     the output is delivered still settles what the provider billed; each partial report replaces the one before.
     ``sums_attempts`` marks a report a retrying stage forwarded from an attempt reissued after earlier attempts
     reported usage: from that report on, the request's reports add up more than one attempt.
+    An adapter that reports cumulative usage for a dispatch with multiple billable requests sets ``request_tokens``
+    to the individual request counters it knows. The difference from ``usage.tokens`` has no known boundaries.
     """
 
     usage: MessageMetrics
     final: bool = True
     sums_attempts: bool = False
+    # Live-only evidence; the settled call goes to the sink, not through this field.
+    in_flight_call: ProviderCall | None = field(default=None, compare=False, repr=False)
+    request_tokens: tuple[TokenCounts, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -362,6 +430,7 @@ class ModelSelected:
     capabilities: Capabilities
     # The provider that required sign-in, when this attempt is its fallback.
     login_required_provider: str | None = None
+    login_required_connection: str | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -377,6 +446,7 @@ class TurnCompleted:
     stop_reason: StopReason | None = None
     raw_stop_reason: str | None = None
     omitted_optional_tail: bool = False
+    live_image_received: bool = False
 
     @property
     def context_window_exceeded(self) -> bool:
@@ -385,7 +455,14 @@ class TurnCompleted:
 
 
 type StreamEvent = (
-    TextDelta | ReasoningDelta | ToolCallReady | UsageReported | StreamProgress | ModelSelected | TurnCompleted
+    TextDelta
+    | ReasoningDelta
+    | ReasoningReset
+    | ToolCallReady
+    | UsageReported
+    | StreamProgress
+    | ModelSelected
+    | TurnCompleted
 )
 
 
@@ -577,18 +654,32 @@ class ModelProvider(Protocol):
         ...
 
 
-async def complete(provider: ModelProvider, request: ModelRequest) -> ModelTurn:
+async def complete(
+    provider: ModelProvider,
+    request: ModelRequest,
+    *,
+    tracker: StreamTracker | None = None,
+) -> ModelTurn:
     """Drain one request's stream and return its finished turn.
 
     The request pipeline already turns a stream that ends without its turn into ``incomplete_stream_error``; a bare
-    adapter's stream raises it here.
+    adapter's stream raises it here. Callers can supply a tracker to read usage even if the stream fails.
     """
     completed: TurnCompleted | None = None
-    tracker = StreamTracker(provider.identity)
-    async for event in provider.stream(request):
-        tracker.observe(event)
-        if isinstance(event, TurnCompleted):
-            completed = event
+    if tracker is None:
+        tracker = StreamTracker(provider.identity)
+    try:
+        async for event in provider.stream(request):
+            tracker.observe(event)
+            if isinstance(event, TurnCompleted):
+                completed = event
+    except ModelSafeguardRefusal as error:
+        error.prior_usage = (*tracker.prior_usage, *error.prior_usage)
+        if error.model_id is None and tracker.model_name is not None:
+            error.model_id = tracker.identity.id
+        if not error.usage.reported and (received := tracker.reported.received) is not None:
+            error.usage = received
+        raise
     if completed is None:
         raise incomplete_stream_error(provider=tracker.identity.provider)
     return ModelTurn(
@@ -620,6 +711,7 @@ def count_turn_usage(metrics: RunMetrics, turn: ModelTurn, default: ModelIdentit
 
 __all__ = [
     "STRUCTURED_OUTPUT_TOOL",
+    "AttemptDeadlineError",
     "Capabilities",
     "DeferredTools",
     "MediaKind",
@@ -633,6 +725,7 @@ __all__ = [
     "PromptCacheTtl",
     "ProviderCallSink",
     "ReasoningDelta",
+    "ReasoningReset",
     "ReportedUsage",
     "RequestOverrides",
     "StopReason",

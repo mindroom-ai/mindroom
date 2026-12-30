@@ -239,9 +239,10 @@ class TestAgentBot(AgentBotTestBase):
             lane_key: ReceiptLaneKey,
             *,
             receipt_time: float | None = None,
+            submission_id: str | None = None,
         ) -> LaneSlot:
             call_order.append("reserve")
-            return original_enter_lane(lane_key, receipt_time=receipt_time)
+            return original_enter_lane(lane_key, receipt_time=receipt_time, submission_id=submission_id)
 
         def record_submit(
             slot: LaneSlot,
@@ -949,7 +950,12 @@ class TestAgentBot(AgentBotTestBase):
         )
         revision_attachment_id = _attachment_id_for_event("$root-edit")
         _register_payload_image_attachment(bot.storage_path, attachment_id=revision_attachment_id, filename="new.png")
-        root = _visible_message(sender="@user:localhost", event_id="$thread", content=original_content)
+        root = _visible_message(
+            sender="@user:localhost",
+            event_id="$thread",
+            timestamp=1000,
+            content=original_content,
+        )
         root.apply_edit(
             body="new.png",
             timestamp=1,

@@ -5,9 +5,9 @@ the current layout, and the startup sweep hands it every such database under the
 one write transaction, after the byte-for-byte backup beside it (``legacy_conversion_backup``), so a crash or an error
 leaves the file as it was and the next open converts it again.
 
-Worker code can write session directories, so every database is untrusted input: the conversion follows no link to the
-file, reads text that is not UTF-8 with replacement characters, decodes each run row on its own, and leaves out a row it
-cannot read, which the backup keeps.
+Legacy databases from earlier releases are untrusted input. Startup discovery follows no links to sessions directories
+or database files. Conversion reads non-UTF-8 text with replacement characters, decodes each run row on its own, and
+leaves out rows it cannot read, which the backup keeps.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
 from functools import partial
 from itertools import count
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.constants import (
@@ -65,6 +65,7 @@ from mindroom.session_storage.schema import (
     OWNER_VERSION,
     TableNames,
     create_log_schema,
+    folded_messages_index_sql,
     is_current_layout,
     layout_version,
     quote_identifier,
@@ -72,8 +73,8 @@ from mindroom.session_storage.schema import (
     table_names,
 )
 from mindroom.session_storage.store import (
-    connect_by_name,
-    connect_read_only_by_name,
+    connect_conversation_database,
+    connect_read_only_conversation_database,
     database_owner,
     flag_folded,
     set_visible_messages,
@@ -99,6 +100,11 @@ _BACKUP_SUFFIX = ".pre-storage-v2"
 _STARTUP_LOCK_TIMEOUT_SECONDS = 0.0
 # The dropped Agno tables leave their pages free; compacting the file pays off once they are a quarter of it.
 _COMPACT_FREE_SHARE = 0.25
+
+
+def should_sweep_startup_sqlite(backend: Literal["sqlite", "postgres"], *, session_v2_converged: bool) -> bool:
+    """Sweep live SQLite stores and check retained SQLite on PostgreSQL only until the session volume reaches v2."""
+    return backend == "sqlite" or not session_v2_converged
 
 
 def convert_conversation_database(
@@ -127,7 +133,7 @@ def convert_conversation_database(
         # the converted file would replace the original's backup.
         if is_current_layout(connection, names):
             return
-        # SQLite keeps whatever bytes worker code stores as text; the conversion's own connection reads them.
+        # SQLite can store invalid UTF-8 as text; the conversion's own connection reads it.
         connection.text_factory = _TEXT_WITH_REPLACEMENT_CHARACTERS
         held_sessions = names.sessions in table_names(connection)
         _convert(connection, AgnoTableNames(names.storage_name), path, descriptors, owner)
@@ -178,9 +184,14 @@ async def migrate_conversation_storage(
     *,
     blockers: list[str] | None = None,
     defer: bool = False,
+    completed: set[Path] | None = None,
 ) -> None:
     """Convert conversation databases under the session root, or report pending conversions without writing."""
-    await run_blocking_until_complete(partial(_migrate_databases, defer=defer), runtime_paths, blockers)
+    await run_blocking_until_complete(
+        partial(_migrate_databases, defer=defer, completed=completed),
+        runtime_paths,
+        blockers,
+    )
 
 
 async def migrate_configured_conversation_storage(
@@ -190,10 +201,11 @@ async def migrate_configured_conversation_storage(
     *,
     blockers: list[str] | None = None,
     defer: bool = False,
+    completed: set[Path] | None = None,
 ) -> None:
     """Prepare existing configured databases the directory-based sweep could not identify."""
     await run_blocking_until_complete(
-        partial(_migrate_configured_databases, defer=defer),
+        partial(_migrate_configured_databases, defer=defer, completed=completed),
         runtime_paths,
         config,
         database_path,
@@ -209,6 +221,46 @@ def _path_mode(path: Path) -> int:
         return 0
 
 
+def _prepare_discovered_database(
+    path: Path,
+    names: TableNames,
+    owner: HistoryScope | None,
+    blockers: list[str] | None,
+    *,
+    defer: bool,
+    completed: set[Path] | None,
+) -> None:
+    """Prepare an existing database at most once across the startup sweeps.
+
+    Each sweep uses ``TableNames`` that matches the database filename. Only startup sweeps share this cache;
+    ordinary store opens still run their own preflight.
+    """
+    if not _is_startup_database(path):
+        return
+    key = path.resolve()
+    if completed is not None and key in completed:
+        return
+    if _prepare_at_startup(path, names, owner, blockers, defer=defer) and completed is not None:
+        completed.add(key)
+
+
+def _is_startup_database(path: Path) -> bool:
+    """Check for a regular database without following links; malformed paths block the stamp."""
+    parent_mode = _path_mode(path.parent)
+    if not parent_mode:
+        return False
+    if not stat.S_ISDIR(parent_mode):
+        msg = f"Refusing to open non-directory sessions path: {path.parent}"
+        raise ValueError(msg)
+    mode = _path_mode(path)
+    if not mode:
+        return False
+    if not stat.S_ISREG(mode):
+        msg = f"Refusing to open non-regular conversation database: {path}"
+        raise ValueError(msg)
+    return True
+
+
 # LEGACY_COMPAT: Released conversation DBs whose names or owners the directory sweep cannot infer.
 # Legacy format and last releases: Agno 3 until v2026.10.608 and older owned layouts through v2026.10.725.
 # Handling: After config loads, resolve each verified agent instance's or configured team's canonical DB path.
@@ -222,18 +274,19 @@ def _migrate_configured_databases(
     blockers: list[str] | None,
     *,
     defer: bool,
+    completed: set[Path] | None,
 ) -> None:
     for agent, identity in agent_execution_instances(config, runtime_paths, config.agents):
         try:
             path = database_path(agent, config, runtime_paths, identity)
-            if stat.S_ISDIR(_path_mode(path.parent)) and stat.S_ISREG(_path_mode(path)):
-                _prepare_at_startup(
-                    path,
-                    TableNames(agent),
-                    HistoryScope(kind="agent", scope_id=agent),
-                    blockers,
-                    defer=defer,
-                )
+            _prepare_discovered_database(
+                path,
+                TableNames(agent),
+                HistoryScope(kind="agent", scope_id=agent),
+                blockers,
+                defer=defer,
+                completed=completed,
+            )
         except Exception as exc:
             if blockers is not None:
                 blockers.append(f"conversation_storage: skipped agent {agent}: {type(exc).__name__}")
@@ -247,15 +300,20 @@ def _migrate_configured_databases(
                 runtime_paths,
             )
             path = names.database_path(state_root)
-            if stat.S_ISDIR(_path_mode(path.parent)) and stat.S_ISREG(_path_mode(path)):
-                _prepare_at_startup(path, names, scope, blockers, defer=defer)
+            _prepare_discovered_database(path, names, scope, blockers, defer=defer, completed=completed)
         except Exception as exc:
             if blockers is not None:
                 blockers.append(f"conversation_storage: skipped team {team_name}: {type(exc).__name__}")
             logger.warning("Configured conversation database conversion skipped", team=team_name, error=str(exc))
 
 
-def _migrate_databases(runtime_paths: RuntimePaths, blockers: list[str] | None, *, defer: bool) -> None:
+def _migrate_databases(
+    runtime_paths: RuntimePaths,
+    blockers: list[str] | None,
+    *,
+    defer: bool,
+    completed: set[Path] | None,
+) -> None:
     root = resolve_session_state_root(runtime_paths.storage_root, runtime_paths)
     agent_root = agent_session_namespace_for_roots(runtime_paths.storage_root, root)
     stores: list[tuple[Path, TableNames, HistoryScope | None]] = [
@@ -283,8 +341,7 @@ def _migrate_databases(runtime_paths: RuntimePaths, blockers: list[str] | None, 
         path = names.database_path(directory)
         try:
             # A store that never wrote has no database to convert; its first open creates one.
-            if _path_mode(path):
-                _prepare_at_startup(path, names, owner, blockers, defer=defer)
+            _prepare_discovered_database(path, names, owner, blockers, defer=defer, completed=completed)
         except Exception as error:
             # An unreadable, locked, or malformed store should fail on its own, not stop all of startup.
             if blockers is not None:
@@ -299,7 +356,7 @@ def _shared_agent_databases(directory: Path, blockers: list[str] | None) -> list
     try:
         if stat.S_ISDIR(_path_mode(sessions)):
             for candidate in sessions.iterdir():
-                if not (candidate.suffix == ".db" and stat.S_ISREG(_path_mode(candidate))):
+                if candidate.suffix != ".db":
                     continue
                 name = TableNames.of_database(candidate).storage_name
                 if AGENT_NAME_PATTERN.fullmatch(name) and normalize_worker_dir_part(name) == directory.name:
@@ -318,34 +375,37 @@ def _prepare_at_startup(
     blockers: list[str] | None,
     *,
     defer: bool,
-) -> None:
-    """Convert a discovered database when it needs converting, or record why the stamp must wait."""
+) -> bool:
+    """Return whether preparation finished without a deferred conversion or stamp blocker."""
     connection = (
-        connect_read_only_by_name(path, timeout=_STARTUP_LOCK_TIMEOUT_SECONDS)
+        connect_read_only_conversation_database(path, timeout=_STARTUP_LOCK_TIMEOUT_SECONDS)
         if defer
-        else connect_by_name(path, timeout=_STARTUP_LOCK_TIMEOUT_SECONDS, create=False)
+        else connect_conversation_database(path, timeout=_STARTUP_LOCK_TIMEOUT_SECONDS, create=False)
     )
     if connection is None:
-        return
+        return False
     with ExitStack() as descriptors, closing(connection):
         version = layout_version(connection, names)
+        if version == LOG_VERSION and not defer:
+            connection.execute(folded_messages_index_sql(names))
         if (version is not None and version >= LOG_VERSION) or not table_names(connection):
-            return
+            return True
         if defer:
             if blockers is not None:
                 blockers.append(f"conversation_storage: start with session_storage.backend=sqlite to convert {path}")
-            return
+            return False
         if version is not None and version >= OWNER_VERSION:
             # The meta row names the owner from version 4 on, and a team's rows no longer do.
             owner = database_owner(connection, names)
         owner = owner or team_owner(connection, names)
         if owner is None:
             # An unnamed team DB needs the configured sweep or that scope's next store open.
-            return
+            return False
         if version is not None:
             upgrade_layout(connection, path, names, descriptors, owner)
         else:
             convert_conversation_database(connection, path, names, descriptors, owner=owner)
+    return True
 
 
 def _directories(root: Path, blockers: list[str] | None) -> list[Path]:
@@ -365,7 +425,7 @@ def _directories(root: Path, blockers: list[str] | None) -> list[Path]:
         return []
 
 
-# Decodes text that is not UTF-8, which worker code can store, with replacement characters instead of failing the read.
+# Decodes non-UTF-8 text from legacy databases with replacement characters instead of failing the read.
 _TEXT_WITH_REPLACEMENT_CHARACTERS = partial(str, encoding="utf-8", errors="replace")
 
 
@@ -990,4 +1050,5 @@ __all__ = [
     "convert_conversation_database",
     "migrate_configured_conversation_storage",
     "migrate_conversation_storage",
+    "should_sweep_startup_sqlite",
 ]

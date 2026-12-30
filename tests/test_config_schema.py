@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import pytest
+from jsonschema import Draft202012Validator
 from pydantic import BaseModel, ValidationError
 
 from mindroom.config.main import Config, dashboard_config_schema
@@ -300,6 +301,16 @@ def test_every_authored_config_section_rejects_unknown_keys() -> None:
     assert open_sections == []
 
 
+def test_dashboard_memory_selectors_publish_the_plugin_alternative() -> None:
+    """The global selector and agent override use the same plugin syntax."""
+    defs = dashboard_config_schema()["$defs"]
+    for model, field in (("MemoryConfig", "backend"), ("AgentConfig", "memory_backend")):
+        selector = Draft202012Validator(defs[model]["properties"][field])
+        assert selector.is_valid("plugin:demo")
+        assert not selector.is_valid("plugin:__headless__")
+        assert not selector.is_valid("plugin:demo!")
+
+
 def test_dashboard_schema_snapshot_is_current() -> None:
     """Frontend tests render the checked-in snapshot, so it must match the models."""
     snapshot_path = (
@@ -381,3 +392,9 @@ def test_dashboard_schema_publishes_agent_not_default_ai_zone() -> None:
     assert {option["type"] for option in schema["anyOf"]} == {"array", "null", "string"}
     [inherit] = [option for option in schema["anyOf"] if option["type"] == "string"]
     assert inherit["const"] == "any"
+
+
+def test_matrix_user_encrypted_rooms_is_opt_in() -> None:
+    """Owner device support is an explicit deployment opt-in."""
+    assert Config().matrix_user.encrypted_rooms is False
+    assert Config.model_validate({"matrix_user": {"encrypted_rooms": True}}).matrix_user.encrypted_rooms is True

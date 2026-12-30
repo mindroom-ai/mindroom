@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import urlsplit
 from weakref import WeakKeyDictionary
 
 from mindroom.constants import PROVIDER_ENV_KEYS
@@ -26,6 +27,7 @@ from mindroom.logging_config import get_logger
 from mindroom.model_defaults import (
     AZURE_OPENAI_API_VERSION_DEFAULT,
     CEREBRAS_HOST_DEFAULT,
+    CODEX_BASE_URL,
     DEEPSEEK_BASE_URL_DEFAULT,
     GROQ_HOST_DEFAULT,
     OPENAI_BASE_URL_DEFAULT,
@@ -34,6 +36,7 @@ from mindroom.model_defaults import (
     ZAI_BASE_URL_DEFAULT,
     claude_rejects_sampling_controls,
     openai_rejects_sampling_controls,
+    uses_official_codex_endpoint,
 )
 from mindroom.providers.credentials import model_api_key, own_api_key, uses_alternative_auth
 from mindroom.providers.errors import CliLoginError, missing_api_key_error, provider_failure
@@ -53,9 +56,9 @@ from mindroom.providers.openai.chat_wire import (
     ChatWire,
     configured_chat_native_tool_kind,
     deepseek_request_thinks,
+    preload_sdk_endpoint,
 )
 from mindroom.providers.openai.codex_auth import (
-    CODEX_BASE_URL,
     CodexAuthError,
     borrow_codex_key,
     borrow_managed_codex_login,
@@ -64,10 +67,10 @@ from mindroom.providers.openai.codex_auth import (
     shared_login_required_error,
     user_codex_home,
     uses_dashboard_shared_codex,
-    uses_official_codex_endpoint,
     without_codex_auth_headers,
 )
 from mindroom.providers.openai.kimi_auth import KIMI_BASE_URL, KimiAuthError, borrow_kimi_token
+from mindroom.providers.openai.live_image import supports_live_image
 from mindroom.providers.openai.responses import CodexClientAuth, ResponsesAdapter, recover_sticky_replay
 from mindroom.providers.openai.responses_wire import ResponsesWire
 from mindroom.providers.openai.settings import (
@@ -109,8 +112,7 @@ __all__ = [
 
 logger = get_logger(__name__)
 
-# Routes whose public endpoint and model ids support Responses native compaction.
-_NATIVE_COMPACTION_ENDPOINTS = frozenset({OPENAI_BASE_URL_DEFAULT, CODEX_BASE_URL})
+_OFFICIAL_RESPONSES_ENDPOINTS = frozenset({OPENAI_BASE_URL_DEFAULT, CODEX_BASE_URL})
 _NATIVE_COMPACTION_AUTHORED_KEYS = frozenset({"context_management", "previous_response_id", "background", "store"})
 # Request fields that let OpenRouter answer with another model than the configured id names.
 _MODEL_REROUTING_KEYS = OPENROUTER_DYNAMIC_ROUTING_KEYS | {"model"}
@@ -129,7 +131,6 @@ class _ChatRoute:
     base_url: str | None = None
     accepted: frozenset[str] = CHAT_FIELDS
     structured_output: StructuredOutput = "native"
-    omitted_media: frozenset[MediaKind] = frozenset({"video"})
     # The runtime env variable that sets the endpoint when the config sets none.
     base_url_variable: str | None = None
 
@@ -150,7 +151,6 @@ _CHAT_ROUTES: dict[str, _ChatRoute] = {
         base_url=OPENROUTER_BASE_URL_DEFAULT,
         api_key_env=PROVIDER_ENV_KEYS["openrouter"],
         accepted=CHAT_FIELDS | {"models", "extended_cache_time"},
-        omitted_media=frozenset(),
     ),
     "deepseek": _ChatRoute(
         base_url=DEEPSEEK_BASE_URL_DEFAULT,
@@ -173,16 +173,26 @@ _CHAT_ROUTES: dict[str, _ChatRoute] = {
         api_key_env=PROVIDER_ENV_KEYS["groq"],
         accepted=GROQ_FIELDS,
         structured_output="forced_tool",
-        omitted_media=frozenset({"audio", "file", "video"}),
         base_url_variable="GROQ_BASE_URL",
     ),
     "cerebras": _ChatRoute(
         api_key_env=PROVIDER_ENV_KEYS["cerebras"],
         accepted=CEREBRAS_FIELDS,
         structured_output="json_schema",
-        omitted_media=frozenset({"audio", "image", "file", "video"}),
         base_url_variable="CEREBRAS_BASE_URL",
     ),
+}
+# The public Chat APIs' user-content unions, not particular models' abilities.
+_CEREBRAS_HOST = urlsplit(CEREBRAS_HOST_DEFAULT).hostname
+_CHAT_MEDIA_LIMITS: dict[str | None, frozenset[MediaKind]] = {
+    urlsplit(OPENAI_BASE_URL_DEFAULT).hostname: frozenset({"video"}),
+    urlsplit(DEEPSEEK_BASE_URL_DEFAULT).hostname: frozenset({"video"}),
+    urlsplit(GROQ_HOST_DEFAULT).hostname: frozenset({"audio", "file", "video"}),
+    _CEREBRAS_HOST: frozenset({"audio", "file", "video"}),
+}
+# Hosted APIs that llama-server never answers, so its HTTP 500 media wording stays a transient failure there.
+_HOSTED_CHAT_HOSTS = frozenset(_CHAT_MEDIA_LIMITS) | {
+    urlsplit(url).hostname for url in (OPENROUTER_BASE_URL_DEFAULT, ZAI_BASE_URL_DEFAULT, KIMI_BASE_URL, CODEX_BASE_URL)
 }
 # The endpoint variable of every route that reads one, by route.
 ENDPOINT_VARIABLES = {key: route.base_url_variable for key, route in _CHAT_ROUTES.items() if route.base_url_variable}
@@ -476,6 +486,12 @@ def check_extra_kwargs_values(extra_kwargs: Mapping[str, object]) -> None:
         raise ValueError(msg)
 
 
+def _preload_sdk_endpoint(endpoint: Literal["chat", "responses"]) -> None:
+    from mindroom.providers.openai import sdk_client  # noqa: F401, PLC0415 - load the client at model build time
+
+    preload_sdk_endpoint(endpoint)
+
+
 def _build_chat(route_key: str, model_config: ModelConfig, runtime: ProviderRuntime) -> ChatAdapter:
     route = _CHAT_ROUTES[route_key]
     extra_kwargs = dict(model_config.extra_kwargs or {})
@@ -491,15 +507,14 @@ def _build_chat(route_key: str, model_config: ModelConfig, runtime: ProviderRunt
         accepted=route.accepted,
     )
     check_extra_kwargs_values(extra_kwargs)
+    _preload_sdk_endpoint("chat")
     api_key = _configured_key(route_key, model_config, runtime)
     if route_key in {"openrouter", "zai"} and not api_key:
         logger.warning("No API key found in environment or CredentialsManager", provider=route_key)
     base_url = _route_base_url(route_key, settings.client_params, settings.base_url, runtime.runtime_paths)
-    endpoint = (
-        (settings.client_params or {}).get("azure_endpoint") or settings.azure_endpoint or base_url
-        if route_key == "azure"
-        else base_url
-    )
+    endpoint = base_url
+    if route_key == "azure" and not endpoint:
+        endpoint = (settings.client_params or {}).get("azure_endpoint", settings.azure_endpoint)
     identity = model_identity(model_config, endpoint=endpoint.rstrip("/") if endpoint else None)
     sent_model_id = settings.sent_model_id(
         identity.id,
@@ -510,10 +525,23 @@ def _build_chat(route_key: str, model_config: ModelConfig, runtime: ProviderRunt
     if route_key == "deepseek" and deepseek_request_thinks(settings):
         # DeepSeek rejects a forced tool call in thinking mode (https://api-docs.deepseek.com/api/create-chat-completion).
         structured_output = "json_mode"
+    host = urlsplit(base_url).hostname
+    omitted: frozenset[MediaKind] = _CHAT_MEDIA_LIMITS.get(host, frozenset())
+    # Without a custom base URL the Azure client uses its own deployment protocol.
+    azure_hosted = (route_key == "azure" and not base_url) or bool(host and host.endswith(".openai.azure.com"))
+    if azure_hosted:
+        omitted = frozenset({"video"})
     capabilities = Capabilities(
         structured_output=structured_output,
-        omitted_media=route.omitted_media,
-        url_media=frozenset({"image"}),
+        omitted_media=omitted,
+        media_protocol="chat",
+        media_azure_route=settings.effective_azure_route(include_deployment=not base_url)
+        if route_key == "azure"
+        else None,
+        media_model_id=sent_model_id,
+        media_learning=settings.pins_media_route(sent_model_id),
+        # Cerebras takes image_url parts, but their URLs must be inline data.
+        url_media=frozenset() if host == _CEREBRAS_HOST else frozenset({"image"}),
         provider_default_sampling=_provider_default_sampling(sent_model_id or identity.id),
         prompt_cache=configured_prompt_cache_policy(model_config),
     )
@@ -527,6 +555,7 @@ def _build_chat(route_key: str, model_config: ModelConfig, runtime: ProviderRunt
             system_role="developer" if identity.endpoint == OPENAI_BASE_URL_DEFAULT else "system",
             replay_reasoning_content=settings.replay_reasoning_content,
             endpoint=identity.endpoint,
+            llama_media_errors=bool(host) and host not in _HOSTED_CHAT_HOSTS and not azure_hosted,
         ),
         settings=settings,
         clients=SDKClients(
@@ -567,7 +596,7 @@ def _native_compaction_supported(
     """
     if (
         store is True
-        or (not openrouter and endpoint not in _NATIVE_COMPACTION_ENDPOINTS)
+        or (not openrouter and endpoint not in _OFFICIAL_RESPONSES_ENDPOINTS)
         or settings.has_body_overrides(_NATIVE_COMPACTION_AUTHORED_KEYS)
         or (openrouter and settings.has_body_overrides(_MODEL_REROUTING_KEYS))
     ):
@@ -617,7 +646,9 @@ def _populate_codex_settings(
         and runtime.execution_identity.requester_id
         and runtime.codex_requester_id is not None
     ):
-        extra_kwargs["codex_home"] = str(user_codex_home(paths.storage_root, runtime.codex_requester_id))
+        extra_kwargs["codex_home"] = str(
+            user_codex_home(paths.storage_root, runtime.codex_requester_id, extra_kwargs.get("connection")),
+        )
     configured_home = extra_kwargs.get("codex_home")
     if configured_home is not None and not isinstance(configured_home, str):
         msg = "codex_home must be a path string"
@@ -665,7 +696,7 @@ def _codex_clients(
                 user_scoped=settings.auth_scope == "user",
             )
             client = _managed_codex_client(login.access_token, login.account_id, settings, options, http_client)
-            auth = replace(auth, owner=login.owner)
+            auth = replace(auth, owner=login.owner, account_id=login.account_id)
         else:
             try:
                 token, account_id = borrow_codex_key(codex_home=auth.home)
@@ -718,6 +749,7 @@ def _build_responses(
         provider=model_config.provider,
         accepted=_RESPONSES_ACCEPTED[route_key],
     )
+    _preload_sdk_endpoint("responses")
     # One storage setting drives both request building and history replay.
     store = settings.effective_body_field("store", settings.store)
     if route_key == "codex":
@@ -751,10 +783,18 @@ def _build_responses(
         and endpoint != CODEX_BASE_URL.rstrip("/")
         and not settings.has_body_overrides(("input",))
     )
+    # Normalize only for media policy; other endpoint identities and feature gates stay unchanged.
+    url = urlsplit(endpoint)
+    media_endpoint = url._replace(netloc=url.netloc.lower().removesuffix(":443")).geturl()
     capabilities = Capabilities(
         structured_output="native",
-        omitted_media=frozenset({"audio"}) if openrouter else frozenset({"audio", "video"}),
+        # Official hosted video cannot share a request with client-side function tools.
+        omitted_media=frozenset({"video"}) if media_endpoint in _OFFICIAL_RESPONSES_ENDPOINTS else frozenset(),
+        media_protocol="responses",
+        media_model_id=sent_model_id,
+        media_learning=settings.pins_media_route(sent_model_id),
         url_media=frozenset({"file", "image"}),
+        live_screen=supports_live_image(identity, settings),
         native_tool_search=openai_native_tool_search_supported(wire_route, fixed_model_id, base_url=base_url),
         native_compaction=native_compaction,
         native_compaction_on_demand=on_demand,
@@ -870,9 +910,6 @@ def build_provider(model_config: ModelConfig, runtime: ProviderRuntime) -> ChatA
     The SDK loads here, with the model, so the model's first request does not import it.
     Raises ``ValueError`` for providers outside the family and for ``extra_kwargs`` the route does not accept.
     """
-    # The registry reads this module's route tables when it is imported, so the SDK cannot load with the module.
-    import openai  # noqa: F401, PLC0415 - keep the SDK out of module import time
-
     route_key = provider_route(model_config.provider)
     if route_key not in OPENAI_FAMILY_PROVIDERS:
         msg = f"Provider {model_config.provider!r} is not an OpenAI-family provider"

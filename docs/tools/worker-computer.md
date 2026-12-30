@@ -35,6 +35,7 @@ docker build -t mindroom:dev -f local/instances/deploy/Dockerfile.mindroom .
 ```
 
 Give the agent exactly one worker-routed browser provider, `browser` or [`browser_mcp`](#native-playwright-mcp-provider), and an effective `user_agent` worker scope, so the browser and shell share one worker per requester and agent.
+Leave `thread_workers` disabled on this agent so the browser, viewer, and local preview services use the same worker.
 Shared agents set `worker_scope: user_agent` (directly or through `defaults.worker_scope`); [private agents](../configuration/agents.md#private-instances) set `private.per: user_agent` instead, because they cannot also set `worker_scope`:
 
 ```yaml
@@ -73,7 +74,7 @@ Changing `MINDROOM_WORKER_COMPUTER_ENABLED` replaces existing workers; worker fi
 
 ### Preview a local web app
 
-Start the server with managed `run_shell_command` and `service=True` in the default worker (omit `worker`), so it shares the Computer browser's network.
+Start the server with managed `run_shell_command` and `service=True` in the default worker, so it shares the Computer browser's network.
 Run the server in the foreground of the managed call, without `nohup` or `&`.
 Bind it to `127.0.0.1` and open its URL, for example `http://localhost:5173`, with the browser tool.
 The job handle means MindRoom accepted the job, not that the server is ready.

@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import nio
 
-from mindroom.constants import ROUTE_EVENT_TYPE, RuntimePaths
+from mindroom.constants import RuntimePaths
 from mindroom.event_journal.models import (
     ConversationPage,
     VisibleMessage,
@@ -27,6 +27,7 @@ from mindroom.matrix.client_session import MindRoomAsyncClient, matrix_client_co
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.conversation_reads import ConversationReader
 from mindroom.matrix.relation_lookup import RelationLookup
+from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE
 from mindroom.matrix_rtc.call_manager import CallManager
 from tests.runtime_fixture_helpers import (
     FakeRelationStore,
@@ -181,6 +182,7 @@ def serve_conversation_reader(
     *,
     room_id: str = "!test:localhost",
     thread_id: str | None = None,
+    hydration_truncated: bool = False,
 ) -> None:
     """Point one stub reader at these messages, as the projection would serve them."""
     page = ConversationPage(
@@ -194,11 +196,13 @@ def serve_conversation_reader(
                 revision_event_id=message.latest_event_id,
                 revision_ts=message.edited_timestamp if message.edited_timestamp is not None else message.timestamp,
                 content=dict(message.content),
+                event_type=message.event_type,
             )
             for message in messages
         ),
         refresh_pending=(),
         next_cursor=None,
+        hydration_truncated=hydration_truncated,
     )
     reader.read.return_value = page
     reader.read_strict.return_value = page

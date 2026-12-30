@@ -58,15 +58,9 @@ def thread_history_result(
     diagnostics: Mapping[str, _ThreadHistoryDiagnosticValue] | None = None,
 ) -> ThreadHistoryResult:
     """Wrap history with hydration metadata used by dispatch fast paths."""
-    resolved_diagnostics = dict(diagnostics or {})
-    if isinstance(history, ThreadHistoryResult):
-        if diagnostics is None:
-            resolved_diagnostics = dict(history.diagnostics)
-        return ThreadHistoryResult(
-            messages=list(history),
-            is_full_history=is_full_history,
-            diagnostics=resolved_diagnostics,
-        )
+    resolved_diagnostics = dict(history.diagnostics) if isinstance(history, ThreadHistoryResult) else {}
+    if diagnostics is not None:
+        resolved_diagnostics.update(diagnostics)
     return ThreadHistoryResult(
         messages=list(history),
         is_full_history=is_full_history,

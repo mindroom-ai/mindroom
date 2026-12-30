@@ -16,12 +16,12 @@ import ssl
 import stat
 import sys
 import time
-from contextlib import closing, suppress
+from contextlib import asynccontextmanager, closing, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from functools import partial
 from itertools import count
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread, current_thread
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, Mock
@@ -34,6 +34,7 @@ import pytest
 from nio import AuthenticatedDevice, AuthenticatedToDeviceEvent
 
 from mindroom.constants import RuntimePaths
+from mindroom.desktop import macos_capture, native_host
 from mindroom.desktop.account_key import desktop_account_key
 from mindroom.desktop.bridge import DesktopBridge
 from mindroom.desktop.bridge_session import DesktopBridgeSessionDeps
@@ -63,6 +64,7 @@ from mindroom.desktop.native_protocol import (
     NativeRequest,
     parse_native_request,
 )
+from mindroom.desktop.overlay import OverlayHost
 from mindroom.desktop.protocol import (
     DESKTOP_COMMAND_EVENT_TYPE,
     DESKTOP_PAIRING_ACCEPTED_EVENT_TYPE,
@@ -103,7 +105,8 @@ from tests.test_desktop_bridge import _wait_until_gone
 from tests.test_desktop_local_browser import _FakeBrowser, _FakeContext, _FakePage, _FakePlaywrightManager
 
 if TYPE_CHECKING:
-    from collections.abc import Buffer, Callable
+    from collections.abc import AsyncIterator, Buffer, Callable, Iterator
+    from typing import BinaryIO
 
     from mindroom.desktop.local_browser import _LocalPlaywrightDesktopBrowser
 
@@ -280,7 +283,7 @@ def _device_paths(root: Path) -> RuntimePaths:
 
 
 def _request(action: str, **parameters: object) -> NativeRequest:
-    if action not in {"login", "status", "request_permission", "dashboard_configuration"}:
+    if action not in {"login", "status", "request_permission", "dashboard_configuration", "check_direct_capture"}:
         parameters.setdefault("account_key", _ACCOUNT_KEY)
     return NativeRequest(str(uuid4()), action, parameters)
 
@@ -317,7 +320,7 @@ def _host(tmp_path: Path, runtime: FakeRuntime | None = None, **dependencies: An
 
 def test_hello_advertises_multi_account_capabilities(tmp_path: Path) -> None:
     host = _host(tmp_path)
-    capabilities = ["observe", "control", "browser", "files", "shell", "multi_account"]
+    capabilities = ["observe", "control", "browser", "files", "shell", "multi_account", "overlay_v1", "live_desktop_v1"]
     assert host.hello()["capabilities"] == capabilities
     assert host.hello()["v"] == host.hello()["protocol_version"] == 2
     assert set(host.status()) == {"device", "accounts"}
@@ -840,6 +843,9 @@ async def test_native_status_matches_v2_golden(
     offline_runtime_session: _OfflineMatrix,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr("mindroom.desktop.native_protocol.socket.gethostname", lambda: "fixture-computer.local")
+    monkeypatch.setattr("mindroom.desktop.native_protocol.sys.platform", "darwin")
+    monkeypatch.setattr("platform.mac_ver", lambda: ("13.6", ("", "", ""), ""))
     monkeypatch.setattr("mindroom.desktop.browser_extension_hub.bundled_browser_extension_version", lambda: "1.2.3")
     monkeypatch.setattr("mindroom.desktop.native_host._browser_runtime_available", lambda _: True)
     perms = _mock_macos_permissions(monkeypatch)
@@ -2538,6 +2544,205 @@ def test_stream_drains_one_oversized_record_before_next_request(tmp_path: Path) 
     assert f'"request_id":"{request_id}"' in output
 
 
+@contextmanager
+def _native_pipe() -> Iterator[tuple[BinaryIO, BinaryIO]]:
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "rb", buffering=0) as reader, os.fdopen(write_fd, "wb", buffering=0) as writer:
+        yield reader, writer
+
+
+@pytest.fixture
+def full_native_pipe() -> Iterator[tuple[BinaryIO, BinaryIO, int]]:
+    if os.name == "nt":
+        pytest.skip("Native pipe backpressure handling requires a POSIX event loop")
+    with _native_pipe() as (reader, writer):
+        fd = writer.fileno()
+        os.set_blocking(fd, False)
+        prefill_bytes = 0
+        for filler in (bytes(4096), b"\0"):
+            with suppress(BlockingIOError):
+                while True:
+                    prefill_bytes += os.write(fd, filler)
+        os.set_blocking(fd, True)
+        yield reader, writer, prefill_bytes
+
+
+@asynccontextmanager
+async def _read_native_pipe(reader: BinaryIO, *, prefill_bytes: int) -> AsyncIterator[asyncio.StreamReader]:
+    stream = asyncio.StreamReader(limit=1024 * 1024)
+    loop = asyncio.get_running_loop()
+    transport, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(stream), reader)
+    try:
+        # The filler is not a protocol line and can be larger than the reader's line limit.
+        await stream.readexactly(prefill_bytes)
+        yield stream
+    finally:
+        transport.close()
+
+
+def _assert_stalled_output(host: _NativeDesktopHost, fd: int, status: Mock) -> None:
+    """Keep the loop responsive: neither status snapshots nor new presentations can pile up."""
+    status.assert_not_called()
+    assert not os.get_blocking(fd)
+    assert not host._overlays.send(_ACCOUNT_KEY, {"type": "draw"})
+    assert not host._overlays.send(_ACCOUNT_KEY, {"type": "confirm_show"})
+
+
+@pytest.mark.asyncio
+async def test_full_stdout_pipe_keeps_serving_and_coalesces_status(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    full_native_pipe: tuple[BinaryIO, BinaryIO, int],
+) -> None:
+    reader, output, prefill_bytes = full_native_pipe
+    host = _host(tmp_path)
+    revision = 0
+    handled = asyncio.Event()
+    large_result: dict[str, object] = {"text": "line\n" * 40_000}
+    request_ids = [str(uuid4()) for _ in range(3)]
+
+    async def handle(request: NativeRequest) -> dict[str, object]:
+        nonlocal revision
+        revision += 1
+        host._extension_hub._notify_status()
+        handled.set()
+        return large_result if request.request_id == request_ids[1] else {"revision": revision}
+
+    status = Mock(side_effect=lambda: {"revision": revision})
+    monkeypatch.setattr(host, "handle", handle)
+    monkeypatch.setattr(host, "status", status)
+
+    raw_write, fd = os.write, output.fileno()
+    short_write = asyncio.Event()
+
+    def record_write(out_fd: int, data: Buffer) -> int:
+        if out_fd == fd and not short_write.is_set():
+            # Write a real prefix without depending on the kernel's pipe capacity or page size.
+            view = memoryview(data)
+            if len(view) > 1:
+                written = raw_write(out_fd, view[: len(view) // 2])
+                short_write.set()
+                return written
+        return raw_write(out_fd, data)
+
+    monkeypatch.setattr(os, "write", record_write)
+    with _native_pipe() as (stdin, commands):
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS), asyncio.TaskGroup() as tasks:
+            serving = tasks.create_task(_serve_native_stream(host, input_stream=stdin, output_stream=output))
+            for request_id in request_ids:
+                commands.write(_wire_record("revoke_shell", request_id=request_id))
+                await handled.wait()
+                handled.clear()
+            heartbeat = asyncio.Event()
+            asyncio.get_running_loop().call_soon(heartbeat.set)
+            await heartbeat.wait()
+            _assert_stalled_output(host, fd, status)
+
+            async with _read_native_pipe(reader, prefill_bytes=prefill_bytes) as stream:
+                await short_write.wait()
+                assert json.loads(await stream.readline()) == host.hello()
+                responses = [json.loads(await stream.readline()) for _ in request_ids]
+                assert [(item["type"], item["request_id"], item["ok"]) for item in responses] == [
+                    ("response", request_id, True) for request_id in request_ids
+                ]
+                assert [item["result"] for item in responses] == [{"revision": 1}, large_result, {"revision": 3}]
+                first = json.loads(await stream.readline())
+                assert first == {"v": NATIVE_PROTOCOL_VERSION, "type": "status", "sequence": 1, "status": host.status()}
+                revision += 1
+                host._extension_hub._notify_status()
+                latest = json.loads(await stream.readline())
+                assert latest == {**first, "sequence": 2, "status": host.status()}
+
+                commands.close()
+                await serving
+                output.close()
+                assert await stream.read() == b""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["writable", "stalled", "broken"])
+async def test_full_stdout_pipe_cleans_up_on_eof(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    full_native_pipe: tuple[BinaryIO, BinaryIO, int],
+    mode: str,
+) -> None:
+    reader, output, prefill_bytes = full_native_pipe
+    host = _host(tmp_path)
+    stopped = asyncio.Event()
+    shutdown = host.shutdown
+
+    async def notify_shutdown() -> None:
+        await shutdown()
+        stopped.set()
+
+    monkeypatch.setattr(host, "shutdown", notify_shutdown)
+    if mode == "stalled":
+        monkeypatch.setattr(native_host, "_OUTPUT_DRAIN_TIMEOUT_SECONDS", 0.05)
+
+    fd = output.fileno()
+    request_ids = [str(uuid4()) for _ in range(2)]
+    records = b"".join(_wire_record("status", request_id=request_id) for request_id in request_ids)
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS), asyncio.TaskGroup() as tasks:
+        serving = tasks.create_task(_serve_native_stream(host, input_stream=io.BytesIO(records), output_stream=output))
+        await stopped.wait()
+        assert not os.get_blocking(fd)
+        assert not serving.done()
+
+        if mode == "writable":
+            async with _read_native_pipe(reader, prefill_bytes=prefill_bytes) as stream:
+                await serving  # The helper cannot return while its response bytes are still queued.
+                assert os.get_blocking(fd)
+                assert not asyncio.get_running_loop().remove_writer(fd)
+                output.close()
+                frames = [json.loads(line) for line in (await stream.read()).splitlines()]
+            assert frames[0]["type"] == "hello"
+            assert [(frame["type"], frame["request_id"], frame["ok"]) for frame in frames[1:]] == [
+                ("response", request_id, True) for request_id in request_ids
+            ]
+        else:
+            if mode == "broken":
+                reader.close()
+            await asyncio.wait_for(serving, timeout=0.5)
+            assert os.get_blocking(fd)
+            assert not asyncio.get_running_loop().remove_writer(fd)
+
+
+@pytest.mark.asyncio
+async def test_full_stdout_pipe_skips_drain_when_cancelled_after_eof(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    full_native_pipe: tuple[BinaryIO, BinaryIO, int],
+) -> None:
+    _, output, _ = full_native_pipe
+    fd = output.fileno()
+    host = _host(tmp_path)
+    shutdown = host.shutdown
+    shutdown_pending = asyncio.Event()
+    release_shutdown = asyncio.Event()
+
+    async def pause_shutdown() -> None:
+        await shutdown()
+        shutdown_pending.set()
+        await release_shutdown.wait()
+
+    monkeypatch.setattr(host, "shutdown", pause_shutdown)
+    monkeypatch.setattr(native_host, "_OUTPUT_DRAIN_TIMEOUT_SECONDS", SETTLE_TIMEOUT_SECONDS)
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS), asyncio.TaskGroup() as tasks:
+        serving = tasks.create_task(_serve_native_stream(host, input_stream=io.BytesIO(), output_stream=output))
+        try:
+            await shutdown_pending.wait()
+            assert not os.get_blocking(fd)
+            serving.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(serving), timeout=1)
+        finally:
+            release_shutdown.set()
+
+    assert os.get_blocking(fd)
+    assert not asyncio.get_running_loop().remove_writer(fd)
+
+
 @pytest.mark.parametrize("immediate_action", ["grant_control", "revoke_control", "decide_shell", "revoke_shell"])
 def test_stream_caps_regular_requests_and_preserves_revoke_lane(immediate_action: str) -> None:
     class SaturatedHost:
@@ -2545,6 +2750,7 @@ def test_stream_caps_regular_requests_and_preserves_revoke_lane(immediate_action
             self.release = asyncio.Event()
             self.active = 0
             self.maximum_active = 0
+            self._overlays = OverlayHost()
             self.revoked = False
 
         def hello(self) -> dict[str, object]:
@@ -3060,6 +3266,184 @@ def _mock_macos_permissions(monkeypatch: pytest.MonkeyPatch) -> dict[str, bool]:
         ),
     )
     return perms
+
+
+@pytest.fixture
+def direct_capture_framework(monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, bool], Mock]:
+    perms = _mock_macos_permissions(monkeypatch)
+    perms["ax"] = perms["sr"] = True
+    monkeypatch.setattr("platform.mac_ver", lambda: ("14.0", ("", "", ""), ""))
+    shared = Mock(side_effect=lambda _exclude, _on_screen, complete: complete(object(), None))
+    shareable = SimpleNamespace(
+        getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler_=shared,
+    )
+    monkeypatch.setitem(sys.modules, "ScreenCaptureKit", SimpleNamespace(SCShareableContent=shareable))
+    monkeypatch.setitem(sys.modules, "objc", SimpleNamespace(autorelease_pool=nullcontext))
+    return perms, shared
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("os_name", "version", "supported"),
+    [("darwin", "14.0", True), ("darwin", "13.6", False), ("linux", "14.0", False)],
+)
+async def test_direct_capture_capability_is_inert_on_launch_and_status(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    direct_capture_framework: tuple[dict[str, bool], Mock],
+    os_name: str,
+    version: str,
+    *,
+    supported: bool,
+) -> None:
+    _, shared = direct_capture_framework
+    frameworks = Mock(side_effect=AssertionError("Status must not load ScreenCaptureKit"))
+    monkeypatch.setattr(macos_capture, "_frameworks", frameworks)
+    monkeypatch.setattr(sys, "platform", os_name)
+    monkeypatch.setattr("platform.mac_ver", lambda: (version, ("", "", ""), ""))
+    host = _host(tmp_path)
+    if not supported:
+        with pytest.raises(NativeProtocolError) as caught:
+            await _native(host, "check_direct_capture")
+        assert caught.value.code == "direct_capture_check_unavailable"
+
+    output = io.BytesIO()
+    await _serve_native_stream(host, input_stream=io.BytesIO(_wire_record("status") * 2), output_stream=output)
+    hello, initial, *polls = map(json.loads, output.getvalue().splitlines())
+    assert hello["type"] == "hello"
+    for status in [initial["status"], *(poll["result"]["status"] for poll in polls)]:
+        permissions = status["device"]["permissions"]
+        if supported:
+            assert permissions["direct_capture_check_supported"] is True
+        else:
+            assert "direct_capture_check_supported" not in permissions
+    assert len(polls) == 2
+    shared.assert_not_called()
+    frameworks.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_direct_capture_rejects_nonempty_parameters_at_dispatch(tmp_path: Path) -> None:
+    request = parse_native_request(_wire_record("check_direct_capture", {"window_id": 123}))
+    with pytest.raises(NativeProtocolError, match="Action parameters are missing or unsupported") as caught:
+        await _host(tmp_path).handle(request)
+    assert caught.value.code == "invalid_request"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", ["ax", "sr"])
+async def test_direct_capture_requires_both_preflights_without_requesting_permission(
+    tmp_path: Path,
+    direct_capture_framework: tuple[dict[str, bool], Mock],
+    missing: str,
+) -> None:
+    perms, shared = direct_capture_framework
+    perms[missing] = False
+    with pytest.raises(NativeProtocolError) as caught:
+        await _native(_host(tmp_path), "check_direct_capture")
+    assert caught.value.code == "permission_missing"
+    shared.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "code"),
+    [
+        ("denial", "direct_capture_check_failed"),
+        ("exception", "direct_capture_check_failed"),
+        ("timeout", "direct_capture_check_timeout"),
+    ],
+)
+async def test_direct_capture_errors_are_fixed_on_the_wire(
+    tmp_path: Path,
+    direct_capture_framework: tuple[dict[str, bool], Mock],
+    failure: str,
+    code: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _, shared = direct_capture_framework
+    detail = "synthetic private window title"
+    if failure == "denial":
+        shared.side_effect = lambda _exclude, _on_screen, complete: complete(None, detail)
+    elif failure == "exception":
+        shared.side_effect = RuntimeError(detail)
+    else:
+        shared.side_effect = TimeoutError(detail)
+    with pytest.raises(NativeProtocolError) as caught:
+        await _native(_host(tmp_path), "check_direct_capture")
+    error = caught.value.to_payload()
+    assert error["code"] == code
+    assert detail not in json.dumps(error)
+    assert detail not in caplog.text
+    assert caught.value.__cause__ is None
+    shared.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_direct_capture_has_empty_result_and_no_readiness_change(
+    tmp_path: Path,
+    direct_capture_framework: tuple[dict[str, bool], Mock],
+) -> None:
+    _, shared = direct_capture_framework
+    host = _host(tmp_path)
+    before = host.status()
+    assert await _native(host, "check_direct_capture") == {}
+    assert host.status() == before
+    shared.assert_called_once()
+    await host.shutdown()
+    with pytest.raises(NativeProtocolError) as caught:
+        await _native(host, "check_direct_capture")
+    assert caught.value.code == "not_running"
+    shared.assert_called_once()
+
+
+def test_direct_capture_does_not_block_setup_status_revoke_or_shutdown(
+    tmp_path: Path,
+    direct_capture_framework: tuple[dict[str, bool], Mock],
+) -> None:
+    _, shared = direct_capture_framework
+    release = Event()
+    workers: list[Thread] = []
+
+    async def scenario() -> None:
+        runtime = FakeRuntime()
+        host = _host(tmp_path, runtime)
+        _seed_config(tmp_path)
+        await host.handle(_request("start"))
+        loop, entered = asyncio.get_running_loop(), asyncio.Event()
+
+        def stalled_selector(_exclude: bool, _on_screen: bool, complete: Callable[[object, None], None]) -> None:
+            workers.append(current_thread())
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(3)
+            complete(object(), None)
+
+        shared.side_effect = stalled_selector
+        check = asyncio.create_task(_native(host, "check_direct_capture"))
+        try:
+            async with asyncio.timeout(2):
+                async with host._setup_lock:
+                    await entered.wait()  # The explicit check must start even during setup.
+                    assert "status" in await _native(host, "status")
+                    await _native(host, "revoke_control")
+                    assert runtime.revoked == 1
+                    with pytest.raises(NativeProtocolError) as busy:
+                        await _native(host, "check_direct_capture")
+                    assert busy.value.code == "direct_capture_check_failed"
+                    shared.assert_called_once()
+                await host.shutdown()
+                assert not check.done()
+        finally:
+            check.cancel()
+            await asyncio.gather(check, return_exceptions=True)
+
+    try:
+        asyncio.run(scenario())
+        assert workers[0].is_alive()  # The event loop must not join the stalled OS worker on exit.
+    finally:
+        release.set()
+        for worker in workers:
+            worker.join(timeout=3)
 
 
 def _status_event(controller: PinnedMatrixDevice, requester_id: str, agent_name: str) -> AuthenticatedToDeviceEvent:
@@ -3935,3 +4319,123 @@ async def test_native_host_browser_extension_state_tracks_session_separately_fro
             writer.close()
             await host.shutdown()
             await hub.stop()
+
+
+@pytest.mark.asyncio
+async def test_yield_status_uses_starting_slots_account_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Emit both transitions via the normal NDJSON writer, without attaching Matrix or native APIs."""
+    host = _host(tmp_path)
+    _seed_config(tmp_path)
+    output = io.BytesIO()
+
+    async def start(runtime: _NativeBridgeRuntime) -> None:
+        callback = runtime._on_foreground_yield_changed
+        assert callback is not None
+        callback(True)
+        callback(False)
+
+    async def read(_stream: object) -> bytes:
+        await host.handle(_request("start"))
+        return b""
+
+    monkeypatch.setattr(_NativeBridgeRuntime, "start", start)
+    monkeypatch.setattr(native_host, "_read_native_line", read)
+    await _serve_native_stream(host, input_stream=io.BytesIO(), output_stream=output)
+    frames = [json.loads(line) for line in output.getvalue().splitlines()]
+    assert [frame for frame in frames if frame["type"] == "foreground_yield"] == [
+        {"v": 2, "type": "foreground_yield", "account_key": _ACCOUNT_KEY, "yielding": state} for state in (True, False)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_default_native_runtime_binds_and_retires_account_hud(
+    tmp_path: Path,
+    offline_runtime_session: _OfflineMatrix,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Thread device HUD state through the production runtime/session factories, not a custom runtime."""
+    _mock_macos_permissions(monkeypatch)
+    _seed_config(tmp_path)
+    provider = Mock()
+    monkeypatch.setattr("mindroom.desktop.bridge_session.LocalDesktopProvider", lambda **_: provider)
+    monkeypatch.setattr("mindroom.desktop.bridge_session.DesktopBridge", ManualBridge)
+    monkeypatch.setattr(
+        native_host,
+        "_NativeBridgeRuntime",
+        partial(_NativeBridgeRuntime, deps=offline_runtime_session.deps),
+    )
+    host = _host(tmp_path)
+    host._overlays.windows(frozenset({7}), available=False)
+    try:
+        await host.handle(_request("start"))
+        bridge = offline_runtime_session.bridge()
+        assert bridge.overlay is not None
+        assert bridge.overlay.account == _ACCOUNT_KEY
+        assert bridge.approval_interlock is host._approval_interlock
+        provider.set_excluded_window_ids.assert_called_once_with(frozenset({7}), frozenset({7}))
+        await host.handle(_request("stop"))
+        assert bridge.overlay is None
+        host._overlays.windows(frozenset({8}), available=False)
+        provider.set_excluded_window_ids.assert_called_once_with(frozenset({7}), frozenset({7}))
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="POSIX native stdio pipes")
+async def test_broken_stdout_fences_all_slots_while_stdin_stays_open(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Losing the Stop channel must fence every account before waiting for an active gesture to release."""
+    draining, release = asyncio.Event(), asyncio.Event()
+    fenced: list[FakeRuntime] = []
+
+    class ActiveRuntime(FakeRuntime):
+        def fence(self) -> None:
+            fenced.append(self)
+
+        async def stop(self) -> None:
+            assert len(fenced) == 2
+            draining.set()
+            await release.wait()
+            await super().stop()
+
+    host = _host(tmp_path)
+    runtimes = [ActiveRuntime(), ActiveRuntime()]
+    for key, runtime in zip((_ACCOUNT_KEY, "a" * 64), runtimes, strict=True):
+        slot = host._slots.resolve(key, create=True)
+        slot.runtime = runtime
+        host._slots.accounts[key] = slot
+        await runtime.start()
+    shutdown = AsyncMock(wraps=host.shutdown)
+    monkeypatch.setattr(host, "shutdown", shutdown)
+    with _native_pipe() as (stdin, commands), _native_pipe() as (reader, output):
+        serving = asyncio.create_task(_serve_native_stream(host, input_stream=stdin, output_stream=output))
+        try:
+            assert json.loads(await asyncio.to_thread(reader.readline))["type"] == "hello"
+            host._overlays.windows(frozenset({12}), available=True)
+            assert host._overlays.show(_ACCOUNT_KEY, str(uuid4()), {"type": "confirm_show"})
+            commands.write(b'{"v":')  # A partial record cannot hold shutdown hostage either.
+            reader.close()
+            assert host._on_yield is not None
+            host._on_yield(_ACCOUNT_KEY, True)
+            await asyncio.wait_for(draining.wait(), timeout=2)
+            assert fenced == runtimes
+            assert host._overlays.confirming()
+            assert host._overlays._windows == frozenset({12})
+            assert not serving.done()
+            for request in (_request("grant_control", duration_seconds=60), _request("start")):
+                with pytest.raises(NativeProtocolError, match=r"not running|shutting down"):
+                    await host.handle(request)
+            release.set()
+            await asyncio.wait_for(asyncio.shield(serving), timeout=2)
+            assert not commands.closed
+        finally:
+            release.set()
+            commands.close()
+            await serving
+    shutdown.assert_awaited_once()
+    assert [runtime.stopped for runtime in runtimes] == [1, 1]
+    assert not host._overlays.confirming()
+    assert not host._overlays._windows

@@ -10,7 +10,6 @@ import {
   personalScopeLine,
   removeLimitWarning,
   sharedAccountBody,
-  sharedAccountStatus,
   sharedAgentNote,
 } from "./accountCopy";
 
@@ -27,15 +26,6 @@ describe("account copy", () => {
     );
   });
 
-  it("says who a connected account is shared with", () => {
-    expect(sharedAccountStatus("team@example.org", "Shared Dev")).toBe(
-      "Connected as team@example.org · shared with everyone using Shared Dev",
-    );
-    expect(sharedAccountStatus(null, "Shared Dev")).toBe(
-      "Connected · shared with everyone using Shared Dev",
-    );
-  });
-
   it("describes a disconnect with the services that stop working", () => {
     expect(
       disconnectDescription("GitHub", "Personal Mind", [
@@ -48,6 +38,36 @@ describe("account copy", () => {
     expect(disconnectDescription("GitHub", "Personal Mind", [])).toBe(
       "This removes the saved GitHub connection for Personal Mind.",
     );
+  });
+
+  it.each(["user", "unscoped", "user_agent", "shared"] as const)(
+    "describes local dependents and cross-agent impact for a %s disconnect",
+    (scope) => {
+      const impact = "This also affects other agents that use this connection.";
+      const text = disconnectDescription(
+        "GitHub",
+        "Personal Mind",
+        ["GitHub"],
+        scope,
+      );
+      expect(text).toContain(
+        "On this agent, these services stop working until an account is connected again: GitHub.",
+      );
+      if (scope === "user" || scope === "unscoped")
+        expect(text).toContain(impact);
+      else expect(text).not.toContain(impact);
+    },
+  );
+
+  it("does not warn about other agents for a service with its own account", () => {
+    const text = disconnectDescription(
+      "GitHub",
+      "Personal Mind",
+      [],
+      "user",
+      "Repository",
+    );
+    expect(text).not.toContain("other agents");
   });
 
   it("tells managers and others who can change the keys of a shared agent", () => {

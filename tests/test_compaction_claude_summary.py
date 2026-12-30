@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
     from pathlib import Path
 
-    from mindroom.llm.provider import ModelProvider
+    from mindroom.llm.provider import ModelIdentity, ModelProvider
     from mindroom.llm.usage import MessageMetrics
 
 pytestmark = pytest.mark.asyncio
@@ -245,3 +245,42 @@ async def test_a_refused_summary_still_records_its_usage(route: str, tmp_path: P
             on_usage=on_usage,
         )
     assert [(usage.tokens.input_tokens, usage.tokens.output_tokens) for usage in recorded] == [(3000, 7)]
+
+
+@pytest.mark.parametrize("route", sorted(_ROUTES))
+@pytest.mark.parametrize("stop_reason", ["end_turn", "max_tokens"])
+@pytest.mark.parametrize("thinking", ["Thinking about the task.", ""], ids=["thinking", "omitted-thinking"])
+async def test_reasoning_only_summary_distinguishes_refusal_from_output_limit(
+    route: str,
+    stop_reason: str,
+    thinking: str,
+    tmp_path: Path,
+) -> None:
+    """Claude completed without visible text, unless an explicit cap cut off the response."""
+    recorded: list[tuple[ModelIdentity, MessageMetrics]] = []
+
+    async def on_usage(identity: ModelIdentity, usage: MessageMetrics, **_attempt_details: object) -> None:
+        recorded.append((identity, usage))
+
+    def respond(_request: httpx.Request) -> httpx.Response:
+        return sse_reply(
+            [{"type": "thinking", "thinking": thinking, "signature": "signed"}],
+            stop_reason=stop_reason,
+            usage={"input_tokens": 3000, "output_tokens": 27},
+        )
+
+    model = _model(route, tmp_path, respond)
+    error = ModelSafeguardRefusal if stop_reason == "end_turn" else CompactionSummaryOutputLimitError
+    with pytest.raises(error) as raised:
+        await generate_compaction_summary(
+            model=model,
+            summary_input="Conversation",
+            summary_prompt="Summarize",
+            timeout_seconds=10,
+            on_usage=on_usage,
+        )
+    [(identity, usage)] = recorded
+    assert (identity.id, identity.provider) == (model.identity.id, model.identity.provider)
+    assert (usage.tokens.input_tokens, usage.tokens.output_tokens) == (3000, 27)
+    if isinstance(refusal := raised.value, ModelSafeguardRefusal):
+        assert (refusal.model_id, refusal.provider, refusal.usage) == (identity.id, identity.provider, usage)

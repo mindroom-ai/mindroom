@@ -2,26 +2,30 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, replace
+from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
-from mindroom.constants import JOB_ACKNOWLEDGED_BY_KEY, LEGACY_COST_ID, WORKFLOW_RECEIPT_PREFIX
+from mindroom.delegation.audit import child_record_receipt
 from mindroom.delegation.cost import SubagentCost, carried_subagent_cost
+from mindroom.delegation.lifecycle import child_tool_result
 from mindroom.delegation.sessions import SubagentSessionError, subagent_recovery_lock
 from mindroom.delegation.state import TERMINAL_CHILD_STATUSES, DelegationChild, interrupted_by_restart
 from mindroom.event_journal.tool_jobs import job_delegation_id_from_payload
+from mindroom.logging_config import get_logger
+from mindroom.run_metadata_keys import LEGACY_COST_ID
 from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload
 from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, JobRecoveryBlockedError, JobSpec
+from mindroom.workflow_constants import JOB_ACKNOWLEDGED_BY_KEY, WORKFLOW_RECEIPT_PREFIX
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 
+    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.state import DelegationTerminalStatus
 
 __all__ = [
-    "DELEGATION_VETOED_KEY",
     "carried_job_cost",
     "child_snapshot",
     "delegation_child",
@@ -30,18 +34,18 @@ __all__ = [
     "reconcile_delegation",
 ]
 
-DELEGATION_VETOED_KEY = "delegation_vetoed"
+logger = get_logger(__name__)
 
 
 def child_snapshot(child: DelegationChild) -> dict[str, Any]:
     """Keep execution identity in metadata; the job outcome owns retained result text."""
-    return asdict(replace(child, result=None))
+    return replace(child, result=None).to_dict()
 
 
 def delegation_child(job: BackgroundJob) -> DelegationChild:
     """Reconstruct the child a subagent job saved in its adapter."""
     if job.kind != "delegation":
-        msg = "Job does not represent a native delegation."
+        msg = "Job does not represent a subagent call."
         raise SubagentSessionError(msg)
     return DelegationChild.from_dict(job.adapter["child"])
 
@@ -72,16 +76,40 @@ async def carried_job_cost(
     return carried_subagent_cost(ran, _job_acknowledgers(await load_jobs(tuple(ids))) if ids else {}, received)
 
 
-def delegation_outcome(status: DelegationTerminalStatus, text: str) -> BackgroundOutcome:
-    """Keep a child's full text in the job payload; job metadata keeps only its summary."""
-    return BackgroundOutcome(status, text, result_payload=encode_result_payload(ToolResultPayload(value=text)))
+def delegation_outcome(
+    status: DelegationTerminalStatus,
+    text: str,
+    *,
+    delivery: str | dict[str, object] | None = None,
+) -> BackgroundOutcome:
+    """Keep the full delivery in the job payload and summarize its text separately."""
+    payload = encode_result_payload(ToolResultPayload(value=text if delivery is None else delivery))
+    return BackgroundOutcome(status, text, result_payload=payload)
 
 
-def _terminal(child: DelegationChild) -> BackgroundOutcome | None:
+async def _terminal(
+    child: DelegationChild,
+    config: Config | None,
+    runtime_paths: RuntimePaths | None,
+) -> BackgroundOutcome | None:
     # A child rebuilt from its saved snapshot has no result, so cleanup must settle it.
     if child.result is None or child.status not in TERMINAL_CHILD_STATUSES:
         return None
-    outcome = delegation_outcome(cast("DelegationTerminalStatus", child.status), child.result)
+    delivery = None
+    if child.workflow_run_id is None:
+        receipt = f"Subagent ID: {child.subagent_id}"
+        if config is not None and runtime_paths is not None:
+            try:
+                receipt = await child_record_receipt(child, config=config, runtime_paths=runtime_paths)
+            except Exception as exc:
+                # Failure to reopen the optional audit record must not replace a known terminal outcome.
+                logger.warning(
+                    "delegation_record_receipt_unavailable",
+                    delegation_id=child.delegation_id,
+                    error_type=type(exc).__name__,
+                )
+        delivery = await child_tool_result(child, child.result, receipt, failed=child.status != "completed")
+    outcome = delegation_outcome(cast("DelegationTerminalStatus", child.status), child.result, delivery=delivery)
     if interrupted_by_restart(child):
         # A turn a restart cut short interrupts its job, which the runtime may continue; any other end is the job's.
         outcome.status = "interrupted"
@@ -92,6 +120,7 @@ async def reconcile_delegation(
     job: BackgroundJob,
     *,
     cleanup: Callable[[DelegationChild], Awaitable[None]],
+    config: Config | None = None,
     runtime_paths: RuntimePaths | None = None,
     child: DelegationChild | None = None,
 ) -> BackgroundOutcome | None:
@@ -101,18 +130,19 @@ async def reconcile_delegation(
     """
     if job.kind != "delegation":
         return None
+    live = child is not None
     child = child or delegation_child(job)
-    if _terminal(child) is None:
-        if runtime_paths is not None:
+    if child.result is None or child.status not in TERMINAL_CHILD_STATUSES:
+        if live or runtime_paths is None:
+            await cleanup(child)
+        else:
             with subagent_recovery_lock(child.subagent_id, runtime_paths) as acquired:
                 if not acquired:
                     msg = "Native child is still executing; recovery cannot settle it."
                     raise JobRecoveryBlockedError(msg)
                 await cleanup(child)
-        else:
-            await cleanup(child)
     job.adapter["child"] = child_snapshot(child)
-    return _terminal(child)
+    return await _terminal(child, config, runtime_paths)
 
 
 def delegation_job(
@@ -120,6 +150,8 @@ def delegation_job(
     operation: Callable[[], Awaitable[BackgroundOutcome]],
     *,
     cleanup: Callable[[DelegationChild], Awaitable[None]],
+    config: Config | None = None,
+    runtime_paths: RuntimePaths | None = None,
 ) -> JobSpec:
     """Return the job that runs ``operation`` for ``child``, known as that child, and settles it with ``cleanup``.
 
@@ -140,5 +172,5 @@ def delegation_job(
         kind="delegation",
         adapter=adapter,
         operation=run,
-        cancel=partial(reconcile_delegation, cleanup=cleanup, child=child),
+        cancel=partial(reconcile_delegation, cleanup=cleanup, child=child, config=config, runtime_paths=runtime_paths),
     )

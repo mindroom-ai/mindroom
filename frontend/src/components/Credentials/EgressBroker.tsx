@@ -453,7 +453,7 @@ function ServiceSection({
       )}
       {services && services.length > 0 && (
         <div className="overflow-hidden rounded-md border border-border/60">
-          <EgressServiceTable label={`Services for ${agentLabel}`}>
+          <EgressServiceTable dashboard label={`Services for ${agentLabel}`}>
             <EgressServiceRows
               secretPath={(serviceName) =>
                 withAgentName(

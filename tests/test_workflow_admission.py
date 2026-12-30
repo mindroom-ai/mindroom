@@ -149,7 +149,7 @@ async def test_call_that_waits_for_its_run_itself_asks_again_until_the_check_ans
 
     assert (asked.count(WorkflowRunState.STARTING), len(stack.scripts.launched)) == (3, 2)
     await stack.finish_attempt(result="the report")
-    assert await call == "the report"
+    assert json.loads(await call)["report"] == "the report"
 
 
 @pytest.mark.asyncio

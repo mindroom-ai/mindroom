@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, BinaryIO, Protocol, cast
 
 from yarl import URL
 
+from mindroom.desktop import macos_capture
 from mindroom.desktop.account_key import desktop_account_key, is_desktop_account_key, normalize_homeserver_url
 from mindroom.desktop.browser_extension_hub import BrowserExtensionHub
 from mindroom.desktop.command_journal import (
@@ -52,8 +53,10 @@ from mindroom.desktop.native_protocol import (
     NativeProtocolError,
     NativeRequest,
     encode_native_message,
+    native_computer_metadata,
     parse_native_request,
 )
+from mindroom.desktop.overlay import OverlayHost
 from mindroom.desktop.shell import DesktopApprovalInterlock
 from mindroom.file_locks import async_exclusive_file_lock
 
@@ -64,25 +67,31 @@ if TYPE_CHECKING:
     from mindroom.desktop.bridge import DesktopBridge
     from mindroom.desktop.bridge_session import DesktopBridgeSession, DesktopBridgeSessionDeps
     from mindroom.desktop.browser_contract import NativeBrowserProvider
+    from mindroom.desktop.live_helper import LiveHelper
     from mindroom.desktop.local_browser_runtime import CDPTargetClassifications
+    from mindroom.desktop.overlay import DesktopOverlay
+    from mindroom.desktop.provider import LocalDesktopProvider
     from mindroom.desktop.session import DesktopMatrixSession
     from mindroom.matrix.device_identity import PinnedMatrixDevice
 
 
 logger = logging.getLogger(__name__)
 
-_CAPABILITIES = ("observe", "control", "browser", "files", "shell", "multi_account")
+_CAPABILITIES = ("observe", "control", "browser", "files", "shell", "multi_account", "overlay_v1", "live_desktop_v1")
 _DEVICE_ACTIONS = frozenset(
     {
         "status",
         "dashboard_configuration",
         "request_permission",
         "inspect_browser_extension",
+        "check_direct_capture",
         "install_browser_extension",
     },
 )
 _MAX_REGULAR_NATIVE_REQUESTS = 4
 _MAX_STOP_NATIVE_REQUESTS = 1
+_OUTPUT_DRAIN_TIMEOUT_SECONDS = 1.0
+_OUTPUT_WRITE_CHUNK_BYTES = 65536
 # Allow the bounded launchctl (5s) and lsof (10s) checks to finish, including on stdin EOF.
 _DASHBOARD_LOOKUP_TIMEOUT_SECONDS = 20
 _SSO_CALLBACK_TIMEOUT_SECONDS = 120
@@ -95,6 +104,11 @@ _CONFIG_EDIT_FIELDS = {
 _IMMEDIATE_NATIVE_ACTIONS = frozenset(
     {
         "status",
+        # Inline replies must bypass the setup lock, including while stopping a slot.
+        "set_excluded_windows",
+        "overlay_event",
+        "live_desktop_packet",
+        "live_desktop_close",
         # Grant shares revoke's ordered lane, so a revoke sent after a grant always lands after it.
         "grant_control",
         "revoke_control",
@@ -148,13 +162,20 @@ class _NativeDesktopHost:
         self._login_task: asyncio.Task[object] | None = None
         self._extension_start_lock = asyncio.Lock()
         self._slots = DesktopAccountSlots(runtime_paths)
-        self._approval_interlock = DesktopApprovalInterlock()
+        self._overlays = OverlayHost()
+        self._approval_interlock = DesktopApprovalInterlock(
+            prompt_visible=self._overlays.confirming,
+            before_prompt=self._overlays.before_approval,
+        )
+        self._live: tuple[str, str, LiveHelper] | None = None
+        self._emit_live: Callable[[dict[str, object]], None] | None = None
         self._cdp_instances: dict[str, CDPTargetClassifications] = {}
         self._stop_all_epoch = 0
         self._host_lock_fd: int | None = None
         self._config_mutations = 0
         self._shutting_down = False
         self._helper_stopped = False
+        self._on_yield: Callable[[str, bool], None] | None = None
         if self._dependencies.extension_hub is not None:
             self._extension_hub = self._dependencies.extension_hub
             self._owns_extension_hub = False
@@ -189,10 +210,14 @@ class _NativeDesktopHost:
     def status(self) -> dict[str, object]:
         """Return device-wide state and each account's redacted status."""
         state = "stopping" if self._shutting_down else "stopped" if self._helper_stopped else "running"
+        permissions = _permission_status()
+        if macos_capture.is_supported_platform():
+            permissions["direct_capture_check_supported"] = True
         return {
             "device": {
+                **native_computer_metadata(),
                 "helper": {"state": state, "version": self._helper_version},
-                "permissions": _permission_status(),
+                "permissions": permissions,
                 "extension_peer": self._extension_hub.status_summary(),
             },
             "accounts": {key: self._account_status(slot) for key, slot in sorted(self._slots.accounts.items())},
@@ -307,16 +332,85 @@ class _NativeDesktopHost:
 
     async def handle(self, request: NativeRequest) -> dict[str, object]:
         """Execute one request and return a redacted result."""
+        if request.action.startswith("live_desktop_"):
+            try:
+                return await self._live_request(request)
+            except Exception:
+                raise NativeProtocolError(
+                    "live_unavailable",
+                    "Live control requires one paired, authorized window and an active private share.",
+                ) from None
         if request.action in _IMMEDIATE_NATIVE_ACTIONS or request.action in {
             "start",
             "stop",
             "dashboard_configuration",
             "inspect_browser_extension",
+            "check_direct_capture",
         }:
             return await self._handle_guarded(request)
         async with self._setup_lock:
             self._require_available()
             return await self._handle_guarded(request)
+
+    async def _live_request(self, request: NativeRequest) -> dict[str, object]:
+        self._require_available()
+        account, params = _split_account_key(request.parameters)
+        share = _required_text(params, "share_id")
+        emit = self._emit_live
+        if not account or emit is None:
+            raise ValueError
+        if request.action == "live_desktop_open":
+            from mindroom.desktop.live_helper import LiveHelper
+
+            if self._live is not None:
+                raise ValueError
+            slot = self._slots.resolve(account)
+            runtime = slot.runtime
+
+            def active() -> bool:
+                return (
+                    not self._shutting_down
+                    and slot.runtime is runtime
+                    and not slot.stop_task
+                    and not slot.startup_task
+                    and sum(item.active for item in self._slots.accounts.values()) == 1
+                )
+
+            if not isinstance(runtime, _NativeBridgeRuntime) or not active():
+                raise ValueError
+            bridge = runtime.live_bridge()
+
+            def send(packet: str | None) -> None:
+                if not self._live or self._live[2] is not helper:
+                    return
+                message: dict[str, object] = {"v": 2, "account_key": account, "share_id": share}
+                if packet is None:
+                    self._live = None
+                    message["type"] = "live_desktop_closed"
+                else:
+                    message.update(type="live_desktop_packet", packet=packet)
+                emit(message)
+
+            helper = LiveHelper(bridge, params, send, active=active)
+            self._live = account, share, helper
+            await helper.open()
+        elif self._live and self._live[:2] == (account, share):
+            helper = self._live[2]
+            if request.action == "live_desktop_close":
+                _expect_keys(params, {"share_id"})
+                helper.close()
+            elif request.action == "live_desktop_packet":
+                _expect_keys(params, {"share_id", "packet"})
+                packet = params["packet"]
+                if not isinstance(packet, str) or not 0 < len(packet) <= 12_000:
+                    helper.close()
+                    raise ValueError
+                helper.packet(packet)
+            else:
+                raise ValueError
+        else:
+            raise ValueError
+        return {}
 
     def _require_available(self) -> None:
         if self._shutting_down:
@@ -326,6 +420,20 @@ class _NativeDesktopHost:
         action, parameters = request.action, request.parameters
         slot: DesktopAccountSlot | None = None
         try:
+            if action in {"set_excluded_windows", "overlay_event"}:
+                # Already validated by the v2 parser. Accept orderOut even after its slot stops.
+                if action == "overlay_event":
+                    self._overlays.event(str(parameters["account_key"]), cast("dict[str, object]", parameters["event"]))
+                else:
+                    windows = cast("list[int]", parameters["window_ids"])
+                    self._overlays.windows(
+                        frozenset(windows),
+                        interactive=frozenset(cast("list[int]", parameters.get("interactive_window_ids", windows))),
+                        available=parameters["overlay_available"] is True,
+                    )
+                    if not self._overlays.available and self._live:
+                        self._live[2].close()
+                return {}
             if action in _DEVICE_ACTIONS:
                 return await self._dispatch_device(action, parameters)
             if action == "stop" and _optional_bool(parameters, "all"):
@@ -382,6 +490,13 @@ class _NativeDesktopHost:
 
             _expect_keys(parameters, set())
             return {"installation": await asyncio.to_thread(inspect_browser_extension)}
+        if action == "check_direct_capture":
+            _expect_keys(parameters, set())
+            self._require_available()
+            if self._helper_stopped:
+                raise NativeProtocolError("not_running", "The native desktop helper has stopped.")
+            await _check_direct_capture()
+            return {}
         if action == "install_browser_extension":
             from mindroom.desktop.browser_extension_install import install_browser_extension
 
@@ -717,6 +832,10 @@ class _NativeDesktopHost:
         return {"status": self.status()}
 
     def _begin_slot_start(self, slot: DesktopAccountSlot) -> asyncio.Task[None]:
+        def on_yield(yielding: bool) -> None:
+            if self._on_yield is not None:
+                self._on_yield(slot.account_key, yielding)
+
         async def start() -> None:
             try:
                 if config.browser.enabled and config.browser.mode == "extension":
@@ -731,6 +850,8 @@ class _NativeDesktopHost:
                         extension_hub=self._extension_hub,
                         cdp_instances=self._cdp_instances,
                         approval_interlock=self._approval_interlock,
+                        on_foreground_yield_changed=on_yield,
+                        overlay_factory=lambda provider: self._overlays.attach(slot.account_key, provider),
                     )
                 )
                 await runtime.start()
@@ -806,6 +927,8 @@ class _NativeDesktopHost:
     async def shutdown(self) -> None:
         """Fence all slots immediately, then drain before closing the device hub."""
         self._shutting_down = True
+        if self._live:
+            self._live[2].close()
         if self._login_task is not None and not self._login_task.cancelling():
             self._login_task.cancel()
         try:
@@ -1006,13 +1129,17 @@ class _NativeBridgeRuntime:
         *,
         extension_hub: BrowserExtensionHub | None = None,
         approval_interlock: DesktopApprovalInterlock | None = None,
+        on_foreground_yield_changed: Callable[[bool], None] | None = None,
+        overlay_factory: Callable[[LocalDesktopProvider], DesktopOverlay] | None = None,
         cdp_instances: dict[str, CDPTargetClassifications] | None = None,
     ) -> None:
         self._runtime_paths, self._config = runtime_paths, config
         self._deps = deps
         self._extension_hub = extension_hub
         self._cdp_instances = cdp_instances
+        self._overlay_factory = overlay_factory
         self._approval_interlock = approval_interlock
+        self._on_foreground_yield_changed = on_foreground_yield_changed
         self._session: DesktopBridgeSession | None = None
         self._opened_session: dict[str, str] = {}
         self._supervisor: asyncio.Task[None] | None = None
@@ -1042,6 +1169,8 @@ class _NativeBridgeRuntime:
             extension_hub=self._extension_hub,
             cdp_instances=self._cdp_instances,
             approval_interlock=self._approval_interlock,
+            on_foreground_yield_changed=self._on_foreground_yield_changed,
+            overlay_factory=self._overlay_factory,
             deps=self._deps,
         )
         self._supervisor = asyncio.create_task(self._supervise(self._session), name="native_desktop_supervisor")
@@ -1200,6 +1329,15 @@ class _NativeBridgeRuntime:
         if session is None:
             raise ValueError("The desktop bridge is not running.")
         return session
+
+    def live_bridge(self) -> DesktopBridge:
+        """Bind cancellation to the exact helper UI; never enable actions on headless hosts."""
+        bridge = self._required_bridge()
+        overlay = bridge.overlay
+        if overlay is None or not overlay.host.available:
+            raise ValueError
+        bridge.live_overlay_cancel = lambda session: overlay.cancel(session_id=session)
+        return bridge
 
     def _required_bridge(self) -> DesktopBridge:
         return self._required_session().bridge
@@ -1402,53 +1540,215 @@ async def _pair(
         await owner.close()
 
 
+class _NativeOutputWriter:
+    """Write protocol records in order without blocking the loop on a pipe or socket."""
+
+    def __init__(
+        self,
+        output_stream: BinaryIO,
+        *,
+        loop: asyncio.AbstractEventLoop,
+        on_drained: Callable[[], None],
+        on_broken: Callable[[], None],
+    ) -> None:
+        self._stream = output_stream
+        self._loop = loop
+        self._on_drained = on_drained
+        self._on_broken = on_broken
+        self._fd: int | None = None
+        self._was_blocking = True
+        self._buffer = bytearray()
+        self._writer_registered = False
+        self._broken = False
+        self._closing = False
+        self._drained = asyncio.Event()
+        self._drained.set()
+
+        if os.name == "nt":
+            return
+        try:
+            fd = output_stream.fileno()
+            mode = os.fstat(fd).st_mode
+        except (AttributeError, OSError, ValueError):  # Includes io.UnsupportedOperation from BytesIO.
+            return
+        if not (stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)):
+            return
+        try:
+            output_stream.flush()  # Keep any earlier buffered bytes ahead of raw writes.
+            self._was_blocking = os.get_blocking(fd)
+            os.set_blocking(fd, False)
+        except OSError:
+            self._mark_broken()
+            return
+        self._fd = fd
+
+    @property
+    def broken(self) -> bool:
+        """Whether an output error has stopped all further writes."""
+        return self._broken
+
+    @property
+    def stalled(self) -> bool:
+        """Whether the pipe has unwritten bytes queued."""
+        return bool(self._buffer)
+
+    def write(self, data: bytes) -> None:
+        """Write or enqueue a frame, preserving its order relative to earlier frames."""
+        if self._broken or not data:
+            return
+        if self._fd is None:
+            try:
+                self._stream.write(data)
+                self._stream.flush()
+            except OSError:
+                self._mark_broken()
+            return
+        self._buffer.extend(data)
+        self._drained.clear()
+        if not self._writer_registered:
+            self._flush()
+
+    def _flush(self) -> None:
+        fd = self._fd
+        assert fd is not None
+        while self._buffer and not self._broken:
+            try:
+                written = os.write(fd, memoryview(self._buffer)[:_OUTPUT_WRITE_CHUNK_BYTES])
+            except BlockingIOError:
+                if not self._writer_registered:
+                    self._loop.add_writer(fd, self._flush)
+                    self._writer_registered = True
+                return
+            except OSError:
+                self._mark_broken()
+                return
+            if written <= 0:
+                self._mark_broken()
+                return
+            del self._buffer[:written]
+        was_pending = self._writer_registered
+        self._remove_writer()
+        self._drained.set()
+        if was_pending and not self._closing:
+            self._on_drained()
+
+    def _remove_writer(self) -> None:
+        if self._fd is not None and self._writer_registered:
+            self._loop.remove_writer(self._fd)
+            self._writer_registered = False
+
+    def _mark_broken(self) -> None:
+        self._remove_writer()
+        self._buffer.clear()
+        self._broken = True
+        self._drained.set()
+        self._on_broken()
+        logger.debug("Native desktop output is no longer writable")
+
+    async def aclose(self, *, drain: bool) -> None:
+        """Optionally drain queued frames within a deadline, then restore the fd."""
+        self._closing = True
+        try:
+            if drain and self._fd is not None and not self._broken and self._buffer:
+                self._flush()
+                if self._buffer and not self._broken:
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(self._drained.wait(), timeout=_OUTPUT_DRAIN_TIMEOUT_SECONDS)
+        finally:
+            self._remove_writer()
+            if self._fd is not None:
+                with suppress(OSError):
+                    os.set_blocking(self._fd, self._was_blocking)
+
+
 async def _serve_native_stream(
     host: _NativeDesktopHost,
     *,
     input_stream: BinaryIO,
     output_stream: BinaryIO,
 ) -> None:
-    """Serve bounded NDJSON until the parent closes stdin."""
+    """Serve bounded NDJSON until stdin closes or stdout can no longer carry Stop status."""
+    serving = asyncio.current_task()
+    assert serving is not None
+    reading: asyncio.Task[bytes] | None = None
+    shutdown: asyncio.Task[None] | None = None
+
+    def begin_shutdown() -> asyncio.Task[None]:
+        nonlocal shutdown
+        if shutdown is None:
+            shutdown = asyncio.create_task(host.shutdown(), name="native_desktop_shutdown")
+            # Losing the pipe is not proof of orderOut. Keep the input fence and exclusions through drain.
+            host._overlays.disconnect()
+        return shutdown
+
+    def output_broken() -> None:
+        # A write can fail from a loop callback while stdin is idle or only a partial record has arrived.
+        begin_shutdown()
+        if reading is not None:
+            reading.cancel()
+
     sequence = 0
-    emit_lock = asyncio.Lock()
     last_status = ""
+    status_changed = asyncio.Event()
+    output = _NativeOutputWriter(
+        output_stream,
+        loop=asyncio.get_running_loop(),
+        on_drained=status_changed.set,
+        on_broken=output_broken,
+    )
 
-    async def emit(payload: dict[str, object]) -> None:
-        async with emit_lock:
-            output_stream.write(encode_native_message(payload))
-            output_stream.flush()
+    def emit(payload: dict[str, object]) -> None:
+        output.write(encode_native_message(payload))
 
-    async def emit_status_if_changed() -> None:
+    pending_yields: dict[str, bool] = {}
+
+    def emit_yield(account_key: str, yielding: bool) -> None:
+        # Coalesce by account while the output pipe is full, like the status watcher.
+        if output.stalled:
+            pending_yields[account_key] = yielding
+            return
+        pending_yields.pop(account_key, None)
+        emit(
+            {
+                "v": NATIVE_PROTOCOL_VERSION,
+                "type": "foreground_yield",
+                "account_key": account_key,
+                "yielding": yielding,
+            },
+        )
+
+    def emit_overlay(payload: dict[str, object]) -> bool:
+        # Never add new work behind a stalled pipe. Withdrawals are bounded by outstanding requests.
+        command = cast("dict[str, object]", payload["command"])
+        if output.broken or (output.stalled and command["type"] not in {"clear", "confirm_cancel"}):
+            return False
+        emit(payload)
+        return not output.broken
+
+    def emit_status_if_changed() -> None:
         nonlocal last_status, sequence
+        for key, yielding in list(pending_yields.items()):
+            emit_yield(key, yielding)
+        if output.stalled or output.broken:
+            # The drain callback will ask for fresh status instead of queuing snapshots.
+            return
         status = host.status()
         rendered = repr(status)
         if rendered == last_status:
             return
         last_status = rendered
         sequence += 1
-        await emit({"v": NATIVE_PROTOCOL_VERSION, "type": "status", "sequence": sequence, "status": status})
-
-    status_changed = asyncio.Event()
-    unsubscribe_status = host._add_status_change_listener(status_changed.set)
+        emit({"v": NATIVE_PROTOCOL_VERSION, "type": "status", "sequence": sequence, "status": status})
 
     async def watch_status() -> None:
         while True:
             with suppress(TimeoutError):
                 await asyncio.wait_for(status_changed.wait(), timeout=1.0)
             status_changed.clear()
-            await emit_status_if_changed()
+            emit_status_if_changed()
 
-    await host._start_extension_hub()
-    await emit(host.hello())
-    await emit_status_if_changed()
-    watcher = asyncio.create_task(watch_status(), name="native_desktop_status")
-    regular_tasks: set[asyncio.Task[None]] = set()
-    dashboard_tasks: set[asyncio.Task[None]] = set()
-    stop_tasks: set[asyncio.Task[None]] = set()
-    stop_all_tasks: set[asyncio.Task[None]] = set()
-
-    async def respond_error(request_id: str | None, error: NativeProtocolError, *, version: int) -> None:
-        await emit(
+    def respond_error(request_id: str | None, error: NativeProtocolError, *, version: int) -> None:
+        emit(
             {
                 "v": version,
                 "type": "response",
@@ -1461,7 +1761,7 @@ async def _serve_native_stream(
     async def answer(request: NativeRequest) -> None:
         try:
             result = await host.handle(request)
-            await emit(
+            emit(
                 {
                     "v": request.version,
                     "type": "response",
@@ -1470,60 +1770,99 @@ async def _serve_native_stream(
                     "result": result,
                 },
             )
-            if request.action != "status":
-                await emit_status_if_changed()
+            if request.action not in {"status", "live_desktop_packet"}:
+                emit_status_if_changed()
         except NativeProtocolError as exc:
-            await respond_error(request.request_id, exc, version=request.version)
+            respond_error(request.request_id, exc, version=request.version)
 
     reached_eof = False
     try:
-        while line := await _read_native_line(input_stream):
-            try:
-                request = parse_native_request(line.rstrip(b"\r\n"))
-            except NativeProtocolError as exc:
-                await respond_error(exc.request_id, exc, version=exc.response_version)
-                continue
-            if request.action in _IMMEDIATE_NATIVE_ACTIONS:
-                await answer(request)
-                continue
-            if request.action == "stop":
-                tasks = stop_all_tasks if request.parameters.get("all") is True else stop_tasks
-                limit = _MAX_STOP_NATIVE_REQUESTS
-            elif request.action == "dashboard_configuration":
-                # An independent read-only lookup must neither wait for setup nor delay stop/revoke admission.
-                tasks, limit = dashboard_tasks, 1
-            else:
-                tasks, limit = regular_tasks, _MAX_REGULAR_NATIVE_REQUESTS
-            if len(tasks) >= limit:
-                await respond_error(
-                    request.request_id,
-                    NativeProtocolError(
-                        "busy",
-                        "The native desktop helper is handling its maximum number of local requests.",
-                        recovery="Wait for the current operation to finish, then retry.",
-                        retryable=True,
-                    ),
-                    version=request.version,
-                )
-                continue
-            task = asyncio.create_task(answer(request), name=f"native_desktop_request_{request.action}")
-            tasks.add(task)
-            task.add_done_callback(tasks.discard)
-            await asyncio.sleep(0)
-        reached_eof = True
-    finally:
-        # One-shot dashboard callers close stdin before reading the reply. Keep that bounded read
-        # alive on normal EOF, while shutdown starts fencing and cancelling other work immediately.
-        for task in regular_tasks if reached_eof else regular_tasks | dashboard_tasks:
-            task.cancel()
-        shutdown = asyncio.create_task(host.shutdown(), name="native_desktop_shutdown")
+        if not output.broken:
+            await host._start_extension_hub()
+        host._on_yield = emit_yield
+        host._overlays.emit = None if output.broken else emit_overlay
+        host._emit_live = emit
+        emit(host.hello())
+        emit_status_if_changed()
+        unsubscribe_status = host._add_status_change_listener(status_changed.set)
+        watcher = asyncio.create_task(watch_status(), name="native_desktop_status")
+        regular_tasks: set[asyncio.Task[None]] = set()
+        dashboard_tasks: set[asyncio.Task[None]] = set()
+        stop_tasks: set[asyncio.Task[None]] = set()
+        stop_all_tasks: set[asyncio.Task[None]] = set()
+
         try:
-            await asyncio.gather(*regular_tasks, *dashboard_tasks, *stop_tasks, *stop_all_tasks, return_exceptions=True)
+            while not output.broken:
+                reading = asyncio.create_task(_read_native_line(input_stream))
+                try:
+                    line = await reading
+                except asyncio.CancelledError:
+                    if not output.broken or serving.cancelling():
+                        raise
+                    break
+                if output.broken or not line:
+                    break
+                try:
+                    request = parse_native_request(line.rstrip(b"\r\n"))
+                except NativeProtocolError as exc:
+                    respond_error(exc.request_id, exc, version=exc.response_version)
+                    continue
+                if request.action in _IMMEDIATE_NATIVE_ACTIONS:
+                    await answer(request)
+                    continue
+                if request.action == "stop":
+                    tasks = stop_all_tasks if request.parameters.get("all") is True else stop_tasks
+                    limit = _MAX_STOP_NATIVE_REQUESTS
+                elif request.action == "dashboard_configuration":
+                    # An independent read-only lookup must neither wait for setup nor delay stop/revoke admission.
+                    tasks, limit = dashboard_tasks, 1
+                else:
+                    tasks, limit = regular_tasks, _MAX_REGULAR_NATIVE_REQUESTS
+                if len(tasks) >= limit:
+                    respond_error(
+                        request.request_id,
+                        NativeProtocolError(
+                            "busy",
+                            "The native desktop helper is handling its maximum number of local requests.",
+                            recovery="Wait for the current operation to finish, then retry.",
+                            retryable=True,
+                        ),
+                        version=request.version,
+                    )
+                    continue
+                task = asyncio.create_task(answer(request), name=f"native_desktop_request_{request.action}")
+                tasks.add(task)
+                task.add_done_callback(tasks.discard)
+                await asyncio.sleep(0)
+            reached_eof = not output.broken
         finally:
-            unsubscribe_status()
-            watcher.cancel()
-            await asyncio.gather(watcher, return_exceptions=True)
-            await shutdown
+            draining = begin_shutdown()
+            # One-shot dashboard callers close stdin before reading the reply. Keep that bounded read
+            # alive on normal EOF, while shutdown starts fencing and cancelling other work immediately.
+            for task in regular_tasks if reached_eof else regular_tasks | dashboard_tasks:
+                task.cancel()
+            try:
+                await asyncio.gather(
+                    *regular_tasks,
+                    *dashboard_tasks,
+                    *stop_tasks,
+                    *stop_all_tasks,
+                    return_exceptions=True,
+                )
+            finally:
+                unsubscribe_status()
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
+                await draining
+                host._overlays.windows(frozenset(), available=False)
+    except asyncio.CancelledError:
+        reached_eof = False  # Cancellation during shutdown must not start an output drain.
+        raise
+    finally:
+        host._on_yield = None
+        host._emit_live = None
+        host._overlays.emit = None
+        await output.aclose(drain=reached_eof)
 
 
 async def _read_native_line(input_stream: BinaryIO) -> bytes:
@@ -1646,6 +1985,23 @@ def _optional_controller_key(parameters: dict[str, object]) -> tuple[dict[str, o
         return parameters, None
     controller_key = _required_text(parameters, "controller_key")
     return {key: value for key, value in parameters.items() if key != "controller_key"}, controller_key
+
+
+async def _check_direct_capture() -> None:
+    try:
+        if macos_capture.is_supported_platform():
+            await macos_capture.check_direct_capture(lambda: _permission_status()["gui_permissions_ready"] is True)
+            return
+    except PermissionError:
+        raise NativeProtocolError(
+            "permission_missing",
+            "Grant Accessibility and Screen Recording before checking.",
+        ) from None
+    except TimeoutError:
+        raise NativeProtocolError("direct_capture_check_timeout", "The macOS direct capture check timed out.") from None
+    except Exception:
+        raise NativeProtocolError("direct_capture_check_failed", "The macOS direct capture check failed.") from None
+    raise NativeProtocolError("direct_capture_check_unavailable", "Direct capture checks require macOS 14 or later.")
 
 
 def _permission_status() -> dict[str, object]:

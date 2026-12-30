@@ -5,6 +5,8 @@ from __future__ import annotations
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+from typing import TYPE_CHECKING
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -15,10 +17,15 @@ from nio.store import DefaultStore
 from nio.store._sqlite_lease import FileLease
 
 from mindroom.event_journal.store import EventJournalStore
-from mindroom.matrix._owned_session import MatrixCredentials, open_owned_matrix_session
+from mindroom.matrix import _owned_session
+from mindroom.matrix._owned_session import MatrixCredentials, OwnedMatrixSession, open_owned_matrix_session
 from mindroom.matrix.client_session import olm_store_dir
 from mindroom.matrix.legacy_crypto_upgrade import retire_legacy_crypto_recovery
+from mindroom.startup_errors import PermanentStartupError
 from tests.test_matrix_agent_manager import _runtime_paths
+
+if TYPE_CHECKING:
+    from mindroom.constants import RuntimePaths
 
 ACCOUNT = "@bot:example.org"
 ROOM = "!room:example.org"
@@ -80,6 +87,21 @@ def _legacy_crypto(
     return account.identity_keys, inbound, ciphertext
 
 
+async def _open_session(
+    runtime: RuntimePaths,
+    journal: EventJournalStore,
+    config: DurableSyncConfig | None = None,
+) -> OwnedMatrixSession:
+    return await open_owned_matrix_session(
+        "https://example.org",
+        MatrixCredentials(ACCOUNT, DEVICE, "test-token"),
+        runtime,
+        consumer_store=journal.principal(ACCOUNT),
+        new_consumer_generation=uuid4(),
+        config=DurableSyncConfig() if config is None else config,
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("recovery", ["pending", "gap", "abandoned", "clean"])
 async def test_owned_startup_retires_legacy_recovery_without_changing_keys(tmp_path: Path, recovery: str) -> None:
@@ -87,18 +109,10 @@ async def test_owned_startup_retires_legacy_recovery_without_changing_keys(tmp_p
     runtime = _runtime_paths(tmp_path)
     keys, inbound, ciphertext = _legacy_crypto(olm_store_dir(ACCOUNT, runtime), recovery)
     journal = EventJournalStore.open_sqlite(tmp_path / "journal.db")
-    principal = journal.principal(ACCOUNT)
     first_consumer = None
     try:
         for _ in range(2):
-            opened = await open_owned_matrix_session(
-                "https://example.org",
-                MatrixCredentials(ACCOUNT, DEVICE, "test-token"),
-                runtime,
-                consumer_store=principal,
-                new_consumer_generation=uuid4(),
-                config=DurableSyncConfig(),
-            )
+            opened = await _open_session(runtime, journal)
             try:
                 assert opened.client.device_id == DEVICE
                 assert opened.client.olm is not None
@@ -154,14 +168,7 @@ async def test_durable_crypto_store_is_never_migrated_again(tmp_path: Path) -> N
     _legacy_crypto(path, "clean")
     journal = EventJournalStore.open_sqlite(tmp_path / "journal.db")
     try:
-        opened = await open_owned_matrix_session(
-            "https://example.org",
-            MatrixCredentials(ACCOUNT, DEVICE, "test-token"),
-            runtime,
-            consumer_store=journal.principal(ACCOUNT),
-            new_consumer_generation=uuid4(),
-            config=DurableSyncConfig(),
-        )
+        opened = await _open_session(runtime, journal)
         await opened.session.close()
         await opened.client.close()
         database_path = path / f"{ACCOUNT}_{DEVICE}.db"
@@ -183,6 +190,44 @@ async def test_durable_crypto_store_is_never_migrated_again(tmp_path: Path) -> N
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("restored_legacy", [False, True])
+async def test_bound_crypto_startup_does_not_retire_legacy_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    restored_legacy: bool,
+) -> None:
+    """A bound restart opens the same durable stream, or refuses a legacy restore without retiring it."""
+    runtime = _runtime_paths(tmp_path)
+    path = olm_store_dir(ACCOUNT, runtime)
+    database = path / f"{ACCOUNT}_{DEVICE}.db"
+    journal = EventJournalStore.open_sqlite(tmp_path / "journal.db")
+    try:
+        opened = await _open_session(runtime, journal)
+        await opened.session.close()
+        await opened.client.close()
+        retirement = Mock(wraps=retire_legacy_crypto_recovery)
+        monkeypatch.setattr(_owned_session, "retire_legacy_crypto_recovery", retirement)
+        if restored_legacy:
+            database.rename(database.with_suffix(".durable"))
+            _legacy_crypto(path, "pending")
+            with pytest.raises(PermanentStartupError, match="outstanding legacy recovery"):
+                await _open_session(runtime, journal)
+            with closing(sqlite3.connect(database)) as connection:
+                assert connection.execute("SELECT COUNT(*) FROM pendingtimelineevents").fetchone() == (1,)
+        else:
+            reopened = await _open_session(runtime, journal)
+            try:
+                assert reopened.consumer == opened.consumer
+                assert reopened.session.stream_id == opened.session.stream_id
+            finally:
+                await reopened.session.close()
+                await reopened.client.close()
+        retirement.assert_not_called()
+    finally:
+        await journal.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("sliding", [False, True])
 async def test_legacy_sync_checkpoint_is_not_adopted(tmp_path: Path, sliding: bool) -> None:
     """Retired checkpoints cannot select the wrong transport or skip the fresh baseline."""
@@ -195,13 +240,10 @@ async def test_legacy_sync_checkpoint_is_not_adopted(tmp_path: Path, sliding: bo
     journal = EventJournalStore.open_sqlite(tmp_path / "journal.db")
     try:
         for _ in range(2):
-            opened = await open_owned_matrix_session(
-                "https://example.org",
-                MatrixCredentials(ACCOUNT, DEVICE, "test-token"),
+            opened = await _open_session(
                 runtime,
-                consumer_store=journal.principal(ACCOUNT),
-                new_consumer_generation=uuid4(),
-                config=DurableSyncConfig(sliding=SlidingSyncConfig() if sliding else None),
+                journal,
+                DurableSyncConfig(sliding=SlidingSyncConfig() if sliding else None),
             )
             try:
                 assert opened.client.olm is not None

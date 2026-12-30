@@ -17,10 +17,10 @@ from mindroom.dispatch_source import HOOK_SOURCE_KIND
 from mindroom.event_journal.models import ConversationPage, VisibleMessage
 from mindroom.llm.provider import TokenCounter
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
+from mindroom.matrix.event_types import AGENT_CALL_STATE_EVENT_TYPE
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.matrix_rtc import call_origin
 from mindroom.matrix_rtc.call_origin import (
-    AGENT_CALL_STATE_EVENT_TYPE,
     CallOrigin,
     CallOriginContext,
     _CallBriefMessage,

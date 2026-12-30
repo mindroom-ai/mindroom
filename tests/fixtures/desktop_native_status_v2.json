@@ -196,6 +196,9 @@
         }
       },
       "device": {
+        "computer_name": "fixture-computer",
+        "hostname": "fixture-computer.local",
+        "platform": "darwin",
         "extension_peer": {
           "attached_tab_count": 0,
           "browser_name": null,
@@ -432,6 +435,9 @@
         }
       },
       "device": {
+        "computer_name": "fixture-computer",
+        "hostname": "fixture-computer.local",
+        "platform": "darwin",
         "extension_peer": {
           "attached_tab_count": 0,
           "browser_name": null,
@@ -464,6 +470,9 @@
     "zero_accounts": {
       "accounts": {},
       "device": {
+        "computer_name": "fixture-computer",
+        "hostname": "fixture-computer.local",
+        "platform": "darwin",
         "extension_peer": {
           "attached_tab_count": 0,
           "browser_name": null,

@@ -74,7 +74,7 @@ def test_saas_default_config_models_match_central_defaults() -> None:
 
 
 def test_saas_default_config_works_with_only_an_openrouter_key() -> None:
-    """Hosted tenants may only have an OpenRouter key, so router and memory must not need other providers."""
+    """Hosted tenants may only have an OpenRouter key for chat, memory, and voice."""
     repo_root = Path(__file__).resolve().parents[1]
     config_path = repo_root / "cluster" / "k8s" / "instance" / "default-config.yaml"
     config = Config.model_validate(yaml.safe_load(config_path.read_text(encoding="utf-8")))
@@ -89,6 +89,11 @@ def test_saas_default_config_works_with_only_an_openrouter_key() -> None:
     assert config.voice.stt.host == model_defaults.OPENROUTER_BASE_URL_DEFAULT
     assert config.voice.stt.credentials_service == "openrouter"
     assert config.models[config.voice.intelligence.model].provider == "openrouter"
+    voice_tool = next(
+        tool for tool in config.personal_agents["mind"].agent.tools if tool.name == "matrix_voice_message"
+    )
+    assert voice_tool.defer is True
+    assert voice_tool.overrides == {"model": "hexgrad/kokoro-82m", "voice": "af_heart"}
     embedder = config.memory.embedder
     assert embedder.provider == "openai"
     assert embedder.config.host == model_defaults.OPENROUTER_BASE_URL_DEFAULT
@@ -111,10 +116,12 @@ def test_saas_default_config_is_generated_from_config_init(tmp_path: Path) -> No
     generated = sync_config.saas_config()
 
     assert yaml.safe_load(config_path.read_text(encoding="utf-8")) == generated
+    assert "include_personal_rooms" not in generated["matrix_space"]
     assert generated["agents"] == {}
     assert "matrix_username" not in generated["personal_agents"]["mind"]
     agent = generated["personal_agents"]["mind"]["agent"]
     assert agent["skill_learning"] == {"enabled": True}
+    assert {"match": "matrix_api_write", "action": "require_approval"} in generated["tool_approval"]["rules"]
     assert {"match": "publish_report", "action": "require_approval"} in generated["tool_approval"]["rules"]
     # An explicit worker_tools list would override the chart's sandbox routing for execution tools.
     assert "worker_tools" not in generated["defaults"]
@@ -134,8 +141,19 @@ def test_saas_default_config_is_generated_from_config_init(tmp_path: Path) -> No
         },
     )
     config = validate_config_with_runtime(generated, runtime)
+    assert config.tool_approval.default == "auto_approve"
+    assert not any(rule.matches_tool("matrix_api_read") for rule in config.tool_approval.rules)
     mind_tools = config.personal_agents["mind"].agent.tools
-    assert {"triggers", "report_publishing", "thread_snooze"} <= {tool.name for tool in mind_tools if tool.defer}
+    assert {
+        "triggers",
+        "report_publishing",
+        "thread_snooze",
+        "personal_status",
+        "desktop",
+        "matrix_voice_message",
+        "matrix_api",
+        "code_mode",
+    } <= {tool.name for tool in mind_tools if tool.defer}
     excluded_tools = {"update_awareness", "script", "workflow", "mcp_matrix_mcp"}
     assert excluded_tools.isdisjoint(tool.name for tool in [*mind_tools, *config.defaults.tools])
     assert "update_awareness" not in yaml.dump(generated)
@@ -212,16 +230,17 @@ async def test_saas_default_plans_native_compaction_on_sol_with_mounted_key(tmp_
     assert native.native_compaction.threshold == config.defaults.compaction.threshold_tokens == 200_000
 
 
-def test_saas_named_gemini_preset_uses_current_hydrogen() -> None:
-    """The named Hydrogen preset should use the current Gemini 4 Hydrogen model."""
-    expected_model = "google/gemini-4-hydrogen"
+def test_saas_named_gemini_preset_uses_current_helium() -> None:
+    """The named Helium preset should use the current Gemini Helium model."""
+    expected_model = "google/gemini-helium"
     superseded_models = {
         "google/gemini-3-flash-preview",
         "google/gemini-3.5-flash",
         "google/gemini-3.8-flash",
+        "google/gemini-4-hydrogen",
     }
 
-    assert model_defaults._SAAS_MODEL_PRESETS["gemini_hydrogen"].id == expected_model
+    assert model_defaults._SAAS_MODEL_PRESETS["gemini_helium"].id == expected_model
     assert superseded_models.isdisjoint(preset.id for preset in model_defaults._SAAS_MODEL_PRESETS.values())
 
 
@@ -233,7 +252,7 @@ def test_anthropic_frontier_presets_use_current_models() -> None:
     vertex_alternatives = dict(model_defaults.CONFIG_INIT_MODEL_ALTERNATIVES["vertexai_claude"])
 
     assert anthropic_alternatives["fable"] == model_defaults.ModelPreset("anthropic", "claude-fable-5-2", 1_000_000)
-    assert anthropic_alternatives["opus"] == model_defaults.ModelPreset("anthropic", "claude-opus-5-5", 1_000_000)
+    assert anthropic_alternatives["opus"] == model_defaults.ModelPreset("anthropic", "claude-opus-5-6", 1_000_000)
     assert model_defaults.CONFIG_INIT_MODEL_PRESETS["bedrock_claude"] == model_defaults.ModelPreset(
         "bedrock_claude",
         "anthropic.claude-opus-5-5",
@@ -251,7 +270,7 @@ def test_anthropic_frontier_presets_use_current_models() -> None:
     )
     assert openrouter_alternatives["opus"] == model_defaults.ModelPreset(
         "openrouter",
-        "anthropic/claude-opus-5.5",
+        "anthropic/claude-opus-5.6",
         1_000_000,
     )
     assert vertex_alternatives["fable"] == model_defaults.ModelPreset(
@@ -261,7 +280,7 @@ def test_anthropic_frontier_presets_use_current_models() -> None:
     )
     assert vertex_alternatives["opus"] == model_defaults.ModelPreset(
         "vertexai_claude",
-        "claude-opus-5-5",
+        "claude-opus-5-6",
         1_000_000,
     )
     assert model_defaults._SAAS_MODEL_PRESETS["fable"] == model_defaults.ModelPreset(
@@ -271,7 +290,7 @@ def test_anthropic_frontier_presets_use_current_models() -> None:
     )
     assert model_defaults._SAAS_MODEL_PRESETS["opus"] == model_defaults.ModelPreset(
         "openrouter",
-        "anthropic/claude-opus-5.5",
+        "anthropic/claude-opus-5.6",
         1_000_000,
     )
 
@@ -279,8 +298,8 @@ def test_anthropic_frontier_presets_use_current_models() -> None:
 @pytest.mark.parametrize(
     ("model_id", "supported"),
     [
-        ("claude-opus-5-5", True),
-        ("claude-sonnet-5-5", True),
+        ("claude-opus-5-6", True),
+        ("claude-sonnet-5-6", True),
         ("claude-haiku-5-5", True),
         ("claude-fable-5-2", True),
         ("claude-opus-5", True),
@@ -353,11 +372,11 @@ def test_current_google_and_openrouter_specialist_models() -> None:
     """Google media and OpenRouter specialist presets should use current IDs."""
     openrouter_alternatives = dict(model_defaults.CONFIG_INIT_MODEL_ALTERNATIVES["openrouter"])
 
-    assert model_defaults.GOOGLE_IMAGE == "gemini-nano-banana-2.1"
+    assert model_defaults.GOOGLE_IMAGE == "gemini-nano-banana-3"
     assert model_defaults.GOOGLE_VEO == "veo-3.1-generate-001"
-    assert openrouter_alternatives["gemini_hydrogen"] == model_defaults.ModelPreset(
+    assert openrouter_alternatives["gemini_helium"] == model_defaults.ModelPreset(
         "openrouter",
-        "google/gemini-4-hydrogen",
+        "google/gemini-helium",
         1_048_576,
     )
     assert "gemini_lite" not in openrouter_alternatives
@@ -374,7 +393,7 @@ def test_current_generation_media_models() -> None:
     assert model_defaults.OPENAI_TRANSCRIPTION == "gpt-transcribe"
     assert model_defaults.OPENAI_TTS == "gpt-realtime-2.1-mini"
     assert model_defaults.OPENAI_AVATAR_IMAGE == "gpt-image-2.6-sunburst"
-    assert model_defaults.OPENAI_AVATAR_PROMPT == "gpt-6.2-astra"
+    assert model_defaults.OPENAI_AVATAR_PROMPT == "gpt-6.3-astra"
     assert model_defaults.OPENAI_IMAGE == "gpt-image-2.6-sunburst"
     assert model_defaults.GROQ_TTS == "canopylabs/orpheus-v1-english"
     assert model_defaults.ELEVENLABS_TTS == "eleven_v4"
@@ -384,10 +403,10 @@ def test_sonnet_presets_use_current_generation() -> None:
     """Sonnet presets should track the current provider-specific Sonnet generation."""
     bedrock_alternatives = dict(model_defaults.CONFIG_INIT_MODEL_ALTERNATIVES["bedrock_claude"])
 
-    assert model_defaults.CONFIG_INIT_MODEL_PRESETS["anthropic"].id == "claude-sonnet-5-5"
-    assert model_defaults.CONFIG_INIT_MODEL_PRESETS["vertexai_claude"].id == "claude-sonnet-5-5"
-    assert model_defaults.CONFIG_INIT_MODEL_PRESETS["openrouter"].id == "anthropic/claude-sonnet-5.5"
-    assert model_defaults._SAAS_MODEL_PRESETS["sonnet"].id == "anthropic/claude-sonnet-5.5"
+    assert model_defaults.CONFIG_INIT_MODEL_PRESETS["anthropic"].id == "claude-sonnet-5-6"
+    assert model_defaults.CONFIG_INIT_MODEL_PRESETS["vertexai_claude"].id == "claude-sonnet-5-6"
+    assert model_defaults.CONFIG_INIT_MODEL_PRESETS["openrouter"].id == "anthropic/claude-sonnet-5.6"
+    assert model_defaults._SAAS_MODEL_PRESETS["sonnet"].id == "anthropic/claude-sonnet-5.6"
     assert bedrock_alternatives["sonnet"].id == "anthropic.claude-sonnet-5-5"
     assert bedrock_alternatives["haiku"].id == "anthropic.claude-haiku-5-5"
     assert "claude-sonnet-5" not in {
@@ -406,9 +425,10 @@ def test_openai_presets_use_current_models() -> None:
 
     assert model_defaults.CONFIG_INIT_MODEL_PRESETS["openai"] == model_defaults.ModelPreset(
         "openai",
-        "gpt-6.2-astra",
+        "gpt-6.3-astra",
         1_050_000,
     )
+    assert parse_openai_gpt_version(model_defaults.CONFIG_INIT_MODEL_PRESETS["openai"].id) == (6, 3)
     assert model_defaults.CONFIG_INIT_MODEL_PRESETS["codex"] == model_defaults.ModelPreset(
         "codex",
         "gpt-6.2-sol",
@@ -419,7 +439,7 @@ def test_openai_presets_use_current_models() -> None:
     assert dict(model_defaults.CONFIG_INIT_ADDITIONAL_MODELS["codex"]) == {
         "astra": model_defaults.ModelPreset(
             "codex",
-            "gpt-6.2-astra",
+            "gpt-6.3-astra",
             258_000,
             reasoning_effort="medium",
             display_name="Astra",
@@ -429,16 +449,16 @@ def test_openai_presets_use_current_models() -> None:
     assert model_defaults.CONFIG_INIT_HELPER_MODELS["codex"] == "luna"
     assert model_defaults.CONFIG_INIT_MODEL_PRESETS["claude_code"] == model_defaults.ModelPreset(
         "claude_code",
-        "claude-sonnet-5-5",
+        "claude-sonnet-5-6",
         200_000,
-        display_name="Claude Sonnet 5.5",
+        display_name="Claude Sonnet 5.6",
     )
     assert dict(model_defaults.CONFIG_INIT_ADDITIONAL_MODELS["claude_code"]) == {
         "opus": model_defaults.ModelPreset(
             "claude_code",
-            "claude-opus-5-5",
+            "claude-opus-5-6",
             200_000,
-            display_name="Claude Opus 5.5",
+            display_name="Claude Opus 5.6",
         ),
         "haiku": model_defaults.ModelPreset(
             "claude_code",
@@ -475,8 +495,8 @@ def test_glm_presets_use_current_generation() -> None:
     """GLM presets should track the current GLM generation on OpenRouter."""
     openrouter_alternatives = dict(model_defaults.CONFIG_INIT_MODEL_ALTERNATIVES["openrouter"])
 
-    assert model_defaults._SAAS_MODEL_PRESETS["glm"].id == "z-ai/glm-5.3"
-    assert openrouter_alternatives["glm"].id == "z-ai/glm-5.3"
+    assert model_defaults._SAAS_MODEL_PRESETS["glm"].id == "z-ai/glm-5.4"
+    assert openrouter_alternatives["glm"].id == "z-ai/glm-5.4"
 
 
 def test_config_init_openrouter_alternatives_cover_saas_openrouter_models() -> None:
@@ -496,14 +516,14 @@ def test_config_init_openrouter_alternatives_cover_saas_openrouter_models() -> N
 @pytest.mark.parametrize(
     ("model_id", "rejects"),
     [
-        ("claude-sonnet-5-5", True),
+        ("claude-sonnet-5-6", True),
         ("anthropic.claude-opus-5-5", True),
         ("anthropic/claude-fable-5.1", True),
         ("anthropic/claude-fable-5.2@preset/review", True),
-        ("anthropic/claude-opus-4.5@preset/claude-opus-5-5", False),
+        ("anthropic/claude-opus-4.5@preset/claude-opus-5-6", False),
         ("anthropic/claude-fable-5.2@preset/claude-opus-4-5", True),
         ("@preset/review", False),
-        ("Claude-Opus-5-5", True),
+        ("Claude-Opus-5-6", True),
         ("claude-sonnet-4-5", False),
         ("claude-opus-4-7", True),
         ("anthropic/claude-opus-4.8", True),
@@ -517,9 +537,9 @@ def test_config_init_openrouter_alternatives_cover_saas_openrouter_models() -> N
         ("claude-haiku-4-5", False),
         ("claude-haiku-5-5@20261001", True),
         ("us.anthropic.claude-opus-4-7-v1:0", True),
-        ("claude-opus-5-5-20261001", True),
+        ("claude-opus-5-6-20261001", True),
         ("bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0", False),
-        ("databricks-claude-sonnet-5-5", True),
+        ("databricks-claude-sonnet-5-6", True),
         ("anthropic/claude-fable-5.9", True),
         ("claude-opus-6-0", True),
         ("claude-nova-5-0", True),
@@ -527,11 +547,11 @@ def test_config_init_openrouter_alternatives_cover_saas_openrouter_models() -> N
         ("foreign/llama-3", False),
         ("anthropic/not-claude", False),
         ("vertex_ai/claude-opus-4-7@20260101", True),
-        ("azure_ai/claude-sonnet-5-5", True),
-        ("litellm_proxy/claude-sonnet-5-5", True),
+        ("azure_ai/claude-sonnet-5-6", True),
+        ("litellm_proxy/claude-sonnet-5-6", True),
         ("arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-3-5-sonnet-20241022-v2:0", False),
         ("arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-5-5-v1:0", True),
-        ("arn:aws:bedrock:us-west-2:123456789012:application-inference-profile/claude-sonnet-5-5", False),
+        ("arn:aws:bedrock:us-west-2:123456789012:application-inference-profile/claude-sonnet-5-6", False),
     ],
 )
 def test_claude_sampling_rule_reads_the_model_behind_any_route_spelling(model_id: str, *, rejects: bool) -> None:
@@ -549,6 +569,7 @@ def test_claude_sampling_rule_reads_the_model_behind_any_route_spelling(model_id
         ("gpt-5.5", True),
         ("gpt-5-2025-08-07", True),
         ("GPT-6-Astra", True),
+        ("gpt-6.3-astra", True),
         ("openai/gpt-6-luna", True),
         ("openai/gpt-6.2-sol@preset/review", True),
         ("OpenAI/GPT-6.2-sol@PRESET/review", True),
@@ -561,7 +582,7 @@ def test_claude_sampling_rule_reads_the_model_behind_any_route_spelling(model_id
         ("gpt-4.1", False),
         ("o3-mini", False),
         ("openai/gpt-4o", False),
-        ("anthropic/claude-sonnet-5.5", False),
+        ("anthropic/claude-sonnet-5.6", False),
         ("my-gpt-6-proxy", False),
     ],
 )

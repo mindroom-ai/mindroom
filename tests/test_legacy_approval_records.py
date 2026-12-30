@@ -302,7 +302,6 @@ def _manager(
         send_approval_delivery=send,
         cards=store.principal(_ROUTER),
         sender_bot=lambda _sender, _room_id: object() if sender_ready else None,
-        sender_device_id=AsyncMock(return_value="DEVICE"),
     )
 
 

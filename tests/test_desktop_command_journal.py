@@ -150,88 +150,21 @@ def test_offline_retirement_wraps_a_locked_journal(tmp_path: Path, monkeypatch: 
     retire_offline_controller(tmp_path, "removed")
 
 
-@pytest.mark.parametrize("existing_sqlite", [False, True])
-def test_legacy_receipts_import_without_repeating_started_control(tmp_path: Path, existing_sqlite: bool) -> None:
-    """Offline removal settles started work without claiming receipts meant for the primary controller."""
+def test_offline_retirement_settles_started_work(tmp_path: Path) -> None:
+    """Removing a controller records an unknown outcome for its interrupted work and never creates a journal."""
     path = desktop_journal_path(tmp_path)
-    secondary = "removed-secondary"
-    if existing_sqlite:
-        with closing(DesktopCommandJournal.load(path)) as journal:
-            journal.admit(COMMAND, FINGERPRINT, secondary)
-            journal.remember_started(COMMAND, FINGERPRINT, secondary)
-    else:
-        path.parent.mkdir(mode=0o700)
-    legacy = path.with_name("command_journal.json")
-    legacy.write_text(
-        json.dumps(
-            {
-                "v": 1,
-                "entries": [{"request_id": COMMAND.request_id, "command_fingerprint": FINGERPRINT, "response": None}],
-                "sequence_high_watermarks": [{"session_id": COMMAND.session_id, "sequence": 9}],
-            },
-        ),
-    )
-    legacy.chmod(0o600)
-    retire_offline_controller(tmp_path, secondary)
-    assert path.exists() is existing_sqlite
-    with closing(DesktopCommandJournal.load(path, controller_key="primary", legacy_path=legacy)) as journal:
-        entry = journal.get(COMMAND.request_id)
-        assert (entry.state, entry.response, entry.command) == ("started", None, None)
-        assert journal.sequence_error(COMMAND) is not None
-        retired = journal.get(COMMAND.request_id, secondary)
-        if existing_sqlite:
-            assert (retired.state, retired.response.result["action_outcome"]) == ("completed", "unknown")
-        else:
-            assert retired is None
+    retire_offline_controller(tmp_path, "removed")
+    assert not path.exists()
+    with closing(DesktopCommandJournal.load(path)) as journal:
+        journal.admit(COMMAND, FINGERPRINT, "removed")
+        journal.remember_started(COMMAND, FINGERPRINT, "removed")
+
+    retire_offline_controller(tmp_path, "removed")
+
+    with closing(DesktopCommandJournal.load(path)) as journal:
+        retired = journal.get(COMMAND.request_id, "removed")
+        assert (retired.state, retired.response.result["action_outcome"]) == ("completed", "unknown")
         assert not journal.has_pending_responses()
-
-
-def test_dangling_legacy_journal_symlink_is_skipped(tmp_path: Path) -> None:
-    """A missing legacy target is not a reason to refuse SQLite journal startup."""
-    legacy = tmp_path / "command_journal.json"
-    legacy.symlink_to(tmp_path / "missing.json")
-
-    journal = DesktopCommandJournal.load(tmp_path / "commands.sqlite3", legacy_path=legacy)
-    assert journal.queued() == []
-    journal.close()
-
-
-def test_malformed_legacy_import_preserves_existing_work_and_can_retry(tmp_path: Path) -> None:
-    """Reject the whole historical batch before adopting any receipt or sequence."""
-    path = tmp_path / "commands.sqlite3"
-    journal = DesktopCommandJournal.load(path)
-    journal.admit(COMMAND, FINGERPRINT)
-    journal.close()
-
-    legacy_entry = {"request_id": "legacy-1", "command_fingerprint": FINGERPRINT, "response": None}
-    payload = {
-        "v": 1,
-        "entries": [legacy_entry, {**legacy_entry, "request_id": "legacy-2", "command_fingerprint": "invalid"}],
-        "sequence_high_watermarks": [{"session_id": COMMAND.session_id, "sequence": 9}],
-    }
-    legacy = tmp_path / "command_journal.json"
-    legacy.write_text(json.dumps(payload), encoding="utf-8")
-    legacy.chmod(0o600)
-
-    with pytest.raises(DesktopCommandJournalError, match="legacy command journal is malformed"):
-        DesktopCommandJournal.load(path, legacy_path=legacy)
-
-    unchanged = DesktopCommandJournal.load(path)
-    assert unchanged.get("legacy-1") is None
-    assert unchanged.get("legacy-2") is None
-    assert unchanged.queued()[0].command == COMMAND
-    next_command = replace(COMMAND, request_id="next", sequence=2)
-    assert unchanged.sequence_error(next_command) is None
-    unchanged.close()
-
-    payload["entries"] = [legacy_entry]
-    legacy.write_text(json.dumps(payload), encoding="utf-8")
-    retried = DesktopCommandJournal.load(path, legacy_path=legacy)
-    assert retried.get("legacy-1").state == "started"
-    assert retried.get("legacy-1").command is None
-    assert retried.queued()[0].command == COMMAND
-    assert retried.sequence_error(next_command) is not None
-    retried.close()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Unix permission bits")
@@ -278,32 +211,25 @@ def test_delivered_rejections_do_not_accumulate_without_commands(tmp_path: Path)
         assert database.execute("SELECT COUNT(*) FROM responses").fetchone()[0] == 0
 
 
-def test_legacy_completed_receipts_wait_for_explicit_replay(tmp_path: Path) -> None:
-    """An unbound historical receipt must not be sent to the newly pinned controller."""
-    legacy = tmp_path / "command_journal.json"
-    legacy.write_text(
-        json.dumps(
-            {
-                "v": 1,
-                "entries": [
-                    {"request_id": "request-1", "command_fingerprint": FINGERPRINT, "response": RESPONSE.to_content()},
-                ],
-                "sequence_high_watermarks": [{"session_id": "session-1", "sequence": 1}],
-            },
-        ),
-    )
-    legacy.chmod(0o600)
+def test_a_completed_receipt_without_a_body_waits_for_its_replay(tmp_path: Path) -> None:
+    """Such a receipt, imported by an earlier release, is only answered when the same request comes again."""
     path = tmp_path / "commands.sqlite3"
-    journal = DesktopCommandJournal.load(path, legacy_path=legacy, controller_key="new-controller")
-    assert journal._pending_responses() == []
-    assert journal.get(COMMAND.request_id).response == RESPONSE
-    journal.close()
+    with closing(DesktopCommandJournal.load(path)) as journal:
+        journal.queue_response(RESPONSE)
+        ((delivery_id, _response),) = journal._pending_responses()
+        with journal._database as database:
+            database.execute(
+                "INSERT INTO commands(controller_key,request_id,fingerprint,state,delivery_id) "
+                "VALUES('',?,?,'completed',?)",
+                (COMMAND.request_id, FINGERPRINT, delivery_id),
+            )
+        journal.mark_delivered(delivery_id)
 
-    restored = DesktopCommandJournal.load(path, legacy_path=legacy, controller_key="new-controller")
-    assert restored._pending_responses() == []
-    restored.queue_response(RESPONSE)
-    assert [response for _, response in restored._pending_responses()] == [RESPONSE]
-    restored.close()
+    with closing(DesktopCommandJournal.load(path)) as journal:
+        assert journal._pending_responses() == []
+        assert journal.get(COMMAND.request_id).response == RESPONSE
+        journal.queue_response(RESPONSE)
+        assert [response for _, response in journal._pending_responses()] == [RESPONSE]
 
 
 @pytest.mark.parametrize("replacement_value", [1, 1.0])
@@ -361,32 +287,23 @@ def test_sequence_eviction_keeps_recently_used_sessions(tmp_path: Path) -> None:
     journal.close()
 
 
-def test_full_legacy_started_cache_does_not_block_new_admission(tmp_path: Path) -> None:
-    """Bodyless upgrade receipts remain replay tombstones outside the new inbox capacity."""
-    legacy = tmp_path / "command_journal.json"
-    legacy.write_text(
-        json.dumps(
-            {
-                "v": 1,
-                "entries": [
-                    {"request_id": f"legacy-{index}", "command_fingerprint": FINGERPRINT, "response": None}
-                    for index in range(1024)
-                ],
-                "sequence_high_watermarks": [],
-            },
-        ),
-    )
-    legacy.chmod(0o600)
-    journal = DesktopCommandJournal.load(tmp_path / "commands.sqlite3", legacy_path=legacy, max_entries=1)
+def test_receipts_without_a_body_do_not_block_new_admission(tmp_path: Path) -> None:
+    """Bodyless receipts remain replay tombstones outside the inbox capacity."""
+    with closing(DesktopCommandJournal.load(tmp_path / "commands.sqlite3", max_entries=1)) as journal:
+        with journal._database as database:
+            database.executemany(
+                "INSERT INTO commands(controller_key,request_id,fingerprint,state) VALUES('',?,?,'started')",
+                [("bodyless-0", FINGERPRINT), ("bodyless-1", FINGERPRINT)],
+            )
 
-    journal.admit(COMMAND, FINGERPRINT)
+        journal.admit(COMMAND, FINGERPRINT)
 
-    assert journal.queued()[0].command == COMMAND
-    old = replace(COMMAND, request_id="legacy-0")
-    journal.remember_response(old, FINGERPRINT, replace(RESPONSE, request_id=old.request_id))
-    assert journal.get(old.request_id).command is None
-    assert journal.get("legacy-1023").state == "started"
-    journal.close()
+        assert journal.started() == []
+        assert journal.queued()[0].command == COMMAND
+        old = replace(COMMAND, request_id="bodyless-0")
+        journal.remember_response(old, FINGERPRINT, replace(RESPONSE, request_id=old.request_id))
+        assert journal.get(old.request_id).command is None
+        assert journal.get("bodyless-1").state == "started"
 
 
 def test_pending_response_bound_includes_replayed_delivered_receipts(tmp_path: Path) -> None:

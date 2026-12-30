@@ -15,14 +15,13 @@ from mindroom.approval.tool_approval import tool_may_require_approval, toolkit_a
 from mindroom.approval.tool_owners import agent_rooms_preserved, check_prepared_catalog_authority
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.background_tasks import run_coroutine_until_complete
-from mindroom.constants import WORKFLOW_PEER_ACK_SEQS, WORKFLOW_PEER_CONTINUED, WORKFLOW_PEER_CONTINUED_ANSWER
 from mindroom.delegation.lifecycle import running_child_run
 from mindroom.delegation.state import child_execution_identity
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.request_size import request_sizer
 from mindroom.history.run_checkpoint import save_run_checkpoint
 from mindroom.llm.message_meta import MessageMeta
-from mindroom.llm.messages import Message, is_own_model_message
+from mindroom.llm.messages import Message
 from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_jobs.runtime import JobAccessError
 from mindroom.tool_system.context_scope import get_tool_runtime_context
@@ -30,6 +29,11 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import current_execution_identity, live_runtime_config
 from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.tool_hooks import given_secret_masker, implicit_tool_read_allowed
+from mindroom.workflow_constants import (
+    WORKFLOW_PEER_ACK_SEQS,
+    WORKFLOW_PEER_CONTINUED,
+    WORKFLOW_PEER_CONTINUED_ANSWER,
+)
 from mindroom.workflow_runs import peers
 
 if TYPE_CHECKING:
@@ -59,7 +63,6 @@ if TYPE_CHECKING:
     from mindroom.workflow_runs.store import WorkflowRunStore
 
 __all__ = [
-    "peer_continuation_answer",
     "peer_mail_hooks",
     "reconcile_peer_delivery",
     "workflow_peer_engine",
@@ -322,7 +325,7 @@ def peer_mail_hooks(  # noqa: C901 - Counts branches across the independent hook
 
     async def acknowledge(state: LoopState, request: ModelRequest, answer: Message) -> None:
         metadata = state.record.metadata
-        text = answer.get_content_string()
+        text = answer.authored_text()
         has_text = bool(text.strip())
         if metadata is not None and metadata.get(WORKFLOW_PEER_CONTINUED) and has_text:
             metadata[WORKFLOW_PEER_CONTINUED_ANSWER] = text
@@ -335,7 +338,7 @@ def peer_mail_hooks(  # noqa: C901 - Counts branches across the independent hook
             not state.can_request
             or metadata.get(WORKFLOW_PEER_CONTINUED)
             or turn.omitted_optional_tail
-            or not (text := turn.message.get_content_string()).strip()
+            or not (text := turn.message.authored_text()).strip()
         ):
             return PassText()
         if await load_delivery(state, first_only=True) is None:
@@ -345,20 +348,3 @@ def peer_mail_hooks(  # noqa: C901 - Counts branches across the independent hook
         return ContinueText(requires_optional_input=True)
 
     return stage, acknowledge, continue_for_mail
-
-
-def peer_continuation_answer(record: RunRecord, *, structured: bool) -> str:
-    """Hand over only the final answer for a schema, not a draft and its revision concatenated."""
-    metadata = record.metadata or {}
-    if structured and metadata.get(WORKFLOW_PEER_CONTINUED):
-        # A mid-turn fold may have replaced the last accepted answer with a summary.
-        fallback = metadata.get(WORKFLOW_PEER_CONTINUED_ANSWER)
-        return next(
-            (
-                text
-                for message in reversed(record.messages)
-                if is_own_model_message(message) and (text := message.get_content_string()).strip()
-            ),
-            fallback if isinstance(fallback, str) else "",
-        )
-    return record.handover_content or ""

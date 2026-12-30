@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom import constants
+from mindroom import run_metadata_keys
 from mindroom.history.storage import read_scope_seen_event_ids
 from mindroom.history.types import HistoryScope
 from mindroom.llm.messages import Message
@@ -67,8 +67,8 @@ def _run(run_id: str, *, agent_id: str = "code", content: str | None = None) -> 
         content=content or f"answer {run_id}",
         messages=[Message(role="user", content=f"question {run_id}")],
         metadata={
-            constants.MATRIX_EVENT_ID_METADATA_KEY: f"${run_id}",
-            constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: [f"${run_id}"],
+            run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: f"${run_id}",
+            run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: [f"${run_id}"],
         },
     )
 

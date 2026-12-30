@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 import pytest
 from PIL import Image
 
-from mindroom.desktop import macos_input
+from mindroom.desktop import macos_input, macos_secure_input, macos_skylight
 from mindroom.desktop.accessibility import (
     PRIMARY_SCREEN_APP_ID,
     AccessibilityActionOutcomeUnknownError,
@@ -29,20 +29,23 @@ from mindroom.desktop.accessibility import (
 )
 from mindroom.desktop.displays import DisplayGeometry, DisplayMappingError
 from mindroom.desktop.gui_actions import execute_batch_step, execute_fallback_control
-from mindroom.desktop.os_safety import UserInterruptedError
-from mindroom.desktop.protocol import DesktopCommand
+from mindroom.desktop.macos_event_source import PhysicalInputConflict
+from mindroom.desktop.macos_secure_input import SecureInputState
+from mindroom.desktop.os_safety import MINDROOM_SYNTHETIC_EVENT_USER_DATA, DesktopGUIError, UserInterruptedError
+from mindroom.desktop.protocol import DesktopCommand, DesktopProtocolError
 from mindroom.desktop.provider import (
     BackgroundClickEffectUnverifiedError,
     DesktopProviderError,
     LocalDesktopProvider,
     _capture_macos_primary_screen,
     _capture_macos_window,
-    _normalized_point,
     _pillow_image_from_macos_capture,
     _type_macos_unicode,
+    normalized_point,
     request_macos_desktop_permissions,
 )
 from tests.desktop_helpers import APP_ID, _command
+from tests.desktop_helpers import synthetic_macos_input as synthetic_macos_input  # noqa: PLC0414
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -50,9 +53,14 @@ if TYPE_CHECKING:
 
 @pytest.fixture(autouse=True)
 def _default_to_fake_pointer_backend(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Default to a fake pointer backend and an unlocked session for simulated macOS tests."""
+    """Default to a fake pointer backend and isolated macOS OS guards for simulated tests."""
     monkeypatch.setattr("mindroom.desktop.provider.sys.platform", "linux")
     monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
+    monkeypatch.setattr(macos_skylight, "set_integer_field", lambda *_: False)
+    monkeypatch.setattr(
+        "mindroom.desktop.provider.detect_physical_input_conflict",
+        lambda *_args, **_kwargs: None,
+    )
 
 
 class FakeImage:
@@ -194,6 +202,7 @@ class FakeAccessibilityBackend:
         wait_budget_ms: int = 0,
         deadline_monotonic: float | None = None,
         replace_state_id: str | None = None,
+        bind_display: Callable[[AccessibilityState], AccessibilityState] | None = None,
     ) -> AccessibilityState:
         """Record state capture, window_id, and adaptive wait keyword arguments."""
         del interactive_only, query, root_state_id, root_element_index
@@ -210,7 +219,8 @@ class FakeAccessibilityBackend:
                 "replace_state_id": replace_state_id,
             },
         )
-        return AccessibilityState("state-1", app_id, "Editor", self.window, (), False, window_id=window_id)
+        state = AccessibilityState("state-1", app_id, "Editor", self.window, (), False, window_id=window_id)
+        return bind_display(state) if bind_display is not None else state
 
     def prepare_capture(self, app_id: str, state_id: str) -> AccessibilityCapture:
         """Record capture validation and return the current app window."""
@@ -299,7 +309,7 @@ class FakeAccessibilityBackend:
         state_id: str,
         element_index: int,
         direction: str,
-        pages: int,
+        pages: int | None,
         *,
         is_interrupted: Callable[[], bool] | None = None,
     ) -> ElementActionTarget:
@@ -344,9 +354,10 @@ class FakeAccessibilityBackend:
         element_index: int,
         *,
         allow_value_change: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> KeyboardTarget:
         """Record element-targeted typing preparation and return a focus-checked KeyboardTarget."""
-        del allow_value_change
+        del allow_value_change, is_interrupted
         self.calls.append(("prepare_typing", (app_id, state_id, element_index)))
 
         def guard() -> None:
@@ -361,8 +372,16 @@ class FakeAccessibilityBackend:
             allow_xpc_panel=self.allow_xpc_panel,
         )
 
-    def prepare_element_keypress(self, app_id: str, state_id: str, element_index: int) -> KeyboardTarget:
+    def prepare_element_keypress(
+        self,
+        app_id: str,
+        state_id: str,
+        element_index: int,
+        *,
+        is_interrupted: Callable[[], bool] | None = None,
+    ) -> KeyboardTarget:
         """Record element-targeted keypress preparation and return a focus-checked KeyboardTarget."""
+        del is_interrupted
         self.calls.append(("prepare_element_keypress", (app_id, state_id, element_index)))
 
         def guard() -> None:
@@ -425,6 +444,7 @@ def _provider() -> tuple[LocalDesktopProvider, FakeLocalInput, FakeAccessibility
     local_input = FakeLocalInput()
     accessibility = FakeAccessibilityBackend()
     provider = object.__new__(LocalDesktopProvider)
+    provider.set_excluded_window_ids(frozenset())
     provider._allowed_app_ids = frozenset({"com.example.Editor", PRIMARY_SCREEN_APP_ID})
     provider._local_input = local_input
     provider._capture_screen = local_input.capture
@@ -436,6 +456,18 @@ def _provider() -> tuple[LocalDesktopProvider, FakeLocalInput, FakeAccessibility
     provider._accessibility = accessibility
     provider._display_geometry = lambda: (DisplayGeometry("primary", DesktopRect(0, 0, 1512, 982), 1512, 982),)
     return provider, local_input, accessibility
+
+
+def test_overlay_target_uses_fallback_binding_without_posting_input() -> None:
+    """Use the provider's verified window without touching the pointer or taking a picture."""
+    provider, pointer, accessibility = _provider()
+    target = provider.annotation_target(_DESTINATION)
+    assert target.window == accessibility.window
+    assert target.state_id == _DESTINATION.state_id
+    assert not pointer.calls
+    accessibility.window = DesktopRect(0, 0, 4000, 4000)
+    with pytest.raises(DesktopProviderError):
+        provider.annotation_target(_DESTINATION)
 
 
 def test_app_capture_uses_window_bound_pixels() -> None:
@@ -572,8 +604,10 @@ def test_macos_type_text_routes_apps_to_background_and_primary_screen_to_hid(
         *,
         before_chunk: Callable[[], None],
         before_focus: Callable[[], None],
+        on_focus: Callable[[], None],
     ) -> None:
         before_focus()
+        on_focus()
         before_chunk()
         bg_typed.append((pid, wid, text))
 
@@ -849,7 +883,6 @@ def _install_occluded_background_quartz(
     monkeypatch.setattr("mindroom.desktop.provider.sys.platform", "darwin")
     monkeypatch.setattr("mindroom.desktop.macos_input.time.sleep", lambda _delay: None)
     monkeypatch.setattr("mindroom.desktop.macos_input.macos_skylight.activate_without_raise", lambda _pid, _wid: True)
-    monkeypatch.setattr("mindroom.desktop.macos_input.macos_skylight.set_integer_field", lambda *_args: False)
     monkeypatch.setattr("mindroom.desktop.macos_input.macos_skylight.set_window_location", lambda *_args: True)
     monkeypatch.setattr("mindroom.desktop.macos_input.macos_skylight.post_to_pid", lambda *_args, **_kw: False)
 
@@ -929,6 +962,136 @@ def test_macos_background_scroll_maps_directions_to_quartz(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("background", [False, True])
+async def test_waypoints_and_pixel_scroll_reach_only_bound_route(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    background: bool,
+) -> None:
+    """Exercise wire normalization, provider geometry, dispatch, and both native event loops."""
+    provider, _, accessibility = _provider()
+    window = accessibility.window = DesktopRect(-800, 50, 800, 600)
+    provider._display_geometry = lambda: (DisplayGeometry("left", DesktopRect(-1000, 0, 1000, 900), 2000, 1800),)
+    destination = _DESTINATION if background else InputDestination(PRIMARY_SCREEN_APP_ID, "state-1")
+    if not background:
+        accessibility.process_id = accessibility.window_id = None
+    quartz = _install_occluded_background_quartz(monkeypatch, window)
+    quartz.kCGScrollEventUnitPixel = 0
+    quartz.CGEventCreateScrollWheelEvent2 = lambda _src, unit, axes, dy, dx, dz: {"pixel": (unit, axes, dy, dx, dz)}
+    monkeypatch.setattr(macos_skylight, "window_location_is_window_local", lambda: True)
+    monkeypatch.setattr(macos_skylight, "set_window_location", lambda e, x, y: e.update(local=(x, y)))
+    await execute_fallback_control(
+        provider,
+        _command(
+            "drag",
+            parameters={
+                "start_x": 0,
+                "start_y": 0,
+                "waypoints": [{"x": 1000, "y": 0}, {"x": 1000, "y": 500}],
+                "end_x": 0,
+                "end_y": 500,
+                "duration_ms": 100,
+            },
+        ),
+        destination=destination,
+    )
+    for direction in ("down", "left"):
+        await execute_fallback_control(
+            provider,
+            _command("scroll", parameters={"x": 1000, "y": 1000, "direction": direction, "pixels": 43}),
+            destination=destination,
+        )
+    provider.scroll(destination=destination, direction="up")
+    assert bool(quartz.state.pid_posted) == background
+    assert bool(quartz.state.hid_posted) != background
+    assert all(pid == 42 for pid, _ in quartz.state.pid_posted)
+    events = [event for _, event in quartz.state.pid_posted] if background else quartz.state.hid_posted
+    dragged = [event["point"] for event in events if event.get("kind") == 3]
+    assert dragged.index((-1, 50)) < dragged.index((-1, 350))
+    assert dragged[-1] == (-800, 350)
+    wheels = [event for event in events if "pixel" in event]
+    assert [event["pixel"] for event in wheels] == [
+        *((0, 2, -delta, 0, 0) for delta in (11, 11, 11, 10)),
+        *((0, 2, 0, delta, 0) for delta in (11, 11, 11, 10)),
+    ]
+    assert all(event["point"] == (-1, 649) for event in wheels)
+    if background:
+        assert all(event["local"] == (799, 599) for event in wheels)
+    assert events[-1]["wheel"] == (3, 0)
+
+
+def test_non_mac_never_approximates_pixel_or_path_requests() -> None:
+    """Unsupported input fails before preparing a target or sending any events."""
+    provider, pointer, accessibility = _provider()
+    with pytest.raises(DesktopProviderError, match="macOS"):
+        provider.scroll(destination=_DESTINATION, direction="down", pixels=12)
+    with pytest.raises(DesktopProviderError, match="macOS"):
+        provider.drag(destination=_DESTINATION, start_x=0, start_y=0, end_x=10, end_y=10, waypoints=[(0, 10)])
+    assert not pointer.calls
+    assert not accessibility.calls
+
+
+def test_pixel_scroll_at_element_does_not_first_scroll_it_into_view(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Target a visible element without invoking the potentially mutating AX page fallback."""
+    provider, _, accessibility = _provider()
+    accessibility.element_bounds = DesktopRect(200, 100, 40, 30)
+    quartz = _install_occluded_background_quartz(monkeypatch, accessibility.window)
+    provider.scroll(destination=_DESTINATION, element_index=1, direction="up", pixels=7)
+    assert quartz.state.pid_posted[-1] == (42, {"kind": "wheel", "wheel": (7, 0), "point": (220, 115)})
+    assert not quartz.state.hid_posted
+
+
+@pytest.mark.asyncio
+async def test_symbolic_hotkey_needs_live_whole_computer_scope_and_screen(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Neither a saved screen grant nor a PID destination can invoke an OS shortcut."""
+    provider, _, accessibility = _provider()
+    quartz = _install_occluded_background_quartz(monkeypatch, accessibility.window)
+    quartz.kCGEventFlagsChanged = 12
+    quartz.CGEventCreateKeyboardEvent = lambda _source, keycode, down: {"key": keycode, "down": down}
+    quartz.CGEventSetType = lambda event, kind: event.update(kind=kind)
+    quartz.CGEventSetFlags = lambda event, flags: event.update(flags=flags)
+    screen = InputDestination(PRIMARY_SCREEN_APP_ID, "state-1")
+    command = _command("keypress", parameters={"symbolic_hotkey": "spotlight"})
+    prefs = {"64": {"enabled": True, "value": {"type": "standard", "parameters": [32, 49, 0x80000]}}}
+    cf = SimpleNamespace(CFPreferencesCopyAppValue=lambda *_: prefs)
+    monkeypatch.setitem(sys.modules, "CoreFoundation", cf)
+    with pytest.raises(DesktopProtocolError, match="computer"):
+        await execute_fallback_control(provider, command, destination=screen)
+    with desktop_app_scope(lambda: "saved_apps"), pytest.raises(DesktopProtocolError, match="computer"):
+        await execute_fallback_control(provider, command, destination=screen)
+    with desktop_app_scope(lambda: "computer"), pytest.raises(DesktopProtocolError, match="primary-screen"):
+        await execute_fallback_control(provider, command, destination=_DESTINATION)
+    assert not accessibility.calls
+    accessibility.process_id = accessibility.window_id = None
+    with desktop_app_scope(lambda: "computer"):
+        await execute_fallback_control(provider, command, destination=screen)
+    assert [(e["key"], e["down"]) for e in quartz.state.hid_posted] == [
+        (58, True),
+        (49, True),
+        (49, False),
+        (58, False),
+    ]
+    assert [e["flags"] for e in quartz.state.hid_posted] == [0x80020] * 3 + [0]
+    assert not quartz.state.pid_posted
+    quartz.state.hid_posted.clear()
+    # Lose computer scope after the target check, during preference lookup.
+    active = True
+
+    def revoke(*_: object) -> object:
+        nonlocal active
+        active = False
+        return prefs
+
+    cf.CFPreferencesCopyAppValue = revoke
+    with (
+        desktop_app_scope(lambda: "computer" if active else "saved_apps"),
+        pytest.raises(DesktopGUIError, match="computer"),
+    ):
+        await execute_fallback_control(provider, command, destination=screen)
+    assert not quartz.state.hid_posted
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("action", "stop_after", "expected_kinds"),
     [
@@ -996,7 +1159,7 @@ def test_macos_background_pointer_input_succeeds_when_occluded_and_stops_when_wi
         elif action == "scroll":
             provider.scroll(destination=destination, direction="down", pages=1, x=1000, y=0)
         elif action == "scroll_element":
-            accessibility.element_bounds = DesktopRect(*_normalized_point(accessibility.window, x=1000, y=0), 1, 1)
+            accessibility.element_bounds = DesktopRect(*normalized_point(accessibility.window, x=1000, y=0), 1, 1)
             provider.scroll_element(destination=destination, element_index=0, direction="down", pages=1)
         elif action in {"click", "shift_click", "multi_click"}:
             provider.click(
@@ -1047,7 +1210,7 @@ def test_macos_background_pointer_input_succeeds_when_occluded_and_stops_when_wi
             quartz.kCGEventLeftMouseDown,
             quartz.kCGEventLeftMouseUp,
         ]
-        assert state.pid_posted[-1][1]["point"] == _normalized_point(accessibility.window, x=0, y=0)
+        assert state.pid_posted[-1][1]["point"] == normalized_point(accessibility.window, x=0, y=0)
 
     if action == "double_click":
         # The warning is specific to background input, not the same chord on the global HID route.
@@ -1071,7 +1234,7 @@ def test_macos_keypress_routes_app_to_background_and_primary_screen_to_hid(
     )
     monkeypatch.setattr(
         "mindroom.desktop.macos_input.keypress_background",
-        lambda pid, wid, keys, *, before_deliver: before_deliver() or bg_keys.append((pid, wid, tuple(keys))),
+        lambda pid, wid, keys, *, before_deliver, **_kw: before_deliver() or bg_keys.append((pid, wid, tuple(keys))),
     )
 
     monkeypatch.setattr(
@@ -1145,7 +1308,7 @@ def test_drag_revalidates_after_move_before_press() -> None:
     """The provider checks the exact fallback target again before a portable drag presses the button."""
     provider, pointer, accessibility = _provider()
     provider.drag(destination=_DESTINATION, start_x=0, start_y=0, end_x=1000, end_y=1000)
-    assert pointer.calls[0] == ("move", _normalized_point(accessibility.window, x=0, y=0))
+    assert pointer.calls[0] == ("move", normalized_point(accessibility.window, x=0, y=0))
     assert pointer.calls[1][0] == "drag"
     assert [name for name, _ in accessibility.calls] == ["prepare_fallback", "prepare_fallback"]
 
@@ -1155,7 +1318,15 @@ def test_element_targeted_typing_checks_focus_before_keyboard_input(monkeypatch:
     provider, pointer, accessibility = _provider()
     guarded = []
 
-    def prepare(app: str, state: str, index: int, *, allow_value_change: bool) -> KeyboardTarget:
+    def prepare(
+        app: str,
+        state: str,
+        index: int,
+        *,
+        allow_value_change: bool,
+        is_interrupted: Callable[[], bool] | None,
+    ) -> KeyboardTarget:
+        assert is_interrupted is None
         assert not allow_value_change
         assert (app, state, index) == ("com.example.Editor", "state-1", 4)
         return KeyboardTarget(lambda: guarded.append("focus"))
@@ -1297,7 +1468,15 @@ def test_macos_primary_screen_mapping_error_is_a_provider_refusal(monkeypatch: p
     monkeypatch.setitem(sys.modules, "AppKit", SimpleNamespace(NSWorkspace=SimpleNamespace(sharedWorkspace=object)))
     monkeypatch.setitem(sys.modules, "ApplicationServices", SimpleNamespace())
     bounds = SimpleNamespace(origin=SimpleNamespace(x=0, y=0), size=SimpleNamespace(width=320, height=240))
-    quartz = SimpleNamespace(CGDisplayBounds=lambda _: bounds, CGMainDisplayID=lambda: 1)
+    quartz = SimpleNamespace(
+        CGDisplayBounds=lambda _: bounds,
+        CGDisplayRotation=lambda _: 0.0,
+        CGMainDisplayID=lambda: 1,
+        CGGetActiveDisplayList=lambda *_args: (0, (1,), 1),
+        CGDisplayCopyDisplayMode=lambda display: display,
+        CGDisplayModeGetPixelWidth=lambda _: 320,
+        CGDisplayModeGetPixelHeight=lambda _: 240,
+    )
     monkeypatch.setitem(sys.modules, "Quartz", quartz)
     provider = LocalDesktopProvider(allowed_app_ids=frozenset({PRIMARY_SCREEN_APP_ID}))
     state = provider.get_app_state(PRIMARY_SCREEN_APP_ID)
@@ -1423,6 +1602,7 @@ def test_macos_drag_does_not_call_duplicate_prepare_fallback(monkeypatch: pytest
         end: tuple[int, int],
         *,
         duration: float,
+        waypoints: list[tuple[int, int]],
         window_id: int | None,
         window_rect: DesktopRect | None,
         check: object,
@@ -1430,6 +1610,7 @@ def test_macos_drag_does_not_call_duplicate_prepare_fallback(monkeypatch: pytest
         on_post: object,
     ) -> None:
         del duration, window_rect, check, on_post
+        assert waypoints == []
         assert callable(before_press)
         before_press()
         drag_calls.append((pid, window_id, start, end))
@@ -1851,7 +2032,7 @@ def test_macos_keypress_dispatches_command_shortcuts_via_menu_bar_and_falls_back
     )
     monkeypatch.setattr(
         "mindroom.desktop.macos_input.keypress_background",
-        lambda pid, wid, keys, *, before_deliver: before_deliver() or bg_keys.append((pid, wid, tuple(keys))),
+        lambda pid, wid, keys, *, before_deliver, **_kw: before_deliver() or bg_keys.append((pid, wid, tuple(keys))),
     )
 
     accessibility.menu_shortcut_result = True
@@ -1941,12 +2122,22 @@ def _install_recording_macos_background_inputs(
 
     monkeypatch.setattr(
         "mindroom.desktop.macos_input.type_text_background",
-        lambda pid, wid, _text, *, before_chunk, before_focus: (
-            before_focus() or before_chunk() or events.append(("type", pid, wid))
+        lambda pid, wid, _text, *, before_chunk, before_focus, on_focus: (
+            before_focus() or on_focus() or before_chunk() or events.append(("type", pid, wid))
         ),
     )
 
-    def keypress(pid: int, wid: int, keys: tuple[str, ...], *, before_deliver: Callable[[], None]) -> None:
+    def keypress(
+        pid: int,
+        wid: int,
+        keys: tuple[str, ...],
+        *,
+        before_focus: Callable[[], None],
+        on_focus: Callable[[], None],
+        before_deliver: Callable[[], None],
+    ) -> None:
+        before_focus()
+        on_focus()
         before_deliver()
         events.append(("key", pid, wid))
         if keys == ("command", "v") and editor_values is not None:
@@ -2331,8 +2522,10 @@ def test_macos_multichunk_xpc_type_text_guards_each_chunk(
         *,
         before_chunk: Callable[[], None],
         before_focus: Callable[[], None],
+        on_focus: Callable[[], None],
     ) -> None:
         before_focus()
+        on_focus()
         for index, offset in enumerate(range(0, len(text), 16), start=1):
             if drop_on_chunk[0] == index and len(windows) > 1:
                 windows.pop()
@@ -2386,3 +2579,135 @@ def test_primary_paste_guards_clipboard_and_target_before_hid_cmd_v(monkeypatch:
     )
     send(lambda: calls.append("clipboard"))
     assert calls == ["target", "clipboard", ("command", "v")]
+
+
+def test_macos_secure_input_blocks_foreground_and_matching_background_pid(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Secure Event Input blocks foreground typing and matching background PID, but allows unrelated background PIDs."""
+    provider, _, accessibility = _provider()
+    monkeypatch.setattr("mindroom.desktop.provider.sys.platform", "darwin")
+    state = SecureInputState(enabled=True, owner_pid=42)
+    monkeypatch.setattr(macos_secure_input, "secure_input_state", lambda: state)
+    monkeypatch.setattr(
+        "mindroom.desktop.provider._macos_window_id",
+        lambda _pid, _region, *, expected_window_id=None: 3 if expected_window_id is None else expected_window_id,
+    )
+    typed: list[tuple[int, str]] = []
+    monkeypatch.setattr(
+        "mindroom.desktop.macos_input.type_text_background",
+        lambda pid, _wid, text, *, before_chunk, before_focus, on_focus: (
+            before_focus(),
+            on_focus(),
+            before_chunk(),
+            typed.append((pid, text)),
+        ),
+    )
+
+    # Matching background PID (42) is blocked before typing.
+    accessibility.process_id = 42
+    with pytest.raises(DesktopGUIError, match=r"Secure Event Input.*PID 42"):
+        provider.type_text(destination=_DESTINATION, text="secret")
+    assert typed == []
+
+    # Unrelated background PID (99) is allowed to continue.
+    accessibility.process_id = 99
+    provider.type_text(destination=_DESTINATION, text="ok")
+    assert typed == [(99, "ok")]
+
+    state = SecureInputState(enabled=True)
+    accessibility.process_id = 42
+    provider.type_text(destination=_DESTINATION, text="unknown owner")
+    assert typed[-1] == (42, "unknown owner")
+
+    # Foreground typing is always blocked while Secure Event Input is active.
+    accessibility.process_id = None
+    accessibility.window_id = None
+    with pytest.raises(DesktopGUIError, match="Secure Event Input"):
+        provider.type_text(destination=InputDestination(PRIMARY_SCREEN_APP_ID, "state-1"), text="blocked")
+
+
+@pytest.mark.parametrize(
+    ("action", "event", "kwargs"),
+    [
+        ("click", "click", {"x": 100, "y": 100, "button": "left"}),
+        ("hover", "move", {"x": 100, "y": 100}),
+        ("scroll", "scroll", {"direction": "down"}),
+    ],
+)
+def test_macos_physical_input_conflict_blocks_foreground_but_not_background(
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    event: str,
+    kwargs: dict[str, object],
+) -> None:
+    """Physically held modifiers/buttons block foreground HID actions while allowing background PID-routed input."""
+    provider, _, accessibility = _provider()
+    monkeypatch.setattr("mindroom.desktop.provider.sys.platform", "darwin")
+    monkeypatch.setattr(
+        "mindroom.desktop.provider._macos_window_id",
+        lambda _pid, _region, *, expected_window_id=None: 3 if expected_window_id is None else expected_window_id,
+    )
+    monkeypatch.setattr(
+        "mindroom.desktop.provider.detect_physical_input_conflict",
+        lambda *, check_mouse_buttons=False: PhysicalInputConflict(
+            modifiers=("command",),
+            mouse_buttons=("left",) if check_mouse_buttons else (),
+        ),
+    )
+    posted: list[str] = []
+    monkeypatch.setattr(
+        "mindroom.desktop.macos_input.type_text_background",
+        lambda *_args, **_kwargs: posted.append("bg_type"),
+    )
+    monkeypatch.setattr(
+        f"mindroom.desktop.macos_input.{event}_background",
+        lambda *_args, **_kwargs: posted.append("bg_pointer"),
+    )
+    monkeypatch.setattr(macos_input, event, lambda *_args, **_kwargs: posted.append("foreground_pointer"))
+    pointer_action = getattr(provider, action)
+
+    # Background typing and pointer input proceed even when physical keys/buttons are held.
+    accessibility.process_id = 42
+    provider.type_text(destination=_DESTINATION, text="ok")
+    pointer_action(destination=_DESTINATION, **kwargs)
+    assert posted == ["bg_type", "bg_pointer"]
+
+    # Foreground keyboard & pointer actions fail cleanly before posting any HID events.
+    accessibility.process_id = None
+    accessibility.window_id = None
+    with pytest.raises(DesktopProviderError, match=r"foreground keyboard input.*physical Command"):
+        provider.type_text(destination=InputDestination(PRIMARY_SCREEN_APP_ID, "state-1"), text="ok")
+    with pytest.raises(DesktopProviderError, match=r"foreground keyboard input.*physical Command"):
+        provider.keypress(destination=InputDestination(PRIMARY_SCREEN_APP_ID, "state-1"), keys=["enter"])
+    with pytest.raises(DesktopProviderError, match=r"foreground pointer input.*physical Command.*left mouse button"):
+        pointer_action(destination=InputDestination(PRIMARY_SCREEN_APP_ID, "state-1"), **kwargs)
+    assert posted == ["bg_type", "bg_pointer"]
+
+
+def test_type_macos_unicode_passes_synthetic_event_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Foreground Unicode typing stamps a zero-suppression synthetic CGEventSource when Quartz supports it."""
+    created_sources: list[dict[str, object]] = []
+    event_sources: list[object] = []
+
+    def create_source(state_id: int) -> dict[str, object]:
+        src: dict[str, object] = {"state_id": state_id}
+        created_sources.append(src)
+        return src
+
+    def create_key(source: object, _keycode: int, _down: bool) -> dict[str, object]:
+        event_sources.append(source)
+        return {"source": source}
+
+    quartz = SimpleNamespace(
+        kCGEventSourceStateHIDSystemState=1,
+        CGEventSourceCreate=create_source,
+        CGEventSourceSetLocalEventsSuppressionInterval=lambda src, interval: src.__setitem__("suppression", interval),
+        CGEventSourceSetUserData=lambda src, data: src.__setitem__("user_data", data),
+        CGEventCreateKeyboardEvent=create_key,
+        CGEventKeyboardSetUnicodeString=lambda _ev, _len, _txt: None,
+        CGEventPost=lambda _tap, _ev: None,
+        kCGHIDEventTap=0,
+    )
+    monkeypatch.setitem(sys.modules, "Quartz", quartz)
+    _type_macos_unicode("hi", before_chunk=lambda: None)
+    assert created_sources == [{"state_id": 1, "suppression": 0.0, "user_data": MINDROOM_SYNTHETIC_EVENT_USER_DATA}]
+    assert event_sources == [created_sources[0], created_sources[0]]

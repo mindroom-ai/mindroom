@@ -222,7 +222,10 @@ class TestProvisionerIntegration:
 
             def update_side_effect(data):
                 updates.append(data)
-                return Mock(eq=Mock(return_value=Mock(execute=Mock(return_value=Mock(data=[existing_instance])))))
+                query = Mock()
+                query.eq.return_value = query
+                query.execute.return_value = Mock(data=[existing_instance])
+                return query
 
             mock_db.table().update.side_effect = update_side_effect
 

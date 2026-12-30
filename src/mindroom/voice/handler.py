@@ -46,6 +46,7 @@ from mindroom.matrix.media import (
     carried_media_content,
     download_media_bytes,
     extract_media_caption,
+    media_filename,
     media_mime_type,
 )
 from mindroom.matrix.mentions import format_message_with_mentions, resolve_entity_name_for_mention_localpart
@@ -205,7 +206,7 @@ async def _compute_normalized_voice_message(
         thread_id=thread_id,
         sender=event.sender,
         event_timestamp=event.server_timestamp,
-        filename=event.body if isinstance(event.body, str) else None,
+        filename=media_filename(event),
     )
 
     transcribed_message = await _handle_voice_message(
@@ -341,7 +342,7 @@ async def prepare_raw_voice_fallback_message(
                     thread_id=thread_id,
                     sender=event.sender,
                     event_timestamp=event.server_timestamp,
-                    filename=event.body if isinstance(event.body, str) else None,
+                    filename=media_filename(event),
                 )
                 attachment_id = attachment_record.attachment_id if attachment_record is not None else None
     except TimeoutError:
@@ -842,7 +843,7 @@ async def _process_transcription(
             transcription=transcription,
         )
 
-        provider = provider_registry.build_model_provider(
+        provider = await provider_registry.abuild_model_provider(
             config,
             runtime_paths,
             config.voice.intelligence.model,

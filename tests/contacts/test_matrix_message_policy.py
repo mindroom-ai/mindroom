@@ -10,7 +10,7 @@ import nio
 import pytest
 
 from mindroom.config.access import ResponderAccessConfig
-from mindroom.constants import ORIGINAL_SENDER_KEY, THREAD_SUMMARY_CONTENT_KEY
+from mindroom.constants import ORIGINAL_SENDER_KEY
 from mindroom.contacts.parties import remote_party
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, _contacts_path, update_contacts
 from mindroom.custom_tools.attachment_helpers import room_access_allowed
@@ -23,9 +23,11 @@ from mindroom.hooks.context import ContactBeforeSendContext, HookBindings
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_CONTACT_BEFORE_SEND
+from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
 from mindroom.matrix.guarded_rooms import guarded_room
 from mindroom.matrix.personal_room_store import PersonalRoomRecord, personal_room_record_path, write_personal_room
 from mindroom.matrix.provenance import TurnOutput
+from mindroom.matrix_content_keys import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.turn_restrictions import UNRESTRICTED
@@ -285,7 +287,12 @@ async def test_send_is_denied_once_the_thread_ends_with_too_many_agent_messages(
         "Not sent: The conversation already has 3 agent messages in a row; wait for a person to write."
     )
     assert _sent(context) == []
-    context.conversation_reader.read.assert_awaited_once_with(room_id=CONTACT_ROOM, thread_id=THREAD_ID, limit=3)
+    context.conversation_reader.read.assert_awaited_once_with(
+        room_id=CONTACT_ROOM,
+        thread_id=THREAD_ID,
+        limit=3,
+        exclude_event_types=POLL_START_EVENT_TYPES,
+    )
 
     serve_conversation_reader(context.conversation_reader, trail[:-1], room_id=CONTACT_ROOM, thread_id=THREAD_ID)
     assert (await _call(context, action="send", message="And one more thing."))["status"] == "ok"
@@ -308,7 +315,12 @@ async def test_new_thread_send_counts_the_room_conversation_its_root_joins(tmp_p
         "Not sent: The conversation already has 3 agent messages in a row; wait for a person to write."
     )
     assert _sent(context) == []
-    context.conversation_reader.read.assert_awaited_once_with(room_id=CONTACT_ROOM, thread_id=None, limit=3)
+    context.conversation_reader.read.assert_awaited_once_with(
+        room_id=CONTACT_ROOM,
+        thread_id=None,
+        limit=3,
+        exclude_event_types=POLL_START_EVENT_TYPES,
+    )
 
 
 @pytest.mark.asyncio

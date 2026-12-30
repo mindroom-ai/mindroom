@@ -170,6 +170,12 @@ const discoveredOAuthCard = (
 const hasConfigFields = (integration: Integration) =>
   Boolean(integration.config_fields?.length);
 
+const oauthClientAvailable = (integration: Integration) =>
+  integration.oauth_can_provision_client || integration.oauth_client_configured;
+
+const usesDesktopPairing = (integration: Integration) =>
+  integration.id === "desktop" || integration.config_service === "desktop";
+
 const hasManualOAuthFallback = (integration: Integration) =>
   integration.setup_type === "oauth" &&
   Boolean(integration.oauth_fallback_fields?.length);
@@ -548,6 +554,7 @@ export function Integrations() {
     }
     const hasCustomClientConfig =
       integration.oauth_custom_client_configured === true;
+    const secretRequired = integration.oauth_client_secret_required !== false;
     const configFields: ToolFieldSchema[] = [
       {
         name: "client_id",
@@ -561,14 +568,19 @@ export function Integrations() {
         name: "client_secret",
         label: "Client Secret",
         type: "password",
-        required: !hasCustomClientConfig,
-        requiredWhenFieldChanges: hasCustomClientConfig ? "client_id" : null,
-        placeholder: hasCustomClientConfig
-          ? "Required when changing Client ID"
-          : "OAuth app client secret",
-        description: hasCustomClientConfig
-          ? "The saved secret is kept for edits that do not change the Client ID."
-          : "OAuth app client secret",
+        required: secretRequired && !hasCustomClientConfig,
+        requiredWhenFieldChanges:
+          secretRequired && hasCustomClientConfig ? "client_id" : null,
+        placeholder: !secretRequired
+          ? "Optional for public OAuth clients"
+          : hasCustomClientConfig
+            ? "Required when changing Client ID"
+            : "OAuth app client secret",
+        description: !secretRequired
+          ? "Public OAuth clients do not require a client secret."
+          : hasCustomClientConfig
+            ? "The saved secret is kept for edits that do not change the Client ID."
+            : "OAuth app client secret",
       },
     ];
     if (integration.oauth_client_redirect_uri_supported === true) {
@@ -595,6 +607,9 @@ export function Integrations() {
   };
 
   const handleIntegrationAction = async (integration: Integration) => {
+    if (usesDesktopPairing(integration)) {
+      return;
+    }
     if (blocksScopedDashboardCredentials(integration)) {
       toast({
         title: "Shared-only dashboard configuration",
@@ -623,7 +638,7 @@ export function Integrations() {
       }
 
       if (
-        integration.oauth_client_configured === false &&
+        oauthClientAvailable(integration) === false &&
         openOAuthClientConfigDialog(integration)
       ) {
         return;
@@ -673,6 +688,9 @@ export function Integrations() {
     integration: Integration,
     disconnect: () => Promise<DisconnectToast | undefined>,
   ) => {
+    if (usesDesktopPairing(integration)) {
+      return;
+    }
     if (blocksScopedDashboardCredentials(integration)) {
       toast({
         title: "Shared-only dashboard configuration",
@@ -752,6 +770,15 @@ export function Integrations() {
   );
 
   const getActionButton = (integration: Integration) => {
+    if (usesDesktopPairing(integration)) {
+      return (
+        <Badge variant="outline" className="text-muted-foreground">
+          {integration.status === "connected"
+            ? "Manage with /desktop"
+            : "Pair with /desktop"}
+        </Badge>
+      );
+    }
     if (blocksScopedDashboardCredentials(integration)) {
       return (
         <Button disabled variant="outline" size="sm">
@@ -776,7 +803,7 @@ export function Integrations() {
 
     const canConfigureOAuthClient =
       integration.setup_type === "oauth" &&
-      integration.oauth_client_configured === true &&
+      oauthClientAvailable(integration) &&
       integration.oauth_service_account_configured !== true &&
       Boolean(integration.oauth_client_config_service);
     const oauthClientConfigButton = canConfigureOAuthClient ? (
@@ -1041,7 +1068,7 @@ export function Integrations() {
 
     if (
       integration.setup_type === "oauth" &&
-      integration.oauth_client_configured === false &&
+      oauthClientAvailable(integration) === false &&
       integration.oauth_service_account_configured !== true
     ) {
       return (

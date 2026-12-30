@@ -2,7 +2,7 @@
 
 The steward rule also picks the account that observes a room's members for reply access.
 
-Both answers come from the live bots and each bot's own room cache at the moment of the call; nothing is saved.
+These answers come from live bots and their room caches (or a full state read during restore); nothing is saved.
 """
 
 from __future__ import annotations
@@ -22,7 +22,17 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.constants import RuntimePaths
 
-__all__ = ["http_room_steward", "joined_bot", "membership_observers", "room_poster", "room_steward"]
+__all__ = [
+    "can_answer_room_hello",
+    "http_room_steward",
+    "joined_bot",
+    "matrix_http_bot_client",
+    "membership_observers",
+    "pending_higher_priority_posters",
+    "room_poster",
+    "room_steward",
+    "room_steward_from_state",
+]
 
 
 def _pick_steward(candidates: Iterable[tuple[str, float]]) -> str | None:
@@ -53,26 +63,51 @@ def room_steward(bots: Mapping[str, AgentBot], room_id: str) -> AgentBot | None:
     return _steward(_joined(bots, room_id))
 
 
+def room_steward_from_state(bots: Mapping[str, AgentBot], room: nio.MatrixRoom) -> AgentBot | None:
+    """Elect the same steward from a full state read, before Sliding has populated the room caches."""
+    return _steward(
+        (client.user_id, bot, room)
+        for bot in bots.values()
+        if bot.running
+        and (client := bot.client) is not None
+        and client.user_id in room.users
+        and client.user_id not in room.invited_users
+    )
+
+
 def http_room_steward(bots: Mapping[str, AgentBot], room_id: str, runtime_paths: RuntimePaths) -> AgentBot | None:
-    """Apply the same power election to joined bots that can answer trusted Matrix HTTP probes."""
+    """Elect a trusted discovery peer whose hello budget is independent of fallback replies."""
     return _steward(
         (user_id, bot, room)
         for user_id, bot, room in _joined(bots, room_id)
-        if bot.can_receive_matrix_http
-        and has_agent_username(user_id)
-        and is_eligible_local_matrix_user(user_id, runtime_paths)
-        and _has_cross_signed_device(bot.client)
+        if can_answer_room_hello(bot, room_id, runtime_paths)
     )
 
 
-def _has_cross_signed_device(client: nio.AsyncClient | None) -> bool:
-    # A startup observation is enough for election; Chat still independently verifies the device.
-    return (
-        isinstance(client, MindRoomAsyncClient)
+def can_answer_room_hello(bot: AgentBot, room_id: str, runtime_paths: RuntimePaths) -> bool:
+    """Return whether Chat can discover this joined bot as a Matrix HTTP peer.
+
+    Keep the username prefix requirement in sync with mindroom-chat's trust checks for ``io.mindroom.server`` and
+    Matrix HTTP peers. Being listed in the room's accounts roster does not confer that trust.
+    """
+    client = matrix_http_bot_client(bot, runtime_paths)
+    return client is not None and room_id in client.rooms and has_agent_username(client.user_id)
+
+
+def matrix_http_bot_client(bot: AgentBot, runtime_paths: RuntimePaths) -> MindRoomAsyncClient | None:
+    """Return the live cross-signed device eligible to act as an Olm HTTP peer."""
+    client = bot.client
+    if (
+        bot.running
+        and isinstance(client, MindRoomAsyncClient)
+        and bot.can_receive_matrix_http
+        and is_eligible_local_matrix_user(client.user_id, runtime_paths)
         and client.olm is not None
-        and bool(client.device_id)
+        and client.device_id
         and client.device_id == client.cross_signed_device_id
-    )
+    ):
+        return client
+    return None
 
 
 def _steward(candidates: Iterable[tuple[str, AgentBot, nio.MatrixRoom]]) -> AgentBot | None:
@@ -107,6 +142,26 @@ def _own_power(client: nio.AsyncClient, room_id: str) -> float:
     return 0 if room is None else room.power_levels.get_user_level(client.user_id)
 
 
+def _poster_priority(user_id: str, *, is_owner: bool) -> tuple[bool, str]:
+    return not is_owner, user_id
+
+
+def pending_higher_priority_posters(
+    bots: Mapping[str, AgentBot],
+    poster_id: str,
+    *,
+    is_disabled: Callable[[str], bool],
+) -> Iterator[str]:
+    """Yield potential posters still awaiting sync or retry, never bots the fleet won't retry."""
+    owner = bots.get(ROUTER_AGENT_NAME)
+    priority = _poster_priority(poster_id, is_owner=owner is not None and owner.agent_user.user_id == poster_id)
+    for name, bot in bots.items():
+        if not bot.first_sync_complete and not is_disabled(name):
+            user_id = bot.agent_user.user_id
+            if _poster_priority(user_id, is_owner=bot is owner) < priority:
+                yield user_id
+
+
 def room_poster(
     bots: Mapping[str, AgentBot],
     room_id: str,
@@ -122,7 +177,7 @@ def room_poster(
     owner = bots.get(ROUTER_AGENT_NAME)
 
     joined = (
-        (bot is not owner, user_id, bot)
+        (_poster_priority(user_id, is_owner=bot is owner), bot)
         for user_id, bot, _room in _joined(bots, room_id)
         if sender is None
         or (
@@ -131,5 +186,5 @@ def room_poster(
             and bot.client.device_id == sender[1]
         )
     )
-    poster = min(joined, key=lambda candidate: candidate[:2], default=None)
-    return None if poster is None else poster[2]
+    poster = min(joined, key=lambda candidate: candidate[0], default=None)
+    return None if poster is None else poster[1]

@@ -6,7 +6,7 @@ import time
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
-from mindroom.constants import ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY, MATRIX_MESSAGE_TARGET_ENRICHMENT_KEY
+from mindroom.run_metadata_keys import ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY, MATRIX_MESSAGE_TARGET_ENRICHMENT_KEY
 from mindroom.timing import emit_elapsed_timing
 from mindroom.turn_origin import TurnIntent
 
@@ -182,7 +182,7 @@ class IngressHookRunner:
         target_member_names: tuple[str, ...] | None,
         turn_id: str,
     ) -> list[EnrichmentItem]:
-        """Run system:enrich for turn ``turn_id`` and return system-prompt enrichment items."""
+        """Run system:enrich for turn ``turn_id`` and return its enrichment items."""
         started = time.monotonic()
         hook_registered = self.hook_context.registry.has_hooks(EVENT_SYSTEM_ENRICH)
         items: list[EnrichmentItem] = []

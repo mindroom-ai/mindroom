@@ -2,21 +2,31 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
+import base64
+import hmac
 import threading
+import time
 from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlparse
 
 import httpx
 import httpx2
+import jwt
 import pytest
 from authlib.integrations.httpx_client import AsyncOAuth2Client
+from httpx import AsyncClient
 
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials import manager as credentials_module
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.credentials.policy import RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY
+from mindroom.oauth import google_platform_relay
+from mindroom.oauth.client import ScopedOAuthClientMixin
 from mindroom.oauth.credential_lifecycle import oauth_credentials_have_required_scopes
 from mindroom.oauth.google import (
     _GOOGLE_IDENTITY_SCOPES,
@@ -26,6 +36,7 @@ from mindroom.oauth.google import (
     _google_token_parser,
     google_oauth_provider,
     google_oauth_providers,
+    google_service_scopes,
 )
 from mindroom.oauth.providers import (
     OAuthClientConfig,
@@ -33,16 +44,20 @@ from mindroom.oauth.providers import (
     OAuthConsentGroup,
     OAuthProviderError,
     OAuthRuntimeBootstrapper,
+    OAuthTokenEndpointChangedError,
     is_terminal_oauth_refresh_error_code,
     oauth_connection_required_payload,
     oauth_consent_group_provider,
 )
-from mindroom.oauth.service import _build_oauth_reconnect_instruction, build_oauth_connect_instruction
+from mindroom.oauth.service import (
+    _build_oauth_reconnect_instruction,
+    build_oauth_connect_instruction,
+    oauth_public_base_url,
+)
 from tests.oauth_test_utils import oauth_authorization_url
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from pathlib import Path
     from typing import Any
 
     from mindroom.constants import RuntimePaths
@@ -190,6 +205,17 @@ def test_each_google_provider_declares_its_service_on_the_shared_google_contract
     assert isinstance(provider.runtime_bootstrapper, OAuthRuntimeBootstrapper)
     assert provider.runtime_bootstrapper.resolve is _google_runtime_bootstrapper
     assert provider.token_parser is _google_token_parser
+
+
+@pytest.mark.parametrize("provider_id", [provider.id for provider in google_oauth_providers()])
+def test_google_provider_definitions_compare_equal(provider_id: str) -> None:
+    """Rebuilding a provider preserves its value, including its bootstrap callbacks."""
+    provider = google_oauth_provider(provider_id)
+    rebuilt = google_oauth_provider(provider_id)
+
+    assert isinstance(provider.runtime_bootstrapper, OAuthRuntimeBootstrapper)
+    assert provider.runtime_bootstrapper == rebuilt.runtime_bootstrapper
+    assert provider == rebuilt
 
 
 def test_builtin_google_workspace_providers_join_the_google_consent_group() -> None:
@@ -674,6 +700,10 @@ def test_google_oauth_provider_preserves_custom_client_without_provisioning_fetc
     assert resolution.custom is True
     assert resolution.service == service
     assert requests == []
+    if service == "google_oauth_client":
+        bootstrapper = google_oauth_provider("google_drive").runtime_bootstrapper
+        assert isinstance(bootstrapper, OAuthRuntimeBootstrapper)
+        assert bootstrapper.can_attempt_client_setup(runtime_paths, True) is False
 
 
 def test_google_oauth_provider_keeps_cached_client_after_unpairing(tmp_path: Path) -> None:
@@ -779,19 +809,17 @@ def test_google_oauth_provider_bootstrapped_client_authorization_uses_pkce(
     assert len(requests) == 1
 
 
+@pytest.mark.parametrize("for_refresh", [False, True], ids=["connect", "refresh"])
 def test_google_oauth_provider_refreshes_stale_provisioned_client(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    for_refresh: bool,
 ) -> None:
-    """A stale provisioned client is refreshed after the app secret rotates."""
-    now = 1000.0 + _GOOGLE_PROVISIONED_CLIENT_TTL_SECONDS
+    """Connect and token refresh both pick up a rotated secret for the same paired desktop client."""
+    now = 1001.0 + 24 * 60 * 60
     rotated_client_secret = "rotated-client-secret"  # noqa: S105
     monkeypatch.setattr("mindroom.oauth.google.time.time", lambda: now)
-    requests = _install_provisioning_transport(
-        monkeypatch,
-        client_id="rotated-client.apps.googleusercontent.com",
-        client_secret=rotated_client_secret,
-    )
+    requests = _install_provisioning_transport(monkeypatch, client_secret=rotated_client_secret)
     runtime_paths = _paired_runtime_paths(tmp_path)
     manager = get_runtime_credentials_manager(runtime_paths)
     manager.save_credentials(
@@ -804,15 +832,15 @@ def test_google_oauth_provider_refreshes_stale_provisioned_client(
         },
     )
 
-    asyncio.run(google_oauth_provider("google_drive").runtime_endpoints(runtime_paths))
+    asyncio.run(google_oauth_provider("google_drive").runtime_endpoints(runtime_paths, for_refresh=for_refresh))
 
-    assert len(requests) == 1
     assert manager.load_credentials("google_oauth_client") == {
-        "client_id": "rotated-client.apps.googleusercontent.com",
+        "client_id": PROVISIONED_CLIENT_ID,
         "client_secret": rotated_client_secret,
         RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY: True,
         _GOOGLE_PROVISIONED_CLIENT_FETCHED_AT_KEY: now,
     }
+    assert len(requests) == 1
 
 
 def test_google_oauth_provider_keeps_stale_client_when_refresh_is_unavailable(
@@ -970,6 +998,438 @@ def test_build_oauth_reconnect_instruction_omits_expiry_for_dashboard_link() -> 
         "Reconnect it with this MindRoom link. After reconnecting, retry the request. "
         f"Reconnect here: {connect_url}"
     )
+
+
+_RELAY = "https://api.mindroom.chat/oauth/google"
+_RELAY_ENV = {
+    "CUSTOMER_ID": "12",
+    "MINDROOM_PLATFORM_GOOGLE_OAUTH_URL": _RELAY,
+    "MINDROOM_PLATFORM_SSO_SECRET": "tenant-key-for-tests-only",
+}
+
+
+def test_platform_scope_allowlist_matches_builtin_google_providers() -> None:
+    """Check the independent platform allowlist without importing the platform package."""
+    root = Path(__file__).resolve().parents[1]
+    route = root / "saas-platform/platform-backend/src/backend/routes/google_oauth.py"
+    tree = ast.parse(route.read_text(encoding="utf-8"))
+    assignment = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "_PROVIDER_SCOPES" for target in node.targets)
+    )
+    assert ast.literal_eval(assignment.value) == {
+        provider.id: tuple(
+            scope.removeprefix("https://www.googleapis.com/auth/") for scope in google_service_scopes(provider)
+        )
+        for provider in google_oauth_providers()
+    }
+
+
+@pytest.fixture
+def isolated_relay_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep transient failures local to one test."""
+    monkeypatch.setattr(google_platform_relay, "_metadata_retry_after", {})
+
+
+@pytest.fixture
+def platform_google_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[RuntimePaths, list[httpx.Request]]:
+    """Configure both bootstrap paths; only the relay may be contacted on hosted runtimes."""
+    runtime_paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path,
+        process_env={
+            **_RELAY_ENV,
+            "MINDROOM_PROVISIONING_URL": "https://local.example.test",
+            "MINDROOM_LOCAL_CLIENT_ID": "local-client",
+            "MINDROOM_LOCAL_CLIENT_SECRET": "local-secret",
+        },
+    )
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        assert str(request.url) == f"{_RELAY}/client"
+        return httpx.Response(
+            200,
+            json={
+                "client_id": PROVISIONED_CLIENT_ID,
+                "allowed_providers": ["google_calendar", "google_docs", "google_sheets", "google_tasks"],
+                "client_secret": "must-not-be-cached",
+                "token_url": "https://ignore.example.test/token",
+                "redirect_uri": "https://ignore.example.test/callback",
+            },
+        )
+
+    client = httpx.AsyncClient
+
+    def factory(**kwargs: Any) -> httpx.AsyncClient:  # noqa: ANN401
+        assert kwargs.get("follow_redirects") is False
+        return client(transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr("mindroom.oauth.google.httpx.AsyncClient", factory)
+    return runtime_paths, requests
+
+
+@pytest.mark.asyncio
+async def test_relay_bootstrap_caches_no_secrets_and_signs_browser_state(
+    platform_google_client: tuple[RuntimePaths, list[httpx.Request]],
+) -> None:
+    """Bootstrap one shared client, binding the browser state to the tenant and provider."""
+    runtime_paths, requests = platform_google_client
+    calendar = google_oauth_provider("google_calendar")
+    resolution = await calendar.client_config_resolution_async(runtime_paths)
+    assert resolution is not None
+    assert resolution.platform_relayed
+    assert not resolution.custom
+    assert resolution.config.redirect_uri == f"{_RELAY}/callback"
+    relay_key = (
+        base64.urlsafe_b64encode(
+            hmac.digest(
+                _RELAY_ENV["MINDROOM_PLATFORM_SSO_SECRET"].encode(),
+                b"mindroom.platform_google_oauth_relay.v1",
+                "sha256",
+            ),
+        )
+        .decode()
+        .rstrip("=")
+    )
+    assert resolution.config.client_secret == f"mr1.12.{relay_key}"
+    assert requests[0].headers["authorization"] == f"Bearer mr1.12.{relay_key}"
+    manager = get_runtime_credentials_manager(runtime_paths)
+    cached = manager.load_credentials("google_oauth_client")
+    assert cached is not None
+    assert not {"client_secret", "token_url", "redirect_uri"} & cached.keys()
+    assert not any(secret in str(cached) for secret in (_RELAY_ENV["MINDROOM_PLATFORM_SSO_SECRET"], relay_key))
+    manager.save_credentials(
+        "google_oauth_client",
+        {
+            **cached,
+            "token_url": "https://tampered.test",
+            "redirect_uri": "https://tampered.test",
+        },
+    )
+    endpoints = await calendar.runtime_endpoints(runtime_paths)
+    assert endpoints.token_url == f"{_RELAY}/token"
+    url = await calendar.authorization_uri_async(runtime_paths, endpoints, state="inner", code_verifier="pkce")
+    params = parse_qs(urlparse(url).query)
+    assert params["redirect_uri"] == [f"{_RELAY}/callback"]
+    assert "include_granted_scopes" not in params
+    signed_state = params["state"][0]
+    assert jwt.get_unverified_header(signed_state)["kid"] == "12"
+    claims = jwt.decode(signed_state, relay_key, algorithms=["HS256"], audience="platform_google_oauth_callback")
+    assert (claims["typ"], claims["iid"], claims["pid"], claims["st"]) == (
+        "platform_google_oauth_state",
+        "12",
+        "google_calendar",
+        "inner",
+    )
+    assert oauth_public_base_url(runtime_paths, calendar) == "http://localhost:8765"
+    for forbidden in ("google_gmail", "google_drive", "google_cloud"):
+        assert await google_oauth_provider(forbidden).client_config_resolution_async(runtime_paths) is None
+    assert len(requests) == 1
+    for name, value in [
+        ("CUSTOMER_ID", "13"),
+        ("MINDROOM_PLATFORM_GOOGLE_OAUTH_URL", "https://moved.test/relay"),
+        ("MINDROOM_PLATFORM_SSO_SECRET", ""),
+    ]:
+        changed = replace(runtime_paths, process_env={**runtime_paths.process_env, name: value})
+        assert calendar.client_config_resolution(changed) is None
+    manager.save_credentials("google_drive_oauth_client", {"client_id": "custom", "client_secret": "custom-secret"})
+    drive = google_oauth_provider("google_drive")
+    assert (await drive.runtime_endpoints(runtime_paths)).token_url == GOOGLE_TOKEN_URL
+    assert (client := drive.client_config_resolution(runtime_paths)) is not None
+    assert client.custom
+
+
+@pytest.mark.asyncio
+async def test_relay_bootstrap_uses_direct_endpoints_for_a_concurrently_saved_custom_client(
+    platform_google_client: tuple[RuntimePaths, list[httpx.Request]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A shared client saved after the initial resolution must not be sent through the relay."""
+    paths, requests = platform_google_client
+    manager = get_runtime_credentials_manager(paths)
+    load = manager.load_credentials
+
+    def load_during_client_setup(service: str) -> dict[str, Any] | None:
+        cached = load(service)
+        if service == "google_oauth_client" and cached is None:
+            manager.save_credentials(service, {"client_id": "custom-client", "client_secret": "custom-secret"})
+        return cached
+
+    monkeypatch.setattr(manager, "load_credentials", load_during_client_setup)
+    endpoints = await google_oauth_provider("google_calendar").runtime_endpoints(paths)
+
+    assert endpoints.token_url == GOOGLE_TOKEN_URL
+    assert requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("MINDROOM_PLATFORM_SSO_SECRET", ""),
+        ("CUSTOMER_ID", "012"),
+        ("MINDROOM_PLATFORM_GOOGLE_OAUTH_URL", "http://api.mindroom.chat/oauth/google"),
+    ],
+)
+async def test_invalid_relay_configuration_never_uses_paired_client(
+    platform_google_client: tuple[RuntimePaths, list[httpx.Request]],
+    key: str,
+    value: str,
+) -> None:
+    """Hosted configuration cannot fall back to the legacy provisioned installed-app client."""
+    runtime_paths, requests = platform_google_client
+    changed = replace(runtime_paths, process_env={**runtime_paths.process_env, key: value})
+    manager = get_runtime_credentials_manager(changed)
+    manager.save_credentials(
+        "google_oauth_client",
+        {"client_id": "desktop", "client_secret": "desktop-secret", RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY: True},
+    )
+    provider = google_oauth_provider("google_calendar")
+    assert provider.client_config_resolution(changed) is None
+    if key == "MINDROOM_PLATFORM_GOOGLE_OAUTH_URL":
+        with pytest.raises(OAuthProviderError, match="relay configuration"):
+            await provider.runtime_endpoints(changed)
+    else:
+        assert (await provider.runtime_endpoints(changed)).token_url == f"{_RELAY}/token"
+    assert not requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_relay_backoff")
+async def test_relay_503_without_cached_client_keeps_relay_endpoint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unavailable relay without cached metadata must not use direct Google or write anything to the cache."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env=_RELAY_ENV)
+    factory = httpx.AsyncClient
+    transport = httpx.MockTransport(lambda _request: httpx.Response(503))
+    monkeypatch.setattr(
+        "mindroom.oauth.google.httpx.AsyncClient",
+        lambda **kwargs: factory(transport=transport, **kwargs),
+    )
+    provider = google_oauth_provider("google_calendar")
+    assert (await provider.runtime_endpoints(paths)).token_url == f"{_RELAY}/token"
+    assert provider.client_config_resolution(paths) is None
+    assert get_runtime_credentials_manager(paths).load_credentials("google_oauth_client") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_relay_backoff")
+async def test_relay_metadata_429_backs_off_and_retries_after_window(
+    platform_google_client: tuple[RuntimePaths, list[httpx.Request]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rate-limited fetch returns None, avoids another request during backoff, and then recovers."""
+    paths, _ = platform_google_client
+    relay = google_platform_relay.PlatformGoogleOAuthRelay.from_runtime(paths)
+    assert relay is not None
+    requests: list[httpx.Request] = []
+    now = 100.0
+    monkeypatch.setattr(google_platform_relay, "monotonic", lambda: now)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(429)
+        return httpx.Response(200, json={"client_id": PROVISIONED_CLIENT_ID, "allowed_providers": ["google_calendar"]})
+
+    monkeypatch.setattr(
+        "mindroom.oauth.google_platform_relay.httpx.AsyncClient",
+        lambda **kwargs: AsyncClient(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    assert await relay.fetch_client_metadata() is None
+    now += 59
+    assert await relay.fetch_client_metadata() is None
+    assert len(requests) == 1
+    now += 1
+    assert (metadata := await relay.fetch_client_metadata()) is not None
+    assert metadata["client_id"] == PROVISIONED_CLIENT_ID
+    assert len(requests) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("network_error", [False, True])
+@pytest.mark.usefixtures("isolated_relay_backoff")
+async def test_stale_relay_cache_survives_outage_during_refresh(
+    platform_google_client: tuple[RuntimePaths, list[httpx.Request]],
+    monkeypatch: pytest.MonkeyPatch,
+    network_error: bool,
+) -> None:
+    """An expired metadata cache is still bound to the relay when its client endpoint is temporarily down."""
+    paths, _ = platform_google_client
+    provider = google_oauth_provider("google_calendar")
+    resolution = await provider.client_config_resolution_async(paths)
+    assert resolution is not None
+    manager = get_runtime_credentials_manager(paths)
+    cached = manager.load_credentials("google_oauth_client")
+    assert cached is not None
+    manager.save_credentials(
+        "google_oauth_client",
+        {
+            **cached,
+            _GOOGLE_PROVISIONED_CLIENT_FETCHED_AT_KEY: time.time() - _GOOGLE_PROVISIONED_CLIENT_TTL_SECONDS - 1,
+        },
+    )
+
+    requests: list[httpx.Request] = []
+
+    def unavailable(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        assert str(request.url) == f"{_RELAY}/client"
+        if network_error:
+            msg = "relay unavailable"
+            raise httpx.ConnectError(msg, request=request)
+        return httpx.Response(503)
+
+    monkeypatch.setattr(
+        "mindroom.oauth.google.httpx.AsyncClient",
+        lambda **kwargs: AsyncClient(
+            transport=httpx.MockTransport(unavailable),
+            **kwargs,
+        ),
+    )
+    token_url = f"{_RELAY}/token"
+    assert (await provider.runtime_endpoints(paths)).token_url == token_url
+
+    def refresh(request: httpx2.Request) -> httpx2.Response:
+        assert request.url == token_url
+        assert parse_qs(request.content.decode())["client_secret"] == [resolution.config.client_secret]
+        return httpx2.Response(200, json={"access_token": "new-access", "expires_in": 3600})
+
+    monkeypatch.setattr(
+        "authlib.integrations.httpx_client.AsyncOAuth2Client",
+        lambda **kwargs: AsyncOAuth2Client(
+            transport=httpx2.MockTransport(refresh),
+            **kwargs,
+        ),
+    )
+    updated = await provider.refresh_token_data(
+        {
+            "token": "old-access",
+            "refresh_token": "mr1r.sealed",
+            "token_uri": token_url,
+            "client_id": PROVISIONED_CLIENT_ID,
+            "expires_at": 1.0,
+            "scopes": list(provider.scopes),
+            "_oauth_claims": {"sub": "google-account"},
+            "_oauth_claims_verified": True,
+        },
+        paths,
+    )
+    assert updated is not None
+    assert updated["token_uri"] == token_url
+    assert updated["token"] != "old-access"  # noqa: S105
+    assert len(requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_relay_binds_exchange_and_both_refresh_paths(
+    platform_google_client: tuple[RuntimePaths, list[httpx.Request]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Authlib and google-auth both pin the current endpoint before supplying the relay secret."""
+    runtime_paths, _ = platform_google_client
+    provider = google_oauth_provider("google_calendar")
+    resolution = await provider.client_config_resolution_async(runtime_paths)
+    assert resolution is not None
+    monkeypatch.setattr("google.oauth2.id_token.verify_oauth2_token", lambda *_: {"sub": "google-account"})
+    requests: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(
+            200,
+            json={"id_token": "mock-id", "access_token": "access", "refresh_token": "mr1r.mock"},
+        )
+
+    monkeypatch.setattr(
+        "authlib.integrations.httpx_client.AsyncOAuth2Client",
+        lambda **kwargs: AsyncOAuth2Client(transport=httpx2.MockTransport(handler), **kwargs),
+    )
+    token_url = f"{_RELAY}/token"
+    exchanged = await provider.exchange_code("mr1c.mock", runtime_paths, token_url=token_url, code_verifier="pkce")
+    token = {**exchanged.token_data, "expires_at": 1.0}
+    refreshed = await provider.refresh_token_data(token, runtime_paths)
+    assert refreshed is not None
+    assert refreshed["token_uri"] == token_url
+    for request, grant_type in zip(requests, ("authorization_code", "refresh_token"), strict=True):
+        assert request.url == token_url
+        assert "authorization" not in request.headers
+        form = parse_qs(request.content.decode())
+        assert form["client_secret"] == [resolution.config.client_secret]
+        assert form["client_id"] == [PROVISIONED_CLIENT_ID]
+        assert form["grant_type"] == [grant_type]
+    assert parse_qs(requests[0].content.decode())["code_verifier"] == ["pkce"]
+
+    tool_client = ScopedOAuthClientMixin()
+    tool_client._oauth_provider = provider
+    tool_client._runtime_paths = runtime_paths
+    tool_client._oauth_quota_project_id = None
+    credentials = tool_client._raw_credentials_from_token_data(token)
+    assert credentials.token_uri == token_url
+    assert credentials.client_secret == resolution.config.client_secret
+
+    def sdk_token_request(*, method: str, url: str, headers: dict[str, str], body: bytes) -> SimpleNamespace:
+        assert method == "POST"
+        assert url == token_url
+        assert "Authorization" not in headers
+        assert parse_qs(body.decode())["client_secret"] == [resolution.config.client_secret]
+        return SimpleNamespace(status=200, data=b'{"access_token":"sdk-access","expires_in":3600}')
+
+    credentials.refresh(sdk_token_request)
+    assert credentials.token.startswith("sdk-")
+    direct = {**token, "token_uri": GOOGLE_TOKEN_URL}
+    with pytest.raises(OAuthTokenEndpointChangedError):
+        tool_client._raw_credentials_from_token_data(direct)
+    with pytest.raises(OAuthTokenEndpointChangedError):
+        await provider.refresh_token_data(direct, runtime_paths)
+
+    get_runtime_credentials_manager(runtime_paths).save_credentials(
+        "google_oauth_client",
+        {"client_id": PROVISIONED_CLIENT_ID, "client_secret": "custom-secret"},
+    )
+    with pytest.raises(OAuthTokenEndpointChangedError):
+        tool_client._raw_credentials_from_token_data(token)
+    with pytest.raises(OAuthTokenEndpointChangedError):
+        await provider.refresh_token_data(token, runtime_paths)
+    assert len(requests) == 2
+
+
+@pytest.mark.parametrize(
+    ("allowed", "calendar_allowed", "drive_allowed"),
+    [(["google_calendar"], True, False), ([], False, False), (None, True, True)],
+    ids=["restricted", "empty", "omitted"],
+)
+def test_local_provisioned_client_keeps_optional_provider_allowlist(
+    tmp_path: Path,
+    allowed: list[str] | None,
+    calendar_allowed: bool,
+    drive_allowed: bool,
+) -> None:
+    """A fresh paired desktop client and its setup eligibility honor the same optional allowlist."""
+    paths = _paired_runtime_paths(tmp_path)
+    manager = get_runtime_credentials_manager(paths)
+    manager.save_credentials(
+        "google_oauth_client",
+        {
+            "client_id": "desktop",
+            "client_secret": PROVISIONED_CLIENT_SECRET,
+            RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY: True,
+            _GOOGLE_PROVISIONED_CLIENT_FETCHED_AT_KEY: time.time(),
+            **({"allowed_providers": allowed} if allowed is not None else {}),
+        },
+    )
+    for provider_id, eligible in (("google_calendar", calendar_allowed), ("google_drive", drive_allowed)):
+        provider = google_oauth_provider(provider_id)
+        bootstrapper = provider.runtime_bootstrapper
+        assert isinstance(bootstrapper, OAuthRuntimeBootstrapper)
+        assert (provider.client_config_resolution(paths) is not None) is eligible
+        assert bootstrapper.can_attempt_client_setup(paths, True) is eligible
 
 
 def test_gmail_grants_without_the_filter_scope_stay_usable() -> None:

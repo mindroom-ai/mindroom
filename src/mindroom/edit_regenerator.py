@@ -261,6 +261,7 @@ class EditRegenerator:
             _EditedSource(original_event_id, revision, reply.event_id, edited_content, live_sources),
             prompt,
             structured=structured,
+            mention_names=facts.mention_names,
         )
         self._regenerate(request)
         return True
@@ -334,6 +335,7 @@ class EditRegenerator:
         prompt: str,
         *,
         structured: bool,
+        mention_names: tuple[str, ...],
     ) -> ResponseRequest:
         requester_id = envelope.requester_id
         revision = edited.revision
@@ -370,10 +372,17 @@ class EditRegenerator:
                 membership_index=self.deps.runtime.agent_reply_memberships,
             ),
             thread_history=context.thread_history,
+            requires_model_history_refresh=context.requires_model_history_refresh,
             member_display_names=room_member_display_names(room),
             prompt=prompt,
+            mention_names=mention_names,
             disposition=record.disposition_for(edited.live_source_event_ids),
-            response_envelope=envelope,
+            # Stored requester IDs cannot prove who wrote the other live messages in the prompt.
+            response_envelope=(
+                replace(envelope, origin=replace(envelope.origin, _human_authored=False))
+                if len(edited.live_source_event_ids) > 1
+                else envelope
+            ),
             sources=ResponseSources(
                 pending_event_ids=(revision[1],),
                 logical_source_event_ids=record.source_event_ids,
@@ -435,8 +444,6 @@ class EditRegenerator:
             regenerate(),
             name=f"edit_regeneration:{request.correlation_id}",
             room_id=room_id,
-            # The edit stays pending until a span settles it, so a restart regenerates again.
-            recovery_proof_ready=lambda: True,
             source_event_ids=edit_sources,
         )
 

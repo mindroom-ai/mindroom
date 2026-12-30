@@ -14,14 +14,13 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from mindroom import reply_lifecycle as rl
+from mindroom.ai_policy import entity_ai_policy_scope
 from mindroom.ai_run_metadata import model_payload
-from mindroom.ai_runtime import bind_mid_turn_conversation_context
+from mindroom.ai_runtime import bind_mid_turn_conversation_context, follow_up_sources
 from mindroom.automations.steps import is_automation_hook_source
 from mindroom.background_tasks import create_background_task
 from mindroom.cancellation import classify_cancel_source, current_task_is_process_shutdown
 from mindroom.config.judgment_resolution import mid_turn
-from mindroom.config.resolution import memory_backend
-from mindroom.constants import CONTINUED_RUNS_METADATA_KEY
 from mindroom.contacts.turns import contact_room
 from mindroom.conversation_resolver import read_fresh_thread_history
 from mindroom.conversation_state_writer import session_started_on_creation
@@ -41,9 +40,18 @@ from mindroom.final_delivery import (
     Suppression,
     TurnProgress,
 )
+from mindroom.goal_admission import finish_goal_turn
 from mindroom.judgment.conversation import conversation_context_before_sources
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
-from mindroom.memory.functions import store_conversation_memory
+from mindroom.matrix.thread_forks import has_deferred_cross_room_fork
+from mindroom.memory.contracts import MemoryBackendUnavailableError, MemoryPolicyError
+from mindroom.memory.functions import (
+    MemorySource,
+    allows_completed_conversation_write,
+    completed_conversation_destination,
+    memory_capabilities,
+    store_conversation_memory,
+)
 from mindroom.providers.login_notices import (
     connections_model_accounts_url,
     disconnected_notice_sent,
@@ -68,6 +76,7 @@ from mindroom.response_attempt import (
 )
 from mindroom.response_lifecycle import ResponseLifecycle, ResponseLifecycleDeps
 from mindroom.response_turn import ResponsePausedForApproval
+from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY
 from mindroom.streaming import PausePresentationError, StreamingDeliveryError
 from mindroom.thread_summary.schedule import thread_summary_message_count_hint
 from mindroom.turn_origin import TurnIntent
@@ -80,17 +89,21 @@ if TYPE_CHECKING:
     import structlog
 
     from mindroom.bot_runtime_view import BotRuntimeView
+    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.conversation_resolver import ConversationResolver
     from mindroom.conversation_state_writer import ConversationStateWriter, ReplySession
     from mindroom.delivery_gateway import DeliveryGateway
     from mindroom.event_journal.approval_store import ApprovalStore
     from mindroom.final_delivery import TurnEnd
+    from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.history.types import HistoryScope
+    from mindroom.hooks.context import HookBindings
     from mindroom.judgment.state import JudgmentMessage
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.knowledge.utils import KnowledgeAccessSupport
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
+    from mindroom.memory.contracts import MemoryExposure
     from mindroom.message_target import MessageTarget
     from mindroom.participation import ParticipationGate
     from mindroom.post_response_effects import PostResponseEffectsDeps, PostResponseEffectsSupport, ResponseOutcome
@@ -98,6 +111,7 @@ if TYPE_CHECKING:
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.response_payload_preparation import ResponsePayloadPreparer
     from mindroom.run_telemetry import TurnTelemetry
+    from mindroom.tool_system.plugins import ConfigPlugins
     from mindroom.tool_system.runtime_context import ToolRuntimeSupport
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.turn_origin import TurnOrigin
@@ -232,7 +246,7 @@ class LockedTurns:
         source_event_ids: Sequence[str],
         requester_id: str | None,
         started_at: datetime | None,
-    ) -> Callable[[float | None], None]:
+    ) -> Callable[[float | None, bool], None]:
         """Return the callback that lets automations verify their runs and budgets add the reply's cost.
 
         ``requester_id`` is the requester the turn ran for, which its stored run names and whose spend the cost adds to.
@@ -240,9 +254,9 @@ class LockedTurns:
         """
         orchestrator = self.deps.runtime.orchestrator
 
-        def notify(cost_usd: float | None) -> None:
+        def notify(cost_usd: float | None, succeeded: bool) -> None:
             try:
-                orchestrator.automations.response_finished(source_event_ids)
+                orchestrator.automations.response_finished(source_event_ids, succeeded=succeeded)
             finally:
                 orchestrator.budgets.response_finished(requester_id, cost_usd, started_at)
 
@@ -264,19 +278,34 @@ class LockedTurns:
             trusted_sender_ids=current_internal_sender_ids(self.deps.runtime.config, self.deps.runtime_paths),
         )
 
-    def memory_persistence(
+    def _conversation_memory_selector(
+        self,
+        config: Config,
+        agent_name: str | list[str],
+        team_name: str | None,
+    ) -> str | None:
+        # A paused turn keeps its original members, not the roster validated on reload.
+        try:
+            return completed_conversation_destination(config, agent_name, team_name=team_name)
+        except ValueError:
+            self.deps.logger.warning("Skipping memory write for incompatible team roster", team_name=team_name)
+            return None
+
+    def _report_memory_failure(self, selector: str) -> None:
+        self.deps.logger.warning("memory_persistence_failed", selector=selector, operation="store_conversation")
+
+    def conversation_memory_destination(
         self,
         *,
         agent_name: str | list[str],
-        session_id: str,
-        execution_identity: ToolExecutionIdentity,
-        prompt: str,
-        thread_history: Sequence[ResolvedVisibleMessage],
-        user_id: str | None,
+        team_name: str | None,
+        config: Config,
+        plugins: ConfigPlugins,
         hook_source: str | None,
         origin: TurnOrigin,
-    ) -> Callable[[], None] | None:
-        """Build the completed-turn Mem0 or team memory handoff, or None for a turn whose prompt is not memory."""
+        expected_destination: str | None = None,
+    ) -> str | None:
+        """Resolve the eligible write destination, never redirecting a checkpointed FINAL."""
         # Drafts and automated maintenance are not memory; a job follow-up prompt is an instruction to collect results.
         if (
             origin.restrictions.no_tools
@@ -284,23 +313,90 @@ class LockedTurns:
             or origin.intent is TurnIntent.JOB_FOLLOW_UP
         ):
             return None
-        # A file-memory agent's conversation is saved by auto-flush from stored sessions; a team's goes to its shared
-        # memory.
-        if isinstance(agent_name, str) and memory_backend(self.deps.runtime.config, agent_name) != "mem0":
+        selector = self._conversation_memory_selector(config, agent_name, team_name)
+        if selector is None or (expected_destination is not None and selector != expected_destination):
+            return None
+        if expected_destination is not None and team_name is not None:
+            # Recovery must agree with both the original members and the team's current roster.
+            team = config.teams.get(team_name)
+            if team is None or (
+                team.agents != agent_name
+                and self._conversation_memory_selector(config, team.agents, team_name) != selector
+            ):
+                return None
+
+        try:
+            capabilities = memory_capabilities(agent_name, config, self.deps.runtime_paths, plugins=plugins)
+        except (MemoryPolicyError, MemoryBackendUnavailableError):
+            self._report_memory_failure(selector)
+            return None
+        return selector if capabilities.stores_conversations else None
+
+    def memory_persistence(
+        self,
+        *,
+        agent_name: str | list[str],
+        config: Config,
+        plugins: ConfigPlugins,
+        hooks: HookBindings | None = None,
+        turn_id: str,
+        memory_exposures: list[MemoryExposure] | None,
+        team_name: str | None = None,
+        session_id: str,
+        execution_identity: ToolExecutionIdentity,
+        prompt: str,
+        thread_history: Sequence[ResolvedVisibleMessage],
+        user_id: str | None,
+        hook_source: str | None,
+        origin: TurnOrigin,
+        expected_destination: str | None = None,
+    ) -> Callable[[], None] | None:
+        """Build the completed-turn memory handoff, or None for a turn whose prompt is not memory."""
+        selector = self.conversation_memory_destination(
+            agent_name=agent_name,
+            team_name=team_name,
+            config=config,
+            plugins=plugins,
+            hook_source=hook_source,
+            origin=origin,
+            expected_destination=expected_destination,
+        )
+        if selector is None:
             return None
 
+        async def save(source: MemorySource) -> None:
+            # Pin the turn's destination, not permission to send data to it.
+            live = self.deps.runtime.config
+            with entity_ai_policy_scope(live, agent_name):
+                if not allows_completed_conversation_write(selector, config, live):
+                    return
+                try:
+                    await store_conversation_memory(
+                        prompt,
+                        agent_name,
+                        session_id,
+                        config,
+                        self.deps.runtime_paths,
+                        thread_history,
+                        user_id,
+                        execution_identity=execution_identity,
+                        team_name=team_name,
+                        source=source,
+                    )
+                except (MemoryPolicyError, MemoryBackendUnavailableError):
+                    self._report_memory_failure(selector)
+
         def queue() -> None:
+            # Preparation precedes recall and tools. Freeze only at completion, before the background task starts.
+            source = MemorySource(
+                plugins,
+                hooks.room_state_events_querier if hooks is not None else None,
+                hooks.room_state_snapshot_querier if hooks is not None else None,
+                turn_id=turn_id,
+                exposures=tuple(memory_exposures) if memory_exposures is not None else None,
+            )
             create_background_task(
-                store_conversation_memory(
-                    prompt,
-                    agent_name,
-                    session_id,
-                    self.deps.runtime.config,
-                    self.deps.runtime_paths,
-                    thread_history,
-                    user_id,
-                    execution_identity=execution_identity,
-                ),
+                save(source),
                 name=f"memory_save_{agent_name if isinstance(agent_name, str) else 'team'}_{session_id}",
                 owner=self.deps.runtime,
             )
@@ -360,8 +456,9 @@ class LockedTurns:
         request: ResponseRequest,
         *,
         exclude_event_id: str | None = None,
+        include_cross_room_forks: bool = True,
     ) -> ResponseRequest:
-        """Refresh model-facing thread history once this turn owns the lifecycle lock."""
+        """Refresh history under the lock, deferring cross-room forks only for the route revision check."""
         has_cross_room_prefix = any(
             message.room_id not in (None, request.room_id) for message in request.thread_history
         )
@@ -371,6 +468,7 @@ class LockedTurns:
                 request.response_envelope.target,
                 history_thread_id=request.selection_thread_id,
                 requester_id=request.response_envelope.requester_id,
+                include_cross_room_forks=include_cross_room_forks,
             )
         except Exception as exc:
             if request.requires_model_history_refresh or has_cross_room_prefix:
@@ -383,6 +481,9 @@ class LockedTurns:
             )
             return replace(request, requires_model_history_refresh=True)
         if refreshed_history is None:
+            if request.requires_model_history_refresh:
+                msg = "Required model history could not be refreshed after acquiring the lifecycle lock"
+                raise RuntimeError(msg)
             return request
         if exclude_event_id is not None:
             filtered_history = [message for message in refreshed_history if message.event_id != exclude_event_id]
@@ -391,7 +492,7 @@ class LockedTurns:
         return replace(
             request,
             thread_history=refreshed_history,
-            requires_model_history_refresh=False,
+            requires_model_history_refresh=has_deferred_cross_room_fork(refreshed_history),
         )
 
     async def refresh_mid_turn_context_for_approval(self, request: ResponseRequest) -> None:
@@ -470,8 +571,8 @@ class LockedTurns:
                 target=target,
                 response_function=response_function,
                 existing_event_id=existing_event_id(request),
-                user_id=request.user_id,
-                show_stop_button=not request.quiet,
+                user_id=request.progress_requester_id,
+                show_stop_button=request.contact is None,
             )
         except ResponsePausedForApproval as error:
             if approval_suspension_handler is None:
@@ -536,6 +637,7 @@ class LockedTurns:
         | None = None,
         participation: ParticipationGate | None = None,
         reply_session: ReplySession | None = None,
+        goal_recorder: TurnRecorder | None = None,
     ) -> FinalDeliveryOutcome:
         """Run generation and settle its terminal lifecycle exactly once: the one place a locked turn's ending is decided.
 
@@ -546,6 +648,13 @@ class LockedTurns:
         target = request.response_envelope.target
         cancelled: asyncio.CancelledError | None = None
         resumed = (claimed := current_span()) is not None and claimed.span.kind is rl.SpanKind.APPROVAL_RESUME
+        if claimed is not None and goal_recorder is not None:
+            claimed.goal_effect = lambda ending: finish_goal_turn(
+                request,
+                goal_recorder,
+                ending,
+                follow_up_sources=follow_up_sources(),
+            )
         async with (
             self._live_turn(request.turn_id),
             lifecycle.turn(approval_owns_end=partial(self._approval_owns_turn, request)),
@@ -597,7 +706,7 @@ class LockedTurns:
         if (
             notice is None
             or not outcome.delivered_substantive_content
-            or request.quiet
+            or request.allows_no_report
             or request.participation is not None
             or not origin.may_answer_interactive_prompt
             or origin.effective_automation_origin is not None
@@ -607,7 +716,12 @@ class LockedTurns:
         async def send() -> None:
             config, paths = self.deps.runtime.config, self.deps.runtime_paths
             requester = canonical_human_requester_id(request.user_id, config, paths)
-            if requester is None or disconnected_notice_sent(paths.storage_root, requester, notice.provider):
+            if requester is None or disconnected_notice_sent(
+                paths.storage_root,
+                requester,
+                notice.provider,
+                notice.connection,
+            ):
                 return
             label, _ = model_error_labels(model_payload(config, notice.fallback_model))
             async with asyncio.timeout(5):
@@ -630,7 +744,7 @@ class LockedTurns:
                 )
             # Concurrent first replies can race, but a failed or cancelled send must not suppress the next notice.
             if event_id is not None:
-                mark_disconnected_notice_sent(paths.storage_root, requester, notice.provider)
+                mark_disconnected_notice_sent(paths.storage_root, requester, notice.provider, notice.connection)
 
         # Detached from the reply, but the bot still drains this send before closing its Matrix client.
         create_background_task(
@@ -681,11 +795,11 @@ class LockedTurns:
         match outcome.ending:
             case AwaitingApproval() | Owed():
                 # The approval continuation, or the outbox, owns the sources from here.
-                await gateway.end_reply_span(handle, release_decision(handle))
+                await gateway.end_reply_span(handle, handle.with_goal(release_decision(handle), outcome.ending))
                 return outcome
             case Completed() | Suppressed():
                 # Nothing was answered: a placeholder goes, substantive content stays.
-                await gateway.end_reply_span(handle, suppress_decision(handle))
+                await gateway.end_reply_span(handle, handle.with_goal(suppress_decision(handle), outcome.ending))
                 return outcome
             case Cancelled() | Failed() as ending:
                 noted = await gateway.end_interrupted_span(
@@ -703,10 +817,11 @@ class LockedTurns:
         *,
         response_kind: str,
         telemetry: TurnTelemetry | None = None,
+        memory_exposures: list[MemoryExposure] | None = None,
     ) -> ResponseLifecycle:
         """Build one request's response lifecycle, with the identity its hooks and delivery carry."""
         if (handle := current_span()) is not None:
-            handle.silent_schedule = request.silent_schedule
+            handle.silent_schedule = request.response_envelope.origin.silent_reply_metadata(request.silent_schedule)
         return ResponseLifecycle(
             ResponseLifecycleDeps(
                 response_hooks=self.deps.delivery_gateway.deps.response_hooks,
@@ -722,6 +837,7 @@ class LockedTurns:
                 participating_agent_names=request.participating_agent_names or (self.deps.agent_name,),
                 contact_turn=request.contact is not None,
                 silent_schedule=request.silent_schedule,
+                _memory_exposures=[] if memory_exposures is None else memory_exposures,
             ),
             pipeline_timing=request.pipeline_timing,
             telemetry=telemetry,
@@ -762,7 +878,7 @@ class LockedTurns:
             or handle.stop_button_in_flight
             or handle.reply.stop_button_event_id is not None
             or not handle.reply.running
-            or request.quiet
+            or request.contact is not None
             or not self.deps.runtime.config.defaults.show_stop_button
         ):
             return
@@ -775,7 +891,7 @@ class LockedTurns:
                     client=client,
                     logger=self.deps.logger,
                     show_stop_button=True,
-                    user_id=request.user_id,
+                    user_id=request.progress_requester_id,
                     message_id=message_id,
                     add_stop_button=partial(self.deps.delivery_gateway.add_reply_stop_button, handle),
                 )

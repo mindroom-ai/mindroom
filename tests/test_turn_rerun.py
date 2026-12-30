@@ -10,26 +10,28 @@ from unittest.mock import AsyncMock, Mock, patch
 import nio
 import pytest
 
-from mindroom.approval.tool_approval import shutdown_approval_runtime
+from mindroom.approval.card_actions import shutdown_approval_runtime
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.agent import AgentConfig
 from mindroom.config.models import ModelConfig
-from mindroom.constants import CONTINUED_RUNS_METADATA_KEY, TURN_RESTRICTIONS_KEY
+from mindroom.constants import TURN_RESTRICTIONS_KEY
 from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.history.conversation_text import is_draft_run
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.types import EVENT_REACTION_RECEIVED, EVENT_TURN_RESOLVE_PLAN, TurnPlan
-from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.matrix.journal_ingress import _inbound_event
+from mindroom.matrix.projected_events import projected_event
 from mindroom.matrix.users import AgentMatrixUser
-from mindroom.owner_run_options import OwnerRun, OwnerRunOption, restore_owner_run
 from mindroom.reply_lifecycle import ReplyState, SpanOutcome
+from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY
 from mindroom.skill_learning.transcript import build_session_digest
 from mindroom.tool_system.runtime_context import require_tool_runtime_context
 from mindroom.turn_record import SourceDisposition, SourceEventMetadata, TurnRecord
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, UNRESTRICTED, GitHubPRScope, TurnRestrictions
 from tests.bot_helpers import dispatch_reaction_durably, make_test_agent_bot
 from tests.fakes.scripted_model import Await, answer, calls, tool_call
+from tests.goal_helpers import assert_completed
 from tests.identity_helpers import persist_entity_accounts
 from tests.journal_helpers import admit_dispatch_event
 from tests.response_runner_helpers import _plain_request, _target
@@ -69,6 +71,7 @@ async def _original(
     routed: bool = False,
     legacy: bool = False,
     goal: str | None = None,
+    mention_names: tuple[str, ...] = (),
     restrictions: TurnRestrictions = UNRESTRICTED,
 ) -> str:
     request = _plain_request(_target(thread_id="$root"))
@@ -76,6 +79,7 @@ async def _original(
         request = replace(
             request,
             prompt=goal,
+            mention_names=mention_names,
             response_envelope=replace(request.response_envelope, body=goal),
             disposition=SourceDisposition.GOAL,
         )
@@ -267,15 +271,19 @@ async def test_draft_reply_rerun_stays_out_of_skill_reviews(tmp_path: Path, monk
     assert build_session_digest(runs) == build_session_digest([])
 
 
-@pytest.mark.parametrize("restart", [False, True], ids=["uninterrupted", "restart-after-completion"])
+@pytest.mark.parametrize(
+    ("restart", "mention"),
+    [(False, ""), (True, ""), (False, "General"), (True, "Ops /goal Helper")],
+)
 async def test_reaction_rerun_has_its_own_goal_completion(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
     restart: bool,
+    mention: str,
 ) -> None:
-    """A rerun keeps only the original denials through prose continuation and restart."""
-    task = "/goal Summarize the report"
+    """A rerun keeps the authored task and denials, not the original goal receipt or current display names."""
+    task = (f"@{mention} " if mention else "") + "/goal Summarize the report"
     writing_final = asyncio.Event()
     target = _target(thread_id="$root")
     scope = GitHubPRScope("gh", "@user:localhost", "general", target.room_id, "$root", "1" * 64)
@@ -291,16 +299,16 @@ async def test_reaction_rerun_has_its_own_goal_completion(
         streaming=False,
         scripts={
             "default": [
-                calls(tool_call("complete_goal", "finish-original")),
+                calls(tool_call("complete_goal", "finish-original", status="achieved")),
                 answer("Original."),
                 [Await(check_policy), *answer("Checking.")],
-                [Await(check_policy), *calls(tool_call("complete_goal", "finish-rerun"))],
+                [Await(check_policy), *calls(tool_call("complete_goal", "finish-rerun", status="achieved"))],
                 *([[_blocks(writing_final)]] if restart else []),
                 [Await(check_policy), *answer("Rerun.")],
             ],
         },
     )
-    original = await _original(turn, goal=task, restrictions=restrictions)
+    original = await _original(turn, goal=task, mention_names=(mention,) if mention else (), restrictions=restrictions)
     results: list[TurnRerunResult] = []
 
     @hook(EVENT_REACTION_RECEIVED)
@@ -312,15 +320,14 @@ async def test_reaction_rerun_has_its_own_goal_completion(
     inbox = turn.runner.inbox
     principal = turn.bot.journal_principal()
     rerun_id = "rerun:$reaction"
-    owner = OwnerRun(OwnerRunOption.GOAL, rerun_id, fulfilled=True)
     session_id = _target(thread_id="$root").session_id
     if restart:
         await asyncio.wait_for(writing_final.wait(), SETTLE_TIMEOUT_SECONDS)
         inbox.begin_process_shutdown()
-        assert await inbox.finish_process_shutdown_recovery(timeout_seconds=SETTLE_TIMEOUT_SECONDS)
+        await inbox.finish_process_shutdown(timeout_seconds=SETTLE_TIMEOUT_SECONDS)
         assert await principal.is_pending(rerun_id)
         _, interrupted = stored_runs(turn.bot.config, turn.bot.runtime_paths, session_id)
-        assert restore_owner_run(interrupted) == owner
+        assert_completed(interrupted, rerun_id, "Summarize the report")
 
         turn.bot._reply_runtime.generation += "-replacement"
         await turn.bot._reply_runtime.start()
@@ -332,9 +339,10 @@ async def test_reaction_rerun_has_its_own_goal_completion(
     assert [result.status for result in results] == ["scheduled"]
     assert not await principal.is_pending(rerun_id)
     original_run, *rerun_runs = stored_runs(turn.bot.config, turn.bot.runtime_paths, session_id)
-    assert restore_owner_run(original_run) == OwnerRun(OwnerRunOption.GOAL, "$event", fulfilled=True)
+    original_id = assert_completed(original_run, "$event", "Summarize the report")
     assert len(rerun_runs) == (2 if restart else 1)
-    assert all(restore_owner_run(run) == owner for run in rerun_runs)
+    [rerun_goal_id] = {assert_completed(run, rerun_id, "Summarize the report") for run in rerun_runs}
+    assert rerun_goal_id != original_id
     requests = turn.models["default"].requests
     assert "complete_goal" in {tool.name for tool in requests[2].tools}
     assert task in requests[2].messages[-1].get_content_string()
@@ -532,7 +540,7 @@ async def test_a_routed_reply_uses_its_visible_source_for_freshness(
     for event in (_room_message("$visible", 10), _room_message("$later", 20)):
         await principal.admit(
             _inbound_event("!room:localhost", event, EventKind.MESSAGE, EventClass.CONTEXT_ONLY),
-            _projected_event("!room:localhost", event, EventKind.MESSAGE, self_sender=turn.bot.matrix_id.full_id),
+            projected_event("!room:localhost", event),
         )
     seen: list[TurnRerunResult] = []
 
@@ -647,7 +655,7 @@ async def test_deleting_the_original_question_fences_a_published_rerun_approval(
         )
         await principal.admit(
             _inbound_event(target.room_id, redaction, EventKind.REDACTION, EventClass.CONTEXT_ONLY),
-            _projected_event(target.room_id, redaction, EventKind.REDACTION, self_sender=bot.matrix_id.full_id),
+            projected_event(target.room_id, redaction),
         )
         fenced = await principal.approvals.approval_continuation(waiting.approval_id)
         assert fenced is not None

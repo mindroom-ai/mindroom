@@ -16,7 +16,6 @@ from structlog.testing import capture_logs
 from mindroom.cancellation import _SYNC_RESTART_CANCEL_MSG, USER_STOP_CANCEL_MSG
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.constants import STREAM_STATUS_ERROR, STREAM_STATUS_KEY
 from mindroom.error_handling import log_reply_error
 from mindroom.final_delivery import Cancelled
 from mindroom.history.types import HistoryScope
@@ -25,6 +24,7 @@ from mindroom.llm.errors import RateLimited
 from mindroom.llm.provider import TextDelta
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.matrix_content_keys import STREAM_STATUS_ERROR, STREAM_STATUS_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.participation import ParticipationGate
 from mindroom.reply_presentation import _RESTART_INTERRUPTED_RESPONSE_NOTE

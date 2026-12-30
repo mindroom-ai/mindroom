@@ -541,7 +541,7 @@ async def test_roster_follows_the_binding_after_steward_handover(room_state: Roo
     else:
         expected_client = bound_client if binding == "writable" else steward_client
         expected_id = expected_client.user_id
-        expected_roster = {"accounts": sorted([*initial_roster, joining_id])}
+        expected_roster = {"accounts": sorted([*initial_roster, joining_id]), "owner_user_id": bound_id}
         assert events[ACCOUNTS_EVENT_TYPE, expected_id] == expected_roster
         write = call(ROOM_ID, ACCOUNTS_EVENT_TYPE, expected_roster, state_key=expected_id)
         assert _writes(expected_client, ACCOUNTS_EVENT_TYPE) == [write]
@@ -634,7 +634,10 @@ async def test_bound_writer_draining_during_equal_roster_get_retries(room_state:
     bound_id = ids["agent1"].full_id
     expected_roster = sorted(identity.full_id for identity in ids.values())
     events[ROUTER_EVENT_TYPE, ""] = {"user_id": bound_id}
-    events[ACCOUNTS_EVENT_TYPE, bound_id] = {"accounts": expected_roster}
+    events[ACCOUNTS_EVENT_TYPE, bound_id] = {
+        "accounts": expected_roster,
+        "owner_user_id": ids[ROUTER_AGENT_NAME].full_id,
+    }
     bound = AsyncMock(spec=nio.AsyncClient, user_id=bound_id)
     bound.joined_members.side_effect = steward.joined_members.side_effect
     eligible = True
@@ -981,7 +984,7 @@ async def test_setup_publishes_after_agents_join(room_state: RoomState, monkeypa
     snapshot = await read_room_state(client, ROOM_ID)
     assert snapshot is not None
     monkeypatch.setattr(rooms_module, "reconcile_managed_rooms", AsyncMock(return_value={ROOM_ID: snapshot}))
-    monkeypatch.setattr(setup, "_ensure_room_invitations", AsyncMock())
+    monkeypatch.setattr(setup, "_ensure_room_invitations", AsyncMock(return_value={}))
     bot = AsyncMock()
     bot.agent_name = "agent2"
     bot.agent_user = MagicMock(user_id=ids["agent2"].full_id)
@@ -1124,7 +1127,7 @@ async def test_existing_state_is_not_resent_on_reconciliation(
     setup = _room_setup(room_state)
     monkeypatch.setattr(setup, "ensure_rooms_exist", AsyncMock(return_value={"room": ROOM_ID}))
     monkeypatch.setattr(rooms_module, "reconcile_managed_rooms", AsyncMock(return_value={ROOM_ID: snapshot}))
-    monkeypatch.setattr(setup, "_ensure_room_invitations", AsyncMock())
+    monkeypatch.setattr(setup, "_ensure_room_invitations", AsyncMock(return_value={}))
     await setup.setup([])
     assert not _writes(client, EVENT_TYPE)
 
@@ -1213,7 +1216,7 @@ async def test_setup_defers_reconciliation_until_admission_reopens(
     setup = _room_setup(room_state, publication_allowed=lambda: False)
     monkeypatch.setattr(setup, "ensure_rooms_exist", AsyncMock(return_value={"room": ROOM_ID}))
     monkeypatch.setattr(rooms_module, "reconcile_managed_rooms", AsyncMock(return_value={ROOM_ID: snapshot}))
-    monkeypatch.setattr(setup, "_ensure_room_invitations", AsyncMock())
+    monkeypatch.setattr(setup, "_ensure_room_invitations", AsyncMock(return_value={}))
     await setup.setup([])
     client.room_get_state.assert_not_awaited()
     client.room_put_state.assert_not_awaited()
@@ -1309,7 +1312,7 @@ async def test_fresh_setup_repairs_another_writers_mode(
     setup = _room_setup(room_state)
     monkeypatch.setattr(setup, "ensure_rooms_exist", AsyncMock(return_value={"room": ROOM_ID}))
     monkeypatch.setattr(rooms_module, "reconcile_managed_rooms", AsyncMock(return_value={ROOM_ID: snapshot}))
-    monkeypatch.setattr(setup, "_ensure_room_invitations", AsyncMock())
+    monkeypatch.setattr(setup, "_ensure_room_invitations", AsyncMock(return_value={}))
     await setup.setup([])
     assert events[EVENT_TYPE, ""] == {"mode": "room"}
     client.room_get_state.assert_not_awaited()
@@ -1609,7 +1612,7 @@ async def test_startup_admission_reopens_during_joins(
     setup = _room_setup(room_state, publication_allowed=lambda: gate_open)
     monkeypatch.setattr(setup, "ensure_rooms_exist", AsyncMock(return_value={"room": ROOM_ID}))
     monkeypatch.setattr(rooms_module, "reconcile_managed_rooms", AsyncMock(return_value={ROOM_ID: snapshot}))
-    monkeypatch.setattr(setup, "_ensure_room_invitations", AsyncMock())
+    monkeypatch.setattr(setup, "_ensure_room_invitations", AsyncMock(return_value={}))
 
     async def join(name: str) -> None:
         events["m.room.member", ids[name].full_id] = {"membership": "join"}
@@ -1831,6 +1834,28 @@ async def test_router_lists_joined_mindroom_accounts_by_any_user_name(room_state
     assert _accounts(room_state) == sorted(
         ["@alice.mind:localhost", *(ids[name].full_id for name in (ROUTER_AGENT_NAME, "agent1", "team1"))],
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner_username", [None, "custom.owner"], ids=["default", "custom"])
+async def test_roster_names_owner_only_while_joined(room_state: RoomState, owner_username: str | None) -> None:
+    """The owner field follows the joined router's persisted ID, not the roster writer or username prefix."""
+    config, paths, ids, events, writer = room_state
+    owner_id = ids[ROUTER_AGENT_NAME].full_id
+    if owner_username is not None:
+        del events["m.room.member", owner_id]
+        owner_id = entity_ids(config, paths, usernames={ROUTER_AGENT_NAME: owner_username})[ROUTER_AGENT_NAME].full_id
+        events["m.room.member", owner_id] = {"membership": "join"}
+    writer.user_id = ids["agent1"].full_id
+    roster_key = ACCOUNTS_EVENT_TYPE, writer.user_id
+    agents = sorted([writer.user_id, ids["agent2"].full_id])
+
+    assert await reconcile_room_accounts(writer, config, paths, ROOM_ID)
+    assert events[roster_key] == {"accounts": sorted([*agents, owner_id]), "owner_user_id": owner_id}
+
+    events["m.room.member", owner_id] = {"membership": "leave"}
+    assert await reconcile_room_accounts(writer, config, paths, ROOM_ID)
+    assert events[roster_key] == {"accounts": agents}
 
 
 @pytest.mark.asyncio

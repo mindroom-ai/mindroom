@@ -874,7 +874,7 @@ async def test_continuation_with_no_cut_usage_keeps_current_attempt_cost(
             msg = "database is locked"
             raise sqlite3.OperationalError(msg)
 
-        monkeypatch.setattr(agent_nodes, "read_child_run", locked)
+        monkeypatch.setattr(agent_nodes, "read_child_evidence", locked)
         with pytest.raises(NodeFailed, match="database is locked"):
             await stack.result("@0", "agent", _PROMPT)
         job = stack.node_job("@0")

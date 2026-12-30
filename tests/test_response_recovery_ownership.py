@@ -210,7 +210,6 @@ async def test_preparation_outcomes_reach_dispatch_and_journal_owners(  # noqa: 
                 handled_turn=await store.get_turn_record(SOURCE),
             ),
             name="inbox_response:preparation",
-            recovery_proof_ready=lambda: True,
             source_event_ids=(SOURCE,),
             room_id=callback_room.room_id,
         )
@@ -349,7 +348,6 @@ async def test_inbox_response_task_logs_retriable_handoff_errors_at_info(
         failing_response(),
         name="inbox_response:test",
         room_id="!room:localhost",
-        recovery_proof_ready=lambda: True,
         claim=claim,
         source_event_ids=("$event",),
     )

@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from mindroom.mcp.types import MCPServerCatalog
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
-__all__ = ["mcp_tool_entries", "mcp_tool_name", "with_catalog_function_names"]
+__all__ = ["cached_mcp_function_names", "mcp_tool_entries", "mcp_tool_name", "with_catalog_function_names"]
 
 logger = get_logger(__name__)
 
@@ -176,19 +176,32 @@ def mcp_tool_entries(mcp_servers: Mapping[str, MCPServerConfig]) -> dict[str, To
     }
 
 
+def cached_mcp_function_names(
+    metadata: ToolMetadata,
+    *,
+    worker_target: ResolvedWorkerTarget | None = None,
+) -> tuple[str, ...] | None:
+    """Read published names without connecting; missing catalogs are opaque."""
+    server_id = metadata.mcp_server_id
+    if server_id is None or (manager := require_mcp_server_manager()) is None or not manager.has_server(server_id):
+        return None
+    if metadata.auth_provider is None:
+        try:
+            return tuple(tool.function_name for tool in manager.get_catalog(server_id).tools)
+        except MCPError:
+            return None
+    if worker_target is not None and (
+        catalog := manager.cached_request_catalog(server_id, worker_target=worker_target)
+    ):
+        return metadata.function_names + tuple(tool.function_name for tool in catalog.tools)
+    return None
+
+
 def with_catalog_function_names(tool_metadata: Mapping[str, ToolMetadata]) -> dict[str, ToolMetadata]:
     """Return ``tool_metadata`` with each non-OAuth MCP server's function names read from its live catalog."""
-    manager = require_mcp_server_manager()
-    listed = dict(tool_metadata)
-    if manager is None:
-        return listed
-    for tool_name, metadata in tool_metadata.items():
-        server_id = metadata.mcp_server_id
-        if server_id is None or metadata.auth_provider is not None or not manager.has_server(server_id):
-            continue
-        try:
-            catalog = manager.get_catalog(server_id)
-        except MCPError:
-            continue
-        listed[tool_name] = replace(metadata, function_names=tuple(tool.function_name for tool in catalog.tools))
-    return listed
+    return {
+        name: replace(metadata, function_names=names)
+        if (names := cached_mcp_function_names(metadata)) is not None
+        else metadata
+        for name, metadata in tool_metadata.items()
+    }

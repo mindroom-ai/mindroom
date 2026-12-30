@@ -25,7 +25,7 @@ from mindroom.agent_loop.prompt import _MATRIX_MARKDOWN_OUTPUT_FORMAT, MARKDOWN_
 from mindroom.agent_loop.spec import AgentSpec
 from mindroom.agent_loop.tools import offered_toolkits
 from mindroom.agents import create_agent
-from mindroom.ai import TurnResult
+from mindroom.ai import TurnResult, _matches_goal_start_offer
 from mindroom.ai_policy import AIPolicyError, allowed_tags
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.ai_policy import AIPolicyConfig
@@ -33,7 +33,6 @@ from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, ModelConfig, ModelPricing
-from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.helper_usage import HelperUsageOwner, get_helper_usage_owner, record_helper_usage
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.hooks.context import HookBindings
@@ -41,6 +40,7 @@ from mindroom.hooks.types import EnrichmentItem
 from mindroom.knowledge.availability import KnowledgeAvailability
 from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
 from mindroom.knowledge.utils import KnowledgeAvailabilityDetail
+from mindroom.llm.media import Image
 from mindroom.llm.messages import system_text
 from mindroom.llm.provider import ModelIdentity, ModelRequest
 from mindroom.llm.runs import RunStatus
@@ -60,6 +60,7 @@ from mindroom.matrix_rtc.call_tools import (
 from mindroom.matrix_rtc.voice_agent import CallAgentResponse
 from mindroom.memory.functions import MemoryPromptParts
 from mindroom.message_target import MessageTarget
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage.store import ConversationStore
 from mindroom.shell.background_scope import ShellBackgroundScope
@@ -79,9 +80,12 @@ from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction, Too
 from mindroom.tool_system.toolkits import adapt_callable
 from mindroom.tool_system.worker_routing import build_tool_execution_identity
 from mindroom.usage.stats import collect_admin_usage
+from mindroom.workers.runtime import idle_worker_cleanup_owner
+from tests.access_schema_support import with_responder_access
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
+from tests.auxiliary_shell_helpers import scratch_runtime_paths
 from tests.budget_helpers import budget_monitor_with_spend, set_month_spend
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.fakes.token_counter import fake_token_counter
@@ -93,7 +97,7 @@ from tests.runtime_fixture_helpers import (
     test_runtime_paths,
 )
 from tests.support.delivery import delivered_matrix_side_effect
-from tests.support.turn_mocks import install_model_providers
+from tests.support.turn_mocks import install_model_providers, make_turn_context
 from tests.tool_job_helpers import tool_job_runtime
 from tests.turn_model_helpers import turn_model
 
@@ -253,6 +257,14 @@ def _build(
     )
 
 
+def test_a_plugin_start_goal_does_not_invalidate_a_voice_build() -> None:
+    """A caller's tool sharing the name of the native goal offer does not change that offer."""
+    plugin_tool = _toolkit(_function(lambda: "Plugin result", name="start_goal"), name="plugin")
+    build = _build(plugin_tool)
+    turn = replace(make_turn_context(AGENT), inline_tools=True, reusable_build=build)
+    assert _matches_goal_start_offer(build, turn)
+
+
 def test_a_call_s_build_leaves_out_the_chat_s_markdown_format() -> None:
     """A call speaks its replies, so its build drops the Markdown block the chat prompt states."""
     build = _build()
@@ -355,6 +367,20 @@ def _chat_build(config: Config, runtime_paths: RuntimePaths, context: ToolRuntim
     )
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_voice_thread_uses_the_same_worker_for_built_and_composed_tools(tmp_path: Path, enabled: bool) -> None:
+    """A voice dispatch has a real Matrix thread even though it does not own a chat reply turn ID."""
+    runtime_paths = replace(test_runtime_paths(tmp_path), process_env={"MINDROOM_WORKER_BACKEND": "kubernetes"})
+    config = _ollama_config(runtime_paths, thread_workers=enabled)
+    target = replace(_room_target(), source_thread_id="$thread", resolved_thread_id="$thread")
+    context = _runtime_context(config=config, runtime_paths=runtime_paths, target=target)
+    assert context.turn_id is None
+    build = _chat_build(config, runtime_paths, context)
+    route = context.resolve_worker_target().thread_worker_key
+    assert route == build.spec.thread_worker_key
+    assert (route is not None) == enabled
+
+
 def _cached_call_build(config: Config, runtime_paths: RuntimePaths, context: ToolRuntimeContext) -> AgentBuild:
     """Return the build a cascaded or Live call's cache makes for its turns."""
     cache = _CallAgentCache(
@@ -438,8 +464,8 @@ async def test_call_agent_keeps_chat_tool_surface_and_refuses_text_chat_function
     assert chat_functions["calculate"].gate is (ToolGate.JOB if jobs else ToolGate.POLICY)
     add = call_functions["calculate"]
     assert add.gate is None
-    # Chat runs a subagent call as its job with jobs on, else pauses for the native driver; a call runs it directly.
-    assert chat_functions["run_subagent"].gate is (None if jobs else ToolGate.DELEGATION)
+    # Chat can run a subagent call as a job; the voice call runs it inline.
+    assert chat_functions["run_subagent"].gate is None
     assert call_functions["run_subagent"].gate is None
 
     started: list[str] = []
@@ -659,6 +685,13 @@ async def test_wrapped_tool_gives_the_realtime_model_the_text_of_a_tool_result()
         return ToolValue(content=f"sum={a + b}")
 
     assert await _wrap(_function(add))({"a": 1, "b": 1}) == "sum=2"
+
+
+@pytest.mark.asyncio
+async def test_wrapped_ordinary_tool_result_stays_capped() -> None:
+    """The builtin result allowance does not apply to other tools, even if one uses the same name."""
+    function = _function(lambda: "x" * 8_001, name="find_ui")
+    assert await _wrap(function)({}) == "x" * 8_000 + " …(truncated)"
 
 
 @pytest.mark.asyncio
@@ -2016,7 +2049,7 @@ async def test_realtime_call_tools_use_the_callers_budget_and_count_helper_usage
     config = Config(
         agents={AGENT: AgentConfig(display_name="Helper", model="large")},
         models={
-            "large": ModelConfig(provider="anthropic", id="claude-opus-5-5", pricing=ModelPricing(input=5, output=25)),
+            "large": ModelConfig(provider="anthropic", id="claude-opus-5-6", pricing=ModelPricing(input=5, output=25)),
             "cheap": ModelConfig(provider="anthropic", id="claude-haiku-5-5"),
         },
         budgets=BudgetsConfig(fallback_model="cheap", monthly_limit_usd=0),
@@ -2386,6 +2419,35 @@ async def test_build_call_tools_offers_every_function_of_the_build_in_offer_orde
 
 
 @pytest.mark.asyncio
+async def test_realtime_find_ui_returns_the_complete_published_lookup(tmp_path: Path) -> None:
+    """The actual realtime tool can read the topic index and its hits, even at the largest result limit."""
+    runtime_paths = test_runtime_paths(tmp_path)
+    config = _ollama_config(runtime_paths, tools=["chat_ui"])
+    tooling = await build_call_tools(
+        agent_name=AGENT,
+        config=config,
+        runtime_paths=runtime_paths,
+        tool_support=_tool_support(config, runtime_paths),  # type: ignore[arg-type]
+        room_id=f"!{'r' * 43}:example.org",
+        thread_id=f"${'t' * 43}",
+        requester_id=REQUESTER,
+        authorize_operation=_authorized_call_operation,
+    )
+    assert tooling.close is not None
+    try:
+        (find_ui,) = (tool for tool in tooling.tools if tool.info.raw_schema["name"] == "find_ui")
+        topics = json.loads(await find_ui({"query": "please"}))["topics"]
+        assert topics["guides"][0]["group"] == "Finding your way"
+        assert "Message Spacing" in topics["destinations"]["Settings"]["Appearance"]
+        result = json.loads(await find_ui({"query": "room", "limit": 25}))
+        assert result["topics"] == topics
+        assert len(result["guides"]) == 5
+        assert len(result["results"]) + len(result["patterns"]) == 25
+    finally:
+        await tooling.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("gated", [False, True], ids=["ungated", "gated"])
 async def test_build_call_tools_hides_the_knowledge_search_when_it_needs_approval(
     tmp_path: Path,
@@ -2478,6 +2540,47 @@ async def test_build_call_tools_hides_offered_functions_needing_text_chat(
     )
 
     assert _tool_names(tooling.tools) == ["safe"]
+
+
+@pytest.mark.asyncio
+async def test_realtime_call_offers_named_workers_only_to_its_subagent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct tools have no turn owner, but a subagent started by the call owns its turn."""
+    runtime_paths = scratch_runtime_paths(tmp_path)
+    config = _ollama_config(
+        runtime_paths,
+        tools=["shell"],
+        worker_tools=[],
+        named_workers=2,
+        delegate_to=[AGENT],
+        include_default_tools=False,
+    )
+    config.defaults.allow_shell_without_worker = True
+    with_responder_access(config, AGENT, users=[REQUESTER])
+    child = ScriptedModel([answer("Child finished.")])
+    install_model_providers(monkeypatch, {"default": child})
+    context = _runtime_context(config=config, runtime_paths=runtime_paths, target=_room_target())
+    with idle_worker_cleanup_owner(auxiliary_scratch=True):
+        assert "run_worker_command" in _cached_call_build(config, runtime_paths, context).spec.model_functions
+        tooling = await build_call_tools(
+            agent_name=AGENT,
+            config=config,
+            runtime_paths=runtime_paths,
+            tool_support=_tool_support(config, runtime_paths),  # type: ignore[arg-type]
+            room_id="!room:example.org",
+            requester_id=REQUESTER,
+            authorize_operation=_authorized_call_operation,
+        )
+        tools = dict(zip(_tool_names(tooling.tools), tooling.tools, strict=True))
+        assert "run_shell_command" in tools
+        assert "run_worker_command" not in tools
+        result = await tools["run_subagent"]({"agent_name": AGENT, "task": "Check the build."})
+
+    assert "Child finished." in result
+    [request] = child.requests
+    assert "run_worker_command" in {tool.name for tool in request.tools}
 
 
 @pytest.mark.asyncio
@@ -2971,3 +3074,49 @@ async def test_set_speaking_rate_obeys_tool_approval_on_realtime_and_responder(
     assert applied == []
     assert responder_tooling.close is not None
     await responder_tooling.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("supported", [False, True])
+async def test_only_the_prepared_delegate_can_advertise_or_receive_a_screen(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    supported: bool,
+) -> None:
+    """A text fallback, including a failed image send, never claims to have seen the screen."""
+    paths = test_runtime_paths(tmp_path)
+    config = _ollama_config(paths, include_default_tools=False, memory_backend="none")
+    model = ScriptedModel([])
+    model.capabilities = replace(model.capabilities, live_screen=supported)
+    install_model_providers(monkeypatch, {"default": model})
+    source = MagicMock(return_value=Image(content=b"synthetic", mime_type="image/jpeg"))
+    monkeypatch.setattr("mindroom.matrix_rtc.call_tools.current_screen_image", source)
+
+    async def no_receipt(turn: ResponseTurnContext, *_args: object, **_kwargs: object) -> TurnResult:
+        assert (turn.live_vision is not None) is supported
+        return TurnResult("A text-only response.")
+
+    monkeypatch.setattr("mindroom.ai.ai_response", no_receipt)
+    tooling = await build_call_tools(
+        agent_name=AGENT,
+        config=config,
+        runtime_paths=paths,
+        tool_support=cast("ToolRuntimeSupport", _tool_support(config, paths)),
+        room_id="!room:example.org",
+        requester_id=REQUESTER,
+        authorize_operation=_authorized_call_operation,
+        enable_responder=True,
+        reconcile_spoken_response=False,
+    )
+    assert tooling.screen_available is not None
+    assert not tooling.screen_available()
+    assert tooling.get_system_prompt is not None
+    await tooling.get_system_prompt()
+    assert tooling.screen_available() is supported
+    assert tooling.responder is not None
+    result = await tooling.responder("Read my screen.", None)
+    assert "No live screen image received" in result.text
+    assert source.call_count == (2 if supported else 1)
+    assert tooling.close is not None
+    await tooling.close()

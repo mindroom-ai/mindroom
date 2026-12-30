@@ -8,7 +8,7 @@ import pytest
 from mindroom.dispatch_handoff import dispatch_prompt_for_event
 from mindroom.judgment.conversation import message_judgment_text
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
-from mindroom.memory.prompting import _build_conversation_messages
+from mindroom.memory.prompting import build_memory_messages
 from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.events import (
     ToolTraceEntry,
@@ -126,7 +126,7 @@ def test_memory_extraction_reads_replies_without_markers() -> None:
         event_id="$reply",
         content={"msgtype": "m.text", **(build_tool_trace_content(_TRACE) or {})},
     )
-    messages = _build_conversation_messages([message], "next", "@alice:localhost")
+    messages = build_memory_messages("next", [message], "@alice:localhost")
     assert "🔧" not in messages[0]["content"]
     assert "Fixing." in messages[0]["content"]
 

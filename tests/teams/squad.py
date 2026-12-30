@@ -281,7 +281,6 @@ def resume_team(
     context: Callable[[str], RunContext],
     approved: Mapping[TeamCallKey, ApprovedCall] = {},
     denied: Mapping[TeamCallKey, str | None] = {},
-    external_results: Mapping[TeamCallKey, str] = {},
     persist: Persist[AnyRunRecord] = no_store,
     request_template: ModelRequest = EMPTY_REQUEST,
 ) -> AsyncIterator[TeamRunEvent]:
@@ -297,7 +296,7 @@ def resume_team(
         team,
         paused,
         messages,
-        decisions=TeamDecisions(approved, denied, external_results),
+        decisions=TeamDecisions(approved, denied),
         context=context,
         hooks=NO_HOOKS,
         persist=persist,

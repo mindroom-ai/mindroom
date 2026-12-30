@@ -1,15 +1,16 @@
-"""PostgreSQL v1 schema and transaction primitives for the shared workflow store."""
+"""PostgreSQL schema and transaction primitives for the shared workflow store."""
 
 from __future__ import annotations
 
 import re
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Any, LiteralString, cast
 from uuid import uuid4
 
 from mindroom.postgres_utils import (
+    PostgresSchemaUpgradeRequiredError,
     acquire_postgres_pool,
     advisory_lock_key,
     ensure_postgres_schema,
@@ -27,9 +28,15 @@ if TYPE_CHECKING:
 
     from mindroom.config.database import ResolvedStoreDatabase
 
-__all__ = ["PostgresBackend", "PostgresConnection", "PostgresSchemaError"]
+__all__ = [
+    "AMENDMENT_SCHEMA",
+    "CONTROL_FEEDBACK_SCHEMA",
+    "PostgresBackend",
+    "PostgresConnection",
+    "PostgresSchemaError",
+]
 
-_PG_SCHEMA_VERSION = 1
+_PG_SCHEMA_VERSION = 6
 
 # SQLite's on-disk names are kept unchanged. Only SQL written by this package
 # goes through the renderer; all user values are bound as parameters.
@@ -42,6 +49,8 @@ _TABLE_NAMES = (
     "workflow_runs",
     "workflow_sources",
     "workflow_nodes",
+    "workflow_amendments",
+    "workflow_control_feedback",
     "workflow_log",
     "workflow_peer_names",
     "workflow_messages",
@@ -193,33 +202,83 @@ def _dict_connection(
 
 
 def _initialize(pool: ConnectionPool, schema: str | None, expected: UUID | None) -> PostgresBackend:
-    with _dict_connection(pool, write=expected is None) as raw:
-        target = ensure_postgres_schema(
-            raw,
-            schema=schema,
-            schema_table="workflow_schema",
-            current_version=_PG_SCHEMA_VERSION,
-            ddl=lambda name: (_render(name, statement) for statement in _SCHEMA),
-            expected=expected,
-            initialize=True,
-            label="workflow store",
-            error_type=PostgresSchemaError,
-        )
-        assert target is not None
-        # Early v1 builds had usage but no attribution. Keep the generation and ledger intact.
-        schema = target[0]
-        relation = raw.execute(
-            "SELECT to_regclass(%s) AS relation",
-            (qualify_identifier(schema, "workflow_usage_owners"),),
-        ).fetchone()
-        assert relation is not None
-        if relation["relation"] is None:
-            if expected is not None:
-                msg = "PostgreSQL workflow store is missing usage attribution; initialize the schema before pinning it."
-                raise PostgresSchemaError(msg)
-            for statement in _USAGE_OWNER_SCHEMA:
-                raw.execute(_render(schema, statement))
+    from psycopg.errors import InsufficientPrivilege, ReadOnlySqlTransaction  # noqa: PLC0415 - optional postgres extra
+
+    check = partial(
+        ensure_postgres_schema,
+        schema_table="workflow_schema",
+        current_version=_PG_SCHEMA_VERSION,
+        ddl=lambda name: (_render(name, statement) for statement in _SCHEMA),
+        expected=expected,
+        initialize=True,
+        label="workflow store",
+        error_type=PostgresSchemaError,
+        upgrade=_upgrade,
+    )
+    try:
+        with _dict_connection(pool, write=expected is None) as raw:
+            target = check(raw, schema=schema)
+    except PostgresSchemaUpgradeRequiredError as upgrade:
+        try:
+            with _dict_connection(pool, write=True) as raw:
+                # Recheck the version and pin under the bootstrap lock before writing anything.
+                target = check(raw, schema=upgrade.schema, upgrade_pinned=True)
+        except (ReadOnlySqlTransaction, InsufficientPrivilege) as exc:
+            raise PostgresSchemaError(str(upgrade)) from exc
+    assert target is not None
     return PostgresBackend(pool, target[0])
+
+
+def _upgrade(schema: str, version: int) -> Iterable[str] | None:
+    if version not in (1, 2, 3, 4, 5):
+        return None
+    # Early v1 builds also lacked attribution. Keep the existing generation and ledger intact.
+    v2 = (_ADD_BUDGET_STOP, *_USAGE_OWNER_SCHEMA) if version == 1 else ()
+    v3 = _SETTLEMENT_REVISION_UPGRADE if version < 3 else ()
+    v4 = (*_AMENDMENT_COLUMNS, *AMENDMENT_SCHEMA) if version < 4 else ()
+    v5 = (_ADD_ABANDONED,) if version < 5 else ()
+    return (_render(schema, statement) for statement in (*v2, *v3, *v4, *v5, CONTROL_FEEDBACK_SCHEMA))
+
+
+AMENDMENT_SCHEMA = (
+    """
+    CREATE TABLE IF NOT EXISTS workflow_amendments (
+        run_id TEXT NOT NULL REFERENCES workflow_runs(run_id) ON DELETE CASCADE,
+        id TEXT NOT NULL, epoch BIGINT NOT NULL, author TEXT NOT NULL, reason TEXT NOT NULL,
+        from_digest TEXT NOT NULL, to_digest TEXT NOT NULL, status TEXT NOT NULL, detail TEXT,
+        source TEXT, created_at TEXT NOT NULL, PRIMARY KEY (run_id, id)
+    )
+    """,
+    "CREATE UNIQUE INDEX IF NOT EXISTS workflow_amendment_pending ON workflow_amendments(run_id) WHERE source IS NOT NULL",
+)
+CONTROL_FEEDBACK_SCHEMA = """
+    CREATE TABLE IF NOT EXISTS workflow_control_feedback (
+        run_id TEXT NOT NULL REFERENCES workflow_runs(run_id) ON DELETE CASCADE,
+        op_id TEXT NOT NULL, outcome TEXT, node_seq BIGINT, attempt BIGINT,
+        PRIMARY KEY (run_id, op_id)
+    )
+"""
+_AMENDMENT_COLUMNS = (
+    "ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS revision TEXT",
+    "ALTER TABLE workflow_nodes ADD COLUMN IF NOT EXISTS wire_digest TEXT",
+    "ALTER TABLE workflow_nodes ADD COLUMN IF NOT EXISTS protected INTEGER NOT NULL DEFAULT 0",
+)
+_ADD_ABANDONED = "ALTER TABLE workflow_nodes ADD COLUMN IF NOT EXISTS abandoned INTEGER NOT NULL DEFAULT 0"
+
+
+_ADD_BUDGET_STOP = "ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS budget_stop_json TEXT NOT NULL DEFAULT 'null'"
+
+
+_SETTLEMENT_REVISION_UPGRADE = (
+    "ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS settlement_revision BIGINT NOT NULL DEFAULT 0",
+    """
+    UPDATE workflow_runs AS r SET settlement_revision = coalesce((
+        SELECT sum(CASE WHEN state NOT IN ('queued', 'running', 'waiting')
+                        THEN generation ELSE generation - 1 END)
+        FROM workflow_nodes WHERE run_id = r.run_id AND members_json = 'null'
+    ), 0)
+    """,
+)
 
 
 _USAGE_OWNER_SCHEMA = (
@@ -249,7 +308,7 @@ _SCHEMA = (
     CREATE TABLE IF NOT EXISTS workflow_runs (
         run_id TEXT COLLATE "C" PRIMARY KEY, origin_job_id TEXT COLLATE "C" UNIQUE, reservation_digest TEXT NOT NULL,
         parent_run_id TEXT COLLATE "C", parent_node_key TEXT COLLATE "C", depth BIGINT NOT NULL,
-        epoch BIGINT NOT NULL, owner TEXT COLLATE "C", claims_json TEXT NOT NULL,
+        epoch BIGINT NOT NULL, owner TEXT COLLATE "C", claims_json TEXT NOT NULL, revision TEXT,
         agent_name TEXT COLLATE "C" NOT NULL, owner_user_id TEXT COLLATE "C" NOT NULL,
         room_id TEXT COLLATE "C" NOT NULL, thread_root_event_id TEXT COLLATE "C",
         execution_identity_json TEXT NOT NULL, persona_json TEXT NOT NULL, title TEXT, description TEXT, status_text BYTEA,
@@ -259,15 +318,21 @@ _SCHEMA = (
         attempt BIGINT NOT NULL, idle_resumes BIGINT NOT NULL,
         script_run_id TEXT COLLATE "C", job_id TEXT COLLATE "C", card_event_id TEXT COLLATE "C", card_epoch BIGINT,
         result_json TEXT NOT NULL, error BYTEA, created_at TEXT COLLATE "C" NOT NULL, finished_at TEXT COLLATE "C",
-        turn_restrictions_json TEXT
+        turn_restrictions_json TEXT, budget_stop_json TEXT NOT NULL DEFAULT 'null',
+        settlement_revision BIGINT NOT NULL DEFAULT 0
     )
     """,
+    *AMENDMENT_SCHEMA,
+    CONTROL_FEEDBACK_SCHEMA,
     "CREATE INDEX IF NOT EXISTS workflow_runs_script_run_idx ON workflow_runs(script_run_id)",
     "CREATE INDEX IF NOT EXISTS workflow_runs_parent_run_idx ON workflow_runs(parent_run_id)",
     "CREATE INDEX IF NOT EXISTS workflow_runs_owner_state_idx ON workflow_runs(agent_name, owner_user_id, parent_run_id, state)",
+    "CREATE INDEX IF NOT EXISTS workflow_runs_maintenance_idx "
+    "ON workflow_runs(created_at DESC, run_id DESC, state, finished_at, job_id, parent_run_id, owner)",
     """
     CREATE TABLE IF NOT EXISTS workflow_nodes (
         run_id TEXT COLLATE "C" NOT NULL REFERENCES workflow_runs(run_id) ON DELETE CASCADE,
+        wire_digest TEXT, protected INTEGER NOT NULL DEFAULT 0, abandoned INTEGER NOT NULL DEFAULT 0,
         key TEXT COLLATE "C" NOT NULL, seq BIGINT NOT NULL, kind TEXT COLLATE "C" NOT NULL,
         lane TEXT COLLATE "C" NOT NULL, idx BIGINT NOT NULL,
         digest TEXT NOT NULL, request_json TEXT NOT NULL, generation BIGINT NOT NULL, attempt BIGINT NOT NULL,

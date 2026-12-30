@@ -7,7 +7,7 @@ import math
 from fnmatch import fnmatchcase
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -16,7 +16,21 @@ __all__ = ["ApprovalRuleConfig", "ToolApprovalConfig"]
 
 _ApprovalAction = Literal["auto_approve", "require_approval"]
 _MAX_TIMEOUT_DAYS = 36500.0
-_TimeoutDays = Annotated[float, Field(gt=0, le=_MAX_TIMEOUT_DAYS, allow_inf_nan=False)]
+
+
+def _reject_bool_timeout_days(value: object) -> object:
+    """Reject bools before Pydantic coerces them as numbers."""
+    if isinstance(value, bool):
+        msg = "timeout_days must be a number, not a boolean"
+        raise ValueError(msg)  # noqa: TRY004 - keep Pydantic validation errors structured
+    return value
+
+
+_TimeoutDays = Annotated[
+    float,
+    Field(gt=0, le=_MAX_TIMEOUT_DAYS, allow_inf_nan=False),
+    BeforeValidator(_reject_bool_timeout_days),
+]
 
 
 def _validate_pattern_list(value: str | list[str], field_name: str) -> str | list[str]:
@@ -76,6 +90,16 @@ class ApprovalRuleConfig(BaseModel):
         description=(
             "Optional mapping of top-level argument names to scalar matchers or non-empty lists of matchers; "
             "every listed key must match"
+        ),
+    )
+    # Keep existing timed grant hashes unchanged when the predicate is unset.
+    mcp_read_only: bool | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "True matches only MCP tools whose trusted, current catalog declares readOnlyHint: true. "
+            "False matches everything else, including non-MCP tools and tools with false, missing, stale, "
+            "or uncached hints. Tool, agent, and argument filters still apply."
         ),
     )
     action: _ApprovalAction | None = Field(
@@ -141,13 +165,13 @@ class ApprovalRuleConfig(BaseModel):
             raise ValueError(msg)
         return value
 
-    @field_validator("timeout_days", mode="before")
+    @field_validator("mcp_read_only", mode="before")
     @classmethod
-    def reject_bool_timeout_days(cls, value: object) -> object:
-        """Reject bools before Pydantic coerces them as numbers."""
-        if isinstance(value, bool):
-            msg = "timeout_days must be a number, not a boolean"
-            raise ValueError(msg)  # noqa: TRY004 - keep Pydantic validation errors structured
+    def reject_non_bool_mcp_read_only(cls, value: object) -> object:
+        """Reject non-Boolean values before Pydantic coerces them."""
+        if value is not None and type(value) is not bool:
+            msg = "mcp_read_only must be a boolean or null"
+            raise ValueError(msg)
         return value
 
     @model_validator(mode="after")
@@ -233,12 +257,3 @@ class ToolApprovalConfig(BaseModel):
             "not only the exact arguments it was scheduled with"
         ),
     )
-
-    @field_validator("timeout_days", mode="before")
-    @classmethod
-    def reject_bool_timeout_days(cls, value: object) -> object:
-        """Reject bools before Pydantic coerces them as numbers."""
-        if isinstance(value, bool):
-            msg = "timeout_days must be a number, not a boolean"
-            raise ValueError(msg)  # noqa: TRY004 - keep Pydantic validation errors structured
-        return value

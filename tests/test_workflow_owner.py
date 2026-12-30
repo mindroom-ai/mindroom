@@ -7,33 +7,64 @@ deletes, launches and prunes nothing that an owner it cannot rule out still need
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
-from dataclasses import asdict
+import threading
+from dataclasses import replace
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
 import pytest_asyncio
 
+from mindroom.budgets.run_budget import RunCostBudget, run_cost_budget_scope
+from mindroom.config.agent import TeamConfig
+from mindroom.config.models import ToolConfigEntry
+from mindroom.custom_tools import workflow as workflow_module
+from mindroom.custom_tools.workflow import WorkflowTools
 from mindroom.event_journal.store import ToolJobStore
+from mindroom.history.session_context import resolve_bound_team_scope
+from mindroom.message_target import MessageTarget
 from mindroom.orchestration import tool_job_runtime as coordinator_module
+from mindroom.orchestration.script_runtime import _LiveScriptRuntimeResolver
+from mindroom.orchestration.workflow_runtime import WorkflowRuntimeLifecycle
 from mindroom.script_runs import manager as manager_module
+from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
+from mindroom.script_runs.launch_contract import WORKFLOW_INITIAL_CONTINUATION
 from mindroom.script_runs.models import ScriptRunState
 from mindroom.script_runs.reasons import RUNTIME_RESTARTED
+from mindroom.tool_jobs.execution import with_job_admission
+from mindroom.tool_jobs.resources import execution_resources
+from mindroom.tool_jobs.runtime import call_job_id, legacy_call_job_id
+from mindroom.tool_system.agent_tool_calls import cli_dispatch_scope
+from mindroom.tool_system.invocation import DETACHED_SESSION_ID, ToolCallContext, execute_tool_call
+from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
+from mindroom.turn_restrictions import TurnRestrictions
+from mindroom.workflow_runs import amendments, nodes, peers
 from mindroom.workflow_runs import engine as engine_module
+from mindroom.workflow_runs import store as store_module
 from mindroom.workflow_runs.limits import WorkflowLimits
-from mindroom.workflow_runs.models import WorkflowRunState
-from mindroom.workflow_runs.store import WorkflowRunStoreError
+from mindroom.workflow_runs.models import NodeProtection, NodeRequest, WorkflowNode, WorkflowNodeState, WorkflowRunState
+from mindroom.workflow_runs.peers import visible_messages
+from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunStoreError
+from tests.access_schema_support import OBSERVER_USER_ID, member_event, membership_index, with_responder_access
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
-from tests.tool_job_helpers import wait_for_status
-from tests.workflow_helpers import CallFailed, WorkflowStack, set_run, tool_args, workflow_stack
+from tests.tool_job_helpers import job_actor, toolkit_job_tools, wait_for_status
+from tests.workflow_helpers import CallFailed, HeldWrite, WorkflowStack, set_run, tool_args, workflow_stack
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Mapping
     from pathlib import Path
 
+    from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+    from mindroom.config.database import ResolvedStoreDatabase
+    from mindroom.config.main import Config
     from mindroom.tool_jobs.runtime import BackgroundJob
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.workflow_runs.engine import ResumeAccess
     from mindroom.workflow_runs.models import WorkflowRun
+    from mindroom.workflow_runs.replay import Outcome
+    from mindroom.workflow_runs.store import WorkflowConnection, WorkflowRow
 
 SCRIPT = "def main(args):\n    return 'counted'\n"
 _A = tool_args("counter", "append", line="a")
@@ -86,18 +117,24 @@ async def test_resume_call_delivered_again_after_its_run_ended_returns_that_repo
     await stack.until(lambda: _run(stack).attempt == 2)
     assert await stack.result("@0", "tool", _A) == "appended"
     await stack.finish_attempt(result="the second report")
-    assert await call == "the second report"
+    assert json.loads(await call)["report"] == "the second report"
     ended = stack.status(stack.run_id)
 
-    assert await stack.call("workflow_write", action="resume", **resume) == "the second report"
+    assert json.loads(await stack.call("workflow_write", action="resume", **resume))["report"] == "the second report"
 
     assert stack.status(stack.run_id) == ended
     assert (stack.counting_tool.lines, len(stack.scripts.launched)) == (["a", "a"], 2)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "report",
+    ["the second report", "報告" * 6_000, "x" * (64 * 1024)],
+    ids=["short", "unicode", "boundary"],
+)
 async def test_resume_call_delivered_again_after_a_later_resume_ended_returns_its_own_report_and_takes_nothing(
     stack: WorkflowStack,
+    report: str,
 ) -> None:
     """A call that took a run once never takes it again: the run remembers each call that did, with how it ended.
 
@@ -112,18 +149,42 @@ async def test_resume_call_delivered_again_after_a_later_resume_ended_returns_it
     call = asyncio.create_task(stack.call("workflow_write", action="resume", **resume))
     await stack.until(lambda: _run(stack).attempt == 2)
     assert await stack.result("@0", "tool", _A) == "appended"
-    await stack.finish_attempt(result="the second report")
-    assert await call == "the second report"
+    previous = _run(stack)
+    stop = {"limiting_scope": "explicit_cap", "binding_cap_usd": 0.1}
+    stack.store.note_budget_stop(previous.run_id, previous.epoch, previous.owner, stop, terminal=False)
+    await stack.finish_attempt(result=report)
+    original = json.loads(await call)
+    assert original["report"] == report
+    assert original["budget_stopped"]["binding_cap_usd"] == 0.1
     later = asyncio.create_task(
         stack.call("workflow_write", action="resume", depth=1, call_id="a-later-resume", run_id=stack.run_id),
     )
     await stack.until(lambda: _run(stack).attempt == 3)
     assert (await stack.submit("@0", "tool", _A)).cached
+    newer = _run(stack)
+    newer_stop = stop | {"binding_cap_usd": 0.2}
+    stack.store.note_budget_stop(newer.run_id, newer.epoch, newer.owner, newer_stop, terminal=False)
     await stack.finish_attempt(result="the third report")
-    assert await later == "the third report"
+    assert json.loads(await later)["report"] == "the third report"
     ended = stack.status(stack.run_id)
 
-    assert await stack.call("workflow_write", action="resume", **resume) == "the second report"
+    assert json.loads(await stack.call("workflow_write", action="resume", **resume)) == original
+    with run_cost_budget_scope(RunCostBudget(1, child_budget_fraction=0.5)):
+        received = json.loads(await stack.call("workflow_write", action="resume", **resume))
+    assert received == original | {
+        "budget_stopped": stop
+        | {
+            "run_spend_usd": 0,
+            "run_cap_usd": 1,
+            "run_remaining_usd": 1,
+            "child_spend_usd": 0,
+            "child_pool_cap_usd": 0.5,
+            "lead_remaining_usd": 0.5,
+            "cost_unknown": False,
+            "can_admit_children": True,
+            "child_remaining_usd": 0.5,
+        },
+    }
 
     assert stack.status(stack.run_id) == ended
     assert (stack.counting_tool.lines, len(stack.scripts.launched)) == (["a", "a"], 3)
@@ -132,14 +193,19 @@ async def test_resume_call_delivered_again_after_a_later_resume_ended_returns_it
     )
     await stack.until(lambda: _run(stack).attempt == 4)
     # Only the call the run was last taken from keeps its report: a run does not grow with each resume of it.
-    assert [report for report in _run(stack).claims.values() if report] == ["the third report"]
+    [kept] = [claim for claim in _run(stack).claims.values() if claim]
+    assert isinstance(kept, dict)
+    assert kept["report"] == "the third report"
+    assert kept["budget_stopped"] == stop | {"binding_cap_usd": 0.2}
     await stack.finish_attempt(result="the fourth report")
-    assert await last == "the fourth report"
+    assert json.loads(await last)["report"] == "the fourth report"
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("legacy_claim", [False, True], ids=["envelope", "legacy-claim"])
 async def test_owner_that_a_store_upgrade_left_unrecorded_is_remembered_when_the_run_is_taken_from_it(
     stack: WorkflowStack,
+    legacy_claim: bool,
 ) -> None:
     """A run from before runs remembered their takers names only its last owner: the takeover records that one too.
 
@@ -155,7 +221,10 @@ async def test_owner_that_a_store_upgrade_left_unrecorded_is_remembered_when_the
     await stack.until(lambda: _run(stack).attempt == 2)
     assert await stack.result("@0", "tool", _A) == "appended"
     await stack.finish_attempt(result="the second report")
-    assert await call == "the second report"
+    original = json.loads(await call)
+    assert original["report"] == "the second report"
+    previous_owner = "inline:" + legacy_call_job_id(stack.context.execution_identity, "run", "one-resume")
+    assert _run(stack).owner == previous_owner
     # What the upgrade of a store without `claims` leaves: the run's owner, and no record of who took it.
     set_run(stack.store, stack.run_id, claims={})
     later = asyncio.create_task(
@@ -164,9 +233,13 @@ async def test_owner_that_a_store_upgrade_left_unrecorded_is_remembered_when_the
     await stack.until(lambda: _run(stack).attempt == 3)
     assert (await stack.submit("@0", "tool", _A)).cached
     await stack.finish_attempt(result="the third report")
-    assert await later == "the third report"
+    assert json.loads(await later)["report"] == "the third report"
 
-    assert await asyncio.wait_for(stack.call("workflow_write", action="resume", **resume), 5) == "the second report"
+    if legacy_claim:
+        # An old writer retained just the text in claims_json.
+        set_run(stack.store, stack.run_id, claims=_run(stack).claims | {previous_owner: "the second report"})
+    redelivery = await asyncio.wait_for(stack.call("workflow_write", action="resume", **resume), 5)
+    assert redelivery == "the second report" if legacy_claim else json.loads(redelivery) == original
 
     assert (stack.counting_tool.lines, len(stack.scripts.launched), _run(stack).attempt) == (["a", "a"], 3, 3)
 
@@ -209,7 +282,7 @@ async def test_start_call_delivered_again_after_a_job_took_its_run_neither_stops
     await stack.until(lambda: [run.state for run in stack.store.list_runs()] == [WorkflowRunState.RUNNING])
     stack.run_id = stack.store.list_runs()[0].run_id
     await stack.finish_attempt(result="the first report")
-    assert await call == "the first report"
+    assert json.loads(await call)["report"] == "the first report"
     handle = json.loads(await stack.call("workflow_write", action="resume", run_id=stack.run_id))
     await stack.until(lambda: _run(stack).attempt == 2)
 
@@ -227,15 +300,28 @@ async def test_start_call_delivered_again_after_a_job_took_its_run_neither_stops
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True], ids=["current", "legacy"])
 async def test_pass_deletes_no_intent_whose_start_is_being_admitted_again(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
+    legacy: bool,
 ) -> None:
     """An intent that an earlier primary left is its job's again once the start is delivered again.
 
-    The pass deletes an intent only under its job's admission lock, which the delivery holds until the job is saved.
+    A pass during the legacy lookup or job acceptance must leave either format's intent alone.
     """
+    lookup = WorkflowTools.has_job_reservation
     accept, at_accept, accepted = ToolJobStore.accept, asyncio.Event(), asyncio.Event()
+
+    async def lookup_during_pass(
+        toolkit: WorkflowTools,
+        function_name: str,
+        arguments: Mapping[str, Any],
+        *,
+        job_id: str,
+    ) -> bool:
+        assert await stack.maintain() == []
+        return await lookup(toolkit, function_name, arguments, job_id=job_id)
 
     async def held(store: ToolJobStore, job_id: str, job_json: str) -> None:
         at_accept.set()
@@ -243,11 +329,12 @@ async def test_pass_deletes_no_intent_whose_start_is_being_admitted_again(
         await accept(store, job_id, job_json)
 
     start = {"call_id": "one-start", "source": SCRIPT}
-    identity = {"owner": asdict(stack.context.execution_identity), "run_id": "run", "tool_call_id": "one-start"}
-    job_id = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    digest = legacy_call_job_id if legacy else call_job_id
+    job_id = digest(stack.context.execution_identity, "run", "one-start")
     # As a kill between the two writes left it: the intent is saved, and no job with its ID is.
     intent = stack.reserve(SCRIPT, origin_job_id=job_id, job_id=job_id)
     await stack.restart(kill=True)
+    monkeypatch.setattr(WorkflowTools, "has_job_reservation", lookup_during_pass)
     monkeypatch.setattr(ToolJobStore, "accept", held)
 
     again = asyncio.create_task(stack.call("workflow_write", action="start", **start))
@@ -255,7 +342,8 @@ async def test_pass_deletes_no_intent_whose_start_is_being_admitted_again(
     assert await stack.maintain() == []
     accepted.set()
 
-    assert json.loads(await again)["run_id"] == intent.run_id
+    handle = json.loads(await again)
+    assert (handle["job_id"], handle["run_id"]) == (job_id, intent.run_id)
     await stack.until(lambda: stack.store.get_run(intent.run_id).state is WorkflowRunState.RUNNING)
     assert len(stack.scripts.launched) == 1
 
@@ -417,7 +505,7 @@ async def test_resume_call_delivered_again_while_its_run_still_runs_waits_for_th
     await asyncio.sleep(0.1)
     await stack.finish_attempt(result="the second report")
 
-    assert await asyncio.gather(*calls) == ["the second report", "the second report"]
+    assert [json.loads(value)["report"] for value in await asyncio.gather(*calls)] == ["the second report"] * 2
     assert len(stack.scripts.launched) == 2
 
 
@@ -434,3 +522,944 @@ async def test_attempt_after_an_interruption_starts_with_the_limits_the_agent_ha
     limits = stack.scripts.limits[-1]
     assert limits is not None
     assert limits.max_tool_calls_per_minute == 7
+
+
+@pytest.mark.asyncio
+async def test_owner_can_steer_once_without_changing_earlier_inbox_reads(stack: WorkflowStack) -> None:
+    """Owner mail uses the existing inbox and retry receipt without editing earlier reads."""
+    await _started(stack)
+    assert (await stack.result("@0", "inbox", {}))["messages"] == []
+    waiting = await stack.submit("@1", "inbox", {"wait_seconds": 30})
+    assert waiting.state is WorkflowNodeState.WAITING
+    send = {"action": "steer", "run_id": stack.run_id, "message": "add a benchmark", "call_id": "one-steer"}
+
+    first = json.loads(await stack.call("workflow_write", **send))
+    assert json.loads(await stack.call("workflow_write", **send)) == first
+    assert first["delivered"] == 1
+    assert (await stack.result("@0", "inbox", {}))["messages"] == []
+    received = (await stack.settled(waiting)).result["messages"]
+    assert [(msg["from"], msg["origin"], msg["text"]) for msg in received] == [("owner", "owner", "add a benchmark")]
+    assert (await stack.result("@2", "inbox", {}))["messages"] == []
+    assert visible_messages(stack.store, stack.run_id, stack.store.nodes(stack.run_id)) == []
+
+
+@pytest.mark.asyncio
+async def test_live_controls_do_not_borrow_the_owners_grants(stack: WorkflowStack) -> None:
+    """Only the same direct Matrix agent and requester in the exact conversation may intervene."""
+    await _started(stack)
+    ctx = stack.context
+    other_contexts = [
+        replace(ctx, target=replace(ctx.target, room_id="!other:example.org")),
+        replace(ctx, target=replace(ctx.target, resolved_thread_id="$different-thread")),
+        replace(ctx, requester_id="@other:example.org"),
+        replace(ctx, agent_name="other"),
+        replace(ctx, parent_turn_id="a normal delegate"),
+        replace(ctx, turn_restrictions=TurnRestrictions(no_tools=True)),
+        replace(ctx, tool_function_filter=lambda _: True),
+        replace(ctx, target=replace(ctx.target, session_id=DETACHED_SESSION_ID)),
+        replace(ctx, target=replace(ctx.target, session_id="different-session")),
+    ]
+    for action, arguments in [
+        ("amend", {"source": SCRIPT, "reason": "edit"}),
+        ("steer", {"message": "instruction"}),
+        ("skip", {"node_id": "n10", "reason": "review"}),
+    ]:
+        for other in other_contexts:
+            with pytest.raises(CallFailed, match=r"same conversation|No workflow run"):
+                await stack.call("workflow_write", action=action, run_id=stack.run_id, context=other, **arguments)
+        with cli_dispatch_scope(), pytest.raises(CallFailed, match="same conversation"):
+            await stack.call("workflow_write", action=action, run_id=stack.run_id, **arguments)
+    assert stack.store.amendments(stack.run_id) == []
+    assert (await stack.result("@0", "inbox", {}))["messages"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source_options", [{}, {"source": SCRIPT, "path": "edit.py"}], ids=["neither", "both"])
+async def test_amend_requires_exactly_one_source_or_path(stack: WorkflowStack, source_options: dict[str, str]) -> None:
+    """The source validation must not recommend the forbidden name argument."""
+    await _started(stack)
+    with pytest.raises(CallFailed, match=r"(?i)exactly one of source or path"):
+        await stack.call("workflow_write", action="amend", run_id=stack.run_id, reason="edit", **source_options)
+    assert stack.store.amendments(stack.run_id) == []
+
+
+@pytest.mark.asyncio
+async def test_amendment_admission_deduplicates_a_path_and_overtakes_on_report(stack: WorkflowStack) -> None:
+    """One concurrent edit wins, retries use the stored receipt, and reporting ends admission."""
+    first = await _started(stack)
+    path = stack.context.agent_workspace_root(create=True) / "amend.py"
+    path.write_text(SCRIPT)
+    send = {"action": "amend", "run_id": stack.run_id, "reason": "benchmark", "path": path.name}
+    call_ids = ("path", "competing")
+    outcomes = await asyncio.gather(
+        *(stack.call("workflow_write", **send, call_id=call_id) for call_id in call_ids),
+        return_exceptions=True,
+    )
+    [(winner, queued)] = [
+        (call_id, result) for call_id, result in zip(call_ids, outcomes, strict=True) if isinstance(result, str)
+    ]
+    [conflict] = [result for result in outcomes if isinstance(result, CallFailed)]
+    assert "already queued" in str(conflict)
+    path.unlink()
+    assert await stack.call("workflow_write", **send, call_id=winner) == queued
+
+    # A failing report is not a cut, and the report immediately disallows controls even before process exit.
+    await nodes.finish(stack.engine, stack.attempt, result=None, error="original failed")
+    [decision] = stack.store.amendments(stack.run_id)
+    assert decision.status == "overtaken"
+    assert json.loads(await stack.call("workflow_write", **send, call_id=winner))["status"] == "overtaken"
+    with pytest.raises(CallFailed, match="no longer accepting"):
+        await stack.call("workflow_write", action="steer", run_id=stack.run_id, message="too late")
+    await stack.end_attempt(ScriptRunState.FAILED)
+    assert (await _ended_job(stack, first["job_id"])).status == "failed"
+    with pytest.raises(CallFailed, match="no longer accepting live controls"):
+        await stack.call("workflow_write", **send, call_id="after-end")
+    assert json.loads(await stack.call("workflow_write", **send, call_id=winner))["status"] == "overtaken"
+
+
+@pytest.mark.asyncio
+async def test_sdk_without_live_handoff_support_keeps_running(stack: WorkflowStack) -> None:
+    """A worker that predates the continuation header does not receive an offer it cannot understand."""
+    first = await _started(stack)
+    await stack.call("workflow_write", action="amend", run_id=stack.run_id, source=SCRIPT, reason="new SDK needed")
+    assert await stack.result("@0", "tool", _A) == "appended"
+    [decision] = stack.store.amendments(stack.run_id)
+    assert decision.status == "rejected"
+    assert "worker SDK" in (decision.detail or "")
+    await stack.finish_attempt(result="original")
+    assert (await _ended_job(stack, first["job_id"])).status == "completed"
+
+
+@pytest.mark.asyncio
+async def test_stop_intent_refuses_new_controls_while_revocation_waits(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Committed receipts survive Stop, but no new work is admitted while revocation is pending."""
+    handle = await _started(stack)
+    reached, release = asyncio.Event(), asyncio.Event()
+    original_revoke = stack.scripts.revoke
+
+    async def revoke(run_id: str, *, reason: str) -> None:
+        reached.set()
+        await release.wait()
+        await original_revoke(run_id, reason=reason)
+
+    monkeypatch.setattr(stack.scripts, "revoke", revoke)
+    run = _run(stack)
+    gated = stack.store.put_node(
+        WorkflowNode(
+            run_id=run.run_id,
+            key="@0",
+            kind="agent",
+            lane="",
+            idx=0,
+            digest="agent",
+            request={},
+            attempt=run.attempt,
+        ),
+        run.epoch,
+    )
+
+    async def allowed() -> Outcome:
+        return WorkflowNodeState.COMPLETED, None, None
+
+    control = {"run_id": handle["run_id"], "action": "steer", "message": "next"}
+    committed = await stack.call("workflow_write", **control, call_id="first")
+    attempt = stack.attempt
+    stopping = asyncio.create_task(stack.engine.cancel(stack.run_id, reason="stop"))
+    try:
+        await asyncio.wait_for(reached.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+        with pytest.raises(CallFailed, match="no longer accepting live controls"):
+            await stack.call("workflow_write", **control, call_id="late")
+        assert await stack.call("workflow_write", **control, call_id="first") == committed
+        with pytest.raises(CallFailed, match="no longer accepting live controls"):
+            await stack.call("workflow_write", action="amend", run_id=stack.run_id, source=SCRIPT, reason="review")
+        with pytest.raises(SupersededAttemptError):
+            await nodes.submit_node(stack.engine, attempt, NodeRequest("@0", "value", {"op": "now"}, {}))
+        with pytest.raises(SupersededAttemptError):
+            await nodes.finish(stack.engine, attempt, result="too late", error=None)
+        await nodes.start_gated(stack.engine, run, gated, allowed)
+        assert stack.engine._runs[run.run_id].places is None
+    finally:
+        release.set()
+        await stopping
+
+
+@pytest_asyncio.fixture
+async def reload_stack(tmp_path: Path, workflow_database: ResolvedStoreDatabase) -> AsyncIterator[WorkflowStack]:
+    """Use the normal owner and engine with either real backend."""
+    with workflow_stack(tmp_path, database=workflow_database, extra_tools=("workflow",)) as stack:
+        await stack.start(SCRIPT)
+        try:
+            yield stack
+        finally:
+            await stack.engine.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "args", "meta"),
+    [
+        ("group", {"op": "parallel"}, {"members": [1]}),
+        ("tool", {"toolkit": "counter", "function": 1, "arguments": {}}, {}),
+        ("ask", {"question": "Review?", "options": [f"Choice {i}" for i in range(21)]}, {}),
+        ("sleep", {"seconds": 10**20}, {}),
+    ],
+    ids=["group-members", "tool-envelope", "ask-options", "sleep-overflow"],
+)
+async def test_candidate_must_validate_request_before_transfer(
+    reload_stack: WorkflowStack,
+    kind: str,
+    args: dict[str, object],
+    meta: dict[str, object],
+) -> None:
+    """A first new root call that fails before recording is not evidence of a successful replay."""
+    stack = reload_stack
+    attempt = stack.attempt
+    original = WORKFLOW_INITIAL_CONTINUATION
+    proposal = json.loads(
+        await stack.call("workflow_write", action="amend", run_id=stack.run_id, source=SCRIPT, reason="review"),
+    )
+    with pytest.raises(amendments.AmendmentControl, match=r"^offer$"):
+        await nodes.finish(stack.engine, attempt, result="original", error=None, continuation=original)
+    async with stack.http() as client:
+        invalid = await client.post(
+            "nodes",
+            json={"key": "@0", "kind": kind, "args": args, "meta": meta},
+            headers={"X-Workflow-Continuation": f"v:{proposal['id']}"},
+        )
+    assert (invalid.status_code, invalid.json()["detail"]) == (412, {"amendment": "rejected"})
+    await nodes.finish(stack.engine, attempt, result="original", error=None, continuation=original)
+    assert (_run(stack).revision, _run(stack).result, stack.store.nodes(stack.run_id)) == (None, "original", [])
+
+
+@pytest.mark.asyncio
+async def test_candidate_transfers_before_a_new_tool_call_fails_durably(reload_stack: WorkflowStack) -> None:
+    """A well-formed request can take over even though the new call cannot execute."""
+    stack = reload_stack
+    run = _run(stack)
+    proposal = json.loads(
+        await stack.call("workflow_write", action="amend", run_id=run.run_id, source=SCRIPT, reason="review"),
+    )
+    revision = proposal["id"]
+    original = {"X-Workflow-Continuation": WORKFLOW_INITIAL_CONTINUATION}
+    request = {"key": "@0", "kind": "tool", "args": tool_args(None, "not_a_workflow_tool")}
+    async with stack.http() as client:
+        offer = await client.post("nodes", json=request, headers=original)
+        assert (offer.status_code, offer.json()["detail"]["amendment"]) == (412, "offer")
+        transfer = await client.post("nodes", json=request, headers={"X-Workflow-Continuation": f"v:{revision}"})
+        assert (transfer.status_code, transfer.json()["detail"]) == (412, {"amendment": "applied"})
+        assert stack.store.nodes(run.run_id) == []
+        assert (await client.post("nodes", json=request, headers=original)).status_code == 409
+        failed = await client.post("nodes", json=request, headers={"X-Workflow-Continuation": revision})
+    assert (failed.status_code, failed.json()["state"]) == (200, "failed")
+    [node] = stack.store.nodes(run.run_id)
+    assert (node.attempt, node.generation, node.error) == (
+        run.attempt,
+        1,
+        {"kind": "failed", "message": "Tool is unavailable"},
+    )
+    current = _run(stack)
+    assert (current.revision, current.attempt, current.epoch) == (revision, run.attempt, run.epoch)
+
+
+@pytest.mark.asyncio
+async def test_get_identifies_source_read_before_amendment_transfer(
+    reload_stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The digest labels the included source even if the receipts are read after the transfer."""
+    stack = reload_stack
+    run = _run(stack)
+    attempt = stack.attempt
+    original = WORKFLOW_INITIAL_CONTINUATION
+    proposal = json.loads(
+        await stack.call(
+            "workflow_write",
+            action="amend",
+            run_id=run.run_id,
+            source=SCRIPT + "\n# Edited\n",
+            reason="review",
+        ),
+    )
+    with pytest.raises(amendments.AmendmentControl, match=r"^offer$"):
+        await nodes.finish(stack.engine, attempt, result="original", error=None, continuation=original)
+    hold = HeldWrite(stack.store, "amendments", monkeypatch)
+    read = asyncio.create_task(stack.call("workflow_read", action="get", run_id=run.run_id, include_source=True))
+    try:
+        await hold.reached()
+        with pytest.raises(amendments.AmendmentControl, match=r"^applied$"):
+            await nodes.finish(stack.engine, attempt, result="edited", error=None, continuation=f"v:{proposal['id']}")
+    finally:
+        await hold.release()
+    observed = json.loads(await read)
+    [receipt] = observed["amendments"]
+    assert (observed["source"], observed["source_digest"]) == (run.source, run.source_digest)
+    assert (receipt["status"], receipt["from_digest"], receipt["to_digest"]) == (
+        "applied",
+        run.source_digest,
+        _run(stack).source_digest,
+    )
+    assert receipt["from_digest"] != receipt["to_digest"]
+    without_source = json.loads(await stack.call("workflow_read", action="get", run_id=run.run_id))
+    assert "source_digest" not in without_source
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_database", ["sqlite", "postgres"], indirect=True)
+@pytest.mark.parametrize("transport", ["crew", "relay"])
+@pytest.mark.parametrize("action", ["steer", "amend"])
+async def test_live_control_cannot_cross_the_runs_saved_transport(
+    tmp_path: Path,
+    workflow_database: ResolvedStoreDatabase,
+    transport: str,
+    action: str,
+) -> None:
+    """A direct turn cannot act for a root run that its agent started through a different bot."""
+    with workflow_stack(
+        tmp_path,
+        database=workflow_database,
+        extra_tools=("workflow",),
+        other_agents=("relay",),
+    ) as stack:
+        direct = stack.context
+        direct.config.teams["crew"] = TeamConfig(display_name="Crew", role="Review", agents=[direct.agent_name])
+        stack.context = replace(direct, transport_agent_name=transport)
+        run = await stack.start(SCRIPT)
+        try:
+            assert run.execution_identity == serialize_tool_execution_identity(stack.context.execution_identity)
+            assert stack.engine.live_control_refusal(run)() is None  # The saved transport has access.
+            path = direct.agent_workspace_root(create=True) / "candidate.py"
+            path.write_text(SCRIPT)
+            options = {"message": "once"} if action == "steer" else {"path": path.name, "reason": "review"}
+            for context in (stack.context, direct):
+                with pytest.raises(CallFailed, match="direct owner in the same conversation"):
+                    await stack.call("workflow_write", action=action, run_id=run.run_id, context=context, **options)
+            assert stack.store.amendments(run.run_id) == []
+            assert peers.all_messages(stack.store, run.run_id) == []
+        finally:
+            await stack.engine.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_database", ["sqlite", "postgres"], indirect=True)
+async def test_live_control_accepts_a_direct_followup_in_the_same_resolved_thread(
+    tmp_path: Path,
+    workflow_database: ResolvedStoreDatabase,
+) -> None:
+    """The initiating room event and a follow-up resolve to the same direct owner and session."""
+    with workflow_stack(tmp_path, database=workflow_database, extra_tools=("workflow",)) as stack:
+        followup = stack.context
+        root = followup.resolved_thread_id
+        start = MessageTarget.resolve(
+            room_id=followup.room_id,
+            thread_id=None,
+            reply_to_event_id=root,
+            thread_start_root_event_id=root,
+        )
+        assert start.source_thread_id != followup.thread_id
+        stack.context = replace(followup, target=start)
+        saved = serialize_tool_execution_identity(stack.context.execution_identity)
+        # The saved producer may express self transport implicitly and use the source thread field.
+        run = await stack.start(SCRIPT, execution_identity=saved | {"transport_agent_name": None, "thread_id": None})
+        try:
+            await stack.call("workflow_write", action="steer", run_id=run.run_id, context=followup, message="yes")
+            await stack.call(
+                "workflow_write",
+                action="amend",
+                run_id=run.run_id,
+                context=followup,
+                source=SCRIPT,
+                reason="review",
+            )
+            assert [mail["text"] for mail in peers.all_messages(stack.store, run.run_id)] == ["yes"]
+            assert [proposal.status for proposal in stack.store.amendments(run.run_id)] == ["queued"]
+        finally:
+            await stack.engine.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["steer", "amend"])
+async def test_ad_hoc_team_caller_cannot_use_the_elected_agents_live_control(
+    reload_stack: WorkflowStack,
+    action: str,
+) -> None:
+    """An approved member call inherits team scope even when its Matrix bot is the agent itself."""
+    stack = reload_stack
+    context = stack.context
+    scope = resolve_bound_team_scope(member_names=[context.agent_name, "other"], config=context.config, team_name=None)
+    toolkit = WorkflowTools(context.config)
+    tool = toolkit_job_tools(toolkit, authored_name="workflow")["workflow_write"]
+    actor = job_actor(tool, name=context.agent_name, team=True)
+    call = ToolCallContext(
+        run_id="team-member",
+        session_id=context.session_id,
+        call_id="control",
+        user_id=context.requester_id,
+        history_scope=scope,
+        human_approved=True,
+    )
+    options = {"message": "no"} if action == "steer" else {"source": SCRIPT, "reason": "no"}
+    assert context.execution_identity.recipient == context.agent_name
+    async with execution_resources():
+        with tool_runtime_context(context):
+            outcome = await execute_tool_call(
+                tool.function,
+                {"action": action, "run_id": stack.run_id, **options},
+                call,
+                middleware=with_job_admission(actor, ()),
+            )
+    assert outcome.is_error
+    assert "direct owner in the same conversation" in outcome.content
+    assert peers.all_messages(stack.store, stack.run_id) == []
+    assert stack.store.amendments(stack.run_id) == []
+
+
+@pytest.mark.asyncio
+async def test_unreadable_live_control_owner_is_refused_before_amendment_lookup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A missing owner identity is not an authorization fallback or a way to query receipts or paths."""
+    with workflow_stack(tmp_path, extra_tools=("workflow",)) as stack:
+        run = await stack.start(SCRIPT, execution_identity={})
+        try:
+
+            def unexpected_lookup(*_args: object) -> None:
+                pytest.fail("A caller without a matching saved owner cannot look up an amendment receipt.")
+
+            monkeypatch.setattr(stack.store, "amendment", unexpected_lookup)
+            with pytest.raises(CallFailed, match="direct owner in the same conversation"):
+                await stack.call("workflow_write", action="amend", run_id=run.run_id, path="missing.py", reason="no")
+        finally:
+            await stack.engine.close()
+
+
+def _code_mode_only(config: Config, agent_name: str) -> Config:
+    updated = config.model_copy(deep=True)  # Publish a new config, as on a production reload.
+    updated.agents[agent_name].tools = ["code_mode", ToolConfigEntry(name="workflow", defer="code_mode")]
+    return updated
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_database", ["sqlite", "postgres"], indirect=True)
+@pytest.mark.parametrize("action", ["steer", "amend"])
+@pytest.mark.parametrize("shutdown", [False, True], ids=["reload", "shutdown"])
+async def test_live_control_submission_rechecks_authority_at_writer(
+    reload_stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    shutdown: bool,
+) -> None:
+    """Revocation or shutdown after the live check cannot admit new mail or a proposal."""
+    stack = reload_stack
+    config = stack.context.config
+    stack.context = replace(stack.context, config_provider=lambda: config)
+    arguments = {"message": "fresh mail"} if action == "steer" else {"source": SCRIPT, "reason": "review"}
+    hold = (
+        HeldWrite(workflow_module, "steer", monkeypatch)
+        if action == "steer"
+        else HeldWrite(stack.store, "propose_amendment", monkeypatch)
+    )
+    submitting = asyncio.create_task(stack.call("workflow_write", run_id=stack.run_id, action=action, **arguments))
+    try:
+        await hold.reached()
+        if shutdown:
+            stack.engine.begin_shutdown()
+        else:
+            config = _code_mode_only(config, stack.context.agent_name)
+    finally:
+        await hold.release()
+    with pytest.raises(CallFailed, match="access is unavailable"):
+        await submitting
+    assert stack.store.amendments(stack.run_id) == []
+    assert peers.all_messages(stack.store, stack.run_id) == []
+
+
+async def _live_membership(
+    stack: WorkflowStack,
+    *,
+    independent: bool = False,
+) -> tuple[dict[str, None], AgentReplyMembershipIndex]:
+    """Use the production workflow lifecycle and resolver over a synced bot and published grant rooms."""
+    context = stack.context
+    config = with_responder_access(context.config, context.agent_name, members_of_rooms=["grant", "backup"])
+    index = await membership_index(
+        config,
+        {
+            "grant": {context.requester_id, "@other:example.test"},
+            "backup": {context.requester_id} if independent else set(),
+        },
+    )
+    rooms = dict.fromkeys([context.room_id])
+    loop_thread = threading.get_ident()
+
+    def resolve(_identity: object, **_owner: object) -> ToolRuntimeContext:
+        assert threading.get_ident() == loop_thread
+        return context
+
+    bot = SimpleNamespace(
+        running=True,
+        first_sync_complete=True,
+        client=SimpleNamespace(rooms=rooms),
+        config=config,
+        orchestrator=SimpleNamespace(agent_reply_memberships=index),
+        tool_runtime_support=SimpleNamespace(context_for_identity=resolve),
+    )
+    resolver = _LiveScriptRuntimeResolver(context.runtime_paths, lambda _name: bot, lambda _run: None)  # type: ignore[arg-type]
+    script_runtime = SimpleNamespace(
+        resolver=resolver,
+        config_provider=lambda: config,
+        workflow_control_changed=asyncio.Event(),
+    )
+    lifecycle = WorkflowRuntimeLifecycle(engine=stack.engine, script_runtime=script_runtime)  # type: ignore[arg-type]
+    await lifecycle.start()
+    assert lifecycle._access(_run(stack)) is context
+    return rooms, index
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize(
+    ("workflow_database", "action", "change"),
+    [
+        ("sqlite", "steer", "bot"),
+        ("postgres", "amend", "bot"),
+        ("sqlite", "amend", "grant"),
+        ("postgres", "steer", "grant"),
+        ("sqlite", "steer", "unrelated"),
+        ("postgres", "amend", "independent"),
+    ],
+    indirect=["workflow_database"],
+)
+async def test_live_control_rechecks_membership_at_writer(
+    reload_stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    change: str,
+) -> None:
+    """A change after the on-loop sample fences only the controls no longer authorized by the same config."""
+    stack = reload_stack
+    rooms, index = await _live_membership(stack, independent=change == "independent")
+    context, config = stack.context, stack.context.current_config
+    arguments = {"message": "fresh mail"} if action == "steer" else {"source": SCRIPT, "reason": "review"}
+    hold = (
+        HeldWrite(workflow_module, "steer", monkeypatch)
+        if action == "steer"
+        else HeldWrite(stack.store, "propose_amendment", monkeypatch)
+    )
+    submitting = asyncio.create_task(stack.call("workflow_write", run_id=stack.run_id, action=action, **arguments))
+    try:
+        await hold.reached()
+        if change == "bot":
+            rooms.pop(context.room_id)
+        else:
+            leaving = "@other:example.test" if change == "unrelated" else context.requester_id
+            assert index.apply_member_event(
+                config,
+                "!grant:example.com",
+                member_event(leaving, "leave", "join"),
+                control_user_id=OBSERVER_USER_ID,
+            )
+    finally:
+        await hold.release()
+    assert context.current_config is config
+    if change in ("bot", "grant"):
+        with pytest.raises(CallFailed, match="access is unavailable"):
+            await submitting
+        assert not stack.store.amendments(stack.run_id)
+        assert not peers.all_messages(stack.store, stack.run_id)
+    elif action == "amend":
+        assert json.loads(await submitting)["status"] == "queued"
+    else:
+        assert json.loads(await submitting)["delivered"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("workflow_database", ["postgres"], indirect=True)
+async def test_live_control_rechecks_membership_on_postgres_retry(
+    reload_stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The retry cannot commit a control whose initially authorized write was rolled back after membership loss."""
+    from psycopg.errors import SerializationFailure  # noqa: PLC0415 - Optional PostgreSQL test dependency.
+
+    stack = reload_stack
+    rooms, _ = await _live_membership(stack)
+    send = peers._send
+    rolled_back = False
+
+    def retry_after_first_send(*args: Any, **kwargs: Any) -> dict[str, object]:  # noqa: ANN401 - store callback arguments
+        nonlocal rolled_back
+        receipt = send(*args, **kwargs)
+        if not rolled_back:
+            rooms.clear()
+            rolled_back = True
+            raise SerializationFailure
+        return receipt
+
+    monkeypatch.setattr(peers, "_send", retry_after_first_send)
+    with pytest.raises(CallFailed, match="access is unavailable"):
+        await stack.call("workflow_write", run_id=stack.run_id, action="steer", message="no mail")
+    assert rolled_back
+    assert not peers.all_messages(stack.store, stack.run_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_database", ["sqlite", "postgres"], indirect=True)
+@pytest.mark.parametrize("shutdown", [False, True], ids=["reload", "shutdown"])
+async def test_inaccessible_live_controls_keep_receipts(
+    reload_stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    shutdown: bool,
+) -> None:
+    """Only a committed receipt may be returned to an owner without fresh live-control access."""
+    stack = reload_stack
+    config = stack.context.config
+    stack.context = replace(stack.context, config_provider=lambda: config)
+    path = stack.context.agent_workspace_root(create=True) / "amend.py"
+    path.write_text(SCRIPT)
+    amend = {"action": "amend", "run_id": stack.run_id, "path": path.name, "reason": "review"}
+    steer = {"action": "steer", "run_id": stack.run_id, "message": "once"}
+    committed = [
+        await stack.call("workflow_write", **control, call_id="original-" + control["action"])
+        for control in (amend, steer)
+    ]
+    if shutdown:
+        stack.engine.begin_shutdown()
+    else:
+        config = _code_mode_only(config, stack.context.agent_name)
+
+    async def unexpected_source(*_args: object, **_kwargs: object) -> bytes:
+        pytest.fail("An unauthorized fresh amendment must not resolve its source path.")
+
+    monkeypatch.setattr(stack.scripts, "resolve_source", unexpected_source)
+    for control, receipt in zip((amend, steer), committed, strict=True):
+        assert await stack.call("workflow_write", **control, call_id="original-" + control["action"]) == receipt
+        if not shutdown:
+            with pytest.raises(CallFailed, match="access is unavailable"):
+                await stack.call("workflow_write", **control, call_id="fresh-" + control["action"])
+    messages = peers.all_messages(stack.store, stack.run_id)
+    assert [mail["text"] for mail in messages] == ["once"]
+    assert len(stack.store.amendments(stack.run_id)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_database", ["postgres"], indirect=True)
+@pytest.mark.parametrize("action", ["steer", "amend"])
+@pytest.mark.parametrize("shutdown", [False, True], ids=["reload", "shutdown"])
+async def test_live_control_rechecks_authority_on_postgres_retry(
+    reload_stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    shutdown: bool,
+) -> None:
+    """A fresh transaction that lost its first write to serialization must not use a stale admission."""
+    from psycopg.errors import SerializationFailure  # noqa: PLC0415 - Optional PostgreSQL test dependency.
+
+    stack = reload_stack
+    config = stack.context.config
+    stack.context = replace(stack.context, config_provider=lambda: config)
+    rolled_back = False
+    target, name = (peers, "_send") if action == "steer" else (store_module, "_append_log")
+    write = getattr(target, name)
+
+    def fail_retry() -> None:
+        raise SerializationFailure
+
+    retry = SimpleNamespace(fail=fail_retry)
+    hold = HeldWrite(retry, "fail", monkeypatch)
+
+    def roll_back(*args: object, **kwargs: object) -> object:
+        nonlocal rolled_back
+        result = write(*args, **kwargs)
+        if not rolled_back and (action == "steer" or args[2] == "Workflow amendment queued."):
+            rolled_back = True
+            retry.fail()
+        return result
+
+    monkeypatch.setattr(target, name, roll_back)
+    arguments = {"message": "no mail"} if action == "steer" else {"source": SCRIPT, "reason": "review"}
+    submitting = asyncio.create_task(stack.call("workflow_write", run_id=stack.run_id, action=action, **arguments))
+    try:
+        await hold.reached()  # The first transaction already passed admission.
+        if shutdown:
+            stack.engine.begin_shutdown()
+        else:
+            config = _code_mode_only(config, stack.context.agent_name)
+    finally:
+        await hold.release()
+    with pytest.raises(CallFailed, match="access is unavailable"):
+        await submitting
+    assert rolled_back
+    assert stack.store.amendments(stack.run_id) == []
+    assert peers.all_messages(stack.store, stack.run_id) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("workflow_database", "reload_at"),
+    [("sqlite", "offer"), ("postgres", "offer"), ("sqlite", "commit"), ("postgres", "retry"), ("sqlite", "admitted")],
+    indirect=["workflow_database"],
+)
+async def test_amendment_requires_direct_workflow_after_reload(  # noqa: PLR0915 - durable offer, retry and report
+    reload_stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    reload_at: str,
+) -> None:
+    """Reload before admission wins and restores the offered cut; an admitted transfer still wins."""
+    stack = reload_stack
+    resolve_owner, loop_thread = stack.engine.owner_access, threading.get_ident()
+
+    def loop_access(run: WorkflowRun) -> ResumeAccess:
+        assert threading.get_ident() == loop_thread
+        return resolve_owner(run)
+
+    monkeypatch.setattr(stack.engine, "owner_access", loop_access)
+    attempt = stack.attempt
+    original = WORKFLOW_INITIAL_CONTINUATION
+    read = NodeRequest("@0", "value", {"op": "now"}, {})
+    await nodes.submit_node(stack.engine, attempt, read, continuation=original)
+    proposal = json.loads(
+        await stack.call("workflow_write", action="amend", run_id=stack.run_id, source=SCRIPT, reason="review"),
+    )
+    revision = proposal["id"]
+    if reload_at != "offer":
+        with pytest.raises(amendments.AmendmentControl, match=r"^offer$"):
+            await nodes.finish(stack.engine, attempt, result="original", error=None, continuation=original)
+        await nodes.submit_node(stack.engine, attempt, read, continuation=f"v:{revision}")
+    config = stack.context.config
+    if reload_at in ("admitted", "retry"):
+        write = store_module._write_run
+        rolled_back = False
+
+        def maybe_retry(db: WorkflowConnection, run: WorkflowRun, changes: dict[str, object]) -> WorkflowRun:
+            nonlocal rolled_back
+            updated = write(db, run, changes)
+            if reload_at == "retry" and changes.get("revision") == revision and not rolled_back:
+                from psycopg.errors import SerializationFailure  # noqa: PLC0415 - Optional PostgreSQL test dependency.
+
+                rolled_back = True
+                raise SerializationFailure
+            return updated
+
+        monkeypatch.setattr(store_module, "_write_run", maybe_retry)
+        hold = HeldWrite(
+            store_module,
+            "_write_run",
+            monkeypatch,
+            lambda _, __, changes: changes.get("revision") == revision,
+        )
+    else:
+        status = "validating" if reload_at == "offer" else "applied"
+        hold = HeldWrite(stack.store, "decide_amendment", monkeypatch, lambda *args, **_kwargs: args[2] == status)
+    if reload_at != "commit":
+        stack.context = replace(stack.context, config_provider=lambda: config)
+    report = asyncio.create_task(
+        nodes.finish(
+            stack.engine,
+            attempt,
+            result="original" if reload_at == "offer" else "amended",
+            error=None,
+            continuation=original if reload_at == "offer" else f"v:{revision}",
+        ),
+    )
+    try:
+        await hold.reached()
+        if reload_at != "commit":
+            config = config.model_copy(deep=True)  # Production publishes a new config instance.
+        config.agents[stack.context.agent_name].tools = [
+            "counter",
+            "code_mode",
+            ToolConfigEntry(name="workflow", defer="code_mode"),
+        ]
+    finally:
+        await hold.release()
+    if reload_at == "offer":
+        await report
+    else:
+        outcome = "applied" if reload_at == "admitted" else "rejected"
+        with pytest.raises(amendments.AmendmentControl, match=f"^{outcome}$"):
+            await report
+        current = revision if reload_at == "admitted" else original
+        await nodes.finish(stack.engine, attempt, result="current", error=None, continuation=current)
+    accepted = reload_at == "admitted"
+    [decision] = stack.store.amendments(stack.run_id)
+    [node] = stack.store.nodes(stack.run_id)
+    assert (_run(stack).revision, decision.status, node.protected) == (
+        (revision, "applied", NodeProtection.SEALED) if accepted else (None, "rejected", NodeProtection.NONE)
+    )
+    assert _run(stack).result == ("original" if reload_at == "offer" else "current")
+
+
+@pytest.mark.asyncio
+async def test_close_drains_report_before_its_first_task_step(stack: WorkflowStack) -> None:
+    """Close is already runnable when finish registers its task, and a disconnected waiter cannot undo the report."""
+    await _started(stack)
+    attempt = stack.attempt
+    report = asyncio.create_task(nodes.finish(stack.engine, attempt, result="current", error=None))
+    asyncio.get_running_loop().call_soon(report.cancel)
+    closing = asyncio.create_task(stack.engine.close())
+    with pytest.raises(asyncio.CancelledError):
+        await report
+    await asyncio.wait_for(closing, timeout=SETTLE_TIMEOUT_SECONDS)
+    assert _run(stack).result == "current"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_database", ["postgres"], indirect=True)
+async def test_offer_retry_rechecks_shutdown_before_sealing_cut(
+    reload_stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An offered cut rolled back by serialization cannot be created by its retry during drain."""
+    from psycopg.errors import SerializationFailure  # noqa: PLC0415 - Optional PostgreSQL test dependency.
+
+    stack = reload_stack
+    attempt = stack.attempt
+    original = WORKFLOW_INITIAL_CONTINUATION
+    await nodes.submit_node(stack.engine, attempt, NodeRequest("@0", "value", {"op": "now"}, {}), continuation=original)
+    await stack.call("workflow_write", action="amend", run_id=stack.run_id, source=SCRIPT, reason="review")
+    offer = store_module._offer_cut
+    calls = 0
+
+    def roll_back(
+        connection: WorkflowConnection,
+        run: WorkflowRun,
+        pending: WorkflowRow,
+        *,
+        skipped_group: str | None,
+    ) -> tuple[str, list[WorkflowNode]] | None:
+        nonlocal calls
+        calls += 1
+        result = offer(connection, run, pending, skipped_group=skipped_group)
+        if calls == 1:
+            raise SerializationFailure
+        return result
+
+    monkeypatch.setattr(store_module, "_offer_cut", roll_back)
+    hold = HeldWrite(store_module, "_offer_cut", monkeypatch)
+    report = asyncio.create_task(
+        nodes.finish(stack.engine, attempt, result="current", error=None, continuation=original),
+    )
+    try:
+        await hold.reached()
+        stack.engine.begin_shutdown()
+    finally:
+        await hold.release()
+    await report
+    [saved] = stack.store.nodes(stack.run_id)
+    [decision] = stack.store.amendments(stack.run_id)
+    assert (calls, saved.protected, decision.status, _run(stack).result) == (
+        1,
+        NodeProtection.NONE,
+        "overtaken",
+        "current",
+    )
+
+
+@pytest.mark.asyncio
+async def test_shutdown_drains_parked_original_without_accepting_candidate(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A validation revision cannot take over during drain, and a retry of the original report does not reoffer."""
+    await _started(stack)
+    attempt = stack.attempt
+    proposal = json.loads(
+        await stack.call("workflow_write", action="amend", run_id=stack.run_id, source=SCRIPT, reason="review"),
+    )
+    original = WORKFLOW_INITIAL_CONTINUATION
+    with pytest.raises(amendments.AmendmentControl, match=r"^offer$"):
+        await nodes.finish(stack.engine, attempt, result="original", error=None, continuation=original)
+    candidate = f"v:{proposal['id']}"
+    held = HeldWrite(stack.store, "get_node", monkeypatch)
+    admission = asyncio.create_task(
+        nodes.submit_node(
+            stack.engine,
+            attempt,
+            NodeRequest("@0", "value", {"op": "now"}, {}),
+            continuation=candidate,
+        ),
+    )
+    try:
+        await held.reached()
+        stack.engine.begin_shutdown()
+    finally:
+        await held.release()
+    with pytest.raises(ScriptRuntimeUnavailableError):
+        await admission
+    log, status = stack.store.log(stack.run_id), _run(stack).status_text
+    for token in (original, candidate):
+        await nodes.write_progress(stack.engine, attempt, "muted", status=False, continuation=token)
+        await nodes.write_progress(stack.engine, attempt, "muted", status=True, continuation=token)
+    assert (stack.store.log(stack.run_id), _run(stack).status_text) == (log, status)
+    with pytest.raises(ScriptRuntimeUnavailableError):
+        await nodes.finish(stack.engine, attempt, result="candidate", error=None, continuation=candidate)
+    await nodes.finish(stack.engine, attempt, result="original", error=None, continuation=original)
+    run = _run(stack)
+    [decision] = stack.store.amendments(run.run_id)
+    assert (run.result, run.revision, decision.status) == ("original", None, "overtaken")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("admitted", [False, True], ids=["shutdown-first", "transfer-first"])
+async def test_shutdown_orders_durable_transfer(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    admitted: bool,
+) -> None:
+    """The final transaction admission orders shutdown against transfer, even when the response is lost."""
+    await _started(stack)
+    run = _run(stack)
+    attempt = stack.attempt
+    original = WORKFLOW_INITIAL_CONTINUATION
+    new = NodeRequest("@0", "tool", _A, {})
+    proposal = json.loads(
+        await stack.call("workflow_write", action="amend", run_id=run.run_id, source=SCRIPT, reason="cut"),
+    )
+    revision = proposal["id"]
+    with pytest.raises(amendments.AmendmentControl, match=r"^offer$"):
+        await nodes.submit_node(stack.engine, attempt, new, continuation=original)
+
+    if admitted:
+        # Wait inside the transaction at the first durable mutation, already past final admission.
+        hold = HeldWrite(
+            store_module,
+            "_write_run",
+            monkeypatch,
+            lambda _, __, changes: changes.get("revision") == revision,
+        )
+    else:
+        hold = HeldWrite(stack.store, "decide_amendment", monkeypatch, lambda *args, **_kwargs: args[2] == "applied")
+    crossing = asyncio.create_task(nodes.submit_node(stack.engine, attempt, new, continuation=f"v:{revision}"))
+    try:
+        await hold.reached()
+        stack.engine.begin_shutdown()
+    finally:
+        await hold.release()
+
+    if admitted:
+        with pytest.raises(amendments.AmendmentControl, match=r"^applied$"):
+            await crossing  # Discard the control reply; the request below is an SDK retry of the same transfer.
+        with pytest.raises(amendments.AmendmentControl, match=r"^applied$"):
+            await nodes.submit_node(stack.engine, attempt, new, continuation=f"v:{revision}")
+        with pytest.raises(SupersededAttemptError):
+            await nodes.submit_node(stack.engine, attempt, new, continuation=original)
+        with pytest.raises(ScriptRuntimeUnavailableError):
+            await nodes.submit_node(stack.engine, attempt, new, continuation=revision)
+    else:
+        with pytest.raises(ScriptRuntimeUnavailableError):
+            await crossing
+    assert _run(stack).revision == (revision if admitted else None)
+    assert stack.store.nodes(run.run_id) == []
+    assert stack.counting_tool.lines == []
+    current = revision if admitted else original
+    await nodes.finish(stack.engine, attempt, result="current", error=None, continuation=current)
+    settled = _run(stack)
+    await nodes.finish(stack.engine, attempt, result="ignored", error=None, continuation=current)
+    assert (_run(stack).finished_at, _run(stack).result) == (settled.finished_at, "current")
+    [decision] = stack.store.amendments(run.run_id)
+    assert decision.status == ("applied" if admitted else "overtaken")

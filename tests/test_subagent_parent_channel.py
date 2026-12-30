@@ -12,7 +12,10 @@ import pytest
 
 from mindroom import ai
 from mindroom.agent_cli.protocol import ToolCallOperation
+from mindroom.ai_policy import _narrow_ai_policy_scope, team_ai_policy_scope
 from mindroom.attachments.storage import register_local_attachment
+from mindroom.config.agent import AgentConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.custom_tools.job import JobTools
@@ -31,7 +34,13 @@ from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import follow_up_event
 from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_background_tool_jobs
 from mindroom.tool_jobs.notices import JobNotices, job_notice_context, job_notice_hook
-from mindroom.tool_jobs.runtime import BackgroundOutcome, JobSpec, format_job_handle, register_background_runtime
+from mindroom.tool_jobs.runtime import (
+    BackgroundOutcome,
+    JobSpec,
+    format_job_handle,
+    parent_channel,
+    register_background_runtime,
+)
 from mindroom.tool_system.runtime_context import register_tool_runtime_media_attachment, tool_runtime_context
 from mindroom.tool_system.tool_function import ToolValue
 from mindroom.turn_restrictions import (
@@ -60,6 +69,7 @@ from tests.tool_job_helpers import (
     admit_delegation_job,
     admit_delegation_spec,
     job_coordinator,
+    start_delegation_job,
     tool_job_runtime,
     wait_for_status,
 )
@@ -175,9 +185,126 @@ async def test_inline_handoff_is_explicit(tmp_path: Path, *, failure: bool) -> N
     assert parent.runtime_attachment_ids == [inherited.attachment_id, ids[1]]
     assert parent.runtime_media_attachments == {inherited.attachment_id: inherited}
     assert ("Child failed after notifying" if failure else "Final answer") in result.text
-    assert "See report" in result.text
-    assert ids[1] in result.text
-    assert ids[0] not in result.text
+    assert "See report" in result.handoff
+    assert ids[1] in result.handoff
+    assert ids[0] not in result.handoff
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caller_zone", "target_zone", "outer", "policy", "inherits"),
+    [
+        (None, None, None, None, True),
+        (["local", "remote"], ["local"], None, None, True),
+        (["local"], ["remote"], None, None, False),
+        (["local"], "any", None, None, False),
+        (None, ["local", "remote"], ["local"], None, False),
+        (["local"], "any", None, AIPolicyConfig(default=["local"]), True),
+        (["local"], "any", None, AIPolicyConfig(default=["local"], purposes={"embedding": ["local", "remote"]}), False),
+    ],
+    ids=[
+        "no-zones",
+        "narrower",
+        "other",
+        "wider",
+        "wider-than-outer-scope",
+        "equal-under-instance-policy",
+        "wider-under-purpose-override",
+    ],
+)
+async def test_a_child_in_a_wider_zone_does_not_inherit_its_callers_turn_files(
+    tmp_path: Path,
+    caller_zone: list[str] | None,
+    target_zone: list[str] | str | None,
+    outer: list[str] | None,
+    policy: AIPolicyConfig | None,
+    *,
+    inherits: bool,
+) -> None:
+    """Only another agent's child whose zone allows more than its caller's misses the files its caller's turn registered."""
+    paths = _runtime_paths(tmp_path)
+    config, owner, child = _prepared_child(paths)
+    config.ai_policy = policy
+    config.agents["leader"].allow_ai_tags = caller_zone
+    config.agents["code"].allow_ai_tags = target_zone
+    copy = prepare_child_turn(
+        "leader",
+        "leader",
+        "task",
+        owner=owner,
+        config=config,
+        runtime_paths=paths,
+        depth=0,
+        budget_monitor=None,
+        model=None,
+        agent_mode="standard",
+        previous=None,
+        persona=None,
+    )
+    media = RuntimeEncryptedMediaAttachment(
+        "att_media",
+        "image.png",
+        "mxc://example.org/a",
+        "k",
+        "iv",
+        "h",
+        "image/png",
+        1,
+    )
+    parent = replace(
+        turn_tool_context(config, paths, owner),
+        attachment_ids=("att_conversation",),
+        runtime_attachment_ids=["att_download"],
+        runtime_media_attachments={media.attachment_id: media},
+    )
+    seen = {}
+    with tool_runtime_context(parent), _narrow_ai_policy_scope(outer, label="outer"):
+        for turn in (child, copy):
+            await start_child_turn(
+                turn,
+                parent_run_id=None,
+                config=config,
+                runtime_paths=paths,
+                caller_execution_identity=owner,
+            )
+            async with child_run_context(turn, config=config, runtime_paths=paths):
+                context = child_tool_runtime_context(parent, turn, config=config)
+                seen[turn.child_agent_name] = (
+                    context.attachment_ids,
+                    context.runtime_attachment_ids,
+                    context.runtime_media_attachments,
+                )
+    turn_files = (("att_conversation",), ["att_download"], {media.attachment_id: media})
+    assert seen == {"code": turn_files if inherits else (("att_conversation",), [], {}), "leader": turn_files}
+
+
+@pytest.mark.asyncio
+async def test_child_withholds_caller_files_after_a_teammates_zone_narrows(tmp_path: Path) -> None:
+    """A child starting under live policy cannot inherit files based on a stale team cap."""
+    paths = _runtime_paths(tmp_path)
+    config, owner, child = _prepared_child(paths)
+    config.agents["teammate"] = AgentConfig(display_name="Teammate")
+    for agent in config.agents.values():
+        agent.allow_ai_tags = ["local", "remote"]
+    live = config
+    parent = replace(
+        turn_tool_context(config, paths, owner),
+        config_provider=lambda: live,
+        runtime_attachment_ids=["att_download"],
+    )
+    with tool_runtime_context(parent), team_ai_policy_scope(config, ("leader", "teammate")):
+        await start_child_turn(
+            child,
+            parent_run_id=None,
+            config=config,
+            runtime_paths=paths,
+            caller_execution_identity=owner,
+        )
+        live = config.model_copy(deep=True)
+        live.agents["teammate"].allow_ai_tags = ["local"]
+        async with child_run_context(child, config=config, runtime_paths=paths):
+            context = child_tool_runtime_context(parent, child, config=live)
+            assert not context.runtime_attachment_ids
 
 
 @pytest.mark.asyncio
@@ -299,6 +426,55 @@ async def test_foreground_blocker_then_bounded_idle_wakes(  # noqa: PLR0915
         finish.set()
         await runtime.shutdown()
         release_background_tool_jobs(paths, instance)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("idle_woke", [False, True], ids=["unnoticed", "woke-without-delivery"])
+async def test_wait_delivers_a_blocker_sent_before_it_started(tmp_path: Path, idle_woke: bool) -> None:
+    """A standalone wait releases for an unread blocker, even after a follow-up was queued for it."""
+    _, owner, child = _prepared_child(_runtime_paths(tmp_path))
+    runtime = await tool_job_runtime(tmp_path)
+    finish = asyncio.Event()
+
+    async def operation() -> BackgroundOutcome:
+        await finish.wait()
+        return BackgroundOutcome("completed", "done")
+
+    try:
+        job = await start_delegation_job(runtime, child, owner=owner, operation=operation)
+        blocker = await runtime.record_parent_update(
+            job.job_id,
+            delegation_id=child.delegation_id,
+            message="need input",
+            attachment_ids=(),
+            kind="blocker",
+        )
+        assert blocker is not None
+        if idle_woke:
+            await runtime.mark_blocker_woke(job.job_id, blocker.seq)
+        [retained] = runtime.retained_jobs()
+        state = parent_channel(retained)
+        assert state.delivered_seq == 0
+        assert state.woke_seq == (blocker.seq if idle_woke else 0)
+
+        async with asyncio.timeout(2):
+            waited = await runtime.wait(job.job_id, owner=owner, depth=0, claim=None)
+        handle = json.loads(waited.handle())
+        assert (handle["status"], waited.claim) == ("running", None)
+        assert handle["parent_updates"] == [{"seq": blocker.seq, "kind": "blocker", "message": "need input"}]
+        assert "note" not in handle
+        [retained] = runtime.retained_jobs()
+        assert parent_channel(retained).delivered_seq == blocker.seq
+
+        async with asyncio.timeout(JOB_TEST_TIMEOUT), asyncio.TaskGroup() as tasks:
+            waiting = tasks.create_task(runtime.wait(job.job_id, owner=owner, depth=0))
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(asyncio.shield(waiting), 0.02)
+            finish.set()
+        completed = waiting.result()
+        assert (completed.job.status, completed.job.result) == ("completed", "done")
+    finally:
+        await runtime.shutdown()
 
 
 def test_follow_up_source_flag_is_independent_of_event_id() -> None:
@@ -483,6 +659,123 @@ async def test_collect_keeps_unread_terminal_handoffs(
         assert "Partial report" in result
         assert record.attachment_id in result
         assert context.runtime_attachment_ids == [record.attachment_id]
+    finally:
+        await runtime.shutdown()
+        release_background_tool_jobs(paths, instance)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api")
+async def test_minimal_child_messages_and_waits_through_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A Bash-only child talks to an ordinary peer using the same tools through CLI dispatch."""
+    config = _config(helper_tools=["shell"])
+    config.defaults.allow_shell_without_worker = True
+    paths = _runtime_paths(tmp_path)
+    entity_ids(config, paths)
+    live = replace(_live_context(config, paths), storage_path=tmp_path)
+    for name in ("helper", "plain"):
+        with_responder_access(config, name, users=[live.requester_id])
+    owner = live.execution_identity
+    minimal, peer = (
+        prepare_child_turn(
+            "leader",
+            name,
+            "Test the changes",
+            owner=owner,
+            config=config,
+            runtime_paths=paths,
+            depth=0,
+            budget_monitor=None,
+            model=None,
+            agent_mode=mode,
+            previous=None,
+            persona=None,
+            title=title,
+        )
+        for name, mode, title in (("helper", "minimal", "Coder"), ("plain", "standard", "Tester"))
+    )
+    active = asyncio.Barrier(2)
+
+    async def shell(args: str, kill_after: int = 120, tail: int = 100) -> str:  # noqa: ARG001 - Scripted Bash signature.
+        cli = shell_cli_owner(live.orchestrator.agent_cli_registry)
+
+        async def call(function: str, **arguments: object) -> str:
+            call_id = uuid4()
+            await cli.operation(
+                window=cli_window(),
+                operation=ToolCallOperation(
+                    operation="tools.call",
+                    toolkit="subagent",
+                    function=function,
+                    arguments=arguments,
+                    call_id=call_id,
+                ),
+            )
+            receipt = await settled_receipt(cli, str(call_id))
+            assert receipt["status"] == "completed", receipt
+            return str(receipt["outcome"])
+
+        await active.wait()
+        listing = json.loads(await call("list_peers"))
+        assert listing["you"] == {"id": minimal.subagent_id, "started_by": "chat"}
+        [tester] = listing["peers"]
+        assert tester["id"] == peer.subagent_id
+        assert tester["title"] == "Tester"
+        assert tester["started_by"] == "chat"
+        assert (
+            json.loads(await call("send_peer_message", to=tester["id"], text="Ready for tests"))["status"] == "queued"
+        )
+        return await call("wait_for_peer_message", wait_seconds=3)
+
+    install_scripted_shell(monkeypatch, shell)
+    helper = ScriptedModel([calls(tool_call("bash", "bash", command="coordinate with tester")), answer("Done")])
+    tester = ScriptedModel(
+        [
+            [Await(active.wait), *calls(tool_call("wait_for_peer_message", "wait", wait_seconds=3))],
+            calls(tool_call("send_peer_message", "answer", to=minimal.subagent_id, text="Tests passed")),
+            answer("Done"),
+        ],
+    )
+    ScriptedAgents({"helper": helper, "plain": tester}).install(monkeypatch)
+    runtime = await tool_job_runtime(tmp_path)
+    instance = pin_background_tool_jobs(config, paths)
+    register_background_runtime(paths, runtime)
+    try:
+        with tool_runtime_context(live):
+            for child in (minimal, peer):
+                spec = delegation_call_job(
+                    child,
+                    job_id=child.delegation_id,
+                    runtime=runtime,
+                    owner=owner,
+                    parent_run_id=None,
+                    tool_name="run_subagent",
+                    arguments={"agent_name": child.child_agent_name, "task": child.task},
+                    run_child=ai.run_delegated_child_response,
+                    config=config,
+                    runtime_paths=paths,
+                    refresh_scheduler=None,
+                )
+                assert isinstance(spec, JobSpec), spec
+                job, claim = await admit_delegation_spec(runtime, child, spec, owner=owner)
+                await runtime.release_wait(job.job_id, claim)
+        for child in (minimal, peer):
+            outcome = await runtime.wait(child.delegation_id, owner=owner, depth=0, timeout=5)
+            await runtime.release_wait(child.delegation_id, outcome.claim)
+            assert outcome.job.status == "completed", outcome.job.result
+        system = "\n".join(str(message.content) for message in helper.requests[0].messages if message.role == "system")
+        assert "`subagent.list_peers` and `subagent.send_peer_message`" in system
+        assert f'[MESSAGE from plain {peer.subagent_id}, "Tester"]\nTests passed' in str(
+            helper.requests[-1].messages[-1].content,
+        )
+        assert f'[MESSAGE from helper {minimal.subagent_id}, "Coder"]\nReady for tests' in str(
+            tester.requests[1].messages[-1].content,
+        )
+        assert any(
+            "A message is queued" in str(message.content)
+            for message in helper.requests[-1].messages
+            if message.role == "tool"
+        )
     finally:
         await runtime.shutdown()
         release_background_tool_jobs(paths, instance)

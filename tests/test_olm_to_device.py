@@ -118,12 +118,14 @@ def _sender(client: nio.AsyncClient, target: PinnedMatrixDevice) -> partial[Awai
         pytest.param(asyncio.CancelledError(), 0.0, call.dropped("cancelled", 20.0), id="cancelled"),
     ],
 )
+@pytest.mark.parametrize("suppress_expired_duplicates", [False, True])
 @pytest.mark.asyncio
 async def test_run_admitted_reports_one_outcome_and_releases_slot(
     monkeypatch: pytest.MonkeyPatch,
     failure: BaseException | None,
     elapsed_in_queue: float,
     expected: tuple[object, ...],
+    suppress_expired_duplicates: bool,
 ) -> None:
     now = 20.0
     monkeypatch.setattr("mindroom.matrix.olm_to_device.time", SimpleNamespace(monotonic=lambda: now))
@@ -131,8 +133,9 @@ async def test_run_admitted_reports_one_outcome_and_releases_slot(
         window_seconds=12.0,
         max_in_flight=1,
         max_user_in_flight=1,
-        max_user_requests=1,
+        max_user_requests=2,
         max_rate_users=1,
+        suppress_expired_duplicates=suppress_expired_duplicates,
     )
     target = PinnedMatrixDevice(RECIPIENT, "DESKTOP", "fingerprint")
     key = (target.user_id, target.device_id, "request")
@@ -158,6 +161,46 @@ async def test_run_admitted_reports_one_outcome_and_releases_slot(
     else:
         handler.assert_awaited_once_with(target)
     assert logs.mock_calls == [expected]
+    expired = elapsed_in_queue >= admission.window_seconds
+    assert admission.reserve(key, target) == ("duplicate_expired" if expired and suppress_expired_duplicates else None)
+
+
+@pytest.mark.parametrize("change", ["room", "thread", "signing_key"])
+@pytest.mark.asyncio
+async def test_expired_duplicate_retention_is_bounded_and_non_sliding(
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    now = 20.0
+    monkeypatch.setattr("mindroom.matrix.olm_to_device.time", SimpleNamespace(monotonic=lambda: now))
+    admission = ToDeviceAdmission[tuple[str, str, str]](
+        window_seconds=12.0,
+        max_in_flight=1,
+        max_user_in_flight=1,
+        max_user_requests=1,
+        max_rate_users=1,
+        suppress_expired_duplicates=True,
+    )
+    target = PinnedMatrixDevice(RECIPIENT, "DESKTOP", "fingerprint")
+    key = (target.user_id, target.device_id, ("request", "!room", "$root"))
+    expire = partial(admission.run_admitted, handler=AsyncMock(), on_drop=Mock(), on_error=Mock())
+    assert admission.reserve(key, target) is None
+    now = 34.0  # The queue was drained late: retain from observation, not the nominal deadline at 32.
+    await expire(key)
+    now = 45.0
+    assert admission.reserve(key, target) == "duplicate_expired"
+
+    # Suppression neither changes the request identity nor charges the only per-user request slot.
+    request = {"room": ("request", "!other", "$root"), "thread": ("request", "!room", "$other")}.get(change, key[2])
+    alternate = (key[0], key[1], request)
+    pin = replace(target, ed25519="rotated") if change == "signing_key" else target
+    assert admission.reserve(alternate, pin) is None
+    now = 46.0
+    assert admission.reserve(key, target) == ("duplicate_in_flight" if alternate == key else "rate_limited_global")
+    now = 57.0
+    await expire(alternate)
+    assert len(admission._expired) == 1  # Kept one wave even though no admission needed to prune during the timeout.
+    assert admission.reserve(key, target) is None
 
 
 @pytest.mark.parametrize("user_id", ["@:", "@:example.org", "@desktop:"])
@@ -185,7 +228,9 @@ async def olm_transport(
     one_time_keys = iter(peer_keys["one_time_keys"].items())
 
     async def handle(request: web.Request) -> web.Response:
-        body = await request.json()
+        body = await request.json() if request.can_read_body else {}
+        if request.path.endswith("/joined_members"):
+            assert (request.headers["Authorization"], request.query_string) == ("Bearer test-token", "")
         requests.append({"path": request.path, "body": body})
         if on_request is not None and (response := on_request(request.path)) is not None:
             return response
@@ -240,7 +285,9 @@ async def olm_transport(
 @pytest.mark.asyncio
 async def test_first_contact_public_transport_delivers_authenticated_custom_event() -> None:
     async with olm_transport() as (client, peer, requests, _):
-        await _sender(client, pin_for(peer))(content={"secret": "value"})
+        with patch.object(client, "encrypted_to_device", wraps=client.encrypted_to_device) as encrypted_send:
+            await _sender(client, pin_for(peer))(content={"secret": "value"})
+        assert encrypted_send.await_args.kwargs == {"recipient_ed25519": pin_for(peer).ed25519}
         assert [item["path"].rsplit("/", 2)[-2:] for item in requests[:2]] == [["keys", "query"], ["keys", "claim"]]
         (put,) = wire_puts(requests)
         assert set(put["body"]["messages"]) == {RECIPIENT}
@@ -250,6 +297,28 @@ async def test_first_contact_public_transport_delivers_authenticated_custom_even
         assert decrypted.source["content"] == {"secret": "value"}
         assert decrypted.authenticated_sender.device_id == "CLOUD"
         assert not client.olm.device_store[RECIPIENT]["DESKTOP"].verified
+
+
+@pytest.mark.asyncio
+async def test_volatile_reply_uses_existing_olm_session(tmp_path: Path) -> None:
+    async with olm_transport(durable_path=tmp_path / "crypto") as (client, peer, requests, _):
+        send = _sender(client, pin_for(peer))
+        await send(content={})
+        requests.clear()
+        await send(content={"reply": True}, volatile=True)
+        (put,) = requests
+        assert wire_puts(requests) == [put]
+        assert (await decrypt_peer_put(client, peer, put)).source["content"] == {"reply": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", [{"authorize": lambda: True}, {"delivery_key": "journal-id"}])
+async def test_volatile_transport_rejects_scoped_delivery(scope: dict) -> None:
+    client = AsyncMock(spec=nio.AsyncClient)
+    send = _sender(client, PinnedMatrixDevice(RECIPIENT, "DESKTOP", "ed25519"))
+    with pytest.raises(OlmToDeviceError, match="cannot be combined with authorize or delivery_key"):
+        await send(content={}, volatile=True, **scope)
+    client.encrypted_to_device.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -320,6 +389,38 @@ async def test_live_durable_drain_retires_abandoned_scoped_put(tmp_path: Path, d
         (put,) = wire_puts(requests)
         assert not put["path"].endswith(abandoned)
         assert source._crypto._pending() is None
+
+
+@pytest.mark.asyncio
+async def test_retirement_rechecks_pending_request_at_transaction_entry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with olm_transport(durable_path=tmp_path) as (client, _, requests, _):
+        source = client._durable_session
+        assert source is not None
+        outbound = source._outbound
+        transaction = outbound.async_transaction
+        async with transaction():
+            old = outbound.crypto.enqueue_to_device("m.room.encrypted", {}, request_id="old")
+
+        @asynccontextmanager
+        async def replace_before_entry() -> AsyncIterator[None]:
+            # Settle another operation before the retirement transaction can enter.
+            async with transaction():
+                outbound.crypto.discard_unsent_to_device(old)
+                outbound.crypto.enqueue_to_device("m.room.encrypted", {}, request_id="replacement")
+            async with transaction():
+                yield
+
+        monkeypatch.setattr(outbound, "async_transaction", replace_before_entry)
+        await client.retire_pending_encrypted_to_device(old.request_id)
+
+        pending = outbound.crypto._pending()
+        assert pending is not None
+        assert pending[0].request_id == "replacement"
+        assert not source.poisoned
+        assert not requests
 
 
 @pytest.mark.asyncio

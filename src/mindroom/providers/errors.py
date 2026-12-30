@@ -14,7 +14,7 @@ import ssl
 from contextlib import suppress
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import httpx
 
@@ -29,6 +29,8 @@ from mindroom.llm.errors import (
     AuthenticationFailed,
     ContextWindowExceeded,
     InvalidRequest,
+    ModelSafeguardRefusal,
+    ModelStageError,
     ProviderError,
     ProviderUnavailable,
     RateLimited,
@@ -46,6 +48,7 @@ __all__ = [
     "GEMINI_FILTERED_FINISH_REASONS",
     "IMAGE_DOWNLOAD_ERROR_CODES",
     "MALFORMED_FUNCTION_CALL_FINISH_REASON",
+    "SAFEGUARD_CODES",
     "CliLoginError",
     "classify_provider_error",
     "media_ids",
@@ -66,6 +69,8 @@ GEMINI_FILTERED_FINISH_REASONS = frozenset(
         "BLOCKLIST",
         "PROHIBITED_CONTENT",
         "SPII",
+        "MODEL_ARMOR",
+        "ESCALATION",
         "IMAGE_SAFETY",
         "IMAGE_PROHIBITED_CONTENT",
         "IMAGE_RECITATION",
@@ -80,8 +85,20 @@ _BAD_REQUEST_STATUS = 400
 # also sends one with a ``Retry-After`` header when the requests it is still settling fill a low balance's in-flight
 # spending budget, which a wait can let through; that one is final too.
 _PAYMENT_REQUIRED_STATUS = 402
-_INVALID_REQUEST_STATUSES = frozenset({_BAD_REQUEST_STATUS, 404, 413, 422})
+_INVALID_REQUEST_STATUSES = frozenset({_BAD_REQUEST_STATUS, 404, 413, 415, 422})
 _HTTP_CLIENT_ERROR_RANGE = range(400, 500)
+# llama-server throws these request rejections as HTTP 500 on both native Ollama and compatible OpenAI endpoints.
+_LLAMA_MEDIA_REJECTIONS = frozenset(
+    {
+        "multimodal data provided, but model does not support multimodal requests.",
+        *(
+            f"{kind} input is not supported - hint: if this is unexpected, you may need to provide the mmproj"
+            for kind in ("audio", "image", "video")
+        ),
+    },
+)
+# Native Ollama also reports an attachment its runner cannot decode as an HTTP 500.
+_OLLAMA_MEDIA_REJECTIONS = _LLAMA_MEDIA_REJECTIONS | {"failed to load image or audio file"}
 # The names providers give a throttled request: Anthropic's error type and the Responses code.
 _RATE_LIMIT_NAMES = frozenset({"rate_limit_error", "rate_limit_exceeded"})
 # The names of a refusal that only a change to the account's billing or limits lets through, whatever its status.
@@ -270,7 +287,28 @@ def _is_quota_exhausted(names: set[str], lowered: str) -> bool:
     )
 
 
-def classify_provider_error(  # noqa: PLR0911 - one return per rule
+SAFEGUARD_CODES = frozenset(
+    {
+        "cyber_policy",
+        "content_policy_violation",
+        "content_filter",
+        "policy_violation",
+        "safety",
+        "safeguard_refusal",
+        "moderation_blocked",
+        "prohibited_content",
+        "responsible_ai_policy_violation",
+    },
+)
+_SAFEGUARD_WORDING = (
+    "blocked by content filtering policy",
+    "flagged for possible cybersecurity risk",
+    "violates our usage policy",
+    "content management policy",
+)
+
+
+def classify_provider_error(  # noqa: C901, PLR0911 - one rule per provider failure
     message: str,
     *,
     provider: str,
@@ -279,6 +317,7 @@ def classify_provider_error(  # noqa: PLR0911 - one return per rule
     error_type: str | None = None,
     stream_code: str | None = None,
     retry_after_seconds: float | None = None,
+    media_http: Literal["ollama", "llama_cpp"] | None = None,
 ) -> ProviderError:
     """Return the normalized error of one failed provider response; the first rule that matches decides.
 
@@ -291,9 +330,9 @@ def classify_provider_error(  # noqa: PLR0911 - one return per rule
        request alone is larger than the account's tokens-per-minute limit, which makes it ``ContextWindowExceeded``
        marked ``TOKENS_PER_MINUTE``: only a smaller request passes. A rate-limit name with that wording decides on any
        status, as Groq sends it with a 413; otherwise a status other than 429 outranks a rate-limit name.
-    2. A transient status, 408, 409, or any 5xx, is ``ProviderUnavailable``, unless its wording is llama.cpp's for an
-       input larger than the server's physical batch, which makes it ``ContextWindowExceeded``: only a smaller input
-       passes.
+    2. A transient status, 408, 409, or any 5xx, is ``ProviderUnavailable``, except for llama-server's exact media
+       rejections on HTTP 500 (``InvalidRequest``) on native Ollama or compatible Chat routes, and physical batch size
+       errors (``ContextWindowExceeded``).
     3. A 401 status or Anthropic's ``authentication_error`` is ``AuthenticationFailed``.
     4. Wording or a code that names the context window, on a client error or an event without a status, is
        ``ContextWindowExceeded``: a retry cannot make the request fit. A 5xx that mentions it stays transient.
@@ -302,9 +341,10 @@ def classify_provider_error(  # noqa: PLR0911 - one return per rule
        names every status but 400 and 404 ``api_error``.
     6. A failed attachment download on a 400 or an event without a status is ``InvalidRequest``.
        Other credential wording outside URLs on a client error or an event without a status is ``AuthenticationFailed``.
-    7. An invalid-request status is ``InvalidRequest``.
-    8. A generic ``upstream_error`` is ``ProviderUnavailable`` unless the status is a client error.
-    9. Anything else, such as a 403 or an unknown status, is a final ``ProviderError``.
+    7. A structured safeguard code or explicit safety-filter wording on a client error or streamed error is a refusal.
+    8. An invalid-request status is ``InvalidRequest``.
+    9. A generic ``upstream_error`` is ``ProviderUnavailable`` unless the status is a client error.
+    10. Anything else, such as a 403 or an unknown status, is a final ``ProviderError``.
 
     A 402 status, or a name or wording that says the account has no credit left or reached its monthly spend or usage
     limit, outranks every rule: it is a final ``ProviderError`` marked ``QUOTA_EXHAUSTED``, since only a change to the
@@ -336,6 +376,12 @@ def classify_provider_error(  # noqa: PLR0911 - one return per rule
     over_tokens_per_minute = _REQUEST_TOO_LARGE in lowered
     if status == _RATE_LIMIT_STATUS or (names & _RATE_LIMIT_NAMES and (status is None or over_tokens_per_minute)):
         return typed(ContextWindowExceeded, marker=TOKENS_PER_MINUTE) if over_tokens_per_minute else typed(RateLimited)
+    if (
+        status_code == 500
+        and media_http is not None
+        and lowered in (_OLLAMA_MEDIA_REJECTIONS if media_http == "ollama" else _LLAMA_MEDIA_REJECTIONS)
+    ):
+        return typed(InvalidRequest)
     if is_transient_status(status):
         too_large = _PHYSICAL_BATCH_TOO_SMALL in lowered
         return typed(ContextWindowExceeded) if too_large else typed(ProviderUnavailable)
@@ -352,6 +398,19 @@ def classify_provider_error(  # noqa: PLR0911 - one return per rule
     )
     if client_side and not rejected_download and _CREDENTIAL_WORDING.search(_ERROR_HTTP_URL.sub(" ", lowered)):
         return typed(AuthenticationFailed)
+    if client_side and (names & SAFEGUARD_CODES or any(phrase in lowered for phrase in _SAFEGUARD_WORDING)):
+        # Keep the actual refusal code rather than a proxy's numeric wrapper status.
+        safeguard_code = next(
+            (value for value in (code, error_type) if value and value.casefold() in SAFEGUARD_CODES),
+            provider_code,
+        )
+        return ModelSafeguardRefusal(
+            message=message,
+            provider=provider,
+            status_code=status_code,
+            provider_code=safeguard_code,
+            explicit_rejection=True,
+        )
     if rejected_download or status in _INVALID_REQUEST_STATUSES:
         return typed(InvalidRequest)
     return typed(
@@ -430,6 +489,8 @@ def provider_failure(error: BaseException, *, provider: str) -> ProviderError | 
     token endpoint rejected, such as a deleted service-account key, are an authentication failure; credentials that
     cannot be found or loaded stay a configuration error, and any other CLI login failure is the adapter's to map.
     """
+    if isinstance(error, ModelStageError):
+        raise error
     import aiohttp  # noqa: PLC0415 - google-genai's transport, loaded only once a request fails
     import httpx2  # noqa: PLC0415 - the OpenAI and Claude SDKs' transport, loaded only once a request fails
     from google.auth import exceptions as google_auth  # noqa: PLC0415 - loaded only once a request fails

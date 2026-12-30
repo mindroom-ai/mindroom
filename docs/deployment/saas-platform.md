@@ -266,6 +266,7 @@ To retry it, set its `status` to `error` in Supabase and provision it again from
 Hosted instances follow their subscription.
 Stripe subscription and invoice webhooks reconcile the account's instances after the webhook response, so Kubernetes or OpenRouter trouble never fails a webhook.
 The nightly cleanup job at 03:00 UTC reconciles every subscription that owns an instance the same way, which also catches missed webhooks and retries failed steps.
+It also checks pending Stripe subscriptions without instances, so provisioning can become available even if the first payment webhook never arrives.
 
 See [Hosted Subscriptions](../support.md#hosted-subscriptions).
 
@@ -277,10 +278,58 @@ Admins see the last run, instances pending teardown, and stuck states on the adm
 A failed step is stored in `instances.lifecycle_error` and retried on the next run.
 For Stripe-billed subscriptions the lifecycle rechecks the subscription with Stripe, so a lost or out-of-order webhook converges by the next night; if Stripe cannot be reached, nothing is stopped except the instances of an account pending deletion.
 When a price cannot be mapped to a tier and billing cycle, the lifecycle logs a warning and still refreshes status and trial end so inactive subscriptions are held.
-Changing a plan's `included_ai_budget_usd` redeploys every running instance of that tier, one after another, on its next reconcile.
+A budget-only change updates the existing OpenRouter key in place during reconciliation, without restarting pods.
+Set the non-resetting trial cap with `trial.included_ai_budget_usd` in `saas-platform/pricing-config.yaml`; the cap cannot exceed the plan's included budget.
+The lifecycle checks recent paid invoices when Stripe reports a subscription as active or past due but the platform has no record of a positive payment on that subscription.
 Operator reprovisioning (`/system/provision`, admin provision) redeploys a held instance but keeps it stopped with its key disabled.
-If an instance's OpenRouter key was deleted in OpenRouter or is missing from its instance Secret, re-provisioning replaces it.
+Reprovisioning reuses a usable OpenRouter key, and a paid instance can recover a lost key or missing Secret by reprovisioning.
+An unpaid instance whose issued key or Secret was lost must recover the original key or pay before it can get a replacement; do not clear its issuance metadata to grant more trial credit.
+Starting an instance with an over-budget trial key applies the cap before scaling, and a failed limit update blocks the start.
 Each subscription has at most one instance, so a concurrent second provision request for it gets `409`.
+
+### Paid hosted signup cutover
+
+Before deploying, reconcile payment evidence for existing paid Stripe subscribers: preview `python -m backend.scripts.backfill_payments`, then add `--apply` to write missing history.
+Verify every actually paid `active` or `past_due` subscription has a `payments` row with `status = 'succeeded'` and `amount > 0` on its current Stripe subscription ID.
+Pause creation of new hosted Checkout Sessions before rolling out the change, without disabling the billing portal, webhook delivery, or existing renewals.
+Deactivate independent Stripe Payment Links for hosted signup before draining old sessions, because those links bypass the platform's single-session guard even without trials or discounts.
+Expire only old open hosted subscription Checkout Sessions, including any that could give a trial or accept promotion codes; do not expire unrelated sessions or alter subscriptions, including already-created trials.
+Check again for open sessions after the last old checkout worker has stopped and verify that stale checkout links cannot be completed.
+Stripe Checkout's **Limit customers to one subscription** setting is a supplemental safeguard, not a substitute for the hosted checkout checks below.
+Before reopening checkout, test the release in Stripe test mode with the account's payment methods and without relying on the Dashboard limit.
+Open the same hosted plan and billing interval for one customer in two tabs before submitting either, then verify that both use one Checkout Session and submitting from both produces only one subscription and one paid invoice.
+For another customer, open hosted checkout in one tab, request a different price in the second tab, and verify that the superseded tab cannot complete and only the replacement can collect payment.
+If delayed payment methods are enabled, repeat the price change with the first payment still pending and verify that checkout does not issue a second payable link for the existing subscription.
+Keep hosted checkout paused if the stale-session drain or single-subscription checks fail.
+Before reopening, verify that the backend and website have rolled out, `trial.enabled` is false, no hosted plan or billing interval offers a trial or promotion code, and no independent Stripe Payment Link for hosted signup is still active.
+Reconcile existing Stripe subscription statuses under the new policy, including subscriptions without instances, and confirm that paid accounts and unexpired trials retain access while a zero-charge first invoice does not grant it.
+If Stripe is unavailable while the platform processes `customer.subscription.created`, the webhook returns an error so Stripe can redeliver the event.
+If redelivery has not established a local subscription binding after Stripe recovers, replay the failed creation event, since dashboard and nightly payment recovery cannot discover an unbound subscription.
+Reopen hosted checkout only after these checks pass.
+
+### Trial cap rollout
+
+After all replicas of the old backend are gone, inventory every live OpenRouter key for an unpaid instance, including keys for customer-stopped instances and instances on lifecycle hold.
+Apply the new key policy in place to every key in that inventory, not just keys previously capped by hand.
+Before changing a key, recheck its binding to the instance and confirm the instance's current subscription binding and eligibility.
+Use lifecycle reconciliation only for a confirmed limit-only change on an already entitled, running or customer-stopped instance whose deployed tier matches its subscription, with no lifecycle hold, lifecycle error, or pending account deletion.
+Never run lifecycle reconciliation on a held instance during this rollout.
+For an unpaid held key or another unpaid key that reconciliation cannot safely cap in place, use `backend.services.provisioner_service.set_instance_openrouter_key_limit` with the verified instance row and its confirmed policy.
+This helper updates only the live limit and reset schedule and writes the matching cache entry for the same key hash, without changing the disabled flag or the lifecycle hold.
+Do not start, restart, or reprovision customer instances for this rollout.
+
+Compare the recorded limit and reset schedule with OpenRouter for any keys changed directly, including on instances that have since paid or checked out again.
+A stale cached monthly limit can otherwise hide a live key that is still capped at the trial allowance after payment.
+For keys eligible for limit-only lifecycle reconciliation, run this once per key with stale metadata in the platform backend container:
+
+```bash
+python -m backend.scripts.invalidate_openrouter_key_limit <instance-id> <key-hash>
+```
+
+The command checks the instance ID and current key hash before clearing the cached limit and reset schedule, without changing the live key, its usage, or its issuance record.
+Cache invalidation alone does not repair a held key.
+Before closing the rollout, read back every unpaid live key from OpenRouter and verify its policy limit and non-resetting schedule, or a zero limit for BYOK.
+Confirm that stopped instances stayed stopped, held keys stayed disabled, and keys on subscriptions with verified positive payment have the expected paid allowance.
 
 ### Changing a Plan Price
 
@@ -386,6 +435,16 @@ Then delete the row with `DELETE FROM instances WHERE instance_id = <instance_id
 
 Apply migration `009_drop_subscription_limits.sql` only after deploying the backend release that stops writing `max_agents` and `max_messages_per_day`, because older backends fail to create or update subscriptions once those columns are gone.
 Likewise, apply `010_drop_usage_metrics.sql` only after deploying the backend release that stops reading `usage_metrics`, because older backends then fail the GDPR export and mark every nightly cleanup run failed.
+
+#### Hosted invitation-only signup
+
+On a fresh Hosted database, apply `000_consolidated_complete_schema.sql` followed by `014_hosted_signup_hook.sql`; on an upgrade, apply `014_hosted_signup_hook.sql` after `013_instance_member_writes.sql`.
+Before activation on a fresh project, bootstrap the first owner account and its invitation-ready workspace, because the hook has no first-owner exception.
+In Supabase **Authentication → Hooks**, enable **Before User Created** with the Postgres function `hosted_signup.before_user_created`.
+Leave new-user signups enabled for invitees, and keep `hosted_signup` out of the Data API's exposed schemas.
+In an isolated project, verify that email and OAuth can create accounts with a pending eligible invite but not without one, and that existing users can still sign in.
+The hook gates new account creation only; invitees still need to confirm the invited email and claim a seat through Platform OIDC.
+For rollback, disable the hook before removing its function; disabling it reopens public account creation wherever signups are enabled and does not change existing accounts or invitations.
 
 ## Multi-Tenant Architecture
 

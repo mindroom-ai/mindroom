@@ -119,28 +119,47 @@ def _write(
     )
 
 
-def test_owner_creates_invites_and_lists(tmp_path: Path) -> None:
-    """The owner creates a directory, invites an agent, and lists it as read-write by its worker path."""
-    context = _context(_config(tmp_path, dedicated_workers=True))
-    worker_path = "/app/worker/shared_directories/alice/report"
+@pytest.mark.parametrize("scratch", [False, True], ids=["ordinary", "scratch"])
+def test_owner_creates_invites_and_lists(tmp_path: Path, *, scratch: bool) -> None:
+    """The owner and members get worker paths and restart notices only when their tools can run there."""
+    config = _config(tmp_path, dedicated_workers=not scratch)
+    if scratch:
+        paths = runtime_paths_for(config)
+        paths = resolve_runtime_paths(
+            config_path=paths.config_path,
+            storage_path=paths.storage_root,
+            process_env={
+                **paths.process_env,
+                "MINDROOM_WORKER_BACKEND": "kubernetes",
+                "MINDROOM_KUBERNETES_WORKER_IMAGE": "worker:test",
+                "MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE": "https://workers.example.org/{worker}",
+            },
+        )
+        config = bind_runtime_paths(config, paths)
+        config.defaults.allow_shell_without_worker = True
+        for name in ("alice", "bob"):
+            config.agents[name].tools = ["filesystem", "shell"]
+            config.agents[name].worker_tools = ["filesystem"]
+    context = _context(config)
+    root = context.runtime_paths.storage_root if scratch else Path("/app/worker")
+    share_path = str(root / "shared_directories" / "alice" / "report")
 
     created = _write(context, "create", "report")
     invited = _write(context, "invite", "report", agent_name="bob")
     listed = _call(context, "shared_directories_read")
 
     assert created["status"] == "ok"
-    assert created["path"] == worker_path
-    assert "alice: worker restarts on the next tool call" in str(created["message"])
+    assert (created["path"], "restart" in str(created["message"])) == (share_path, not scratch)
     assert invited["status"] == "ok"
     assert invited["members"] == ["bob"]
-    assert "bob: worker restarts on the next tool call" in str(invited["message"])
+    assert ("restart" in str(invited["message"])) is not scratch
     assert listed["directories"] == [
         {
             "owner": "alice",
             "name": "report",
             "members": ["bob"],
             "access": "read-write",
-            "path": worker_path,
+            "path": share_path,
             "pending": [],
         },
     ]

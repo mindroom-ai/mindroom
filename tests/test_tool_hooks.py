@@ -24,8 +24,7 @@ from mindroom.approval.tool_approval import BackgroundScriptToolOrigin, ToolAppr
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DebugConfig, ModelConfig
-from mindroom.config.plugin import PluginEntryConfig
-from mindroom.constants import HOOK_MESSAGE_RECEIVED_DEPTH_KEY, REDACTION_MAX_TEXT_INPUT_CHARS, TOOL_TRACE_CONTENT_KEY
+from mindroom.constants import HOOK_MESSAGE_RECEIVED_DEPTH_KEY, REDACTION_MAX_TEXT_INPUT_CHARS
 from mindroom.hooks.context import (
     CustomEventContext,
     HookBindings,
@@ -34,7 +33,7 @@ from mindroom.hooks.context import (
     ToolEnvironmentContext,
 )
 from mindroom.hooks.decorators import hook
-from mindroom.hooks.execution import emit_gate
+from mindroom.hooks.execution import emit, emit_gate
 from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.hooks.state import build_hook_room_state_putter, build_hook_room_state_querier
 from mindroom.hooks.types import (
@@ -48,8 +47,10 @@ from mindroom.hooks.types import (
 )
 from mindroom.llm.events import ReportedCall
 from mindroom.llm.request_context import bind_llm_request_log_context
+from mindroom.logging_config import get_logger
 from mindroom.matrix.mentions import format_message_with_mentions
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.matrix_content_keys import TOOL_TRACE_CONTENT_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.oauth.providers import OAuthConnectionRequired
 from mindroom.redaction import REDACTED, REDACTION_FAILED
@@ -90,11 +91,13 @@ from tests.agent_tool_helpers import detached_policy, tool_policy
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
+from tests.bot_helpers import _hook_plugin as _plugin
 from tests.bot_helpers import make_test_agent_bot
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.runtime_fakes import ready_runtime
 from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
+    flush_tool_call_logs,
     make_conversation_reader_mock,
     make_relation_lookup,
     runtime_paths_for,
@@ -176,22 +179,6 @@ def _config(
             debug=DebugConfig(log_llm_requests=log_llm_requests),
         ),
         runtime_paths,
-    )
-
-
-def _plugin(
-    name: str,
-    callbacks: list[object],
-    *,
-    plugin_order: int = 0,
-    settings: dict[str, object] | None = None,
-) -> SimpleNamespace:
-    return SimpleNamespace(
-        name=name,
-        discovered_hooks=tuple(callbacks),
-        discovered_automations=(),
-        entry_config=PluginEntryConfig(path=f"./plugins/{name}", settings=settings or {}),
-        plugin_order=plugin_order,
     )
 
 
@@ -484,6 +471,7 @@ async def test_tool_hook_bridge_records_failures_without_registered_hooks(tmp_pa
 
     assert exc_info.value is error
 
+    flush_tool_call_logs()
     log_path = runtime_context.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
     records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line]
 
@@ -592,6 +580,7 @@ async def test_a_call_without_an_identity_records_no_agent_name(tmp_path: Path) 
     with detached_tool_scope(None), pytest.raises(ValueError, match="boom"):
         await bridge("explode", explode, {})
 
+    flush_tool_call_logs()
     log_path = runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
     [record] = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line]
     assert "agent_name" not in record
@@ -655,6 +644,7 @@ async def test_a_call_outside_a_live_turn_reports_its_identity_s_room_resolved_t
         await bridge("explode", explode, {})
 
     assert seen == [("!room:localhost", "$resolved-thread", "@user:localhost", _SESSION_ID)]
+    flush_tool_call_logs()
     log_path = runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
     [record] = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line]
     assert (record["channel"], record["room_id"], record["thread_id"]) == (
@@ -1088,6 +1078,7 @@ async def test_tool_hook_bridge_does_not_record_success_rows_by_default(tmp_path
         result = await bridge("read_file", next_func, {"path": "notes.txt"})
 
     assert result == {"echo": "notes.txt"}
+    flush_tool_call_logs()
     assert not (runtime_context.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl").exists()
 
 
@@ -1112,6 +1103,7 @@ async def test_tool_after_call_hook_error_does_not_lose_debug_success_row(tmp_pa
 
     assert result == {"echo": "notes.txt"}
 
+    flush_tool_call_logs()
     log_path = runtime_context.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
     records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line]
     assert len(records) == 1
@@ -1151,6 +1143,7 @@ async def test_a_call_s_record_and_after_hooks_read_one_duration(
     with tool_runtime_context(runtime_context):
         assert await bridge("read_file", next_func, {"path": "notes.txt"}) == "notes.txt"
 
+    flush_tool_call_logs()
     log_path = runtime_context.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
     [record] = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line]
     timing = record["timing"]
@@ -1235,6 +1228,7 @@ async def test_a_tool_that_answers_with_a_failed_outcome_reaches_its_observers_a
     assert seen == [(refusal.content, None, False)]
     assert finished == [refusal]
     warning.assert_not_called()
+    flush_tool_call_logs()
     log_path = runtime_context.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
     [record] = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line]
     assert record["tool_name"] == "run_scheduled_call"
@@ -1262,6 +1256,7 @@ async def test_oauth_required_tool_result_is_recorded_when_debug_enabled(tmp_pat
 
     assert isinstance(result, dict)
     assert result["oauth_connection_required"] is True
+    flush_tool_call_logs()
     log_path = runtime_context.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
     records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line]
     assert len(records) == 1
@@ -1285,6 +1280,7 @@ async def test_tool_success_logging_follows_live_debug_flag(tmp_path: Path) -> N
     with tool_runtime_context(runtime_context):
         assert await bridge("echo", next_func, {}) == "ok"
 
+    flush_tool_call_logs()
     log_path = runtime_context.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
     assert not log_path.exists()
 
@@ -1869,6 +1865,7 @@ async def test_chained_tool_errors_are_masked_in_the_durable_traceback(
 
     assert outcome.is_error
     assert outcome.content == "worker launch failed"
+    flush_tool_call_logs()
     path = runtime.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
     record = json.loads(path.read_text())
     assert record["error_type"] == "RuntimeError"
@@ -2092,6 +2089,62 @@ async def test_tool_hook_bridge_declines_and_skips_real_tool(tmp_path: Path) -> 
     assert next_func.await_count == 0
     assert result == ToolOutcome(content=declined, is_error=True, refused_by="plugin_hook")
     assert after_seen == [(True, declined, None)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("required", [False, True])
+@pytest.mark.parametrize("failure", ["raise", "timeout", "nesting"])
+async def test_before_call_failure_is_closed_only_when_required(tmp_path: Path, failure: str, required: bool) -> None:
+    """The tool body only runs if a failed gate was optional."""
+
+    @hook(EVENT_TOOL_BEFORE_CALL, required=required, timeout_ms=5)
+    async def gate(_ctx: ToolBeforeCallContext) -> None:
+        if failure == "timeout":
+            await asyncio.Event().wait()
+        if failure == "nesting":
+            pytest.fail("nested gate ran")
+        raise ValueError
+
+    async def tool_body() -> str:
+        return "ran"
+
+    @hook("sample:nested")
+    async def nested(ctx: CustomEventContext) -> None:
+        depth = int(ctx.payload["depth"])
+        if depth < 2:
+            await emit(registry, ctx.event_name, replace(ctx, payload={"depth": depth + 1}))
+        else:
+            results.append(await bridge("sample", tool_body, {}))
+
+    results: list[object] = []
+    registry = HookRegistry.from_plugins([_plugin("tool-policy", [gate, nested])])
+    bridge = tool_policy(registry)
+    runtime = _tool_runtime_context(tmp_path, hook_registry=registry)
+    with tool_runtime_context(runtime):
+        if failure == "nesting":
+            ctx = CustomEventContext(
+                event_name="sample:nested",
+                plugin_name="",
+                settings={},
+                config=runtime.config,
+                runtime_paths=runtime.runtime_paths,
+                logger=get_logger(__name__),
+                correlation_id="test",
+                source_plugin="sample",
+                payload={"depth": 0},
+                room_id=None,
+                thread_id=None,
+                sender_id=None,
+            )
+            await emit(registry, ctx.event_name, ctx)
+        else:
+            results.append(await bridge("sample", tool_body, {}))
+    [result] = results
+    if required:
+        assert isinstance(result, ToolOutcome)
+        assert result.refused_by == "plugin_hook"
+    else:
+        assert result == "ran"
 
 
 @pytest.mark.asyncio

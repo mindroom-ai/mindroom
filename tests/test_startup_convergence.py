@@ -3,24 +3,36 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
 import errno
 import hashlib
+import inspect
+import io
 import json
 import math
 import os
 import sqlite3
+import stat
 from contextlib import closing
 from dataclasses import replace
+from functools import partial
 from io import StringIO
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import DEFAULT, AsyncMock, Mock, patch
+from urllib.parse import unquote, urlsplit
 
 import pytest
 from structlog.testing import capture_logs
 
 from mindroom import requester_identity, runtime_resolution
-from mindroom.attachments.storage import _recover_attachment_record, load_attachment, register_local_attachment
+from mindroom.agent_activity.store import ActivityStore
+from mindroom.attachments.storage import (
+    _recover_attachment_record,
+    load_attachment,
+    migrate_legacy_attachments,
+    register_local_attachment,
+)
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
 from mindroom.config.database import StoreDatabaseConfig
 from mindroom.config.knowledge import KnowledgeBaseConfig, KnowledgeGitConfig
@@ -29,12 +41,17 @@ from mindroom.config.main import Config
 from mindroom.config.memory import MemoryAutoFlushConfig, MemoryConfig
 from mindroom.config.models import ModelConfig
 from mindroom.constants import matrix_state_file, resolve_runtime_paths
-from mindroom.credentials.manager import get_runtime_credentials_manager
+from mindroom.credentials.manager import (
+    CredentialsManager,
+    _reset_credentials_manager_cache,
+    get_runtime_credentials_manager,
+)
+from mindroom.database_runtime import clear_pinned_database_settings, pin_database_settings
 from mindroom.delivery_replay import DeliveryReplayStoreError
 from mindroom.event_journal import turn_rows
 from mindroom.event_journal.legacy_ledger import import_all_legacy_ledger_files
 from mindroom.external_triggers.store import external_trigger_replay_store
-from mindroom.history.session_context import scope_session_database_path
+from mindroom.history.session_context import create_scope_session_storage, scope_session_database_path
 from mindroom.history.session_runs import matrix_turns
 from mindroom.history.types import HistoryScope
 from mindroom.knowledge.indexing_config import knowledge_git_dir
@@ -48,7 +65,6 @@ from mindroom.knowledge_graph.store import GraphStore
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.matrix.state import MatrixState
-from mindroom.matrix.sync_continuity import migrate_legacy_sync_continuity_files
 from mindroom.mcp_gateway.store import GatewayOAuthStore, migrate_existing_gateway_oauth_store
 from mindroom.memory.auto_flush import _FlushPlan, _MemoryAutoFlushWorker, migrate_legacy_auto_flush_state
 from mindroom.oauth.spotify import migrate_legacy_spotify_credentials
@@ -62,16 +78,25 @@ from mindroom.private_storage.private_instance_identity_store import (
 from mindroom.reactive_triggers.store import ReactiveTriggerStore, reactive_trigger_db_path
 from mindroom.requester_identity import agent_instances, discover_agent_instances, is_private_instance_requester_id
 from mindroom.runtime_resolution import resolve_agent_storage
-from mindroom.session_storage import agent_storage
+from mindroom.session_storage import agent_storage, legacy_agno3_conversion
 from mindroom.session_storage import store as store_module
 from mindroom.session_storage.agent_storage import (
     agent_session_database_path,
     create_agent_state_storage,
     create_session_storage,
+    create_state_storage,
     prepare_configured_conversation_storage,
 )
-from mindroom.session_storage.schema import LOG_VERSION, TableNames, layout_version, quote_identifier
-from mindroom.session_storage.store import connect_by_name, open_prepared_conversation_store
+from mindroom.session_storage.preflight import session_storage_preflight
+from mindroom.session_storage.schema import (
+    LOG_VERSION,
+    TableNames,
+    create_log_schema,
+    index_name,
+    layout_version,
+    quote_identifier,
+)
+from mindroom.session_storage.store import connect_conversation_database, open_prepared_conversation_store
 from mindroom.session_storage.types import ConversationSession
 from mindroom.slack.legacy_watch_migration import migrate_startup_slack_watches
 from mindroom.storage_format import finalize_storage_format
@@ -80,6 +105,8 @@ from mindroom.tool_system.worker_routing import (
     worker_dir_name,
     worker_root_path,
 )
+from mindroom.usage.storage import SYSTEM_USAGE_OWNER, SYSTEM_USAGE_STORAGE_NAME
+from tests.agent_activity.helpers import action
 from tests.matrix_state_helpers import save_matrix_state
 from tests.support.postgres import postgres_schema_target
 from tests.support.sessions import seed_session
@@ -113,7 +140,6 @@ async def test_fresh_storage_migrations_do_not_initialize_stores(tmp_path: Path)
     assert not external_trigger_replay_store(paths.control_state_root).migrate_legacy_shared_file()
     assert not migrate_existing_gateway_oauth_store(root)
     assert await migrate_legacy_spotify_credentials(paths, Config()) == 0
-    assert migrate_legacy_sync_continuity_files(root) == 0
     assert await migrate_legacy_auto_flush_state(paths, Config()) == 0
     assert await migrate_legacy_knowledge_graph_ingestion_state(paths, Config()) == 0
     await prepare_configured_conversation_storage(paths, Config())
@@ -122,12 +148,49 @@ async def test_fresh_storage_migrations_do_not_initialize_stores(tmp_path: Path)
     assert not root.exists()
 
 
+async def test_sqlite_startup_prepares_an_existing_database_once(tmp_path: Path) -> None:
+    """Both sweeps share only startup successes; the next boot and a normal open still check the DB."""
+    paths = _paths(tmp_path)
+    config = Config(agents={name: AgentConfig(display_name=name) for name in ("first", "late")})
+    finalize_storage_format(paths)
+    first = agent_session_database_path("first", config, paths, None)
+    names = TableNames("first")
+    index = index_name(names.log_messages, "run_id", "message_id")
+    first.parent.mkdir(parents=True)
+    with closing(connect_conversation_database(first)) as db:
+        create_log_schema(db, names, HistoryScope(kind="agent", scope_id="first"))
+        db.execute(f"DROP INDEX {quote_identifier(index)}")
+
+    with patch.object(
+        legacy_agno3_conversion,
+        "connect_conversation_database",
+        wraps=connect_conversation_database,
+    ) as opened:
+        completed: set[Path] = set()
+        assert not await prepare_runtime_storage(paths, completed_conversations=completed)
+        late = create_session_storage("late", config, paths, None)
+        assert not await prepare_configured_storage(paths, config, completed_conversations=completed)
+        assert [call.args[0] for call in opened.call_args_list] == [first, late.path]
+        assert not await prepare_configured_storage(paths, config, completed_conversations=set())
+        assert [call.args[0] for call in opened.call_args_list][2:] == [first, late.path]
+
+    with patch.object(
+        agent_storage,
+        "session_storage_preflight",
+        wraps=session_storage_preflight,
+    ) as preflight:
+        assert create_session_storage("first", config, paths, None).path == first
+        preflight.assert_called_once()
+    with closing(connect_conversation_database(first)) as db:
+        assert db.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (index,)).fetchone() == (1,)
+
+
 async def test_startup_database_connection_does_not_create_a_missing_file(tmp_path: Path) -> None:
     """A candidate may disappear after discovery, but the startup connection cannot recreate it."""
     database = tmp_path / "sessions" / "agent_a.db"
     database.parent.mkdir()
     with pytest.raises(sqlite3.OperationalError, match="unable to open database file"):
-        connect_by_name(database, create=False)
+        connect_conversation_database(database, create=False)
     assert not database.exists()
 
 
@@ -196,24 +259,9 @@ async def test_storage_preparation_converges_before_loading_config(tmp_path: Pat
             "CREATE TABLE clients (client_id TEXT PRIMARY KEY, metadata TEXT NOT NULL, expires_at REAL NOT NULL)",
         )
         db.execute("INSERT INTO clients VALUES ('registered', '{}', 1000)")
-    previous = {
-        "version": "mindroom-sync-continuity-v3",
-        "revision": 2,
-        "checkpoint": None,
-        "pending_join_decrypt_fences": ["!room:localhost"],
-    }
-    removed = _write(root / "sync_continuity" / "removed.json", previous)
-    disabled = _write(
-        root / "sync_continuity" / "disabled.json",
-        {**previous, "version": "mindroom-sync-continuity-v2"},
-    )
-    _write(root / "sync_continuity" / "broken.json", {**previous, "revision": False})
-    linked_record = _write(tmp_path / "outside.json", previous)
-    removed.with_name("linked.json").symlink_to(linked_record)
 
     def retire_mounts(_paths: RuntimePaths) -> None:
         assert shared.is_file()
-        assert json.loads(removed.read_bytes()) == previous
         with closing(sqlite3.connect(gateway)) as db:
             assert db.execute("PRAGMA user_version").fetchone() == (0,)
 
@@ -226,18 +274,9 @@ async def test_storage_preparation_converges_before_loading_config(tmp_path: Pat
     with closing(sqlite3.connect(gateway)) as db:
         assert db.execute("PRAGMA user_version").fetchone() == (3,)
         assert db.execute("SELECT client_id FROM clients").fetchall() == [("registered",)]
-    current = {
-        "version": "mindroom-sync-continuity-v4",
-        "revision": 3,
-        "pending_join_decrypt_fences": ["!room:localhost"],
-    }
-    assert json.loads(removed.read_bytes()) == json.loads(disabled.read_bytes()) == current
-    assert json.loads(linked_record.read_bytes()) == previous
-    removed.with_suffix(".json.lock").unlink()
-    mtimes = {path: path.stat().st_mtime_ns for path in (gateway, removed, disabled)}
+    gateway_mtime = gateway.stat().st_mtime_ns
     await prepare_runtime_storage(paths)
-    assert not removed.with_suffix(".json.lock").exists()
-    assert {path: path.stat().st_mtime_ns for path in mtimes} == mtimes
+    assert gateway.stat().st_mtime_ns == gateway_mtime
 
 
 async def test_storage_preparation_converts_released_v3_gateway_selections(tmp_path: Path) -> None:
@@ -1196,17 +1235,19 @@ async def test_post_config_sweep_upgrades_an_empty_configured_team_database(
 
         with monkeypatch.context() as denied:
             denied.setattr(Path, "lstat", deny_sessions)
-            pre = await prepare_runtime_storage(paths)
-            post = await prepare_configured_storage(paths, config)
+            completed: set[Path] = set()
+            pre = await prepare_runtime_storage(paths, completed_conversations=completed)
+            post = await prepare_configured_storage(paths, config, completed_conversations=completed)
             assert any(blocker.startswith("conversation_storage: skipped") for blocker in pre)
             assert "conversation_storage: skipped team crew: PermissionError" in post
             [status] = finalize_storage_format(paths, blockers=(*pre, *post))
             assert not status.stamp_path.exists()
-    await prepare_runtime_storage(paths)
+    completed: set[Path] = set()
+    await prepare_runtime_storage(paths, completed_conversations=completed)
     with closing(sqlite3.connect(database)) as db:
         assert layout_version(db, names) == 3
 
-    blockers = await prepare_configured_storage(paths, config)
+    blockers = await prepare_configured_storage(paths, config, completed_conversations=completed)
     assert not blockers
     assert finalize_storage_format(paths, blockers=blockers)[0].status == "current"
 
@@ -1252,28 +1293,115 @@ async def test_progress_does_not_guess_the_owner_when_a_removed_agents_database_
     assert flush.read_bytes() == before[flush]
 
 
-@pytest.mark.parametrize("refusal", ["database-link", "sessions-link", "reopen-link", "sessions-stat"])
+async def test_directory_at_legacy_database_path_withholds_stamp(tmp_path: Path) -> None:
+    """A malformed database blocks the stamp even without cursors that would try to read it."""
+    paths = _paths(tmp_path)
+    config = Config(agents={"demo": AgentConfig(display_name="Demo")})
+    relative = Path("agents/demo/sessions/demo.db")
+    (paths.storage_root / relative).mkdir(parents=True)
+
+    pre = await prepare_runtime_storage(paths)
+    post = await prepare_configured_storage(paths, config)
+    [volume] = finalize_storage_format(paths, blockers=(*pre, *post))
+
+    database = paths.storage_root / "agent_state" / relative
+    assert database.is_dir()
+    assert not volume.stamp_path.exists()
+    assert pre == (f"conversation_storage: skipped {database}",)
+    assert post == ("conversation_storage: skipped agent demo: ValueError",)
+
+
+@pytest.mark.parametrize("link_sessions", [False, True], ids=["database-file", "sessions-directory"])
+async def test_linked_legacy_database_on_separate_volume_withholds_both_stamps(
+    tmp_path: Path,
+    link_sessions: bool,
+) -> None:
+    """Do not certify an unconverted linked database even when there are no progress cursors."""
+    paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "data",
+        process_env={"MINDROOM_SESSION_STORAGE_PATH": str(tmp_path / "session-volume")},
+    )
+    config = Config(agents={"code": AgentConfig(display_name="Code")})
+    database = agent_session_database_path("code", config, paths, None)
+    link = database.parent if link_sessions else database
+    link.parent.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target = outside / database.name
+    fixture = Path(__file__).parent / "fixtures" / "legacy_agno3" / "storage" / "agent_code.sql"
+    with closing(sqlite3.connect(target)) as db:
+        db.executescript(fixture.read_text(encoding="utf-8"))
+    before = target.read_bytes()
+    link.symlink_to(outside if link_sessions else target, target_is_directory=link_sessions)
+
+    pre = await prepare_runtime_storage(paths)
+    post = await prepare_configured_storage(paths, config)
+    primary, session = finalize_storage_format(paths, blockers=(*pre, *post))
+
+    assert not primary.stamp_path.exists()
+    assert not session.stamp_path.exists()
+    assert pre == (f"conversation_storage: skipped {database}",)
+    assert post == ("conversation_storage: skipped agent code: ValueError",)
+    assert link.is_symlink()
+    assert target.read_bytes() == before
+    assert list(outside.iterdir()) == [target]
+
+
+@pytest.mark.parametrize("is_link", [False, True], ids=["database-directory", "database-link"])
+async def test_malformed_normalized_sibling_database_withholds_stamp(tmp_path: Path, is_link: bool) -> None:
+    """The directory sweep must report a malformed store even if its name differs from its directory's."""
+    paths = _paths(tmp_path)
+    sessions = paths.storage_root / "agent_state" / "agents" / "demo" / "sessions"
+    sessions.mkdir(parents=True)
+    (sessions / "unrelated.db").mkdir()
+    db = sessions / "demo_.db"
+    if is_link:
+        db.symlink_to(tmp_path / "absent.db")
+    else:
+        db.mkdir()
+
+    blockers = await prepare_runtime_storage(paths)
+
+    assert blockers == (f"conversation_storage: skipped {db}",)
+    assert not finalize_storage_format(paths, blockers=blockers)[0].stamp_path.exists()
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    ["database-directory", "sessions-file", "database-link", "sessions-link", "reopen", "sessions-stat"],
+)
 async def test_refused_live_database_preserves_both_cursors_and_withholds_stamp(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     refusal: str,
 ) -> None:
-    """An active store must pass the initial read-only probe and still be safe to reopen by name."""
+    """An unreadable active store blocks progress migration at the initial probe or the per-session reopen."""
     paths = _paths(tmp_path)
     config = Config(agents={"demo": AgentConfig(display_name="Demo")})
-    db = create_session_storage("demo", config, paths, None).path
+    storage = create_session_storage("demo", config, paths, None)
+    _seed_turns(storage, "history", "covered", "later")
+    db = storage.path
     flush, graph = _legacy_progress_files(paths, config, "demo", history="covered")
     before = (flush.read_bytes(), graph.read_bytes())
-    moved = tmp_path / "moved"
-    if refusal in {"database-link", "sessions-link"}:
-        linked = db if refusal == "database-link" else db.parent
-        linked.rename(moved)
-        linked.symlink_to(moved)
-    elif refusal == "reopen-link":
-        # Each migration first opens a safe DB, then the per-session reopen refuses a substituted link.
-        refusal_error = ValueError("Refusing to follow a conversation database link")
-        connect = Mock(wraps=store_module.connect_read_only_by_name, side_effect=[DEFAULT, refusal_error] * 2)
-        monkeypatch.setattr(store_module, "connect_read_only_by_name", connect)
+    if refusal == "database-directory":
+        db.unlink()
+        db.mkdir()
+    elif refusal == "sessions-file":
+        db.parent.rename(tmp_path / "moved")
+        db.parent.touch()
+    elif refusal in {"database-link", "sessions-link"}:
+        link = db if refusal == "database-link" else db.parent
+        moved = link.rename(tmp_path / "moved")
+        link.symlink_to(moved, target_is_directory=refusal == "sessions-link")
+    elif refusal == "reopen":
+        # Each migration first opens a regular DB, then the per-session reopen finds a non-regular file.
+        refusal_error = ValueError("Refusing to open non-regular conversation database")
+        connect = Mock(
+            wraps=store_module.connect_read_only_conversation_database,
+            side_effect=[DEFAULT, refusal_error] * 2,
+        )
+        monkeypatch.setattr(store_module, "connect_read_only_conversation_database", connect)
     else:
         lstat = Path.lstat
 
@@ -1520,23 +1648,400 @@ async def test_startup_adopts_attachments_without_loading_current_records(tmp_pa
     good = _write(attachments / "good.json", legacy)
     bad = _write(attachments / "bad.json", {**legacy, "content_sha256": "wrong"})
     current = _write(attachments / "current.json", {**legacy, "local_path": str(root / "incoming_media" / "current")})
-    broken = attachments / "broken.json"
-    broken.write_text("{", encoding="utf-8")
+    malformed = {
+        "broken": b"{",
+        "invalid_utf8": b"\xff",
+        "array_kind": json.dumps({**legacy, "kind": []}).encode(),
+        "object_kind": json.dumps({**legacy, "kind": {}}).encode(),
+    }
+    for name, data in malformed.items():
+        (attachments / f"{name}.json").write_bytes(data)
     outside = _write(tmp_path / "outside.json", legacy)
     (attachments / "linked.json").symlink_to(outside)
 
     with patch("mindroom.attachments.storage._recover_attachment_record", wraps=_recover_attachment_record) as recover:
-        await prepare_runtime_storage(paths)
+        assert not await prepare_runtime_storage(paths)
     assert {call.args[1] for call in recover.call_args_list} == {"good", "bad"}
     retained = Path(json.loads(good.read_bytes())["local_path"])
     assert retained.parent == root / "incoming_media"
     assert retained.read_bytes() == source.read_bytes()
     assert not bad.exists()
-    assert broken.read_bytes() == b"{"
+    for name, data in malformed.items():
+        assert (attachments / f"{name}.json").read_bytes() == data
     assert json.loads(outside.read_bytes()) == legacy
     mtimes = [path.stat().st_mtime_ns for path in (good, current, outside)]
+    _attachment_receipt(root).unlink()
     await prepare_runtime_storage(paths)
     assert [path.stat().st_mtime_ns for path in (good, current, outside)] == mtimes
+
+
+def _attachment_receipt(root: Path) -> Path:
+    return root / "tracking" / "attachment_records_checked.json"
+
+
+def _legacy_attachment(tmp_path: Path, root: Path, name: str) -> Path:
+    source = tmp_path / f"{name}.md"
+    source.write_bytes(name.encode())
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    return _write(
+        root / "attachments" / f"{name}.json",
+        {"kind": "file", "local_path": str(source), "content_sha256": digest},
+    )
+
+
+def _retained_in(metadata: Path) -> Path:
+    return Path(json.loads(metadata.read_bytes())["local_path"]).parent
+
+
+def _seed_retained_sqlite_stores(paths: RuntimePaths, config: Config) -> set[Path]:
+    system = create_state_storage(
+        SYSTEM_USAGE_STORAGE_NAME,
+        paths.storage_root / SYSTEM_USAGE_STORAGE_NAME,
+        SYSTEM_USAGE_OWNER,
+    )
+    databases = {system.path}
+    scopes = [HistoryScope(kind="agent", scope_id=name) for name in config.agents]
+    scopes.extend(HistoryScope(kind="team", scope_id=name) for name in config.teams)
+    for scope in scopes:
+        store = create_scope_session_storage(scope=scope, config=config, runtime_paths=paths, execution_identity=None)
+        seed_session(store, ConversationSession(session_id="retained", kind=scope.kind, owner_id=scope.scope_id))
+        databases.add(store.path)
+    return databases
+
+
+def _assert_indexed_activity_cleanups(db: sqlite3.Connection, statements: list[str]) -> None:
+    # Explain the real migration SQL, including its bound parameters, captured during initialization.
+    cleanups = [sql for sql in statements if sql.lstrip().startswith("UPDATE agent_actions")]
+    assert cleanups
+    for sql in cleanups:
+        plan = [row[3] for row in db.execute(f"EXPLAIN QUERY PLAN {sql}")]
+        assert any("USING INDEX" in step for step in plan), (sql, plan)
+        assert all("SCAN agent_actions" not in step for step in plan), (sql, plan)
+
+
+async def test_converged_v2_restart_skips_completed_sweeps_and_preserves_invariants(  # noqa: PLR0915 - show both boots
+    tmp_path: Path,
+    postgres_journal_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Skip completed storage sweeps, not credential hardening or indexed approval cleanup."""
+    target = postgres_schema_target(postgres_journal_url, prefix="converged_restart")
+    paths = replace(_paths(tmp_path), env_file_values={"MINDROOM_DATABASE_URL": target.database_url})
+    root = paths.storage_root
+    workers, knowledge = root / "workers", root / "knowledge_db"
+    attachments, worker_records, index_settings = set(), set(), set()
+    names = ("first", "second")
+    for name in names:
+        attachments.add(_legacy_attachment(tmp_path, root, name))
+        key = f"v1:default:unscoped:agent_{name}"
+        worker_records.add(
+            _write(
+                worker_root_path(root, key) / "metadata" / "worker.json",
+                {"worker_key": key, "container_name": key},
+            ),
+        )
+        index_settings.add(
+            _write(knowledge / name / "indexing_settings.json", {"status": "failed", "reason": "try again"}),
+        )
+
+    config = Config(
+        agents={name: AgentConfig(display_name=name) for name in names},
+        teams={f"team_{name}": TeamConfig(display_name=name, role="Help", agents=[name]) for name in names},
+    )
+    databases = _seed_retained_sqlite_stores(paths, config)
+    # These are retained databases under PostgreSQL; the live SQLite backend still prepares its stores on restart.
+    config.session_storage = StoreDatabaseConfig(backend="postgres", postgres_schema=target.schema)
+    activity = ActivityStore(root / "tracking" / "agent_activity.sqlite")
+
+    async def pin_config() -> None:
+        pin_database_settings(config, paths)
+
+    async def prepare() -> None:
+        completed: set[Path] = set()
+        try:
+            assert not await prepare_runtime_storage(
+                paths,
+                before_conversion=pin_config,
+                completed_conversations=completed,
+            )
+            assert not await prepare_configured_storage(paths, config, completed_conversations=completed)
+        finally:
+            clear_pinned_database_settings(paths)
+
+    await prepare()
+    activity.initialize()
+    activity.write([action(f"tool-{i}") for i in range(12)])
+    [status] = finalize_storage_format(paths)
+    assert status.v2_converged
+    assert all(_retained_in(path) == root / "incoming_media" for path in attachments)
+    assert _attachment_receipt(root).is_file()
+    assert all((path.parent / "refresh_status.json").is_file() for path in index_settings)
+
+    credentials = root / "credentials"
+    credentials.chmod(0o755)
+    legacy = action(
+        "legacy-approval",
+        category="approval",
+        source_kind="approval",
+        status="denied",
+        redacted_args_preview="preview",
+        metadata={"raw_status": "expired"},
+    )
+    activity.write([legacy])
+    # A new process does not reuse the credential manager or skip its permission checks.
+    _reset_credentials_manager_cache()
+
+    connect = sqlite3.connect
+    opened_databases: set[Path] = set()
+    statements: list[str] = []
+
+    def traced_connect(database: str | bytes | os.PathLike[str], **kwargs: object) -> sqlite3.Connection:
+        # SQLite accepts both plain paths and file: URIs for the same database.
+        raw = os.fsdecode(database)
+        path = Path(unquote(urlsplit(raw).path) if raw.startswith("file:") else raw)
+        opened_databases.add(path)
+        db = connect(database, **kwargs)
+        if path == activity.path:
+            db.set_trace_callback(statements.append)
+        return db
+
+    touched: set[tuple[str, Path]] = set()
+    scan_roots = {root / "attachments", workers, knowledge}
+    record_files = attachments | index_settings | worker_records
+
+    def trace_access[T](
+        operation: Callable[..., T],
+        watched: set[Path],
+        *args: object,
+        **kwargs: object,
+    ) -> T:
+        path = args[0] if args else kwargs.get("path", kwargs.get("file"))
+        if (
+            isinstance(path, (str, bytes, os.PathLike))
+            and (target_path := Path(os.fsdecode(path))) in watched
+            # Exclude only the worker-root enumeration that is part of credential hardening.
+            and (
+                target_path != workers
+                or not any(
+                    frame.frame.f_code is CredentialsManager.__init__.__code__ for frame in inspect.stack(context=0)
+                )
+            )
+        ):
+            touched.add((operation.__name__, target_path))
+        return operation(*args, **kwargs)
+
+    with monkeypatch.context() as boot:
+        for module, operation, watched in (
+            (builtins, builtins.open, record_files),
+            (io, io.open, record_files),
+            (os, os.open, record_files),
+            (os, os.stat, worker_records),
+            (os, os.lstat, worker_records),
+            (os, os.scandir, scan_roots),
+            (os, os.listdir, scan_roots),
+        ):
+            boot.setattr(module, operation.__name__, partial(trace_access, operation, watched))
+        boot.setattr(sqlite3, "connect", traced_connect)
+        await prepare()
+        assert not opened_databases & databases
+        activity.initialize()
+
+    assert not touched
+    assert stat.S_IMODE(credentials.stat().st_mode) == 0o700
+    with closing(connect(activity.path)) as db:
+        assert db.execute(
+            "SELECT status, redacted_args_preview FROM agent_actions WHERE action_id = ?",
+            (legacy.detail.action_id,),
+        ).fetchone() == ("expired", None)
+        _assert_indexed_activity_cleanups(db, statements)
+
+
+async def test_startup_scans_attachments_once_per_storage_location(tmp_path: Path) -> None:
+    """A finished scan is not repeated until the storage root moves; a skipped record is still repaired on load."""
+    paths = _paths(tmp_path)
+    root = paths.storage_root
+    first = _legacy_attachment(tmp_path, root, "first")
+    await prepare_runtime_storage(paths)
+    assert _retained_in(first) == root / "incoming_media"
+
+    late = _legacy_attachment(tmp_path, root, "late")
+    await prepare_runtime_storage(paths)
+    assert _retained_in(late) == tmp_path
+    assert load_attachment(root, "late") is not None
+    assert _retained_in(late) == root / "incoming_media"
+
+    moved = replace(paths, storage_root=tmp_path / "moved")
+    root.rename(moved.storage_root)
+    await prepare_runtime_storage(moved)
+    for name in ("first", "late"):
+        assert _retained_in(moved.storage_root / "attachments" / f"{name}.json") == (
+            moved.storage_root / "incoming_media"
+        )
+    assert json.loads(_attachment_receipt(moved.storage_root).read_bytes())["incoming_media"] == str(
+        moved.storage_root / "incoming_media",
+    )
+
+
+@pytest.mark.parametrize("damage", ["malformed", "other_directory", "linked", "directory"])
+async def test_startup_scans_attachments_again_without_a_valid_receipt(tmp_path: Path, damage: str) -> None:
+    """Only a regular receipt naming this storage root's retained directory skips the scan."""
+    paths = _paths(tmp_path)
+    root = paths.storage_root
+    _legacy_attachment(tmp_path, root, "first")
+    await prepare_runtime_storage(paths)
+    receipt = _attachment_receipt(root)
+    if damage == "malformed":
+        receipt.write_text("{", encoding="utf-8")
+    elif damage == "other_directory":
+        payload = json.loads(receipt.read_bytes())
+        payload["incoming_media"] = "/elsewhere/incoming_media"
+        receipt.write_text(json.dumps(payload), encoding="utf-8")
+    elif damage == "linked":
+        receipt.symlink_to(receipt.rename(tmp_path / "receipt.json"))
+    else:
+        receipt.unlink()
+        receipt.mkdir()
+
+    late = _legacy_attachment(tmp_path, root, "late")
+    await prepare_runtime_storage(paths)
+    assert _retained_in(late) == root / "incoming_media"
+
+
+async def test_failed_attachment_repair_is_retried_at_the_next_start(tmp_path: Path) -> None:
+    """Only this scan's own failures keep it from being recorded as finished."""
+    storage = tmp_path / "data"
+    metadata = _legacy_attachment(tmp_path, storage, "first")
+    blockers: list[str] = []
+    with patch("mindroom.attachments.storage._persist_attachment_record", return_value=False):
+        migrate_legacy_attachments(storage)  # Without a caller list, the failure still counts.
+        assert not _attachment_receipt(storage).exists()
+        migrate_legacy_attachments(storage, blockers=blockers)
+    assert blockers == ["attachments: could not save first"]
+    assert not _attachment_receipt(storage).exists()
+
+    unrelated = ["reminders: OSError"]
+    migrate_legacy_attachments(storage, blockers=unrelated)
+    assert unrelated == ["reminders: OSError"]
+    assert _retained_in(metadata) == storage / "incoming_media"
+    assert _attachment_receipt(storage).exists()
+
+
+async def test_attachment_scan_retries_failed_record_removal(tmp_path: Path) -> None:
+    """A transient unlink failure leaves the rejected record pending until the next scan removes it."""
+    storage = tmp_path / "data"
+    metadata = _write(
+        storage / "attachments" / "rejected.json",
+        {"kind": "file", "local_path": str(tmp_path / "missing.txt")},
+    )
+    blockers: list[str] = []
+    with patch("pathlib.Path.unlink", side_effect=OSError(errno.EIO, "unlink failed")):
+        migrate_legacy_attachments(storage, blockers=blockers)
+    assert blockers == [f"attachments: could not remove {metadata}"]
+    assert metadata.exists()
+    assert not _attachment_receipt(storage).exists()
+
+    migrate_legacy_attachments(storage)
+    assert not metadata.exists()
+    assert _attachment_receipt(storage).is_file()
+
+
+@pytest.mark.parametrize(
+    ("target", "blocker"),
+    [("pathlib.Path.read_text", "skipped"), ("mindroom.attachments.legacy_attachments.os.scandir", "cannot scan")],
+)
+async def test_unreadable_attachment_metadata_is_scanned_again(tmp_path: Path, target: str, blocker: str) -> None:
+    """A record or directory that could not be read keeps the scan from being recorded as finished."""
+    storage = tmp_path / "data"
+    metadata = _legacy_attachment(tmp_path, storage, "first")
+    unreadable = metadata if blocker == "skipped" else metadata.parent
+    blockers: list[str] = []
+    with patch(target, side_effect=OSError(errno.EIO, "read failed")):
+        migrate_legacy_attachments(storage, blockers=blockers)
+    assert blockers == [f"attachments: {blocker} {unreadable}"]
+    assert not _attachment_receipt(storage).exists()
+
+    migrate_legacy_attachments(storage)
+    assert _retained_in(metadata) == storage / "incoming_media"
+    assert _attachment_receipt(storage).exists()
+
+
+async def test_attachment_scan_without_a_directory_or_a_writable_receipt(tmp_path: Path) -> None:
+    """Fresh or linked attachment storage gets no receipt, and failing to write one does not stop startup."""
+    storage = tmp_path / "data"
+    migrate_legacy_attachments(storage)
+    assert not storage.exists()
+
+    _legacy_attachment(tmp_path, tmp_path / "other", "linked")
+    storage.mkdir()
+    (storage / "attachments").symlink_to(tmp_path / "other" / "attachments")
+    migrate_legacy_attachments(storage)
+    assert not (storage / "tracking").exists()
+    (storage / "attachments").unlink()
+
+    metadata = _legacy_attachment(tmp_path, storage, "first")
+    blockers: list[str] = []
+    with (
+        patch("mindroom.attachments.legacy_attachments.write_file_within_root", side_effect=OSError(errno.ENOSPC, "")),
+        capture_logs() as logs,
+    ):
+        migrate_legacy_attachments(storage, blockers=blockers)
+    assert blockers == []
+    assert _retained_in(metadata) == storage / "incoming_media"
+    assert [entry["event"] for entry in logs if entry["log_level"] == "warning"] == [
+        "Could not record the attachment metadata scan",
+    ]
+
+
+async def test_startup_repairs_attachments_after_a_failed_move_and_return(tmp_path: Path) -> None:
+    """A failed scan at the new root cannot leave a receipt that skips repair on return to the old root."""
+    paths = _paths(tmp_path)
+    root = paths.storage_root
+    first = _legacy_attachment(tmp_path, root, "first")
+    second = _legacy_attachment(tmp_path, root, "second")
+    await prepare_runtime_storage(paths)
+    assert json.loads(_attachment_receipt(root).read_bytes())["incoming_media"] == str(root / "incoming_media")
+
+    moved = replace(paths, storage_root=tmp_path / "moved")
+    root.rename(moved.storage_root)
+    moved_second = moved.storage_root / second.relative_to(root)
+    replace_path = Path.replace
+
+    def fail_second_record(path: Path, target: Path) -> Path:
+        if target == moved_second:
+            raise OSError(errno.EIO, "replace failed")
+        return replace_path(path, target)
+
+    with patch.object(Path, "replace", fail_second_record):
+        assert await prepare_runtime_storage(moved) == ("attachments: could not save second",)
+    assert _retained_in(moved.storage_root / first.relative_to(root)) == moved.storage_root / "incoming_media"
+    assert _retained_in(moved_second) == root / "incoming_media"
+    assert not _attachment_receipt(moved.storage_root).exists()
+
+    moved.storage_root.rename(root)
+    assert not await prepare_runtime_storage(paths)
+    assert _retained_in(first) == root / "incoming_media"
+    assert load_attachment(root, "first") is not None
+
+
+async def test_attachment_scan_waits_until_the_stale_receipt_is_removed(tmp_path: Path) -> None:
+    """If invalidation fails, leave the old receipt and all records untouched until startup retries."""
+    root = tmp_path / "data"
+    metadata = _legacy_attachment(tmp_path, root, "first")
+    migrate_legacy_attachments(root)
+    moved = root.rename(tmp_path / "moved")
+    moved_metadata = moved / metadata.relative_to(root)
+    receipt = _attachment_receipt(moved)
+    blockers: list[str] = []
+
+    with patch("mindroom.attachments.legacy_attachments.os.unlink", side_effect=PermissionError(errno.EACCES, "")):
+        migrate_legacy_attachments(moved, blockers=blockers)
+    assert blockers == [f"attachments: could not clear stale receipt {receipt}"]
+    assert _retained_in(moved_metadata) == root / "incoming_media"
+    assert json.loads(receipt.read_bytes())["incoming_media"] == str(root / "incoming_media")
+
+    migrate_legacy_attachments(moved)
+    assert _retained_in(moved_metadata) == moved / "incoming_media"
+    assert json.loads(receipt.read_bytes())["incoming_media"] == str(moved / "incoming_media")
 
 
 async def test_startup_rewrites_retained_attachments_after_storage_is_moved(tmp_path: Path) -> None:

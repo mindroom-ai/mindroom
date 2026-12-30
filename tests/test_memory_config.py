@@ -28,13 +28,15 @@ from mem0.embeddings.openai import OpenAIEmbedding
 from mem0.llms.openai import OpenAILLM
 from mem0.utils.factory import LlmFactory
 from openai import APIConnectionError
+from openai.types import Embedding
 from pydantic import ValidationError
 
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config, config_validation_issues
 from mindroom.config.memory import MemoryConfig, _MemoryEmbedderConfig, _MemoryLLMConfig
 from mindroom.config.models import EmbedderConfig, ModelConfig, RouterConfig
-from mindroom.config.resolution import memory_search
+from mindroom.config.personal_agents import PersonalAgentRosterEntry, expand_personal_agents
+from mindroom.config.resolution import memory_plugin_selectors, memory_search
 from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.credentials.sync import _EMBEDDER_KEYLESS_PLACEHOLDER_API_KEY
@@ -91,6 +93,63 @@ def _runtime_paths(tmp_path: Path, process_env: dict[str, str] | None = None) ->
         storage_path=tmp_path / "mindroom_data",
         process_env=process_env,
     )
+
+
+@pytest.mark.parametrize("selector", ["plugin:notes-v2", "plugin:my_notes", "plugin:file"])
+def test_plugin_selectors_need_no_registration_for_pure_config(selector: str) -> None:
+    """Manifest names, including names shared with built-ins, are valid without loading plugins."""
+    assert MemoryConfig(backend=selector).backend == selector
+    assert AgentConfig(display_name="Writer", memory_backend=selector).memory_backend == selector
+
+
+@pytest.mark.parametrize(
+    "selector",
+    ["plugin:", "plugin:Bad", " plugin:x", "plugin: x", "plugin:x ", "plugin:x:y", "plugin:__headless__", "unknown"],
+)
+def test_plugin_selectors_reject_invalid_spelling(selector: str) -> None:
+    """Neither selector is trimmed, case folded or interpreted as an alias."""
+    with pytest.raises(ValidationError):
+        MemoryConfig.model_validate({"backend": selector})
+    with pytest.raises(ValidationError):
+        AgentConfig.model_validate({"display_name": "Writer", "memory_backend": selector})
+
+
+def test_personal_plugin_team_defers_missing_member_until_expansion() -> None:
+    """Expansion checks the actual user's choice, not the global or template default."""
+    entry = PersonalAgentRosterEntry(
+        template="pet",
+        user_id="@a:example.org",
+        username="a",
+        agent_name="pet_a",
+        matrix_username=None,
+        user_display_name="A",
+        source_room_id="!lobby:example.org",
+    )
+    overrides = {entry.user_id: {"memory_backend": "plugin:notes"}, "@b:example.org": {"memory_backend": None}}
+    data = {
+        "memory": {"backend": "plugin:global"},
+        "agents": {"writer": {"display_name": "Writer", "memory_backend": "plugin:notes"}},
+        "personal_agents": {
+            "pet": {"agent": {"display_name": "Pet", "memory_backend": "plugin:pet"}, "users": overrides},
+        },
+        "teams": {"research": {"display_name": "R", "role": "Help", "agents": ["writer", "pet_a"]}},
+    }
+    offline = Config.model_validate(data, context={"allow_unexpanded_personal_agents": True})
+    assert offline.team_has_unexpanded_members(offline.teams["research"])
+    expanded = Config.model_validate(expand_personal_agents(data, [entry]).data)
+    assert memory_plugin_selectors(expanded) == {
+        "memory.backend": "global",
+        "agents.writer.memory_backend": "notes",
+        "agents.pet_a.memory_backend": "notes",
+        "personal_agents.pet.agent.memory_backend": "pet",
+        "personal_agents.pet.users[@a:example.org].memory_backend": "notes",
+    }
+    overrides[entry.user_id]["memory_backend"] = "file"
+    with pytest.raises(ValidationError, match=r"research.*writer=plugin:notes.*pet_a=file"):
+        Config.model_validate(expand_personal_agents(data, [entry]).data)
+    overrides[entry.user_id]["memory_backend"] = "plugin:Bad"
+    with pytest.raises(ValidationError, match=r"personal_agents.pet.users.*memory_backend"):
+        Config.model_validate(data, context={"allow_unexpanded_personal_agents": True})
 
 
 class TestMemoryConfig:
@@ -284,7 +343,7 @@ class TestMemoryConfig:
         ("provider", "authored_config", "expected_reasoning_model"),
         [
             ("openrouter", {"model": "openai/gpt-6-luna"}, True),
-            ("openrouter", {"model": "anthropic/claude-sonnet-5.5"}, None),
+            ("openrouter", {"model": "anthropic/claude-sonnet-5.6"}, None),
             ("openai", {"model": _OPENAI_GPT_LUNA, "is_reasoning_model": False}, False),
         ],
         ids=["openrouter-gpt-6", "openrouter-claude", "authored-false"],
@@ -325,19 +384,19 @@ class TestMemoryConfig:
     @pytest.mark.parametrize(
         "authored_config",
         [
-            {"model": "claude-sonnet-5-5"},
-            {"model": "claude-opus-5-5", "temperature": 0.3},
+            {"model": "claude-sonnet-5-6"},
+            {"model": "claude-opus-5-6", "temperature": 0.3},
             {"model": "claude-fable-5-1", "top_p": 0.8},
-            {"model": "claude-sonnet-5-5", "temperature": 0.3, "top_p": 0.8, "top_k": 5},
+            {"model": "claude-sonnet-5-6", "temperature": 0.3, "top_p": 0.8, "top_k": 5},
             {"model": "claude-sonnet-4-5"},
             {"model": "claude-sonnet-4-5", "temperature": None, "top_p": 0.8},
             {},
         ],
         ids=[
-            "sonnet-5.5-default",
-            "opus-5.5-temperature",
+            "sonnet-5.6-default",
+            "opus-5.6-temperature",
             "fable-5.1-top-p",
-            "sonnet-5.5-all-three",
+            "sonnet-5.6-all-three",
             "sonnet-4.5-default",
             "sonnet-4.5-top-p",
             "mem0-default-model",
@@ -412,7 +471,7 @@ class TestMemoryConfig:
 
     def test_mem0_openai_memory_llm_keeps_its_authored_sampling_for_claude_models(self, tmp_path: Path) -> None:
         """Only Mem0's Anthropic LLM omits a sampling value set to None; its OpenAI LLM would send it as null."""
-        authored_config = {"model": "anthropic/claude-sonnet-5.5", "temperature": 0.3}
+        authored_config = {"model": "anthropic/claude-sonnet-5.6", "temperature": 0.3}
         config = Config(
             memory={"llm": {"provider": "openrouter", "config": authored_config}},
             router=RouterConfig(model="default"),
@@ -1593,8 +1652,10 @@ class TestMemoryConfig:
         """Mem0 names the purpose of each embedding, so stored memories get the document prefix."""
         client = MagicMock()
         client.embeddings.create.side_effect = lambda **kwargs: SimpleNamespace(
-            data=[SimpleNamespace(embedding=[1.0])]
-            * (len(kwargs["input"]) if isinstance(kwargs["input"], list) else 1),
+            data=[
+                Embedding(index=i, embedding=[1.0], object="embedding")
+                for i in range(len(kwargs["input"]) if isinstance(kwargs["input"], list) else 1)
+            ],
             usage=None,
         )
         adapter = _Mem0StrictOpenAIEmbedder(

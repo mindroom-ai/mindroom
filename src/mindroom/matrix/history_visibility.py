@@ -12,16 +12,19 @@ from weakref import WeakKeyDictionary
 import nio
 
 from mindroom.matrix.identity import try_parse_historical_matrix_user_id
+from mindroom.matrix_filtered_state import AUTHORIZATION_STATE_TYPES, read_filtered_room_state
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable
 
 __all__ = [
+    "AUTHORIZATION_STATE_TYPES",
     "RoomHistory",
     "RoomHistoryState",
     "filter_event_ids",
     "is_valid_history_state",
     "is_valid_history_timestamp",
+    "read_authorization_room_state",
     "read_event_timestamp",
     "read_event_timestamp_result",
     "read_room_history",
@@ -172,6 +175,7 @@ class RoomHistory:
     """The room's ``m.room.history_visibility``, ``shared`` when it has none."""
     _joined_at: int
     _invited_at: int
+    _policy_timestamp_ms: int | None = None
 
     def since(self, recorded_under: str | None = None) -> int | None:
         """Return where the member's view begins, in milliseconds since the epoch, or None for the whole history.
@@ -186,6 +190,12 @@ class RoomHistory:
         if strictness <= _STRICTNESS["shared"]:
             return None
         return self._invited_at if strictness == _STRICTNESS["invited"] else self._joined_at
+
+    def allows_timestamp(self, timestamp_ms: int) -> bool:
+        """Conservatively apply joined-only history at or before the current policy event."""
+        policy = self._policy_timestamp_ms
+        floor = self.since("joined" if policy is not None and timestamp_ms <= policy else None)
+        return floor is None or timestamp_ms >= floor
 
 
 def _strictness(visibility: str) -> int:
@@ -248,13 +258,31 @@ class RoomHistoryState:
         visibility = "shared" if visibility_event is None else visibility_event["content"].get("history_visibility")
         return cls(visibility if isinstance(visibility, str) else "joined", visibility_event, joined, create_event)
 
-    async def history_for(self, client: nio.AsyncClient, room_id: str, user_id: str) -> RoomHistory | None:
+    async def history_for(
+        self,
+        client: nio.AsyncClient,
+        room_id: str,
+        user_id: str,
+    ) -> RoomHistory | None:
         """Read where the member's current view starts; None unless they are joined."""
         member = self.joined_members.get(user_id)
         if member is None:
             return None
         joined_at, invited_at = await _membership_start(client, room_id, member)
-        return RoomHistory(self.visibility, joined_at, invited_at)
+        policy_timestamp = None if self.visibility_event is None else self.visibility_event["origin_server_ts"]
+        return RoomHistory(self.visibility, joined_at, invited_at, policy_timestamp)
+
+
+async def read_authorization_room_state(
+    client: nio.AsyncClient,
+    room_id: str,
+) -> nio.RoomGetStateResponse | nio.RoomGetStateError:
+    """Fetch authorization state using the client's strict reader, when implemented."""
+    # Instance attribute lookup can manufacture this method on unspecced mocks.
+    reader = getattr(type(client), "room_get_authorization_state", None)
+    if callable(reader):
+        return await reader(client, room_id)
+    return await read_filtered_room_state(client, room_id, AUTHORIZATION_STATE_TYPES)
 
 
 async def read_room_history(client: nio.AsyncClient, room_id: str, user_id: str) -> RoomHistory | None:
@@ -264,7 +292,7 @@ async def read_room_history(client: nio.AsyncClient, room_id: str, user_id: str)
     raises when the homeserver answers either read with an error, except for an earlier event it hides from the bot,
     where the walk stops.
     """
-    response = await client.room_get_state(room_id)
+    response = await read_authorization_room_state(client, room_id)
     if not isinstance(response, nio.RoomGetStateResponse):
         msg = f"Room state read failed: {response}"
         raise RuntimeError(msg)  # noqa: TRY004
@@ -282,7 +310,7 @@ def _member_timestamp(event: Mapping[str, Any]) -> int:
 async def _membership_start(client: nio.AsyncClient, room_id: str, member: Mapping[str, Any]) -> tuple[int, int]:
     """Return when the member's current join began, and the invite it came from, else that join.
 
-    Profile changes are joins that replace a join, so the walk passes over them, and on over the invites before it.
+    Walk back through profile changes and invites, stopping at an unavailable predecessor for a conservative cutoff.
     """
     # The homeserver that sends an event sets its time, so only times the member's own homeserver set count.
     home = member["state_key"].partition(":")[2]

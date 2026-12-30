@@ -2,21 +2,21 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 
 from mindroom.providers.model_families import parse_claude_model, parse_openai_gpt_version
-
-if TYPE_CHECKING:
-    from collections.abc import Mapping
 
 __all__ = (
     "ANTHROPIC_BASE_URL_DEFAULT",
     "ANTHROPIC_OPENROUTER_BASE_URL",
+    "ANTHROPIC_SYSTEM_UPDATE_MODELS",
     "AZURE_OPENAI_API_VERSION_DEFAULT",
     "CARTESIA_TTS",
     "CEREBRAS_HOST_DEFAULT",
+    "CODEX_BASE_URL",
     "CODEX_GPT_ALIAS",
     "CODEX_GPT_ENDPOINT",
     "CONFIG_INIT_ADDITIONAL_MODELS",
@@ -26,6 +26,7 @@ __all__ = (
     "DEEPSEEK_BASE_URL_DEFAULT",
     "ELEVENLABS_TTS",
     "FAL_VIDEO",
+    "GEMINI_DECISIONS_MODEL",
     "GOOGLE_IMAGE",
     "GOOGLE_VEO",
     "GROQ_HOST_DEFAULT",
@@ -46,10 +47,12 @@ __all__ = (
     "OPENAI_EMBEDDING_DIMENSIONS",
     "OPENAI_EMBEDDING_SMALL",
     "OPENAI_IMAGE",
+    "OPENAI_LIVE_NATIVE_VIDEO",
     "OPENAI_TRANSCRIPTION",
     "OPENAI_TTS",
     "OPENROUTER_BASE_URL_DEFAULT",
     "OPENROUTER_SYSTEM_UPDATE_MODELS",
+    "OPENROUTER_TTS_PRESET",
     "REPLICATE_VIDEO",
     "SENTENCE_TRANSFORMERS_DEFAULT",
     "ZAI_BASE_URL_DEFAULT",
@@ -57,7 +60,11 @@ __all__ = (
     "claude_rejects_sampling_controls",
     "llama_cpp_server_command",
     "openai_rejects_sampling_controls",
+    "uses_official_codex_endpoint",
 )
+
+
+CODEX_BASE_URL = "https://chatgpt.com/backend-api/codex"
 
 
 @dataclass(frozen=True)
@@ -86,13 +93,15 @@ class ModelPreset:
 
 
 _ANTHROPIC_FABLE = "claude-fable-5-2"
-_ANTHROPIC_OPUS = "claude-opus-5-5"
-_ANTHROPIC_SONNET = "claude-sonnet-5-5"
+_ANTHROPIC_OPUS = "claude-opus-5-6"
+_ANTHROPIC_SONNET = "claude-sonnet-5-6"
+# Sonnet 5.6 can miscalculate when an update follows a calculation-only question.
+ANTHROPIC_SYSTEM_UPDATE_MODELS = frozenset({"claude-opus-5-5", "claude-opus-5-6"})
 _ANTHROPIC_HAIKU = "claude-haiku-5-5"
 # The context window Claude Code gives a model id without its ``[1m]`` suffix.
 _CLAUDE_CODE_CONTEXT_WINDOW = 200_000
-# Claude in Amazon Bedrock (the bedrock-mantle endpoint `bedrock_claude` calls) does not serve Fable 5.2, which
-# Bedrock offers on its bedrock-runtime endpoint only, so this route keeps Fable 5.1.
+# Bedrock serves Fable 5.2, Opus 5.6, and Sonnet 5.6 only on bedrock-runtime, not the bedrock-mantle
+# endpoint `bedrock_claude` calls.
 _AWS_BEDROCK_CLAUDE_FABLE = "anthropic.claude-fable-5-1"
 _AWS_BEDROCK_CLAUDE_OPUS = "anthropic.claude-opus-5-5"
 _AWS_BEDROCK_CLAUDE_SONNET = "anthropic.claude-sonnet-5-5"
@@ -103,16 +112,17 @@ CODEX_GPT_ENDPOINT = "gpt-5.6-sol"
 # Just under the Codex catalog's 95% effective budget (258,400) of its 272k context window.
 _CODEX_CONTEXT_WINDOW = 258_000
 _KIMI = "k3.1-pro"
-_OPENAI_GPT = "gpt-6.2-astra"
+_OPENAI_GPT = "gpt-6.3-astra"
 _OPENAI_GPT_SOL = "gpt-6.2-sol"
 _OPENAI_GPT_LUNA = "gpt-6-luna"
 # The Decisions API serves only this model, so it does not follow the Luna default.
 OPENAI_DECISIONS_MODEL = "gpt-6-luna"
+GEMINI_DECISIONS_MODEL = "gemini-decision-2"
 OPENAI_AVATAR_PROMPT = _OPENAI_GPT
 _AZURE_OPENAI_DEFAULT_DEPLOYMENT = "your-azure-openai-deployment"
 
-_GOOGLE_GEMINI_HYDROGEN = "gemini-4-hydrogen"
-GOOGLE_IMAGE = "gemini-nano-banana-2.1"
+_GOOGLE_GEMINI_HELIUM = "gemini-helium"
+GOOGLE_IMAGE = "gemini-nano-banana-3"
 GOOGLE_VEO = "veo-3.1-generate-001"
 
 
@@ -134,14 +144,14 @@ def openai_rejects_sampling_controls(model_id: str) -> bool:
 
 
 _OPENROUTER_CLAUDE_FABLE = "anthropic/claude-fable-5.2"
-_OPENROUTER_CLAUDE_OPUS = "anthropic/claude-opus-5.5"
-_OPENROUTER_CLAUDE_SONNET = "anthropic/claude-sonnet-5.5"
+_OPENROUTER_CLAUDE_OPUS = "anthropic/claude-opus-5.6"
+_OPENROUTER_CLAUDE_SONNET = "anthropic/claude-sonnet-5.6"
 # OpenRouter models proven to take a system message inside the conversation, keep it in place, and follow it over the
 # earlier system prompt (``providers/pipeline/prompt_hold.py``); a model joins once the same probes pass for it, so
 # the ids are literal, unmoved by the preferred defaults.
-OPENROUTER_SYSTEM_UPDATE_MODELS = frozenset({"anthropic/claude-opus-5.5"})
+OPENROUTER_SYSTEM_UPDATE_MODELS = frozenset({"anthropic/claude-opus-5.5", "anthropic/claude-opus-5.6"})
 _OPENROUTER_CLAUDE_HAIKU = "anthropic/claude-haiku-5.5"
-_OPENROUTER_GEMINI_HYDROGEN = f"google/{_GOOGLE_GEMINI_HYDROGEN}"
+_OPENROUTER_GEMINI_HELIUM = f"google/{_GOOGLE_GEMINI_HELIUM}"
 _OPENROUTER_OPENAI_GPT = f"openai/{_OPENAI_GPT}"
 _OPENROUTER_OPENAI_SOL = f"openai/{_OPENAI_GPT_SOL}"
 _OPENROUTER_OPENAI_LUNA = f"openai/{_OPENAI_GPT_LUNA}"
@@ -149,7 +159,7 @@ _OPENROUTER_OPENAI_LUNA = f"openai/{_OPENAI_GPT_LUNA}"
 # platform-provisioned hosted keys) have no endpoints for free models.
 _OPENROUTER_NEMOTRON = "nvidia/nemotron-3.5-super-vl"
 _OPENROUTER_DEEPSEEK = "deepseek/deepseek-v4.1-flash-1017"
-_OPENROUTER_GLM = "z-ai/glm-5.3"
+_OPENROUTER_GLM = "z-ai/glm-5.4"
 _OPENROUTER_KIMI = "moonshotai/kimi-k3.1-pro"
 _OPENROUTER_TENCENT_HY4 = "tencent/hy4"
 
@@ -190,6 +200,9 @@ SENTENCE_TRANSFORMERS_DEFAULT = "sentence-transformers/all-MiniLM-L6-v2"
 OPENAI_TRANSCRIPTION = "gpt-transcribe"
 _OPENROUTER_OPENAI_TRANSCRIPTION = f"openai/{OPENAI_TRANSCRIPTION}"
 OPENAI_TTS = "gpt-realtime-2.1-mini"
+# Model and compatible voice for the OpenRouter starter.
+OPENROUTER_TTS_PRESET = ("hexgrad/kokoro-82m", "af_heart")
+OPENAI_LIVE_NATIVE_VIDEO = "gpt-live-1.2"
 OPENAI_IMAGE = "gpt-image-2.6-sunburst"
 OPENAI_AVATAR_IMAGE = OPENAI_IMAGE
 
@@ -210,7 +223,7 @@ CONFIG_INIT_MODEL_PRESETS: Mapping[str, ModelPreset] = MappingProxyType(
             "claude_code",
             _ANTHROPIC_SONNET,
             _CLAUDE_CODE_CONTEXT_WINDOW,
-            display_name="Claude Sonnet 5.5",
+            display_name="Claude Sonnet 5.6",
         ),
         "codex": ModelPreset("codex", _CODEX_GPT, _CODEX_CONTEXT_WINDOW, reasoning_effort="medium", display_name="Sol"),
         "github_copilot": ModelPreset("github_copilot", "auto", display_name="GitHub Copilot Auto"),
@@ -246,7 +259,7 @@ CONFIG_INIT_MODEL_ALTERNATIVES: Mapping[str, tuple[tuple[str, ModelPreset], ...]
             ("fable", ModelPreset("openrouter", _OPENROUTER_CLAUDE_FABLE, 1_000_000)),
             ("opus", ModelPreset("openrouter", _OPENROUTER_CLAUDE_OPUS, 1_000_000)),
             ("haiku", ModelPreset("openrouter", _OPENROUTER_CLAUDE_HAIKU, 1_000_000)),
-            ("gemini_hydrogen", ModelPreset("openrouter", _OPENROUTER_GEMINI_HYDROGEN, 1_048_576)),
+            ("gemini_helium", ModelPreset("openrouter", _OPENROUTER_GEMINI_HELIUM, 1_048_576)),
             ("deepseek", ModelPreset("openrouter", _OPENROUTER_DEEPSEEK, 1_048_576)),
             ("glm", ModelPreset("openrouter", _OPENROUTER_GLM, 1_048_576)),
             ("kimi", ModelPreset("openrouter", _OPENROUTER_KIMI, 1_048_576)),
@@ -271,7 +284,7 @@ CONFIG_INIT_ADDITIONAL_MODELS: Mapping[str, tuple[tuple[str, ModelPreset], ...]]
                     "claude_code",
                     _ANTHROPIC_OPUS,
                     _CLAUDE_CODE_CONTEXT_WINDOW,
-                    display_name="Claude Opus 5.5",
+                    display_name="Claude Opus 5.6",
                 ),
             ),
             (
@@ -330,7 +343,7 @@ _SAAS_MODEL_PRESETS: Mapping[str, ModelPreset] = MappingProxyType(
         "opus": ModelPreset("openrouter", _OPENROUTER_CLAUDE_OPUS, 1_000_000),
         "sonnet": ModelPreset("openrouter", _OPENROUTER_CLAUDE_SONNET, 1_000_000),
         "haiku": ModelPreset("openrouter", _OPENROUTER_CLAUDE_HAIKU, 1_000_000),
-        "gemini_hydrogen": ModelPreset("openrouter", _OPENROUTER_GEMINI_HYDROGEN, 1_048_576),
+        "gemini_helium": ModelPreset("openrouter", _OPENROUTER_GEMINI_HELIUM, 1_048_576),
         "deepseek": ModelPreset("openrouter", _OPENROUTER_DEEPSEEK, 1_048_576),
         "glm": ModelPreset("openrouter", _OPENROUTER_GLM, 1_048_576),
         "kimi": ModelPreset("openrouter", _OPENROUTER_KIMI, 1_048_576),
@@ -350,3 +363,10 @@ OPENAI_EMBEDDING_DIMENSIONS: Mapping[str, int] = MappingProxyType(
 def llama_cpp_server_command(model_id: str) -> str:
     """Return the llama.cpp OpenAI-compatible server command for a Hugging Face GGUF ref."""
     return f"llama-server -hf {model_id} --host 127.0.0.1 --port 8080"
+
+
+def uses_official_codex_endpoint(extra: Mapping[str, object]) -> bool:
+    """Check the effective endpoint before letting MindRoom-managed OAuth credentials reach it."""
+    params = extra.get("client_params")
+    endpoint = (params.get("base_url") if isinstance(params, Mapping) else None) or extra.get("base_url")
+    return not endpoint or (isinstance(endpoint, str) and endpoint.rstrip("/") == CODEX_BASE_URL)

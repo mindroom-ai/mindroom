@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 from dataclasses import replace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -73,9 +74,13 @@ def _bind_runtime_paths(config: Config, storage_path: Path) -> Config:
 
 def _assert_unretained_result_with_receipt(result: object, expected_content: str) -> None:
     # These mock child responses return text without a terminal run record.
-    text = direct_failure_text(result)
-    assert text.startswith(f"{expected_content}\n\nDelegation ")
-    assert " record: " in text
+    delivery = json.loads(direct_failure_text(result))
+    reason = "Delegated run ended without a retained terminal outcome."
+    partial = f"\n\nPartial text (not a final answer):\n{expected_content}" if expected_content else ""
+    assert delivery["result"] == f"{reason}{partial}"
+    assert delivery["runtime"]["status"] == "failed"
+    assert delivery["receipt"].startswith("Delegation ")
+    assert " record: " in delivery["receipt"]
 
 
 class TestDelegateTools:
@@ -139,7 +144,7 @@ class TestDelegateTools:
         else:
             with (
                 tool_runtime_context(_delegate_runtime_context(config, runtime_paths)),
-                pytest.raises(RuntimeError, match="Direct delegation requires a direct child response runner"),
+                pytest.raises(RuntimeError, match="Direct delegation requires a child response runner"),
             ):
                 await tools.run_subagent(agent_name="code", task="Do work")
 
@@ -199,9 +204,10 @@ class TestDelegateTools:
         """Continuation has two required string arguments, without a conditional target."""
         function = toolkit_offers(tools, "continue_subagent")
         assert function.parameters["required"] == ["subagent_id", "message"]
-        assert set(function.parameters["properties"]) == {"subagent_id", "message"}
+        assert set(function.parameters["properties"]) == {"subagent_id", "message", "model", "max_cost_usd"}
         assert function.parameters["properties"]["subagent_id"]["type"] == "string"
         assert function.parameters["properties"]["message"]["type"] == "string"
+        assert "as in run_subagent" in function.parameters["properties"]["model"]["description"]
 
     def test_instructions_contain_agent_descriptions(self, tools: DelegateTools) -> None:
         """Test that toolkit instructions describe available delegation targets."""
@@ -216,10 +222,9 @@ class TestDelegateTools:
         """Test that the model-visible function description includes delegation targets."""
         function = toolkit_offers(tools, "run_subagent")
         assert function.description is not None
-        assert "Fresh child; allowed: code, research." in function.description
+        assert "New child; allowed: code, research." in function.description
         assert "tools/workspace/memory, not this conversation" in function.description
         assert "Waits inline; no new Matrix thread." in function.description
-        assert "model/mode/prompt persist" in function.description
         assert "omit/null for yourself if allowed" in function.parameters["properties"]["agent_name"]["description"]
 
     @pytest.mark.asyncio
@@ -414,15 +419,15 @@ class TestDelegateTools:
         mock_ai_response.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_delegation_with_no_content(self, tools: DelegateTools) -> None:
-        """Test that delegation with None content returns a fallback message."""
+    async def test_unretained_delegation_with_no_content_does_not_report_a_partial(self, tools: DelegateTools) -> None:
+        """Return a failed envelope with just the cause when neither a terminal record nor partial text was retained."""
         with patch(
             "mindroom.ai.ai_response",
             new_callable=AsyncMock,
             return_value=TurnResult(""),
         ):
             result = await tools.run_subagent(agent_name="code", task="Do something")
-            assert "returned no content" in direct_failure_text(result)
+            _assert_unretained_result_with_receipt(result, "")
 
     @pytest.mark.asyncio
     async def test_delegation_error_handling(self, tools: DelegateTools) -> None:

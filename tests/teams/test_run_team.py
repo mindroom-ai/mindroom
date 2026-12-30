@@ -34,12 +34,13 @@ from mindroom.shell.background_scope import current_shell_background_scope
 from mindroom.teams import envelope as team_envelope
 from mindroom.teams.delegate_tools import _MEMBER_PAUSED_RESULT, _NO_MEMBER_RESPONSE
 from mindroom.teams.prompt import TEAM_MEMBER_NOT_FOUND_TEMPLATE, render_members_roster
-from mindroom.teams.runtime import MemberEvent, leader_tool_specs, team_usage
+from mindroom.teams.runtime import MemberEvent, leader_tool_specs
 from mindroom.teams.spec import MemberBuild, TeamMember, TeamMode
 from mindroom.tool_system.context_scope import current_tool_call
 from mindroom.tool_system.runtime_context import current_execution_identity
 from mindroom.tool_system.worker_routing import build_tool_execution_identity
-from tests.agent_loop.helpers import add, echo, external, gated, toolkit
+from mindroom.usage.turn import attempt_metrics
+from tests.agent_loop.helpers import add, echo, gated, toolkit
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.providers.gemini_ollama_support import build_adapter, ollama_ndjson
 from tests.providers.golden_support import Wire, hide_provider_environment, streamed_reply
@@ -143,6 +144,8 @@ async def test_a_coordinate_run_with_a_member_tool_call_stores_the_team_and_memb
         async for event in stream:
             if isinstance(event, ToolCompleted):
                 stored_when_the_delegation_completed.append(store.statuses)
+            if isinstance(event, MemberEvent) and isinstance(event.event, RunFinished):
+                assert store.statuses == [("writer", "COMPLETED")]
             yield event
 
     events, record = await collect(
@@ -210,7 +213,13 @@ async def test_a_coordinate_run_with_a_member_tool_call_stores_the_team_and_memb
     ]
     # Member events are tagged with the member and its run; the leader's own tool events are not wrapped.
     writer_events = _member_events(events, "writer")
-    assert [type(event).__name__ for event in writer_events] == ["ToolStarted", "ToolCompleted", "TextDelta"]
+    assert [type(event).__name__ for event in writer_events] == [
+        "ToolStarted",
+        "ToolCompleted",
+        "TextDelta",
+        "RunFinished",
+    ]
+    assert writer_events[-1].record is member
     assert all(event.run_id == member.run_id for event in events if isinstance(event, MemberEvent))
     completed = next(event for event in writer_events if isinstance(event, ToolCompleted))
     assert completed.call.tool_name == "add"
@@ -330,7 +339,14 @@ async def test_a_member_approval_pauses_the_team_with_the_member_run_embedded() 
     )
 
     [member] = store.members
-    waiting = execution(multiplication, requires_confirmation=True, approval_type="mindroom_policy")
+    [pause_id] = [tool.pause_id for tool in member.tools or ()]
+    assert pause_id
+    waiting = execution(
+        multiplication,
+        requires_confirmation=True,
+        approval_type="mindroom_policy",
+        pause_id=pause_id,
+    )
     paused_member = RunRecord(
         run_id=member.run_id,
         agent_id="checker",
@@ -474,7 +490,7 @@ async def test_a_collaborate_run_stores_labeled_member_results_in_member_order()
     assert sorted(store.statuses[:2]) == [("checker", "COMPLETED"), ("writer", "COMPLETED")]
     assert store.statuses[2:] == [("panel", "COMPLETED")]
     # The turn's usage is the leader's plus each member's, counted once, within the leader's duration.
-    total = team_usage(record)
+    total = attempt_metrics(record)
     assert total is not None
     assert (total.tokens.input_tokens, total.tokens.output_tokens, total.tokens.total_tokens) == (911, 23, 934)
     assert total.duration == record.metrics.duration  # type: ignore[union-attr]
@@ -596,47 +612,6 @@ async def test_a_leader_level_confirmation_pauses_the_team_without_member_fields
     assert requirement.tool_execution.tool_call_id == "call-echo"
     assert record.content is None
     assert (record.member_responses, store.members) == ([], [])
-
-
-async def test_a_member_s_external_call_pauses_the_team_with_the_member_s_raw_call_id() -> None:
-    def run_subagent(agent_name: str, task: str) -> str:
-        """Delegate a task to another agent.
-
-        Args:
-            agent_name: The agent to run.
-            task: What it should do.
-
-        """
-        msg = f"{agent_name} runs outside the loop: {task}"
-        raise AssertionError(msg)
-
-    leader = scripted("leader-model", _delegate("call-team-sub", "checker", "Ask the helper", metrics=usage(10, 2)))
-    checker = scripted(
-        "checker-model",
-        calls(tool_call("run_subagent", "call-sub", agent_name="helper", task="Multiply"), metrics=usage(5, 1)),
-    )
-    team = squad(leader, scripted("writer-model"), checker, checker_toolkits=(external(run_subagent),))
-    store = Store()
-
-    _, record = await collect(
-        start_team(
-            team,
-            prompt("hi"),
-            ctx=run_context("r", SQUAD),
-            persist=store,
-        ),
-    )
-
-    assert record.status is RunStatus.paused
-    [member] = store.members
-    [requirement] = record.requirements
-    assert requirement.tool_execution.external_execution_required is True
-    # Delegation composes its gate key and its projected approval id from these two ids; the runtime keeps them raw.
-    assert f"{requirement.member_agent_id}:{requirement.tool_execution.tool_call_id}" == "checker:call-sub"
-    assert requirement.member_run_id == member.run_id
-    assert record.tools is not None
-    assert record.tools[0].result == _MEMBER_PAUSED_RESULT.format(name="Checker")
-    assert record.content is None
 
 
 async def test_cancelling_the_team_stores_the_member_s_cancelled_row_before_the_team_s() -> None:

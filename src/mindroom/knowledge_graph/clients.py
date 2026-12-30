@@ -8,26 +8,37 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import suppress
+from contextvars import ContextVar
 from functools import partial
+from pathlib import Path
+from string import punctuation
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Self, cast, override
+from unicodedata import category
 from uuid import uuid4
 
 from graphiti_core import Graphiti
 from graphiti_core.cross_encoder.client import CrossEncoderClient
 from graphiti_core.driver.driver import GraphProvider
-from graphiti_core.driver.record_parsers import entity_edge_from_record
+from graphiti_core.driver.record_parsers import entity_edge_from_record, entity_node_from_record
 from graphiti_core.driver.relate import RelateStore, RelateTransaction
 from graphiti_core.driver.relate._session._errors import TransactionOutcomeIndeterminateError
 from graphiti_core.driver.relate._session._store import StoreState
-from graphiti_core.driver.relate.operations.search_ops import RelateSearchOperations
+from graphiti_core.driver.relate.operations.search_ops import MAX_QUERY_LENGTH, RelateSearchOperations
 from graphiti_core.driver.relate_driver import RelateDriver
 from graphiti_core.embedder.client import EmbedderClient
-from graphiti_core.graph_queries import get_relationships_query
+from graphiti_core.graph_queries import get_nodes_query, get_relationships_query
 from graphiti_core.llm_client.client import LLMClient
 from graphiti_core.llm_client.config import DEFAULT_MAX_TOKENS, ModelSize
 from graphiti_core.models.edges.edge_db_queries import get_entity_edge_return_query
-from graphiti_core.search.search_filters import edge_search_filter_query_constructor
+from graphiti_core.models.nodes.node_db_queries import get_entity_node_return_query
+from graphiti_core.search.search_filters import (
+    edge_search_filter_query_constructor,
+    node_search_filter_query_constructor,
+)
 from pydantic import BaseModel
+from relate.exceptions import ProgrammingError
 
 from mindroom.agent_loop.helper import complete_prompt
 from mindroom.embeddings.errors import EmbedderRequestError, embedder_batch_cardinality_mismatch
@@ -35,8 +46,10 @@ from mindroom.helper_usage import HelperUsageOwner, record_helper_usage
 from mindroom.knowledge_graph.async_support import UnusableExtractionError, run_on_loop
 from mindroom.knowledge_graph.usage import current_usage_target
 from mindroom.llm.provider import RequestOverrides
+from mindroom.logging_config import get_logger
 from mindroom.providers import registry as provider_registry
 from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.timing import elapsed_ms_between
 from mindroom.tool_system.runtime_context import live_config_context
 
 if TYPE_CHECKING:
@@ -58,6 +71,8 @@ if TYPE_CHECKING:
     from mindroom.embeddings.base import Embedder
 
 __all__ = ["MindRoomEmbedder", "MindRoomGraphiti", "MindRoomLLMClient", "MindRoomRelateDriver", "UnusedCrossEncoder"]
+
+logger = get_logger(__name__)
 
 # Requests in flight at once for an embedder that embeds one text per request.
 _EMBED_CONCURRENCY = 8
@@ -162,7 +177,7 @@ class MindRoomLLMClient(LLMClient):
                 raise ValueError(msg)
             target = current_usage_target()
             identity = target.execution_identity if target is not None else None
-            provider = provider_registry.build_model_provider(
+            provider = await provider_registry.abuild_model_provider(
                 config,
                 self._runtime_paths,
                 model_name,
@@ -303,7 +318,15 @@ class _GuardedRelateTransaction(RelateTransaction):
             raise
 
 
+# RelateStore.open constructs the store with cls() before submitting _open_native to its worker.
+_RELATE_OPEN_THRESHOLD: ContextVar[float | None] = ContextVar("relate_open_threshold", default=None)
+
+
 class _GuardedRelateStore(RelateStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self._slow_operation_threshold_seconds = _RELATE_OPEN_THRESHOLD.get()
+
     def transaction(self) -> AbstractAsyncContextManager[RelateTransaction]:
         """Use the guarded transaction for writes, including Graphiti's bulk episode save."""
         if self.read_only:
@@ -315,13 +338,76 @@ class _GuardedRelateStore(RelateStore):
         self._check_open()
         return super()._execute_native(cypher, parameters, commit)
 
+    def _time_native[**P, T](self, operation: str, call: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> T:
+        threshold = self._slow_operation_threshold_seconds
+        if threshold is None:
+            return call(*args, **kwargs)
+        start = monotonic()
+        error_type: str | None = None
+        try:
+            return call(*args, **kwargs)
+        except BaseException as exc:
+            error_type = type(exc).__name__
+            raise
+        finally:
+            end = monotonic()
+            if end - start >= threshold:
+                with suppress(Exception):  # Telemetry must not change the native outcome.
+                    logger.warning(
+                        "Slow RelateDB operation",
+                        operation=operation,
+                        store=Path(self._database).name,
+                        elapsed_ms=elapsed_ms_between(start, end),
+                        outcome="ok" if error_type is None else "error",
+                        **({"error_type": error_type} if error_type is not None else {}),
+                    )
+
+    @override
+    def _open_native(self) -> None:
+        self._time_native("open", super()._open_native)
+
+    @override
+    def _execute_statement_native(self, cypher: str, parameters: Mapping[str, Any] | None) -> QueryResult:
+        return self._time_native("execute", super()._execute_statement_native, cypher, parameters)
+
+    @override
+    def _commit_native(self) -> str | None:
+        return self._time_native("commit", super()._commit_native)
+
+    @override
+    def _rollback_native(self) -> None:
+        self._time_native("rollback", super()._rollback_native)
+
+    @override
+    def _close_native(self) -> None:
+        self._time_native("close", super()._close_native)
+
 
 class _ScopedRelateSearchOperations(RelateSearchOperations):
     """Run BM25 in a physically scoped store without re-matching fact edges."""
 
-    # Graphiti 0.32.1 escapes individual uppercase letters (e.g. OpenAI becomes \Open\AI),
-    # splitting words in RelateDB 1.0.1. Lowercase only BM25 input, not embedding input.
-    # Also skip the group clause, which can hide matches even though the store already isolates the scope.
+    # Graphiti 0.32.1 emits Lucene syntax that RelateDB 1.5.0 rejects or interprets as phrases.
+    # See the pin's TODO in pyproject.toml for when to remove this adaptation.
+    @staticmethod
+    async def _bm25_records(executor: QueryExecutor, cypher: str, query: str, **params: object) -> list[dict[str, Any]]:
+        if len(query.split()) >= MAX_QUERY_LENGTH or not any(char.isalnum() for char in query):
+            return []
+        terms = "".join(
+            " " if char != "_" and (char in punctuation or category(char).startswith("P")) else char for char in query
+        ).split()
+        fulltext = " ".join(term.lower() if term in {"AND", "OR", "NOT"} else term for term in terms)
+        try:
+            records, _, _ = await executor.execute_query(cypher, query=fulltext, **params)
+        except ProgrammingError as exc:
+            # In particular, unspaced CJK text can fit the word cap and still overflow the native clause limit.
+            message = str(exc)
+            if message.startswith("syntax error: Invalid fulltext query") and message.endswith(
+                ": more than 1024 clauses",
+            ):
+                return []  # Let hybrid search keep the vector hits.
+            raise
+        return records
+
     @override
     async def node_fulltext_search(
         self,
@@ -331,8 +417,17 @@ class _ScopedRelateSearchOperations(RelateSearchOperations):
         group_ids: list[str] | None = None,
         limit: int = 10,
     ) -> list[EntityNode]:
+        # The parent calls its module-level query normalizer directly. Scope is already enforced by the store.
         del group_ids
-        return await super().node_fulltext_search(executor, query.lower(), search_filter, group_ids=None, limit=limit)
+        filter_queries, filter_params = node_search_filter_query_constructor(search_filter, GraphProvider.RELATE)
+        where = " WHERE " + " AND ".join(filter_queries) if filter_queries else ""
+        cypher = (
+            get_nodes_query("node_name_and_summary", "$query", limit=limit, provider=GraphProvider.RELATE)
+            + f"YIELD node AS n, score{where} WITH n, score ORDER BY score DESC LIMIT $limit RETURN "
+            + get_entity_node_return_query(GraphProvider.RELATE)
+        )
+        records = await self._bm25_records(executor, cypher, query, limit=limit, **filter_params)
+        return [entity_node_from_record(record) for record in records]
 
     # Reason: the UUID re-match scans the graph for each BM25 hit before LIMIT. Use the hit's endpoints directly.
     # Upstream: graphiti_core/driver/relate/operations/search_ops.py, RelateSearchOperations.edge_fulltext_search.
@@ -348,10 +443,6 @@ class _ScopedRelateSearchOperations(RelateSearchOperations):
         limit: int = 10,
     ) -> list[EntityEdge]:
         del group_ids
-        fuzzy_query = self.build_fulltext_query(query.lower(), None)
-        if not fuzzy_query:
-            return []
-
         filter_queries, filter_params = edge_search_filter_query_constructor(search_filter, GraphProvider.RELATE)
         filter_queries.insert(0, "type(e) = 'RELATES_TO' AND 'Entity' IN labels(n) AND 'Entity' IN labels(m)")
         where = " AND ".join(filter_queries)
@@ -366,7 +457,7 @@ class _ScopedRelateSearchOperations(RelateSearchOperations):
             + get_entity_edge_return_query(GraphProvider.RELATE)
             + " ORDER BY score DESC LIMIT $limit"
         )
-        records, _, _ = await executor.execute_query(cypher, query=fuzzy_query, limit=limit, **filter_params)
+        records = await self._bm25_records(executor, cypher, query, limit=limit, **filter_params)
         return [entity_edge_from_record(record) for record in records]
 
 
@@ -374,9 +465,19 @@ class MindRoomRelateDriver(RelateDriver):
     """Graphiti's Relate driver adapted to one physical store per scope."""
 
     @classmethod
-    async def open(cls, database: str | PathLike[str] = ":memory:", *, namespace: str = "neo4j") -> Self:
+    async def open(
+        cls,
+        database: str | PathLike[str] = ":memory:",
+        *,
+        namespace: str = "neo4j",
+        slow_operation_threshold_seconds: float | None = None,
+    ) -> Self:
         """Open a persistent store (or an in-memory one) guarded against indeterminate commits."""
-        store = await _GuardedRelateStore.open(database, namespace=namespace)
+        token = _RELATE_OPEN_THRESHOLD.set(slow_operation_threshold_seconds)
+        try:
+            store = await _GuardedRelateStore.open(database, namespace=namespace)
+        finally:
+            _RELATE_OPEN_THRESHOLD.reset(token)
         driver = cls(store=store)
         driver._search_ops = _ScopedRelateSearchOperations()
         return driver

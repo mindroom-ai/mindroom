@@ -13,15 +13,16 @@ if TYPE_CHECKING:
     from typing import Any
     from uuid import UUID
 
-    from mindroom.reply_lifecycle import Reply, WriteStage
-    from mindroom.turn_record import TurnRecord
+    from mindroom.reply_lifecycle import WriteStage
 
     from .projection import ProjectedEvent
     from .replies import PostCommitEffect
 
 __all__ = [
+    "FOLLOW_UP_ID_PREFIX",
     "RUNTIME_SOURCE_KINDS",
     "TURN_BACKED_KINDS",
+    "WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX",
     "AdmissionFacts",
     "AdmissionResult",
     "ConversationCursor",
@@ -49,7 +50,6 @@ __all__ = [
     "PermanentDeliveryFailure",
     "RefreshRequest",
     "ReplyRowFacts",
-    "ResponseRecoveryState",
     "RoomMembershipPosition",
     "RoomPage",
     "SemanticConsumer",
@@ -128,6 +128,10 @@ TURN_BACKED_KINDS = frozenset({EventKind.MESSAGE, EventKind.MEDIA, EventKind.SCH
 # Runtime sources admitted by MindRoom itself rather than Matrix sync; nothing for Matrix ingress to parse.
 RUNTIME_SOURCE_KINDS = frozenset({EventKind.JOB_FOLLOW_UP, EventKind.COMPACTION, EventKind.TURN_RERUN})
 
+FOLLOW_UP_ID_PREFIX = "job-follow-up:"
+# Unlike an ordinary job wake, this source belongs to the exact membership that admitted the decision.
+WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX = f"{FOLLOW_UP_ID_PREFIX}workflow-control:"
+
 
 class SemanticConsumer(StrEnum):
     """The one application consumer that claimed a multi-purpose event.
@@ -160,6 +164,7 @@ class IngestionRecordDisposition(StrEnum):
     SEMANTIC_EVENT = "semantic_event"
     ROOM_LIFECYCLE = "room_lifecycle"
     HISTORY_LOSS = "history_loss"
+    ROOM_HISTORY = "room_history"
     COMPATIBILITY_ONLY = "compatibility_only"
 
 
@@ -326,6 +331,7 @@ class VisibleMessage:
     revision_event_id: str
     revision_ts: int
     content: Mapping[str, object]
+    event_type: str = "m.room.message"
 
 
 class HydrationPolicy(IntEnum):
@@ -423,7 +429,7 @@ class RefreshRequest:
 class ConversationPage:
     """One bounded page of a conversation.
 
-    ``messages`` never contains a message whose visible revision was redacted;
+    ``messages`` never contains a message with a recorded redaction of its visible revision;
     such a message appears in ``refresh_pending`` instead. A caller that must
     not omit content resolves the refresh and reads again, and a caller that
     must not block ignores it. Neither can see the redacted revision.
@@ -432,6 +438,10 @@ class ConversationPage:
     messages: tuple[VisibleMessage, ...]
     refresh_pending: tuple[RefreshRequest, ...]
     next_cursor: ConversationCursor | None
+    # Read alongside the messages: a later, wider walk cannot certify this page.
+    hydration_truncated: bool = False
+    # A thread walk cannot discover redactions missed by room recovery.
+    room_recovery_truncated: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -485,10 +495,7 @@ class MatrixDelivery:
     # are intentionally separate from ``payload``, which is Matrix wire data.
     result: Mapping[str, object] | None = None
     event_type: str = "m.room.message"
-    # Whether this row has already been offered to the homeserver. Together
-    # with the device below it answers the only question a resend needs: can
-    # the frozen transaction ID still collapse onto the event a previous
-    # attempt produced?
+    # Whether this row has already been offered to the homeserver, which may hold it.
     attempted: bool = False
     # An obsolete delivery stays as an identity tombstone so late work cannot
     # cross into a newer membership, but recovery never sends it again.
@@ -496,11 +503,6 @@ class MatrixDelivery:
     # A definitive refusal of this immutable payload. Unlike retirement, this
     # records a delivery failure rather than an obsolete membership identity.
     permanent_failure_reason: str | None = None
-    # The device that offered it, or None when none is recorded. A Matrix
-    # transaction ID deduplicates within one device, so a row attempted by a
-    # device this process is no longer logged in as carries an ID the
-    # homeserver would accept as new.
-    sending_device_id: str | None = None
     # Set on rows that write an agent or team reply: the rows of one reply
     # are sent in ``reply_sequence`` order, across all of its delivery ids.
     reply_id: str | None = None
@@ -537,19 +539,6 @@ class UnreadableMatrixDelivery:
     room_id: str
     created_at_ns: int
     error: str
-
-
-@dataclass(frozen=True, slots=True)
-class ResponseRecoveryState:
-    """One consistent snapshot of a response's durable ownership or termination."""
-
-    pending_sources: tuple[bool, ...]
-    final_delivery: MatrixDelivery | None
-    sources_settled_by_departure: bool
-    redacted_sources: tuple[bool, ...]
-    turn_records: tuple[TurnRecord | None, ...]
-    # The newest reply answering the sources, which owns an AI turn's outcome.
-    reply: Reply | None = None
 
 
 @dataclass(frozen=True, slots=True)

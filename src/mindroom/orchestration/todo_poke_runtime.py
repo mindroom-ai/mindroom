@@ -11,7 +11,7 @@ import nio
 
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder
 from mindroom.background_tasks import SupervisedLoop, run_coroutine_until_complete
-from mindroom.constants import ORIGINAL_SENDER_KEY, TODO_POKE_CONTENT_KEY
+from mindroom.constants import ORIGINAL_SENDER_KEY
 from mindroom.custom_tools.todo_poke import (
     ThreadHumanActivity,
     TodoPokeDeliveryUnavailableError,
@@ -30,9 +30,13 @@ from mindroom.entity_resolution import (
 from mindroom.logging_config import get_logger
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.client_room_admin import get_joined_rooms
+from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
 from mindroom.matrix.provenance import TurnOutput
+from mindroom.matrix_content_keys import SCHEDULED_TASK_EVENT_TYPES, TODO_POKE_CONTENT_KEY, is_member_notification
+from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.requester_identity import is_human_requester_id, mindroom_user_id
 from mindroom.scheduling.tasks import pending_schedule_thread_ids_from_state
+from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
 from mindroom.thread_workflow import suppressed_lifecycle_thread_ids
 
 if TYPE_CHECKING:
@@ -159,7 +163,11 @@ class TodoPokeRuntimeCoordinator:
         agent_bot = await self._joined_agent_bot(room_id, agent_names)
         if agent_bot is None or agent_bot.client is None:
             return None
-        response = await agent_bot.client.room_get_state(room_id)
+        response = await read_filtered_room_state(
+            agent_bot.client,
+            room_id,
+            (*SCHEDULED_TASK_EVENT_TYPES, THREAD_TAGS_EVENT_TYPE),
+        )
         if not isinstance(response, nio.RoomGetStateResponse):
             msg = f"Failed to read room state for {room_id}: {response}"
             raise RuntimeError(msg)  # noqa: TRY004 - Matrix returned a read error response.
@@ -193,6 +201,7 @@ class TodoPokeRuntimeCoordinator:
                     thread_id=thread_id,
                     limit=_HUMAN_ACTIVITY_WINDOW_MESSAGES,
                     before=before,
+                    exclude_event_types=POLL_START_EVENT_TYPES,
                 )
                 for msg in reversed(page.messages):
                     cursor = (msg.created_ts, msg.logical_event_id)
@@ -200,6 +209,7 @@ class TodoPokeRuntimeCoordinator:
                         poke_cursor = cursor
                     if (
                         latest_human_cursor is None
+                        and not is_member_notification(msg.content)
                         and msg.sender not in former_bot_ids
                         and is_human_requester_id(msg.sender, config, self.runtime_paths)
                         and not carries_agent_authored_marker(msg.content)

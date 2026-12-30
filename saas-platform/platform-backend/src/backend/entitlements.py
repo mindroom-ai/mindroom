@@ -14,6 +14,8 @@ PAID_TIERS = frozenset(PRICING_CONFIG_MODEL.plans.keys() - {"free"})
 # past_due keeps service running while Stripe retries the payment; Stripe then moves the
 # subscription to canceled or unpaid, which stops the instance.
 SERVICE_STATUSES = frozenset({"active", "past_due"})
+# Stripe-backed rows that may still need a refresh after payment succeeds.
+PAYMENT_PENDING_STATUSES = frozenset({"incomplete", "unpaid"})
 # Stripe subscriptions in these states no longer bill and cannot be cancelled again.
 ENDED_STRIPE_STATUSES = frozenset({"canceled", "incomplete_expired"})
 

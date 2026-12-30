@@ -21,7 +21,7 @@ from mindroom.approval.continuation_runner import ApprovalContinuationRunner
 from mindroom.bot import AgentBot
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.constants import RESOLVED_IN_TURN_KEY, STREAM_STATUS_KEY, STREAM_STATUS_STREAMING, TURN_RESTRICTIONS_KEY
+from mindroom.constants import TURN_RESTRICTIONS_KEY
 from mindroom.custom_tools.thread_move import _mark_source_moved
 from mindroom.custom_tools.thread_resolution import ThreadResolutionTools
 from mindroom.event_journal.models import AdmissionFacts, IngestionBatchAdmission
@@ -29,6 +29,7 @@ from mindroom.final_delivery import Completed, FinalDeliveryOutcome
 from mindroom.history.reply_compactions import ReplyCompactions
 from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
+from mindroom.matrix_content_keys import RESOLVED_IN_TURN_KEY, STREAM_STATUS_KEY, STREAM_STATUS_STREAMING
 from mindroom.message_target import MessageTarget
 from mindroom.orchestration.thread_auto_reopen_runtime import ThreadAutoReopenCoordinator
 from mindroom.orchestrator import _MultiAgentOrchestrator
@@ -48,7 +49,7 @@ from mindroom.thread_tags import (
     THREAD_TAGS_EVENT_TYPE,
     ThreadTagRecord,
     ThreadTagsState,
-    _thread_tag_state_key,
+    thread_tag_state_key,
 )
 from mindroom.tool_system.runtime_context import (
     ToolRuntimeContext,
@@ -105,7 +106,7 @@ class _FakeRoomState:
         self.before_get: Callable[[str], object | None] | None = None
 
     def set_tag(self, root: str, tag: str = RESOLVED_THREAD_TAG, *, set_at: datetime = SET_AT) -> str:
-        key = _thread_tag_state_key(root, tag)
+        key = thread_tag_state_key(root, tag)
         self.tags[key] = {"set_by": HUMAN, "set_at": set_at.isoformat()}
         return key
 
@@ -541,6 +542,7 @@ async def test_response_runner_and_approval_continuation_stamp_resolved_in_turn(
     runner = MagicMock(active_runs=None, _active_response_event_ids=AsyncMock(return_value=set()))
     runner._deliver_collected = ResponseRunner._deliver_collected.__get__(runner, ResponseRunner)
     runner._deliver_streamed = ResponseRunner._deliver_streamed.__get__(runner, ResponseRunner)
+    runner._deliver_generated_final = ResponseRunner._deliver_generated_final.__get__(runner, ResponseRunner)
     runner.locked.client.return_value = client
     done = FinalDeliveryOutcome(ending=Completed())
     runner.deps.delivery_gateway = MagicMock(
@@ -578,7 +580,7 @@ async def test_response_runner_and_approval_continuation_stamp_resolved_in_turn(
     with (
         patch(
             "mindroom.response_runner.current_span",
-            return_value=MagicMock(compactions=ReplyCompactions(), reply_model=None),
+            return_value=MagicMock(compactions=ReplyCompactions(), reply_model=None, reply=MagicMock(approval_id=None)),
         ),
         patch("mindroom.response_runner.existing_event_id", return_value=None),
         patch("mindroom.response_runner.response_typing_indicator", return_value=typing_cm),
@@ -625,6 +627,7 @@ async def test_response_runner_and_approval_continuation_stamp_resolved_in_turn(
         system_enrichment_items=(),
     )
     with (
+        patch("mindroom.approval.continuation_runner.blank_redacted_messages", return_value=[]),
         patch("mindroom.approval.continuation_runner.correlation_id_for_request", return_value="c1"),
         patch("mindroom.approval.continuation_runner._paused_answer", return_value=MagicMock()),
         patch("mindroom.approval.continuation_runner.response_typing_indicator", return_value=typing_cm),
@@ -634,7 +637,6 @@ async def test_response_runner_and_approval_continuation_stamp_resolved_in_turn(
             cont,
             request=req,
             target=ctx.target,
-            tool_trace_collector=[],
             progress=None,
         )
     assert isinstance(res, CompletedApprovalRun)

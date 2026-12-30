@@ -1,0 +1,96 @@
+{
+  "event": {
+    "content": {
+      "body": "Interactive panel: Choose a plan. Open it in MindRoom Chat to respond.",
+      "format": "org.matrix.custom.html",
+      "formatted_body": "Interactive panel: Choose a plan. Open it in MindRoom Chat to respond.",
+      "io.mindroom.ui_action": {
+        "action": "show_canvas",
+        "agent_user_id": "@mindroom_researcher:localhost",
+        "canvas": {
+          "html": "<form data-mindroom-label=\"Plan chosen\"><label><input type=\"radio\" name=\"plan\" value=\"pro\" checked> Pro</label><button>Choose</button></form>",
+          "title": "Choose a plan"
+        },
+        "inline": true,
+        "reply_id": "0123456789abcdef0123456789abcdef",
+        "requester_id": "@alice:localhost",
+        "room_id": "!room:localhost",
+        "thread_id": "$thread",
+        "version": 1
+      },
+      "m.relates_to": {
+        "event_id": "$thread",
+        "is_falling_back": false,
+        "m.in_reply_to": {
+          "event_id": "$request"
+        },
+        "rel_type": "m.thread"
+      },
+      "msgtype": "m.notice"
+    },
+    "event_id": "$chat-ui-contract-thread-show_canvas-anchored",
+    "origin_server_ts": 100000,
+    "room_id": "!room:localhost",
+    "sender": "@mindroom_researcher:localhost",
+    "type": "m.room.message"
+  },
+  "id": "thread/show_canvas/anchored",
+  "place": "[Canvas: Choose a plan](https://matrix.to/#/%21room%3Alocalhost/%24chat-ui-contract-thread-show_canvas-anchored)",
+  "replacement": {
+    "content": {
+      "body": "* Interactive panel: Choose a plan. Open it in MindRoom Chat to respond.",
+      "m.new_content": {
+        "body": "Interactive panel: Choose a plan. Open it in MindRoom Chat to respond.",
+        "format": "org.matrix.custom.html",
+        "formatted_body": "Interactive panel: Choose a plan. Open it in MindRoom Chat to respond.",
+        "io.mindroom.ui_action": {
+          "action": "show_canvas",
+          "agent_user_id": "@mindroom_researcher:localhost",
+          "canvas": {
+            "html": "<form data-mindroom-label=\"Seats chosen\"><input name=\"seats\" value=\"3\"><button>Continue</button></form>",
+            "title": "Choose a plan"
+          },
+          "inline": true,
+          "reply_id": "0123456789abcdef0123456789abcdef",
+          "requester_id": "@alice:localhost",
+          "room_id": "!room:localhost",
+          "thread_id": "$thread",
+          "version": 1
+        },
+        "msgtype": "m.notice"
+      },
+      "m.relates_to": {
+        "event_id": "$chat-ui-contract-thread-show_canvas-anchored",
+        "rel_type": "m.replace"
+      },
+      "msgtype": "m.notice"
+    },
+    "event_id": "$chat-ui-contract-thread-show_canvas-anchored-edit",
+    "origin_server_ts": 100000,
+    "room_id": "!room:localhost",
+    "sender": "@mindroom_researcher:localhost",
+    "type": "m.room.message"
+  },
+  "reply": {
+    "content": {
+      "body": "Choose a plan.\n\n[Canvas: Choose a plan](https://matrix.to/#/%21room%3Alocalhost/%24chat-ui-contract-thread-show_canvas-anchored)\n\nThen review your selection.",
+      "format": "org.matrix.custom.html",
+      "formatted_body": "<p>Choose a plan.</p>\n<p><a href=\"https://matrix.to/#/%21room%3Alocalhost/%24chat-ui-contract-thread-show_canvas-anchored\">Canvas: Choose a plan</a></p>\n<p>Then review your selection.</p>\n",
+      "io.mindroom.reply_id": "0123456789abcdef0123456789abcdef",
+      "m.relates_to": {
+        "event_id": "$thread",
+        "is_falling_back": false,
+        "m.in_reply_to": {
+          "event_id": "$request"
+        },
+        "rel_type": "m.thread"
+      },
+      "msgtype": "m.text"
+    },
+    "event_id": "$chat-ui-contract-anchored-reply",
+    "origin_server_ts": 100000,
+    "room_id": "!room:localhost",
+    "sender": "@mindroom_researcher:localhost",
+    "type": "m.room.message"
+  }
+}

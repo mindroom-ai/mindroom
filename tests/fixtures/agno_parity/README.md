@@ -165,7 +165,7 @@ Normalization:
   A team builds its members before its leader, so member requests come first; members run concurrently, so their relative call order is not part of the contract.
 - Collaborate-mode members all answer `ok`, because Agno's streaming broadcast result concatenates member output in arrival order, which is not deterministic.
 
-Scenarios use Claude (`anthropic`, `claude-sonnet-5-5`) unless named otherwise.
+Scenarios use Claude (`anthropic`, `claude-sonnet-5-6`) unless named otherwise.
 Structured-output helpers run on each of the three structured-output paths: `anthropic` and `cerebras` receive the schema natively or as a JSON schema, and `vertexai_claude` receives no schema and is instead asked for JSON at the end of its system message.
 
 ## Tool goldens (`tools/`)

@@ -86,6 +86,7 @@ class FakeQuery:
         return self._filter(operator, column, criteria)
 
     def eq(self, column: str, value: Any) -> FakeQuery:  # noqa: ANN401
+        assert value is not None, "Use is_(column, 'null') to match NULL"
         return self._filter("eq", column, value)
 
     def neq(self, column: str, value: Any) -> FakeQuery:  # noqa: ANN401

@@ -99,7 +99,7 @@ async def test_waiting_diagnostic_cannot_settle_a_decrypted_request(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["history", "authorization", "rejoin", "join_fence"])
+@pytest.mark.parametrize("case", ["history", "authorization", "rejoin"])
 async def test_diagnostic_uses_current_access_and_original_tenure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -128,11 +128,9 @@ async def test_diagnostic_uses_current_access_and_original_tenure(
         elif case == "rejoin":
             await admit_room_membership(bot.journal_principal(), ROOM, "leave")
             await admit_room_membership(bot.journal_principal(), ROOM, "join")
-        elif case == "join_fence":
-            bot._room_lifecycle._decrypt_notice_fenced_room_ids.add(ROOM)
         bot.orchestrator.response_admission_gate.reopen()
         assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=bot._runtime_view)
-        assert requests == (["$cipher"] if case == "join_fence" else [])
+        assert requests == []
         assert notices == []
     finally:
         bot.orchestrator.response_admission_gate.reopen()

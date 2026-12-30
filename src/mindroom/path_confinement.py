@@ -41,6 +41,7 @@ __all__ = [
     "open_regular_file_within_root",
     "read_regular_file_within_root",
     "resolve_path_within_root",
+    "resolve_relative_path_within_root_preserving_leaf",
     "sweep_generated_output",
     "write_file_within_root",
 ]
@@ -83,21 +84,30 @@ def linux_mounts() -> list[LinuxMount]:
         msg = "Linux mount table is empty"
         raise ValueError(msg)
     mounts = []
+    msg = "Linux mount table is malformed"
     for line in lines:
-        fields = line.split()
+        # show_mountinfo() uses literal space separators and can emit an empty mount source.
+        # Filesystem-provided sources and super options can themselves contain spaces, even at the end.
+        fields = line.split(" ")
+        try:
+            separator = fields.index("-", 6)
+        except ValueError:
+            raise ValueError(msg) from None
         if (
-            len(fields) < 10
-            or not fields[0].isdigit()
-            or not fields[1].isdigit()
+            len(fields) - separator < 4
+            or re.fullmatch(r"[0-9]+", fields[0]) is None
+            or re.fullmatch(r"[0-9]+", fields[1]) is None
             or re.fullmatch(r"[0-9]+:[0-9]+", fields[2]) is None
-            or fields.count("-") != 1
-            or fields.index("-") < 6
-            or len(fields) - fields.index("-") != 4
+            or fields[5] in {"", "-"}
+            or "" in fields[6:separator]
+            or any("\t" in field for field in fields[: separator + 2])
+            or not fields[separator + 1]
+            or not any(field.strip() for field in fields[separator + 3 :])
         ):
-            msg = "Linux mount table is malformed"
             raise ValueError(msg)
         root = fields[3]
-        if fields[-3] == "nsfs" and re.fullmatch(r"[a-z_]+:\[[0-9]+\]", root):
+        fs_type = fields[separator + 1]
+        if fs_type == "nsfs" and re.fullmatch(r"[a-z_]+:\[[0-9]+\]", root):
             # Namespace mounts expose one kernel object, not a directory tree. The kernel prints e.g. net:[42].
             root = f"/{root}"
         mounts.append(LinuxMount(fields[2], _mount_path(root), _mount_path(fields[4])))
@@ -242,6 +252,23 @@ def resolve_path_within_root(
     if not resolved.is_relative_to(canonical_root):
         raise ValueError(message)
     return resolved
+
+
+def resolve_relative_path_within_root_preserving_leaf(
+    root: Path,
+    relative_path: str | Path,
+    *,
+    field_name: str,
+    root_label: str = "canonical root",
+) -> Path:
+    """Resolve one relative path under a canonical root without following the final component."""
+    lexical_root = root.expanduser()
+    try:
+        resolved = resolve_path_within_root(lexical_root, relative_path, symlinks="preserve_leaf")
+    except ValueError:
+        msg = f"{field_name} must stay within the {root_label}: {lexical_root.resolve()}"
+        raise ValueError(msg) from None
+    return resolved if Path(relative_path) == Path() else lexical_root / relative_path
 
 
 def _relative_parts(path: str | Path) -> tuple[str, ...]:

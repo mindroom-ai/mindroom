@@ -306,8 +306,8 @@ def test_ordinary_job_authority_tracks_tool_grant_and_filters(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
-async def test_native_admission_reserves_foreground_delivery(tmp_path: Path) -> None:
-    """Native admission reserves foreground delivery."""
+async def test_delegation_job_admission_reserves_foreground_delivery(tmp_path: Path) -> None:
+    """Admitting a delegation job reserves foreground delivery."""
     coordinator = team_coordinator(tmp_path, managed_team_config(tmp_path))
     await coordinator.initialize()
     fixture = completed_delegation_job()
@@ -385,7 +385,7 @@ async def test_job_worker_retries_transient_authorization_scan(
 
 
 @pytest.mark.asyncio
-async def test_retained_child_leaf_checks_current_grant_and_native_ancestry(tmp_path: Path) -> None:
+async def test_retained_child_leaf_checks_current_grant_and_exact_ancestry(tmp_path: Path) -> None:
     """A retained child keeps exact transport ancestry but loses execution after a grant is revoked."""
     config = managed_team_config(tmp_path)
     config.agents["worker"].tools = ["calculator"]
@@ -724,6 +724,7 @@ async def test_a_stopped_subagent_job_continues_only_for_a_synced_bot_and_a_prov
     )
     try:
         await runtime.recover()
+        coordinator._recovered = True
         # Membership resolves and the bot has not synced, then the bot synced and membership resolves again.
         for synced, state in ((False, "pending"), (False, "member"), (True, "pending")):
             bot.first_sync_complete, membership.state = synced, state
@@ -771,6 +772,7 @@ async def test_a_stopped_subagent_job_that_cannot_continue_leaves_the_published_
     )
     try:
         await runtime.recover()
+        coordinator._recovered = True
         # Its bot has not synced yet, so the job waits, listed.
         await coordinator._reconcile()
         assert [listed["job_id"] for listed in bot.client.room_put_state.await_args.kwargs["content"]["jobs"]] == [
@@ -817,6 +819,7 @@ async def test_a_stopped_subagent_job_whose_requesters_access_stays_unresolved_e
     )
     try:
         await runtime.recover()
+        coordinator._recovered = True
         await coordinator._reconcile()
         assert [waiting.job_id for waiting in runtime.awaiting_continuation()] == [job.job_id]
         monkeypatch.setattr(runtime_module, "_ACCESS_WAIT_SECONDS", 0)

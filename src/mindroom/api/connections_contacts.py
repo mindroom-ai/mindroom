@@ -12,8 +12,8 @@ from pydantic import BaseModel, ConfigDict
 
 from mindroom.api import config_lifecycle
 from mindroom.api.app_state import app_state
-from mindroom.api.auth import require_connections_user
-from mindroom.api.connection_agents import CONNECTIONS_HEADERS, EmptyMutation, require_connections_same_origin
+from mindroom.api.connection_agents import CONNECTIONS_HEADERS, EmptyMutation
+from mindroom.api.connections_api_session import require_connections_api_mutation, require_connections_api_user
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.config.judgment_resolution import contacts_judgment
 from mindroom.contacts import flow
@@ -152,7 +152,7 @@ class _Viewer:
 async def _viewer(request: Request, response: Response) -> _Viewer:
     """Authenticate the portal user; the owner is their canonical Matrix ID, so a bridge alias sees the same contacts."""
     response.headers.update(CONNECTIONS_HEADERS)
-    auth_user = await require_connections_user(request)
+    auth_user = await require_connections_api_user(request)
     if request.query_params:
         raise HTTPException(400, "Query parameters are not accepted", headers=CONNECTIONS_HEADERS)
     snapshot = config_lifecycle.bind_current_request_snapshot(request)
@@ -273,7 +273,7 @@ async def _change(
     moves_agents: bool,
 ) -> ContactsPage:
     """Run one change for the signed-in owner and answer with their page; a refusal is a 409 saying why."""
-    require_connections_same_origin(request, viewer.runtime_paths)
+    require_connections_api_mutation(request)
     actor = flow.ContactActor(
         owner=viewer.owner,
         agent_name=None,

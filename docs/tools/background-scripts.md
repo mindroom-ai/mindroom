@@ -26,7 +26,7 @@ This example lets a stream monitor read its configuration from a URL.
 models:
   default:
     provider: anthropic
-    id: claude-sonnet-5-5
+    id: claude-sonnet-5-6
 
 agents:
   stream_monitor:
@@ -109,7 +109,7 @@ script_write(
 
 ## Calling Agent Tools From A Script
 
-Import `tool` and `ToolError` from `mindroom.workflow` and pass the toolkit and function names followed by JSON-compatible keyword arguments.
+Import `tool` and `ToolError` from `mindroom.workflow` and pass the toolkit and function names, or just the exact function name when it matches one launch grant, followed by JSON-compatible keyword arguments.
 
 ```python
 from mindroom.workflow import ToolError, tool
@@ -138,8 +138,9 @@ mindroom-agent tools call website website_read_url '{"url": "https://example.org
 ```
 
 Inside a background script, `mindroom-agent` offers only `tools call`, which waits until the call finishes and does not accept `--call-id` or `--timeout`.
-It prints the toolkit, function, status, and outcome: `completed` exits `0`, `failed` exits `1`, and `indeterminate` exits `4`, so a script must not repeat that call automatically.
-A call is `failed` when MindRoom recorded it as failed or refused it before recording it, as for a tool outside the run's grants.
+It prints the supplied toolkit (`null` for an exact function name alone), function, status, and outcome: `completed` exits `0`, `failed` exits `1`, and `indeterminate` exits `4`, so a script must not repeat that call automatically.
+A call is `failed` when MindRoom records a failure or refuses an explicitly qualified tool outside the run's grants before recording the call.
+A bare function submission counts against the run's tool-call limits even if the function later proves unavailable.
 When the CLI cannot read the final receipt of a call MindRoom may have accepted, for example because the gateway refused the lookup, it reports `indeterminate`.
 Inside a script the CLI cannot look a call up again, so check the tool's effect before repeating an `indeterminate` call.
 A failed or indeterminate call also prints its `call_id`, and its outcome gives the error and its `kind`.

@@ -98,6 +98,7 @@ agents:
 ```
 
 Per-agent overrides accept `include_tools`, `exclude_tools`, and `call_timeout_seconds` (greater than 0).
+For a slow LLM-backed server, set `call_timeout_seconds: 600` on the server or in the agent's tool assignment.
 Filters match remote MCP tool names, not prefixed function names, and a name cannot appear in both `include_tools` and `exclude_tools`.
 
 ## Dashboard Name and Icon
@@ -139,12 +140,14 @@ Without a usable icon, Connections picks one matching the server's name, or a pl
 | `summary` | string | `null` | Short capability summary for the dashboard and catalog |
 | `icon` | string | `null` | Dashboard and Connections icon name |
 | `description` | string | `null` | What the server offers, added to the OAuth bridge tool descriptions the model sees; requires `auth` |
-| `required` | bool | `false` | Keep dependent agents and teams from starting while the server is unavailable |
+| `required` | bool | `false` | Keep dependent agents and teams from starting while a server without OAuth is unavailable |
 | `startup_timeout_seconds` | float | `20.0` | Time allowed to connect, initialize, and list tools; must be greater than 0 |
-| `call_timeout_seconds` | float | `120.0` | Default timeout per tool call; must be greater than 0 |
+| `call_timeout_seconds` | float | `300.0` | Default timeout per tool call; must be greater than 0 |
 | `close_timeout_seconds` | float | `5.0` | Maximum wait for session teardown, including cleanup after failed startup; must be finite and greater than 0 |
 | `max_concurrent_calls` | int | `1` | Maximum concurrent tool calls to the server; at least 1 |
-| `auto_reconnect` | bool | `true` | Reconnect for later calls after a dropped connection or timeout; the failed call is never replayed |
+| `auto_reconnect` | bool | `true` | Reconnect for later calls after a dropped connection; the failed call is never replayed |
+
+On established HTTP sessions, `startup_timeout_seconds` also bounds acknowledgment reads for serialized POSTs: SSE messages and Streamable HTTP notifications and replies.
 
 ## OAuth-Backed Remote MCP
 
@@ -188,6 +191,8 @@ Before the account is connected, these are the only functions the model sees, so
 When no account is connected, they return a connect link (see [OAuth onboarding in conversation](oauth-framework.md#mindroom-managed-oauth-onboarding-in-conversation)).
 After connecting, `<prefix>_list_tools` returns the server's tools and `<prefix>_call_tool` calls them with that connection's token.
 Once MindRoom has loaded the catalog for that connection, the agent also gets typed `<prefix>_<remote_tool_name>` functions.
+The catalog includes the server's tool annotation hints.
+Use [MCP read-only approval rules](tool-approval.md#mcp-read-only-hints) to make approval decisions based on `readOnlyHint` for servers you trust.
 
 A temporary token refresh failure returns `MCP server '<server_id>' OAuth token refresh failed; retry shortly` and keeps the stored credentials.
 To reset a stuck or revoked connection, see [Reset A Connection](oauth-framework.md#reset-a-connection).
@@ -220,13 +225,35 @@ These variables do not relax the address rules for the MCP connection itself.
 
 ### OAuth Client Registration
 
-With `dynamic_client_registration: true` and no stored client, MindRoom registers a client when the first user connects and reuses it for later users.
+With the defaults (`dynamic_client_registration: true` and `client_registration: auto`), MindRoom prefers Dynamic Client Registration (DCR) when a registration endpoint is available.
+It sets up the client when the first user connects and reuses it for later users.
 With `discovery: auto`, when the authorization server offers no registration endpoint but advertises `client_id_metadata_document_supported`, the client is public (`token_endpoint_auth_method: none`), and `MINDROOM_PUBLIC_URL` is an HTTPS URL on a public DNS hostname, MindRoom uses `<MINDROOM_PUBLIC_URL>/api/oauth/<provider_id>/client-metadata.json` as its client ID instead.
 The authorization server fetches that client ID metadata document when a user connects, so it must be able to reach that URL without signing in.
+
+To require a Client ID Metadata Document (CIMD) even when the server offers DCR:
+
+```yaml
+mcp_servers:
+  inventory:
+    transport: streamable-http
+    url: https://mcp.example.com/mcp
+    auth:
+      type: oauth
+      client_registration: cimd
+```
+
+`cimd` requires `discovery: auto`, `token_endpoint_auth_method: none`, and `dynamic_client_registration: true` (the defaults).
+If the server does not advertise CIMD or you lack a public HTTPS URL, setup fails without attempting DCR.
+Use `client_registration: dcr` to require a registration endpoint and never fall back to CIMD.
+Switching from `auto` to `cimd` or `dcr` replaces an incompatible automatically registered client on the next OAuth setup; users of the old client must reconnect.
+Switching back from `cimd` to `auto` keeps the stored CIMD client if the token endpoint is unchanged, even when the server offers DCR.
+Operator-configured clients take precedence in every mode.
+
 See [Built-In Providers](oauth-framework.md#built-in-providers) for when a dynamically registered client works from a hosted address.
 If discovery later resolves a different token endpoint, or `MINDROOM_PUBLIC_URL` or `MINDROOM_PORT` moves the callback to another `localhost` port or to an HTTPS address a dynamically registered client can serve, MindRoom registers a new client and logs `oauth_dynamic_client_reregistered`, and users connected through the old client must reconnect.
 With dynamic registration disabled, or when the new server offers no registration endpoint and MindRoom cannot use a client ID metadata document, connecting fails instead.
-If the authorization server refuses the new callback, MindRoom keeps the old client, existing connections keep working, and status and connect name the refused callback.
+If the authorization server refuses the new callback, MindRoom keeps the old client and existing connections keep working.
+Starting a connection from the dashboard reports the refused callback; checking connection status does not attempt to register it.
 A `MINDROOM_PUBLIC_URL` such as an `http://` LAN address, which a dynamically registered client cannot serve, also keeps the old client, which then works only when MindRoom is opened on `localhost`, and a client ID metadata document client stops working.
 
 To use your own OAuth app, store its client config in the credential service `<provider_id>_oauth_client`, or list other services in `client_config_services`.
@@ -249,6 +276,7 @@ See [Provider And Credential Service Rules](oauth-framework.md#provider-and-cred
 | `token_url` | string | `null` | Token endpoint; required for `manual` |
 | `registration_url` | string | `null` | Dynamic client registration endpoint |
 | `dynamic_client_registration` | bool | `true` | Obtain a client automatically, by dynamic registration or client ID metadata document |
+| `client_registration` | string | `auto` | `auto` prefers DCR and falls back to CIMD only without a registration endpoint; `dcr` or `cimd` requires that method |
 | `token_endpoint_auth_method` | string | `none` | `none`, `client_secret_post`, or `client_secret_basic` |
 | `pkce_code_challenge_method` | string | `S256` | `S256`, or `null` to disable PKCE |
 | `scopes` | list[string] | `[]` | Requested OAuth scopes |
@@ -359,14 +387,17 @@ See the [MemPalace CLI reference](https://mempalaceofficial.com/reference/cli) f
 
 ## Failures and Catalog Changes
 
-MindRoom connects to MCP servers at startup and whenever `config.yaml` changes, and logs a warning for each server that fails to start, initialize, or list valid tools.
-By default a failed server does not block anything: agents and teams that use it start without its tools.
-MindRoom keeps retrying a failed server without OAuth in the background and restarts the affected agents and teams once it recovers.
-An OAuth-backed server is retried on its next tool call.
-Set `required: true` to keep dependent agents and teams from starting until the server is available.
+MindRoom connects to enabled servers without OAuth as needed at startup and on config reload, and logs a warning when one fails to start, initialize, or list valid tools.
+Agents and teams start without a failed server's tools unless you set `required: true`.
+MindRoom keeps retrying in the background and restarts affected agents and teams once the server recovers.
+
+OAuth-backed servers are registered at startup and on reload, but MindRoom opens the scoped connection on demand for a connection status check, tool list, or tool call.
+Check the connection from the scope that will use it rather than relying on startup logs.
 
 Errors that the MCP server reports for a tool call return to the agent as tool errors and are not retried.
-If the connection drops or times out during a call, the call fails even when `auto_reconnect` restores the connection, and the action is never replayed.
+A tool call timeout does not close a live connection or stop other tool calls.
+If the connection drops during a call, the call fails even when `auto_reconnect` restores the connection for later calls.
+Neither failure replays the call.
 Check whether a call that changes something actually completed before retrying it.
 
 When a server reports that its tool list changed, MindRoom reloads the list, at most once a minute per server.

@@ -9,19 +9,22 @@ from typing import TYPE_CHECKING, Any
 
 import nio
 
-from mindroom.constants import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.logging_config import get_logger
 from mindroom.matrix.conversation_hydration import readable_event
 from mindroom.matrix.conversation_reads import complete_thread_history
 from mindroom.matrix.event_info import EventInfo
+from mindroom.matrix.event_types import VISIBLE_MESSAGE_EVENT_TYPES
 from mindroom.matrix.history_visibility import (
     RoomHistoryState,
     filter_event_ids,
     is_valid_history_timestamp,
+    read_authorization_room_state,
     read_event_timestamp,
     read_event_timestamp_result,
 )
 from mindroom.matrix.thread_forks import thread_fork_reference
+from mindroom.matrix_content_keys import THREAD_SUMMARY_CONTENT_KEY
+from mindroom.matrix_filtered_state import AUTHORIZATION_STATE_TYPES, read_filtered_room_state
 from mindroom.requester_identity import equivalent_requester_ids, is_human_requester_id, is_persisted_managed_entity_id
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE, parse_thread_tag_state_key
 
@@ -35,6 +38,7 @@ if TYPE_CHECKING:
 __all__ = [
     "HISTORY_SCOPED_STATE_TYPES",
     "RoomReadHistoryWindow",
+    "is_thread_summary_content",
     "read_history_scoped_state_content",
     "read_room_history_window",
 ]
@@ -54,7 +58,8 @@ def _history_scoped_thread_id(event: Mapping[str, Any]) -> str | None:
     return parsed[0] if parsed is not None else state_key
 
 
-def _summary_content(content: object) -> bool:
+def is_thread_summary_content(content: object) -> bool:
+    """Recognize a derived summary in original or replacement message content."""
     if not isinstance(content, Mapping):
         return False
     replacement = content.get("m.new_content")
@@ -80,7 +85,7 @@ async def _membership_cutoffs(
 ) -> tuple[int | None, int | None]:
     config, paths = context.current_config, context.runtime_paths
     requester = context.requester_id
-    requester_scoped = for_requester or is_human_requester_id(requester, config, paths)
+    requester_scoped = for_requester or (requester is not None and is_human_requester_id(requester, config, paths))
     if requester_scoped:
         members = (
             state.joined_members.keys() & equivalent_requester_ids(requester, config, paths) if requester else set()
@@ -123,7 +128,7 @@ class RoomReadHistoryWindow:
     _cutoffs: tuple[int | None, int | None] | None = None
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _event_allowed: dict[str, bool] = field(default_factory=dict)
-    _readable_event_infos: dict[str, EventInfo | None] = field(default_factory=dict)
+    _authorized_event_sources: dict[str, dict[str, Any] | None] = field(default_factory=dict)
     _replacement_originals: dict[str, dict[str, Any] | None] = field(default_factory=dict)
     _thread_allowed: dict[str, bool] = field(default_factory=dict)
 
@@ -213,15 +218,21 @@ class RoomReadHistoryWindow:
 
     async def readable_event_info(self, event_id: str) -> EventInfo | None:
         """Return relations only after authorizing the event and its source history."""
+        source = await self.authorized_event_source(event_id)
+        return EventInfo.from_event(source) if source is not None else None
+
+    async def authorized_event_source(self, event_id: str) -> dict[str, Any] | None:
+        """Return the decrypted original after checking its history visibility."""
         if self._state is None:
             return None
-        if event_id not in self._readable_event_infos:
+        if event_id not in self._authorized_event_sources:
             source = await self._read_readable_event_source(event_id, allow_redacted=True)
             if source is not None and event_id not in self._event_allowed:
                 self._event_allowed[event_id] = await self.allows_timestamp(source.get("origin_server_ts"))
-            info = EventInfo.from_event(source) if source is not None and await self.allows_raw_event(source) else None
-            self._readable_event_infos[event_id] = info
-        return self._readable_event_infos[event_id]
+            self._authorized_event_sources[event_id] = (
+                source if source is not None and await self.allows_raw_event(source) else None
+            )
+        return self._authorized_event_sources[event_id]
 
     async def allows_raw_event(self, event: object) -> bool:
         """Verify a raw event and the history it depends on."""
@@ -255,11 +266,11 @@ class RoomReadHistoryWindow:
             if original is None or not await self._allows_raw_event(original, allow_replacement=False):
                 return False
             # The outer replacement relates to the original notice, not to the thread itself.
-            return not _summary_content(content) or (
+            return not is_thread_summary_content(content) or (
                 await self._allows_summary(_summary_thread(original.get("content")))
                 and (not (root := _summary_thread(content.get("m.new_content"))) or await self._allows_summary(root))
             )
-        return not _summary_content(content) or await self._allows_summary(_summary_thread(content))
+        return not is_thread_summary_content(content) or await self._allows_summary(_summary_thread(content))
 
     async def _read_replacement_original(self, event_id: str) -> dict[str, Any] | None:
         if event_id not in self._replacement_originals:
@@ -404,7 +415,7 @@ class RoomReadHistoryWindow:
     async def _original_root_content(self, thread_id: str) -> dict[str, Any] | None:
         """An edit can omit the fork marker; only readable original content can prove it was absent."""
         source = await self._read_replacement_original(thread_id)
-        if source is None or source.get("type") != "m.room.message":
+        if source is None or source.get("type") not in VISIBLE_MESSAGE_EVENT_TYPES:
             return None
         content = source.get("content")
         return content if isinstance(content, dict) and content else None
@@ -416,7 +427,10 @@ class RoomReadHistoryWindow:
         allow_redacted: bool = False,
     ) -> dict[str, Any] | None:
         response = await self._fetch_event(event_id)
-        return None if response is None else self._readable_event_source(response, allow_redacted=allow_redacted)
+        if response is None:
+            return None
+        source = self._readable_event_source(response, allow_redacted=allow_redacted)
+        return source if source is not None and source.get("event_id") == event_id else None
 
     async def _fetch_event(self, event_id: str) -> nio.RoomGetEventResponse | None:
         try:
@@ -465,7 +479,7 @@ class RoomReadHistoryWindow:
         if self.is_unrestricted:
             return True
         if message.original_timestamp_known:
-            if message.original_is_summary or _summary_content(message.content):
+            if message.original_is_summary or is_thread_summary_content(message.content):
                 return await self._allows_summary(message.thread_id or _summary_thread(message.content), thread_history)
             if message.edited_timestamp is None or message.original_content_known:
                 return True
@@ -483,14 +497,14 @@ class RoomReadHistoryWindow:
         if original is None or not await self.allows_timestamp(original.get("origin_server_ts")):
             return False
         original_content = original.get("content")
-        if not (_summary_content(original_content) or _summary_content(message.content)):
+        if not (is_thread_summary_content(original_content) or is_thread_summary_content(message.content)):
             return True
         original_thread = (
             message.thread_id or EventInfo.from_event(original).thread_id or _summary_thread(original_content)
         )
         if not await self._allows_summary(original_thread, thread_history):
             return False
-        replacement_thread = _summary_thread(message.content) if _summary_content(message.content) else None
+        replacement_thread = _summary_thread(message.content) if is_thread_summary_content(message.content) else None
         return (
             replacement_thread is None
             or replacement_thread == original_thread
@@ -523,7 +537,7 @@ async def read_room_history_window(
         elif state_events is not None:
             state = RoomHistoryState.from_events(state_events)
         else:
-            response = await context.client.room_get_state(room_id)
+            response = await read_authorization_room_state(context.client, room_id)
             if not isinstance(response, nio.RoomGetStateResponse):
                 return RoomReadHistoryWindow(context, room_id, None)
             state = RoomHistoryState.from_response(response)
@@ -541,7 +555,7 @@ async def read_history_scoped_state_content(
 ) -> dict[str, Any] | nio.RoomGetStateError | nio.RoomGetEventError | Exception | None:
     """Read one history-scoped state event; the content-only endpoint cannot prove its timestamp."""
     try:
-        response = await context.client.room_get_state(room_id)
+        response = await read_filtered_room_state(context.client, room_id, (*AUTHORIZATION_STATE_TYPES, event_type))
     except Exception as exc:
         return exc
     if not isinstance(response, nio.RoomGetStateResponse):

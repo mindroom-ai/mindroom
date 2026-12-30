@@ -54,6 +54,8 @@ supabase:
   url: ""
   anonKey: ""
   serviceKey: ""
+  # Public Turnstile site key for hosted email auth; empty disables the widget.
+  turnstileSiteKey: ""
 
 stripe:
   publishableKey: ""

@@ -17,6 +17,8 @@ from mindroom.api import desktop_ownership
 from mindroom.api.app_state import ensure_app_state
 from mindroom.api.config_lifecycle import ApiSnapshot, ApiState, require_api_state
 from mindroom.api.main import app
+from mindroom.config.agent import AgentConfig
+from mindroom.config.main import Config
 from mindroom.config.personal_agents import (
     CreatedAgentEntry,
     GeneratedAgentEdits,
@@ -39,7 +41,6 @@ if TYPE_CHECKING:
 
     from aioresponses import aioresponses
 
-    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
 _OWNED_AGENTS = "/v1/desktop/owned-agents"
@@ -474,6 +475,24 @@ async def test_owned_agents_auth_errors(
     assert response.status_code == expected
     assert response.headers["cache-control"] == "no-store"
     assert _TOKEN not in response.text
+
+
+@pytest.mark.asyncio
+async def test_owned_agents_denies_departed_custom_named_agent(
+    ownership_client: httpx.AsyncClient,
+    aioresponse_factory: type[aioresponses],
+) -> None:
+    """An account persisted under an old config does not become a human requester when removed."""
+    paths = require_api_state(app).snapshot.runtime_paths
+    former = Config(agents={"retired": AgentConfig(display_name="Retired", matrix_username="former.agent")})
+    persist_entity_accounts(former, paths, usernames={"retired": "former.agent"})
+
+    with aioresponse_factory() as upstream:
+        upstream.get(_USERINFO_URL, payload={"sub": "@former.agent:example.org"})
+        response = await ownership_client.get(_OWNED_AGENTS, headers={_OPENID_HEADER: _TOKEN})
+
+    assert response.status_code == 403
+    assert response.json() == {"detail": "Only human Matrix accounts can discover owned Desktop agents."}
 
 
 @pytest.mark.asyncio

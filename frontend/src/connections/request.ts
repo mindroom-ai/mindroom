@@ -16,6 +16,25 @@ export interface RequestErrorMessages {
   forbiddenDetail?: boolean;
   /** Show a 503 string detail for an endpoint that supplies only public messages. */
   unavailableDetail?: boolean;
+  /** This action cannot be retried with the same input after a 409. */
+  preconditionOnConflict?: boolean;
+}
+
+/** An unsuccessful HTTP response, with the same user-facing message as before. */
+export class HttpStatusError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+  }
+}
+
+/** A stale mutation precondition requires review, not retrying the same action. */
+export class PreconditionFailedError extends HttpStatusError {
+  constructor(message: string, status = 412) {
+    super(message, status);
+  }
 }
 
 // Conflicts, failed preconditions, oversized bodies, and invalid bodies explain themselves.
@@ -64,9 +83,9 @@ async function readDetail(response: Response): Promise<unknown> {
  * @param signal - Abort signal for canceling the request.
  * @param method - HTTP method.
  * @param body - JSON object for POST and PUT requests, empty by default.
- * @param messages - Optional wording for 403 and 404 responses. The `detail`
- * of a 409, 413, or 422 response is shown as is, and so is a 403's when
- * `forbiddenDetail` is set.
+ * @param messages - Optional wording for 403 and 404 responses. User-facing
+ * `detail` is shown for 409, 412, 413 and 422, and for 403 or 503 when
+ * `forbiddenDetail` or `unavailableDetail`, respectively, is set.
  * @returns A `Promise<T>` that resolves to the parsed response payload, or
  * `undefined` for an empty `204` response.
  */
@@ -98,56 +117,119 @@ export function requestDashboard<T>(
   });
 }
 
-async function requestSameOrigin<T>(
+/** The host owns transport authentication, origin trust, and stale-response rejection. */
+export type ConnectionsRequest = <T>(
   path: string,
+  init: Pick<RequestInit, "method" | "headers" | "signal"> & { body?: string },
+  read: (response: Response) => Promise<T>,
+) => Promise<T>;
+
+function requestInit(
   signal: AbortSignal,
   method: string,
   body: object,
-  messages: RequestErrorMessages,
+  headers: Record<string, string>,
+) {
+  const hasBody = method === "POST" || method === "PUT";
+  return {
+    method,
+    signal,
+    headers: {
+      ...(hasBody ? { "Content-Type": "application/json" } : {}),
+      ...headers,
+    },
+    ...(hasBody ? { body: JSON.stringify(body) } : {}),
+  };
+}
+
+/** Use the same parser and conditional mutation headers, but the host's scope and transport. */
+export function adaptConnectionsRequest(
+  request: ConnectionsRequest,
+): typeof requestConnection {
+  return async <T>(
+    path: string,
+    signal: AbortSignal,
+    method = "GET",
+    body: object = {},
+    messages: RequestErrorMessages = {},
+    headers: Record<string, string> = {},
+  ) => {
+    const pathname = new URL(path, "https://connections.invalid").pathname;
+    if (
+      !/^\/api\/connections(?:[/?]|$)/.test(path) ||
+      !/^\/api\/connections(?:\/|$)/.test(pathname)
+    )
+      throw new Error("Invalid Connections path.");
+    return request(
+      path,
+      requestInit(signal, method, body, headers),
+      (response) => readResponse<T>(response, messages),
+    );
+  };
+}
+
+export async function requestSameOrigin<T>(
+  path: string,
+  signal: AbortSignal,
+  method = "GET",
+  body: object = {},
+  messages: RequestErrorMessages = {},
   headers: Record<string, string> = {},
 ): Promise<T> {
-  const hasBody = method === "POST" || method === "PUT";
   let response: Response;
   try {
     response = await fetch(path, {
-      method,
-      signal,
+      ...requestInit(signal, method, body, headers),
       credentials: "same-origin",
-      headers: {
-        ...(hasBody ? { "Content-Type": "application/json" } : {}),
-        ...headers,
-      },
-      ...(hasBody ? { body: JSON.stringify(body) } : {}),
     });
   } catch {
     throw new Error("Could not reach the server. Try again.");
   }
-  if (response.status === 401)
-    throw new Error(
+  return readResponse<T>(response, messages);
+}
+
+async function readResponse<T>(
+  response: Response,
+  messages: RequestErrorMessages,
+): Promise<T> {
+  const { status } = response;
+  if (status === 401)
+    throw new HttpStatusError(
       "Your session has expired. Reload this page to sign in again.",
+      status,
     );
-  if (response.status === 403) {
+  if (status === 403) {
     const detail = messages.forbiddenDetail ? await readDetail(response) : null;
-    throw new Error(
+    throw new HttpStatusError(
       (typeof detail === "string" && detail) ||
         (messages.forbidden ??
           "Connections are not available for this account."),
+      status,
     );
   }
-  if (response.status === 404 && messages.notFound)
-    throw new Error(messages.notFound);
-  if (USER_FACING_DETAIL_STATUSES.has(response.status)) {
+  if (status === 404 && messages.notFound)
+    throw new HttpStatusError(messages.notFound, status);
+  if (USER_FACING_DETAIL_STATUSES.has(status)) {
     // These messages are written for the user and never echo submitted values.
     const message = detailMessage(await readDetail(response));
-    if (message) throw new Error(message);
+    if (status === 412 || (status === 409 && messages.preconditionOnConflict))
+      throw new PreconditionFailedError(
+        message ?? "Could not complete the request.",
+        status,
+      );
+    if (message) throw new HttpStatusError(message, status);
   }
-  if (response.status === 503 && messages.unavailableDetail) {
+  if (status === 503 && messages.unavailableDetail) {
     const detail = await readDetail(response);
-    if (typeof detail === "string" && detail) throw new Error(detail);
+    if (typeof detail === "string" && detail)
+      throw new HttpStatusError(detail, status);
   }
   if (!response.ok)
-    throw new Error("Could not complete the request. Try again.");
-  if (response.status === 204) return undefined as T;
+    throw new HttpStatusError(
+      "Could not complete the request. Try again.",
+      status,
+    );
+  if (status === 204) return undefined as T;
   try {
     return (await response.json()) as T;
   } catch {

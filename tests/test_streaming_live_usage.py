@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -12,7 +13,7 @@ import pytest
 
 from mindroom import reply_lifecycle as rl
 from mindroom.agent_cli.shell_contract import AgentCliShellEnv
-from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks, run_model_loop
+from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks, LoopState, run_model_loop
 from mindroom.agent_loop.spec import RunContext, UnstoredSession
 from mindroom.agent_loop.tools import PreparedTools
 from mindroom.ai_run_metadata import (
@@ -21,29 +22,28 @@ from mindroom.ai_run_metadata import (
     build_terminal_note_ai_run_metadata_content,
     model_payload,
 )
-from mindroom.approval.tool_approval import shutdown_approval_runtime
-from mindroom.budgets.pricing import model_prices
+from mindroom.approval.card_actions import shutdown_approval_runtime
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
-from mindroom.constants import (
-    AI_RUN_METADATA_KEY,
-    STREAM_STATUS_APPROVAL_PENDING,
-    STREAM_STATUS_CANCELLED,
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_ERROR,
-    STREAM_STATUS_PENDING,
-    STREAM_STATUS_STREAMING,
-    WORKFLOW_RECEIPT_PREFIX,
-)
+from mindroom.config.models import ModelPricing, ModelPricingTier
 from mindroom.delegation.cost import SubagentCost, receive_subagent_cost, receiving_subagent_cost
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
 from mindroom.history.types import PreparedHistoryState
 from mindroom.live_frames.publisher import LivePublisher
+from mindroom.llm.errors import ProviderUnavailable
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelIdentity, TextDelta, TurnCompleted, UsageReported
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import MessageMetrics, RunMetrics, TokenCounts
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
+from mindroom.matrix_content_keys import (
+    STREAM_STATUS_APPROVAL_PENDING,
+    STREAM_STATUS_CANCELLED,
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_ERROR,
+    STREAM_STATUS_PENDING,
+    STREAM_STATUS_STREAMING,
+)
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.reply_ai_run_progress import ReplyAiRunProgress
@@ -51,13 +51,17 @@ from mindroom.reply_lifecycle import NoteKind
 from mindroom.reply_presentation import AGENT_PLACEHOLDER, Presentation, Segment, encode_presentation
 from mindroom.reply_scope import SpanHandle, pause_decision
 from mindroom.response_sources import Owned, ResponseSources
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.streaming import _StreamingResponse
 from mindroom.teams.leader import seed_team_resume_ai_run
 from mindroom.tool_system.authoring import Toolkit
+from mindroom.usage.turn import with_prior_usage
+from mindroom.workflow_constants import WORKFLOW_RECEIPT_PREFIX
 from tests.approval_continuation_helpers import approval_continuation, dispatch_approval
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
+from tests.providers.golden_support import pipeline_provider
 from tests.response_runner_helpers import _plain_request, _target
 from tests.runtime_fixture_helpers import make_matrix_client_mock, runtime_paths_for
 from tests.scripted_agent_helpers import registered_toolkit
@@ -134,10 +138,9 @@ def test_provisional_ai_run_metadata_and_progress_unit(tmp_path: Path) -> None:
     priced.update_from_run(
         config,
         model_name="default",
-        record=record,
+        record=replace(record, tools=[]),
         messages=live_messages,
         prepared_history=prepared,
-        tool_count_override=0,
     )
     built = assert_provisional_contract(priced.payload())
     assert built["usage"] == {
@@ -159,7 +162,7 @@ def test_provisional_ai_run_metadata_and_progress_unit(tmp_path: Path) -> None:
     assert not progress.has_metrics()
     assert progress.payload() == {"version": 1, "model": model_payload(config, "default")}
 
-    progress.set_prepared_context(config, "default", prepared)
+    progress.set_prepared_context(config, "default", prepared, RunRecord(run_id="r1"))
     assert progress.has_metrics()
     assert (progress.payload() or {})["context"] == {"input_tokens": 12_345, "window_tokens": 100_000}
     v_prepared = progress.snapshot_version()
@@ -214,7 +217,8 @@ def test_unpriced_model_progress_keeps_tools_without_cost(tmp_path: Path) -> Non
         metrics=RunMetrics(tokens=TokenCounts(input_tokens=1_000)),
     )
     progress = ReplyAiRunProgress()
-    progress.update_from_run(config, model_name="default", record=record, messages=(), tool_count_override=2)
+    record.tools = [ToolExecution(tool_call_id=str(i), tool_name="echo") for i in range(2)]
+    progress.update_from_run(config, model_name="default", record=record, messages=())
     payload = assert_provisional_contract(progress.payload())
     assert "cost" not in payload
     assert "cost_unknown" not in payload
@@ -261,16 +265,17 @@ def test_mixed_reply_publishes_three_costs_and_preserves_unknown_on_stop(tmp_pat
     with receiving_subagent_cost(receipts):
         receive_subagent_cost(f"{WORKFLOW_RECEIPT_PREFIX}mixed", 0.025, unknown=True)
         completed = build_ai_run_metadata_content(
+            record=RunRecord(
+                run_id="r1",
+                model="gpt-primary",
+                model_provider="OpenAI",
+                metrics=metrics,
+                tools=[ToolExecution(tool_call_id="c1", tool_name="echo")],
+            ),
             config=config,
             model_name="default",
-            run_id="r1",
             session_id="s1",
             status=RunStatus.completed,
-            model="gpt-primary",
-            model_provider="OpenAI",
-            prices=model_prices(config),
-            tool_count=1,
-            metrics=metrics,
         )[AI_RUN_METADATA_KEY]
     assert progress.snapshot_version() != previous
     provisional = assert_provisional_contract(progress.payload())
@@ -299,7 +304,12 @@ def test_unpriced_own_usage_marks_known_cost_as_a_lower_bound(
     progress = ReplyAiRunProgress()
     receipts = SubagentCost()
     progress.bind_subagent_cost(receipts)
-    progress.set_prepared_context(config, "default", None, prior_usage=(usage,))
+    progress.set_prepared_context(
+        config,
+        "default",
+        None,
+        RunRecord(run_id="r1", metadata=with_prior_usage(None, {"prior": usage})),
+    )
     with receiving_subagent_cost(receipts):
         if receipt_field is not None:
             key = f"{WORKFLOW_RECEIPT_PREFIX}job" if receipt_field == "workflows_usd" else "child"
@@ -312,16 +322,16 @@ def test_unpriced_own_usage_marks_known_cost_as_a_lower_bound(
         else:
             progress.set_workflow_progress({"workflow_run_id": "no-model"})
         terminal = build_ai_run_metadata_content(
+            record=RunRecord(
+                run_id="r1",
+                model="gpt-primary" if unpriced_model else None,
+                model_provider="OpenAI" if unpriced_model else None,
+                metrics=metrics,
+            ),
             config=config,
             model_name="default",
-            run_id="r1",
             session_id="s1",
             status=RunStatus.completed,
-            model="gpt-primary" if unpriced_model else None,
-            model_provider="OpenAI" if unpriced_model else None,
-            prices=model_prices(config),
-            tool_count=0,
-            metrics=metrics,
         )[AI_RUN_METADATA_KEY]
     live = progress.payload()
     assert live is not None
@@ -337,6 +347,7 @@ def test_seed_from_paused_preserves_prepared_context_tokens_unit(tmp_path: Path)
     prepared_metadata = build_prepared_history_metadata_content(
         PreparedHistoryState(prepared_context_tokens=9_876, native_history=None),
     )
+    assert "compaction" not in prepared_metadata[AI_RUN_METADATA_KEY]
     paused_agent = RunRecord(
         run_id="r-paused",
         session_id="s1",
@@ -839,12 +850,11 @@ async def test_approval_resume_failure_before_seeding_keeps_paused_metrics_for_s
 
         updated = await approve_call(turn, "call-1")
 
-        def _fail_create_agent(*_args: object, **_kwargs: object) -> object:
-            msg = "tool unavailable during resume preparation"
-            raise RuntimeError(msg)
-
-        # Fails after note_reply_model(config, "default") sets live_handle.reply_model ("openai"), before seed_from_paused.
-        with patch("mindroom.approval.execution.create_agent", side_effect=_fail_create_agent):
+        # The model has been noted, but the stored usage has not been seeded.
+        with patch(
+            "mindroom.approval.execution.prior_approval_provider_calls",
+            side_effect=RuntimeError("Prior provider calls unavailable"),
+        ):
             await dispatch_approval(turn.runner.approvals, updated, target=_target())
 
         error_write = turn.homeserver.writes[-1]
@@ -1450,6 +1460,60 @@ async def test_mid_stream_stop_without_usage_on_followup_request_preserves_prior
     assert cancelled_ai_run["usage"]["input_tokens"] == 5_200
     assert cancelled_ai_run["usage"]["output_tokens"] == 100
     assert cancelled_ai_run["tools"] == {"count": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interrupted", [False, True], ids=["completed", "interrupted"])
+async def test_live_stream_prices_the_in_flight_attempt_before_it_settles(tmp_path: Path, *, interrupted: bool) -> None:
+    """Live reports account for all their counters; only a genuine interruption leaves the settled cost unknown."""
+    config = streaming_metadata_config(tmp_path, priced=True)
+    config.models["default"].pricing = ModelPricing(
+        input=1,
+        output=1,
+        tiers=[ModelPricingTier(above_input_tokens=100_000, input=5, output=5)],
+    )
+
+    async def disconnect() -> None:
+        msg = "transport disconnected"
+        raise ProviderUnavailable(msg, provider="OpenAI")
+
+    end = [TextDelta("Partial"), Await(disconnect)] if interrupted else answer("Done", usage(120_000, 2000))
+    model = pipeline_provider(
+        ScriptedModel(
+            [[UsageReported(usage(120_000, 0), final=False), UsageReported(usage(120_000, 1000), final=False), *end]],
+            identity=ModelIdentity(provider="OpenAI", id="gpt-primary"),
+        ),
+    )
+    record = RunRecord(run_id="r", session_id="s", metrics=RunMetrics())
+    progress = ReplyAiRunProgress()
+    samples = []
+
+    def sample(state: LoopState) -> None:
+        progress.update_from_run(config, model_name="default", record=state.record, messages=state.messages)
+        payload = progress.payload() or {}
+        samples.append((payload["cost"]["usd"], "cost_unknown" in payload, len(record.provider_calls)))
+
+    with pytest.raises(ProviderUnavailable, match="transport disconnected") if interrupted else nullcontext():
+        async for _ in run_model_loop(
+            model,
+            [Message(role="user", content="hi")],
+            PreparedTools(functions={}),
+            record=record,
+            run=RunContext(run_id="r", session=UnstoredSession("s")),
+            hooks=LoopHooks(on_usage_updated=sample),
+            max_tool_calls_per_turn=None,
+            request_template=EMPTY_REQUEST,
+        ):
+            pass
+
+    assert samples[:2] == [("0.6", False, 0), ("0.605", False, 0)]
+    [settled] = record.provider_calls
+    if interrupted:
+        assert samples[2:] == [("0.605", True, 1)]
+        assert (settled.outcome, settled.tokens) == ("interrupted", usage(120_000, 1000).tokens)
+    else:
+        assert samples[2:] == [("0.61", False, 0), ("0.61", False, 1)]
+        assert (settled.outcome, settled.tokens) == ("completed", usage(120_000, 2000).tokens)
 
 
 @pytest.mark.asyncio

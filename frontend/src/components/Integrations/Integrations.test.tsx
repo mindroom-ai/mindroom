@@ -353,7 +353,11 @@ async function connectDrivePopup(
         options,
       ),
   );
-  const popup = { closed: false, close: vi.fn() };
+  const popup = {
+    closed: false,
+    close: vi.fn(),
+    location: { href: "about:blank" },
+  };
   const open = vi
     .spyOn(window, "open")
     .mockReturnValue(popup as unknown as Window);
@@ -413,6 +417,44 @@ describe("Integrations", () => {
       ).toBeInTheDocument();
     });
   });
+
+  it.each([
+    ["available", "Manage with /desktop"],
+    ["requires_config", "Pair with /desktop"],
+    ["unconfigured", "Pair with /desktop"],
+  ])(
+    "shows pairing guidance instead of credential controls for Desktop (%s)",
+    async (status, guidance) => {
+      const helperText = "Use /desktop in the agent chat to manage pairing.";
+      listTools([
+        tool({
+          name: "desktop",
+          display_name: "Matrix Desktop",
+          description: "Operate a paired computer",
+          status,
+          setup_type: "special",
+          helper_text: helperText,
+          config_fields: [
+            { name: "timeout_seconds", label: "Timeout", type: "number" },
+          ],
+        }),
+      ]);
+      const fetchMock = vi.fn<typeof fetch>();
+      vi.stubGlobal("fetch", fetchMock);
+
+      render(<Integrations />);
+
+      const card = within(await findCard("Matrix Desktop"));
+      expect(card.queryAllByRole("button")).toHaveLength(0);
+      expect(card.getByText(guidance)).toBeInTheDocument();
+      expect(card.getByText(helperText)).toBeInTheDocument();
+      if (status === "available") {
+        expect(card.getByText("Connected")).toBeInTheDocument();
+      }
+      expect(mockEnhancedConfigDialogProps).not.toHaveBeenCalled();
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
 
   it("discloses Google data handling before connection", async () => {
     render(<Integrations />);
@@ -855,6 +897,53 @@ describe("Integrations", () => {
       expect(mockOAuthConnect).not.toHaveBeenCalled();
     },
   );
+
+  it("offers Connect and custom setup before an OAuth client is provisioned", async () => {
+    const { oauthIntegrationProvider } = await vi.importActual<
+      typeof import("./integrations/index")
+    >("./integrations/index");
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      Response.json({
+        connected: false,
+        has_client_config: false,
+        can_provision_client: true,
+        client_config_service: "google_oauth_client",
+        client_config_secret_required: false,
+      }),
+    );
+    const provider = oauthIntegrationProvider("google_drive", "Google Drive");
+    mockOAuthLoadStatus.mockImplementation((id) =>
+      id === "google_drive" ? provider.loadStatus() : { status: "available" },
+    );
+
+    render(<Integrations />);
+
+    const card = within(await findCard("Google Drive"));
+    expect(
+      card.getByRole("button", { name: "Use custom client" }),
+    ).toBeEnabled();
+    fireEvent.click(card.getByRole("button", { name: "Connect" }));
+    expect(mockOAuthConnect).toHaveBeenCalledTimes(1);
+    expect(mockEnhancedConfigDialogProps).not.toHaveBeenCalled();
+    await waitFor(() =>
+      expect(
+        card.getByRole("button", { name: "Use custom client" }),
+      ).toBeEnabled(),
+    );
+    fireEvent.click(card.getByRole("button", { name: "Use custom client" }));
+    expect(mockEnhancedConfigDialogProps).toHaveBeenLastCalledWith({
+      service: "google_oauth_client",
+      configFields: [
+        expect.objectContaining({ name: "client_id", required: true }),
+        expect.objectContaining({
+          name: "client_secret",
+          required: false,
+          requiredWhenFieldChanges: null,
+          placeholder: "Optional for public OAuth clients",
+        }),
+      ],
+    });
+  });
 
   it("lets the dashboard manager edit the Atlassian destination or disconnect the saved grant", async () => {
     const detail =

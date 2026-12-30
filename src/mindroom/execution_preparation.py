@@ -10,33 +10,24 @@ from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
-from mindroom.agent_loop.tools import PreparedTools
 from mindroom.attachments.storage import (
     attachment_records_for_visible_message,
     format_attachment_annotation,
     format_omitted_inline_files_note,
 )
 from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
-from mindroom.config.resolution import entity_timezone
 from mindroom.constants import (
     DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES,
-    NON_TURN_META_NOTICE_CONTENT_KEYS,
     ORIGINAL_SENDER_KEY,
     SOURCE_KIND_KEY,
-    STREAM_STATUS_CANCELLED,
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_ERROR,
-    STREAM_STATUS_INTERRUPTED,
-    STREAM_STATUS_PENDING,
-    STREAM_STATUS_STREAMING,
-    THREAD_SUMMARY_CONTENT_KEY,
     RuntimePaths,
 )
 from mindroom.dispatch_source import hook_source_from_content
-from mindroom.entity_resolution import current_internal_sender_ids, entity_identity_registry
+from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.history.conversation_text import own_thread_message, thread_context_note
 from mindroom.history.policy import resolve_history_preparation_inputs
-from mindroom.history.request_messages import TurnMessages, with_media
+from mindroom.history.replay import configured_replay_plan
+from mindroom.history.request_messages import TurnMessages, build_request, replayed_history, with_media
 from mindroom.history.request_size import RequestFrame, request_sizer
 from mindroom.history.runtime import (
     PreparedScopeHistory,
@@ -44,13 +35,21 @@ from mindroom.history.runtime import (
     prepare_scope_history,
 )
 from mindroom.history.storage import read_scope_seen_event_ids
-from mindroom.history.tool_pruning import PRUNED_TOOL_OUTPUT_VERSION
-from mindroom.history.types import NO_STORED_HISTORY
+from mindroom.history.types import NO_STORED_HISTORY, PreparedHistoryState
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import ModelRequest
 from mindroom.matrix.client_visible_messages import replace_visible_message
 from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
+from mindroom.matrix_content_keys import (
+    NON_TURN_META_NOTICE_CONTENT_KEYS,
+    STREAM_STATUS_CANCELLED,
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_ERROR,
+    STREAM_STATUS_INTERRUPTED,
+    STREAM_STATUS_PENDING,
+    STREAM_STATUS_STREAMING,
+    THREAD_SUMMARY_CONTENT_KEY,
+)
 from mindroom.media_inputs import MediaInputs
 from mindroom.memory.prompting import strip_user_turn_time_prefix
 from mindroom.prompt_message_tags import render_msg_tag
@@ -60,10 +59,10 @@ from mindroom.reply_presentation import (
     clean_partial_reply_text,
     is_interrupted_partial_reply,
 )
+from mindroom.run_metadata_keys import APPROVAL_REPLAY_BOUND_RUN_METADATA_KEY
 from mindroom.timestamp_formatting import format_timestamp_ms
 from mindroom.timing import timed
 from mindroom.token_counting.requests import file_tokens_within_budget
-from mindroom.tool_jobs.execution import offered_definitions
 from mindroom.tool_system.context_scope import turn_disallows_tools
 from mindroom.tool_system.events import has_tool_trace, strip_visible_tool_markers
 
@@ -71,31 +70,30 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Mapping, Sequence
     from pathlib import Path
 
-    from mindroom.agent_loop.build import AgentBuild
     from mindroom.attachments.storage import AttachmentRecord
     from mindroom.config.main import Config
-    from mindroom.history.request_size import RequestSizer
+    from mindroom.dispatch_source import ScheduledHistoryBudget
+    from mindroom.history.interrupted_replay import TurnInput
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.history.types import (
-        CompactionLifecycle,
-        HistoryPreparationInputs,
-        PreparedHistoryState,
         ResolvedHistorySettings,
         ResolvedReplayPlan,
+        ScopeSummary,
     )
     from mindroom.llm.media import File
-    from mindroom.llm.provider import ModelProvider, ToolSpec
+    from mindroom.llm.provider import ModelProvider, ModelRequest
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.response_turn import ResponseTurnContext
     from mindroom.timing import DispatchPipelineTiming
     from mindroom.turn_model import TurnModel
 
 __all__ = [
+    "PreparedExecutionContext",
     "ThreadHistoryRenderLimits",
-    "prepare_agent_execution_context",
-    "prepare_bound_team_run_context",
+    "prepare_execution_context",
     "render_current_prompt",
     "render_prepared_messages_text",
+    "restore_prepared_history",
     "transient_turn_messages",
 ]
 
@@ -123,18 +121,32 @@ class _PartialReplyKind(str, Enum):
 
 
 @dataclass(frozen=True)
-class _PreparedExecutionContext:
-    """Final request-scoped input planning result."""
+class PreparedExecutionContext:
+    """What one attempt sends its model after the system messages, and how its history was planned.
+
+    ``history`` and ``summary`` are the stored history the request replays under the resolved plan, and ``turn`` is
+    the new input around the prompt.
+    """
 
     turn: TurnMessages
     unseen_event_ids: list[str]
     prepared_history: PreparedHistoryState
+    # Configured model name resolved at preparation time. Run metadata must use
+    # this snapshot instead of re-resolving, because the per-thread override
+    # store can change mid-run (for example via the thread_model tool).
+    runtime_model_name: str
+    history: tuple[Message, ...] = ()
+    summary: ScopeSummary | None = None
     media: MediaInputs = field(default_factory=MediaInputs)
 
     @property
-    def replay_plan(self) -> ResolvedReplayPlan | None:
-        """Return the resolved persisted-replay plan for this execution."""
-        return self.prepared_history.replay_plan
+    def prompt_text(self) -> str:
+        """Return the prompt-visible text derived from the turn's messages."""
+        return render_prepared_messages_text(self.turn.in_request_order())
+
+    def run_input(self) -> list[Message]:
+        """Return one attempt's request body, media on the prompt: the summary, the replayed history, then the turn."""
+        return build_request(summary=self.summary, history=self.history, turn=self.turn, media=self.media)
 
 
 @dataclass(frozen=True)
@@ -435,7 +447,7 @@ def _messages_with_current_prompt(
 def transient_turn_messages(ctx: ResponseTurnContext, standing: str) -> tuple[Message, ...]:
     """Place standing context before the runtime's separate turn-start messages."""
     stem = (Message(role="user", content=standing, is_turn_context=True),) if standing else ()
-    return (*stem, *ctx.runtime_context_messages)
+    return (*(ctx.stored_turn_context or ()), *stem, *ctx.runtime_context_messages)
 
 
 def render_prepared_messages_text(messages: Sequence[Message]) -> str:
@@ -703,31 +715,69 @@ def _scope_seen_event_ids(scope_context: ScopeSessionContext | None) -> set[str]
     return read_scope_seen_event_ids(scope_context.storage, scope_context.session)
 
 
+def _replayed_scope_history(
+    scope_context: ScopeSessionContext | None,
+    history_settings: ResolvedHistorySettings,
+    replay_plan: ResolvedReplayPlan | None,
+) -> tuple[list[Message], ScopeSummary | None]:
+    """Return the stored history and summary a request replays under the plan; a turn without a scope has neither."""
+    if scope_context is None:
+        return [], None
+    return replayed_history(scope_context.session, scope_context.scope, history_settings, replay_plan)
+
+
 def _prepared_history_with_scheduled_limit(
     prepared_history: PreparedHistoryState,
     max_persisted_messages: int,
 ) -> PreparedHistoryState:
     """Limit persisted replay for this scheduled turn without permitting sticky pruning."""
-    prepared_history = replace(prepared_history, allow_tool_output_pruning=False)
-    if max_persisted_messages <= 0:
-        return replace(
-            prepared_history,
-            replay_plan=NO_STORED_HISTORY,
-            replays_persisted_history=False,
-        )
     plan = prepared_history.replay_plan
-    if plan is None or not plan.add_history_to_context or plan.mode == "disabled":
-        return prepared_history
-    if plan.num_history_messages is not None and plan.num_history_messages <= max_persisted_messages:
-        return prepared_history
+    replays_history = prepared_history.replays_persisted_history
+    if max_persisted_messages <= 0:
+        plan = NO_STORED_HISTORY
+        replays_history = False
+    elif plan is not None:
+        if (
+            plan.add_history_to_context
+            and plan.mode != "disabled"
+            and (plan.num_history_messages is None or plan.num_history_messages > max_persisted_messages)
+        ):
+            plan = replace(plan, mode="limited", num_history_messages=max_persisted_messages, cut_to_fit=False)
+        elif plan.cut_to_fit:
+            plan = replace(plan, cut_to_fit=False)
     return replace(
         prepared_history,
-        replay_plan=replace(
-            plan,
-            mode="limited",
-            num_history_messages=max_persisted_messages,
-        ),
+        replay_plan=plan,
+        replays_persisted_history=replays_history,
+        allow_tool_output_pruning=False,
     )
+
+
+def restore_prepared_history(
+    history_settings: ResolvedHistorySettings,
+    metadata: Mapping[str, object] | None,
+    turn_input: TurnInput,
+    *,
+    replay_history: bool = True,
+    scheduled_history_budget: ScheduledHistoryBudget | None = None,
+) -> PreparedHistoryState:
+    """Restore the paused request's replay bound before any resume consumer can widen it."""
+    plan = configured_replay_plan(
+        history_settings=history_settings,
+        estimated_tokens=0,
+        add_history_to_context=replay_history,
+    )
+    plan = plan.with_bound_from_metadata((metadata or {}).get(APPROVAL_REPLAY_BOUND_RUN_METADATA_KEY))
+    history = PreparedHistoryState(
+        replay_plan=plan,
+        replays_persisted_history=plan.add_history_to_context,
+        native_history=None,
+    )
+    if scheduled_history_budget is not None:
+        # A stored summary is run-local: the fold replaced inline context that already spent the budget.
+        remaining = 0 if turn_input.summary else scheduled_history_budget.limit - len(turn_input.context)
+        history = _prepared_history_with_scheduled_limit(history, remaining)
+    return history
 
 
 @timed("system_prompt_assembly.history_prepare.finalize")
@@ -852,43 +902,56 @@ def _turn_tokens(model: ModelProvider, frame: Callable[[TurnMessages], RequestFr
     return model.request_tokens(frame(turn).request())
 
 
-async def _prepare_execution_context_common(
+@timed("system_prompt_assembly.history_prepare")
+async def prepare_execution_context(
     ctx: ResponseTurnContext,
     *,
     scope_context: ScopeSessionContext | None,
+    model: ModelProvider,
+    runtime_model: TurnModel,
+    request_template: ModelRequest,
+    system_messages: Sequence[Message],
+    history_settings: ResolvedHistorySettings,
     prompt: str,
-    transient_context_messages: Sequence[Message] = (),
-    thread_history: Sequence[ResolvedVisibleMessage] | None,
+    transient_context_messages: Sequence[Message],
     response_sender_id: str | None,
-    current_sender_id: str | None,
-    member_display_names: Mapping[str, str] = _NO_MEMBER_DISPLAY_NAMES,
-    current_timestamp_ms: float | None = None,
-    current_event_id: str | None = None,
-    current_prompt_is_structured: bool = False,
     config: Config,
     runtime_paths: RuntimePaths,
     timezone: str,
-    resolved_inputs: HistoryPreparationInputs,
-    compaction_lifecycle: CompactionLifecycle | None,
-    frame: Callable[[TurnMessages], RequestFrame],
-    sizer: RequestSizer,
     thread_history_render_limits: ThreadHistoryRenderLimits | None = None,
-    attachment_context: _ThreadAttachmentContext | None = None,
-    pipeline_timing: DispatchPipelineTiming | None = None,
     pruned_tool_output_version: int,
-) -> _PreparedExecutionContext:
-    """Prepare one request-scoped prompt/replay plan after unseen-thread handling.
+) -> PreparedExecutionContext:
+    """Prepare what one attempt of an agent or team turn sends its model, and the replay plan behind it.
 
-    ``timezone`` is the zone the current message's time is written in. ``frame`` holds what the run's requests hold
-    around the scope's history for a turn, and ``sizer`` sizes them; each size holds the media ``ctx`` puts on the
-    prompt when they fit beside what the reply cannot trim (``_frame_holding_attachments``). A fallback thread replay
-    stands in for persisted replay, so ``resolved_inputs``' request limit bounds it too.
+    ``request_template`` holds the settings and tools of the run's requests, and ``system_messages`` what they start
+    with; they size the static part of every request. ``runtime_model`` is the model the turn runs on, whose window
+    bounds its history, and ``history_settings`` are the build's, whose replay policy and compaction config the scope
+    follows. ``response_sender_id`` is the Matrix account that answers, and ``timezone`` the zone the current message's
+    time is written in. Each size holds the media ``ctx`` puts on the prompt when they fit beside what the reply cannot
+    trim (``_frame_holding_attachments``). A fallback thread replay stands in for persisted replay, so the history
+    plan's request limit bounds it too.
     """
-    history_boundary_event_id = ctx.history_boundary_event_id or ctx.reply_to_event_id
+    request = request_template.without_tools() if turn_disallows_tools() else request_template
+    frame = partial(RequestFrame, request, tuple(system_messages))
+    sizer = request_sizer(model, config, runtime_model.model_name)
+    resolved_inputs = resolve_history_preparation_inputs(
+        config=config,
+        history_settings=history_settings,
+        active_model_name=runtime_model.model_name,
+        active_context_window=runtime_model.context_window,
+    )
+    attachment_context = _ThreadAttachmentContext(storage_path=runtime_paths.storage_root, room_id=ctx.room_id)
+    # Outside Matrix no message has a sender to name; a restored prompt is already rendered.
+    current_sender_id = (
+        None if ctx.outside_matrix or ctx.stored_turn_context is not None else ctx.current_sender_id or ctx.requester_id
+    )
+    pipeline_timing = ctx.pipeline_timing
+    thread_history = _without_untrusted_authorship_claims(ctx.thread_history, config, runtime_paths)
+    current_event_id = ctx.reply_to_event_id
+    history_boundary_event_id = ctx.history_boundary_event_id or current_event_id
     # The prompt already holds a route's named messages; the current one stays as the history's boundary.
     held = set(ctx.prompt_source_event_ids) - {history_boundary_event_id}
     thread_history = thread_history and [message for message in thread_history if message.event_id not in held]
-    active_event_ids = ctx.active_event_ids
     scheduled_history_budget = ctx.scheduled_history_budget
     if scheduled_history_budget is not None:
         thread_history = _thread_history_with_scheduled_budget(
@@ -912,12 +975,12 @@ async def _prepare_execution_context_common(
                 transient_context_messages=transient_context_messages,
                 prompt_meta=ctx.prompt_meta,
                 current_sender_id=current_sender_id,
-                current_timestamp_ms=current_timestamp_ms,
+                current_timestamp_ms=ctx.current_timestamp_ms,
                 current_event_id=current_event_id,
-                current_prompt_is_structured=current_prompt_is_structured,
+                current_prompt_is_structured=ctx.current_prompt_is_structured,
                 config=config,
                 timezone=timezone,
-                member_display_names=member_display_names,
+                member_display_names=ctx.member_display_names,
             ), []
         return _build_unseen_context_messages(
             prompt,
@@ -926,16 +989,16 @@ async def _prepare_execution_context_common(
             prompt_meta=ctx.prompt_meta,
             seen_event_ids=seen_event_ids,
             current_event_id=history_boundary_event_id,
-            active_event_ids=active_event_ids,
+            active_event_ids=ctx.active_event_ids,
             response_sender_id=response_sender_id,
             current_sender_id=current_sender_id,
-            current_timestamp_ms=current_timestamp_ms,
+            current_timestamp_ms=ctx.current_timestamp_ms,
             prompt_event_id=current_event_id,
-            current_prompt_is_structured=current_prompt_is_structured,
+            current_prompt_is_structured=ctx.current_prompt_is_structured,
             config=config,
             timezone=timezone,
             attachment_context=attachment_context,
-            member_display_names=member_display_names,
+            member_display_names=ctx.member_display_names,
         )
 
     raw_provisional_messages, provisional_unseen_event_ids = turn_messages(seen_event_ids)
@@ -964,7 +1027,7 @@ async def _prepare_execution_context_common(
         runtime_paths=runtime_paths,
         config=config,
         scope_context=scope_context if replays_scope_history else None,
-        compaction_lifecycle=compaction_lifecycle,
+        compaction_lifecycle=ctx.compaction_lifecycle,
         pipeline_timing=pipeline_timing,
         allow_native_compaction=scheduled_history_budget is None,
         allow_tool_output_pruning=scheduled_history_budget is None,
@@ -1002,7 +1065,7 @@ async def _prepare_execution_context_common(
             fallback_thread_history = _sanitize_thread_history_for_replay(
                 fallback_thread_history,
                 response_sender_id=response_sender_id,
-                active_event_ids=active_event_ids,
+                active_event_ids=ctx.active_event_ids,
             )
         render_limits = thread_history_render_limits or ThreadHistoryRenderLimits()
         # The thread is fitted beside what the reply cannot trim without it, and the reply replays no summary.
@@ -1025,9 +1088,9 @@ async def _prepare_execution_context_common(
             prompt_meta=ctx.prompt_meta,
             response_sender_id=response_sender_id,
             current_sender_id=current_sender_id,
-            current_timestamp_ms=current_timestamp_ms,
+            current_timestamp_ms=ctx.current_timestamp_ms,
             current_event_id=current_event_id,
-            current_prompt_is_structured=current_prompt_is_structured,
+            current_prompt_is_structured=ctx.current_prompt_is_structured,
             config=config,
             timezone=timezone,
             max_messages=render_limits.max_messages,
@@ -1036,7 +1099,7 @@ async def _prepare_execution_context_common(
             static_token_budget=limit,
             turn_tokens=turn_tokens,
             attachment_context=attachment_context,
-            member_display_names=member_display_names,
+            member_display_names=ctx.member_display_names,
             prompt_note=fallback_omission_note,
         )
         fallback_context_tokens = await asyncio.to_thread(turn_tokens, final_messages)
@@ -1046,155 +1109,13 @@ async def _prepare_execution_context_common(
     if pipeline_timing is not None:
         pipeline_timing.mark("prompt_assembly_ready")
 
-    return _PreparedExecutionContext(
+    history, summary = _replayed_scope_history(scope_context, history_settings, prepared_history.replay_plan)
+    return PreparedExecutionContext(
         turn=final_messages.with_history_prompt(ctx.prompt if ctx.preserve_raw_prompt else None),
         unseen_event_ids=unseen_event_ids,
         prepared_history=prepared_history,
+        runtime_model_name=runtime_model.model_name,
+        history=tuple(history),
+        summary=summary,
         media=media,
-    )
-
-
-@timed("system_prompt_assembly.history_prepare")
-async def prepare_agent_execution_context(
-    ctx: ResponseTurnContext,
-    *,
-    scope_context: ScopeSessionContext | None,
-    build: AgentBuild,
-    system_messages: Sequence[Message],
-    prompt: str,
-    transient_context_messages: Sequence[Message],
-    thread_history: Sequence[ResolvedVisibleMessage] | None,
-    runtime_paths: RuntimePaths,
-    config: Config,
-    resolved_runtime_model: TurnModel,
-    compaction_lifecycle: CompactionLifecycle | None,
-    current_sender_id: str | None,
-    current_timestamp_ms: float | None,
-    current_event_id: str | None,
-    current_prompt_is_structured: bool,
-    pipeline_timing: DispatchPipelineTiming | None,
-    pruned_tool_output_version: int = PRUNED_TOOL_OUTPUT_VERSION,
-) -> _PreparedExecutionContext:
-    """Prepare one agent's final prompt and replay plan for the current call.
-
-    ``system_messages`` are the turn's rendered system messages, which size the static part of every request, and
-    ``resolved_runtime_model`` the model the turn runs on, whose window bounds its history.
-    """
-    agent_name = ctx.entity_label
-    response_sender = None
-    if ctx.outside_matrix:
-        current_sender_id = None
-    else:
-        response_sender_id = entity_identity_registry(config, runtime_paths).current_ids.get(agent_name)
-        response_sender = response_sender_id.full_id if response_sender_id is not None else None
-    if turn_disallows_tools():
-        request = build.request_template.without_tools()
-    else:
-        offered = PreparedTools(functions=build.spec.model_functions).specs()
-        tools = offered_definitions(build.tool_jobs, offered) if build.tool_jobs is not None else offered
-        request = replace(build.request_template, tools=tools)
-    frame = partial(RequestFrame, request, tuple(system_messages))
-    sizer = request_sizer(build.spec.model, config, resolved_runtime_model.model_name)
-    return await _prepare_execution_context_common(
-        ctx,
-        scope_context=scope_context,
-        prompt=prompt,
-        transient_context_messages=transient_context_messages,
-        thread_history=_without_untrusted_authorship_claims(thread_history, config, runtime_paths),
-        response_sender_id=response_sender,
-        current_sender_id=current_sender_id,
-        member_display_names=ctx.member_display_names,
-        current_timestamp_ms=current_timestamp_ms,
-        current_event_id=current_event_id,
-        current_prompt_is_structured=current_prompt_is_structured,
-        config=config,
-        runtime_paths=runtime_paths,
-        timezone=entity_timezone(config, agent_name),
-        resolved_inputs=resolve_history_preparation_inputs(
-            config=config,
-            history_settings=build.history_settings,
-            active_model_name=resolved_runtime_model.model_name,
-            active_context_window=resolved_runtime_model.context_window,
-        ),
-        compaction_lifecycle=compaction_lifecycle,
-        frame=frame,
-        sizer=sizer,
-        attachment_context=_ThreadAttachmentContext(
-            storage_path=runtime_paths.storage_root,
-            room_id=ctx.room_id,
-        ),
-        pipeline_timing=pipeline_timing,
-        pruned_tool_output_version=pruned_tool_output_version,
-    )
-
-
-@timed("system_prompt_assembly.history_prepare")
-async def prepare_bound_team_run_context(
-    ctx: ResponseTurnContext,
-    *,
-    scope_context: ScopeSessionContext,
-    leader_system_messages: Sequence[Message],
-    leader_tools: Sequence[ToolSpec],
-    model: ModelProvider,
-    prompt: str,
-    transient_context_messages: Sequence[Message] = (),
-    thread_history: Sequence[ResolvedVisibleMessage] | None,
-    runtime_paths: RuntimePaths,
-    config: Config,
-    timezone: str,
-    history_settings: ResolvedHistorySettings,
-    active_model_name: str,
-    active_context_window: int | None,
-    response_sender_id: str | None = None,
-    current_sender_id: str | None = None,
-    current_timestamp_ms: float | None = None,
-    current_event_id: str | None = None,
-    current_prompt_is_structured: bool = False,
-    compaction_lifecycle: CompactionLifecycle | None = None,
-    thread_history_render_limits: ThreadHistoryRenderLimits | None = None,
-    pipeline_timing: DispatchPipelineTiming | None = None,
-    pruned_tool_output_version: int = PRUNED_TOOL_OUTPUT_VERSION,
-) -> _PreparedExecutionContext:
-    """Prepare one bound team scope for the current call.
-
-    ``leader_system_messages`` and ``leader_tools`` size the static part of every leader request; the delegation tool
-    the run adds is among them. ``history_settings`` are the built team's, whose replay policy and compaction config
-    the scope follows.
-    """
-    request = ModelRequest(messages=(), tools=tuple(leader_tools))
-    if turn_disallows_tools():
-        request = request.without_tools()
-    frame = partial(RequestFrame, request, tuple(leader_system_messages))
-    sizer = request_sizer(model, config, active_model_name)
-    return await _prepare_execution_context_common(
-        ctx,
-        scope_context=scope_context,
-        prompt=prompt,
-        transient_context_messages=transient_context_messages,
-        thread_history=_without_untrusted_authorship_claims(thread_history, config, runtime_paths),
-        response_sender_id=response_sender_id,
-        current_sender_id=current_sender_id,
-        member_display_names=ctx.member_display_names,
-        current_timestamp_ms=current_timestamp_ms,
-        current_event_id=current_event_id,
-        current_prompt_is_structured=current_prompt_is_structured,
-        config=config,
-        runtime_paths=runtime_paths,
-        timezone=timezone,
-        resolved_inputs=resolve_history_preparation_inputs(
-            config=config,
-            history_settings=history_settings,
-            active_model_name=active_model_name,
-            active_context_window=active_context_window,
-        ),
-        compaction_lifecycle=compaction_lifecycle,
-        frame=frame,
-        sizer=sizer,
-        thread_history_render_limits=thread_history_render_limits,
-        attachment_context=_ThreadAttachmentContext(
-            storage_path=runtime_paths.storage_root,
-            room_id=ctx.room_id,
-        ),
-        pipeline_timing=pipeline_timing,
-        pruned_tool_output_version=pruned_tool_output_version,
     )

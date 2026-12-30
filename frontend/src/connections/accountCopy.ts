@@ -8,6 +8,55 @@ export function formatList(items: readonly string[]): string {
   return `${items.slice(0, -1).join(", ")}, and ${items[items.length - 1]}`;
 }
 
+export const REOPEN_CONNECTIONS =
+  "Account access changed. Reopen Connections and review who can use this account.";
+
+export const SHARED_WORKER_WARNING =
+  "Everyone using this agent can act with the connected account until its access expires";
+
+const ALLOWED_AGENT_KEYS =
+  "Agent Keys services you already allowed can use the account for commands without tool approvals.";
+
+function sharedWorkerWarning(personal: boolean, optedIn?: boolean) {
+  if (optedIn)
+    return "Anyone sharing this agent’s worker or another worker that uses this account can act as you until access expires.";
+  if (personal)
+    return "If a shared worker can use this account, others on that worker can act as you until access expires.";
+}
+
+export function accountSignInAudience(
+  audience: string | undefined,
+  personal: boolean,
+  optedIn?: boolean,
+) {
+  return (
+    [
+      audience,
+      personal && ALLOWED_AGENT_KEYS,
+      sharedWorkerWarning(personal, optedIn),
+    ]
+      .filter(Boolean)
+      .join(" ") || undefined
+  );
+}
+
+/** Who can use the resolved account, not who manages the selected agent. */
+export function accountAudience(
+  scope: EgressScope | null | undefined,
+  agent: string,
+) {
+  switch (scope) {
+    case "shared":
+      return `Everyone using ${agent} can use this account.`;
+    case "unscoped":
+      return "Anyone using an agent without a scope can use this account where this connection is available.";
+    case "user":
+      return "This is your personal connection across agents that use it.";
+    case "user_agent":
+      return `Only you can use this account, and only on ${agent}.`;
+  }
+}
+
 export const SHARED_ACCOUNT_TITLE = "Connect a shared account?";
 
 /** Asked before a Connect on a shared agent: whoever uses the agent acts as the account picked. */
@@ -15,53 +64,31 @@ export function sharedAccountBody(agent: string, provider: string): string {
   return `Everyone who uses ${agent} will act as the ${provider} account you pick. Use a team account, not your personal one.`;
 }
 
-/** How a connected account reads to everyone who uses a shared agent. */
-export function sharedAccountStatus(
-  accountLabel: string | null,
-  agent: string,
-): string {
-  return `${accountLabel ? `Connected as ${accountLabel}` : "Connected"} · shared with everyone using ${agent}`;
-}
-
 /** What Disconnect or Reset removes, and which services stop working with it. */
 export function disconnectDescription(
   provider: string,
   agent: string,
   services: readonly string[],
+  scope?: EgressScope | null,
+  ownService?: string,
 ): string {
-  const removed = `This removes the saved ${provider} connection for ${agent}.`;
-  return services.length > 0
-    ? `${removed} These services stop working until an account is connected again: ${formatList(services)}.`
-    : removed;
+  const target = ownService ? `${ownService} on ${agent}` : agent;
+  const removed = `This removes the saved ${provider} connection ${scope || ownService ? "selected " : ""}for ${target}.`;
+  const audience = accountAudience(scope, agent);
+  return [
+    removed,
+    audience,
+    !ownService &&
+      (scope === "user" || scope === "unscoped") &&
+      "This also affects other agents that use this connection.",
+    services.length > 0 &&
+      `${scope ? "On this agent, these" : "These"} services stop working until an account is connected again: ${formatList(services)}.`,
+  ]
+    .filter(Boolean)
+    .join(" ");
 }
 
-/**
- * What Disconnect on an Agent Keys row removes: the saved connection, which
- * the provider's tools lose too. While Agent Keys may use the account, Stop
- * using keeps it for the tools instead.
- */
-export function egressDisconnectDescription(
-  provider: string,
-  agent: string,
-  services: readonly string[],
-  reuseEnabled: boolean,
-): string {
-  const keep = reuseEnabled
-    ? ` To keep it for them, choose Stop using ${provider} account instead.`
-    : "";
-  return `${disconnectDescription(provider, agent, services)} ${provider} tools lose it too.${keep}`;
-}
-
-/**
- * Asked before Agent Keys may use an account: the agent's commands then act
- * as it, with only read access when `readOnly`, without the approval prompts
- * its tools ask for. `sharedAgent` names a shared agent whose own account
- * this is, which everyone using it gets, or with `unscoped` every agent
- * without a scope, which all share one account; otherwise the opt-in covers
- * the user's agents whose service uses this account, unless `oneAgent` says
- * only this agent's service does (a service's own account on a `user_agent`
- * agent).
- */
+/** Explain command access separately from account ownership, with legacy wording when scope is absent. */
 export function accountReuseDescription({
   provider,
   account,
@@ -70,6 +97,10 @@ export function accountReuseDescription({
   unscoped,
   readOnly,
   oneAgent,
+  audience,
+  scope,
+  sharedWorkerOptIn,
+  signingIn,
 }: {
   provider: string;
   account: string;
@@ -78,16 +109,41 @@ export function accountReuseDescription({
   unscoped: boolean;
   readOnly: boolean;
   oneAgent: boolean;
+  audience?: string;
+  scope?: EgressScope | null;
+  sharedWorkerOptIn?: boolean;
+  signingIn?: boolean;
 }): string {
-  const access = readOnly ? "read-only access" : "its full access";
-  const actsAs = `Commands this agent runs (shell, python) will act as ${account} with ${access}, without the approval prompts ${provider} tools ask for.`;
-  if (oneAgent) return actsAs;
-  const who = !sharedAgent
-    ? `This covers each of your agents whose ${service} service uses this account.`
-    : unscoped
-      ? "Every agent without a scope gets this."
-      : `Everyone using ${sharedAgent} gets this.`;
-  return `${actsAs} ${who}`;
+  const agents =
+    scope === "user"
+      ? "all your eligible agents"
+      : scope === "unscoped"
+        ? "eligible agents without a scope"
+        : null;
+  const commands = agents
+    ? `Commands on ${agents} that use the ${service} service with this account`
+    : "Commands this agent runs (shell, python)";
+  const access = readOnly
+    ? "read-only access"
+    : agents
+      ? "read and write access"
+      : "its full access";
+  const actsAs = `${commands} will act as ${account} with ${access}, without the approval prompts ${provider} tools ask for.`;
+  const who = oneAgent
+    ? undefined
+    : !sharedAgent
+      ? `This covers each of your agents whose ${service} service uses this account.`
+      : unscoped
+        ? "Every agent without a scope gets this."
+        : `Everyone using ${sharedAgent} gets this.`;
+  return [
+    actsAs,
+    !agents && (audience ?? who),
+    signingIn && scope === "user" && ALLOWED_AGENT_KEYS,
+    sharedWorkerWarning(scope === "user", sharedWorkerOptIn),
+  ]
+    .filter(Boolean)
+    .join(" ");
 }
 
 /**
@@ -136,15 +192,34 @@ export function personalSandboxRefusal(provider: string): string {
   return `Personal ${provider} accounts can't be used in this sandbox, which other users' commands share. Add an API key instead.`;
 }
 
-/** What a service that refuses other paths on a host also does to the administrator's services there, and for whom. */
-export function administratorLimitNote(scope: EgressScope): string {
-  const reach = {
-    user_agent: "for this agent only",
+function serviceReach(scope: EgressScope, agent = "this agent"): string {
+  return {
+    user_agent: `for ${agent} only`,
     user: "for all your agents that share your personal workspace",
-    shared: "for everyone using this agent",
+    shared: `for everyone using ${agent}`,
     unscoped: "for every agent without a scope",
   }[scope];
-  return `This also limits services from your administrator on these hosts, ${reach}.`;
+}
+
+/** What a service that refuses other paths on a host also does to the administrator's services there, and for whom. */
+export function administratorLimitNote(scope: EgressScope): string {
+  return `This also limits services from your administrator on these hosts, ${serviceReach(scope)}.`;
+}
+
+export function disableServiceWarning(
+  scope: EgressScope,
+  agent: string,
+  agents: readonly string[],
+  limitOnly: boolean,
+): string {
+  const reach =
+    scope === "user" && agents.length
+      ? `${serviceReach(scope)} (${agents.join(", ")})`
+      : serviceReach(scope, agent);
+  const effect = limitOnly
+    ? `This service's path limits will stop applying ${reach}. That may allow access to more paths.`
+    : `Agent Keys will stop using this service's key or account and enforcing its path limits ${reach}.`;
+  return `${effect} Other services may still apply. ${limitOnly ? "The rules" : "The key and rules"} stay saved.`;
 }
 
 /** What removing a limit gives back, to whom, by the scope its store has. */

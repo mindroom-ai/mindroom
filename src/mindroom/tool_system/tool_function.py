@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
+from uuid import uuid4
 
 from mindroom.llm.media import File, named_by_resource
 from mindroom.llm.provider import ToolSpec
 from mindroom.turn_restrictions import NO_TOOLS_DENIAL_MESSAGE, default_capability_denial_message
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
+    from collections.abc import Awaitable, Callable, Iterable, Iterator
 
     from mindroom.agent_loop.tools import NestedToolHost
     from mindroom.llm.media import Audio, Image, Video
@@ -20,12 +25,16 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import ToolExecution
     from mindroom.tool_system.authoring import CapabilityRequirement
     from mindroom.tool_system.invocation import ToolMiddleware
+    from mindroom.tool_system.output_files import ToolOutputFilePolicy
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.turn_restrictions import TurnRestrictions
 
 __all__ = [
     "CONFIRMATION_GATES",
     "EXPLICIT_CONFIRMATION_APPROVAL_TYPE",
+    "NATIVE_TOOL_FAILURE",
+    "NATIVE_TOOL_FAILURE_METADATA",
+    "OAUTH_CONNECTION_REQUIRED_KEY",
     "OUTPUT_PATH_ARGUMENT",
     "POLICY_CONFIRMATION_APPROVAL_TYPE",
     "SERVICE_ARGUMENT",
@@ -35,6 +44,7 @@ __all__ = [
     "ToolFunction",
     "ToolGate",
     "ToolOutcome",
+    "ToolReceiptText",
     "ToolRunBind",
     "ToolValue",
     "ToolkitClose",
@@ -42,8 +52,12 @@ __all__ = [
     "check_turn_restrictions",
     "close_toolkits",
     "connect_toolkits",
+    "is_oauth_connection_required_result",
+    "is_output_error_receipt",
     "media_reference",
     "normalize_output_path_argument",
+    "note_native_tool_failure",
+    "observe_raw_tool_result",
     "read_service",
     "read_shell_service",
     "read_tool_value",
@@ -55,9 +69,57 @@ type ToolkitClose = Callable[[], Awaitable[None]]
 type ToolkitConnect = Callable[[], Awaitable[ToolkitClose | None]]
 type ToolRunBind = Callable[[NestedToolHost], BoundToolRun]
 
+OAUTH_CONNECTION_REQUIRED_KEY = "oauth_connection_required"
 OUTPUT_PATH_ARGUMENT = "mindroom_output_path"
 SERVICE_ARGUMENT = "service"
 SERVICE_REQUIRES_MANAGED_CALL = "service=True requires a managed top-level run_shell_command call"
+
+# Internal worker metadata, never part of a tool's model-visible response.
+NATIVE_TOOL_FAILURE_METADATA = "native_tool_failure"
+NATIVE_TOOL_FAILURE = object()
+
+
+_RAW_RESULT_OBSERVER: ContextVar[Callable[[object], None] | None] = ContextVar("raw_tool_result_observer", default=None)
+
+
+@contextmanager
+def observe_raw_tool_result(observer: Callable[[object], None] | None) -> Iterator[Callable[[object], None] | None]:
+    """Bind a result observer; the output wrapper takes it out of scope while the tool body runs."""
+    previous = _RAW_RESULT_OBSERVER.get()
+    token = _RAW_RESULT_OBSERVER.set(observer)
+    try:
+        yield previous
+    finally:
+        _RAW_RESULT_OBSERVER.reset(token)
+
+
+def note_native_tool_failure() -> None:
+    """Notify the audit observer when a worker saved a native failure instead of returning it."""
+    if (observe := _RAW_RESULT_OBSERVER.get()) is not None:
+        observe(NATIVE_TOOL_FAILURE)
+
+
+def is_oauth_connection_required_result(result: object) -> bool:
+    """Return whether a tool answered with an OAuth connection prompt: the payload, or its JSON as a tool returns it."""
+    if isinstance(result, str):
+        # Most tool text is not a prompt; parse only text that could be one.
+        if OAUTH_CONNECTION_REQUIRED_KEY not in result:
+            return False
+        try:
+            result = json.loads(result)
+        except ValueError:
+            return False
+    return (
+        isinstance(result, Mapping) and cast("Mapping[str, object]", result).get(OAUTH_CONNECTION_REQUIRED_KEY) is True
+    )
+
+
+def is_output_error_receipt(result: object) -> bool:
+    """Recognize the output-file error envelope, including receipts that carry publication metadata."""
+    if not isinstance(result, dict) or result.keys() != {"mindroom_tool_output"}:
+        return False
+    payload = result["mindroom_tool_output"]
+    return isinstance(payload, dict) and payload.get("status") == "error" and isinstance(payload.get("error"), str)
 
 
 def read_shell_service(arguments: Mapping[str, Any] | None, *, allow: bool) -> bool:
@@ -76,11 +138,12 @@ def read_service(function: ToolFunction, arguments: Mapping[str, Any] | None, *,
     if function.offer_service:
         return read_shell_service(arguments, allow=allow)
     if (
-        (function.registered_toolkit, function.name) == ("shell", "run_unsandboxed_shell_command")
+        function.registered_toolkit == "shell"
+        and function.name in {"run_unsandboxed_shell_command", "run_worker_command"}
         and arguments is not None
         and SERVICE_ARGUMENT in arguments
     ):
-        msg = "service is not supported for run_unsandboxed_shell_command"
+        msg = f"service is not supported for {function.name}"
         raise ValueError(msg)
     return False
 
@@ -99,8 +162,6 @@ class ToolGate(StrEnum):
     POLICY = "policy"
     # An approval rule asks a human as the first phase of the background job the call runs as; its run goes on.
     JOB = "job"
-    # The delegation driver runs the call's child agent outside the loop; its run pauses until the child answers.
-    DELEGATION = "delegation"
 
 
 # Authored confirmation that neither a timed grant nor an auto-approve window can satisfy.
@@ -127,9 +188,12 @@ class ToolFunction:
     ``parameters`` is the final JSON schema the model receives; readers must not mutate it.
     ``nullable_optional_parameters`` names derived parameters whose ``None`` branch ``parameters`` omitted because
     their default is ``None``, so execution-side validation still accepts explicit JSON ``null`` for them.
+    ``literal_arguments`` names arguments that bypass model-string coercion (for example, a selector named "null").
+    ``strict_boolean_arguments`` must be booleans or null before approval or dispatch, even if not advertised.
     ``compat_parameters`` names entrypoint parameters intentionally omitted from an open ``parameters`` schema for
     compactness or capability gating, so scheduled-call validation still accepts and type-checks them against the
     entrypoint without reopening parameters hidden because an action was disabled.
+    ``scheduled_call_rejection`` is an optional side-effect-free check for the scheduler after schema validation.
     ``description`` and ``strict`` are None when the tool never set them, which the wire omits.
     ``output_schema`` and ``returns`` are discovery metadata only, not part of the provider tool definition.
     ``managed_description``, if set, replaces the description when ``background_after`` is projected.
@@ -140,7 +204,8 @@ class ToolFunction:
     ``offer_background_after`` and ``offer_output_path`` control whether the model-facing schema projects the reserved
     ``background_after`` and ``mindroom_output_path`` parameters; runtime job execution and large-result auto-save stay
     active even when a function opts out of advertising them. ``allow_output_files`` controls whether the framework
-    may write a result to the workspace at all, including CLI result projection.
+    may write a result to the workspace at all, including CLI result projection. ``output_file_policy`` carries
+    the configured auto-save policy for a result delivered without running the wrapped entrypoint.
     ``middleware`` is the function's own policy, which every call of it runs inside whatever policy the caller runs.
     ``bind_run``, if set, adds innermost middleware for the duration of a native run.
     ``toolkit`` is the authored toolkit an agent is offered the function from, which approvals, scheduled calls, and
@@ -151,18 +216,26 @@ class ToolFunction:
     team's delegation. The MCP gateway adapts the function a call names alone (``toolkit_function``) and sets only its
     ``registered_toolkit``, from the tool entry the call names; the gateway's search adapts a selected toolkit whole
     and sets neither. A script call's function carries both, set where the script policy checks its grant.
+    ``builtin_origin`` is the original (toolkit, function name) for a built-in offered under an alias. It describes
+    the implementation's result contract, not the identity used for authorization or dispatch.
     """
 
     name: str
     toolkit: str | None = None
     registered_toolkit: str | None = None
+    builtin_origin: tuple[str, str] | None = None
+    # Some native tools also return raw content: inspect their typed error before the result is rendered or masked.
+    audit_failure_type: type[str] | None = None
     description: str | None
     parameters: Mapping[str, Any]
     output_schema: dict[str, Any] | None = None
     returns: str | None = None
     managed_description: str | None = None
     nullable_optional_parameters: frozenset[str] = frozenset()
+    literal_arguments: frozenset[str] = frozenset()
+    strict_boolean_arguments: tuple[str, ...] = ()
     compat_parameters: frozenset[str] = frozenset()
+    scheduled_call_rejection: Callable[[ToolRuntimeContext, Mapping[str, object]], str | None] | None = None
     strict: bool | None = None
     gate: ToolGate | None = None
     require_explicit_approval: bool = False
@@ -179,6 +252,7 @@ class ToolFunction:
     offer_service: bool = False
     offer_output_path: bool = True
     allow_output_files: bool = True
+    output_file_policy: ToolOutputFilePolicy | None = None
     # Only tools explicitly proven not to mutate may be replayed after an uncertain outcome.
     read_only: bool = False
     required_capability: CapabilityRequirement = None
@@ -211,7 +285,7 @@ class ToolFunction:
         return self.read_only and normalize_output_path_argument((arguments or {}).get(OUTPUT_PATH_ARGUMENT)) is None
 
     def planned_execution(self, call_id: str, arguments: dict[str, Any] | None) -> ToolExecution:
-        """Return the execution a call of this function starts as, before it runs.
+        """Create the execution record before the call runs.
 
         A call whose gate pauses its run starts paused. A confirmation an approval rule asks for stores
         ``POLICY_CONFIRMATION_APPROVAL_TYPE``, which decides how it is approved.
@@ -223,8 +297,7 @@ class ToolFunction:
         execution = ToolExecution(tool_call_id=call_id, tool_name=self.name, tool_args=arguments)
         if self.gate in CONFIRMATION_GATES:
             execution.requires_confirmation = True
-        if self.gate is ToolGate.DELEGATION:
-            execution.external_execution_required = True
+            execution.pause_id = str(uuid4())
         if self.gate is ToolGate.POLICY:
             execution.approval_type = POLICY_CONFIRMATION_APPROVAL_TYPE
         elif self.gate is ToolGate.CONFIRM and self.require_explicit_approval:
@@ -271,6 +344,12 @@ async def close_toolkits(closes: list[ToolkitClose]) -> None:
     """Close what ``connect_toolkits`` connected, the last one first, emptying ``closes``."""
     while closes:
         await closes.pop()()
+
+
+class ToolReceiptText(str):
+    """A job or output-file receipt with ordinary string behavior on the wire."""
+
+    __slots__ = ()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

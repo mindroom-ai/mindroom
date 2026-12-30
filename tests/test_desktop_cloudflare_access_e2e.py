@@ -35,12 +35,12 @@ from aiohttp import web
 from nio.store import SqliteMemoryStore
 
 from mindroom.desktop.client import DesktopResponseRouter
-from mindroom.desktop.pairing import confirm_desktop_pairing, create_desktop_pairing
+from mindroom.desktop.credentials import pair_desktop_computer
+from mindroom.desktop.pairing import create_desktop_pairing
 from mindroom.desktop.pairing_receiver import _DesktopPairingReceiver
 from mindroom.desktop.protocol import DesktopCommand, DesktopResponse, desktop_pairing_verification
 from mindroom.desktop.session import load_desktop_session
 from mindroom.matrix.client_session import MindRoomAsyncClient, matrix_client_config
-from mindroom.matrix.device_identity import PinnedMatrixDevice
 from tests.runtime_fixture_helpers import test_runtime_paths as make_runtime_paths
 
 if TYPE_CHECKING:
@@ -478,7 +478,7 @@ def test_desktop_setup_pairs_through_cloudflare_access(tmp_path: Path) -> None:
         paired = _pair_through_setup(cloud, local)
         homeserver = cloud.homeserver
         verification = desktop_pairing_verification(paired.token, paired.ed25519)
-        confirmed = confirm_desktop_pairing(
+        confirmed = pair_desktop_computer(
             cloud.runtime_paths,
             token=paired.token,
             requester_id=REQUESTER,
@@ -489,7 +489,7 @@ def test_desktop_setup_pairs_through_cloudflare_access(tmp_path: Path) -> None:
     assert f"!desktop confirm {paired.token} {verification}" in paired.output
     assert homeserver.rejected == []
     assert homeserver.unhandled == []
-    assert (confirmed.device_user_id, confirmed.device_id, confirmed.device_ed25519) == (
+    assert (confirmed.pin.user_id, confirmed.pin.device_id, confirmed.pin.ed25519) == (
         REQUESTER,
         DESKTOP_DEVICE,
         paired.ed25519,
@@ -583,7 +583,7 @@ def test_desktop_bridge_answers_controller_through_cloudflare_access(tmp_path: P
 
     with _cloud_side(tmp_path, access_token) as cloud:
         paired = _pair_through_setup(cloud, local)
-        confirm_desktop_pairing(
+        computer = pair_desktop_computer(
             cloud.runtime_paths,
             token=paired.token,
             requester_id=REQUESTER,
@@ -604,9 +604,8 @@ def test_desktop_bridge_answers_controller_through_cloudflare_access(tmp_path: P
 
         async def request_status() -> DesktopResponse:
             router = DesktopResponseRouter(cloud.controller)
-            target = PinnedMatrixDevice(REQUESTER, DESKTOP_DEVICE, paired.ed25519)
             # Below the 30 s cloud-loop wait so the router's own timeout message is reported.
-            return await router.request(target, command, timeout_seconds=20)
+            return await router.request(computer.pin, command, timeout_seconds=20)
 
         with _running_bridge(local) as output:
             response = cloud.run(request_status())

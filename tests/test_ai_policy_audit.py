@@ -24,6 +24,8 @@ from mindroom.config.calls import RealtimeCallProfile
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
+from mindroom.config.personal_agents import PersonalAgentRoster, PersonalAgentRosterEntry
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.config.voice import SpeechServiceConfig
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.credentials.manager import CredentialsManager
@@ -122,7 +124,7 @@ def mixed_trust() -> Config:
                     "display_name": "Mind",
                     "model": "default@high",
                     "cheap_model": "onbox",
-                    "compaction": {"model": "default", "fallback_model": "onbox"},
+                    "compaction": {"model": "default"},
                     "participation": {},
                     "mid_turn": {},
                     "cold_cache": {},
@@ -172,6 +174,21 @@ def mixed_trust() -> Config:
             "plugins": [{"path": "./private/plugin.py"}, {"path": "disabled-plugin", "enabled": False}],
         },
     )
+
+
+def test_offline_plugin_team_does_not_invent_mem0_destinations() -> None:
+    """A missing personal agent is not an inheriting Mem0 agent."""
+    config = Config.model_validate(
+        {
+            "agents": {"writer": {"display_name": "Writer", "memory_backend": "plugin:notes"}},
+            "personal_agents": {"pet": {"agent": {"display_name": "Pet", "memory_backend": "plugin:notes"}}},
+            "teams": {"research": {"display_name": "R", "role": "Help", "agents": ["writer", "pet_a"]}},
+        },
+        context={"allow_unexpanded_personal_agents": True},
+    )
+    assert not embedder_in_use(config)
+    sites = _primary_by_site(audit_ai_policy(config))
+    assert {"memory.embedder", "memory.llm", "memory.auto_flush.extractor.model"}.isdisjoint(sites)
 
 
 def test_audit_mixed_trust(mixed_trust: Config) -> None:
@@ -237,9 +254,12 @@ def test_audit_mixed_trust(mixed_trust: Config) -> None:
     )
     assert (second["destination"], second["verdict"]) == ("models.backup", "ALLOW")
     assert first["hint"] == "purposes.chat replaces default; include 'local' to allow both"
-    assert "agents.mind.compaction.fallback_model" in {
-        row["site"] for row in report["entries"] if row["fallback_of"] == "agents.mind.compaction.model"
-    }
+    assert [
+        row["destination"] for row in report["entries"] if row["fallback_of"] == "agents.mind.compaction.model"
+    ] == [
+        "models.onbox",
+        "models.default@high",
+    ]
     assert "unresolved" in report["ungoverned_egress"]["plugins[0]"]
     assert report["ungoverned_egress"].keys() == {
         "mcp_servers.extra",
@@ -291,34 +311,104 @@ def test_audit_manual_compaction_when_automatic_compaction_is_disabled() -> None
             "agents": {
                 "mind": {
                     "display_name": "Mind",
-                    "compaction": {"enabled": False, "model": "summary", "fallback_model": "backup"},
+                    "compaction": {"enabled": False, "model": "summary"},
                 },
             },
         },
     )
-    destinations = {row["site"]: row["destination"] for row in audit_ai_policy(config)["entries"]}
-    assert destinations["agents.mind.compaction.model"] == "models.summary"
-    assert destinations["agents.mind.compaction.fallback_model"] == "models.backup"
+    config.models["summary"].fallbacks = ["backup"]
+    assert [
+        row["destination"]
+        for row in audit_ai_policy(config)["entries"]
+        if row["site"] == "agents.mind.compaction.model"
+    ] == ["models.summary", "models.backup", "models.default"]
+
+
+def test_audit_compaction_omits_fallbacks_without_a_usable_summary_budget() -> None:
+    """Neither a missing window nor one below the retry floor creates a degraded compaction route."""
+    config = Config.model_validate(
+        {
+            "ai_policy": {"default": ["local"]},
+            "models": {
+                "default": {"provider": "openai", "id": "reply", "context_window": 4000, "tags": ["local"]},
+                "summary": {
+                    "provider": "openai",
+                    "id": "summary",
+                    "context_window": 100_000,
+                    "tags": ["local"],
+                    "fallbacks": ["unknown", "tiny", "backup"],
+                },
+                "unknown": {"provider": "openai", "id": "unknown", "tags": ["cloud"]},
+                "tiny": {"provider": "openai", "id": "tiny", "context_window": 4000, "tags": ["cloud"]},
+                "backup": {"provider": "openai", "id": "backup", "context_window": 100_000, "tags": ["local"]},
+            },
+            "agents": {"mind": {"display_name": "Mind", "compaction": {"model": "summary", "reserve_tokens": 500}}},
+        },
+    )
+    report = audit_ai_policy(config)
+    assert [
+        (row["destination"], row["verdict"])
+        for row in report["entries"]
+        if row["site"] == "agents.mind.compaction.model"
+    ] == [("models.summary", "ALLOW"), ("models.backup", "ALLOW")]
+    assert report["degraded_fallback_count"] == 0
+
+
+@pytest.mark.parametrize(
+    ("summary", "active", "authored_fallback"),
+    [("summary@high", "reply", "reply@high"), ("summary", "reply@high", "reply")],
+)
+def test_audit_compaction_deduplicates_implicit_fallback_at_default_reasoning_level(
+    summary: str,
+    active: str,
+    authored_fallback: str,
+) -> None:
+    """The authored fallback already represents the reply route at the same reasoning level."""
+    config = Config.model_validate(
+        {
+            "models": {
+                "summary": {
+                    "provider": "openai",
+                    "id": "summary",
+                    "context_window": 100_000,
+                    "reasoning": {"levels": ["high"], "default": "high"},
+                    "fallbacks": ["reply"],
+                },
+                "reply": {
+                    "provider": "openai",
+                    "id": "reply",
+                    "context_window": 100_000,
+                    "reasoning": {"levels": ["low", "high"], "default": "high"},
+                },
+            },
+            "agents": {"mind": {"display_name": "Mind", "model": active, "compaction": {"model": summary}}},
+        },
+    )
+    assert [
+        row["destination"]
+        for row in audit_ai_policy(config)["entries"]
+        if row["site"] == "agents.mind.compaction.model"
+    ] == [f"models.{summary}", f"models.{authored_fallback}"]
 
 
 def test_audit_ad_hoc_team_compaction_when_every_agent_overrides_it() -> None:
-    """Ad hoc teams use defaults for compaction even when their members clear the fallback."""
+    """Ad hoc teams use defaults for compaction even when their members clear the summary model."""
     config = Config.model_validate(
         {
             "models": {
                 name: {"provider": "openai", "id": name, "context_window": 100_000}
                 for name in ("default", "member", "backup")
             },
-            "defaults": {"compaction": {"fallback_model": "backup"}},
+            "defaults": {"compaction": {"model": "backup"}},
             "agents": {
-                name: {"display_name": name, "model": "member", "compaction": {"fallback_model": None}}
+                name: {"display_name": name, "model": "member", "compaction": {"model": None}}
                 for name in ("mind", "guest")
             },
         },
     )
-    destinations = {row["site"]: row["destination"] for row in audit_ai_policy(config)["entries"]}
-    assert destinations["defaults.compaction.model"] == "models.default"
-    assert destinations["defaults.compaction.fallback_model"] == "models.backup"
+    assert [
+        row["destination"] for row in audit_ai_policy(config)["entries"] if row["site"] == "defaults.compaction.model"
+    ] == ["models.backup", "models.default"]
     solo = config.model_copy(update={"agents": {"mind": config.agents["mind"]}})
     assert not any(".compaction." in row["site"] for row in audit_ai_policy(solo)["entries"])
 
@@ -485,6 +575,33 @@ def test_strict_audits_subagent_allowlists_under_target_zones(tmp_path: Path, ca
     if case == "mixed":
         expected[f"{site}.allowed_subagent_models.cloud"] = "ALLOW"
     assert rows == expected
+
+
+def test_strict_audits_another_agents_subagent_under_its_wider_zone(tmp_path: Path) -> None:
+    """A model the caller's zone refuses stays usable by another agent's subagent whose own zone allows it."""
+    source = _audit_source()
+    source.pop("ai_policy")
+    source["models"]["cloud"]["tags"] = ["cloud"]
+    source["agents"] = {
+        "leader": {
+            "display_name": "Leader",
+            "allow_ai_tags": ["local"],
+            "delegate_to": ["leader", "worker"],
+            "allowed_subagent_models": ["default", "cloud"],
+        },
+        "worker": {"display_name": "Worker"},
+    }
+
+    report = _strict_report(_write_config(tmp_path, source), exit_code=1)
+    primary = _primary_by_site(report)
+    rows = {key: row["verdict"] for key, row in primary.items() if ".allowed_subagent_models." in key}
+    assert report["blocked_primary_count"] == 1
+    assert rows == {
+        "agents.leader.allowed_subagent_models.default": "ALLOW",
+        "agents.leader.allowed_subagent_models.cloud": "BLOCK",
+        "agents.leader.delegate_to.worker.allowed_subagent_models.default": "ALLOW",
+        "agents.leader.delegate_to.worker.allowed_subagent_models.cloud": "ALLOW",
+    }
 
 
 def test_strict_ignores_dormant_reranker(tmp_path: Path) -> None:
@@ -1002,6 +1119,25 @@ def test_strict_memory_respects_effective_backend_and_private_knowledge(
     assert embedder_in_use(Config.model_validate(source)) is ("memory.embedder" in blocked)
     entries = _strict_report(path, exit_code=int(bool(blocked)))["entries"]
     assert {row["site"] for row in entries if row["verdict"] == "BLOCK"} == blocked
+
+
+@pytest.mark.parametrize("enabled", [False, True], ids=["recall-off", "recall-on"])
+@pytest.mark.parametrize("backend", ["none", "file"], ids=["memory-off", "semantic-memory"])
+def test_strict_counts_recall_embedder_once(tmp_path: Path, enabled: bool, backend: str) -> None:
+    """Recall can use the embedder independently of semantic memory without duplicating its audit row."""
+    source = _audit_source()
+    source["recall"] = {"enabled": enabled}
+    source["memory"] = {
+        "backend": backend,
+        "search": {"mode": "semantic"},
+        "embedder": {"provider": "openai", "config": {"model": "fixture", "host": "https://embed.example/v1"}},
+    }
+    source["ai_policy"]["purposes"] = {"embedding": []}
+    blocked = enabled or backend == "file"
+    report = _strict_report(_write_config(tmp_path, source), exit_code=int(blocked))
+    rows = [(row["purpose"], row["verdict"]) for row in report["entries"] if row["site"] == "memory.embedder"]
+    assert rows == ([("embedding", "BLOCK")] if blocked else [])
+    assert report["blocked_primary_count"] == int(blocked)
 
 
 @pytest.mark.parametrize("has_plugin", [False, True])
@@ -1554,6 +1690,74 @@ def test_strict_audits_agent_team_and_personal_zones(tmp_path: Path, global_poli
     assert "typo" in result.output
 
 
+@pytest.mark.parametrize(
+    ("template_zone", "user_zone"),
+    [(None, ["local"]), (["local"], ["local", "cloud"]), (["local"], "any"), (["local"], None)],
+    ids=["user-only", "wider-list", "any", "null"],
+)
+def test_audits_each_users_zone_without_global_policy_or_agents(
+    tmp_path: Path,
+    template_zone: list[str] | None,
+    user_zone: object,
+) -> None:
+    """One user's override is audited under the narrowed zone before that user has an agent."""
+    source = {
+        "models": {"default": {"provider": "openai", "id": "test", "tags": ["cloud"]}},
+        "personal_agents": {
+            "pet": {
+                "agent": {"display_name": "Pet", "allow_ai_tags": template_zone},
+                "users": {"@alice:example.org": {"allow_ai_tags": user_zone}, "@bob:example.org": {"role": "Help"}},
+            },
+        },
+        "memory": "none",
+    }
+    path = _write_config(tmp_path, source)
+    zoned = ["personal_agents.pet.users[@alice:example.org]"]
+    if template_zone is not None:
+        zoned += ["personal_agents.pet.agent", "personal_agents.pet.users[@bob:example.org]"]
+
+    report = _strict_report(path, exit_code=1, blocked_only=True)
+
+    assert report["active"]
+    assert {row["site"] for row in report["entries"]} == {
+        f"{site}{suffix}" for site in zoned for suffix in ("", ".thread_summary")
+    }
+    config = Config.model_validate(source)
+    with capture_logs() as logs:
+        warn_about_config_risks(config, test_runtime_paths(tmp_path / "runtime"))
+    assert any(f"{zoned[0]}: models.default is blocked" in log["event"] for log in logs)
+
+
+@pytest.mark.parametrize(
+    ("user_tag", "unknown", "exit_code"),
+    [("lcoal", "lcoal", 1), (" lcoal ", "lcoal", 1), (" local ", None, 0), (b"lcoal", "lcoal", 1)],
+    ids=["typo", "padded-typo", "padded", "binary-typo"],
+)
+def test_audit_warns_about_user_tags_that_narrowing_drops(
+    tmp_path: Path,
+    user_tag: str | bytes,
+    unknown: str | None,
+    exit_code: int,
+) -> None:
+    """A misspelled user tag under a template zone denies everything, so it is still reported as unknown."""
+    source = {
+        "models": {"default": {"provider": "ollama", "id": "test", "tags": ["local"]}},
+        "personal_agents": {
+            "pet": {
+                "agent": {"display_name": "Pet", "allow_ai_tags": ["local"]},
+                "users": {"@alice:example.org": {"allow_ai_tags": [user_tag]}},
+            },
+        },
+        "memory": "none",
+    }
+
+    report = _strict_report(_write_config(tmp_path, source), exit_code=exit_code)
+
+    prefix = "ai_policy tags matching no configured destination: "
+    warnings = [message for _, message in report["findings"] if message.startswith(prefix)]
+    assert warnings == ([f"{prefix}{unknown}"] if unknown else [])
+
+
 @pytest.mark.parametrize(("collection", "name"), [("agents", "local"), ("teams", "pair")])
 def test_strict_audits_zoned_thread_summaries(tmp_path: Path, collection: str, name: str) -> None:
     """A zoned entity may override a disallowed default summary model with a local model."""
@@ -1685,6 +1889,62 @@ def test_strict_audits_call_responder_model_under_the_assigned_agents_zone(
     assert (blocked[site]["purpose"], blocked[site]["destination"]) == ("chat", "models.cloud")
 
 
+@pytest.mark.parametrize(("backend", "field"), [("live", "agent_model"), ("cascaded", "model")])
+def test_audit_projects_template_call_responder_only_for_users_who_inherit_it(
+    tmp_path: Path,
+    backend: str,
+    field: str,
+) -> None:
+    """An explicit call profile replaces the template's for one onboarded user, not the others."""
+    speech = {"model": "speech", "credentials_service": "openai"}
+    transport = {"stt": speech, "tts": speech} if backend == "cascaded" else {**speech, "voice": "cedar"}
+    source = {
+        "models": {
+            "default": {"provider": "ollama", "id": "test", "tags": ["local"]},
+            "cloud": {"provider": "openai", "id": "test", "tags": ["cloud"]},
+        },
+        "personal_agents": {
+            "pet": {
+                "agent": {"display_name": "Pet"},
+                "users": {"@alice:example.org": {"allow_ai_tags": ["local"]}, "@bob:example.org": {"role": "Help"}},
+            },
+        },
+        "calls": {
+            "enabled": True,
+            "agents": {"pet": "general", "pet_alice": "restricted"},
+            "profiles": {
+                "general": {**transport, "backend": backend, field: "cloud"},
+                "restricted": {**transport, "backend": backend, field: "default"},
+            },
+        },
+        "memory": "none",
+    }
+    roster = PersonalAgentRoster(
+        entries=[
+            PersonalAgentRosterEntry(
+                template="pet",
+                user_id=f"@{user}:example.org",
+                username=user,
+                agent_name=f"pet_{user}",
+                matrix_username=None,
+                user_display_name=user,
+                source_room_id="!lobby:example.org",
+            )
+            for user in ("alice", "bob")
+        ],
+    )
+    config = validate_config_with_runtime(source, test_runtime_paths(tmp_path), roster=roster)
+
+    rows = _primary_by_site(audit_ai_policy(config))
+
+    general = f"calls.profiles.general.{field}"
+    assert f"personal_agents.pet.users[@alice:example.org].{general}" not in rows
+    alice = rows[f"agents.pet_alice.calls.profiles.restricted.{field}"]
+    assert (alice["destination"], alice["verdict"]) == ("models.default", "ALLOW")
+    bob = rows[f"personal_agents.pet.users[@bob:example.org].{general}"]
+    assert (bob["destination"], bob["verdict"]) == ("models.cloud", "ALLOW")
+
+
 @pytest.mark.parametrize("global_policy", [None, {"default": ["local", "remote"]}])
 def test_strict_audits_configured_team_member_chat_under_team_meet(
     tmp_path: Path,
@@ -1813,3 +2073,42 @@ def test_strict_audits_reactive_trigger_triage_under_target_scope(
     }
     assert primary["reactive_triggers.watch_open.triage"]["verdict"] == "ALLOW"
     assert primary["reactive_triggers.watch_local_ok.triage"]["verdict"] == "ALLOW"
+
+
+def test_audit_guarded_codex_uses_the_standard_fallback_policy() -> None:
+    """Show all authored candidates in order, including those reachable after an excluded model."""
+    config = Config.model_validate(
+        {
+            "ai_policy": {"default": ["allowed"]},
+            "models": {
+                "default": {
+                    "provider": "codex",
+                    "id": "gpt-5.6-sol",
+                    "tags": ["allowed"],
+                    "fallbacks": ["broker", "direct", "personal"],
+                    "extra_kwargs": {
+                        "connection": "work",
+                        "auth_scope": "user",
+                        "require_included_usage": True,
+                    },
+                },
+                "direct": {"provider": "openai", "id": "gpt-5.6-sol"},
+                "broker": {"provider": "openrouter", "id": "openai/gpt-5.6-sol", "tags": ["allowed"]},
+                "personal": {
+                    "provider": "codex",
+                    "id": "gpt-5.6-sol",
+                    "tags": ["allowed"],
+                    "extra_kwargs": {"connection": "personal", "auth_scope": "user"},
+                },
+            },
+            "agents": {"mind": {"display_name": "Mind", "model": "default", "skill_learning": {"model": "default"}}},
+        },
+    )
+    rows = audit_ai_policy(config)["entries"]
+    for site in ("agents.mind", "defaults.composer_edit_model", "defaults.thread_summary_model"):
+        assert [(row["destination"], row["verdict"]) for row in rows if row["site"] == site] == [
+            ("models.default", "ALLOW"),
+            ("models.broker", "ALLOW"),
+            ("models.direct", "EXCLUDED"),
+            ("models.personal", "ALLOW"),
+        ]

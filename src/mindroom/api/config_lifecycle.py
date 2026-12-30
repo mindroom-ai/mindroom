@@ -52,6 +52,7 @@ __all__ = [
     "config_journal_pending_restart",
     "config_pending_restart",
     "config_uses_includes",
+    "embedded_room_api_app",
     "last_good_runtime_config",
     "load_config_into_app",
     "publish_runtime_paths",
@@ -126,6 +127,27 @@ def register_api_app(api_app: FastAPI) -> None:
     """Register one live API app so external config writers can advance its snapshot."""
     with _REGISTERED_API_APPS_LOCK:
         _REGISTERED_API_APPS.add(api_app)
+
+
+def embedded_room_api_app(runtime_paths: constants.RuntimePaths) -> FastAPI | None:
+    """Return the unique registered embedded app serving room reads for this runtime, if any."""
+    with _REGISTERED_API_APPS_LOCK:
+        matches: list[FastAPI] = []
+        for api_app in list(_REGISTERED_API_APPS):
+            try:
+                state = app_state(api_app)
+            except TypeError:
+                continue
+            api_state = state.api_state
+            # Only _commit and publish_runtime_paths write runtime_paths, and both hold _REGISTERED_API_APPS_LOCK.
+            if (
+                state.embedded is not None
+                and state.room_members is not None
+                and api_state is not None
+                and api_state.snapshot.runtime_paths == runtime_paths
+            ):
+                matches.append(api_app)
+        return matches[0] if len(matches) == 1 else None
 
 
 def _registered_api_states() -> list[ApiState]:
@@ -214,7 +236,8 @@ def _published_snapshot(
 
 def publish_runtime_paths(state: ApiState, runtime_paths: constants.RuntimePaths) -> bool:
     """Publish the snapshot again for ``runtime_paths``, dropping what was loaded for other paths; return whether they changed."""
-    with state.config_lock:
+    # Serialize runtime moves with app discovery, in the same registry-before-state order as _commit.
+    with _REGISTERED_API_APPS_LOCK, state.config_lock:
         current = state.snapshot
         changed = current.runtime_paths != runtime_paths
         state.snapshot = (
@@ -366,12 +389,19 @@ def _reconcile_knowledge_mode(
         reconcile_knowledge_mode_transition_states(previous, current, runtime_paths)
 
 
-def load_config_into_app(runtime_paths: constants.RuntimePaths, api_app: FastAPI) -> ConfigLoad:
-    """Load config from disk into one API app's committed config cache unless a newer commit wins."""
+def load_config_into_app(
+    runtime_paths: constants.RuntimePaths,
+    api_app: FastAPI,
+    *,
+    shutdown_pending: Callable[[], bool] | None = None,
+) -> ConfigLoad:
+    """Load config from disk unless shutdown began or a newer commit won."""
     state = require_api_state(api_app)
     snapshot = state.snapshot
     attempt = load_config_attempt(runtime_paths)
     with state.config_lock:
+        if shutdown_pending is not None and shutdown_pending():
+            return replace(attempt, superseded=True)
         current = state.snapshot
         if current.revision != snapshot.revision or current.runtime_paths != runtime_paths:
             logger.info(

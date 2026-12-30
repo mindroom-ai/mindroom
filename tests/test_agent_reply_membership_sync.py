@@ -56,6 +56,9 @@ class _Bot:
     def schedule_pending_invite_reconciliation(self) -> None:
         self.calls.log.append((self.name, "invites"))
 
+    def personal_room_reply_memberships_published(self, live_join: tuple[str, str] | None = None) -> None:
+        """Ignore personal-room onboarding in this fake."""
+
     async def revoke_reply_authorized_calls(self) -> None:
         if self.failures:
             raise self.failures.pop(0)
@@ -106,6 +109,7 @@ def test_history_loss_invalidates_grants_and_revokes_every_bots_calls_before_adm
     memberships = MagicMock(spec=AgentReplyMembershipIndex)
     bots, calls = _fleet("router", "voice")
     membership_sync = AgentReplyMembershipSync(memberships, lambda: bots)
+    uncertainty = MagicMock()
     config = Config()
     _open(membership_sync, config)
 
@@ -115,7 +119,10 @@ def test_history_loss_invalidates_grants_and_revokes_every_bots_calls_before_adm
         _ingestion_admission(IngestionRecordDisposition.HISTORY_LOSS, room_id="!uncertain:localhost"),
         None,
         observer_user_id=_OBSERVER,
+        on_observer_uncertainty=uncertainty,
     )
+
+    uncertainty.assert_called_once_with(None)
 
     memberships.invalidate_observer.assert_called_once_with(config, _OBSERVER, reason="uncertain_sync_response")
     memberships.invalidate.assert_not_called()
@@ -211,11 +218,24 @@ def test_room_fence_revokes_every_bots_calls_before_admission(
     memberships.mark_room_unready.return_value = grant_changed
     bots, calls = _fleet("router", "voice")
     membership_sync = AgentReplyMembershipSync(memberships, lambda: bots)
+    uncertainty = MagicMock()
     config = Config()
     _open(membership_sync, config)
     runtime_paths = test_runtime_paths(tmp_path)
 
-    membership_sync.pre_admit_ingestion(config, runtime_paths, admission, provenance, observer_user_id=_OBSERVER)
+    membership_sync.pre_admit_ingestion(
+        config,
+        runtime_paths,
+        admission,
+        provenance,
+        observer_user_id=_OBSERVER,
+        on_observer_uncertainty=uncertainty,
+    )
+
+    if provenance is nio.TimelineEventProvenance.RECOVERED:
+        uncertainty.assert_called_once_with("!departed:localhost")
+    else:
+        uncertainty.assert_not_called()
 
     memberships.mark_room_unready.assert_called_once_with(
         config,

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from functools import cache
 from itertools import pairwise
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal, cast
 
 import yaml
 from pydantic import (
@@ -14,6 +14,7 @@ from pydantic import (
     ConfigDict,
     Field,
     PrivateAttr,
+    StrictStr,
     ValidationError,
     ValidationInfo,
     field_validator,
@@ -56,6 +57,7 @@ from mindroom.config.matrix import (
     EventJournalConfig,
     MatrixSpaceConfig,
     MatrixSyncConfig,
+    MatrixUserConfig,
     MindRoomUserConfig,
     ServerEmojiConfig,
 )
@@ -68,26 +70,33 @@ from mindroom.config.models import (
     ModelConfig,
     ModelTable,
     RouterConfig,
+    effective_model_reference,
+    fallback_references,
     reject_unmergeable_spellings,
     split_model_reference,
     unsupported_level_message,
 )
-from mindroom.config.personal_agents import PersonalAgentTemplateConfig  # noqa: TC001
+from mindroom.config.personal_agents import (
+    PersonalAgentTemplateConfig,
+    is_possible_unexpanded_personal_agent_name,
+)
 from mindroom.config.personal_rooms import PersonalRoomsConfig  # noqa: TC001
 from mindroom.config.plugin import PluginEntryConfig  # noqa: TC001
+from mindroom.config.recall import RecallConfig
 from mindroom.config.resolution import (
     ResolvedAgent,
     ResolvedScope,
     agent_policy,
     agent_tool_facts,
-    authored_compaction_model_fields,
     authored_tool_entries,
     automation_block_reason,
     configured_entity,
     expand_tool_names,
     memory_backend,
+    memory_plugin_selectors,
     resolve_agent,
     resolve_scope,
+    team_memory_backend,
     uses_knowledge_graph,
 )
 from mindroom.config.resolution import cheap_model as agent_cheap_model
@@ -130,6 +139,8 @@ from mindroom.matrix_identifiers import (
 from mindroom.mcp.config import MCPServerConfig, normalize_mcp_server_id
 from mindroom.prompt_templates import render_prompt_template, validate_prompt_template_fields
 from mindroom.prompts import PROMPT_DEFAULT_NAMES, PROMPT_DEFAULTS
+from mindroom.providers.identity import configured_model_prices, model_identity
+from mindroom.providers.names import provider_route
 from mindroom.room_settings import REPLY_MODE, THREAD_MODE, resolve_room_setting
 from mindroom.tool_system.worker_routing import unsupported_shared_only_integration_names
 from mindroom.workspaces import runs_in_sandbox_runner, validate_workspace_template_dir
@@ -346,6 +357,11 @@ def _context_runtime_paths(info: ValidationInfo) -> RuntimePaths | None:
     return info.context.get("runtime_paths") if isinstance(info.context, dict) else None
 
 
+def _allows_unexpanded_personal_agents(info: ValidationInfo) -> bool:
+    """Return whether runtime validation deliberately left the personal-agent roster unexpanded."""
+    return isinstance(info.context, dict) and bool(info.context.get("allow_unexpanded_personal_agents"))
+
+
 class Config(BaseModel):
     """Complete configuration from YAML."""
 
@@ -353,6 +369,7 @@ class Config(BaseModel):
     # use mindroom.config.runtime.load_config or validate_config_with_runtime.
     # Config carries API keys, so rendered validation errors must never echo input values.
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    _headless_model_stage: object = PrivateAttr(default=None)
     _source_files: frozenset[Path] = PrivateAttr(default=frozenset())
     _source_fingerprint: str | None = PrivateAttr(default=None)
     _uses_includes: bool = PrivateAttr(default=False)
@@ -361,6 +378,7 @@ class Config(BaseModel):
     _personal_agent_instances: dict[str, PersonalAgentInstance] = PrivateAttr(default_factory=dict)
     _personal_agent_call_templates: dict[str, str] = PrivateAttr(default_factory=dict)
     _personal_agent_call_agents: dict[str, str] = PrivateAttr(default_factory=dict)
+    _allows_unexpanded_team_members: bool = PrivateAttr(default=False)
     _generated_agent_dumps: dict[str, dict[str, Any]] = PrivateAttr(default_factory=dict)
     _generated_agents: dict[str, GeneratedAgentInfo] = PrivateAttr(default_factory=dict)
     _reserved_created_agent_names: frozenset[str] = PrivateAttr(default=frozenset())
@@ -396,6 +414,10 @@ class Config(BaseModel):
         description="Room-specific model overrides for automatic thread summaries",
         json_schema_extra=dashboard_hint(key_reference="room", reference="model"),
     )
+    model_stage: Annotated[str, Field(pattern=r"^plugin:[a-z0-9_-]+$")] | None = Field(
+        default=None,
+        description="Plugin model stage to apply to configured model requests",
+    )
     plugins: list[PluginEntryConfig] = Field(default_factory=list, description="Plugin entries")
     debug: DebugConfig = Field(default_factory=DebugConfig, description="Debug and diagnostic settings")
     prompts: dict[str, str] = Field(
@@ -405,6 +427,7 @@ class Config(BaseModel):
     )
     defaults: DefaultsConfig = Field(default_factory=DefaultsConfig, description="Default values")
     memory: MemoryConfig = Field(default_factory=MemoryConfig, description="Memory configuration")
+    recall: RecallConfig = Field(default_factory=RecallConfig, description="Find anything embedding service")
     knowledge_graph: KnowledgeGraphConfig = Field(
         default_factory=KnowledgeGraphConfig,
         description="Knowledge graph built from graph-enabled agents' conversations",
@@ -449,7 +472,8 @@ class Config(BaseModel):
         json_schema_extra=dashboard_hint(key_placeholder="default"),
     )
     router: RouterConfig = Field(default_factory=RouterConfig, description="Router configuration")
-    personal_agents: dict[str, PersonalAgentTemplateConfig] = Field(
+    # StrictStr: expansion reads keys as written, so a decoded YAML !!binary name would generate no agent.
+    personal_agents: dict[StrictStr, PersonalAgentTemplateConfig] = Field(
         default_factory=dict,
         description=(
             "Templates that give every onboarded user their own agent; "
@@ -481,6 +505,7 @@ class Config(BaseModel):
         default_factory=StoreDatabaseConfig,
         description="Workflow run database settings, pinned at startup",
     )
+    matrix_user: MatrixUserConfig = Field(default_factory=MatrixUserConfig, description="Matrix access as an owner")
     matrix_sync: MatrixSyncConfig = Field(
         default_factory=MatrixSyncConfig,
         description="Matrix event sync transport configuration",
@@ -543,6 +568,18 @@ class Config(BaseModel):
         return fallback if fallback is not None else f"Unknown {label}: {model!r}"
 
     @model_validator(mode="after")
+    def validate_codex_allowance_guards(self) -> Config:
+        """Prevent bypassing the included usage guard by selecting another model on the same login."""
+        guarded: dict[str, bool] = {}
+        for model in self.models.values():
+            if (slot := model.codex_connection) is None:
+                continue
+            if guarded.setdefault(slot, model.requires_included_usage) != model.requires_included_usage:
+                msg = f"Models on Codex connection {slot!r} must agree on require_included_usage"
+                raise ValueError(msg)
+        return self
+
+    @model_validator(mode="after")
     def validate_model_fallbacks(self) -> Config:
         """Require each model's ``fallbacks`` to name other configured models, once each, without a cycle."""
         for name, model in self.models.items():
@@ -585,8 +622,22 @@ class Config(BaseModel):
     @model_validator(mode="after")
     def validate_budgets(self) -> Config:
         """Require a configured fallback model for budgets."""
-        if self.budgets is not None and self.budgets.fallback_model not in self.models:
-            msg = self._unknown_model_message("budgets fallback_model", self.budgets.fallback_model)
+        if self.budgets is None:
+            return self
+        fallback = self.budgets.fallback_model
+        if fallback not in self.models:
+            msg = self._unknown_model_message("budgets fallback_model", fallback)
+            raise ValueError(msg)
+        # An automatic budget substitution must not enter a named login or leave one for another Codex login.
+        chain = (self.models[fallback], *(self.models[ref] for ref in fallback_references(self.models, fallback)))
+        priced = {identity for identity, _, _ in configured_model_prices(self.models)}
+        if any(candidate.codex_connection is not None for candidate in chain) or (
+            any(provider_route(candidate.provider) == "codex" for candidate in chain)
+            and any(
+                model.codex_connection is not None and model_identity(model) in priced for model in self.models.values()
+            )
+        ):
+            msg = "budgets.fallback_model and its fallbacks cannot switch Codex connections"
             raise ValueError(msg)
         return self
 
@@ -616,20 +667,23 @@ class Config(BaseModel):
         return self
 
     @model_validator(mode="after")
-    def validate_personal_rooms(self) -> Config:
+    def validate_personal_rooms(self, info: ValidationInfo) -> Config:
         """Require a real target and onboarding rooms observed by the router."""
         if self.personal_rooms is not None:
             if self.personal_rooms.agent not in self.agents and self.personal_rooms.agent not in self.personal_agents:
                 msg = "personal_rooms.agent must name a configured agent or personal_agents template"
                 raise ValueError(msg)
-            if set(self.personal_rooms.onboarding_rooms) - self.get_all_configured_rooms():
+            configured_rooms = self.get_all_configured_rooms()
+            if self.personal_agents and _allows_unexpanded_personal_agents(info):
+                configured_rooms.update(self._unexpanded_personal_agent_rooms())
+            if set(self.personal_rooms.onboarding_rooms) - configured_rooms:
                 msg = "personal_rooms.onboarding_rooms must name configured rooms"
                 raise ValueError(msg)
         return self
 
     @model_validator(mode="after")
     def validate_personal_agent_templates(self) -> Config:
-        """Keep template keys valid agent names apart from agents and teams, whose names generated agents share."""
+        """Check template names and memory selectors in raw overrides even before roster expansion."""
         invalid = sorted(
             key for key in self.personal_agents if not AGENT_NAME_PATTERN.fullmatch(key) or key in RESERVED_ENTITY_NAMES
         )
@@ -640,6 +694,8 @@ class Config(BaseModel):
         if reused:
             msg = f"personal_agents keys must not equal an agent or team key: {', '.join(reused)}"
             raise ValueError(msg)
+        if self.personal_agents:
+            memory_plugin_selectors(self)  # Validate raw users overrides before expansion.
         return self
 
     @model_validator(mode="before")
@@ -731,10 +787,15 @@ class Config(BaseModel):
         return self
 
     @model_validator(mode="after")
-    def validate_egress_service_agents(self) -> Config:
+    def validate_egress_service_agents(self, info: ValidationInfo) -> Config:
         """Ensure each egress service's `agents` list names configured agents."""
+        allow_unexpanded = bool(self.personal_agents) and _allows_unexpanded_personal_agents(info)
         for name, service in self.egress_broker.services.items():
-            unknown_agents = sorted(set(service.agents or ()) - set(self.agents))
+            unknown_agents = sorted(
+                agent_name
+                for agent_name in set(service.agents or ()) - self.agents.keys()
+                if not (allow_unexpanded and self._is_possible_unexpanded_personal_agent_name(agent_name))
+            )
             if unknown_agents:
                 msg = f"egress_broker.services.{name}.agents references unknown agent(s): {', '.join(unknown_agents)}"
                 raise ValueError(msg)
@@ -794,9 +855,26 @@ class Config(BaseModel):
         return self
 
     @model_validator(mode="after")
-    def validate_membership_access_room_references(self) -> Config:
+    def validate_desktop_pairing_users(self, info: ValidationInfo) -> Config:
+        """Reject foreign or configured bot recipients in the deployment's pairing policy."""
+        paths = _context_runtime_paths(info)
+        domain = self.get_domain(paths) if paths is not None else None
+        if sum(bool(agent.desktop_pairing_users) for agent in self.agents.values()) > 16:
+            msg = "desktop_pairing_users may be configured on at most 16 agents"
+            raise ValueError(msg)
+        for name, agent in self.agents.items():
+            for user_id in agent.desktop_pairing_users:
+                if user_id in self.bot_accounts or (domain is not None and user_id.partition(":")[2] != domain):
+                    msg = f"agents.{name}.desktop_pairing_users must contain only same-server human Matrix user IDs"
+                    raise ValueError(msg)
+        return self
+
+    @model_validator(mode="after")
+    def validate_membership_access_room_references(self, info: ValidationInfo) -> Config:
         """Require membership grants to reference configured managed-room keys."""
         configured_managed_room_keys = self.managed_room_keys()
+        if self.personal_agents and _allows_unexpanded_personal_agents(info):
+            configured_managed_room_keys.update(self._unexpanded_personal_agent_room_keys())
         responder_names = (*self.agents, *self.teams, ROUTER_AGENT_NAME)
         invalid_room_references = sorted(
             f"{entity_name} -> {room_key}"
@@ -818,20 +896,38 @@ class Config(BaseModel):
         return self
 
     @model_validator(mode="after")
-    def validate_delegate_to(self) -> Config:
+    def validate_delegate_to(self, info: ValidationInfo) -> Config:
         """Ensure delegate_to targets exist."""
+        allow_unexpanded = bool(self.personal_agents) and _allows_unexpanded_personal_agents(info)
         for agent_name, agent_config in self.agents.items():
             for target in agent_config.delegate_to:
-                if target not in self.agents:
+                if target not in self.agents and not (
+                    allow_unexpanded and self._is_possible_unexpanded_personal_agent_name(target)
+                ):
                     msg = f"Agent '{agent_name}' delegates to unknown agent '{target}'"
                     raise ValueError(msg)
         return self
 
+    def _is_possible_unexpanded_personal_agent_name(self, name: str) -> bool:
+        """Return whether a missing name could belong to an unexpanded personal-agent roster entry."""
+        return is_possible_unexpanded_personal_agent_name(name, teams=self.teams, personal_agents=self.personal_agents)
+
     @model_validator(mode="after")
-    def validate_team_agents(self) -> Config:
+    def validate_team_agents(self, info: ValidationInfo) -> Config:
         """Ensure team members exist and do not use private requester-local state."""
+        allow_unexpanded = bool(self.personal_agents) and _allows_unexpanded_personal_agents(info)
         for team_name, team_config in self.teams.items():
-            self.assert_team_agents_supported(team_config.agents, team_name=team_name)
+            members = team_config.agents
+            if allow_unexpanded:
+                members = [
+                    name
+                    for name in members
+                    if name in self.agents or not self._is_possible_unexpanded_personal_agent_name(name)
+                ]
+            self.assert_team_agents_supported(members, team_name=team_name)
+            if len(members) == len(team_config.agents):
+                team_memory_backend(self, members, team_name=team_name)
+        self._allows_unexpanded_team_members = allow_unexpanded
         return self
 
     def _explicit_compaction_model_references(self) -> list[tuple[str, str]]:
@@ -842,16 +938,14 @@ class Config(BaseModel):
             *((f"teams.{team_name}", team_config.compaction) for team_name, team_config in self.teams.items()),
         ]
         return [
-            (f"{scope_label}.compaction.{field_name}", authored_model.value)
+            (f"{scope_label}.compaction.model", compaction.model)
             for scope_label, compaction in scoped_compactions
-            if compaction is not None
-            for field_name, authored_model in authored_compaction_model_fields(compaction).items()
-            if authored_model.value is not None
+            if compaction is not None and compaction.model is not None
         ]
 
     @model_validator(mode="after")
     def validate_compaction_model_references(self) -> Config:
-        """Ensure explicit compaction model and fallback_model references are statically valid."""
+        """Ensure explicit compaction model references are statically valid."""
         references = self._explicit_compaction_model_references()
         for label, model in references:
             if reason := unsupported_level_message(self.models, model):
@@ -1129,12 +1223,29 @@ class Config(BaseModel):
                 raise ValueError(msg)
         return self
 
+    def _unexpanded_personal_agent_rooms(self) -> set[str]:
+        """Collect room references declared on personal-agent templates and overrides."""
+        room_refs: set[str] = set()
+        for template in self.personal_agents.values():
+            room_refs.update(template.agent.rooms)
+            for overrides in template.users.values():
+                rooms = overrides.get("rooms")
+                if isinstance(rooms, list) and all(isinstance(room, str) for room in rooms):
+                    room_refs.update(rooms)
+        return room_refs
+
+    def _unexpanded_personal_agent_room_keys(self) -> set[str]:
+        """Collect managed room keys declared on personal-agent templates and overrides."""
+        return {room for room in self._unexpanded_personal_agent_rooms() if is_managed_room_key(room)}
+
     @model_validator(mode="after")
     def validate_room_references_name_rooms(self, info: ValidationInfo) -> Config:
         """Reject a room reference that the runtime cannot map to a room ID."""
         runtime_paths = _context_runtime_paths(info)
         if runtime_paths is None:
             return self
+        allow_unexpanded = bool(self.personal_agents) and _allows_unexpanded_personal_agents(info)
+        extra_managed_rooms = self._unexpanded_personal_agent_room_keys() if allow_unexpanded else frozenset()
         references: list[tuple[str, str | None]] = [("rooms", room) for room in self.rooms]
         for name, agent in self.agents.items():
             references += [(f"agents.{name}.rooms", room) for room in agent.rooms]
@@ -1153,14 +1264,16 @@ class Config(BaseModel):
         references += [("room_models", room) for room in self.room_models]
         # A summary model may also be keyed by the responding agent or team, for rooms without a configured key.
         references += [
-            ("room_thread_summary_models", room)
-            for room in self.room_thread_summary_models
-            if room not in self.agents and room not in self.teams
+            ("room_thread_summary_models", key)
+            for key in self.room_thread_summary_models
+            if key not in self.agents
+            and key not in self.teams
+            and not (allow_unexpanded and self._is_possible_unexpanded_personal_agent_name(key))
         ]
         unknown_rooms = sorted(
             f"{location} -> {room}"
             for location, room in references
-            if room is not None and not names_room(self, room, runtime_paths)
+            if room is not None and not names_room(self, room, runtime_paths, extra_managed_rooms=extra_managed_rooms)
         )
         if unknown_rooms:
             msg = (
@@ -1273,6 +1386,12 @@ class Config(BaseModel):
                 payload.pop("knowledge_bases", None)
         return _strip_empty_root_sections(payload)
 
+    def effective_reload_state(self) -> tuple[dict[str, object], object, tuple[object, ...]]:
+        """Compare runtime config, preserving typed approval rules and plugin settings."""
+        payload = self.runtime_model_dump()
+        payload.pop("plugins", None)
+        return payload, self.tool_approval, tuple(entry.reload_state() for entry in self.plugins)
+
     def redacted_authored_model_dump(self) -> dict[str, Any]:
         """Serialize authored config for display, masking schema-marked secrets and credential-named keys."""
         return redact_authored_config(self.authored_model_dump())
@@ -1303,6 +1422,13 @@ class Config(BaseModel):
     def personal_agent_instance(self, agent_name: str) -> PersonalAgentInstance | None:
         """Return the template and owner of one generated agent, or None for an authored agent."""
         return self._personal_agent_instances.get(agent_name)
+
+    def personal_room_settings_for(self, agent_name: str) -> PersonalRoomsConfig | None:
+        """Return the settings this agent serves, directly or as an instance of the named template."""
+        settings = self.personal_rooms
+        instance = self.personal_agent_instance(agent_name)
+        target = agent_name if instance is None else instance.template
+        return settings if settings is not None and settings.agent == target else None
 
     def generated_agent(self, agent_name: str) -> GeneratedAgentInfo | None:
         """Return whether one personal or created agent was created and its allowed tools, or None for an authored one."""
@@ -1379,6 +1505,14 @@ class Config(BaseModel):
         """Return the configured context window for one model name, when known."""
         model_config = self.models.get(model_name)
         return model_config.context_window if model_config and model_config.context_window else None
+
+    def fallback_references(self, model_name: str) -> list[str]:
+        """Return the configured chain of fallback model references in order."""
+        return fallback_references(self.models, model_name)
+
+    def effective_model_reference(self, model_name: str) -> tuple[str, str | None]:
+        """Return the model alias and its effective reasoning level."""
+        return effective_model_reference(self.models, model_name)
 
     def get_worker_grantable_credentials(self) -> frozenset[str]:
         """Return shared credential service names allowed inside isolated workers."""
@@ -1503,6 +1637,10 @@ class Config(BaseModel):
                 private_targets=private_targets,
             ),
         )
+
+    def team_has_unexpanded_members(self, team: TeamConfig) -> bool:
+        """Return whether offline validation left some members of this team unresolved."""
+        return self._allows_unexpanded_team_members and any(name not in self.agents for name in team.agents)
 
     @classmethod
     def is_tool_preset(cls, tool_name: str) -> bool:

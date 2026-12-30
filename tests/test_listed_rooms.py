@@ -18,7 +18,6 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.logging_config import get_logger
-from mindroom.matrix.sync_continuity import SyncContinuityStore
 from mindroom.matrix.users import AgentMatrixUser
 from tests.runtime_fixture_helpers import bind_runtime_paths, make_matrix_client_mock, test_runtime_paths
 from tests.support.common import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD
@@ -90,7 +89,6 @@ class _Bot:
                 agent_user=AgentMatrixUser("helper", HELPER, "Helper", TEST_PASSWORD),
                 runtime=self.runtime,
                 runtime_paths=paths,
-                continuity_store=SyncContinuityStore(paths.storage_root, "helper"),
                 get_logger=lambda: get_logger("tests.listed_rooms"),
                 get_configured_rooms=lambda: [PARENT],
                 get_retained_room_ids=set,
@@ -503,7 +501,7 @@ async def test_a_cleanup_reads_only_rooms_whose_synced_list_names_the_dropped_ro
     bot = _Bot(tmp_path, {PARENT: [_create(), _child(ROOM)], ROOM: [_create(), _parent(PARENT)]}, joined=(PARENT, ROOM))
     bot.client.rooms[PARENT].children.clear()
 
-    assert await bot.lifecycle._rooms_to_leave() == [ROOM]
+    assert (await bot.lifecycle._room_cleanup_plan(None))[0] == [ROOM]
     bot.client.room_get_state.assert_not_awaited()
 
 
@@ -608,7 +606,7 @@ async def test_room_cleanup_during_a_follow_keeps_the_room(tmp_path: Path) -> No
 
     async def join_during_cleanup(room_id: str, target_membership: str, **kwargs: object) -> bool:
         joined = await change_membership(room_id, target_membership, **kwargs)
-        rooms_to_leave.append(await bot.lifecycle._rooms_to_leave())
+        rooms_to_leave.append((await bot.lifecycle._room_cleanup_plan(None))[0])
         return joined
 
     bot.lifecycle.deps = replace(bot.lifecycle.deps, change_membership=join_during_cleanup)

@@ -20,20 +20,21 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
 
-__all__ = ["SCRIPT_GATEWAY_PORT_ENV", "listener_port", "serve_listener"]
+__all__ = ["LISTENER_SHUTDOWN_GRACE_SECONDS", "SCRIPT_GATEWAY_PORT_ENV", "listener_port", "serve_listener"]
 
 logger = get_logger(__name__)
 
 SCRIPT_GATEWAY_PORT_ENV = "MINDROOM_SCRIPT_GATEWAY_PORT"
 # Matches the primary API's shutdown grace; Uvicorn cancels listener requests still open after it.
-_LISTENER_SHUTDOWN_GRACE_SECONDS = 5
+LISTENER_SHUTDOWN_GRACE_SECONDS = 5
 
 
 class _ListenerServer(uvicorn.Server):
     """Uvicorn server that leaves process signals to the primary API server it runs beside."""
 
-    def __init__(self, config: uvicorn.Config) -> None:
+    def __init__(self, config: uvicorn.Config, stop_event: asyncio.Event | None) -> None:
         super().__init__(config)
+        self._stop_event = stop_event
         self.stop_requested = False
 
     @contextmanager
@@ -46,7 +47,11 @@ class _ListenerServer(uvicorn.Server):
 
         Uvicorn skips its shutdown, leaving the listener serving, when `should_exit` is already set as startup ends.
         """
-        return self.stop_requested or await super().on_tick(counter)
+        return (
+            self.stop_requested
+            or (self._stop_event is not None and self._stop_event.is_set())
+            or await super().on_tick(counter)
+        )
 
 
 class _UnloggedHTTPProtocol(AutoHTTPProtocol):  # ty: ignore[unsupported-base] - Uvicorn's HTTP protocol for this install
@@ -86,9 +91,11 @@ async def serve_listener(
     ws: Literal["none", "websockets-sansio"],
     access_log: bool,
     configure_logging: bool = True,
+    stop_event: asyncio.Event | None = None,
 ) -> AsyncIterator[int]:
     """Serve ``app`` until the caller leaves, yielding its bound port (assigned by the OS if ``port`` is zero).
 
+    A shared ``stop_event`` starts shutdown even before the owner leaves the context.
     Callers embedding a listener in an existing server can keep their Uvicorn logging with ``configure_logging=False``.
     """
     server = _ListenerServer(
@@ -99,8 +106,9 @@ async def serve_listener(
             log_config=uvicorn.config.LOGGING_CONFIG if configure_logging else None,
             http="auto" if access_log else _UnloggedHTTPProtocol,
             ws=ws,
-            timeout_graceful_shutdown=_LISTENER_SHUTDOWN_GRACE_SECONDS,
+            timeout_graceful_shutdown=LISTENER_SHUTDOWN_GRACE_SECONDS,
         ),
+        stop_event,
     )
     listener = socket.create_server((host, port), family=socket.AF_INET6 if ":" in host else socket.AF_INET)
     bound_port = int(listener.getsockname()[1])

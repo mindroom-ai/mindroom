@@ -37,13 +37,12 @@ from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import (
     ACTING_REQUESTER_KEY,
     ATTACHMENT_IDS_KEY,
+    AUTOMATION_ORIGIN_KEY,
     HOOK_MESSAGE_RECEIVED_DEPTH_KEY,
     ORIGINAL_SENDER_KEY,
     ROUTER_AGENT_NAME,
     SKIP_MENTIONS_KEY,
     SOURCE_KIND_KEY,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_STREAMING,
     SUBMISSION_CONTENT_KEY,
     VISIBLE_ROUTER_VOICE_ECHO_KEY,
     VOICE_RAW_AUDIO_FALLBACK_KEY,
@@ -91,8 +90,10 @@ from mindroom.matrix.thread_diagnostics import (
 )
 from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
-from mindroom.message_target import MessageTarget
+from mindroom.matrix_content_keys import STREAM_STATUS_KEY, STREAM_STATUS_STREAMING
+from mindroom.message_target import MessageTarget, ResponseLifecycleKey
 from mindroom.response_admission import ResponseAdmissionRefusedError
+from mindroom.response_lifecycle import ResponseLifecycleCoordinator
 from mindroom.response_payload_preparation import ResponsePayloadPreparer
 from mindroom.response_sources import Owned, SourceFate
 from mindroom.tool_system.context_scope import get_tool_runtime_context
@@ -118,7 +119,13 @@ from tests.support.turn_deps import (
     unwrap_extracted_collaborator,
     wrap_extracted_collaborators,
 )
-from tests.support.turn_inputs import drain_coalescing, make_ingress_facts, make_pending_event, message_origin
+from tests.support.turn_inputs import (
+    drain_coalescing,
+    live_turn_claim,
+    make_ingress_facts,
+    make_pending_event,
+    message_origin,
+)
 from tests.support.turn_mocks import install_generate_response_mock, install_send_response_mock, make_visible_message
 from tests.threading_helpers import seed_hydrated_conversation, seed_unhydrated_room_event
 from tests.turn_dispatch_helpers import dispatch_test_turn, nothing_else_queued, prepared_turn_recorder
@@ -3691,8 +3698,8 @@ async def test_untrusted_source_kind_content_does_not_bypass_or_promote(
 
 
 @pytest.mark.asyncio
-async def test_bypass_preserves_fifo_order_behind_existing_normal_work() -> None:
-    """Hook-originated bypass events dispatch solo without jumping ahead of queued user work."""
+async def test_waiting_hook_dispatches_solo_after_queued_user_work() -> None:
+    """A waiting hook yields to both queued messages without joining their turn."""
     room = _make_room()
     first = _text_event(event_id="$m1", body="first", server_timestamp=1000)
     hook = _text_event(event_id="$hook", body="hook", server_timestamp=1001, source_kind="hook")
@@ -3707,15 +3714,14 @@ async def test_bypass_preserves_fifo_order_behind_existing_normal_work() -> None
         debounce_seconds=lambda: 0.02,
         is_shutting_down=lambda: False,
     )
-    key = CoalescingKey("!room:localhost", None, RequesterCoalescingOwner("@user:localhost"))
+    key = CoalescingKey("!room:localhost", "$thread", RequesterCoalescingOwner("@user:localhost"))
 
     await _admit_ready(gate, key, make_pending_event(first, room, source_kind="message"))
     await _admit_ready(gate, key, make_pending_event(hook, room, source_kind="hook"))
     await _admit_ready(gate, key, make_pending_event(second, room, source_kind="message"))
 
-    await _wait_for(lambda: calls == [["$m1"], ["$hook"], ["$m2"]])
-
-    assert _coalescing_gate_is_idle(gate)
+    await _wait_for(lambda: _coalescing_gate_is_idle(gate))
+    assert calls == [["$m1", "$m2"], ["$hook"]]
 
 
 @pytest.mark.asyncio
@@ -3790,6 +3796,102 @@ async def test_overlapping_scheduled_checkins_coalesce(tmp_path: Path) -> None:
         await _wait_for(lambda: calls == [["$m1"], ["$m2"]])
 
     assert calls == [["$m1"], ["$m2"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("busy", [True, False], ids=["follow_up_queue", "requester_queue"])
+async def test_person_dispatches_before_waiting_scheduled_wakes(busy: bool) -> None:
+    """Both live follow-ups and an idle requester's backlog give waiting wakes their own later turns."""
+    room = _make_room()
+    key = requester_coalescing_key(room.room_id, "$thread", "@user:localhost")
+    idle = asyncio.Event()
+    calls = AsyncMock()
+    gate = CoalescingGate(
+        dispatch_turn=calls,
+        debounce_seconds=lambda: 0,
+        is_shutting_down=lambda: False,
+        active_thread_ids_for_room=lambda _room_id: {"$thread"} if busy and not idle.is_set() else (),
+        wait_for_thread_response_idle=lambda _room_id, _thread_id: idle.wait(),
+    )
+
+    for number in range(1, 4):
+        wake = _text_event(event_id=f"$wake-{number}", body="scheduled reminder")
+        await _admit_ready(gate, key, make_pending_event(wake, room, source_kind="scheduled"))
+    if busy:
+        await asyncio.sleep(0)
+    person = _text_event(event_id="$person", body="What changed?")
+    await _admit_ready(gate, key, make_pending_event(person, room, source_kind="message"))
+    calls.assert_not_awaited()
+    idle.set()
+
+    await _wait_for(lambda: _coalescing_gate_is_idle(gate))
+    assert [call.args[0].handled_turn.source_event_ids for call in calls.await_args_list] == [
+        ("$person",),
+        ("$wake-1",),
+        ("$wake-2",),
+        ("$wake-3",),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_waiting_wake_does_not_end_upload_debounce() -> None:
+    """A wake between an upload and its caption does not split the person's turn."""
+    room = _make_room()
+    key = requester_coalescing_key(room.room_id, "$thread", "@user:localhost")
+    calls = AsyncMock()
+    gate = CoalescingGate(dispatch_turn=calls, debounce_seconds=lambda: 1, is_shutting_down=lambda: False)
+    upload = _image_event(event_id="$upload")
+    wake = _text_event(event_id="$wake", body="scheduled reminder")
+    caption = _text_event(event_id="$caption", body="Read this chart")
+
+    await _admit_ready(gate, key, make_pending_event(upload, room, source_kind="image"))
+    await _admit_ready(gate, key, make_pending_event(wake, room, source_kind="scheduled"))
+    await asyncio.sleep(0)  # Give the gate a chance to flush without the caption.
+    await _admit_ready(gate, key, make_pending_event(caption, room, source_kind="message"))
+
+    await _wait_for(lambda: _coalescing_gate_is_idle(gate))
+    assert [call.args[0].handled_turn.source_event_ids for call in calls.await_args_list] == [
+        ("$upload", "$caption"),
+        ("$wake",),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_interrupted_schedule_replay_keeps_its_place_before_queued_prompt() -> None:
+    """A replay resuming an interrupted reply is not treated as a fresh scheduled turn."""
+    room = _make_room()
+    key = requester_coalescing_key(room.room_id, "$thread", "@user:localhost")
+    calls = AsyncMock()
+    lifecycle = ResponseLifecycleCoordinator(
+        continued_replies={"$resume": ResponseLifecycleKey(room.room_id, "$thread")},
+    )
+    gate = CoalescingGate(
+        dispatch_turn=calls,
+        debounce_seconds=lambda: 0,
+        is_shutting_down=lambda: False,
+        is_preparing_replay=lifecycle.is_preparing_replay,
+    )
+    replay_received_at = time.monotonic()
+    person = _text_event(event_id="$person", body="What's next?")
+    await _admit_ready(gate, key, make_pending_event(person, room, source_kind="message"))
+    replay = make_pending_event(
+        _text_event(event_id="$resume", body="scheduled reminder"),
+        room,
+        source_kind="scheduled",
+    )
+    claim = live_turn_claim("$resume")
+    lifecycle.hold_interrupted_replay(claim, room.room_id, "$thread")
+    await gate.admit(
+        key,
+        ready_result=ReadyPendingEvent(pending_event=replace(replay, claim=claim)),
+        receipt_time=replay_received_at,
+    )
+
+    await _wait_for(lambda: _coalescing_gate_is_idle(gate))
+    assert [call.args[0].handled_turn.source_event_ids for call in calls.await_args_list] == [
+        ("$resume",),
+        ("$person",),
+    ]
 
 
 @pytest.mark.asyncio
@@ -6962,8 +7064,10 @@ def test_prepared_turn_preserves_formatted_body_mentions() -> None:
 def _resolver_mention_context(
     bot: AgentBot,
     captured_event_ids: list[str] | None = None,
+    *,
+    history: Sequence[ResolvedVisibleMessage] = (),
 ) -> Callable[..., Awaitable[MessageContext]]:
-    """Return an ``extract_dispatch_context`` that reads no thread history and takes the resolver's mentions.
+    """Return an ``extract_dispatch_context`` with supplied thread history and the resolver's mentions.
 
     As in production, the mentions are the resolver's for the turn's payload. ``captured_event_ids`` collects the
     events whose context took this normal path.
@@ -6989,7 +7093,7 @@ def _resolver_mention_context(
             am_i_mentioned=True,
             is_thread=thread_id is not None,
             thread_id=thread_id,
-            thread_history=[],
+            thread_history=list(history),
             mentioned_agents=mentioned_agents,
             has_non_agent_mentions=False,
         )
@@ -7004,6 +7108,7 @@ async def _capture_gate_dispatches(
     *,
     captured_plan_extra_content: list[object] | None = None,
     captured_context_event_ids: list[str] | None = None,
+    history: Sequence[ResolvedVisibleMessage] = (),
 ) -> tuple[list[MessageEnvelope], list[list[object]], list[DispatchPayloadWithAttachmentsRequest]]:
     """Dispatch queued events through the real handoff path and capture final envelopes.
 
@@ -7054,7 +7159,7 @@ async def _capture_gate_dispatches(
         patch.object(
             bot._conversation_resolver,
             "extract_dispatch_context",
-            new=AsyncMock(side_effect=_resolver_mention_context(bot, captured_context_event_ids)),
+            new=AsyncMock(side_effect=_resolver_mention_context(bot, captured_context_event_ids, history=history)),
         ),
         patch.object(bot._turn_policy, "plan_turn", new=AsyncMock(side_effect=record_plan)),
         patch("mindroom.turns.dispatch._attachment_parts", side_effect=record_attachment_parts),
@@ -7189,12 +7294,12 @@ async def test_gate_final_envelope_preserves_active_and_normal_media_sources(tmp
         ],
     )
 
-    assert [envelope.source_kind for envelope in envelopes] == ["image", "media"]
-    assert envelopes[0].dispatch_policy_source_kind == ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND
-    assert envelopes[1].dispatch_policy_source_kind is None
-    assert [[event.event_id for event in media_batch] for media_batch in media_batches] == [
-        ["$image-active"],
+    active, normal = sorted(envelopes, key=lambda envelope: envelope.source_kind)
+    assert (active.source_kind, active.dispatch_policy_source_kind) == ("image", ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND)
+    assert (normal.source_kind, normal.dispatch_policy_source_kind) == ("media", None)
+    assert sorted([event.event_id for event in media_batch] for media_batch in media_batches) == [
         ["$file-normal"],
+        ["$image-active"],
     ]
 
 
@@ -7311,6 +7416,7 @@ async def test_gate_final_envelope_preserves_hook_metadata_with_original_sender(
         ("hook", "$hook"),
         ("hook_dispatch", "$hook-dispatch"),
         ("trusted_internal_relay", "$relay"),
+        ("trusted_internal_relay", "$relayed-wake"),
     ],
 )
 async def test_automation_and_relay_source_kinds_dispatch_solo_with_human_neighbor(
@@ -7318,7 +7424,7 @@ async def test_automation_and_relay_source_kinds_dispatch_solo_with_human_neighb
     source_kind: str,
     event_id: str,
 ) -> None:
-    """Automation and relay source kinds should be FIFO barriers with preserved final source kind."""
+    """Waiting automation yields to people, while a trusted human relay keeps receipt order."""
     bot = _make_bot(tmp_path, debounce_ms=50)
     room = _make_room()
     automated = _text_event(
@@ -7329,6 +7435,19 @@ async def test_automation_and_relay_source_kinds_dispatch_solo_with_human_neighb
         original_sender="@requester:localhost",
     )
     human = _text_event(event_id="$human", body="human turn", sender="@requester:localhost", server_timestamp=1001)
+    history: list[ResolvedVisibleMessage] = []
+    if event_id == "$relayed-wake":
+        automated.source["content"][AUTOMATION_ORIGIN_KEY] = "scheduled"
+        # The person's turn has reached the dispatcher but its reply still owns pending journal work.
+        newer = make_visible_message(
+            sender=human.sender,
+            body=human.body,
+            event_id=human.event_id,
+            timestamp=1001,
+            thread_id="$thread",
+        )
+        await _admit_visible_message(bot, newer)
+        history.append(newer)
 
     envelopes, _media_batches, _payload_requests = await _capture_gate_dispatches(
         bot,
@@ -7339,17 +7458,60 @@ async def test_automation_and_relay_source_kinds_dispatch_solo_with_human_neighb
                 source_kind,
                 None,
                 {
+                    "coalescing_thread_id": "$thread",
                     "requester_user_id": "@requester:localhost",
                     "hook_source": "message_received" if source_kind.startswith("hook") else None,
                     "message_received_depth": 1 if source_kind.startswith("hook") else 0,
                 },
             ),
-            (human, "message", None, {"requester_user_id": "@requester:localhost"}),
+            (human, "message", None, {"coalescing_thread_id": "$thread", "requester_user_id": "@requester:localhost"}),
         ],
+        history=history,
     )
 
-    assert [envelope.source_kind for envelope in envelopes] == [source_kind, "message"]
-    assert [envelope.source_event_id for envelope in envelopes] == [event_id, "$human"]
+    expected = [("message", "$human"), (source_kind, event_id)]
+    if event_id == "$relay":
+        expected.reverse()
+    assert [(envelope.source_kind, envelope.source_event_id) for envelope in envelopes] == expected
+
+
+@pytest.mark.asyncio
+async def test_waiting_wakes_do_not_supersede_the_persons_turn(tmp_path: Path) -> None:
+    """The replay guard must not mistake a newer pending wake for the person's next question."""
+    bot = _make_bot(tmp_path)
+    room = _make_room()
+    turns = [("$wake", "scheduled"), ("$question", "message"), ("$newer-wake", "trusted_internal_relay")]
+    enqueued: list[tuple[nio.Event | PreparedIngress, str, str | None, dict[str, object]]] = []
+    history: list[ResolvedVisibleMessage] = []
+    for timestamp, (event_id, kind) in enumerate(turns, start=1000):
+        is_question = kind == "message"
+        event = _text_event(
+            event_id=event_id,
+            body="Can you check the forecast?" if is_question else "Forecast reminder",
+            sender="@user:localhost" if is_question else bot.agent_user.user_id,
+            server_timestamp=timestamp,
+            thread_id="$thread",
+            source_kind=None if is_question else kind,
+            original_sender=None if is_question else "@user:localhost",
+        )
+        if kind == "trusted_internal_relay":
+            event.source["content"][AUTOMATION_ORIGIN_KEY] = "scheduled"
+        await _admit_pending_thread_event(bot, event.source)
+        history.append(
+            make_visible_message(
+                sender=event.sender,
+                body=event.body,
+                event_id=event_id,
+                timestamp=timestamp,
+                content=event.source["content"],
+                thread_id="$thread",
+            ),
+        )
+        enqueued.append((event, kind, None, {"coalescing_thread_id": "$thread"}))
+
+    envelopes, _, _ = await _capture_gate_dispatches(bot, room, enqueued, history=history)
+
+    assert [envelope.source_event_id for envelope in envelopes] == ["$question", "$wake", "$newer-wake"]
 
 
 @pytest.mark.asyncio

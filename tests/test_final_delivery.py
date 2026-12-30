@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import pytest
 
-from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.event_journal.approval_continuations import ApprovalFailure
 from mindroom.final_delivery import (
     AwaitingApproval,
@@ -22,6 +21,7 @@ from mindroom.final_delivery import (
     outcome_label,
 )
 from mindroom.reply_lifecycle import ApprovalFailureKind
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 
 
 @pytest.mark.parametrize(

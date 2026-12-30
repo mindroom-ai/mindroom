@@ -11,12 +11,14 @@ from collections.abc import Mapping
 from concurrent.futures import Future
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from itertools import count
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, patch
 
 import pytest
 import pytest_asyncio
+import relate
 from graphiti_core import Graphiti
 from graphiti_core.driver.relate import RelateStore, Vector
 from graphiti_core.driver.relate._session._errors import TransactionOutcomeIndeterminateError
@@ -30,6 +32,7 @@ from graphiti_core.prompts.extract_nodes import ExtractedEntities, SummarizedEnt
 from graphiti_core.search.search_config_recipes import NODE_HYBRID_SEARCH_RRF
 from graphiti_core.search.search_filters import ComparisonOperator, DateFilter, SearchFilters
 from graphiti_core.utils.maintenance import edge_operations
+from structlog.testing import capture_logs
 
 from mindroom.ai_policy import AIPolicyError, _narrow_ai_policy_scope, agent_ai_policy_scope
 from mindroom.config.agent import AgentConfig
@@ -37,6 +40,7 @@ from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
+from mindroom.knowledge_graph import clients as clients_module
 from mindroom.knowledge_graph import store as store_module
 from mindroom.knowledge_graph.async_support import run_on_loop
 from mindroom.knowledge_graph.clients import MindRoomEmbedder, MindRoomLLMClient, MindRoomRelateDriver
@@ -250,12 +254,12 @@ async def test_search_ignores_queries_without_words(store: GraphitiStore, query:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("query", ["openai", "OpenAI"])
+@pytest.mark.parametrize("query", ["openai", "OpenAI", "NOT:(OpenAI)—API", "«CAFÉ_runner»"])
 async def test_fact_search_finds_a_bm25_hit_without_vector_similarity(store: GraphitiStore, query: str) -> None:
-    """Mixed-case lexical matches must not depend on vector similarity or change the embedding input."""
+    """Plain lexical matches must not depend on vector similarity or change the embedding input."""
     alice = await _seed_entity(store, ALPHA, "Alice")
     company = await _seed_entity(store, ALPHA, "OpenAI")
-    fact_id = await _seed_edge(store, ALPHA, alice, company, "Alice works for OpenAI")
+    fact_id = await _seed_edge(store, ALPHA, alice, company, "Alice uses the café_runner from OpenAI")
     with patch.object(_HashEmbedder, "aembed", return_value=[[-1.0] * 32]) as embed:
         hits = await store.search_facts(ALPHA, query, limit=5)
     embed.assert_awaited_once_with([query], purpose="query")
@@ -263,13 +267,74 @@ async def test_fact_search_finds_a_bm25_hit_without_vector_similarity(store: Gra
 
 
 @pytest.mark.asyncio
-async def test_entity_search_finds_a_mixed_case_bm25_hit(store: GraphitiStore) -> None:
+@pytest.mark.parametrize("query", ["OpenAI", "NOT:(OpenAI)"], ids=["mixed-case", "punctuation"])
+async def test_entity_search_finds_a_mixed_case_bm25_hit(store: GraphitiStore, query: str) -> None:
     """A fuzzy lookup can find a mixed-case name solely by its text."""
     entity_id = await _seed_entity(store, ALPHA, "OpenAI Research")
-    with patch.object(_HashEmbedder, "aembed", return_value=[[-1.0] * 32]):
-        entity = await store.entity(ALPHA, "OpenAI")
+    with patch.object(_HashEmbedder, "aembed", return_value=[[-1.0] * 32]) as embed:
+        entity = await store.entity(ALPHA, query)
+    embed.assert_awaited_once_with([query], purpose="query")
     assert entity is not None
     assert entity.uuid == entity_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("procedure", "index"),
+    [("queryNodes", "node_name_and_summary"), ("queryRelationships", "edge_name_and_fact")],
+    ids=["node", "edge"],
+)
+async def test_hybrid_search_survives_native_bm25_clause_overflow(
+    store: GraphitiStore,
+    procedure: str,
+    index: str,
+) -> None:
+    """Unspaced CJK text can exceed Relate's clause limit without exceeding the word limit."""
+    fact = "Alice leads Project Atlas"
+    fact_id = await _seed_fact(store, ALPHA, fact=fact, source_description="conversation: a", valid_at=JAN)
+    query = "我想了解这些中文文献主要描述了哪些内容" * 64
+
+    async def check_native_limit(graphiti: Graphiti) -> None:
+        with pytest.raises(
+            relate.ProgrammingError,
+            match=r"^syntax error: Invalid fulltext query.*: more than 1024 clauses$",
+        ):
+            await graphiti.driver.execute_query(f'CALL db.index.fulltext.{procedure}("{index}", $query)', query=query)
+
+    await store._run_scoped(ALPHA, check_native_limit)
+    node_search = procedure == "queryNodes"
+    vectors = await _HashEmbedder().aembed(["Project Atlas" if node_search else fact], purpose="query")
+    with patch.object(_HashEmbedder, "aembed", return_value=vectors) as embed:
+        if node_search:
+            hit = await store.entity(ALPHA, query)
+            assert hit is not None
+            assert hit.name == "Project Atlas"
+        else:
+            hits = await store.search_facts(ALPHA, query, limit=5)
+            assert [hit.uuid for hit in hits] == [fact_id]
+    embed.assert_awaited_once_with([query], purpose="query")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        relate.ProgrammingError("syntax error: parse error: more than 1024 clauses"),
+        relate.ProgrammingError("syntax error: Invalid fulltext query 'more than 1024 clauses': unsupported phrase"),
+        RuntimeError("syntax error: Invalid fulltext query: more than 1024 clauses"),
+    ],
+    ids=["unrelated-query-error", "limit-text-in-query", "unrelated-exception-type"],
+)
+async def test_bm25_search_propagates_other_errors(store: GraphitiStore, error: Exception) -> None:
+    """Only the native fulltext clause-limit error can be skipped."""
+
+    async def search(graphiti: Graphiti) -> None:
+        driver = graphiti.driver
+        with patch.object(driver, "execute_query", side_effect=error), pytest.raises(type(error)) as raised:
+            await driver.search_ops.node_fulltext_search(driver, "Atlas", SearchFilters())
+        assert raised.value is error
+
+    await store._run_scoped(ALPHA, search)
 
 
 @pytest.mark.asyncio
@@ -326,7 +391,7 @@ async def test_episode_batches_missing_embeddings_before_the_write(store: Graphi
 async def test_ingestion_invalidates_a_bm25_hit_without_blocking_exact_lookups(store: GraphitiStore) -> None:
     """An exact lookup still works while an invalidating episode waits for a missing embedding."""
     scope = graph_scope("mind", store._config_provider(), store._runtime_paths, None)
-    old_fact, new_fact = "Alice runs OpenAI", "Bob now leads OpenAI"
+    old_fact, new_fact = "Alice runs OpenAI", "Bob now leads (OpenAI's) research team"
     alice = await _seed_entity(store, scope, "Alice")
     company = await _seed_entity(store, scope, "OpenAI")
     fact_id = await _seed_edge(store, scope, alice, company, old_fact, source_description="conversation: a")
@@ -843,6 +908,121 @@ async def test_an_entity_summary_can_be_rewritten(store: GraphitiStore) -> None:
     assert entity.summary == "Alice leads Project Atlas."
 
 
+@pytest.mark.asyncio
+async def test_relate_logs_each_slow_native_operation_once(tmp_path: Path) -> None:
+    """Time the cold open and each ordinary or transactional call without logging database content."""
+    now = 0.0
+    step = 0.25
+
+    def clock() -> float:
+        nonlocal now
+        now += step
+        return now
+
+    with capture_logs() as logs, patch.object(clients_module, "monotonic", side_effect=clock):
+        driver = await MindRoomRelateDriver.open(tmp_path / "scope", slow_operation_threshold_seconds=0.25)
+        try:
+            native = driver._store
+            assert isinstance(native, RelateStore)
+            step = 0.125
+            await native.execute("RETURN 1")
+
+            step = 0.25
+            query = "CREATE (:Entity {name: 'private literal', summary: $summary})"
+            parameters = {"summary": "private parameter"}
+            await native.execute(query, parameters)
+            async with native.transaction() as tx:
+                await tx.execute(query, parameters)
+            async with native.transaction() as tx:
+                await tx.execute(query, parameters)
+                await tx.rollback()
+        finally:
+            step = 0.5
+            await driver.close()
+
+    assert [entry for entry in logs if entry["event"] == "Slow RelateDB operation"] == [
+        {
+            "event": "Slow RelateDB operation",
+            "log_level": "warning",
+            "operation": operation,
+            "store": "scope",
+            "elapsed_ms": 500.0 if operation == "close" else 250.0,
+            "outcome": "ok",
+        }
+        for operation in ("open", "execute", "commit", "execute", "commit", "execute", "rollback", "close")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_relate_logs_a_failed_cold_open_without_replacing_the_error() -> None:
+    """Even a failed native open reports its duration, but not the exception message."""
+    error = OSError("private details from RelateDB")
+    with (
+        capture_logs() as logs,
+        patch.object(clients_module, "monotonic", side_effect=[0.0, 0.5]),
+        patch.object(relate, "connect", side_effect=error),
+        pytest.raises(OSError, match="private details from RelateDB") as raised,
+    ):
+        await MindRoomRelateDriver.open(slow_operation_threshold_seconds=0.25)
+
+    assert raised.value is error
+    assert logs == [
+        {
+            "event": "Slow RelateDB operation",
+            "log_level": "warning",
+            "operation": "open",
+            "store": ":memory:",
+            "elapsed_ms": 500.0,
+            "outcome": "error",
+            "error_type": "OSError",
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_relate_telemetry_cannot_fail_database_calls() -> None:
+    """A broken log handler must not turn a successful native commit into an indeterminate write."""
+    with patch.object(clients_module, "monotonic", side_effect=count(0.0, 0.5)):
+        driver = await MindRoomRelateDriver.open(slow_operation_threshold_seconds=0.25)
+        try:
+            with patch.object(clients_module.logger, "warning", side_effect=RuntimeError("broken handler")) as warn:
+                records, _, _ = await driver.execute_query("RETURN 1 AS value")
+            assert records == [{"value": 1}]
+            assert not driver.failed
+            assert [call.kwargs["operation"] for call in warn.call_args_list] == ["execute", "commit"]
+        finally:
+            await driver.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("threshold", "should_warn"), [("0.5", True), ("1.0", False), ("0", False), ("250ms", False)])
+async def test_relate_uses_runtime_stack_threshold(tmp_path: Path, threshold: str, should_warn: bool) -> None:
+    """With the detector off, valid thresholds still apply and malformed ones don't break the graph."""
+    paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path,
+        process_env={
+            "MINDROOM_EVENT_LOOP_STALL_THRESHOLD_SECONDS": "0",
+            "MINDROOM_EVENT_LOOP_STALL_STACK_THRESHOLD_SECONDS": threshold,
+        },
+    )
+    graph_store = GraphitiStore(Config, paths, asyncio.get_running_loop())
+    with capture_logs() as logs, patch.object(clients_module, "monotonic", side_effect=count(0.0, 0.5)):
+        try:
+            entity_id = await _seed_entity(graph_store, ALPHA, "Alice", name_embedding=[1.0] * 32)
+            entity = await graph_store.entity(ALPHA, "Alice")
+            assert entity is not None
+            assert entity.uuid == entity_id
+        finally:
+            await graph_store.close()
+
+    slow_ops = [entry for entry in logs if entry["event"] == "Slow RelateDB operation"]
+    if should_warn:
+        assert [entry["store"] for entry in slow_ops if entry["operation"] == "open"] == [ALPHA.graph_name]
+    else:
+        assert not slow_ops
+
+
 def _holds_embedding(value: object) -> bool:
     """Whether a Relate reply contains a vector or a numerical list of the test embedder's dimension."""
     if isinstance(value, Vector):
@@ -900,6 +1080,8 @@ async def test_edge_fulltext_search_uses_index_hits_directly() -> None:
 
         with patch.object(RelateStore, "execute", check_query):
             hits = await driver.search_ops.edge_fulltext_search(driver, "OpenAI", filters, group_ids=["unused"])
+            assert await driver.search_ops.edge_fulltext_search(driver, "(— _) :", filters) == []
+            assert await driver.search_ops.edge_fulltext_search(driver, "OpenAI " * 128, filters) == []
 
         assert [(edge.uuid, edge.source_node_uuid, edge.target_node_uuid) for edge in hits] == [
             ("hit", "source", "target"),
@@ -1102,7 +1284,7 @@ async def test_lazy_loading_rejects_an_incompatible_relate_version(
     monkeypatch.syspath_prepend(str(dist_info.parent))
     store._runtime_paths = replace(store._runtime_paths, process_env={"MINDROOM_NO_AUTO_INSTALL_TOOLS": "1"})
 
-    with pytest.raises(ImportError, match=r"relate-db 1\.6\.0 \(needs ==1\.0\.1\)"):
+    with pytest.raises(ImportError, match=r"relate-db 1\.6\.0 \(needs ==1\.5\.0\)"):
         await store.delete_fact(ALPHA, "missing")
 
 

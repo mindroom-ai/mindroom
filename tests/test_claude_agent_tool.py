@@ -185,7 +185,7 @@ def _claude_result(output_tokens: int, *, input_tokens: int = 0, cache_reads: in
         total_cost_usd=0.02,
         usage={"input_tokens": input_tokens, "output_tokens": output_tokens, "cache_read_input_tokens": cache_reads},
         model_usage={
-            "claude-sonnet-5-5": {
+            "claude-sonnet-5-6": {
                 "inputTokens": 99999,
                 "outputTokens": 99999,
                 "cacheReadInputTokens": 0,
@@ -711,14 +711,14 @@ async def test_claude_send_switches_a_reused_session_to_each_reply_model(
     tools = claude_agent_module.ClaudeAgentTools(api_key="sk-test")
     run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
 
-    for model_id in ["claude-opus-5-5", "claude-haiku-5-5", "claude-haiku-5-5", "claude-opus-5-5"]:
+    for model_id in ["claude-opus-5-6", "claude-haiku-5-5", "claude-haiku-5-5", "claude-opus-5-6"]:
         with _as_agent("general", model_id=model_id):
             await _in_call(run_context, tools.claude_agent_write(action="send", prompt="hello"))
 
     [client] = _FakeClaudeSDKClient.instances
-    assert client.options.model == "claude-opus-5-5"
-    assert client.set_models == ["claude-haiku-5-5", "claude-opus-5-5"]
-    assert client.query_models == ["claude-opus-5-5", "claude-haiku-5-5", "claude-haiku-5-5", "claude-opus-5-5"]
+    assert client.options.model == "claude-opus-5-6"
+    assert client.set_models == ["claude-haiku-5-5", "claude-opus-5-6"]
+    assert client.query_models == ["claude-opus-5-6", "claude-haiku-5-5", "claude-haiku-5-5", "claude-opus-5-6"]
 
 
 @pytest.mark.asyncio
@@ -728,14 +728,14 @@ async def test_claude_send_reuses_the_session_after_a_configured_model_edit_with
     """A configured-model edit does not retire the SDK process unless policy binds it to the model."""
     run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
     with _as_agent("general"):
-        for model in ("claude-opus-5-5", "claude-haiku-5-5"):
+        for model in ("claude-opus-5-6", "claude-haiku-5-5"):
             tools = claude_agent_module.ClaudeAgentTools(api_key="sk-test", model=model)
             await _in_call(run_context, tools.claude_agent_write(action="send", prompt="hello"))
 
     [client] = _FakeClaudeSDKClient.instances
-    assert client.options.model == "claude-opus-5-5"
+    assert client.options.model == "claude-opus-5-6"
     assert client.set_models == ["claude-haiku-5-5"]
-    assert client.query_models == ["claude-opus-5-5", "claude-haiku-5-5"]
+    assert client.query_models == ["claude-opus-5-6", "claude-haiku-5-5"]
 
 
 @pytest.mark.asyncio
@@ -747,10 +747,10 @@ async def test_claude_send_switches_models_after_claude_code_sends_many_messages
     monkeypatch.setattr(process_module, "ClaudeSDKClient", _BufferedFakeClaudeSDKClient)
     tools = claude_agent_module.ClaudeAgentTools(api_key="sk-test")
     run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
-    with _as_agent("general", model_id="claude-opus-5-5"):
+    with _as_agent("general", model_id="claude-opus-5-6"):
         await _in_call(run_context, tools.claude_agent_write(action="send", prompt="Run the tests in the background"))
     [client] = cast("list[_BufferedFakeClaudeSDKClient]", _FakeClaudeSDKClient.instances)
-    steps = [_claude_response("claude-opus-5-5", f"msg-{step}", 10, text=f"Step {step}.") for step in range(150)]
+    steps = [_claude_response("claude-opus-5-6", f"msg-{step}", 10, text=f"Step {step}.") for step in range(150)]
     client.send_on_its_own([*steps, _self_started_result(30)])
 
     with _as_agent("general", model_id="claude-haiku-5-5"):
@@ -779,7 +779,7 @@ async def test_claude_send_replaces_a_session_whose_control_request_failed(
     monkeypatch.setattr(process_module, "ClaudeSDKClient", _UnansweredControlClaudeSDKClient)
     tools = claude_agent_module.ClaudeAgentTools(api_key="sk-test")
     run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
-    with _as_agent("general", model_id="claude-opus-5-5"):
+    with _as_agent("general", model_id="claude-opus-5-6"):
         await _in_call(run_context, tools.claude_agent_write(action="send", prompt="Start"))
     with _as_agent("general", model_id="claude-haiku-5-5"):
         failed = await _in_call(run_context, tools.claude_agent_write(action="send", prompt="Next"))
@@ -1598,19 +1598,19 @@ async def test_claude_turn_usage_counts_toward_the_conversation_and_requester(
     monkeypatch.setattr(process_module, "ClaudeSDKClient", _ScriptedClaudeSDKClient)
     turn = [
         _ECHO,
-        _claude_response("claude-sonnet-5-5", "msg-1", 1000, cache_reads=5000, cache_writes=300),
+        _claude_response("claude-sonnet-5-6", "msg-1", 1000, cache_reads=5000, cache_writes=300),
         # Parallel tool uses split one response into messages that share its id and usage.
-        _claude_response("claude-sonnet-5-5", "msg-1", 1000, cache_reads=5000, cache_writes=300, text="Testing"),
+        _claude_response("claude-sonnet-5-6", "msg-1", 1000, cache_reads=5000, cache_writes=300, text="Testing"),
         # A subagent's messages carry the tool use that started it.
         _claude_response("claude-haiku-5-5", "msg-sub", 700, parent_tool_use_id="tool-1", text="Searched"),
-        _claude_response("claude-sonnet-5-5", "msg-2", 100, cache_reads=6000),
+        _claude_response("claude-sonnet-5-6", "msg-2", 100, cache_reads=6000),
         _claude_result(200),
     ]
     monkeypatch.setattr(_ScriptedClaudeSDKClient, "turns", [turn])
 
     _replies, rows = await _send_metered_turns(tmp_path, ["@user:localhost"])
 
-    assert rows == [("@user:localhost", "claude-sonnet-5-5", 1100, 200, 11000, 300)]
+    assert rows == [("@user:localhost", "claude-sonnet-5-6", 1100, 200, 11000, 300)]
 
 
 @pytest.mark.asyncio
@@ -1622,23 +1622,23 @@ async def test_each_claude_turn_counts_only_its_own_usage(
     """Claude Code's running totals cover the whole session, so each turn records only its own usage."""
     monkeypatch.setattr(process_module, "ClaudeSDKClient", _ScriptedClaudeSDKClient)
     turns = [
-        [_ECHO, _claude_response("claude-sonnet-5-5", "msg-1", 1000), _claude_result(200)],
-        [_ECHO, _claude_response("claude-sonnet-5-5", "msg-2", 500), _claude_result(60)],
+        [_ECHO, _claude_response("claude-sonnet-5-6", "msg-1", 1000), _claude_result(200)],
+        [_ECHO, _claude_response("claude-sonnet-5-6", "msg-2", 500), _claude_result(60)],
     ]
     monkeypatch.setattr(_ScriptedClaudeSDKClient, "turns", turns)
 
     _replies, rows = await _send_metered_turns(tmp_path, ["@alice:localhost", "@bob:localhost"])
 
     assert rows == [
-        ("@alice:localhost", "claude-sonnet-5-5", 1000, 200, 0, 0),
-        ("@bob:localhost", "claude-sonnet-5-5", 500, 60, 0, 0),
+        ("@alice:localhost", "claude-sonnet-5-6", 1000, 200, 0, 0),
+        ("@bob:localhost", "claude-sonnet-5-6", 500, 60, 0, 0),
     ]
 
 
 # Claude Code reads a finished background task's output, which arrives as a tool result.
 _TASK_OUTPUT = UserMessage(content=[ToolResultBlock(tool_use_id="tool-1", content="3 passed")])
-_BACKGROUND_NOTE = _claude_response("claude-sonnet-5-5", "msg-2", 300, text="The background tests passed.")
-_SUMMARY = _claude_response("claude-sonnet-5-5", "msg-3", 500, text="Here is the summary.")
+_BACKGROUND_NOTE = _claude_response("claude-sonnet-5-6", "msg-2", 300, text="The background tests passed.")
+_SUMMARY = _claude_response("claude-sonnet-5-6", "msg-3", 500, text="Here is the summary.")
 
 
 def _self_started_result(output_tokens: int) -> ResultMessage:
@@ -1667,7 +1667,7 @@ async def test_claude_send_answers_its_own_prompt_after_claude_code_starts_a_tur
     monkeypatch.setattr(process_module, "ClaudeSDKClient", _ScriptedClaudeSDKClient)
     first_read = [
         _ECHO,
-        _claude_response("claude-sonnet-5-5", "msg-1", 1000, text="Started the tests."),
+        _claude_response("claude-sonnet-5-6", "msg-1", 1000, text="Started the tests."),
         _claude_result(200),
     ]
     monkeypatch.setattr(_ScriptedClaudeSDKClient, "turns", [first_read, second_read])
@@ -1680,8 +1680,8 @@ async def test_claude_send_answers_its_own_prompt_after_claude_code_starts_a_tur
     assert replies[0].startswith("Started the tests.\n\n")
     assert replies[1].startswith("The background tests passed.\nHere is the summary.\n\n")
     assert rows == [
-        ("@alice:localhost", "claude-sonnet-5-5", 1000, 200, 0, 0),
-        ("@bob:localhost", "claude-sonnet-5-5", 800, 90, 0, 0),
+        ("@alice:localhost", "claude-sonnet-5-6", 1000, 200, 0, 0),
+        ("@bob:localhost", "claude-sonnet-5-6", 800, 90, 0, 0),
     ]
 
 
@@ -1738,7 +1738,7 @@ async def test_claude_send_returns_why_a_hook_blocked_its_prompt(
 ) -> None:
     """A prompt a hook blocks gets no echo; the block reason answers it, and the next prompt gets its own reply."""
     monkeypatch.setattr(process_module, "ClaudeSDKClient", _ScriptedClaudeSDKClient)
-    next_read = [_ECHO, _claude_response("claude-sonnet-5-5", "msg-3", 500, text="Next."), _claude_result(60)]
+    next_read = [_ECHO, _claude_response("claude-sonnet-5-6", "msg-3", 500, text="Next."), _claude_result(60)]
     monkeypatch.setattr(_ScriptedClaudeSDKClient, "turns", [blocked_read, next_read])
     tools = claude_agent_module.ClaudeAgentTools(api_key="sk-test")
     run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
@@ -1772,7 +1772,7 @@ async def test_claude_send_returns_why_a_hook_blocked_its_prompt(
         ),
         pytest.param(
             [
-                _claude_response("claude-sonnet-5-5", "msg-1", 500, text="Done."),
+                _claude_response("claude-sonnet-5-6", "msg-1", 500, text="Done."),
                 replace(_claude_result(60), origin={"producer": "session-task"}),
             ],
             "Done.",
@@ -1809,10 +1809,10 @@ async def test_claude_send_reads_claude_code_messages_that_leave_fields_out(
             [
                 [_ECHO],
                 [
-                    _claude_response("claude-sonnet-5-5", "msg-1", 1000, text="First."),
+                    _claude_response("claude-sonnet-5-6", "msg-1", 1000, text="First."),
                     _claude_result(200),
                     _ECHO,
-                    _claude_response("claude-sonnet-5-5", "msg-2", 500, text="Second."),
+                    _claude_response("claude-sonnet-5-6", "msg-2", 500, text="Second."),
                     _claude_result(60),
                 ],
             ],
@@ -1864,7 +1864,7 @@ async def test_claude_turns_read_by_a_stopped_call_still_count(
     """A call stopped while it waits for its own answer still counts the turns it already read."""
     monkeypatch.setattr(process_module, "ClaudeSDKClient", _ScriptedClaudeSDKClient)
     turns = [
-        [_ECHO, _claude_response("claude-sonnet-5-5", "msg-1", 1000), _claude_result(200)],
+        [_ECHO, _claude_response("claude-sonnet-5-6", "msg-1", 1000), _claude_result(200)],
         [_BACKGROUND_NOTE, _self_started_result(30)],
     ]
     monkeypatch.setattr(_ScriptedClaudeSDKClient, "turns", turns)
@@ -1872,8 +1872,8 @@ async def test_claude_turns_read_by_a_stopped_call_still_count(
     _replies, rows = await _send_metered_turns(tmp_path, ["@alice:localhost", "@bob:localhost"], stop_last=True)
 
     assert rows == [
-        ("@alice:localhost", "claude-sonnet-5-5", 1000, 200, 0, 0),
-        ("@bob:localhost", "claude-sonnet-5-5", 300, 30, 0, 0),
+        ("@alice:localhost", "claude-sonnet-5-6", 1000, 200, 0, 0),
+        ("@bob:localhost", "claude-sonnet-5-6", 300, 30, 0, 0),
     ]
 
 
@@ -1913,7 +1913,7 @@ async def test_unread_turns_count_when_their_session_closes(
     """Complete turns no call read, such as a stopped call's answer, count toward its requester at session close."""
     monkeypatch.setattr(process_module, "ClaudeSDKClient", _ScriptedClaudeSDKClient)
     monkeypatch.setattr(claude_agent_module, "_SWEEP_INTERVAL_SECONDS", 0)
-    turns = [[_ECHO, _claude_response("claude-sonnet-5-5", "msg-1", 1000), _claude_result(200)], [_ECHO]]
+    turns = [[_ECHO, _claude_response("claude-sonnet-5-6", "msg-1", 1000), _claude_result(200)], [_ECHO]]
     monkeypatch.setattr(_ScriptedClaudeSDKClient, "turns", turns)
 
     async def answer_then_close() -> None:
@@ -1924,11 +1924,11 @@ async def test_unread_turns_count_when_their_session_closes(
         # Still in the SDK's buffer as the session stops: the stopped call's answer, a turn Claude Code ran on its
         # own, and the start of another.
         for message in [
-            _claude_response("claude-sonnet-5-5", "msg-2", 500),
+            _claude_response("claude-sonnet-5-6", "msg-2", 500),
             _claude_result(60),
             _BACKGROUND_NOTE,
             _self_started_result(30),
-            _claude_response("claude-sonnet-5-5", "msg-4", 700),
+            _claude_response("claude-sonnet-5-6", "msg-4", 700),
         ]:
             client.stream.put_nowait(message)
         if stopped:
@@ -1946,8 +1946,8 @@ async def test_unread_turns_count_when_their_session_closes(
     )
 
     assert rows == [
-        ("@alice:localhost", "claude-sonnet-5-5", 1000, 200, 0, 0),
-        ("@bob:localhost", "claude-sonnet-5-5", 800, 90, 0, 0),
+        ("@alice:localhost", "claude-sonnet-5-6", 1000, 200, 0, 0),
+        ("@bob:localhost", "claude-sonnet-5-6", 800, 90, 0, 0),
     ]
 
 
@@ -2054,8 +2054,8 @@ async def test_claude_turn_that_switches_models_counts_each_model(
     monkeypatch.setattr(process_module, "ClaudeSDKClient", _ScriptedClaudeSDKClient)
     turn = [
         _ECHO,
-        _claude_response("claude-opus-5-5", "msg-1", 1000, cache_reads=4000),
-        _claude_response("claude-sonnet-5-5", "msg-2", 300),
+        _claude_response("claude-opus-5-6", "msg-1", 1000, cache_reads=4000),
+        _claude_response("claude-sonnet-5-6", "msg-2", 300),
         _claude_result(150),
     ]
     monkeypatch.setattr(_ScriptedClaudeSDKClient, "turns", [turn])
@@ -2063,8 +2063,8 @@ async def test_claude_turn_that_switches_models_counts_each_model(
     _replies, rows = await _send_metered_turns(tmp_path, ["@user:localhost"])
 
     assert rows == [
-        ("@user:localhost", "claude-opus-5-5", 1000, 0, 4000, 0),
-        ("@user:localhost", "claude-sonnet-5-5", 300, 150, 0, 0),
+        ("@user:localhost", "claude-opus-5-6", 1000, 0, 4000, 0),
+        ("@user:localhost", "claude-sonnet-5-6", 300, 150, 0, 0),
     ]
 
 
@@ -2078,14 +2078,14 @@ async def test_claude_turn_counts_responses_that_sent_no_message(
     monkeypatch.setattr(process_module, "ClaudeSDKClient", _ScriptedClaudeSDKClient)
     turn = [
         _ECHO,
-        _claude_response("claude-sonnet-5-5", "msg-1", 1000, cache_reads=4000),
+        _claude_response("claude-sonnet-5-6", "msg-1", 1000, cache_reads=4000),
         _claude_result(200, input_tokens=1600, cache_reads=9000),
     ]
     monkeypatch.setattr(_ScriptedClaudeSDKClient, "turns", [turn])
 
     _replies, rows = await _send_metered_turns(tmp_path, ["@user:localhost"])
 
-    assert rows == [("@user:localhost", "claude-sonnet-5-5", 1600, 200, 9000, 0)]
+    assert rows == [("@user:localhost", "claude-sonnet-5-6", 1600, 200, 9000, 0)]
 
 
 @pytest.mark.asyncio
@@ -2102,9 +2102,9 @@ async def test_claude_turn_without_messages_counts_toward_the_session_model(
         [[_ECHO, _claude_result(4, input_tokens=6000, cache_reads=18000)]],
     )
 
-    _replies, rows = await _send_metered_turns(tmp_path, ["@user:localhost"], model="claude-sonnet-5-5")
+    _replies, rows = await _send_metered_turns(tmp_path, ["@user:localhost"], model="claude-sonnet-5-6")
 
-    assert rows == [("@user:localhost", "claude-sonnet-5-5", 6000, 4, 18000, 0)]
+    assert rows == [("@user:localhost", "claude-sonnet-5-6", 6000, 4, 18000, 0)]
 
 
 @pytest.mark.asyncio
@@ -2123,7 +2123,7 @@ async def test_claude_turn_that_reported_no_usage_records_none(
     monkeypatch.setattr(process_module, "ClaudeSDKClient", _ScriptedClaudeSDKClient)
     monkeypatch.setattr(_ScriptedClaudeSDKClient, "turns", [[_ECHO, _claude_result(0)]])
 
-    await _send_metered_turns(tmp_path, ["@user:localhost"], model="claude-sonnet-5-5")
+    await _send_metered_turns(tmp_path, ["@user:localhost"], model="claude-sonnet-5-6")
 
     assert recorded == []
 
@@ -2136,12 +2136,12 @@ async def test_claude_turn_usage_counts_toward_api_requester(
 ) -> None:
     """An OpenAI-compatible request's Claude Code turn counts toward the API requester."""
     monkeypatch.setattr(process_module, "ClaudeSDKClient", _ScriptedClaudeSDKClient)
-    turns = [[_ECHO, _claude_response("claude-sonnet-5-5", "msg-1", 1000), _claude_result(200)]]
+    turns = [[_ECHO, _claude_response("claude-sonnet-5-6", "msg-1", 1000), _claude_result(200)]]
     monkeypatch.setattr(_ScriptedClaudeSDKClient, "turns", turns)
 
     _replies, rows = await _send_metered_turns(tmp_path, ["@api:localhost"], api_requests=True)
 
-    assert rows == [("@api:localhost", "claude-sonnet-5-5", 1000, 200, 0, 0)]
+    assert rows == [("@api:localhost", "claude-sonnet-5-6", 1000, 200, 0, 0)]
 
 
 @pytest.mark.asyncio
@@ -2158,7 +2158,7 @@ async def test_claude_reply_survives_a_failed_usage_write(
 
     monkeypatch.setattr(claude_agent_module, "record_helper_usage", fail_to_record)
     monkeypatch.setattr(process_module, "ClaudeSDKClient", _ScriptedClaudeSDKClient)
-    turns = [[_ECHO, _claude_response("claude-sonnet-5-5", "msg-1", 1000), _claude_result(200)]]
+    turns = [[_ECHO, _claude_response("claude-sonnet-5-6", "msg-1", 1000), _claude_result(200)]]
     monkeypatch.setattr(_ScriptedClaudeSDKClient, "turns", turns)
 
     replies, rows = await _send_metered_turns(tmp_path, ["@user:localhost"])
@@ -2177,7 +2177,7 @@ async def test_claude_turn_ending_in_an_api_error_keeps_its_model(
     monkeypatch.setattr(process_module, "ClaudeSDKClient", _ScriptedClaudeSDKClient)
     turn = [
         _ECHO,
-        _claude_response("claude-sonnet-5-5", "msg-1", 1000),
+        _claude_response("claude-sonnet-5-6", "msg-1", 1000),
         # Claude Code reports a request that failed every retry as a placeholder message.
         _claude_response("<synthetic>", "msg-2", 0, text="API Error: Overloaded"),
         _claude_result(200),
@@ -2186,7 +2186,7 @@ async def test_claude_turn_ending_in_an_api_error_keeps_its_model(
 
     _replies, rows = await _send_metered_turns(tmp_path, ["@user:localhost"])
 
-    assert rows == [("@user:localhost", "claude-sonnet-5-5", 1000, 200, 0, 0)]
+    assert rows == [("@user:localhost", "claude-sonnet-5-6", 1000, 200, 0, 0)]
 
 
 @pytest.mark.asyncio

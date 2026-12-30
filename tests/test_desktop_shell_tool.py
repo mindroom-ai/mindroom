@@ -8,43 +8,70 @@ import os
 import time
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 
-from mindroom.credentials.manager import CredentialsManager
+from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.config.runtime import validate_config_with_runtime
+from mindroom.credentials.manager import CredentialsManager, get_runtime_credentials_manager
 from mindroom.custom_tools import desktop_shell as desktop_shell_mod
 from mindroom.custom_tools.desktop import DesktopTools
 from mindroom.desktop.client import DesktopRequestError
+from mindroom.desktop.configuration import DesktopComputer
+from mindroom.desktop.credentials import mutate_desktop_computer, pair_desktop_computer
 from mindroom.desktop.media import DesktopMediaError
+from mindroom.desktop.pairing import claim_desktop_pairing, create_desktop_pairing
 from mindroom.desktop.protocol import (
     DESKTOP_SHELL_PROTOCOL_VERSION,
     DesktopCommand,
     DesktopProtocolError,
     DesktopResponse,
     EncryptedDesktopMedia,
+    desktop_pairing_verification,
 )
 from mindroom.desktop.shell import DesktopShell
 from mindroom.desktop.shell_actions import execute_shell
 from mindroom.llm.provider import ToolSpec
+from mindroom.matrix.device_identity import PinnedMatrixDevice
 from mindroom.matrix.olm_to_device import OlmToDeviceError
+from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
 from mindroom.shell.background_scope import shell_background_scope
 from mindroom.shell.policy import shell_call_timeout, shell_job_wait_seconds
+from mindroom.tool_jobs.authorization import authority_snapshot
 from mindroom.tool_jobs.control import JobControl, current_job_id, job_control_context
+from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.execution import _default_wait, _project_definitions
+from mindroom.tool_jobs.instances import background_runtime_scope
+from mindroom.tool_jobs.runtime import BackgroundOutcome, JobAccessError
+from mindroom.tool_system.construction import tool_config_signature
+from mindroom.tool_system.context_scope import tool_runtime_context
 from mindroom.tool_system.output_files import ToolOutputFilePolicy, with_output_files
 from mindroom.tool_system.progress import structured_tool_result, tool_progress_reporter
 from mindroom.tool_system.registry import builtin_tool_registry
+from mindroom.tool_system.runtime_context import ToolRuntimeContext
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
 from mindroom.tools.desktop import desktop_tools
 from tests.desktop_helpers import ALICE
+from tests.desktop_roster_helpers import seed_desktop_document
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
+from tests.tool_job_helpers import job_owner, tool_job_journal, tool_job_runtime
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
     from pathlib import Path
+
+    from mindroom.tool_jobs.runtime import JobClaim, ToolJobRuntime
+
+
+_COMPUTER = DesktopComputer.from_legacy_pin(
+    PinnedMatrixDevice("@desktop:example.org", "DESKTOP", "fingerprint"),
+).receipt()
+_SELECTOR = _COMPUTER["selector"]
 
 
 def _target() -> ResolvedWorkerTarget:
@@ -100,6 +127,20 @@ def _shell_reply(
     return DesktopResponse(request_id=request_id, session_id=session_id, ok=True, result=base)
 
 
+def _status_reply(
+    cmd: DesktopCommand,
+    state: str,
+    response: DesktopResponse | None = None,
+    *,
+    error: str | None = None,
+) -> DesktopResponse:
+    request_id = str(cmd.parameters["request_id"])
+    result: dict[str, object] = {"state": state, "request_id": request_id}
+    if response is not None:
+        result["response"] = replace(response, request_id=request_id, session_id=cmd.session_id).to_content()
+    return DesktopResponse(cmd.request_id, cmd.session_id, error is None, result=result, error=error)
+
+
 def _media(data: bytes, *, url: str = "mxc://example.org/out") -> EncryptedDesktopMedia:
     return EncryptedDesktopMedia(
         url=url,
@@ -132,7 +173,7 @@ def _setup_tool(
         requester_id=ALICE,
         agent_name="computer",
         client=object(),
-        runtime_paths=runtime_paths or SimpleNamespace(),
+        runtime_paths=runtime_paths or SimpleNamespace(storage_root=None),
     )
     monkeypatch.setattr("mindroom.custom_tools.desktop.get_tool_runtime_context", lambda: context)
     monkeypatch.setattr("mindroom.custom_tools.desktop_shell.desktop_response_router", lambda _client: router)
@@ -232,7 +273,7 @@ async def test_pre_start_validation_refuses_with_not_started_metadata(
     assert isinstance(result, str)
     assert result.startswith("Error:")
     assert expected_error in result
-    assert metadata == {"not_started": True}
+    assert metadata == {"not_started": True, "computer": _COMPUTER}
     assert recorded == []
 
 
@@ -283,7 +324,7 @@ async def test_fast_completion_argv_normalization_cwd_split_stderr_and_tail(monk
         "[Showing the last 2 of 3 stderr lines. Pass a larger tail, or narrow the command.]\n"
         "c\nd\nStderr:\nw2\nw3"
     )
-    assert meta1 == {"exit_code": 0}
+    assert meta1 == {"exit_code": 0, "computer": _COMPUTER}
     assert recorded[0][0].action == "run_shell"
     assert recorded[0][0].parameters == {
         "command": "git commit -m 'hello world'",
@@ -297,8 +338,8 @@ async def test_fast_completion_argv_normalization_cwd_split_stderr_and_tail(monk
     # Non-zero exit includes exit code first and preserves ALL stderr regardless of tail.
     with structured_tool_result() as meta2:
         res2 = await tool.run_desktop_shell("make test", tail=1, kill_after=1)
-    assert res2 == "Exit code 2\nOutput:\npartial\nStderr:\nboom\ndetail"
-    assert meta2 == {"exit_code": 2}
+    assert res2 == f"[{_SELECTOR}] Exit code 2\nOutput:\npartial\nStderr:\nboom\ndetail"
+    assert meta2 == {"exit_code": 2, "computer": _COMPUTER}
     assert recorded[1][0].parameters == {
         "command": "make test",
         "timeout_seconds": 1,
@@ -433,7 +474,7 @@ async def test_outdated_helper_parameter_rejection_returns_clear_update_error(
     assert result.startswith("Error:")
     assert "outdated" in result
     assert "update the desktop helper" in result
-    assert meta == {"not_started": True}
+    assert meta == {"not_started": True, "computer": _COMPUTER}
     assert len(recorded) == 1
     assert recorded[0][0].action == "run_shell"
     assert recorded[0][0].parameters == {
@@ -568,20 +609,30 @@ async def test_mindroom_output_path_success_failure_timeout_and_truncation(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lost_optional_action", [None, "kill_shell", "check_shell"], ids=["normal", "stop", "confirm"])
 async def test_timeout_escalates_from_sigterm_to_sigkill_and_drains_final_output(
     monkeypatch: pytest.MonkeyPatch,
+    lost_optional_action: str | None,
 ) -> None:
     """If a timed-out command ignores SIGTERM during grace, run_desktop_shell sends force=True and drains."""
     _fast_timers(monkeypatch)
-    killed_force = False
+    term_sent = killed_force = False
+    lost_request_id = None
 
     def handler(_t: object, cmd: DesktopCommand, _to: float) -> DesktopResponse:
-        nonlocal killed_force
+        nonlocal term_sent, killed_force, lost_request_id
         if cmd.action == "run_shell":
             return _shell_reply(state="running", handle="shell:stubborn", exit_code=None, output="started\n")
+        if cmd.action == "request_status":
+            return _status_reply(cmd, "not_found")
         if cmd.action == "kill_shell":
-            if cmd.parameters.get("force"):
-                killed_force = True
+            term_sent = True
+            killed_force = bool(cmd.parameters.get("force"))
+        if cmd.action == lost_optional_action and term_sent and not killed_force:
+            lost_request_id = cmd.request_id
+            msg = "Optional timeout reply lost"
+            raise DesktopRequestError(msg, request_id=cmd.request_id)
+        if cmd.action == "kill_shell":
             return DesktopResponse(
                 cmd.request_id,
                 cmd.session_id,
@@ -613,11 +664,17 @@ async def test_timeout_escalates_from_sigterm_to_sigkill_and_drains_final_output
         result = await tool.run_desktop_shell("trap '' TERM; sleep 60", kill_after=0.05)
 
     assert isinstance(result, str)
-    assert result.startswith("Stopped after 0.05s.")
+    assert result.startswith(f"[{_SELECTOR}] Stopped after 0.05s.")
     assert "started\nfinal" in result
-    assert meta == {"exit_code": -9}
+    assert meta == {"exit_code": -9, "computer": _COMPUTER}
     kills = [cmd.parameters for cmd, _ in recorded if cmd.action == "kill_shell"]
     assert kills == [{"handle": "shell:stubborn"}, {"handle": "shell:stubborn", "force": True}]
+    lookups = [cmd.parameters for cmd, _ in recorded if cmd.action == "request_status"]
+    if lost_optional_action is not None:
+        assert lost_request_id is not None
+        assert lookups == [{"request_id": lost_request_id}]
+    else:
+        assert lookups == []
 
 
 @pytest.mark.asyncio
@@ -681,75 +738,137 @@ async def test_cancel_kills_running_handle_and_retries_request_id_dismissal(
 
 @pytest.mark.asyncio
 async def test_request_status_auto_recovers_start_and_check_without_replaying(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Transport timeouts recover automatically via request_status without ever replaying run_shell or check_shell."""
+    """Recover a queued start and an initially missing check receipt without replaying or stopping the shell."""
     _fast_timers(monkeypatch)
     status_calls = 0
 
-    def handler(_t: object, cmd: DesktopCommand, _to: float) -> DesktopResponse:
+    def handler(target: object, cmd: DesktopCommand, _to: float) -> DesktopResponse:
         nonlocal status_calls
+        assert target == PinnedMatrixDevice("@desktop:example.org", "DESKTOP", "fingerprint")
+        assert (cmd.requester_id, cmd.agent_name) == (ALICE, "computer")
         if cmd.action == "run_shell":
             msg = "timeout on start"
             raise DesktopRequestError(msg, request_id=cmd.request_id)
         if cmd.action == "check_shell":
             msg = "timeout on check"
             raise DesktopRequestError(msg, request_id=cmd.request_id)
+        if cmd.action == "kill_shell":
+            return _shell_reply(cmd.request_id, cmd.session_id)
         assert cmd.action == "request_status"
         status_calls += 1
-        req_id = str(cmd.parameters["request_id"])
-        if status_calls == 1:
-            return DesktopResponse(
-                cmd.request_id,
-                cmd.session_id,
-                True,
-                result={"request_id": req_id, "state": "queued"},
-            )
-        if status_calls == 2:
-            return DesktopResponse(
-                cmd.request_id,
-                cmd.session_id,
-                True,
-                result={"request_id": req_id, "state": "running"},
-            )
+        if state := {1: "queued", 2: "running", 4: "not_found"}.get(status_calls):
+            return _status_reply(cmd, state)
         if status_calls == 3:
-            rec = _shell_reply(
-                request_id=req_id,
-                session_id=cmd.session_id,
-                state="running",
-                handle="shell:rec",
-                exit_code=None,
-                output="a\n",
-            )
-            return DesktopResponse(
-                cmd.request_id,
-                cmd.session_id,
-                True,
-                result={"request_id": req_id, "state": "completed", "response": rec.to_content()},
-            )
-        rec_done = _shell_reply(
-            request_id=req_id,
-            session_id=cmd.session_id,
-            state="completed",
-            handle="shell:rec",
-            exit_code=0,
-            output="b\n",
-            output_start=2,
-            next_offset=4,
-            output_bytes=4,
-        )
-        return DesktopResponse(
-            cmd.request_id,
-            cmd.session_id,
-            True,
-            result={"request_id": req_id, "state": "completed", "response": rec_done.to_content()},
-        )
+            rec = _shell_reply(state="running", handle="shell:rec", exit_code=None, output="a\n")
+            return _status_reply(cmd, "completed", rec)
+        rec_done = _shell_reply(handle="shell:rec", output="b\n", output_start=2, output_bytes=4)
+        return _status_reply(cmd, "completed", rec_done)
 
     tool, recorded = _setup_tool(monkeypatch, handler)
-    result = await tool.run_desktop_shell("flaky-link")
+    with structured_tool_result() as metadata:
+        result = await tool.run_desktop_shell("flaky-link", computer=_SELECTOR)
 
     assert result == "a\nb"
-    assert [cmd.action for cmd, _ in recorded].count("run_shell") == 1
-    assert [cmd.action for cmd, _ in recorded].count("check_shell") == 1
-    assert [cmd.action for cmd, _ in recorded].count("request_status") == 4
+    assert metadata["exit_code"] == 0
+    start_id, check_id = recorded[0][0].request_id, recorded[4][0].request_id
+    assert [(cmd.action, cmd.parameters.get("request_id")) for cmd, _ in recorded] == [
+        ("run_shell", None),
+        *[("request_status", start_id)] * 3,
+        ("check_shell", None),
+        *[("request_status", check_id)] * 2,
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("missing_action", "reject_lookup"),
+    [("run_shell", False), ("check_shell", False), ("check_shell", True)],
+    ids=["missing-start", "missing-poll", "lookup-rejected-after-miss"],
+)
+async def test_missing_receipt_retains_recovery_guidance(
+    monkeypatch: pytest.MonkeyPatch,
+    missing_action: str,
+    reject_lookup: bool,
+) -> None:
+    """Only live polls retry absence; failures preserve pinned recovery guidance and stop a known running handle."""
+    _fast_timers(monkeypatch)
+    status_calls = 0
+
+    def handler(_t: object, cmd: DesktopCommand, _to: float) -> DesktopResponse:
+        nonlocal status_calls
+        if cmd.action == missing_action:
+            msg = "response lost"
+            raise DesktopRequestError(msg, request_id=cmd.request_id)
+        if cmd.action == "run_shell":
+            return _shell_reply(cmd.request_id, cmd.session_id, state="running", handle="shell:miss", exit_code=None)
+        if cmd.action == "kill_shell":
+            return _shell_reply(cmd.request_id, cmd.session_id)
+        assert cmd.action == "request_status"
+        status_calls += 1
+        if reject_lookup and status_calls == 2:
+            return _status_reply(cmd, "not_found", error="Status lookup expired.")
+        return _status_reply(cmd, "not_found")
+
+    tool, recorded = _setup_tool(monkeypatch, handler)
+    with structured_tool_result() as metadata:
+        result = await tool.run_desktop_shell("lost-receipt", computer=_SELECTOR)
+
+    start = ["run_shell"] if missing_action == "run_shell" else ["run_shell", "check_shell"]
+    cleanup = ["kill_shell"] if missing_action == "check_shell" else []
+    reads = 1
+    if missing_action == "check_shell":
+        reads = 2 if reject_lookup else 1 + len(desktop_shell_mod._RECOVERY_DELAYS_SECONDS)
+    assert [cmd.action for cmd, _ in recorded] == [*start, *["request_status"] * reads, *cleanup], result
+    request_id = recorded[len(start) - 1][0].request_id
+    status_params = [cmd.parameters for cmd, _ in recorded if cmd.action == "request_status"]
+    assert status_params == [{"request_id": request_id}] * reads
+    assert "not_started" not in metadata
+    assert isinstance(result, str)
+    assert result.startswith("Error:")
+    assert "unknown outcome" in result
+    assert f'desktop_read(action="request_status", request_id={request_id!r}, computer="{_SELECTOR}")' in result
+    assert "do not rerun" in result
+    if reject_lookup:
+        assert "Status lookup expired." in result
+    if cleanup:
+        assert recorded[-1][0].parameters == {"handle": "shell:miss"}
+        assert 0 < recorded[-1][1] <= 2.0
+        assert "The remote command was stopped." in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("state", "response", "detail"),
+    [
+        ("unknown", None, "ended with an unknown outcome; do not repeat it automatically."),
+        ("not_found", None, "Receipt lookup rejected."),
+        ("completed", DesktopResponse("r1", "s1", False, error="Shell start rejected."), "Shell start rejected."),
+        ("completed", _shell_reply(state="running", exit_code=None), "still running but returned no handle."),
+    ],
+    ids=["unknown", "failed-lookup", "failed-action", "no-handle"],
+)
+async def test_request_status_terminal_errors_do_not_retry(
+    monkeypatch: pytest.MonkeyPatch,
+    state: str,
+    response: DesktopResponse | None,
+    detail: str,
+) -> None:
+    """Only a successful not_found lookup is treated as an unresolved receipt."""
+    _fast_timers(monkeypatch)
+
+    def handler(_t: object, cmd: DesktopCommand, _to: float) -> DesktopResponse:
+        if cmd.action == "run_shell":
+            msg = "response lost"
+            raise DesktopRequestError(msg, request_id=cmd.request_id)
+        assert cmd.action == "request_status"
+        return _status_reply(cmd, state, response, error=detail if state == "not_found" else None)
+
+    tool, recorded = _setup_tool(monkeypatch, handler)
+    result = await tool.run_desktop_shell("lost-receipt")
+    assert isinstance(result, str)
+    assert result.startswith("Error:")
+    assert result.endswith(detail)
+    assert [cmd.action for cmd, _ in recorded] == ["run_shell", "request_status"]
 
 
 @pytest.mark.asyncio
@@ -799,6 +918,9 @@ async def test_human_decision_wait_enters_during_slow_approval_inside_managed_jo
     wait_entered = asyncio.Event()
 
     class FakeJobRuntime:
+        def retained_job(self, _job_id: str) -> None:
+            return None
+
         @asynccontextmanager
         async def human_decision_wait(self, job_id: str, *, kind: str) -> AsyncIterator[None]:
             assert kind == "desktop"
@@ -859,7 +981,7 @@ async def test_end_to_end_run_desktop_shell_through_real_desktop_shell_actions(
             "printf 'before\\n'; printf 'err-detail\\n' >&2; exit 5",
             cwd=str(tmp_path),
         )
-        assert fail == "Exit code 5\nOutput:\nbefore\nStderr:\nerr-detail"
+        assert fail == f"[{_SELECTOR}] Exit code 5\nOutput:\nbefore\nStderr:\nerr-detail"
     finally:
         await shell.close()
 
@@ -954,6 +1076,9 @@ async def test_unconfirmed_timeout_kill_does_not_report_stopped(
     assert "could not be confirmed" in res
     assert "may still be running" in res
     assert "partial" in res
+    hint = f'desktop_read(action="status", computer="{_SELECTOR}")'
+    assert hint in res
+    assert "request_status" not in res
 
     # Also verify mindroom_output_path refuses to save and keeps existing file intact.
     workspace = tmp_path / "workspace"
@@ -974,6 +1099,8 @@ async def test_unconfirmed_timeout_kill_does_not_report_stopped(
     assert receipt["status"] == "error"
     assert "Stopped after" not in receipt["error"]
     assert "could not be confirmed" in receipt["error"]
+    assert hint in receipt["error"]
+    assert "request_status" not in receipt["error"]
     assert "No output file was saved." in receipt["error"]
     assert existing.read_text() == "keep"
 
@@ -1005,10 +1132,10 @@ async def test_failed_attachment_download_preserves_request_id_and_exit_code(
     assert isinstance(res, str)
     assert res.startswith("Error:")
     assert req_id in res
-    assert f'desktop_read(action="request_status", request_id={req_id!r})' in res
+    assert f'desktop_read(action="request_status", request_id={req_id!r}, computer="{_SELECTOR}")' in res
     assert "without re-running" in res
     assert "exit code 3" in res
-    assert meta == {"exit_code": 3}
+    assert meta == {"exit_code": 3, "computer": _COMPUTER}
 
     # Same recovery hint is preserved in error receipt when mindroom_output_path is set.
     workspace = tmp_path / "ws"
@@ -1030,7 +1157,7 @@ async def test_failed_attachment_download_preserves_request_id_and_exit_code(
     )["mindroom_tool_output"]
     req_id2 = recorded2[0][0].request_id
     assert receipt["status"] == "error"
-    assert f'desktop_read(action="request_status", request_id={req_id2!r})' in receipt["error"]
+    assert f'desktop_read(action="request_status", request_id={req_id2!r}, computer="{_SELECTOR}")' in receipt["error"]
     assert not (workspace / "out.txt").exists()
 
 
@@ -1056,7 +1183,7 @@ async def test_bridge_truncation_notice_on_inline_exit_zero_nonzero_and_timeout(
     res_fail = await tool.run_desktop_shell("noisy-fail")
     assert isinstance(res_fail, str)
     assert res_fail.startswith(
-        "[Desktop shell output exceeded the 10 MiB capture limit; later output was dropped.]\nExit code 2\n",
+        f"[Desktop shell output exceeded the 10 MiB capture limit; later output was dropped.]\n[{_SELECTOR}] Exit code 2\n",
     )
     assert "prefix-fail" in res_fail
     assert "Stderr:\nerr" in res_fail
@@ -1101,7 +1228,7 @@ async def test_bridge_truncation_notice_on_inline_exit_zero_nonzero_and_timeout(
     res_to = await tool_to.run_desktop_shell("noisy-timeout", kill_after=0.05)
     assert isinstance(res_to, str)
     assert res_to.startswith(
-        "[Desktop shell output exceeded the 10 MiB capture limit; later output was dropped.]\nStopped after 0.05s.",
+        f"[Desktop shell output exceeded the 10 MiB capture limit; later output was dropped.]\n[{_SELECTOR}] Stopped after 0.05s.",
     )
 
 
@@ -1119,7 +1246,7 @@ async def test_router_conflict_on_run_shell_reports_not_started(monkeypatch: pyt
         res1 = await tool1.run_desktop_shell("echo hi")
     assert isinstance(res1, str)
     assert res1.startswith("Error:")
-    assert meta1 == {"not_started": True}
+    assert meta1 == {"not_started": True, "computer": _COMPUTER}
 
     def not_started_start(_t: object, _c: DesktopCommand, _to: float) -> DesktopResponse:
         err = DesktopRequestError("router conflict")
@@ -1131,7 +1258,7 @@ async def test_router_conflict_on_run_shell_reports_not_started(monkeypatch: pyt
         res2 = await tool2.run_desktop_shell("echo hi")
     assert isinstance(res2, str)
     assert res2.startswith("Error:")
-    assert meta2 == {"not_started": True}
+    assert meta2 == {"not_started": True, "computer": _COMPUTER}
 
     def conflict_check(_t: object, cmd: DesktopCommand, _to: float) -> DesktopResponse:
         if cmd.action == "run_shell":
@@ -1187,7 +1314,7 @@ async def test_pre_start_errors_do_not_overwrite_mindroom_output_path(
     assert res_invalid.startswith("Error:")
     assert "tail must be a non-negative integer" in res_invalid
     assert "saved_to_file" not in res_invalid
-    assert meta_invalid == {"not_started": True}
+    assert meta_invalid == {"not_started": True, "computer": _COMPUTER}
     assert recorded == []
     assert existing.read_text() == "original-contents"
 
@@ -1198,7 +1325,7 @@ async def test_pre_start_errors_do_not_overwrite_mindroom_output_path(
     assert isinstance(res_no_ctx, str)
     assert res_no_ctx.startswith("Error:")
     assert "saved_to_file" not in res_no_ctx
-    assert meta_no_ctx == {"not_started": True}
+    assert meta_no_ctx == {"not_started": True, "computer": _COMPUTER}
     assert existing.read_text() == "original-contents"
 
 
@@ -1265,8 +1392,8 @@ async def test_helper_enforced_timeout_formats_like_native_and_saves_no_output_f
     tool, recorded = _setup_tool(monkeypatch, helper_timeout_handler)
     with structured_tool_result() as meta:
         res = await tool.run_desktop_shell("sleep 30", kill_after=5)
-    assert res == "Stopped after 5s.\nOutput:\nline1\nline2\nline3\nStderr:\nerr1"
-    assert meta == {"exit_code": -15}
+    assert res == f"[{_SELECTOR}] Stopped after 5s.\nOutput:\nline1\nline2\nline3\nStderr:\nerr1"
+    assert meta == {"exit_code": -15, "computer": _COMPUTER}
     assert recorded[0][0].parameters["max_runtime_seconds"] == 5.0
     assert not any(cmd.action == "kill_shell" for cmd, _ in recorded)
 
@@ -1298,7 +1425,7 @@ async def test_helper_enforced_timeout_formats_like_native_and_saves_no_output_f
         await with_output_files(fn, policy).entrypoint(args="sleep 30", kill_after=5, mindroom_output_path="out.txt"),
     )["mindroom_tool_output"]
     assert receipt["status"] == "error"
-    assert receipt["error"] == "Stopped after 5s. No output file was saved.\nOutput:\npart"
+    assert receipt["error"] == f"[{_SELECTOR}] Stopped after 5s. No output file was saved.\nOutput:\npart"
     assert existing.read_text() == "keep-me"
 
 
@@ -1378,6 +1505,7 @@ async def test_unrecoverable_poll_error_reports_when_stop_cannot_be_confirmed(
     assert result.startswith("Error:")
     assert "malformed check payload" in result
     assert "Stopping the remote command could not be confirmed; it may still be running on the desktop." in result
+    assert f'desktop_read(action="status", computer="{_SELECTOR}")' in result
     assert [cmd.parameters for cmd, _ in recorded if cmd.action == "kill_shell"] == [
         {"handle": "shell:err2"},
         {"handle": "shell:err2", "force": True},
@@ -1453,7 +1581,7 @@ async def test_untimed_desktop_shell_in_subagent_gets_default_timeout_while_top_
             result = await tool_sub.run_desktop_shell("sleep 30")
 
     assert isinstance(result, str)
-    assert result.startswith("Stopped after 0.05s.")
+    assert result.startswith(f"[{_SELECTOR}] Stopped after 0.05s.")
     assert "working" in result
     assert recorded_sub[0][0].parameters["max_runtime_seconds"] == 0.05
     assert any(cmd.action == "kill_shell" and cmd.parameters["handle"] == "shell:sub" for cmd, _ in recorded_sub)
@@ -1487,8 +1615,8 @@ async def test_untimed_managed_job_against_outdated_helper_fails_before_executio
 
     assert not executed
     assert isinstance(result, str)
-    assert result == f"Error: {desktop_shell_mod._OUTDATED_HELPER_ERROR}"
-    assert meta == {"not_started": True}
+    assert result == f"Error: [{_SELECTOR}] {desktop_shell_mod._OUTDATED_HELPER_ERROR}"
+    assert meta == {"not_started": True, "computer": _COMPUTER}
     assert len(recorded) == 1
     assert recorded[0][0].parameters == {
         "command": "long-job",
@@ -1508,7 +1636,221 @@ async def test_untimed_managed_job_against_outdated_helper_fails_before_executio
             await with_output_files(fn, policy).entrypoint(args="long-job", mindroom_output_path="untouched.txt"),
         )["mindroom_tool_output"]
     assert not executed
-    assert meta_file == {"not_started": True}
+    assert meta_file == {"not_started": True, "computer": _COMPUTER}
     assert receipt["status"] == "error"
-    assert receipt["error"] == desktop_shell_mod._OUTDATED_HELPER_ERROR
+    assert receipt["error"] == f"[{_SELECTOR}] {desktop_shell_mod._OUTDATED_HELPER_ERROR}"
     assert existing.read_text() == "keep"
+
+
+@pytest.mark.asyncio
+async def test_shell_uses_selected_pin_and_reports_it_without_changing_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ambiguity blocks shell starts; a targeted call keeps its stream bytes and reports the selected device."""
+    reply = _shell_reply(output="stdout\n", stderr="stderr\n", exit_code=0)
+    send = Mock(return_value=reply)
+    tool, recorded = _setup_tool(monkeypatch, send)
+    doc = {
+        "v": 2,
+        "legacy_untargeted_ok": False,
+        "devices": [
+            {
+                "device_user_id": ALICE,
+                "device_id": device,
+                "device_ed25519": "pin",
+                "pairing_ref": ref,
+                "paired_at_ms": 1,
+                "updated_at_ms": 1,
+                "label": name,
+            }
+            for device, ref, name in [("ONE", "first", "Desk"), ("TWO", "second", "Travel")]
+        ],
+    }
+    monkeypatch.setattr("mindroom.custom_tools.desktop.load_desktop_credentials", lambda *_a, **_kw: doc)
+    with structured_tool_result() as blocked:
+        failure = await tool.run_desktop_shell("pwd")
+    assert isinstance(failure, str)
+    assert "computer_required" in failure
+    assert blocked["not_started"] is True
+    assert not recorded
+    with structured_tool_result() as metadata:
+        result = await tool.run_desktop_shell("pwd", computer="travel")
+    assert result == "stdout\nStderr:\nstderr"
+    assert send.call_args.args[0].device_id == "TWO"
+    assert metadata["computer"] == {"selector": "pair:second", "label": "Travel", "hostname": None, "device_id": "TWO"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rotate", [False, True], ids=["disconnect", "rotate"])
+async def test_managed_desktop_shell_revokes_only_live_jobs_on_its_selected_pairing(  # noqa: PLR0915 - One lifecycle across live jobs, terminal reads, and restart.
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    rotate: bool,
+) -> None:
+    """Revoking A stops its running shell, not B's running shell or reads of A's completed result."""
+    scope = {"requester_id": ALICE, "agent_name": "computer"}
+    first = {
+        "device_user_id": ALICE,
+        "device_id": "ONE",
+        "device_ed25519": "one-key",
+        "pairing_ref": "first",
+        "paired_at_ms": 10,
+        "updated_at_ms": 11,
+    }
+    paths = test_runtime_paths(tmp_path)
+    manager = get_runtime_credentials_manager(paths)
+    seed_desktop_document(
+        manager,
+        {
+            "v": 2,
+            "legacy_untargeted_ok": False,
+            "devices": [
+                {**first, "label": "Office"},
+                {**first, "device_id": "TWO", "pairing_ref": "second"},
+            ],
+        },
+        **scope,
+    )
+    config = validate_config_with_runtime(
+        {
+            "models": {"default": {"provider": "openai", "id": "test-model"}},
+            "agents": {"computer": {"display_name": "Computer", "access": {"users": [ALICE]}, "tools": []}},
+        },
+        paths,
+    )
+    config = bind_runtime_paths(config, paths)
+    room_id = "!room:example.org"
+    owner = replace(job_owner(), agent_name="computer", requester_id=ALICE, room_id=room_id, resolved_thread_id=None)
+    key = ConversationKey(owner.recipient, room_id, owner.resolved_thread_id, ALICE, silent=False)
+    tools = builtin_tool_registry()
+    authority = {
+        **authority_snapshot(config, owner.agent_name),
+        "construction": {
+            "name": "desktop",
+            "config_signature": tool_config_signature({}),
+            "factory_origin": tools.origin("desktop"),
+        },
+    }
+
+    coordinator = ToolJobRuntimeCoordinator(
+        paths,
+        lambda: config,
+        lambda _: None,
+        AgentReplyMembershipIndex(),
+        lambda: tool_job_journal(paths.storage_root),
+    )
+
+    polling = {name: asyncio.Event() for name in ("ONE", "TWO")}
+    killed = {name: asyncio.Event() for name in polling}
+    finish_second = asyncio.Event()
+
+    async def request(pin: PinnedMatrixDevice, command: DesktopCommand, *, timeout_seconds: float) -> DesktopResponse:
+        assert timeout_seconds > 0
+        result: dict[str, object] = {"state": "completed", "exit_code": 0}
+        if command.action == "run_shell":
+            if command.parameters["command"] == "echo saved":
+                assert pin.device_id == "ONE"
+                return _shell_reply(command.request_id, command.session_id, output="saved")
+            result = {"state": "running", "handle": f"shell:{pin.device_id}"}
+        elif command.action == "check_shell":
+            polling[pin.device_id].set()
+            await (finish_second if pin.device_id == "TWO" else asyncio.Event()).wait()
+        else:
+            assert command.action == "kill_shell"
+            killed[pin.device_id].set()
+        return DesktopResponse(command.request_id, command.session_id, True, result=result)
+
+    runtime = await tool_job_runtime(paths.storage_root, grant=coordinator._grant)
+    monkeypatch.setattr(
+        "mindroom.custom_tools.desktop_shell.desktop_response_router",
+        lambda _: SimpleNamespace(request=request),
+    )
+    desktop = DesktopTools(credentials_manager=manager)
+
+    async def operation(selector: str, command: str) -> BackgroundOutcome:
+        with tool_runtime_context(Mock(spec=ToolRuntimeContext, **scope, client=object(), runtime_paths=paths)):
+            result = await desktop.run_desktop_shell(command, computer=selector)
+        assert isinstance(result, str)
+        return BackgroundOutcome("completed", result)
+
+    async def launch(
+        ref: str,
+        selector: str,
+        *,
+        command: str = "pwd",
+        reattach: bool = False,
+        policy: str = "original",
+    ) -> JobClaim | None:
+        _, claim = await runtime.start(
+            ref,
+            owner=owner,
+            tool_name="run_desktop_shell",
+            toolkit_name="desktop",
+            depth=0,
+            adapter={"authority": authority, "origin": {"policy": policy}},
+            operation=partial(operation, selector, command),
+            reattach=reattach,
+        )
+        return claim
+
+    async def assert_completed_readable(reader: ToolJobRuntime) -> None:
+        assert any(job.job_id == "finished" for job in await reader.ended_for_owner(owner))
+        assert any(job.job_id == "finished" for job in await reader.ended_jobs(key))
+        waited = await reader.wait("finished", owner=owner, depth=0, timeout=5)
+        assert waited.job.status == "completed"
+        assert waited.job.result == "saved"
+        assert waited.job.adapter["desktop_pairing_ref"] == "first"
+        assert waited.job.adapter["origin"] == {"policy": "original"}
+        await reader.release_wait("finished", waited.claim)
+
+    try:
+        with background_runtime_scope(paths, runtime):
+            completed_claim = await launch("finished", "Office", command="echo saved")
+            completed = await runtime.wait("finished", owner=owner, depth=0, claim=completed_claim, timeout=5)
+            assert completed.job.status == "completed", completed.job.result
+            assert completed.job.result == "saved"
+            await runtime.release_wait("finished", completed.claim)
+            await launch("first", "Office")
+            second_claim = await launch("second", "pair:second")
+            assert second_claim is not None
+            async with asyncio.timeout(5):
+                await asyncio.gather(*(event.wait() for event in polling.values()))
+            await launch("first", "Office", reattach=True)
+            with pytest.raises(JobAccessError):
+                await launch("first", "Office", reattach=True, policy="changed")
+        if rotate:
+            token = create_desktop_pairing(paths, **scope).token
+            claim_desktop_pairing(
+                paths,
+                token=token,
+                agent_name="computer",
+                device_user_id=ALICE,
+                device_id="ONE",
+                device_ed25519="one-new-key",
+            )
+            pair_desktop_computer(
+                paths,
+                **scope,
+                token=token,
+                verification=desktop_pairing_verification(token, "one-new-key"),
+            )
+        else:
+            mutate_desktop_computer(manager, **scope, target=("ONE", "first"))
+        await runtime.cancel_revoked()
+        async with asyncio.timeout(5):
+            await killed["ONE"].wait()
+        assert not killed["TWO"].is_set()
+        assert {job.job_id: job.status for job in runtime.live_jobs()}["second"] == "running"
+        await assert_completed_readable(runtime)
+        finish_second.set()
+        async with asyncio.timeout(5):
+            result = await runtime.wait("second", owner=owner, depth=0, claim=second_claim)
+        assert result.job.status == "completed"
+    finally:
+        finish_second.set()
+        await runtime.shutdown()
+
+    restarted = await tool_job_runtime(paths.storage_root, grant=coordinator._grant)
+    try:
+        await restarted.recover()
+        await assert_completed_readable(restarted)
+    finally:
+        await restarted.shutdown()

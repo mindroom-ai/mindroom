@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import nio
@@ -35,6 +35,7 @@ __all__ = [
     "is_media_dispatch_event",
     "payload_metadata_from_source",
     "prepare_media_ingress",
+    "room_level_context_event",
 ]
 
 # Voice messages are normalized into PreparedIngress before coalescing, so
@@ -72,6 +73,16 @@ class PreparedIngress:
     # Whom it mentions: ``None`` nobody, ``False`` this agent, ``True`` only other agents or people.
     # A message for another participant never shares a turn with messages for this agent.
     for_another_participant: bool | None = None
+
+
+def room_level_context_event(event: PreparedIngress) -> PreparedIngress:
+    """Return an event view without its Matrix relation, so a turn decided room-level is targeted like a plain message."""
+    content = event.source.get("content")
+    if not isinstance(content, dict) or "m.relates_to" not in content:
+        return event
+    stripped_content = dict(content)
+    stripped_content.pop("m.relates_to", None)
+    return replace(event, source={**event.source, "content": stripped_content})
 
 
 @dataclass(frozen=True)

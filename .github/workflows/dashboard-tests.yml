@@ -22,13 +22,7 @@ concurrency:
 
 jobs:
   dashboard:
-    runs-on: >-
-      ${{
-        github.repository == 'mindroom-ai/mindroom'
-        && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        && 'blacksmith-4vcpu-ubuntu-2404'
-        || 'ubuntu-24.04'
-      }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     defaults:
       run:

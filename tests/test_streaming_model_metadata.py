@@ -21,24 +21,13 @@ from mindroom.ai_run_metadata import (
     model_payload,
     streaming_ai_run_content,
 )
+from mindroom.approval.card_actions import shutdown_approval_runtime
 from mindroom.approval.response import continuation_target
-from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.cold_cache import ColdCacheConfig
 from mindroom.config.models import ModelPricing
-from mindroom.constants import (
-    ACTING_REQUESTER_KEY,
-    AI_RUN_METADATA_KEY,
-    ATTACHMENT_IDS_KEY,
-    STREAM_STATUS_APPROVAL_PENDING,
-    STREAM_STATUS_CANCELLED,
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_ERROR,
-    STREAM_STATUS_PENDING,
-    STREAM_STATUS_STREAMING,
-    TURN_RESTRICTIONS_KEY,
-)
+from mindroom.constants import ACTING_REQUESTER_KEY, ATTACHMENT_IDS_KEY, TURN_RESTRICTIONS_KEY
 from mindroom.delivery_gateway import FinalDeliveryRequest
 from mindroom.dispatch_source import INTERACTIVE_SELECTION_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal.approval_calls import CallKey
@@ -47,15 +36,24 @@ from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.interactive_models import InteractiveSelection
 from mindroom.llm.errors import STREAM_STALLED, ProviderUnavailable
 from mindroom.llm.provider import TextDelta
-from mindroom.llm.runs import RunStatus
+from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
+from mindroom.matrix_content_keys import (
+    STREAM_STATUS_APPROVAL_PENDING,
+    STREAM_STATUS_CANCELLED,
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_ERROR,
+    STREAM_STATUS_PENDING,
+    STREAM_STATUS_STREAMING,
+)
 from mindroom.message_target import MessageTarget
 from mindroom.providers.identity import model_identity
 from mindroom.reply_lifecycle import NoteKind
 from mindroom.reply_presentation import AGENT_PLACEHOLDER, TEAM_PLACEHOLDER, Presentation, decode_presentation
 from mindroom.reply_scope import SpanHandle
 from mindroom.response_sources import Owned, ResponseSources
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.streaming import StreamCompletion, send_streaming_response
 from mindroom.tool_system.events import FailedReply
 from mindroom.turn_model import resolve_turn_model
@@ -226,15 +224,11 @@ def test_streaming_and_terminal_note_ai_run_metadata_helpers(tmp_path: Path) -> 
         AI_RUN_METADATA_KEY: {"version": 1, "status": "error", "model": expected_model, "error": sample_error},
     }
     full_error = build_ai_run_metadata_content(
+        record=RunRecord(run_id="run-1", model="gpt-primary", model_provider="OpenAI"),
         config=config,
         model_name="default",
-        run_id="run-1",
         session_id="sess-1",
         status=RunStatus.error,
-        model="gpt-primary",
-        model_provider="OpenAI",
-        prices={},
-        tool_count=0,
         error_info=sample_error,
     )
     assert full_error[AI_RUN_METADATA_KEY]["error"] == sample_error
@@ -1163,13 +1157,13 @@ async def test_approval_pause_resumed_stream_progress_and_final_carry_model_meta
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("quiet", [True, False], ids=["pause-creates-reply", "pause-edits-placeholder"])
+@pytest.mark.parametrize("silent", [False, True], ids=["no-parent-create", "silent-parent-edit"])
 async def test_approval_pause_propagates_turn_denials(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     echo_tool: None,
     *,
-    quiet: bool,
+    silent: bool,
 ) -> None:
     """A real approval pause stamps its create or both layers of its replacement without the PR allowance."""
     del echo_tool
@@ -1187,8 +1181,10 @@ async def test_approval_pause_propagates_turn_denials(
     request = _plain_request(_target())
     envelope = request.response_envelope
     denied = {AUTOMATION_WRITE_CAPABILITY}
-    if quiet:
+    if silent:
         denied.add(SCRIPT_CHECK_WRITE_CAPABILITY)
+    else:
+        monkeypatch.setattr(turn.runner, "_has_queued_forced_compaction", AsyncMock(return_value=True))
     restrictions = TurnRestrictions(
         frozenset(denied),
         GitHubPRScope("github", _REQUESTER, "general", _ROOM, None, "1" * 64),
@@ -1196,7 +1192,7 @@ async def test_approval_pause_propagates_turn_denials(
     origin = replace(
         envelope.origin,
         restrictions=restrictions,
-        source_kind=SILENT_SCHEDULE_SOURCE_KIND if quiet else envelope.origin.source_kind,
+        source_kind=SILENT_SCHEDULE_SOURCE_KIND if silent else envelope.origin.source_kind,
     )
     request = replace(request, response_envelope=replace(envelope, origin=origin))
     _install_approval_store(turn)
@@ -1212,11 +1208,14 @@ async def test_approval_pause_propagates_turn_denials(
         assert decode_presentation(reply.presentation).turn_restrictions == restrictions.derived()
         [pause] = [write for write in turn.homeserver.writes if _stream_status(write) == STREAM_STATUS_APPROVAL_PENDING]
         assert pause[TURN_RESTRICTIONS_KEY] == {"denied": sorted(denied)}
-        if quiet:
-            assert "m.new_content" not in pause
-        else:
+        if silent:
+            assert _stream_status(turn.homeserver.writes[0]) == STREAM_STATUS_PENDING
+            assert continuation.response_event_id == "$sent0"
             assert pause["m.relates_to"] == {"rel_type": "m.replace", "event_id": continuation.response_event_id}
             assert pause["m.new_content"][TURN_RESTRICTIONS_KEY] == pause[TURN_RESTRICTIONS_KEY]
+        else:
+            assert turn.homeserver.writes == [pause]
+            assert "m.new_content" not in pause
     finally:
         await shutdown_approval_runtime()
 

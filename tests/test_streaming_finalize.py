@@ -31,6 +31,7 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, MatrixDeliveryFailure, MatrixDeliveryFailureKind
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
+from mindroom.memory.contracts import MemoryExposure
 from mindroom.message_target import MessageTarget
 from mindroom.post_response_effects import (
     PostResponseEffectsSupport,
@@ -40,7 +41,7 @@ from mindroom.post_response_effects import (
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import Segment
 from mindroom.response_sources import ResponseSources
-from mindroom.streaming import StreamCompletion, send_streaming_response
+from mindroom.streaming import StreamCompletion, TerminalStreamAnswer, send_streaming_response
 from tests.reply_span_helpers import reply_span
 from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
@@ -209,7 +210,6 @@ async def test_streamed_final_stays_owed_until_recovery(
     """One foreground send attempts the frozen FINAL; only recovery resends it."""
     principal = journal_store.principal("code@alice")
     gateway = _delivery_gateway(tmp_path, principal)
-    gateway = replace(gateway, deps=replace(gateway.deps, sending_device_id=lambda: "DEVICE"))
     durable_edit = AsyncMock(
         return_value=MatrixDeliveryFailure(MatrixDeliveryFailureKind.SEND_EXCEPTION, "homeserver hiccup"),
     )
@@ -275,12 +275,13 @@ async def test_streamed_final_stays_owed_until_recovery(
 
 @pytest.mark.asyncio
 async def test_transport_final_event_only_body_uses_canonical_final_candidate(tmp_path: Path) -> None:
-    """Final-only provider content should stay pre-visible until the gateway applies before_response."""
+    """A whitespace-only stream leaves the canonical final candidate intact and pre-visible."""
     config = _config(tmp_path)
     client = _client()
 
     async def final_only_stream() -> AsyncIterator[object]:
-        yield RunFinished(RunRecord(run_id="run-final", content="hello from final event"))
+        yield TextDelta(" \n")
+        yield RunFinished(RunRecord(run_id="run-final", content=" hello from final event \n"))
 
     async def record_edit(*_args: object, **_kwargs: object) -> DeliveredMatrixEvent:
         content = _args[3]
@@ -302,7 +303,7 @@ async def test_transport_final_event_only_body_uses_canonical_final_candidate(tm
     assert outcome.span.text == ""
     assert outcome.acknowledged_body == "Thinking..."
     assert outcome.acknowledged_visible_state == "placeholder_only"
-    assert outcome.canonical_final_body_candidate == "hello from final event"
+    assert outcome.answer().text == " hello from final event \n"
 
 
 @pytest.mark.asyncio
@@ -373,8 +374,10 @@ async def test_streamed_interactive_final_reply_registers_reactions_on_root_even
     formatted_interactive = interactive.parse_and_format_interactive(raw_interactive, extract_mapping=True)
     captured_stream_edits: list[dict[str, Any]] = []
 
-    async def interactive_stream() -> AsyncIterator[str]:
+    async def interactive_stream() -> AsyncIterator[str | RunFinished]:
         yield raw_interactive
+        # A different final provider body cannot replace streamed text or its question.
+        yield RunFinished(RunRecord(run_id="run-final", content="```interactive\n{"))
 
     async def record_stream_edit(*args: object, **_kwargs: object) -> DeliveredMatrixEvent:
         content = args[3]
@@ -403,8 +406,6 @@ async def test_streamed_interactive_final_reply_registers_reactions_on_root_even
     envelope = _envelope()
     principal = journal_store.principal("code@alice")
     gateway = _delivery_gateway(tmp_path, principal, client=client)
-    # A different final provider body cannot replace streamed text or its question.
-    stream_outcome = replace(stream_outcome, canonical_final_body_candidate="```interactive\n{")
     with patch(
         "mindroom.delivery_gateway.send_frozen_outcome",
         AsyncMock(return_value=DeliveredMatrixEvent("$final", {})),
@@ -565,7 +566,7 @@ async def test_final_only_answer_cannot_create_before_participation_is_approved(
     """An undecided participant never runs whole-answer hooks or creates a FINAL from fallback text."""
     principal = journal_store.principal("code@alice")
     gateway = _delivery_gateway(tmp_path, principal)
-    completion = StreamCompletion(span=Segment(kind="answer", text=""), canonical_final_body_candidate="Answer")
+    completion = StreamCompletion(span=Segment(kind="answer", text=""), terminal=TerminalStreamAnswer("Answer"))
     request = replace(
         _stream_request(completion),
         allow_new_terminal_message=lambda: False,
@@ -608,7 +609,7 @@ async def test_an_explicit_empty_final_candidate_still_reaches_before_response(
         provenance=UNRESTRICTED_OUTPUT,
         **FakeReplyRecords().hooks(),
     )
-    assert completion.canonical_final_body_candidate == ""
+    assert completion.answer().text == ""
     async with _reply_span(principal):
         outcome = await gateway.deliver_final(_stream_request(completion))
 
@@ -686,3 +687,15 @@ async def test_a_blank_or_failing_final_transform_preserves_the_streamed_body(
     transform.assert_awaited_once()
     warn.assert_called_once()
     assert warn.call_args.args == ("Interactive block not parsed",)
+
+
+def test_memory_exposures_do_not_change_response_identity() -> None:
+    """The private turn list is shared by views but not part of the key or its repr."""
+    identity = ResponseIdentity("ai", _envelope(), "corr", "turn", ResponseSources(("$reply",), ("$reply",)))
+    initial_hash = hash(identity)
+    other = replace(identity, _memory_exposures=[])
+    replace(identity)._memory_exposures.append(MemoryExposure("plugin:notes", "opaque"))
+    assert identity._memory_exposures != other._memory_exposures
+    assert identity == other
+    assert hash(identity) == initial_hash
+    assert repr(identity) == repr(other)

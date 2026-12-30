@@ -470,21 +470,15 @@ describe("TeamEditor", () => {
     });
   });
 
-  it.each([
-    ["model", () => ({ model: null })],
-    ["fallback model", () => ({ fallback_model: null })],
-  ])(
-    "preserves explicit team compaction %s clears during normalization",
-    (_label, compaction) => {
-      expect(
-        normalizeTeamUpdates(mockTeam, { compaction: compaction() }).compaction,
-      ).toEqual(compaction());
-    },
-  );
+  it("preserves an explicit team compaction model clear during normalization", () => {
+    const compaction = { model: null };
+    expect(normalizeTeamUpdates(mockTeam, { compaction }).compaction).toEqual(
+      compaction,
+    );
+  });
 
   it.each([
     ["a pure team model clear", { model: null }],
-    ["a pure team fallback model clear", { fallback_model: null }],
     ["an empty team compaction override", {}],
   ])(
     "shows automatic required compaction as disabled for %s when defaults are disabled",

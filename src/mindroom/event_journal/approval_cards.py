@@ -3,7 +3,7 @@
 A card is one Matrix event showing one call: a ``request`` that asks for its
 decision, or a receipt that shows a call a timed grant or a scheduled approval
 already decided. Transaction IDs, frozen payloads, membership tenure, attempts,
-devices, and acknowledgements live in ``matrix_delivery_outbox``; a card's
+and acknowledgements live in ``matrix_delivery_outbox``; a card's
 decision is its call's, in ``approval_calls``. Every Matrix event known to show
 a card has a row in ``approval_card_events``, which is how a click finds its
 card, even after the card retired.
@@ -13,9 +13,10 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from html import escape
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from mindroom.constants import DURABLE_DELIVERY_ID_KEY
+from mindroom.matrix_content_keys import DURABLE_DELIVERY_ID_KEY, is_tool_approval_notice
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.tool_approval_grants import ApprovalGrantScope
 
@@ -54,8 +55,10 @@ __all__ = [
     "retire_completed_for_departure",
     "retire_receipts",
     "sender_of",
+    "set_card_body",
     "terminal_content",
     "terminal_resolution",
+    "visible_card_text",
 ]
 
 type _CardKind = Literal["request", "grant_receipt", "scheduled_receipt"]
@@ -89,6 +92,7 @@ class ApprovalCardReservation:
     grant_operation: ApprovalOperation | None = None
     # The journal principal of the account that sends and edits the card.
     sender_principal_id: str | None = None
+    arguments_digest: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,6 +165,7 @@ class _RequestCard:
     membership_epoch: int
     payload_json: str
     card_event_id: str | None
+    sender_principal_id: str | None
 
 
 def decode_object_payload(value: object, *, description: str) -> dict[str, Any]:
@@ -171,6 +176,41 @@ def decode_object_payload(value: object, *, description: str) -> dict[str, Any]:
         raise TypeError(msg)
     decoded.pop(DURABLE_DELIVERY_ID_KEY, None)
     return decoded
+
+
+def visible_card_text(text: str, *, multiline: bool = False) -> str:
+    """Show invisible controls as escapes, preserving only intentional line breaks."""
+    return "".join(c if c.isprintable() or (multiline and c == "\n") else json.dumps(c)[1:-1] for c in text)
+
+
+def set_card_body(content: dict[str, Any], body: str) -> None:
+    """Replace a card's display text without changing a legacy card's format."""
+    if is_tool_approval_notice(content):
+        body = visible_card_text(body)
+        content["formatted_body"] = escape(body, quote=False)
+    content["body"] = body
+
+
+def _terminal_body(
+    content: Mapping[str, Any],
+    status: DecisionStatus,
+    reason: str | None,
+    *,
+    receipt: bool,
+) -> str:
+    tool_name = content.get("tool_name")
+    label = "Auto-approved" if receipt and status == "approved" else status.title()
+    body = f"{label}: {tool_name}" if isinstance(tool_name, str) else f"Approval {status}"
+    if not is_tool_approval_notice(content):
+        return body
+    if receipt and content.get("approval_target") == "scheduled_call":
+        body = f"Approved for scheduled run: {tool_name}"
+    icon = {"approved": "✅", "denied": "❌", "expired": "⌛"}[status]
+    detail = " ".join(reason.split()) if reason else ""
+    # The edit repeats both texts; keep the rendered reason short while preserving resolution_reason verbatim.
+    if len(detail) > 200:
+        detail = detail[:199] + "…"
+    return f"{icon} {body} — {detail}" if detail else f"{icon} {body}"
 
 
 def terminal_content(
@@ -207,9 +247,7 @@ def terminal_content(
             resolution["auto_approval"] = dict(metadata.auto_approval)
         if metadata.scheduled_scope is not None:
             resolution["scheduled_scope"] = metadata.scheduled_scope
-    tool_name = resolution.get("tool_name")
-    label = "Auto-approved" if publication == "receipt" and status == "approved" else status.title()
-    resolution["body"] = f"{label}: {tool_name}" if isinstance(tool_name, str) else f"Approval {status}"
+    set_card_body(resolution, _terminal_body(content, status, reason, receipt=publication == "receipt"))
     return resolution
 
 
@@ -442,8 +480,14 @@ def reserve_detached_card(
         toolkit_name=toolkit_name,
         approver_user_id=card.approver_user_id,
         expires_at_ns=expires_at_ns,
+        arguments_digest=card.arguments_digest,
     ):
-        return True
+        return approval_calls.detached_arguments_match(
+            transaction,
+            principal_id,
+            call=call,
+            arguments_digest=card.arguments_digest,
+        )
     _reserve_card(
         transaction,
         principal_id,
@@ -462,7 +506,7 @@ def request_card(transaction: Transaction, call: CallKey) -> _RequestCard | None
     row = transaction.fetchone(
         f"""
         SELECT cards.principal_id, cards.delivery_id, initial.event_type, initial.room_id, initial.thread_id,
-               initial.membership_epoch, initial.payload_json,
+               initial.membership_epoch, initial.payload_json, cards.sender_principal_id,
                {card_event_of("cards")} AS card_event_id
         FROM approval_cards AS cards
         JOIN matrix_delivery_outbox AS initial
@@ -485,6 +529,7 @@ def request_card(transaction: Transaction, call: CallKey) -> _RequestCard | None
         membership_epoch=int(row["membership_epoch"]),
         payload_json=str(row["payload_json"]),
         card_event_id=cast("str | None", row["card_event_id"]),
+        sender_principal_id=cast("str | None", row["sender_principal_id"]),
     )
 
 

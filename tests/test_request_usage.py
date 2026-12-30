@@ -433,6 +433,53 @@ def test_mixed_model_requests_keep_models_and_actual_dates(
     assert "private" not in stored
 
 
+@pytest.mark.parametrize("legacy_provider", ["Anthropic (Claude Code)", "GitHub Copilot"])
+def test_legacy_sdk_dispatch_does_not_hide_a_known_request(tmp_path: Path, legacy_provider: str) -> None:
+    """Export the known request and keep the legacy SDK dispatch only in aggregate totals."""
+    created_at = 1_700_000_000
+    first = TokenCounts(input_tokens=5_000).with_totals()
+    second = TokenCounts(input_tokens=7_000).with_totals()
+    run = RunRecord(
+        run_id="mixed",
+        session_id="session",
+        agent_id="code",
+        model_provider="OpenAI",
+        model="gpt",
+        created_at=created_at,
+        metrics=RunMetrics(
+            tokens=first + second,
+            details={
+                "model": [
+                    ModelMetrics(tokens=first, id="sdk-model", provider=legacy_provider),
+                    ModelMetrics(tokens=second, id="gpt", provider="OpenAI"),
+                ],
+            },
+        ),
+        messages=[
+            Message(
+                role="assistant",
+                created_at=created_at + offset,
+                meta=MessageMeta(model=ModelProvenance(model, provider)),
+                metrics=MessageMetrics(tokens=tokens),
+            )
+            for offset, (model, provider, tokens) in enumerate(
+                [("sdk-model", legacy_provider, first), ("gpt", "OpenAI", second)],
+                start=1,
+            )
+        ],
+    )
+    config, paths, _ = _usage_store(tmp_path, run)
+
+    report = collect_admin_usage(config=config, runtime_paths=paths, include_requests=True, include_daily=True)
+
+    assert [(row.model_provider, row.model, row.created_at, row.totals) for row in report.request_breakdown] == [
+        ("OpenAI", "gpt", created_at + 2, second),
+    ]
+    assert report.request_coverage is not None
+    assert report.request_coverage.unavailable_sources == 1
+    assert report.daily_breakdown[0].totals == report.totals == first + second
+
+
 def test_daily_mixed_models_count_run_once_per_model(
     request_usage: tuple[Config, RuntimePaths, ConversationStore],
 ) -> None:

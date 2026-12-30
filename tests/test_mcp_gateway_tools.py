@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import pytest
-from mcp.types import CallToolResult, ImageContent, TextContent
+from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 
 from mindroom import constants
 from mindroom.api.config_lifecycle import ApiSnapshot
@@ -47,6 +47,8 @@ from mindroom.tool_system.runtime_context import current_execution_identity, too
 from mindroom.tool_system.tool_function import ToolFunction, ToolGate
 from mindroom.tool_system.tool_schema import tool_parameters
 from mindroom.tool_system.toolkit_connections import RetainedToolkitCleanups
+from mindroom.workers.runtime import idle_worker_cleanup_owner
+from tests.auxiliary_shell_helpers import scratch_runtime_paths
 from tests.oauth_test_utils import publish_oauth_credentials
 from tests.support.plugins import (
     GENERATION_PROBE_TOOL,
@@ -101,6 +103,32 @@ def context(tmp_path: Path) -> AgentToolContext:
         "@alice:example.org",
     )
     return resolve_connection_agent(user, "personal")
+
+
+@pytest.mark.asyncio
+async def test_gateway_does_not_offer_auxiliary_named_shell(context: AgentToolContext, tmp_path: Path) -> None:
+    """MCP has a requester identity but no live run that can own or authorize auxiliary workers."""
+    config = context.config.model_copy(deep=True)
+    config.defaults.allow_shell_without_worker = True
+    config.agents["personal"].tools = ["shell"]
+    config.agents["personal"].worker_tools = []
+    config.agents["personal"].named_workers = 2
+    context = replace(context, config=config, runtime_paths=scratch_runtime_paths(tmp_path))
+    assert context.execution_identity.channel == "mcp"
+    with idle_worker_cleanup_owner(auxiliary_scratch=True):
+        catalog = await gateway.search_tools(context, toolkit="shell")
+        schema = await gateway.get_tool(context, toolkit="shell", function="run_worker_command")
+        called = await gateway.invoke_tool(
+            context,
+            toolkit="shell",
+            function="run_worker_command",
+            arguments={"worker": "box", "args": "true"},
+        )
+    assert "results" in catalog, catalog
+    assert [item["function"] for item in catalog["results"]] == ["run_shell_command"]
+    for response in (schema, called):
+        assert "error" in response, response
+        assert response["error"]["code"] == "tool_not_found"
 
 
 @pytest.mark.asyncio
@@ -1575,14 +1603,22 @@ async def test_mcp_body_failure_returns_redacted_error_without_retry(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("read_only_bypass", [False, True])
 async def test_mcp_policy_approval_blocks_discovery_schema_and_dispatch(
     context: AgentToolContext,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    read_only_bypass: bool,
 ) -> None:
-    """An authenticated upstream still cannot run a policy-gated MCP function."""
+    """The gateway cannot run a potentially gated MCP function, even with an annotated read-only bypass."""
     context = _connected_mcp_context(context, monkeypatch)
     config = context.config.model_copy(deep=True)
     config.tool_approval.default = "require_approval"
+    if read_only_bypass:
+        _FakeClientSession.tool_list[0].annotations = ToolAnnotations(read_only_hint=True)
+        config.tool_approval.rules = [
+            ApprovalRuleConfig(match="example_echo", mcp_read_only=True, action="auto_approve"),
+        ]
     context = replace(context, config=config)
     manager = MCPServerManager(context.runtime_paths)
     try:

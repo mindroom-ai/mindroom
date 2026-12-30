@@ -24,6 +24,7 @@ from mindroom.headless import (
     HeadlessApprovalRequest,
     HeadlessConfigError,
     HeadlessReasoningDelta,
+    HeadlessReasoningReset,
     HeadlessResult,
     HeadlessRun,
     HeadlessSession,
@@ -38,8 +39,8 @@ from mindroom.headless import (
 )
 from mindroom.hooks.decorators import hook
 from mindroom.llm.errors import ProviderError
-from mindroom.llm.messages import is_continuation_notice, system_text
-from mindroom.llm.provider import Capabilities, ModelIdentity, ReasoningDelta, TextDelta, UsageReported
+from mindroom.llm.messages import is_continuation_notice
+from mindroom.llm.provider import Capabilities, ModelIdentity, ReasoningDelta, ReasoningReset, TextDelta, UsageReported
 from mindroom.llm.request_context import apply_request_headers
 from mindroom.memory import file_backend
 from mindroom.memory import functions as memory_functions
@@ -55,7 +56,9 @@ from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.context_scope import current_tool_call
 from mindroom.tool_system.progress import report_tool_progress
 from mindroom.tool_system.tool_function import ToolGate
+from mindroom.workers.runtime import idle_worker_cleanup_owner
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
+from tests.goal_helpers import goal_context
 from tests.support.postgres import postgres_schema_target
 from tests.support.turn_mocks import install_model_providers
 from tests.test_headless import _config, _sent
@@ -419,10 +422,43 @@ async def test_standalone_goal_parses_the_final_block_after_progress(monkeypatch
 
     first, progress, _ = model.requests
     assert {tool.name for tool in first.tools} == {"complete_goal"}
-    assert GOAL_INSTRUCTIONS in system_text(first.messages)
+    assert GOAL_INSTRUCTIONS in goal_context(first.messages)
     assert is_continuation_notice(progress.messages[-1])
     assert (result.stop_reason, result.tool_calls, result.parsed) == ("completed", 1, _Answer(count=2))
     assert result.text == f"Checking.\n\n{final}"
+
+
+async def test_headless_first_goal_tool_reports_first_request_spend(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first tool receipt includes usage from the request that issued it."""
+    config = _config(tools=[])
+    config["models"]["default"].update(id="lead-scripted", pricing={"input": 10, "output": 20})
+    model = ScriptedModel(
+        [calls(tool_call("complete_goal", "finish"), metrics=usage(1_000, 2_000)), answer("Done.")],
+        identity=ModelIdentity(id="lead-scripted", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    result = await run_turn(config, agent="coder", prompt="Check the items", goal=True, max_cost_usd=1)
+
+    assert result.completed
+    assert ", $0.05/$1.00 ($0.95 left)" in _sent(model.requests[-1], "tool")
+
+
+async def test_headless_nested_delegate_offer_has_no_matrix_wording(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A real headless child eligible to delegate sees an inline, channel-appropriate schema."""
+    config = _config(delegate_to=["helper"])
+    config["agents"]["helper"] = {"display_name": "Helper", "model": "helper", "delegate_to": ["helper"]}
+    config["models"]["helper"] = {"provider": "openai", "id": "helper"}
+    lead = ScriptedModel(
+        [calls(tool_call("run_subagent", "delegate", agent_name="helper", task="Review")), answer("Done.")],
+    )
+    child = ScriptedModel([answer("Reviewed.")])
+    install_model_providers(monkeypatch, {"default": lead, "helper": child})
+    result = await run_turn(config, agent="coder", prompt="Check the items")
+
+    assert result.completed
+    [delegate] = [tool for tool in child.requests[0].tools if tool.name == "run_subagent"]
+    assert "Waits inline." in delegate.description
+    assert "Matrix" not in delegate.description
 
 
 async def test_minimal_goal_offers_completion_next_to_bash(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -436,7 +472,7 @@ async def test_minimal_goal_offers_completion_next_to_bash(monkeypatch: pytest.M
 
     assert (result.stop_reason, result.model_calls) == ("completed", 3)
     assert {tool.name for tool in model.requests[0].tools} == {"bash", "complete_goal"}
-    assert GOAL_INSTRUCTIONS in system_text(model.requests[0].messages)
+    assert GOAL_INSTRUCTIONS in goal_context(model.requests[0].messages)
 
 
 @pytest.mark.parametrize("default", [False, True])
@@ -456,7 +492,7 @@ async def test_session_goal_overrides_are_per_send(monkeypatch: pytest.MonkeyPat
             start = len(model.requests)
             result = await session.send(f"Prompt {index}", goal=override)
             request = model.requests[start]
-            assert (GOAL_INSTRUCTIONS in system_text(request.messages)) is active[index]
+            assert (GOAL_INSTRUCTIONS in goal_context(request.messages)) is active[index]
             assert ("complete_goal" in {tool.name for tool in request.tools}) is active[index]
             assert (result.stop_reason, result.model_calls, result.tool_calls) == (
                 ("completed", 3, 1) if active[index] else ("completed", 1, 0)
@@ -865,6 +901,39 @@ def _delegate(*members: str) -> list[Any]:
     )
 
 
+@pytest.mark.parametrize("include_reasoning", [False, True])
+async def test_team_member_reasoning_reset_reaches_headless_observers(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    include_reasoning: bool,
+) -> None:
+    """A member's reset is ordered between its reasoning deltas and follows the same visibility setting."""
+    leader = ScriptedModel([_delegate("coder"), answer("Done.")])
+    worker = ScriptedModel(
+        [[ReasoningDelta("abandoned"), ReasoningReset(), ReasoningDelta("backup"), *answer("Reviewed.")]],
+    )
+    install_model_providers(monkeypatch, {"default": leader, "worker": worker})
+    events: list[HeadlessEvent] = []
+    result = await run_team(
+        _team_config(),
+        team="squad",
+        prompt="Review",
+        on_event=events.append,
+        include_reasoning=include_reasoning,
+    )
+
+    assert result.text == "Done."
+    reasoning = [event for event in events if isinstance(event, HeadlessReasoningDelta | HeadlessReasoningReset)]
+    if include_reasoning:
+        assert reasoning == [
+            HeadlessReasoningDelta("abandoned", member="coder"),
+            HeadlessReasoningReset(member="coder"),
+            HeadlessReasoningDelta("backup", member="coder"),
+        ]
+    else:
+        assert not reasoning
+
+
 async def test_team_goal_is_leader_only_and_has_a_fresh_receipt_each_turn(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -882,11 +951,11 @@ async def test_team_goal_is_leader_only_and_has_a_fresh_receipt_each_turn(
         assert (result.stop_reason, result.model_calls) == ("completed", count)
         assert result.text == f"Checking.\n\n{final}"
         assert "complete_goal" in {tool.name for tool in leader.requests[start].tools}
-        assert GOAL_INSTRUCTIONS in system_text(leader.requests[start].messages)
+        assert GOAL_INSTRUCTIONS in goal_context(leader.requests[start].messages)
         assert is_continuation_notice(leader.requests[start + 1].messages[-1])
     [member_request] = worker.requests
     assert "complete_goal" not in {tool.name for tool in member_request.tools}
-    assert GOAL_INSTRUCTIONS not in system_text(member_request.messages)
+    assert GOAL_INSTRUCTIONS not in goal_context(member_request.messages)
     assert "Review this" in _sent(leader.requests[-1], "user")
 
 
@@ -1133,6 +1202,84 @@ async def test_alias_policy_uses_the_admitted_plugin_and_fails_closed(
     assert output.count("Tool approval policy could not be evaluated.") == 2
     assert "internal alias failure" not in output
     assert "internal policy failure" not in output
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "selector"),
+    [
+        ("run_worker_command", "sandbox"),
+        ("run_worker_command", "mount_read_only"),
+        ("run_subagent", "dedicated_worker"),
+        ("run_subagent", "sandbox"),
+        ("run_subagent", "mount_read_only"),
+    ],
+)
+async def test_scratch_placement_flags_are_checked_before_inline_approval(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tool_name: str,
+    selector: str,
+) -> None:
+    """Only a boolean or JSON null is a placement flag, even when the schema hides it."""
+    monkeypatch.setenv("MINDROOM_WORKER_BACKEND", "kubernetes")
+    monkeypatch.setenv("MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE", "https://workers.example.org/{worker}")
+    monkeypatch.setenv("MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS", "60")
+    config = _config(
+        tools=["shell", "delegate"],
+        worker_tools=[],
+        worker_scope="user_agent",
+        delegate_to=["helper"],
+    )
+    config["agents"]["helper"] = {"display_name": "Helper", "model": "child", "include_default_tools": False}
+    config["agents"]["coder"]["named_workers"] = 1
+    config["models"]["child"] = {"provider": "openai", "id": "child-scripted"}
+    config["tool_approval"] = {
+        "rules": [
+            {"match": tool_name, "arguments": {selector: False}, "action": "require_approval"},
+            *([{"match": tool_name, "action": "require_approval"}] if tool_name == "run_worker_command" else []),
+        ],
+    }
+    malformed = ("false", "off", "null", "none", 0, 1.0)
+    arguments = (
+        {"worker": "build", "args": "printf worker-shell"}
+        if tool_name == "run_worker_command"
+        else {
+            "task": "Check status",
+            "agent_name": "helper",
+            "title": "Check child status",
+        }
+    )
+    provider_calls = [
+        tool_call(tool_name, str(i), **arguments, **{selector: value})
+        for i, value in enumerate((*malformed, False, None))
+    ]
+    ordinary = tool_call("run_shell_command", "ordinary", args="printf local-shell")
+    model = ScriptedModel([calls(*provider_calls, ordinary), answer("Done")])
+    child = ScriptedModel([answer("local-child")] * (len(malformed) + 1))
+    install_model_providers(monkeypatch, {"default": model, "child": child})
+    seen: list[HeadlessApprovalRequest] = []
+
+    def deny(request: HeadlessApprovalRequest) -> bool:
+        seen.append(request)
+        return False
+
+    with idle_worker_cleanup_owner():
+        await run_turn(config, agent="coder", config_dir=tmp_path, workdir=tmp_path, prompt="Check", on_approval=deny)
+
+    definition = next(tool for tool in model.requests[0].tools if tool.name == tool_name)
+    assert selector not in definition.parameters["properties"]
+    expected = [(str(len(malformed)), False)]
+    if tool_name == "run_worker_command":
+        expected.append((str(len(malformed) + 1), True if selector == "sandbox" else None))
+    assert [(request.tool_call_id, request.arguments[selector]) for request in seen] == expected
+    if tool_name == "run_subagent":
+        assert len(child.requests) == 1
+    results = {msg.tool_call_id: msg.get_content_string() for msg in model.requests[-1].messages if msg.role == "tool"}
+    assert "local-shell" in results["ordinary"]
+    if tool_name == "run_subagent":
+        assert "local-child" in results[str(len(malformed) + 1)]
+    for i in range(len(malformed)):
+        assert f"{selector} must be a boolean or null" in results[str(i)]
 
 
 async def test_inline_approvals_are_scoped_to_concurrent_sessions(monkeypatch: pytest.MonkeyPatch) -> None:

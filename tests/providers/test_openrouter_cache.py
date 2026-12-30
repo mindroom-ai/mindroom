@@ -9,8 +9,8 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from mindroom.hooks.enrichment import render_transient_context, runtime_enrichment_message
-from mindroom.llm.messages import CONTEXT_GAUGE_KEY, Message, system_text
+from mindroom.hooks.enrichment import runtime_enrichment_message
+from mindroom.llm.messages import CONTEXT_GAUGE_KEY, Message, render_transient_context, system_text
 from mindroom.llm.provider import ModelRequest, RequestOverrides, ToolSpec, TurnCompleted, complete
 from mindroom.providers.openai.chat import ChatAdapter
 from tests.providers.openai_family_support import golden_provider
@@ -237,6 +237,20 @@ async def test_an_authored_tool_marker_turns_the_automatic_markers_off(
 
     assert _markers(payload) == [marker]
     assert payload["messages"][0]["content"] == system_text(messages)
+
+
+@pytest.mark.asyncio
+async def test_a_schema_property_named_cache_control_does_not_disable_the_ladder(tmp_path: Path) -> None:
+    """The tool schema and cache marker are independent fields of the actual Chat request."""
+    properties = {"cache_control": {"type": "string"}}
+    tool = replace(_TOOLS[0], parameters={"type": "object", "properties": properties})
+
+    body, _ = await _send(tmp_path, _conversation(), tools=[tool])
+
+    assert body["tools"][0]["function"]["parameters"]["properties"] == properties
+    assert body["tools"][0]["cache_control"] == _ONE_HOUR
+    assert body["messages"][0]["content"][0]["cache_control"] == _ONE_HOUR
+    assert body["messages"][-1]["content"][0]["cache_control"] == _ONE_HOUR
 
 
 @pytest.mark.asyncio

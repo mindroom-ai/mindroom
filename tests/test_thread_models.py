@@ -26,15 +26,17 @@ from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing, ReasoningConfig
-from mindroom.constants import AI_RUN_METADATA_KEY, FORK_CONTENT_KEY, ROUTE_EVENT_TYPE, ROUTER_AGENT_NAME
+from mindroom.constants import FORK_CONTENT_KEY, ROUTER_AGENT_NAME
 from mindroom.custom_tools.thread_model import ThreadModelTools
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.journal_dispatch import _route_as_message
-from mindroom.llm.runs import RunStatus
+from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE
 from mindroom.message_target import MessageTarget
 from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY
 from mindroom.providers.openai.responses_wire import _tool_dicts
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.thread_models import (
     _get_thread_model_override,
     _store_path,
@@ -1700,17 +1702,28 @@ async def test_over_budget_switch_continues_this_response_on_the_fallback(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_over_budget_next_turn_switch_says_replies_use_the_fallback(tmp_path: Path) -> None:
-    """The agent should not promise the requested model while the requester is over budget."""
-    context = _make_tool_context(tmp_path)
+@pytest.mark.parametrize(("when", "resumed_team_reply"), [("next-turn", False), ("after-toolcall", True)])
+async def test_over_budget_next_turn_switch_says_replies_use_the_fallback(
+    tmp_path: Path,
+    when: str,
+    *,
+    resumed_team_reply: bool,
+) -> None:
+    """The agent should not promise the requested model while the requester is over budget.
+
+    A resumed team reply cannot change models, so a switch for it is saved for the next message like any other.
+    """
+    context = replace(_make_tool_context(tmp_path), _resumed_team_reply=resumed_team_reply)
     context.config.models["large"].pricing = ModelPricing(input=5, output=30)
     context.config.models["cheap"] = ModelConfig(provider="openai", id="cheap-model")
     context.config.budgets = BudgetsConfig(fallback_model="cheap", monthly_limit_usd=0)
 
     with tool_runtime_context(context):
-        payload = json.loads(await ThreadModelTools().thread_model("switch", "large"))
+        payload = json.loads(await ThreadModelTools().thread_model("switch", "large", when=when))
 
     assert payload["model"] == "large"
+    assert payload["when"] == "next-turn"
+    assert payload["note"].startswith("This reply can't change models now.") is resumed_team_reply
     assert "budget" in payload["note"]
     assert "`cheap`" in payload["note"]
 
@@ -1925,15 +1938,11 @@ def test_ai_run_metadata_uses_preparation_time_model(tmp_path: Path, display_nam
     )
 
     metadata = build_ai_run_metadata_content(
-        prices={},
+        record=RunRecord(run_id="run-1", model="default-model", model_provider="openai"),
         config=config,
         model_name=prepared_model_name,
-        run_id="run-1",
         session_id="session-1",
         status=RunStatus.completed,
-        model="default-model",
-        model_provider="openai",
-        tool_count=0,
     )
 
     assert metadata[AI_RUN_METADATA_KEY]["model"] == {
@@ -1965,15 +1974,11 @@ def test_ai_run_metadata_optional_model_display_name(
     config.models["default"] = ModelConfig(provider="openai", id="default-model", display_name=display_name)
 
     metadata = build_ai_run_metadata_content(
-        prices={},
+        record=RunRecord(run_id="run-1", model="default-model", model_provider="openai"),
         config=config,
         model_name=model_name,
-        run_id="run-1",
         session_id="session-1",
         status=RunStatus.completed,
-        model="default-model",
-        model_provider="openai",
-        tool_count=0,
     )
 
     model = metadata[AI_RUN_METADATA_KEY]["model"]

@@ -393,6 +393,22 @@ describe('API Client', () => {
         )
       })
 
+      it('recognizes the hosted pause by checkout status and code', async () => {
+        const detail = { code: 'hosted_purchases_paused', message: 'Text can change' }
+        mockFetch.mockResolvedValueOnce(new Response(JSON.stringify({ detail }), { status: 403 }))
+        await expect(createCheckoutSession('pro')).resolves.toEqual({ paused: true })
+      })
+
+      it('does not treat an inactive account as a purchase pause', async () => {
+        mockFetch.mockResolvedValueOnce(new Response(JSON.stringify({ detail: 'Account is not active' }), { status: 403 }))
+        await expect(createCheckoutSession('pro')).rejects.toThrow('Account is not active')
+      })
+
+      it('keeps checkout conflicts retryable', async () => {
+        mockFetch.mockResolvedValueOnce(new Response(JSON.stringify({ detail: 'Checkout changed' }), { status: 409 }))
+        await expect(createCheckoutSession('pro')).rejects.toThrow('Checkout changed')
+      })
+
       it('should handle checkout session creation failure', async () => {
         mockFetch.mockResolvedValueOnce(
           new Response('Invalid tier', { status: 400 })

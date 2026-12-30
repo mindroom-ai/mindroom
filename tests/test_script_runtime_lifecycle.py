@@ -7,7 +7,7 @@ import hashlib
 import inspect
 import socket
 import threading
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -30,6 +30,7 @@ from mindroom.approval.tool_approval import (
     ToolApprovalDecision,
 )
 from mindroom.config.main import Config
+from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.constants import RuntimePaths
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.message_target import MessageTarget
@@ -37,6 +38,7 @@ from mindroom.orchestration.config_updates import ConfigUpdatePlan, build_config
 from mindroom.orchestration.runtime import cancel_task
 from mindroom.orchestration.script_runtime import (
     _DEFAULT_SHUTDOWN_TIMEOUT_SECONDS,
+    ScriptReloadBlockedError,
     ScriptRuntimeLifecycle,
     _LiveScriptRuntimeResolver,
     _PendingWorkerLease,
@@ -57,7 +59,7 @@ from mindroom.script_runs.models import (
     ScriptToolGrant,
     script_worker_key_for_run,
 )
-from mindroom.script_runs.reasons import WORKER_CONFIGURATION_CHANGED
+from mindroom.script_runs.reasons import OWNER_CANCELLATION, PLUGIN_TOOLS_CHANGED, WORKER_CONFIGURATION_CHANGED
 from mindroom.script_runs.recovery import (
     run_matches_recovery_signature,
     script_process_authority,
@@ -88,7 +90,6 @@ from mindroom.turn_restrictions import (
     GitHubPRScope,
     TurnRestrictions,
 )
-from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.backends._lifecycle import WorkerLocks
 from mindroom.workers.models import ConfiguredWorkerBackend, WorkerHandle, WorkerSpec
 from mindroom.workflow_runs.models import WorkflowRunState
@@ -2140,6 +2141,241 @@ async def test_plugin_reload_fails_closed_while_any_script_remains_unfinished(tm
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["finished", "stuck", "timeout"])
+async def test_plugin_reload_drains_already_revoked_runs_before_fencing(tmp_path: Path, outcome: str) -> None:
+    """Old cleanup must finish before healthy runs are touched, and must keep its original cancellation reason."""
+    runtime_paths = _runtime_paths(tmp_path)
+    store = ScriptRunStore(runtime_paths)
+    old = _stored_run(store, runtime_paths)
+    store.request_cancel(old.run_id, reason=OWNER_CANCELLATION)
+    healthy = store.create_run(
+        replace(
+            _run(runtime_paths, run_id="attempt-1", state=ScriptRunState.STARTING),
+            workflow_run_id="wf-" + "a" * 32,
+        ),
+    )
+    store.transition_run(healthy.run_id, state=ScriptRunState.RUNNING, worker_id="worker-1")
+
+    async def finalize(*, run_id: str, broker_revoked: bool) -> ScriptRunRecord:
+        assert broker_revoked
+        assert runtime._reload_launch_fence_started == (run_id == healthy.run_id)
+        if run_id == old.run_id:
+            if outcome == "timeout":
+                await asyncio.Event().wait()
+            if outcome == "stuck":
+                return store.get_run(run_id)
+        return store.transition_run(run_id, state=ScriptRunState.INTERRUPTED, error="Interrupted by reload.")
+
+    manager = _manager_stub(
+        request_revocation=MagicMock(side_effect=store.request_cancel),
+        revoke=AsyncMock(side_effect=store.request_cancel),
+        reconcile_revoked_process=AsyncMock(),
+        reconcile_durable=AsyncMock(side_effect=finalize),
+    )
+    broker = _mock_broker()
+    runtime = _lifecycle(
+        runtime_paths,
+        store=store,
+        manager=manager,
+        broker=broker,
+        pass_timeout_seconds=_LOADED_HOST_PASS_TIMEOUT_SECONDS,
+    )
+
+    if outcome == "finished":
+        await runtime.interrupt_for_plugin_reload()
+        assert not store.list_runs(include_finished=False)
+        manager.begin_startup_reconciliation.assert_awaited_once()
+        manager.request_revocation.assert_called_once_with(run_id=healthy.run_id, reason=PLUGIN_TOOLS_CHANGED)
+        await runtime.finish_reload()
+    else:
+        with pytest.raises(ScriptReloadBlockedError):
+            await runtime.interrupt_for_plugin_reload()
+        assert store.get_run(healthy.run_id).cancel_requested_at is None
+        manager.begin_startup_reconciliation.assert_not_awaited()
+        manager.request_revocation.assert_not_called()
+        broker.close_call_admission.assert_not_called()
+        manager.revoke.assert_awaited_once()
+
+    manager.revoke.assert_any_await(old.run_id, reason=OWNER_CANCELLATION)
+    assert store.get_run(old.run_id).cancellation_reason == OWNER_CANCELLATION
+
+
+@pytest.mark.asyncio
+async def test_passive_plugin_reload_rechecks_for_a_launch_at_the_fence(tmp_path: Path) -> None:
+    """A launch admitted before the fence must neither be revoked nor published over."""
+    runtime_paths = _runtime_paths(tmp_path)
+    store = ScriptRunStore(runtime_paths)
+
+    async def finish_admitted_launch() -> None:
+        _stored_run(store, runtime_paths, run_id="raced")
+
+    manager = _manager_stub(
+        begin_startup_reconciliation=AsyncMock(side_effect=finish_admitted_launch),
+        request_revocation=MagicMock(side_effect=store.request_cancel),
+    )
+    broker = _mock_broker()
+    runtime = _lifecycle(runtime_paths, manager=manager, store=store, broker=broker)
+    runtime.bind_api("http://primary.test")
+
+    with pytest.raises(
+        ScriptReloadBlockedError,
+        match="Plugin reload did not interrupt every active background script",
+    ):
+        await runtime.interrupt_for_plugin_reload(only_if_idle=True)
+
+    assert store.get_run("raced").cancel_requested_at is None
+    assert not runtime._reload_launch_fence_started
+    manager.request_revocation.assert_not_called()
+    manager.begin_startup_reconciliation.assert_awaited_once()
+    manager.end_startup_reconciliation.assert_awaited_once()
+    broker.close_call_admission.assert_called_once()
+    broker.open_call_admission.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_passive_plugin_reload_releases_fence_when_idle_recheck_times_out(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stalled fenced store read still reopens both launch and call admission."""
+    runtime_paths = _runtime_paths(tmp_path)
+    store = ScriptRunStore(runtime_paths)
+    manager = _manager_stub(request_revocation=MagicMock())
+    broker = _mock_broker()
+    runtime = _lifecycle(
+        runtime_paths,
+        manager=manager,
+        store=store,
+        broker=broker,
+        pass_timeout_seconds=_LOADED_HOST_PASS_TIMEOUT_SECONDS,
+    )
+    runtime.bind_api("http://primary.test")
+    release_read = threading.Event()
+
+    def list_runs(*, include_finished: bool) -> list[ScriptRunRecord]:
+        assert not include_finished
+        if runtime._reload_launch_fence_started:
+            release_read.wait()
+        return []
+
+    monkeypatch.setattr(store, "list_runs", list_runs)
+    try:
+        with pytest.raises(ScriptReloadBlockedError, match="before the reload deadline"):
+            async with asyncio.timeout(5):
+                await runtime.interrupt_for_plugin_reload(only_if_idle=True)
+    finally:
+        release_read.set()
+
+    assert not runtime._reload_launch_fence_started
+    manager.request_revocation.assert_not_called()
+    manager.begin_startup_reconciliation.assert_awaited_once()
+    manager.end_startup_reconciliation.assert_awaited_once()
+    broker.close_call_admission.assert_called_once()
+    broker.open_call_admission.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stall_at", [1, 2], ids=["pre-drain-baseline", "pre-drain-confirmation"])
+async def test_plugin_reload_blocks_without_fencing_when_a_pre_drain_snapshot_stalls(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stall_at: int,
+) -> None:
+    """Both unfenced reads must time out even if the store's thread cannot be cancelled."""
+    runtime_paths = _runtime_paths(tmp_path)
+    store = ScriptRunStore(runtime_paths)
+    run = _stored_run(store, runtime_paths)
+    revoked = store.request_cancel(run.run_id, reason=OWNER_CANCELLATION)
+    manager = _manager_stub()
+    runtime = _lifecycle(
+        runtime_paths,
+        manager=manager,
+        store=store,
+        pass_timeout_seconds=_LOADED_HOST_PASS_TIMEOUT_SECONDS,
+    )
+    release_read = threading.Event()
+    reads = 0
+
+    def list_runs(*, include_finished: bool) -> list[ScriptRunRecord]:
+        nonlocal reads
+        assert not include_finished
+        reads += 1
+        if reads == stall_at:
+            release_read.wait()
+        return [revoked]
+
+    monkeypatch.setattr(store, "list_runs", list_runs)
+    monkeypatch.setattr(ScriptRuntimeLifecycle, "_interrupt_durably_revoked_runs", AsyncMock())
+    try:
+        with pytest.raises(ScriptReloadBlockedError, match="before the reload deadline"):
+            async with asyncio.timeout(5.0):
+                await runtime.interrupt_for_plugin_reload()
+        manager.begin_startup_reconciliation.assert_not_awaited()
+    finally:
+        release_read.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scenario", "run_count", "expected_passes", "error_type"),
+    [
+        pytest.param("drain", 2, 2, None, id="finishes-across-passes"),
+        pytest.param("timeout", 1, 2, None, id="timeout-with-revocation-progress"),
+        pytest.param("stuck", 1, 1, ScriptReloadBlockedError, id="no-finished-runs"),
+        pytest.param("timeout-stuck", 1, 2, ScriptReloadBlockedError, id="timeout-with-no-further-progress"),
+        pytest.param("drain", 4, 3, ScriptReloadBlockedError, id="pass-cap"),
+        pytest.param("cancel", 2, 2, asyncio.CancelledError, id="cancel-during-second-pass"),
+    ],
+)
+async def test_plugin_reload_bounds_fenced_drain_by_progress(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    scenario: str,
+    run_count: int,
+    expected_passes: int,
+    error_type: type[BaseException] | None,
+) -> None:
+    """Every pass shares one fence and only strict progress can justify another pass."""
+    runtime_paths = _runtime_paths(tmp_path)
+    store = ScriptRunStore(runtime_paths)
+    for index in range(run_count):
+        _stored_run(store, runtime_paths, run_id=f"run-{index}")
+    manager = _manager_stub()
+    broker = _mock_broker()
+    runtime = _lifecycle(runtime_paths, store=store, manager=manager, broker=broker)
+    passes = 0
+
+    async def interrupt(_runtime: ScriptRuntimeLifecycle, runs: list[ScriptRunRecord], **_: object) -> None:
+        nonlocal passes
+        passes += 1
+        assert runtime._reload_launch_fence_started
+        for run in runs:
+            store.request_cancel(run.run_id, reason=PLUGIN_TOOLS_CHANGED)
+        if scenario == "timeout-stuck" or (scenario == "timeout" and passes == 1):
+            raise TimeoutError
+        if scenario == "cancel" and passes == 2:
+            raise asyncio.CancelledError
+        if scenario != "stuck":
+            store.transition_run(runs[0].run_id, state=ScriptRunState.INTERRUPTED, error="Interrupted by reload.")
+
+    monkeypatch.setattr(ScriptRuntimeLifecycle, "_interrupt_runs", interrupt)
+    with pytest.raises(error_type) if error_type is not None else nullcontext():
+        await runtime.interrupt_for_plugin_reload()
+
+    assert passes == expected_passes
+    manager.begin_startup_reconciliation.assert_awaited_once()
+    broker.close_call_admission.assert_called_once()
+    if error_type is None:
+        assert not store.list_runs(include_finished=False)
+        assert runtime._reload_launch_fence_started
+        manager.end_startup_reconciliation.assert_not_awaited()
+        await runtime.finish_reload()
+    assert not runtime._reload_launch_fence_started
+    manager.end_startup_reconciliation.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_reload_releases_only_its_fence_while_startup_cleanup_remains_pending(tmp_path: Path) -> None:
     """Reload completion releases its counted owner without releasing startup's owner."""
     runtime_paths = _runtime_paths(tmp_path)
@@ -3203,7 +3439,7 @@ async def test_cancelled_late_backend_build_cannot_publish_after_final_shutdown(
         release_build.set()
 
         await late_manager.shut_down.wait()
-        assert workers_runtime_module._PRIMARY_WORKER_MANAGER_ENTRY is None
+        assert not workers_runtime_module._PRIMARY_WORKER_MANAGER_ENTRIES
         assert workers_runtime_module._RETIRED_PRIMARY_WORKER_MANAGER_ENTRIES == []
         assert late_manager.shutdown_calls == 1
 
@@ -3254,7 +3490,7 @@ async def test_cancelled_published_worker_lease_handoff_releases_after_final_shu
 
         workers_runtime_module.shutdown_primary_worker_manager(timeout_seconds=0.0)
         with workers_runtime_module._PRIMARY_WORKER_MANAGER_CONDITION:
-            assert workers_runtime_module._PRIMARY_WORKER_MANAGER_ENTRY is None
+            assert not workers_runtime_module._PRIMARY_WORKER_MANAGER_ENTRIES
             assert len(workers_runtime_module._RETIRED_PRIMARY_WORKER_MANAGER_ENTRIES) == 1
             assert workers_runtime_module._RETIRED_PRIMARY_WORKER_MANAGER_ENTRIES[0].active_leases == 1
 
@@ -3316,7 +3552,7 @@ async def test_shutdown_uses_one_deadline_and_retains_late_lease_release(
         reconciliation_started.set()
         await asyncio.Event().wait()
 
-    monkeypatch.setattr(ScriptRuntimeLifecycle, "_interrupt_and_prune_for_shutdown", blocking_shutdown_pass)
+    monkeypatch.setattr(ScriptRuntimeLifecycle, "_interrupt_for_shutdown", blocking_shutdown_pass)
     shutdown = asyncio.create_task(runtime.shutdown(timeout_seconds=0.05))
     try:
         await asyncio.wait_for(reconciliation_started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
@@ -3332,7 +3568,10 @@ async def test_shutdown_uses_one_deadline_and_retains_late_lease_release(
 
 
 @pytest.mark.asyncio
-async def test_shutdown_closes_launch_admission_before_snapshotting_runs(tmp_path: Path) -> None:
+async def test_shutdown_closes_launch_admission_before_snapshotting_runs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The shutdown snapshot cannot race any launch that crossed the manager admission boundary."""
     runtime_paths = _runtime_paths(tmp_path)
     store = ScriptRunStore(runtime_paths)
@@ -3357,7 +3596,11 @@ async def test_shutdown_closes_launch_admission_before_snapshotting_runs(tmp_pat
         ),
     )
 
+    prune = AsyncMock()
+    monkeypatch.setattr(ScriptRuntimeLifecycle, "_prune_pass", prune)
     await runtime.shutdown(timeout_seconds=0.1)
+
+    prune.assert_not_awaited()
 
     assert admission_closed is True
 
@@ -4034,7 +4277,7 @@ async def test_maintenance_retries_after_an_unexpected_cycle_failure(
     await runtime.start()
     _stored_run(store, runtime_paths)
     await asyncio.wait_for(recovered.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
-    monkeypatch.setattr(ScriptRuntimeLifecycle, "_interrupt_and_prune_for_shutdown", AsyncMock())
+    monkeypatch.setattr(ScriptRuntimeLifecycle, "_interrupt_for_shutdown", AsyncMock())
     await runtime.shutdown()
 
     assert calls >= 3

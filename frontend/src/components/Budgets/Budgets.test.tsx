@@ -23,6 +23,16 @@ vi.mock("@/components/ui/use-toast", () => ({
 const mockUpdateConfigValue = vi.fn();
 const mockSaveConfig = vi.fn();
 
+const namedCodex = {
+  provider: "codex",
+  id: "gpt-5.6-sol",
+  extra_kwargs: { auth_scope: "user", connection: "work" },
+};
+const unnamedCodex = {
+  provider: " OpenAI-Codex ",
+  id: " openai-codex/gpt-5.6 ",
+};
+
 const status = {
   enabled: true,
   period_start: "2026-10-01",
@@ -235,6 +245,49 @@ describe("Budgets", () => {
     expect(
       await screen.findByRole("textbox", { name: "astra cache read price" }),
     ).toHaveAttribute("placeholder", "= input");
+  });
+
+  it("locks only the cache rate missing from a tier and preserves tiers on compatible edits", async () => {
+    const pricing = {
+      input: 5,
+      output: 30,
+      tiers: [
+        {
+          above_input_tokens: 100000,
+          input: 10,
+          output: 60,
+          cache_read: 0,
+          cache_write: 10,
+        },
+        { above_input_tokens: 200000, input: 15, output: 90, cache_write: 15 },
+      ],
+    };
+    const config = budgetConfig();
+    config.models.astra.pricing = pricing;
+    setStore(config);
+    routeFetch();
+    renderBudgets();
+
+    const cacheRead = await screen.findByRole("textbox", {
+      name: "astra cache read price",
+    });
+    expect(cacheRead).toBeDisabled();
+    expect(cacheRead).toHaveAccessibleDescription(
+      /set.*rate.*every tier.*yaml/i,
+    );
+    expect(
+      screen.getByRole("textbox", { name: "astra input price" }),
+    ).toBeEnabled();
+
+    const cacheWrite = screen.getByRole("textbox", {
+      name: "astra cache write price",
+    });
+    expect(cacheWrite).toBeEnabled();
+    fireEvent.change(cacheWrite, { target: { value: "5" } });
+    expect(mockUpdateConfigValue).toHaveBeenCalledWith(
+      ["models", "astra", "pricing"],
+      { ...pricing, cache_write: 5 },
+    );
   });
 
   it("flags a model priced without both required prices", async () => {
@@ -581,6 +634,142 @@ describe("Budgets", () => {
     ).not.toBeInTheDocument();
   });
 
+  it.each(["none", "named", "alias"])(
+    "offers safe fallbacks with Codex pricing on: %s",
+    async (priced) => {
+      const pricing = { input: 0, output: 0 };
+      const api = { provider: "openai", id: "gpt-6-luna" };
+      const config = budgetConfig({
+        budgets: undefined,
+        models: {
+          a_named: {
+            ...namedCodex,
+            pricing: priced === "named" ? pricing : undefined,
+            fallbacks: ["hop"],
+          },
+          b_chain: { ...api, fallbacks: ["hop"] },
+          hop: { ...api, fallbacks: ["login"] },
+          login: {
+            ...unnamedCodex,
+            pricing: priced === "alias" ? pricing : undefined,
+          },
+          c_api: { ...api, pricing, fallbacks: ["local", "to_named"] },
+          to_named: { ...api, fallbacks: ["a_named"] },
+          local: {
+            provider: "ollama",
+            id: "qwen3.8:27b",
+            pricing: { input: 1, output: 1 },
+          },
+          safe: { ...api, fallbacks: ["local"] },
+        },
+      });
+      setStore(config);
+      routeFetch({ enabled: false });
+      const { rerenderPage } = renderBudgets();
+
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Turn on budgets" }),
+      );
+      const fallback_model = "local";
+      expect(mockUpdateConfigValue).toHaveBeenLastCalledWith(["budgets"], {
+        fallback_model,
+      });
+      setStore({ ...config, budgets: { fallback_model } });
+      rerenderPage();
+
+      const picker = screen.getByRole("combobox", { name: "Fallback model" });
+      expect(picker).toHaveValue(fallback_model);
+      expect(
+        within(picker)
+          .getAllByRole("option")
+          .map((option) => option.textContent),
+      ).toEqual(
+        priced === "none"
+          ? ["b_chain", "hop", "local", "login", "safe"]
+          : ["local", "safe"],
+      );
+      fireEvent.change(picker, { target: { value: "safe" } });
+      expect(mockUpdateConfigValue).toHaveBeenLastCalledWith(
+        ["budgets", "fallback_model"],
+        "safe",
+      );
+    },
+  );
+
+  it("turns on budgets with a priced shared Codex model on a different upstream model", async () => {
+    setStore(
+      budgetConfig({
+        budgets: undefined,
+        models: {
+          work: { ...namedCodex, id: "gpt-6.2-sol" },
+          shared: {
+            provider: "codex",
+            id: "gpt-6.3-astra",
+            pricing: { input: 1, output: 1 },
+          },
+        },
+      }),
+    );
+    routeFetch({ enabled: false });
+    renderBudgets();
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Turn on budgets" }),
+    );
+    expect(mockUpdateConfigValue).toHaveBeenLastCalledWith(["budgets"], {
+      fallback_model: "shared",
+    });
+  });
+
+  it("explains when no fallback can be picked", async () => {
+    setStore(
+      budgetConfig({
+        budgets: undefined,
+        models: {
+          work: namedCodex,
+          api: { provider: "openai", id: "gpt-6-luna", fallbacks: ["work"] },
+        },
+      }),
+    );
+    routeFetch({ enabled: false });
+    renderBudgets();
+
+    expect(
+      await screen.findByRole("button", { name: "Turn on budgets" }),
+    ).toBeDisabled();
+    expect(screen.getByText(/no eligible fallback models/i)).toBeVisible();
+  });
+
+  it("keeps an authored fallback after pricing its named Codex alias", async () => {
+    const config = budgetConfig({
+      budgets: { fallback_model: "login" },
+      models: { work: namedCodex, login: unnamedCodex },
+    });
+    setStore(config);
+    routeFetch();
+    const { rerenderPage } = renderBudgets();
+    const picker = await screen.findByRole("combobox", {
+      name: "Fallback model",
+    });
+    expect(picker).toHaveValue("login");
+
+    setStore({
+      ...config,
+      models: {
+        ...config.models,
+        work: { ...namedCodex, pricing: { input: 1, output: 1 } },
+      },
+    });
+    rerenderPage();
+
+    expect(picker).toHaveValue("login");
+    expect(picker).toBeDisabled();
+    expect(within(picker).getByRole("option")).toBeDisabled();
+    expect(screen.getByText(/edit an unlisted fallback.*yaml/i)).toBeVisible();
+    expect(mockUpdateConfigValue).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+  });
+
   it("turns budgets off", async () => {
     vi.mocked(fetch).mockResolvedValue(respond(status));
     renderBudgets();
@@ -641,14 +830,17 @@ describe("Budgets", () => {
     );
   });
 
-  it("removes a model's pricing once its last price is cleared", async () => {
+  it.each([
+    { tiers: [] },
+    { tiers: [{ above_input_tokens: 100000, input: 1, output: 5 }] },
+  ])("removes empty pricing only without tiers: $tiers", async ({ tiers }) => {
     setStore(
       budgetConfig({
         models: {
           luna: {
             provider: "openai",
             id: "gpt-6-luna",
-            pricing: { input: 0.2 },
+            pricing: { input: 0.2, tiers },
           },
         } as Config["models"],
       }),
@@ -665,7 +857,7 @@ describe("Budgets", () => {
 
     expect(mockUpdateConfigValue).toHaveBeenLastCalledWith(
       ["models", "luna", "pricing"],
-      undefined,
+      tiers.length ? { tiers } : undefined,
     );
   });
 

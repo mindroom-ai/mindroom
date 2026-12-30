@@ -1,4 +1,4 @@
-"""Shared finite policy for application-local input: the apps it may never target, keys, and scroll directions."""
+"""Shared finite input policy; system shortcuts are separate from application-local keys."""
 
 from __future__ import annotations
 
@@ -45,6 +45,9 @@ DESKTOP_SAFE_KEYS = frozenset(
     },
 )
 DESKTOP_SCROLL_DIRECTIONS = frozenset({"up", "down", "left", "right"})
+MAX_SCROLL_PIXELS = 2000
+MAX_DRAG_WAYPOINTS = 16
+ALLOWED_SYMBOLIC_HOTKEYS = {"next_window": 27, "input_source_prev": 60, "input_source_next": 61, "spotlight": 64}
 CLICK_MODIFIERS = frozenset({"cmd", "shift", "alt", "ctrl"})
 PASTE_FORMATS = frozenset({"text", "md", "html"})
 _SELECTION_KEYS = frozenset(
@@ -114,9 +117,12 @@ def normalize_click_modifiers(modifiers: Sequence[str] | None) -> tuple[str, ...
 
 
 __all__ = [
+    "ALLOWED_SYMBOLIC_HOTKEYS",
     "CLICK_MODIFIERS",
     "DESKTOP_SAFE_KEYS",
     "DESKTOP_SCROLL_DIRECTIONS",
+    "MAX_DRAG_WAYPOINTS",
+    "MAX_SCROLL_PIXELS",
     "PASTE_FORMATS",
     "is_mindroom_app",
     "normalize_click_modifiers",

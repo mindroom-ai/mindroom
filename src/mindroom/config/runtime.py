@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
 from pydantic import ValidationError
@@ -32,12 +33,15 @@ from mindroom.config.main import (
 )
 from mindroom.config.models import ToolConfigEntry, unsupported_level_message
 from mindroom.config.personal_agents import (
+    PersonalAgentRoster,
+    apply_user_overrides,
     expand_personal_agents,
     personal_agent_roster_lock_path,
     read_personal_agent_roster_file,
 )
-from mindroom.config.resolution import agent_policy, agent_tool_facts
+from mindroom.config.resolution import agent_policy, agent_tool_facts, memory_plugin_selectors
 from mindroom.config.retired_tool_renames import RETIRED_CONSOLIDATED_FUNCTIONS
+from mindroom.config.worker_backend import scratch_workers_enabled
 from mindroom.config.yaml_includes import (
     attach_partial_source_files,
     load_yaml_config_source_with_digests,
@@ -47,6 +51,10 @@ from mindroom.logging_config import get_logger
 from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
 from mindroom.tool_system import plugins
 from mindroom.tool_system.agent_tools import resolve_agent_tools
+from mindroom.tool_system.computer_provider import (
+    resolve_computer_browser_provider,
+    worker_computer_enabled_for_agent,
+)
 from mindroom.tool_system.plugin_imports import PluginValidationError
 from mindroom.tool_system.registry import ToolMetadataValidationError
 from mindroom.tool_system.settings import (
@@ -59,7 +67,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Collection
     from pathlib import Path
 
-    from mindroom.config.personal_agents import PersonalAgentRoster
     from mindroom.config.plugin import PluginEntryConfig
     from mindroom.constants import RuntimePaths
     from mindroom.mcp.config import MCPServerConfig
@@ -107,28 +114,39 @@ def validate_config_with_runtime_tools(
     *,
     tolerate_plugin_load_errors: bool = False,
     roster: PersonalAgentRoster | None = None,
+    read_personal_agent_roster: bool = True,
     tool_registry_overlay: Callable[[Config, ToolRegistry], ToolRegistry] | None = None,
 ) -> tuple[Config, ToolRegistry, tuple[SkippedPlugin, ...]]:
-    """Validate a config and retain the candidate tools and plugin skips for the config actually returned."""
+    """Validate a config and retain the candidate tools and plugin skips for the config actually returned.
+
+    Without an explicit roster, headless callers can opt out of reading it and validate the templates offline.
+    """
     candidate = roster is not None
+    allow_unexpanded_personal_agents = roster is None and not read_personal_agent_roster
+    roster = PersonalAgentRoster() if allow_unexpanded_personal_agents else roster
     try:
         roster = read_personal_agent_roster_file(runtime_paths) if roster is None else roster
-        expansion = expand_personal_agents(data, roster.entries)
+        expansion = expand_personal_agents(data, None if allow_unexpanded_personal_agents else roster.entries)
     except ValueError as exc:
         raise ConfigRuntimeValidationError(str(exc)) from exc
 
     # Created agents are expanded later, but their reserved names are never future template probes.
     created_agent_names = frozenset(entry.agent_name for entry in roster.created)
-    base_inputs: tuple[list[PluginEntryConfig], dict[str, MCPServerConfig]] | None = None
+    load_candidate = (
+        partial(plugins.candidate_tool_registry, runner_mode=True)
+        if runtime_paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"])
+        else plugins.candidate_tool_registry
+    )
+    base_inputs: tuple[list[PluginEntryConfig], dict[str, MCPServerConfig], dict[str, str], str | None] | None = None
     base_registry: _CandidateRegistry | None = None
 
     def candidate_registry(config: Config) -> _CandidateRegistry:
         nonlocal base_inputs, base_registry
-        inputs = config.plugins, config.mcp_servers
+        inputs = config.plugins, config.mcp_servers, memory_plugin_selectors(config), config.model_stage
         if base_registry is None:
-            base_inputs, base_registry = inputs, plugins.candidate_tool_registry(config, runtime_paths)
+            base_inputs, base_registry = inputs, load_candidate(config, runtime_paths)
             return base_registry
-        return base_registry if inputs == base_inputs else plugins.candidate_tool_registry(config, runtime_paths)
+        return base_registry if inputs == base_inputs else load_candidate(config, runtime_paths)
 
     config, tools, skipped = _validate_runtime_data(
         expansion.data,
@@ -137,6 +155,7 @@ def validate_config_with_runtime_tools(
         tolerate_plugin_load_errors=tolerate_plugin_load_errors,
         tool_registry_overlay=tool_registry_overlay,
         created_agent_names=created_agent_names,
+        allow_unexpanded_personal_agents=allow_unexpanded_personal_agents,
     )
     if expansion.probe_data is not None:
         # A template or override nobody uses yet must fail now, not at a later reload that onboards someone.
@@ -148,6 +167,7 @@ def validate_config_with_runtime_tools(
                 tolerate_plugin_load_errors=tolerate_plugin_load_errors,
                 tool_registry_overlay=tool_registry_overlay,
                 created_agent_names=created_agent_names,
+                allow_unexpanded_personal_agents=allow_unexpanded_personal_agents,
             )
         except (ValidationError, ConfigRuntimeValidationError) as exc:
             msg = f"personal_agents would generate an invalid agent for a new user: {config_validation_summary(exc)}"
@@ -173,6 +193,7 @@ def validate_config_with_runtime_tools(
                 tolerate_plugin_load_errors=tolerate_plugin_load_errors,
                 tool_registry_overlay=tool_registry_overlay,
                 created_agent_names=created_agent_names,
+                allow_unexpanded_personal_agents=allow_unexpanded_personal_agents,
             )
         except (ValidationError, ConfigRuntimeValidationError) as exc:
             if candidate:
@@ -191,12 +212,20 @@ def _validate_runtime_data(
     *,
     tolerate_plugin_load_errors: bool,
     created_agent_names: frozenset[str],
+    allow_unexpanded_personal_agents: bool,
     tool_registry_overlay: Callable[[Config, ToolRegistry], ToolRegistry] | None = None,
 ) -> tuple[Config, ToolRegistry, tuple[SkippedPlugin, ...]]:
-    config = Config.model_validate(data, context={"runtime_paths": runtime_paths})
+    config = Config.model_validate(
+        data,
+        context={
+            "runtime_paths": runtime_paths,
+            "allow_unexpanded_personal_agents": allow_unexpanded_personal_agents,
+        },
+    )
     config.record_reserved_created_agent_names(created_agent_names)
     # A sandbox runner runs tool calls, never a model, and its config snapshot carries no models.
-    if not runtime_paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"]):
+    runner_mode = runtime_paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"])
+    if not runner_mode:
         _validate_model_references(config)
     _validate_model_extra_kwargs(config, runtime_paths)
     # A deployment switch, never authored: it gives agents the approved_egress tool and its approval rule.
@@ -211,6 +240,22 @@ def _validate_runtime_data(
         _validate_tool_registry(config, tools)
     except (PluginValidationError, ToolConfigOverrideError, ToolMetadataValidationError) as exc:
         raise ConfigRuntimeValidationError(str(exc)) from exc
+    if not runner_mode:
+        for name, agent in config.agents.items():
+            if not agent.thread_workers:
+                continue
+            if scratch_workers_enabled(runtime_paths):
+                msg = f"agents.{name}.thread_workers is incompatible with the scratch-only Kubernetes backend."
+                raise ConfigRuntimeValidationError(msg)
+            if worker_computer_enabled_for_agent(name, config, runtime_paths) and isinstance(
+                resolve_computer_browser_provider(name, config, runtime_paths, tools=tools),
+                str,
+            ):
+                msg = (
+                    f"agents.{name}.thread_workers is incompatible with Computer; disable thread_workers "
+                    "for this agent to keep its browser, preview services, and network grants on one worker."
+                )
+                raise ConfigRuntimeValidationError(msg)
     return config, tools, skipped
 
 
@@ -392,7 +437,9 @@ def _template_approval_availability(config: Config, tools: ToolRegistry) -> tupl
         base = template.agent.model_dump(exclude_unset=True)
         for overrides in ({}, *template.users.values()):
             try:
-                agent = AgentConfig.model_validate(base | overrides) if overrides else template.agent
+                agent = (
+                    AgentConfig.model_validate(apply_user_overrides(base, overrides)) if overrides else template.agent
+                )
             except ValidationError:
                 # The generated-agent template validator reports malformed overrides with their exact path.
                 continue

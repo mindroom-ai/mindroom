@@ -85,7 +85,12 @@ async def suggest_responder(
             None,
         ).model_name
 
-        provider = provider_registry.build_model_provider(config, runtime_paths, router_model_name, purpose="routing")
+        provider = await provider_registry.abuild_model_provider(
+            config,
+            runtime_paths,
+            router_model_name,
+            purpose="routing",
+        )
         logger.info("using_router_model", model_name=router_model_name, model_id=provider.identity.id)
 
         result = await complete_prompt(

@@ -308,9 +308,12 @@ class PostgresBackend:
         with _borrow(self.pool, write=False) as raw:
             yield raw
 
-    def stores(self, *, keys: list[str] | None = None) -> list[StoreKey]:
-        """Discover only published catalog entries, optionally restricted to resolved store keys."""
-        where = " WHERE store_key = ANY(?::text[])" if keys is not None else ""
+    def stores(self, *, keys: list[str] | None = None, include_private: bool = True) -> list[StoreKey]:
+        """Discover published catalog entries, optionally restricted to keys or excluding private stores."""
+        clauses = ["store_key = ANY(?::text[])"] if keys is not None else []
+        if not include_private:
+            clauses.append("source_class != 'private_agent'")
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
         with _borrow(self.pool, write=None) as raw:
             return [
                 StoreKey(*row)

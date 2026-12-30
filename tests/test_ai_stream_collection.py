@@ -8,14 +8,13 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mindroom.ai import (
-    _materialize_paused_agent_tool_events,
     _process_stream_events,
     _StreamingAttemptState,
     ai_response,
 )
 from mindroom.config.main import Config
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
-from mindroom.llm.provider import ReasoningDelta, TextDelta
+from mindroom.llm.provider import ReasoningDelta, ReasoningReset, TextDelta
 from mindroom.llm.runs import RunRecord, RunRequirement, ToolExecution
 from mindroom.response_turn import (
     PausedAttempt,
@@ -299,33 +298,6 @@ async def test_collect_streamed_response_ignores_repeated_start_for_restored_cal
 
 
 @pytest.mark.asyncio
-async def test_a_paused_call_the_stream_already_announced_is_not_announced_again() -> None:
-    """A paused run's calls are announced once: those its stream started already are skipped, and each counts once."""
-    announced = ToolExecution(tool_call_id="call-announced", tool_name="save_file", tool_args={"file": "a.py"})
-    unannounced = ToolExecution(tool_call_id="call-unannounced", tool_name="send_message", tool_args={"text": "hi"})
-
-    async def stream() -> AsyncGenerator[object]:
-        yield ToolStarted(call=announced.call)
-
-    state = _StreamingAttemptState()
-    _ = [
-        chunk
-        async for chunk in _process_stream_events(
-            stream(),
-            state=state,
-            show_tool_calls=True,
-            show_reasoning=False,
-            agent_name="a",
-        )
-    ]
-    events = _materialize_paused_agent_tool_events(state, [announced, unannounced])
-
-    assert [event.call.tool_call_id for event in events] == ["call-unannounced"]
-    assert state.observed_tool_calls == 2
-    assert [pending.tool_call_id for pending in state.pending_tools] == ["call-announced", "call-unannounced"]
-
-
-@pytest.mark.asyncio
 async def test_ai_response_collects_the_stream_without_tool_markers_when_tool_calls_are_hidden(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -464,6 +436,7 @@ async def test_reasoning_reaches_the_stream_only_when_the_turn_shows_it(show_rea
 
     async def stream() -> AsyncGenerator[object]:
         yield ReasoningDelta("Checking the cache")
+        yield ReasoningReset()
         yield TextDelta("Answer")
 
     chunks = [
@@ -477,7 +450,9 @@ async def test_reasoning_reaches_the_stream_only_when_the_turn_shows_it(show_rea
         )
     ]
 
-    expected = [ReasoningDelta("Checking the cache"), TextDelta("Answer")] if show_reasoning else [TextDelta("Answer")]
+    expected = ([ReasoningDelta("Checking the cache"), ReasoningReset()] if show_reasoning else []) + [
+        TextDelta("Answer"),
+    ]
     assert chunks == expected
 
 

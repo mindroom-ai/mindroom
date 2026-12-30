@@ -75,6 +75,27 @@ async def _open(functions: dict[str, ToolFunction]) -> str:
     return opened.removeprefix("Opened terminal ").removesuffix(".")
 
 
+@pytest.mark.parametrize("scratch", [False, True], ids=["ordinary", "scratch"])
+async def test_terminal_resolution_only_prepares_workspaces_for_available_workers(
+    tmp_path: Path,
+    *,
+    scratch: bool,
+) -> None:
+    """Worker-only shell terminals cannot create a workspace when ordinary workers are unavailable."""
+    env = {"MINDROOM_WORKER_BACKEND": "kubernetes"}
+    if scratch:
+        env["MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE"] = "https://workers.example.org/{worker}"
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env=env)
+    config = _config(paths, ["shell"])
+    config.agents["code"].worker_tools = ["shell"]
+    root = agent_workspace_root_path(paths.storage_root, "code")
+    assert not root.exists()
+
+    terminals = agent_terminals("code", config, paths, IDENTITY, create=True)
+
+    assert (terminals is None, root.exists()) == (scratch, not scratch)
+
+
 async def test_an_agent_runs_commands_types_keys_reads_and_lists_its_terminals(tmp_path: Path, runner: str) -> None:
     """A run waits for the shell's prompt and reports the exit status; keys reach whatever runs in the terminal."""
     paths = primary_paths(tmp_path, runner)

@@ -170,14 +170,16 @@ def _last_said(model: ScriptedModel) -> str:
 
 @pytest.mark.asyncio
 async def test_invalid_schema_fails_before_any_agent_starts(stack: WorkflowStack) -> None:
-    """A schema that is no JSON Schema fails its call with kind `schema`, and no agent runs for it."""
+    """An invalid schema fails with a redacted diagnostic before opening an agent connection."""
     model = stack.child_script()
+    sentinel = "REVIEW_ONLY_SENTINEL"
 
     with pytest.raises(NodeFailed) as failed:
-        await stack.result("@0", "agent", {"prompt": "x", "schema": {"type": "bool"}})
+        await stack.result("@0", "agent", {"prompt": "x", "schema": {"type": f"Bearer {sentinel}"}})
 
     assert failed.value.kind == "schema"
-    assert str(failed.value).startswith("schema is not valid JSON Schema: type: 'bool' is not valid")
+    assert str(failed.value).startswith("schema is not valid JSON Schema: type: 'Bearer ***redacted***' is not valid")
+    assert sentinel not in str(failed.value)
     assert (model.requests, list(stack.jobs.retained_jobs())) == ([], [])
 
 
@@ -223,7 +225,8 @@ async def test_correction_follows_a_turn_that_ran_a_subagent_of_its_own(stack: W
 async def test_five_bad_answers_fail_with_the_last_error(stack: WorkflowStack) -> None:
     """After five turns the call fails with kind `schema` and what was wrong with the last answer."""
     bad = [answer("```json\n{}\n```") for _ in range(SCHEMA_TURNS - 1)]
-    model = stack.child_script(*bad, answer('```json\n{"ok": "yes"}\n```'), answer(_GOOD))
+    draft = '```json\n{"ok": "yes"}\n```'
+    model = stack.child_script(*bad, answer(draft), answer(_GOOD))
 
     with pytest.raises(NodeFailed) as failed:
         await stack.result("@0", "agent", _ASK, {"name": "checker"})
@@ -231,10 +234,36 @@ async def test_five_bad_answers_fail_with_the_last_error(stack: WorkflowStack) -
     assert failed.value.kind == "schema"
     assert str(failed.value) == (
         "Agent 'checker' did not return JSON matching the schema after 5 attempts. "
-        "Last error: ok: 'yes' is not of type 'boolean'."
+        "Last error: ok: 'yes' is not of type 'boolean'.\n\n"
+        f"Partial text (not a final answer):\n{draft}"
     )
     assert (len(model.requests), _turns(stack)) == (5, ["1", "2", "3", "4", "5"])
     assert stack.store.get_node(stack.run_id, "@0").state is WorkflowNodeState.FAILED
+
+
+@pytest.mark.asyncio
+async def test_validation_diagnostics_redact_credentials_in_mismatched_answers(stack: WorkflowStack) -> None:
+    """Corrections and terminal schema errors must not repeat secrets from invalid values."""
+    sentinel = "REVIEW_ONLY_SENTINEL"
+    draft = f'```json\n"Bearer {sentinel}"\n```'
+    model = stack.child_script(*(answer(draft) for _ in range(SCHEMA_TURNS)))
+
+    with pytest.raises(NodeFailed) as failed:
+        await stack.result("@0", "agent", {"prompt": "Give an integer", "schema": {"type": "integer"}})
+
+    message = str(failed.value)
+    assert failed.value.receipt.result is None
+    assert "Last error: 'Bearer ***redacted***' is not of type 'integer'" in message
+    assert 'Partial text (not a final answer):\n```json\n"Bearer ***redacted***"' in message
+    assert sentinel not in message
+    corrections = [
+        next(message.get_content_string() for message in reversed(request.messages) if message.role == "user")
+        for request in model.requests[1:]
+    ]
+    assert len(corrections) == SCHEMA_TURNS - 1
+    for correction in corrections:
+        assert "Your answer did not match the schema: 'Bearer ***redacted***' is not of type 'integer'" in correction
+        assert sentinel not in correction
 
 
 @pytest.mark.asyncio

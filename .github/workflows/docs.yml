@@ -17,13 +17,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: >-
-      ${{
-        github.repository == 'mindroom-ai/mindroom'
-        && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        && 'blacksmith-4vcpu-ubuntu-2404'
-        || 'ubuntu-latest'
-      }}
+    runs-on: ubuntu-latest
     # configure-pages reads the Pages site; only the deploy job may publish it.
     permissions:
       contents: read

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import sys
 import threading
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
@@ -16,6 +17,7 @@ from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.testclient import TestClient
 from starlette.testclient import WebSocketDenialResponse
+from structlog.testing import capture_logs
 
 from mindroom.api import config_lifecycle, main
 from mindroom.api.app_state import ensure_app_state
@@ -27,18 +29,32 @@ from mindroom.config.main import Config
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.http_validation import validation_error_response
+from mindroom.matrix.http_protocol import now_ms
 from mindroom.matrix.http_receiver import MatrixHttpTarget
 from mindroom.plugin_check import check_plugin
+from mindroom.plugin_testing import load_plugin
+from mindroom.tool_system import plugins as plugins_module
 from mindroom.tool_system.plugin_imports import PLUGIN_API_VERSION, PluginValidationError
-from mindroom.tool_system.plugins import dispose_plugins, prepare_plugins, publish_plugins, refresh_plugins
+from mindroom.tool_system.plugins import (
+    config_plugins,
+    dispose_plugins,
+    prepare_plugins,
+    publish_plugins,
+    refresh_plugins,
+)
+from mindroom.tool_system.registry import ToolMetadataValidationError
 from tests.matrix.http_receiver_support import EPOCH, make_bot
 from tests.matrix.http_wire_fixtures import GET_REQUEST
+from tests.memory_plugin_support import PROVIDER_SOURCE
 from tests.runtime_fixture_helpers import bind_runtime_paths
 from tests.support.matrix_http import matrix_http_client, matrix_identity
 from tests.support.plugins import publish_test_plugins
+from tests.test_plugins import _bump_mtime
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from mindroom.tool_system.plugins import ConfigPlugins
 
 ROOM = "!room:example.org"
 ALICE = "@alice:example.org"
@@ -574,7 +590,7 @@ def plugin_api_app(tmp_path: Path) -> FastAPI:
     state = ensure_app_state(api_app)
     state.room_members = room_members
     # Binding a reader requires these callbacks, but creating it must not read more than membership.
-    state.room_state = state.room_direct = state.room_history = AsyncMock(side_effect=AssertionError)
+    state.room_power_state = state.room_direct = state.room_history = AsyncMock(side_effect=AssertionError)
     return api_app
 
 
@@ -690,13 +706,34 @@ def test_matrix_http_keeps_admitted_matches_and_url_lookup(matrix_plugin_app: Fa
 
 @pytest.mark.asyncio
 async def test_matrix_carrier_dispatches_plugin_route(matrix_plugin_app: FastAPI) -> None:
-    """A real receiver passes the authenticated Matrix user to a dynamically published route."""
+    """The receiver calls a client-only plugin route and summarizes its resolved template."""
     paths = config_lifecycle.require_api_state(matrix_plugin_app).snapshot.runtime_paths
-    bot = make_bot(MatrixHttpTarget(matrix_plugin_app, EPOCH), paths, user=ALICE)
-    await bot.receive({**GET_REQUEST, "path": "/api/plugins/demo/wrapped"})
-    reply = bot.reply()
-    assert reply["status"] == 200
-    assert json.loads(base64.b64decode(reply["body_b64"])) == ALICE
+    target = MatrixHttpTarget(matrix_plugin_app, EPOCH)
+    bot = make_bot(target, paths, user=ALICE)
+    with capture_logs() as logs:
+        await bot.receive({**GET_REQUEST, "path": "/api/plugins/demo/nested/sub/marked/7"})
+        reply = bot.reply()
+        assert reply["status"] == 200
+        assert json.loads(base64.b64decode(reply["body_b64"])) == {"matched": True, "handled": True, "number": 7}
+        await bot.receive({**GET_REQUEST, "path": "/api/plugins/unknown/nested/sub/marked/7"})
+        assert bot.reply()["status"] == 404
+        await bot.receive(
+            {
+                **GET_REQUEST,
+                "method": "PATCH",
+                "path": "/api/plugins/demo/preferences",
+                "epoch": EPOCH,
+                "expires_at_ms": now_ms() + 30_000,
+            },
+        )
+        assert bot.reply()["status"] == 405
+        await target.drain()
+    [summary] = logs
+    assert [(outcome["stage"], outcome["reason"], outcome["route"]) for outcome in summary["outcomes"]] == [
+        ("answered", "2xx", "GET /api/plugins/demo/nested/sub/marked/{number}"),
+        ("answered", "4xx", "PATCH /api/plugins/demo/preferences"),
+        ("answered", "4xx", "unmatched"),
+    ]
 
 
 def test_matrix_http_plugin_routes_follow_reload(matrix_plugin_app: FastAPI, tmp_path: Path) -> None:
@@ -750,6 +787,149 @@ def test_worker_load_skips_routes_module(tmp_path: Path) -> None:
     dispose_plugins(generation)
     [plugin] = generation.plugins.values()
     assert "routes module imported" in str(plugin.routes_error)
+
+
+def test_worker_refresh_preserves_primary_routes(tmp_path: Path) -> None:
+    """A worker refresh in the primary process must not replace its published router."""
+    _write_plugin(tmp_path, ROUTES)
+    config, paths = _config(tmp_path)
+    before = publish_test_plugins(config, paths)
+    [primary] = before.loaded_plugins
+    client = TestClient(_app(config, paths))
+    assert before.generation.primary_owned
+    assert client.get("/api/plugins/demo/ping").status_code == 200
+
+    refreshed = refresh_plugins(config, paths)
+
+    assert client.get("/api/plugins/demo/ping").status_code == 200
+    assert refreshed.loaded_plugins[0].routes_app is primary.routes_app
+    assert plugins_module._PUBLISHED.primary_owned
+
+
+def _write_routes_with_memory(tmp_path: Path) -> Path:
+    root = _write_plugin(tmp_path, ROUTES, tools_source=TOOLS, memory_module="memory.py")
+    (root / "memory.py").write_text(PROVIDER_SOURCE, encoding="utf-8")
+    return root
+
+
+def _assert_primary_routes_and_memory_preserved(
+    before: ConfigPlugins,
+    refreshed: ConfigPlugins,
+    client: TestClient,
+) -> None:
+    [primary] = before.loaded_plugins
+    assert refreshed.generation is plugins_module._PUBLISHED
+    assert refreshed.generation.primary_owned
+    assert refreshed.generation.memory is before.generation.memory
+    assert refreshed.generation.plugins[primary.root].routes_app is primary.routes_app
+    assert refreshed.memory_factories() == before.memory_factories()
+    assert all(sys.modules.get(name) is module for name, module in before.generation.modules.items())
+    assert client.get("/api/plugins/demo/ping").status_code == 200
+
+
+@pytest.mark.parametrize("edit", ["unchanged", "tools", "manifest"])
+def test_worker_refresh_preserves_primary_routes_and_memory(tmp_path: Path, edit: str) -> None:
+    """Only a primary reload may replace primary plugins, even when worker refresh sees changed or broken files."""
+    root = _write_routes_with_memory(tmp_path)
+    with load_plugin(root, tmp_path / "runtime", config={"memory": {"backend": "plugin:demo"}}) as loaded:
+        config, paths = loaded.config, loaded.runtime_paths
+        client = loaded.client()
+        before = config_plugins(config, paths)
+        assert before.generation.primary_owned
+        assert before.generation.memory is not None
+        assert before.memory_factories().keys() == {"demo"}
+        assert client.get("/api/plugins/demo/ping").status_code == 200
+
+        if edit != "unchanged":
+            changed_file = root / ("tools.py" if edit == "tools" else "mindroom.plugin.json")
+            changed_file.write_text(f"{TOOLS}\n# edited\n" if edit == "tools" else "{", encoding="utf-8")
+            _bump_mtime(changed_file)
+
+        _assert_primary_routes_and_memory_preserved(before, refresh_plugins(config, paths), client)
+
+
+def test_worker_refresh_adds_and_reloads_worker_plugin_alongside_primary(tmp_path: Path) -> None:
+    """Adding, reloading and dropping a worker-only plugin does not affect the primary's routes or memory."""
+    root = _write_routes_with_memory(tmp_path)
+    with load_plugin(root, tmp_path / "runtime", config={"memory": {"backend": "plugin:demo"}}) as loaded:
+        paths = loaded.runtime_paths
+        before = config_plugins(loaded.config, paths)
+        assert before.generation.memory is not None
+        client = loaded.client()
+        assert client.get("/api/plugins/demo/ping").status_code == 200
+        fail_if_imported = "raise AssertionError('imported a primary-only module')\n"
+        worker_root = _write_plugin(
+            tmp_path,
+            fail_if_imported,
+            name="worker",
+            tools_source=TOOLS.replace("demo_routes_tool", "worker_tool"),
+            memory_module="memory.py",
+        )
+        (worker_root / "memory.py").write_text(fail_if_imported, encoding="utf-8")
+        worker_config = Config(plugins=[str(root), str(worker_root)])
+
+        refreshed = refresh_plugins(worker_config, paths)
+        _, worker = refreshed.loaded_plugins
+        assert (worker.name, set(worker.tools)) == ("worker", {"worker_tool"})
+        assert worker.routes_app is None
+        assert worker.routes_error is None
+        assert worker.memory_factory is None
+        _assert_primary_routes_and_memory_preserved(before, refreshed, client)
+
+        tools_path = worker_root / "tools.py"
+        tools_path.write_text(TOOLS.replace("demo_routes_tool", "worker_tool_v2"), encoding="utf-8")
+        _bump_mtime(tools_path)
+        refreshed = refresh_plugins(worker_config, paths)
+        assert set(refreshed.loaded_plugins[1].tools) == {"worker_tool_v2"}
+        _assert_primary_routes_and_memory_preserved(before, refreshed, client)
+
+        tools_path.write_text(fail_if_imported, encoding="utf-8")
+        _bump_mtime(tools_path)
+        refreshed = refresh_plugins(worker_config, paths)
+        assert [plugin.name for plugin in refreshed.loaded_plugins] == ["demo"]
+        _assert_primary_routes_and_memory_preserved(before, refreshed, client)
+
+
+@pytest.mark.parametrize("edit", ["renamed", "broken"])
+@pytest.mark.parametrize("worker_name", ["demo", "worker"])
+def test_worker_refresh_rejects_collisions_with_the_live_primary(tmp_path: Path, edit: str, worker_name: str) -> None:
+    """The primary's published name and tools participate in worker validation even if its manifest changed."""
+    root = _write_plugin(tmp_path, ROUTES, tools_source=TOOLS)
+    config, paths = _config(tmp_path, "demo")
+    before = publish_test_plugins(config, paths)
+    manifest = root / "mindroom.plugin.json"
+    edited_manifest = manifest.read_text().replace('"demo"', '"renamed"') if edit == "renamed" else "{"
+    manifest.write_text(edited_manifest, encoding="utf-8")
+    _bump_mtime(manifest)
+
+    worker_root = _write_plugin(tmp_path / "other", None, name=worker_name, tools_source=TOOLS)
+    requested = Config(plugins=[str(root), str(worker_root)])
+    if worker_name == "demo":
+        with pytest.raises(PluginValidationError, match="Duplicate plugin manifest names configured: demo:"):
+            refresh_plugins(requested, paths)
+    else:
+        with pytest.raises(ToolMetadataValidationError, match="conflicts between plugins 'demo' and 'worker'"):
+            refresh_plugins(requested, paths)
+
+    assert config_plugins(config, paths).generation is before.generation
+    assert all(sys.modules.get(name) is module for name, module in before.generation.modules.items())
+    assert TestClient(_app(config, paths)).get("/api/plugins/demo/ping").status_code == 200
+
+
+def test_worker_refresh_ignores_a_live_primarys_new_manifest_name(tmp_path: Path) -> None:
+    """A name written to disk is not reserved by the primary until it is reloaded."""
+    root = _write_plugin(tmp_path, ROUTES)
+    config, paths = _config(tmp_path, "demo")
+    before = publish_test_plugins(config, paths)
+    manifest = root / "mindroom.plugin.json"
+    manifest.write_text(manifest.read_text().replace('"demo"', '"renamed"'), encoding="utf-8")
+    _bump_mtime(manifest)
+
+    worker_root = _write_plugin(tmp_path, None, name="renamed", tools_source=TOOLS)
+    refreshed = refresh_plugins(Config(plugins=[str(root), str(worker_root)]), paths)
+
+    assert [plugin.name for plugin in refreshed.loaded_plugins] == ["demo", "renamed"]
+    assert refreshed.loaded_plugins[0] is before.loaded_plugins[0]
 
 
 def test_worker_refresh_reads_a_changed_plugin_api_need(tmp_path: Path) -> None:

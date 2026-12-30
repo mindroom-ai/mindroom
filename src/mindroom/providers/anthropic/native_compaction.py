@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
     from mindroom.llm.messages import Message
-    from mindroom.llm.provider import NativeCompactionReplay
+    from mindroom.llm.provider import ModelRequest
     from mindroom.providers.anthropic.settings import ClaudeRouteKind, ClaudeSettings
 
 COMPACTION_BETA: Final = "compact-2026-01-12"
@@ -185,13 +185,17 @@ def native_replay_messages_for_route(
 
 def record_native_checkpoint_on(
     message: Message,
-    replay: NativeCompactionReplay | None,
+    request: ModelRequest,
     *,
     checkpoint_prefix: bool,
-    on_demand: bool = False,
 ) -> None:
     """Record ``meta.native_compaction`` on one completed assistant message, from its response blocks."""
     provider_data = message.provider_data or {}
+    # An operator-authored edit can return a raw summary even with managed compaction off.
+    if request.has_ephemeral_messages and CLAUDE_BLOCKS_KEY in provider_data:
+        provider_data[CLAUDE_BLOCKS_KEY] = [
+            block for block in provider_data[CLAUDE_BLOCKS_KEY] if block.get("type") != "compaction"
+        ]
     # The API serializes a no-op compaction with a null summary, which the stored blocks omit; restore the
     # explicit marker so the shared selector sees the no-op rather than an opaque payload.
     items = [
@@ -202,9 +206,9 @@ def record_native_checkpoint_on(
         message.meta,
         native_compaction=native_checkpoint_state(
             items,
-            replay,
+            request.native_compaction,
             checkpoint_prefix=checkpoint_prefix,
-            on_demand=on_demand,
+            on_demand=request.compact_on_demand,
         ),
     )
 

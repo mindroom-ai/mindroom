@@ -13,14 +13,14 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
 from structlog.testing import capture_logs
 from typer.testing import CliRunner
 
-from mindroom import __version__, constants, storage_format
+from mindroom import __version__, constants, path_confinement, storage_format
 from mindroom.cli.main import app
 from mindroom.config.agent import AgentConfig
 from mindroom.config.database import StoreDatabaseConfig
@@ -249,6 +249,41 @@ def test_session_volume_checks_descendant_mounts_in_both_trees(
         check_storage_format(paths)
     with pytest.raises(ValueError, match="overlap a worker mount by filesystem identity"):
         resolve_session_state_root(root / "agent_state/agents/code", paths)
+
+
+def test_session_volume_mount_check_reruns_only_for_a_changed_mount_table(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repeated lookups reuse the comparison, and a mount that appears later is still caught."""
+    root = tmp_path / "storage"
+    worker = root / "agents/code/workspace"
+    project = tmp_path / "projects/code"
+    sessions = project / "session-state"
+    mounts = [LinuxMount("8:1", Path("/"), root), LinuxMount("8:2", Path("/"), project)]
+    comparisons = 0
+    real_mount_tree_backings = path_confinement.mount_tree_backings
+
+    def counting_mount_tree_backings(*args: object) -> list[tuple[str, Path]]:
+        nonlocal comparisons
+        comparisons += 1
+        return real_mount_tree_backings(*args)
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(constants, "linux_mounts", lambda: list(mounts))
+    # The overlap check calls the name constants imported, so patch it there.
+    monkeypatch.setattr("mindroom.constants.mount_tree_backings", counting_mount_tree_backings)
+    paths = _paths(root, sessions)
+    state = root / "agent_state/agents/code"
+
+    first = resolve_session_state_root(state, paths)
+    after_first = comparisons
+    assert resolve_session_state_root(state, paths) == first
+    assert comparisons == after_first
+
+    mounts.append(LinuxMount("8:2", Path("/"), worker))
+    with pytest.raises(ValueError, match="overlap a worker mount by filesystem identity"):
+        resolve_session_state_root(state, paths)
 
 
 def _set_floor(monkeypatch: pytest.MonkeyPatch, minimum: int = 1, *, current: int = 1) -> None:
@@ -702,6 +737,24 @@ def test_doctor_reports_format_and_does_not_touch_incompatible_storage(
         assert not (root / _STAMP).exists()
 
 
+def test_doctor_reports_live_storage_format_version(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Doctor reports the active format version, even if its first invocation sees an override."""
+    config = _write(tmp_path / "config.yaml", b"agents: {}\nmemory:\n  backend: none\n")
+    monkeypatch.setattr(httpx, "get", Mock(return_value=httpx.Response(200, json={"versions": ["v1.11"]})))
+    runner = CliRunner()
+    args = ["doctor", "--config", str(config), "--storage-path", str(tmp_path / "data")]
+    override = CURRENT_STORAGE_FORMAT_VERSION + 1
+    with monkeypatch.context() as patched:
+        patched.setattr(storage_format, "CURRENT_STORAGE_FORMAT_VERSION", override)
+        overridden = runner.invoke(app, args)
+    restored = runner.invoke(app, args)
+
+    assert overridden.exit_code == 0, overridden.output
+    assert restored.exit_code == 0, restored.output
+    assert f"fresh (will initialize as v{override} " in overridden.output
+    assert f"fresh (will initialize as v{CURRENT_STORAGE_FORMAT_VERSION} " in restored.output
+
+
 @pytest.mark.asyncio
 async def test_fresh_split_startup_does_not_stamp_before_finalization(
     tmp_path: Path,
@@ -739,11 +792,58 @@ async def _prepare_postgres_storage(paths: RuntimePaths, config: Config) -> tupl
         pin_database_settings(config, paths)
 
     try:
-        before = await prepare_runtime_storage(paths, before_conversion=pin_config)
-        after = await prepare_configured_storage(paths, config)
+        initial_statuses = check_storage_format(paths)
+        completed_conversations: set[Path] = set()
+        before = await prepare_runtime_storage(
+            paths,
+            before_conversion=pin_config,
+            initial_statuses=initial_statuses,
+            completed_conversations=completed_conversations,
+        )
+        after = await prepare_configured_storage(
+            paths,
+            config,
+            initial_statuses=initial_statuses,
+            completed_conversations=completed_conversations,
+        )
     finally:
         clear_pinned_database_settings(paths)
     return (*before, *after)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("primary_version", "session_version"),
+    [(2, None), (2, 1), (1, 2), (2, 2)],
+    ids=["shared-v2", "older-session", "older-primary", "split-v2"],
+)
+async def test_postgres_startup_skips_only_the_sweeps_on_converged_volumes(
+    tmp_path: Path,
+    postgres_storage_config: Config,
+    primary_version: int,
+    session_version: int | None,
+) -> None:
+    """The resolved session volume controls both sweeps, never the Postgres preflight."""
+    primary = tmp_path / "data"
+    session = tmp_path / "sessions" if session_version is not None else None
+    paths = _paths(primary, session)
+    _stamp(primary, primary_version)
+    if session is not None and session_version is not None:
+        _stamp(session, session_version)
+    with (
+        patch.object(storage_preparation, "migrate_knowledge_index_state") as knowledge,
+        patch.object(storage_preparation, "migrate_docker_worker_metadata") as docker,
+        patch.object(storage_preparation, "retire_state_root_worker_mounts") as retire_mounts,
+        patch.object(storage_preparation, "migrate_conversation_storage") as pre_sweep,
+        patch.object(agent_storage, "migrate_configured_conversation_storage") as post_sweep,
+        patch.object(agent_storage, "get_postgres_backend") as postgres,
+    ):
+        assert not await _prepare_postgres_storage(paths, postgres_storage_config)
+    assert knowledge.await_count == docker.call_count == int(primary_version < 2)
+    assert pre_sweep.await_count == post_sweep.await_count == int(session_version == 1)
+    retire_mounts.assert_called_once()
+    postgres.assert_called_once()
+    assert postgres.call_args.kwargs == {"verify": True}
 
 
 @pytest.mark.asyncio

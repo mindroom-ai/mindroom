@@ -7,7 +7,7 @@ import json
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, cast
 
-from mindroom.ai_run_metadata import ReplyUsage, turn_usage
+from mindroom.ai_run_metadata import ReplyUsage
 from mindroom.delegation.records import (
     DelegationEvent,
     DelegationMetadata,
@@ -16,10 +16,12 @@ from mindroom.delegation.records import (
     DelegationRecordOwner,
 )
 from mindroom.delegation.state import TERMINAL_CHILD_STATUSES, child_execution_identity
+from mindroom.delegation.storage import delegation_storage_config
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.logging_config import get_logger
+from mindroom.usage.turn import attempt_metrics, turn_metrics
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -35,6 +37,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ChildAudit",
+    "child_record_receipt",
     "child_response_usage",
     "finish_child_record",
     "flush_child_audit",
@@ -76,7 +79,8 @@ async def start_child_record(
 ) -> DelegationRecordLocator:
     """Start an audit projection and return its locator to the lifecycle owner."""
     child_identity = child_execution_identity(child)
-    handle = await DelegationRecordOwner(config, runtime_paths).start(
+    owner = DelegationRecordOwner(delegation_storage_config(config, child.storage_bindings), runtime_paths)
+    handle = await owner.start(
         DelegationMetadata(
             caller_agent_name=child.caller_agent_name,
             child_agent_name=child.child_agent_name,
@@ -157,12 +161,13 @@ async def flush_child_audit(audit: ChildAudit) -> DelegationRecordHandle:
 def _steering_event(delegation_id: str, note: SteeringNote, *, delivered: bool) -> DelegationEvent:
     delivery = "delivered" if delivered else "undelivered"
     return DelegationEvent(
-        kind="parent_steering",
+        kind="peer_message" if note.sender_id else "parent_steering",
         event_id=f"steer:{delegation_id}:{note.seq}:{delivery}",
         timestamp=note.created_at,
         data={
             "seq": note.seq,
             "caller_agent_name": note.caller_agent_name,
+            **({"sender_id": note.sender_id, "sender_title": note.sender_title} if note.sender_id else {}),
             "message": note.message,
             "delivered": delivered,
         },
@@ -179,7 +184,7 @@ async def record_child_steering(audit: ChildAudit, notes: Sequence[SteeringNote]
         for note in notes:
             await audit.owner.append_event(handle, _steering_event(delegation_id, note, delivered=delivered))
     except Exception:
-        logger.exception("Could not audit parent steering", delegation_id=delegation_id)
+        logger.exception("Could not audit steering", delegation_id=delegation_id)
 
 
 async def record_undelivered_child_steering(
@@ -286,7 +291,7 @@ async def _append_response_events(
                 data={"content": content},
             ),
         )
-    usage = child_response_usage(response)
+    usage = _usage_wire(response, attempt_metrics(response))
     if usage:
         await owner.append_event(
             handle,
@@ -299,9 +304,12 @@ async def _append_response_events(
     return pending_approval
 
 
-def child_response_usage(response: RunRecord, prior_usage: Sequence[RunMetrics] = ()) -> dict[str, object] | None:
-    """Return the usage of a child's run and ``prior_usage``, its turn's earlier runs', in the shape a reply publishes it."""
-    metrics = turn_usage(prior_usage, response.metrics)
+def child_response_usage(response: RunRecord) -> dict[str, object] | None:
+    """Return the child's own turn usage in the shape a reply publishes it."""
+    return _usage_wire(response, turn_metrics(response))
+
+
+def _usage_wire(response: RunRecord, metrics: RunMetrics | None) -> dict[str, object] | None:
     if metrics is None:
         return None
     # The child's configured model is not at hand here; its run names the provider of each model it called.
@@ -311,6 +319,18 @@ def child_response_usage(response: RunRecord, prior_usage: Sequence[RunMetrics] 
         configured_provider=None,
         model_id=response.model,
     ).to_wire()
+
+
+async def child_record_receipt(child: DelegationChild, *, config: Config, runtime_paths: RuntimePaths) -> str:
+    """Recreate a receipt for a retained child without writing to its record."""
+    if not child.record_locator:
+        return f"Subagent ID: {child.subagent_id}"
+    _, handle = await _open_record(child, config=config, runtime_paths=runtime_paths)
+    return _format_receipt(child, handle)
+
+
+def _format_receipt(child: DelegationChild, handle: DelegationRecordHandle) -> str:
+    return f"{handle.to_receipt()}\nSubagent ID: {child.subagent_id}"
 
 
 async def finish_child_record(
@@ -334,8 +354,7 @@ async def finish_child_record(
         error=result if status != "completed" else None,
         usage=usage,
     )
-    receipt = handle.to_receipt()
-    return f"{receipt}\nSubagent ID: {child.subagent_id}"
+    return _format_receipt(child, handle)
 
 
 def _record_locator(child: DelegationChild) -> DelegationRecordLocator:
@@ -351,7 +370,7 @@ async def _open_record(
     config: Config,
     runtime_paths: RuntimePaths,
 ) -> tuple[DelegationRecordOwner, DelegationRecordHandle]:
-    owner = DelegationRecordOwner(config, runtime_paths)
+    owner = DelegationRecordOwner(delegation_storage_config(config, child.storage_bindings), runtime_paths)
     return owner, await owner.reopen(_record_locator(child))
 
 

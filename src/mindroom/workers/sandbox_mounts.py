@@ -23,6 +23,7 @@ __all__ = [
     "resolve_sandbox_mount_target",
     "resolve_worker_sandbox_mount",
     "sandbox_mount_dir_runtime_class_refusal",
+    "validate_sandbox_option_types",
 ]
 
 
@@ -52,29 +53,47 @@ def _normalize_sandbox_mount_dir(mount_dir: str) -> str:
     return relative.as_posix()
 
 
+def validate_sandbox_option_types(
+    sandbox: object,
+    mount_dir: object,
+    mount_read_only: object,
+    *,
+    error_type: type[Exception] = ValueError,
+) -> tuple[bool | None, str | None, bool | None]:
+    """Reject malformed option types before interpreting which placement they request."""
+    if sandbox is not None and not isinstance(sandbox, bool):
+        msg = "sandbox must be a boolean."
+        raise error_type(msg)
+    if mount_dir is not None and not isinstance(mount_dir, str):
+        msg = "mount_dir must be a workspace-relative directory path string."
+        raise error_type(msg)
+    if mount_read_only is not None and not isinstance(mount_read_only, bool):
+        msg = "mount_read_only must be a boolean."
+        raise error_type(msg)
+    return sandbox, mount_dir, mount_read_only
+
+
 def parse_sandbox_config(
     sandbox: object,
     mount_dir: object,
     mount_read_only: object,
     *,
     blocking_runtime_class_name: str | None = None,
+    scratch_only: bool = False,
 ) -> tuple[WorkerSandboxConfig | None, bool]:
     """Validate and normalize ``sandbox``/``mount_dir``/``mount_read_only`` options without touching disk."""
-    if sandbox is not None and not isinstance(sandbox, bool):
-        msg = "sandbox must be a boolean."
-        raise ValueError(msg)
-    if mount_dir is not None and not isinstance(mount_dir, str):
-        msg = "mount_dir must be a workspace-relative directory path string."
-        raise ValueError(msg)
-    if mount_read_only is not None and not isinstance(mount_read_only, bool):
-        msg = "mount_read_only must be a boolean."
-        raise ValueError(msg)
+    sandbox, mount_dir, mount_read_only = validate_sandbox_option_types(sandbox, mount_dir, mount_read_only)
     if sandbox is False and mount_dir is not None:
         msg = "mount_dir always runs in sandbox mode; omit sandbox or set sandbox=true."
         raise ValueError(msg)
     if mount_read_only is True and mount_dir is None:
         msg = "mount_read_only requires mount_dir."
         raise ValueError(msg)
+    if scratch_only:
+        if sandbox is False or mount_dir is not None:
+            msg = "Off-cluster workers require empty scratch: do not disable sandbox or set mount_dir."
+            raise ValueError(msg)
+        return WorkerSandboxConfig(), True
     normalized_mount_dir: str | None = None
     if mount_dir is not None:
         try:

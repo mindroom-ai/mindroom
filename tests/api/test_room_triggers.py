@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import nio
 import pytest
 from fastapi.testclient import TestClient
@@ -29,7 +30,7 @@ from mindroom.config.triggers import TriggersConfig
 from mindroom.event_sources import EventSource, EventSourceEmitter, EventSourceRegistry
 from mindroom.external_triggers.store import ExternalTriggerRecord, ExternalTriggerStore, ExternalTriggerTarget
 from mindroom.matrix.state import MatrixState
-from mindroom.reactive_triggers import management
+from mindroom.reactive_triggers import management, store
 from mindroom.reactive_triggers.models import (
     ExternalEventSourceSpec,
     GitHubPRCheckpoint,
@@ -71,6 +72,7 @@ ALICE, ALICE_BRIDGE, BOB, CAROL, DAVE = (
     "@carol:localhost",
     "@dave:localhost",
 )
+pytestmark = pytest.mark.usefixtures("fake_plain_member_reads")
 
 
 class _Harness:
@@ -240,16 +242,41 @@ class _Harness:
 
 
 def test_room_triggers_routes_mounted_and_auth_gated(tmp_path: Path) -> None:
-    """Routes are mounted on main app and enforce 401/403/503 via require_room_member."""
+    """Routes are mounted on the main app and the listing distinguishes denial from an unavailable lookup."""
     main_http = TestClient(main_app)
     assert main_http.get(f"/api/rooms/{ROOM_A}/triggers").status_code == 401
     assert main_http.patch(f"/api/rooms/{ROOM_A}/triggers/tr_any", json={"enabled": False}).status_code == 401
     assert main_http.delete(f"/api/rooms/{ROOM_A}/triggers/tr_any").status_code == 401
 
     h = _Harness(tmp_path)
-    assert h.req("GET", ROOM_A, DAVE).status_code == 403
-    ensure_app_state(h.app).room_members = None
-    assert h.req("GET", ROOM_A, ALICE).status_code == 503
+    denied = h.req("GET", ROOM_A, DAVE)
+    assert (denied.status_code, denied.json()) == (403, {"detail": "Not a member of this room."})
+    h.client.joined_members.side_effect = nio.LocalProtocolError("connection reset")
+    failed = h.req("GET", ROOM_A, ALICE)
+    assert (failed.status_code, failed.json()) == (503, {"detail": "Room membership lookup failed; try again."})
+    ensure_app_state(h.app).room_members_for_listing = None
+    unbound = h.req("GET", ROOM_A, ALICE)
+    assert (unbound.status_code, unbound.json()) == (503, {"detail": "Room membership is unavailable."})
+
+
+@pytest.mark.asyncio
+async def test_room_trigger_listing_answers_while_refreshing_membership_is_blocked(tmp_path: Path) -> None:
+    """A read-only listing does not wait for the roster read that refreshes crypto state."""
+    h = _Harness(tmp_path)
+    h.add_webhook("wh_joined")
+
+    async def blocked_members(_room_id: str) -> dict[str, str | None]:
+        await asyncio.Event().wait()
+        return {}
+
+    ensure_app_state(h.app).room_members = blocked_members
+    headers = _signed_in(h.app, ALICE)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=h.app), base_url="http://test") as http:
+        async with asyncio.timeout(5):
+            response = await http.get(f"/api/rooms/{ROOM_A}/triggers", headers=headers)
+
+    assert response.status_code == 200
+    assert [row["trigger_id"] for row in response.json()["triggers"]] == ["wh_joined"]
 
 
 def test_client_triggers_match_joined_room_lists(tmp_path: Path) -> None:
@@ -390,7 +417,7 @@ def test_client_triggers_require_bound_room_membership_even_without_matches(tmp_
     h = _Harness(tmp_path)
     headers = _signed_in(h.app, ALICE)
     assert h.http.get(CLIENT_TRIGGERS, headers=headers).json() == {"rooms": {}}
-    ensure_app_state(h.app).room_members = None
+    ensure_app_state(h.app).room_members_for_listing = None
     resp = h.http.get(CLIENT_TRIGGERS, headers=headers)
     assert resp.status_code == 503
     assert resp.json() == {"detail": "Room membership is unavailable."}
@@ -414,7 +441,7 @@ def test_client_triggers_bound_membership_concurrency(tmp_path: Path) -> None:
         active -= 1
         return {ALICE: None}
 
-    ensure_app_state(h.app).room_members = _members
+    ensure_app_state(h.app).room_members_for_listing = _members
     resp = h.http.get(CLIENT_TRIGGERS, headers=_signed_in(h.app, ALICE))
     assert resp.status_code == 200
     assert set(resp.json()["rooms"]) == rooms
@@ -433,7 +460,7 @@ def test_client_triggers_use_client_origin_cors_and_no_store(tmp_path: Path, mon
     )
     state = ensure_app_state(main_app)
     monkeypatch.setattr(state, "api_state", _api_state(h.config, paths))
-    monkeypatch.setattr(state, "room_members", ensure_app_state(h.app).room_members)
+    monkeypatch.setattr(state, "room_members_for_listing", ensure_app_state(h.app).room_members_for_listing)
     http = TestClient(main_app)
     auth = _signed_in(main_app, ALICE)
 
@@ -898,6 +925,7 @@ def test_script_check_trigger_summary_owner_health_and_cross_room_redaction(tmp_
             consecutive_errors=2,
             last_error_code="timeout",
             last_error_message="Script check exceeded its time limit.",
+            auto_wake_count=0,
         ),
     )
     assert alice_rows["tr_sc_cross"]["relation"] == "watch"
@@ -909,6 +937,7 @@ def test_script_check_trigger_summary_owner_health_and_cross_room_redaction(tmp_
         "consecutive_errors": 1,
         "last_error_code": "source_room_state_unreadable",
         "last_error_message": None,
+        "auto_wake_count": 0,
     }
     for forbidden in (
         "secret_same_source",
@@ -935,6 +964,7 @@ def test_script_check_trigger_summary_owner_health_and_cross_room_redaction(tmp_
         "consecutive_errors": None,
         "last_error_code": None,
         "last_error_message": None,
+        "auto_wake_count": None,
     }
     assert bob_rows["tr_sc_cross"]["script_check"] == {
         "executing_agent": "ops",
@@ -944,6 +974,7 @@ def test_script_check_trigger_summary_owner_health_and_cross_room_redaction(tmp_
         "consecutive_errors": None,
         "last_error_code": None,
         "last_error_message": None,
+        "auto_wake_count": None,
     }
     for forbidden in (
         "secret_same_source",
@@ -966,6 +997,7 @@ def test_script_check_trigger_summary_owner_health_and_cross_room_redaction(tmp_
         "consecutive_errors": None,
         "last_error_code": None,
         "last_error_message": None,
+        "auto_wake_count": None,
     }
     assert carol_rows["tr_sc_cross"]["relation"] == "watch"
     assert carol_rows["tr_sc_cross"]["script_check"] is None
@@ -990,7 +1022,119 @@ def test_script_check_trigger_summary_owner_health_and_cross_room_redaction(tmp_
         "consecutive_errors": 2,
         "last_error_code": "timeout",
         "last_error_message": "Script check exceeded its time limit.",
+        "auto_wake_count": 0,
     }
+
+
+def test_listing_batches_only_joined_owner_checkpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Use one read for both rooms, even with disabled rules, missing checkpoints and an inaccessible room."""
+    h = _Harness(tmp_path)
+    source = ScriptCheckSourceSpec(agent="assistant", room_id=ROOM_A, source_digest="a" * 64, poll_interval_seconds=60)
+    checkpoint = ScriptCheckCheckpoint(source_utf8="pass", updated_at=1, consecutive_errors=2)
+    h.add_reactive("one", source, target_room=ROOM_B, initial_script_check_checkpoint=checkpoint)
+    h.add_reactive("missing", source)
+    h.add_reactive(
+        "two",
+        source,
+        enabled=False,
+        disabled_reason="manual",
+        initial_script_check_checkpoint=checkpoint.model_copy(update={"consecutive_errors": 3}),
+    )
+    h.add_reactive(
+        "unjoined",
+        source.model_copy(update={"room_id": UNREACHABLE}),
+        target_room=UNREACHABLE,
+        initial_script_check_checkpoint=checkpoint,
+    )
+    with closing(sqlite3.connect(h.reactive_store.db_path)) as conn, conn:
+        conn.execute("UPDATE script_check_checkpoints SET state_json = 'broken' WHERE trigger_id = 'unjoined'")
+
+    statements: list[str] = []
+    connect = store._connect
+
+    def trace_connect(path: Path) -> sqlite3.Connection:
+        conn = connect(path)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(store, "_connect", trace_connect)
+    response = h.http.get(CLIENT_TRIGGERS, headers=_signed_in(h.app, ALICE))
+    assert response.status_code == 200
+    rooms = response.json()["rooms"]
+    errors = {
+        rid: {r["trigger_id"]: r["script_check"]["consecutive_errors"] for r in rows} for rid, rows in rooms.items()
+    }
+    assert errors == {
+        ROOM_A: {"one": 2, "missing": None, "two": 3},
+        ROOM_B: {"one": 2},
+    }
+    assert len([sql for sql in statements if "script_check_checkpoints" in sql]) == 1
+
+
+@pytest.mark.parametrize("method", ["GET", "PATCH"])
+def test_script_check_checkpoint_read_does_not_follow_reused_trigger_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+) -> None:
+    """A rule replaced after the owner's read or toggle must not expose its replacement's health."""
+    h = _Harness(tmp_path)
+    script = "def check():\n    return None\n"
+    checkpoint = ScriptCheckCheckpoint(
+        revision=1,
+        source_utf8=script,
+        identity_json={"channel": "matrix"},
+        next_poll_at=1_764_001_000.0,
+        updated_at=1_764_000_400.0,
+    )
+    source = ScriptCheckSourceSpec(
+        agent="assistant",
+        room_id=ROOM_A,
+        source_digest=hashlib.sha256(script.encode()).hexdigest(),
+        poll_interval_seconds=120,
+    )
+    record = h.add_reactive("tr_script", source, initial_script_check_checkpoint=checkpoint)
+
+    def replace_rule() -> None:
+        assert h.reactive_store.delete_trigger(record.trigger_id)
+        h.reactive_store.create_trigger(
+            record.model_copy(update={"rule_uid": "replacement", "owner_user_id": BOB}),
+            initial_script_check_checkpoint=checkpoint.model_copy(
+                update={
+                    "last_run_at": checkpoint.updated_at,
+                    "consecutive_errors": 2,
+                    "auto_wake_count": 1,
+                    "last_error_code": "script_error",
+                    "last_error_message": "Private replacement diagnostic",
+                },
+            ),
+        )
+
+    if method == "GET":
+
+        async def joined_members(room_id: str) -> nio.JoinedMembersResponse:
+            replace_rule()
+            return joined_members_response(room_id, h.client.user_id, ALICE, BOB)
+
+        h.client.joined_members.side_effect = joined_members
+        response = h.http.get(CLIENT_TRIGGERS, headers=_signed_in(h.app, ALICE))
+        assert response.status_code == 200
+        (row,) = response.json()["rooms"][ROOM_A]
+    else:
+
+        def set_enabled_then_replace(*args: Any, **kwargs: Any) -> management.TriggerRecord:  # noqa: ANN401
+            updated = management.set_trigger_enabled_sync(*args, **kwargs)
+            replace_rule()
+            return updated
+
+        monkeypatch.setattr(room_triggers, "set_trigger_enabled_sync", set_enabled_then_replace)
+        response = h.req("PATCH", ROOM_A, ALICE, record.trigger_id, {"enabled": False})
+        assert response.status_code == 200
+        row = response.json()
+        assert row["enabled"] is False
+
+    assert h.reactive_store.get_trigger_row_identity(record.trigger_id) == ("replacement", BOB)
+    assert row["script_check"] == asdict(ScriptCheckSummary("assistant", 120, source.source_digest))
 
 
 def test_script_check_quota_rejected_reenable_preserves_checkpoint(
@@ -1112,6 +1256,7 @@ def test_client_triggers_filter_before_membership_and_keep_health_owner_only(
             last_run_at=1_764_000_400.0,
             updated_at=1_764_000_400.0,
             last_error_message="Time limit reached.",
+            auto_wake_count=1,
         ),
     )
     owner = h.http.get(CLIENT_TRIGGERS, headers=_signed_in(h.app, ALICE))
@@ -1121,6 +1266,7 @@ def test_client_triggers_filter_before_membership_and_keep_health_owner_only(
     assert owner_rows["tr_public"]["paused_reason"] == "Room has another member"
     owner_health = owner_rows["tr_script"]["script_check"]
     assert owner_health["last_error_message"] == "Time limit reached."
+    assert owner_health["auto_wake_count"] == 1
     assert (owner_health["last_run_at"], owner_health["consecutive_errors"], owner_health["last_error_code"]) == (
         1_764_000_400_000,
         2,
@@ -1130,7 +1276,7 @@ def test_client_triggers_filter_before_membership_and_keep_health_owner_only(
     h.client.joined_members.reset_mock()
     h.client.room_get_state.reset_mock()
     checkpoint_read = MagicMock(return_value=None)
-    monkeypatch.setattr(ReactiveTriggerStore, "get_script_check_checkpoint", checkpoint_read)
+    monkeypatch.setattr(ReactiveTriggerStore, "get_script_check_checkpoints", checkpoint_read)
     member = h.http.get(CLIENT_TRIGGERS, headers=_signed_in(h.app, BOB))
     assert member.status_code == 200
     h.client.joined_members.assert_awaited_once_with(ROOM_A)
@@ -1145,6 +1291,7 @@ def test_client_triggers_filter_before_membership_and_keep_health_owner_only(
         "consecutive_errors": None,
         "last_error_code": None,
         "last_error_message": None,
+        "auto_wake_count": None,
     }
     checkpoint_read.assert_not_called()
 

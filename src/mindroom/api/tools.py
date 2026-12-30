@@ -20,6 +20,7 @@ from mindroom.credentials.manager import (
     get_runtime_credentials_manager,
     load_scoped_credentials,
 )
+from mindroom.desktop.configuration import DesktopConfigurationStatus, desktop_configuration_state
 from mindroom.mcp.registry import with_catalog_function_names
 from mindroom.oauth.credential_lifecycle import (
     load_oauth_credentials_status,
@@ -95,8 +96,10 @@ def _required_fields_stored(tool: dict[str, Any], credentials: dict[str, Any] | 
     return all(field in (credentials or {}) for field in required_fields)
 
 
-def _check_standard_tool_configured(tool: dict[str, Any], credentials: dict[str, Any] | None) -> bool:
-    """Check if a standard tool with config_fields is configured."""
+def _check_stored_credentials_configured(tool: dict[str, Any], credentials: dict[str, Any] | None) -> bool:
+    """Check whether the stored document meets the tool's setup requirements."""
+    if tool["name"] == "desktop":
+        return desktop_configuration_state(credentials).status is DesktopConfigurationStatus.READY
     if not tool.get("config_fields") or not credentials:
         return False
     return _required_fields_stored(tool, credentials)
@@ -113,7 +116,7 @@ def _check_auth_provider_configured(
     if provider is None:
         if not credentials:
             return False
-        return _check_standard_tool_configured(tool, credentials)
+        return _check_stored_credentials_configured(tool, credentials)
     if oauth_provider_service_account_configured(provider, runtime_paths):
         return True
     if not credentials:
@@ -378,7 +381,7 @@ async def _update_tools_statuses(
         if _check_homeassistant_configured(
             tool_name,
             get_credentials("homeassistant"),
-        ) or _check_standard_tool_configured(tool, get_credentials(tool_name)):
+        ) or _check_stored_credentials_configured(tool, get_credentials(tool_name)):
             tool["status"] = "available"
 
 

@@ -15,7 +15,6 @@ from mindroom.tool_system.output_files import ToolOutputFilePolicy, current_tool
 from mindroom.tool_system.settings import safe_tool_init_override_fields
 from mindroom.tool_system.skills import agent_workspace_skills_root
 from mindroom.tool_system.toolkits import configure_toolkit_functions
-from mindroom.workers.models import SANDBOX_ALLOWED_TOOLKITS
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -70,8 +69,14 @@ def build_agent_toolkit(  # noqa: C901, PLR0912, PLR0915 - flat match dispatch o
     ``deferred_toolkits`` returns the wire-deferred toolkits that ``dynamic_tools`` searches, as the agent's runs offer
     them; without it ``dynamic_tools`` is skipped and None is returned.
     """
-    if worker_sandbox is not None and tool_name not in SANDBOX_ALLOWED_TOOLKITS:
-        return None
+    if worker_sandbox is not None:
+        routed = agent_tools.runs_in_sandbox(tool_name, placement)
+        if not routed:
+            return None
+    else:
+        routed = agent_tools.ordinary_tool_route(tool_name, placement)
+        if routed is None:
+            return None
     config = agent_tools.config
     agent_name = agent_tools.agent_name
     if agent_runtime is None:
@@ -87,7 +92,7 @@ def build_agent_toolkit(  # noqa: C901, PLR0912, PLR0915 - flat match dispatch o
     offered: frozenset[str] | None = None
     match tool_name:
         case _ if (borrowed := agent_tools.local_toolkits.get(tool_name)) is not None:
-            if worker_sandbox is not None or agent_tools.runs_in_worker(tool_name, placement):
+            if routed:
                 msg = f"In-process toolkit {tool_name!r} cannot run in a worker"
                 raise ValueError(msg)
             offered, _ = agent_tools.functions_for(
@@ -179,7 +184,7 @@ def build_agent_toolkit(  # noqa: C901, PLR0912, PLR0915 - flat match dispatch o
                 runtime_config=config,
                 tool_config_overrides=tool_config_overrides,
                 tool_init_overrides=base_dir_override,
-                runs_in_worker=agent_tools.runs_in_worker(tool_name, placement),
+                runs_in_worker=routed,
                 allowed_shared_services=(
                     frozenset()
                     if sandboxed

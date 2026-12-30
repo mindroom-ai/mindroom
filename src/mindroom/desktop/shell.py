@@ -69,8 +69,16 @@ class DesktopShellError(ValueError):
 class DesktopApprovalInterlock:
     """Keep synthetic input and local approval prompts mutually exclusive on one device."""
 
-    def __init__(self, *, monotonic_clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(
+        self,
+        *,
+        monotonic_clock: Callable[[], float] = time.monotonic,
+        prompt_visible: Callable[[], bool] | None = None,
+        before_prompt: Callable[[], None] | None = None,
+    ) -> None:
         self._clock = monotonic_clock
+        self._prompt_visible = prompt_visible
+        self._before_prompt = before_prompt
         self._approvals = 0
         self._inputs = 0
         self._input_idle = asyncio.Event()
@@ -80,6 +88,9 @@ class DesktopApprovalInterlock:
     @contextmanager
     def agent_input(self) -> Iterator[None]:
         """Admit input only while there are no pending or about-to-be-shown approvals."""
+        if self._prompt_visible is not None and self._prompt_visible():
+            msg = "Desktop input is paused until the local confirmation closes."
+            raise DesktopShellError(msg)
         if self._approvals:
             raise DesktopShellError(_INPUT_WHILE_PENDING)
         self._inputs += 1
@@ -108,6 +119,8 @@ class DesktopApprovalInterlock:
                 _, pending = await asyncio.wait((settling, cancelled), return_when=asyncio.FIRST_COMPLETED)
                 for task in pending:
                     task.cancel()
+            if self._before_prompt is not None and not cancel.is_set():
+                self._before_prompt()
             yield
         finally:
             self._approvals -= 1

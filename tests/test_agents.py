@@ -85,6 +85,7 @@ from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import detached_tool_scope
+from mindroom.tool_system.tool_environment import shell_scratch_scope
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, ToolGate
 from mindroom.tool_system.toolkit_builder import build_agent_toolkit
 from mindroom.tool_system.worker_routing import (
@@ -1057,6 +1058,34 @@ def test_create_agent_uses_native_tool_lookups_for_openclaw_compat(
 
     looked_up_tools = [call.args[0] for call in mock_get_tool_by_name.call_args_list]
     assert looked_up_tools == list(config.resolve_agent("summary").tools.tool_names)
+
+
+@pytest.mark.parametrize(
+    ("mode", "defer"),
+    [("standard", False), ("minimal", False), ("minimal", True)],
+    ids=["standard", "minimal", "minimal-deferred"],
+)
+@pytest.mark.parametrize("local_sandbox", [None, "off", "read_only", "workspace_write"])
+def test_child_prompt_advertises_private_scratch_only_for_unsandboxed_shell(
+    tmp_path: Path,
+    mode: str,
+    defer: bool,
+    local_sandbox: str | None,
+) -> None:
+    """Sandboxed shell commands use their own temporary directory, not the child's scratch."""
+    config = _test_config()
+    config.defaults.allow_shell_without_worker = True
+    settings: dict[str, object] = {"defer": defer}
+    if local_sandbox is not None:
+        settings["local_sandbox"] = local_sandbox
+    config.agents["general"].tools = [{"shell": settings}]
+    with shell_scratch_scope(tmp_path / "scratch"):
+        build = _create_agent_for_test("general", config, delegation_depth=1, agent_mode=mode)
+    text = "\n".join(message.authored_text() for message in prompt_for_turn(build))
+    if mode == "minimal":
+        text = build.surface.subagent_context
+    assert any(entry.name == "shell" for entry in build.surface.deferred) is defer
+    assert ("private scratch `TMPDIR`" in text) is (local_sandbox in (None, "off"))
 
 
 @patch("mindroom.tool_system.toolkit_builder.get_tool_by_name")

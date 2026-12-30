@@ -578,6 +578,9 @@ async def test_desktop_approval_rules_gate_run_desktop_shell_and_fail_closed_on_
     )
     assert asks_ls is False
 
+    assert alias.judge({"args": "pwd", "computer": " pair:office "}) == [
+        {"action": "run_shell", "command": "pwd", "computer": "pair:office"},
+    ]
     # 3. Missing/unparseable args or non-string cwd returns None from the judge and fails closed.
     for invalid_arguments in (
         {},
@@ -587,6 +590,8 @@ async def test_desktop_approval_rules_gate_run_desktop_shell_and_fail_closed_on_
         {"args": [""]},
         {"args": 123},
         {"args": ["echo", 1]},
+        {"args": "ls", "computer": 123},
+        {"args": "ls", "computer": " "},
         {"args": "ls", "cwd": 123},
         {"args": "ls", "mindroom_output_path": 123},
     ):

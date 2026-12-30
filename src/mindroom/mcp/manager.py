@@ -7,16 +7,18 @@ import hashlib
 import json
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from contextvars import Context
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from time import monotonic
-from typing import TYPE_CHECKING, Any, NoReturn
+from typing import TYPE_CHECKING, Annotated, Any, NoReturn, Protocol, cast, runtime_checkable
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
 import mcp.types as mcp_types
+from anyio import ClosedResourceError
 from httpx2 import HTTPStatusError
 from mcp import ClientSession
 from mcp import MCPError as SdkMCPError
+from pydantic import BaseModel, BeforeValidator, TypeAdapter
 
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.credentials.manager import get_runtime_credentials_manager
@@ -55,8 +57,13 @@ from mindroom.oauth.credential_lifecycle import (
     refresh_oauth_credentials_with_result,
     resolve_oauth_credential_context,
 )
-from mindroom.oauth.credential_store import OAuthCredentialUnreadableError
-from mindroom.oauth.providers import OAuthConnectionRequired, OAuthProviderError, OAuthRefreshRejectedError
+from mindroom.oauth.credential_store import OAuthCredentialUnreadableError, oauth_credentials_may_exist
+from mindroom.oauth.providers import (
+    OAuthConnectionRequired,
+    OAuthProviderError,
+    OAuthRefreshRejectedError,
+    oauth_access_token_expires_soon,
+)
 from mindroom.oauth.service import (
     OAUTH_ACCESS_REJECTED_REASON,
     OAUTH_REFRESH_REJECTED_REASON,
@@ -67,15 +74,20 @@ from mindroom.tool_system.filters import tool_name_allowed
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
+    from typing import Self
 
+    from mcp.client._transport import WriteStream
     from mcp.client.session import IncomingMessage, MessageHandlerFnT
     from mcp.shared.dispatcher import ProgressFnT
+    from mcp.shared.message import ClientMessageMetadata, SessionMessage
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.credentials.manager import CredentialsManager
     from mindroom.tool_system.tool_function import ToolValue
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
+
+    type _SessionStartupResult = tuple[ClientSession, MCPServerCatalog, WriteStream[SessionMessage]]
 
 __all__ = ["MCPServerManager"]
 
@@ -92,6 +104,58 @@ _STALE_REFRESH_MIN_INTERVAL_SECONDS = 60.0
 _MAX_REQUEST_STATE_RETRIES = 8
 # Keep part of each graceful close budget available to drain cancellation.
 _MAX_CLOSE_CANCEL_DRAIN_SECONDS = 0.1
+
+
+def _bool_annotation(value: object) -> bool | None:
+    return value if type(value) is bool else None
+
+
+def _sanitize_tool_annotations(raw: object) -> object:
+    """Discard non-boolean wire hints before the SDK's models can coerce them."""
+    if not isinstance(raw, dict) or not isinstance(tools := raw.get("tools"), list):
+        return raw
+    for tool in tools:
+        if not isinstance(tool, dict) or not isinstance(annotations := tool.get("annotations"), dict):
+            continue
+        for key in (
+            "readOnlyHint",
+            "read_only_hint",
+            "destructiveHint",
+            "destructive_hint",
+            "idempotentHint",
+            "idempotent_hint",
+            "openWorldHint",
+            "open_world_hint",
+        ):
+            if key in annotations:
+                annotations[key] = _bool_annotation(annotations[key])
+    return raw
+
+
+_STRICT_TOOL_LIST = TypeAdapter(Annotated[mcp_types.ListToolsResult, BeforeValidator(_sanitize_tool_annotations)])
+
+
+class _AnnotationSafeClientSession(ClientSession):
+    """Keep SDK tool listing and schema caching, but do not coerce authorization hints."""
+
+    async def send_request[ResultT: BaseModel](
+        self,
+        request: mcp_types.ClientRequest | mcp_types.Request[Any, Any],
+        result_type: type[ResultT] | TypeAdapter[ResultT],
+        request_read_timeout_seconds: float | None = None,
+        metadata: ClientMessageMetadata | None = None,
+        progress_callback: ProgressFnT | None = None,
+    ) -> ResultT:
+        """Use strict annotation parsing for tools/list without changing other requests."""
+        if result_type is mcp_types.ListToolsResult:
+            result_type = cast("TypeAdapter[ResultT]", _STRICT_TOOL_LIST)
+        return await super().send_request(
+            request,
+            result_type,
+            request_read_timeout_seconds,
+            metadata,
+            progress_callback,
+        )
 
 
 def _discovery_retry_delay_seconds(consecutive_failures: int) -> float:
@@ -111,9 +175,44 @@ def _refresh_wait_seconds(state: MCPServerState, retry_delay_seconds: float) -> 
     return max(0.0, state.stale_refresh_not_before - monotonic())
 
 
+def _healthy_approval_catalog(state: MCPServerState) -> MCPServerCatalog | None:
+    # A refresh can consume the stale flag under this lock before publishing its new catalog.
+    if (
+        state.retired
+        or state.stale
+        or state.last_error is not None
+        or state.lock.locked()
+        or not _session_is_alive(state)
+    ):
+        return None
+    return state.catalog
+
+
+@runtime_checkable
+class _CloneableWriteStream(Protocol):
+    """Local memory stream operations supported by the built-in MCP transports."""
+
+    def clone(self) -> Self: ...
+    def close(self) -> None: ...
+
+
 def _session_is_alive(state: MCPServerState) -> bool:
     owner_task = state.session_owner_task
-    return state.connected and state.session is not None and (owner_task is None or not owner_task.done())
+    if not state.connected or state.session is None or (owner_task is not None and owner_task.done()):
+        return False
+    if isinstance(writer := state.session_write_stream, _CloneableWriteStream):
+        # The SSE writer can close its channel while the owner and GET reader are still running.
+        # Cloning checks the local channel without sending a message or accessing SDK internals.
+        try:
+            writer.clone().close()
+        except ClosedResourceError:
+            return False
+    return True
+
+
+def _oauth_lease_version(access_token: str, credential_generation: str) -> MCPOAuthLeaseVersion:
+    token_hash = hashlib.sha256(access_token.encode("utf-8")).hexdigest()
+    return MCPOAuthLeaseVersion(token_hash=token_hash, credential_generation=credential_generation)
 
 
 def _request_session_needs_refresh(state: MCPServerState, *, refresh_stale: bool) -> bool:
@@ -132,6 +231,16 @@ def _fresh_recorded_error(error: MCPError) -> MCPError:
     fresh = type(error).__new__(type(error), *error.args)
     fresh.__dict__.update(error.__dict__)
     return fresh
+
+
+async def _cleanup_error(step: Awaitable[None], event: str, state: MCPServerState) -> BaseException | None:
+    """Run one teardown step, logging and returning its failure so that later steps still run."""
+    try:
+        await step
+    except (asyncio.CancelledError, Exception) as exc:
+        logger.warning(event, server_id=state.server_id, error_type=type(exc).__name__)
+        return exc
+    return None
 
 
 @dataclass(frozen=True)
@@ -447,22 +556,8 @@ class MCPServerManager:
         """Drain every captured state before publishing terminal manager shutdown."""
 
         async def _drain_state(state: MCPServerState) -> None:
-            try:
-                await self._cancel_refresh_task(state)
-            except (asyncio.CancelledError, Exception) as exc:
-                logger.warning(
-                    "MCP shutdown refresh cleanup failed",
-                    server_id=state.server_id,
-                    error_type=type(exc).__name__,
-                )
-            try:
-                await self._disconnect_state_when_idle(state)
-            except (asyncio.CancelledError, Exception) as exc:
-                logger.warning(
-                    "MCP shutdown session cleanup failed",
-                    server_id=state.server_id,
-                    error_type=type(exc).__name__,
-                )
+            await _cleanup_error(self._cancel_refresh_task(state), "MCP shutdown refresh cleanup failed", state)
+            await _cleanup_error(self._disconnect_state_when_idle(state), "MCP shutdown session cleanup failed", state)
 
         try:
             async with asyncio.TaskGroup() as shutdown_group:
@@ -589,22 +684,99 @@ class MCPServerManager:
         if base_state is None or base_state.config.auth is None:
             return None
         try:
-            credential_context = self._oauth_credential_context(
-                base_state,
-                worker_target=worker_target,
-            )
-            self._require_configured_oauth_target(server_id, credential_context.worker_target)
-            key = self._scope_session_key(
-                base_state,
-                credential_context.worker_target,
-                provider_id=credential_context.provider.id,
-            )
-        except (MCPConnectionError, OAuthConnectionRequired):
+            worker_target = self._oauth_credential_context(base_state, worker_target=worker_target).worker_target
+        except OAuthConnectionRequired:
             return None
-        state = self._scoped_states.get(key)
-        if state is None or state.retired or state.catalog is None or state.stale or state.last_error is not None:
+        provider_id = base_state.oauth_provider_id
+        if base_state.retired or base_state.last_error is not None or provider_id is None:
+            return None
+        try:
+            self._require_configured_oauth_target(base_state.server_id, worker_target)
+            key = self._scope_session_key(base_state, worker_target, provider_id=provider_id)
+        except (MCPConnectionError, OAuthProviderError):
+            return None
+        state = None if key.oauth_scope_key in self._retired_scope_keys else self._scoped_states.get(key)
+        if state is None or state.retired or state.stale or state.last_error is not None:
             return None
         return state.catalog
+
+    async def trusted_catalog_for_approval(
+        self,
+        server_id: str,
+        *,
+        expected_config: Config,
+        worker_target: ResolvedWorkerTarget | None = None,
+    ) -> MCPServerCatalog | None:
+        """Read a current catalog for this server and OAuth lease, without connecting or refreshing."""
+        if (
+            self._shutdown
+            or self._config is None
+            or (expected_server := expected_config.mcp_servers.get(server_id)) is None
+            or not expected_server.enabled
+            or (base_state := self._states.get(server_id)) is None
+            or base_state.retired
+            or base_state.config != expected_server
+            or base_state.last_error is not None
+        ):
+            return None
+        if expected_server.auth is None:
+            return _healthy_approval_catalog(base_state)
+
+        return await self._oauth_catalog_for_approval(base_state, worker_target)
+
+    async def _oauth_catalog_for_approval(
+        self,
+        base_state: MCPServerState,
+        worker_target: ResolvedWorkerTarget | None,
+    ) -> MCPServerCatalog | None:
+        server_id = base_state.server_id
+        try:
+            context = self._oauth_credential_context(base_state, worker_target=worker_target)
+            self._require_configured_oauth_target(server_id, context.worker_target)
+            key = self._scope_session_key(base_state, context.worker_target, provider_id=context.provider.id)
+        except (MCPConnectionError, OAuthProviderError, ValueError):
+            return None
+        scope_key = key.oauth_scope_key
+        state = self._scoped_states.get(key)
+        if (
+            scope_key in self._retired_scope_keys
+            or state is None
+            or state.oauth_lease_version is None
+            or _healthy_approval_catalog(state) is None
+        ):
+            return None
+
+        try:
+            if not await asyncio.to_thread(oauth_credentials_may_exist, context):
+                return None
+            snapshot = await load_oauth_credentials_snapshot(context)
+            credentials = snapshot.credentials or {}
+            token = credentials.get("token") or credentials.get("access_token")
+            if (
+                not isinstance(token, str)
+                or not token
+                or oauth_access_token_expires_soon(credentials)
+                or not await asyncio.to_thread(
+                    oauth_credentials_usable,
+                    context.provider,
+                    self.runtime_paths,
+                    credentials,
+                )
+            ):
+                return None
+        except OAuthProviderError:
+            return None
+        current_lease = _oauth_lease_version(token, snapshot.generation)
+        still_current = (
+            not self._shutdown
+            and self._states.get(server_id) is base_state
+            and not base_state.retired
+            and base_state.last_error is None
+            and scope_key not in self._retired_scope_keys
+            and self._scoped_states.get(key) is state
+            and state.oauth_lease_version == current_lease
+        )
+        return _healthy_approval_catalog(state) if still_current else None
 
     @asynccontextmanager
     async def retire_oauth_scope_session(
@@ -880,10 +1052,7 @@ class MCPServerManager:
                     state,
                     credential_context=credential_context,
                 )
-                lease_version = MCPOAuthLeaseVersion(
-                    token_hash=hashlib.sha256(access_token.encode("utf-8")).hexdigest(),
-                    credential_generation=credential_generation,
-                )
+                lease_version = _oauth_lease_version(access_token, credential_generation)
                 if state.oauth_lease_version != lease_version:
                     async with state.call_lock.write():
                         await self._disconnect_state(state)
@@ -925,36 +1094,25 @@ class MCPServerManager:
             if self._scoped_states.get(key) is state:
                 self._scoped_states.pop(key)
             self._retiring_states[id(state)] = state
-        drained = False
-        try:
-            async with state.call_lock.write():
-                try:
-                    await self._disconnect_state(state)
-                except asyncio.CancelledError:
-                    current_task = asyncio.current_task()
-                    if current_task is not None and current_task.cancelling():
-                        raise
-                    logger.warning(
-                        "MCP OAuth rejected-session disconnect failed",
-                        server_id=state.server_id,
-                        error_type="CancelledError",
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        "MCP OAuth rejected-session disconnect failed",
-                        server_id=state.server_id,
-                        error_type=type(exc).__name__,
-                    )
-                finally:
-                    state.catalog = None
-                    state.last_error = None
-                    state.stale = True
-                    state.oauth_lease_version = None
-            drained = True
-        finally:
-            if drained:
-                async with self._state_lifecycle_lock:
-                    self._retiring_states.pop(id(state), None)
+        async with state.call_lock.write():
+            try:
+                await self._disconnect_state(state)
+            except (asyncio.CancelledError, Exception) as exc:
+                current_task = asyncio.current_task()
+                if isinstance(exc, asyncio.CancelledError) and current_task is not None and current_task.cancelling():
+                    raise
+                logger.warning(
+                    "MCP OAuth rejected-session disconnect failed",
+                    server_id=state.server_id,
+                    error_type=type(exc).__name__,
+                )
+            finally:
+                state.catalog = None
+                state.last_error = None
+                state.stale = True
+                state.oauth_lease_version = None
+        async with self._state_lifecycle_lock:
+            self._retiring_states.pop(id(state), None)
 
     async def _call_tool_once_or_reconnect(
         self,
@@ -970,13 +1128,7 @@ class MCPServerManager:
     ) -> ToolValue:
         self._require_desired_oauth_lease(state, authorization_lease)
         self._require_active_state(state)
-        if authorization_lease is not None:
-            rejection = await self._oauth_transport_rejection(state, authorization_lease)
-            if rejection is not None:
-                await run_coroutine_until_complete(
-                    self._disconnect_rejected_oauth_scope_state(authorization_lease.session_key, state),
-                )
-                raise rejection
+        await self._raise_if_oauth_transport_rejected(state, authorization_lease)
         refresh_revision = state.refresh_revision
         ambiguous_dispatch_error: MCPConnectionError | MCPTimeoutError | None = None
         try:
@@ -1005,6 +1157,8 @@ class MCPServerManager:
                         ),
                     )
                     raise rejection from dispatch_error
+            if isinstance(dispatch_error, MCPTimeoutError) and _session_is_alive(state):
+                raise
             if state.last_error is not None or not state.config.auto_reconnect:
                 raise
             ambiguous_dispatch_error = dispatch_error
@@ -1143,6 +1297,8 @@ class MCPServerManager:
         refresh_stale: bool = True,
     ) -> None:
         """Discover or recover a session before request-time catalog use or dispatch."""
+        # Report a latched 401 before returning a live catalog or letting refresh clear it.
+        await self._raise_if_oauth_transport_rejected(state, authorization_lease)
         if _request_session_needs_refresh(state, refresh_stale=refresh_stale):
             await self._refresh_server_catalog(
                 state,
@@ -1213,12 +1369,7 @@ class MCPServerManager:
                     raise MCPConnectionError(state.server_id, msg) from owner_error  # noqa: TRY301 - normalize SDK errors at one boundary
             result = await call_task
         except SdkMCPError as exc:
-            # Invalid params is always the server's own answer; the SDK raises other codes for transport failures too.
-            if exc.code != mcp_types.INVALID_PARAMS:
-                self._raise_runtime_exception(state.server_id, exc)
-            msg = f"MCP error {exc.code}: {exc.message}"
-            schema = self._sent_input_schema(state, remote_tool_name)
-            raise MCPToolCallError(state.server_id, msg, input_schema=schema) from exc
+            self._raise_sdk_tool_error(state, remote_tool_name, timeout_seconds, exc)
         except Exception as exc:
             self._raise_runtime_exception(state.server_id, exc)
         try:
@@ -1226,6 +1377,26 @@ class MCPServerManager:
         except MCPToolCallError as exc:
             exc.input_schema = self._sent_input_schema(state, remote_tool_name)
             raise
+
+    def _raise_sdk_tool_error(
+        self,
+        state: MCPServerState,
+        remote_tool_name: str,
+        timeout_seconds: float,
+        exc: SdkMCPError,
+    ) -> NoReturn:
+        if exc.code == mcp_types.REQUEST_TIMEOUT:
+            msg = (
+                f"MCP tool call '{remote_tool_name}' timed out (limit {timeout_seconds:g}s); "
+                "remote call outcome is unknown"
+            )
+            raise MCPTimeoutError(state.server_id, msg) from exc
+        # Invalid params is always the server's own answer; the SDK raises other codes for transport failures too.
+        if exc.code != mcp_types.INVALID_PARAMS:
+            self._raise_runtime_exception(state.server_id, exc)
+        msg = f"MCP error {exc.code}: {exc.message}"
+        schema = self._sent_input_schema(state, remote_tool_name)
+        raise MCPToolCallError(state.server_id, msg, input_schema=schema) from exc
 
     @staticmethod
     def _sent_input_schema(state: MCPServerState, remote_tool_name: str) -> dict[str, Any] | None:
@@ -1441,7 +1612,7 @@ class MCPServerManager:
     ) -> MCPServerCatalog:
         self._require_active_state(state)
         loop = asyncio.get_running_loop()
-        ready: asyncio.Future[tuple[ClientSession, MCPServerCatalog]] = loop.create_future()
+        ready: asyncio.Future[_SessionStartupResult] = loop.create_future()
         close_request: asyncio.Future[float] = loop.create_future()
         handle = build_transport_handle(
             state.server_id,
@@ -1458,7 +1629,7 @@ class MCPServerManager:
             try:
                 read_stream, write_stream = await exit_stack.enter_async_context(handle.opener())
                 session = await exit_stack.enter_async_context(
-                    ClientSession(
+                    _AnnotationSafeClientSession(
                         read_stream,
                         write_stream,
                         read_timeout_seconds=state.config.call_timeout_seconds,
@@ -1468,7 +1639,7 @@ class MCPServerManager:
                 initialize_result = await session.initialize()
                 catalog = await self._discover_catalog(state.server_id, state.config, session, initialize_result)
                 if not ready.done():
-                    ready.set_result((session, catalog))
+                    ready.set_result((session, catalog, write_stream))
                 await asyncio.shield(close_request)
             except asyncio.CancelledError:
                 if not ready.done():
@@ -1493,7 +1664,7 @@ class MCPServerManager:
         state.session_owner_task, state.session_close_request = owner_task, close_request
 
         try:
-            session, catalog = await asyncio.wait_for(
+            session, catalog, write_stream = await asyncio.wait_for(
                 asyncio.shield(ready),
                 timeout=state.config.startup_timeout_seconds,
             )
@@ -1506,7 +1677,7 @@ class MCPServerManager:
                 raise MCPTimeoutError(state.server_id, msg) from exc
             self._raise_runtime_exception(state.server_id, exc)
 
-        state.session = session
+        state.session, state.session_write_stream = session, write_stream
         logger.info(
             "MCP server connected",
             server_id=state.server_id,
@@ -1519,7 +1690,7 @@ class MCPServerManager:
         self,
         state: MCPServerState,
         owner_task: asyncio.Task[None],
-        ready: asyncio.Future[tuple[ClientSession, MCPServerCatalog]],
+        ready: asyncio.Future[_SessionStartupResult],
         close_request: asyncio.Future[float],
     ) -> None:
         state.session_owner_task = state.session_close_request = None
@@ -1573,6 +1744,7 @@ class MCPServerManager:
                 msg = f"MCP server '{server_id}' exposes duplicate function name '{function_name}'"
                 raise MCPProtocolError(server_id, msg)
             function_names.add(function_name)
+            annotations = tool.annotations
             filtered_tools.append(
                 MCPDiscoveredTool(
                     remote_name=tool.name,
@@ -1580,20 +1752,17 @@ class MCPServerManager:
                     description=tool.description,
                     input_schema=tool.input_schema,
                     output_schema=tool.output_schema,
-                    title=(tool.annotations.title if tool.annotations is not None else tool.title),
+                    title=tool.title or (annotations.title if annotations is not None else None),
+                    read_only_hint=_bool_annotation(annotations.read_only_hint if annotations is not None else None),
+                    destructive_hint=_bool_annotation(
+                        annotations.destructive_hint if annotations is not None else None,
+                    ),
+                    idempotent_hint=_bool_annotation(annotations.idempotent_hint if annotations is not None else None),
+                    open_world_hint=_bool_annotation(annotations.open_world_hint if annotations is not None else None),
                 ),
             )
 
-        catalog_payload = [
-            {
-                "remote_name": tool.remote_name,
-                "function_name": tool.function_name,
-                "description": tool.description,
-                "input_schema": tool.input_schema,
-                "output_schema": tool.output_schema,
-            }
-            for tool in filtered_tools
-        ]
+        catalog_payload = [asdict(tool) for tool in filtered_tools]
         catalog_hash = hashlib.sha256(json.dumps(catalog_payload, sort_keys=True).encode("utf-8")).hexdigest()
         return MCPServerCatalog(
             server_id=server_id,
@@ -1682,64 +1851,41 @@ class MCPServerManager:
     async def _drain_retired_states(self, states: tuple[MCPServerState, ...]) -> None:
         """Close atomically detached config generations outside the lifecycle mutex."""
         for state in states:
-            try:
-                await self._cancel_refresh_task(state)
-            except (asyncio.CancelledError, Exception) as exc:
-                logger.warning(
-                    "MCP retired-state refresh cleanup failed",
-                    server_id=state.server_id,
-                    error_type=type(exc).__name__,
-                )
-            try:
-                async with state.lock:
-                    await self._disconnect_state_when_idle(state)
-            except (asyncio.CancelledError, Exception) as exc:
-                logger.warning(
-                    "MCP retired-state session cleanup failed",
-                    server_id=state.server_id,
-                    error_type=type(exc).__name__,
-                )
+            await _cleanup_error(self._cancel_refresh_task(state), "MCP retired-state refresh cleanup failed", state)
+            await _cleanup_error(
+                self._disconnect_retired_state(state),
+                "MCP retired-state session cleanup failed",
+                state,
+            )
             async with self._state_lifecycle_lock:
                 self._retiring_states.pop(id(state), None)
 
     async def _drain_retired_oauth_scope_states(self, states: tuple[MCPServerState, ...]) -> None:
         """Close credential-scoped states before reset, failing closed on teardown errors."""
-        first_error: BaseException | None = None
-        first_error_state: MCPServerState | None = None
+        first_failure: tuple[MCPServerState, BaseException] | None = None
         for state in states:
-            cleanup_failed = False
-            try:
-                await self._cancel_refresh_task(state)
-            except (asyncio.CancelledError, Exception) as exc:
-                cleanup_failed = True
-                first_error = first_error or exc
-                first_error_state = first_error_state or state
-                logger.warning(
-                    "MCP credential-scope refresh cleanup failed",
-                    server_id=state.server_id,
-                    error_type=type(exc).__name__,
-                )
-            try:
-                async with state.lock:
-                    await self._disconnect_state_when_idle(state)
-            except (asyncio.CancelledError, Exception) as exc:
-                cleanup_failed = True
-                first_error = first_error or exc
-                first_error_state = first_error_state or state
-                logger.warning(
-                    "MCP credential-scope session cleanup failed",
-                    server_id=state.server_id,
-                    error_type=type(exc).__name__,
-                )
-            if not cleanup_failed:
+            refresh_error = await _cleanup_error(
+                self._cancel_refresh_task(state),
+                "MCP credential-scope refresh cleanup failed",
+                state,
+            )
+            session_error = await _cleanup_error(
+                self._disconnect_retired_state(state),
+                "MCP credential-scope session cleanup failed",
+                state,
+            )
+            error = refresh_error or session_error
+            if error is None:
                 async with self._state_lifecycle_lock:
                     self._retiring_states.pop(id(state), None)
-        if first_error is not None:
+            elif first_failure is None:
+                first_failure = (state, error)
+        if first_failure is not None:
+            failed_state, first_error = first_failure
             if isinstance(first_error, asyncio.CancelledError | MCPError):
                 raise first_error
-            assert first_error_state is not None
-            msg = f"MCP credential-scope session cleanup failed for server '{first_error_state.server_id}'"
-            raise MCPConnectionError(first_error_state.server_id, msg) from first_error
+            msg = f"MCP credential-scope session cleanup failed for server '{failed_state.server_id}'"
+            raise MCPConnectionError(failed_state.server_id, msg) from first_error
 
     @staticmethod
     async def _cancel_refresh_task(state: MCPServerState) -> None:
@@ -1750,6 +1896,10 @@ class MCPServerManager:
         await asyncio.gather(task, return_exceptions=True)
         if state.refresh_task is task:
             state.refresh_task = None
+
+    async def _disconnect_retired_state(self, state: MCPServerState) -> None:
+        async with state.lock:
+            await self._disconnect_state_when_idle(state)
 
     async def _disconnect_state_when_idle(self, state: MCPServerState) -> None:
         async with state.call_lock.write():
@@ -1762,7 +1912,7 @@ class MCPServerManager:
         state.session_close_request = None
         if state.connected:
             logger.info("MCP server disconnected", server_id=state.server_id, transport=state.config.transport)
-        state.session = None
+        state.session, state.session_write_stream = None, None
         state.connected = False
         state.oauth_session_lease_version = None
         state.oauth_transport_authorization_rejected = None
@@ -1930,10 +2080,7 @@ class MCPServerManager:
         access_token = credentials.get("token") or credentials.get("access_token")
         if not isinstance(access_token, str):
             raise _MCPAuthorizationChangedError
-        authoritative_version = MCPOAuthLeaseVersion(
-            token_hash=hashlib.sha256(access_token.encode("utf-8")).hexdigest(),
-            credential_generation=snapshot.generation,
-        )
+        authoritative_version = _oauth_lease_version(access_token, snapshot.generation)
         if authoritative_version != authorization_lease.version:
             raise _MCPAuthorizationChangedError
 
@@ -1967,6 +2114,20 @@ class MCPServerManager:
             authorization_lease.credential_context,
             reason=OAUTH_ACCESS_REJECTED_REASON,
         )
+
+    async def _raise_if_oauth_transport_rejected(
+        self,
+        state: MCPServerState,
+        authorization_lease: _MCPAuthorizationLease | None,
+    ) -> None:
+        if authorization_lease is None:
+            return
+        rejection = await self._oauth_transport_rejection(state, authorization_lease)
+        if rejection is not None:
+            await run_coroutine_until_complete(
+                self._disconnect_rejected_oauth_scope_state(authorization_lease.session_key, state),
+            )
+            raise rejection
 
     async def _post_dispatch_oauth_rejection(
         self,
@@ -2002,6 +2163,8 @@ class MCPServerManager:
         if isinstance(exc, MCPError):
             raise exc
         message = self._runtime_exception_message(exc)
-        if isinstance(exc, TimeoutError | asyncio.TimeoutError):
+        if isinstance(exc, TimeoutError | asyncio.TimeoutError) or (
+            isinstance(exc, SdkMCPError) and exc.code == mcp_types.REQUEST_TIMEOUT
+        ):
             raise MCPTimeoutError(server_id, f"MCP operation timed out: {message}") from exc
         raise MCPConnectionError(server_id, f"MCP operation failed: {message}") from exc

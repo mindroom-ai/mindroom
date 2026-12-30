@@ -108,7 +108,7 @@ def _coord(
     paths = test_runtime_paths(storage)
     journal_fn = lambda: tool_job_journal(paths.storage_root)  # noqa: E731
     coord = ToolJobRuntimeCoordinator(paths, cfg, bots, MagicMock(), journal_fn)
-    coord._runtime = rt
+    coord._runtime, coord._recovered = rt, True
     return coord
 
 
@@ -317,7 +317,7 @@ async def test_revocation_cancels_removed_agent_job_when_matrix_state_is_unreada
         stable_config_snapshots=True,
     )
     rt = await tool_job_runtime(tmp_path, grant=coord._grant)
-    coord._runtime = rt
+    coord._runtime, coord._recovered = rt, True
 
     async def blocked() -> BackgroundOutcome:
         await asyncio.Event().wait()
@@ -1026,3 +1026,56 @@ async def test_randomized_reconcile_equivalence_against_full_scan_oracle(
         for ev, _ in harness.gates.values():
             ev.set()
         await harness.rt.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("active", [False, True])
+async def test_room_workflow_progress_cursor_survives_recovery(tmp_path: Path, *, active: bool) -> None:
+    """A room workflow's last published cursor remains valid when it ends or recovers into continuing work."""
+    owner = job_owner()
+    gate = asyncio.Event()
+
+    async def operation() -> BackgroundOutcome:
+        await gate.wait()
+        return BackgroundOutcome("completed", "workflow report")
+
+    def continues(job: BackgroundJob) -> bool:
+        return job.kind == "workflow"
+
+    adapter = {"workflow": "workflow-run"}
+    rt = await tool_job_runtime(tmp_path, continues=continues)
+    try:
+        await _launch(rt, "workflow-job", owner, operation, kind="workflow", adapter=adapter)
+        await rt.publish_progress_revision("workflow-job", 8)
+        if not active:
+            gate.set()
+            await wait_for_status(rt, "workflow-job", "completed")
+    finally:
+        await rt.shutdown()
+
+    rt = await tool_job_runtime(tmp_path, continues=continues)
+    try:
+        await rt.recover()
+        [listed] = await rt.list_jobs(owner=owner, depth=0)
+        assert listed.progress_revision == 8
+        if active:
+            assert listed.status == "running"
+            polled = await rt.wait("workflow-job", owner=owner, depth=0, after_revision=8, timeout=0)
+            assert polled.wake_reason == "timeout"
+            await rt.continue_stopped(
+                "workflow-job",
+                JobSpec(tool_name="t", kind="workflow", adapter=adapter, operation=operation),
+            )
+            await rt.publish_progress_revision("workflow-job", 9)
+            changed = await rt.wait("workflow-job", owner=owner, depth=0, after_revision=8)
+            assert changed.wake_reason == "progress"
+            assert changed.job.progress_revision == 9
+            gate.set()
+            await wait_for_status(rt, "workflow-job", "completed")
+        # A terminal job is always readable, even with an older process's unknown or larger cursor.
+        ended = await rt.wait("workflow-job", owner=owner, depth=0, after_revision=100)
+        assert ended.claim is not None
+        assert ended.job.result == "workflow report"
+        await rt.release_wait("workflow-job", ended.claim)
+    finally:
+        await rt.shutdown()

@@ -12,24 +12,29 @@ from urllib.parse import parse_qs, urlsplit
 
 import nio
 import pytest
+from aiohttp import web
 
 from mindroom.config.matrix import MindRoomUserConfig
-from mindroom.constants import FORK_CONTENT_KEY, ROOM_THREAD_MODE_EVENT_TYPE
+from mindroom.constants import FORK_CONTENT_KEY
 from mindroom.custom_tools.matrix_api import MatrixApiTools, _MatrixSearchResponse
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.custom_tools.matrix_room import MatrixRoomTools
-from mindroom.custom_tools.room_read_history import read_room_history_window
+from mindroom.custom_tools.room_read_history import read_history_scoped_state_content, read_room_history_window
 from mindroom.custom_tools.thread_summary import ThreadSummaryTools
 from mindroom.custom_tools.thread_tags import ThreadTagsTools
 from mindroom.matrix.client_session import _RoomStateResponse
-from mindroom.matrix.history_visibility import RoomHistoryState, read_event_timestamp
+from mindroom.matrix.history_visibility import RoomHistoryState, read_event_timestamp, read_room_history
 from mindroom.matrix.room_thread_pages import MAX_FILTERED_THREADS_PAGES
+from mindroom.matrix.server_features import STRICT_FILTERED_STATE_FEATURE
+from mindroom.matrix_content_keys import ROOM_THREAD_MODE_EVENT_TYPE
+from mindroom.matrix_filtered_state import AUTHORIZATION_STATE_TYPES
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.runtime_fixture_helpers import make_relation_lookup
 from tests.support.delivery import serve_conversation_reader
 from tests.support.turn_mocks import make_visible_message
 from tests.test_matrix_api_tool import _make_context, _raw_event
+from tests.test_matrix_room_state_read import authorization_state_client
 from tests.test_matrix_room_tool import _make_bundled_replacement, _summary_notice
 from tests.test_room_history_thread_reads import _encrypted
 from tests.test_thread_tags import _thread_tag_state_event
@@ -41,6 +46,11 @@ pytestmark = pytest.mark.asyncio
 
 _USER = "@user:localhost"
 _BRIDGE = "@bridge:localhost"
+_CREATE = {
+    **_raw_event(event_id="$create", event_type="m.room.create", origin_server_ts=0),
+    "state_key": "",
+    "content": {},
+}
 
 
 def _member(user: str, ts: object, *, membership: str = "join", replaces: str | None = None) -> dict[str, Any]:
@@ -115,6 +125,123 @@ async def test_history_window_accepts_v12_upgrade_and_historical_member() -> Non
     assert await window.allows_timestamp(40)
 
 
+@pytest.mark.usefixtures("real_strict_filtered_state_discovery")
+@pytest.mark.parametrize("strict", [False, True])
+async def test_full_and_strict_history_preserve_policy_upgrade_and_membership_walk(*, strict: bool) -> None:
+    """Both history readers retain the invite, original join, and room-upgrade metadata from the real client."""
+    ctx = _make_context()
+    invite = _member(_USER, 20, membership="invite")
+    join = _member(_USER, 30, replaces=invite["event_id"])
+    snapshots = [
+        {**_CREATE, "content": {"predecessor": {"room_id": "!old:localhost", "event_id": "$upgrade"}}},
+        {**_CREATE, "type": "m.room.tombstone", "content": {"replacement_room": "!next:localhost"}},
+        {**_CREATE, "type": "m.room.name", "content": {"name": "Room"}},
+        _visibility("invited", 25),
+        _member(_USER, 50, replaces=join["event_id"]),
+    ]
+    requests: list[str] = []
+
+    async def versions(_request: web.Request) -> web.Response:
+        requests.append("versions")
+        return web.json_response({"unstable_features": {STRICT_FILTERED_STATE_FEATURE: strict}})
+
+    async def state(request: web.Request) -> web.Response:
+        requests.append("state")
+        if not strict:
+            assert not request.query
+            return web.json_response(snapshots)
+        types = json.loads(request.query["io.mindroom.types"])
+        assert {"m.room.create", "m.room.tombstone", "m.room.history_visibility", "m.room.member"} <= set(types)
+        return web.json_response([event for event in snapshots if event["type"] in types])
+
+    async def member_event(request: web.Request) -> web.Response:
+        event_id = request.match_info["event_id"]
+        requests.append(event_id)
+        event = {member["event_id"]: member for member in (join, invite)}[event_id]
+        return web.json_response({**event, "room_id": ctx.room_id})
+
+    async with authorization_state_client(versions, state, event=member_event) as client:
+        ctx = replace(ctx, client=client, requester_id=_USER)
+        supplied_response = nio.RoomGetStateResponse([_CREATE], ctx.room_id)
+        for supplied_window in (
+            await read_room_history_window(ctx, ctx.room_id, state_events=[_CREATE]),
+            await read_room_history_window(ctx, ctx.room_id, state_response=supplied_response),
+        ):
+            assert supplied_window.is_unrestricted
+            assert await supplied_window.allows_timestamp(0)
+        assert requests == []
+
+        history = await read_room_history(client, ctx.room_id, _USER)
+        assert history is not None
+        assert (history.visibility, history.since(), history.since("joined")) == ("invited", 20, 30)
+        window = await read_room_history_window(ctx, ctx.room_id)
+        assert window.policy_loaded
+        assert window.has_predecessor
+        assert not window.is_unrestricted
+        # At the policy event's timestamp the earlier joined-only boundary still applies.
+        assert not history.allows_timestamp(25)
+        assert history.allows_timestamp(26)
+        assert not await window.allows_timestamp(25)
+        assert await window.allows_timestamp(26)
+
+    assert requests == [
+        "versions",
+        "state",
+        join["event_id"],
+        invite["event_id"],
+        "state",
+        join["event_id"],
+        invite["event_id"],
+    ]
+
+
+@pytest.mark.usefixtures("real_strict_filtered_state_discovery")
+@pytest.mark.parametrize("state_events", [[], [_visibility("shared")], [{**_CREATE, "state_key": "other"}]])
+async def test_strict_history_window_denies_a_snapshot_without_room_creation(
+    state_events: list[dict[str, object]],
+) -> None:
+    """HTTP 200 with no room creation event must not be interpreted as unrestricted shared history."""
+    ctx = _make_context()
+
+    async def versions(_request: web.Request) -> web.Response:
+        return web.json_response({"unstable_features": {STRICT_FILTERED_STATE_FEATURE: True}})
+
+    async def state(request: web.Request) -> web.Response:
+        assert "io.mindroom.types" in request.query
+        return web.json_response(state_events)
+
+    async with authorization_state_client(versions, state) as client:
+        window = await read_room_history_window(replace(ctx, client=client), ctx.room_id)
+        assert not window.policy_loaded
+        assert not await window.allows_timestamp(100)
+
+
+@pytest.mark.usefixtures("real_strict_filtered_state_discovery")
+@pytest.mark.parametrize("invalid_predecessor", [False, True])
+async def test_history_scoped_state_checks_upgrade_metadata_in_strict_snapshot(*, invalid_predecessor: bool) -> None:
+    """A combined state read still denies thread content when its history snapshot is invalid."""
+    ctx = _make_context()
+    create = {**_CREATE, "content": {"predecessor": []}} if invalid_predecessor else _CREATE
+    tag = {**_raw_event(event_id="$tag", origin_server_ts=1), **_thread_tag_state_event("$root", "resolved")}
+
+    async def versions(_request: web.Request) -> web.Response:
+        return web.json_response({"unstable_features": {STRICT_FILTERED_STATE_FEATURE: True}})
+
+    async def state(request: web.Request) -> web.Response:
+        assert json.loads(request.query["io.mindroom.types"]) == [*AUTHORIZATION_STATE_TYPES, THREAD_TAGS_EVENT_TYPE]
+        return web.json_response([create, tag])
+
+    async with authorization_state_client(versions, state) as client:
+        content = await read_history_scoped_state_content(
+            replace(ctx, client=client),
+            ctx.room_id,
+            THREAD_TAGS_EVENT_TYPE,
+            tag["state_key"],
+        )
+
+    assert content == (None if invalid_predecessor else tag["content"])
+
+
 @pytest.mark.parametrize(("visibility", "visible"), [("invited", ["$invited", "$joined"]), ("joined", ["$joined"])])
 async def test_thread_search_and_point_actions_respect_membership(visibility: str, visible: list[str]) -> None:
     """A joined user only sees history from their join or invite, including search context."""
@@ -173,7 +300,7 @@ async def test_thread_search_and_point_actions_respect_membership(visibility: st
         assert json.loads(await api.matrix_api_write("redact", event_id="$before"))["status"] == "error"
 
     assert [msg["event_id"] for msg in thread["messages"]] == visible
-    assert [option["event_id"] for option in thread["edit_options"]] == visible[::-1]
+    assert all(msg["can_edit"] for msg in thread["messages"])
     assert [hit["event_id"] for hit in search["results"]] == visible
     assert search["count"] == len(visible)
     context = search["results"][-1]["context"]
@@ -309,13 +436,6 @@ async def test_thread_listing_tags_and_summaries_hide_old_history() -> None:
     assert rejected["message"] == "Thread history is not fully visible to the requester."
     client.room_put_state.assert_not_awaited()
     client.room_send.assert_not_awaited()
-
-
-_CREATE = {
-    **_raw_event(event_id="$create", event_type="m.room.create", origin_server_ts=0),
-    "state_key": "",
-    "content": {},
-}
 
 
 @pytest.mark.parametrize("visibility", ["joined", "shared"])
@@ -494,7 +614,7 @@ async def test_tags_written_after_join_do_not_disclose_hidden_roots() -> None:
 
 @pytest.mark.parametrize("kind", ["edit", "reaction", "reply"])
 async def test_send_event_enforces_all_raw_relation_targets(kind: str) -> None:
-    """Dry runs and sends both reject old targets; unrestricted rooms skip history lookups."""
+    """Dry runs and sends both reject old targets; unrestricted rooms skip visibility lookups."""
     ctx = _make_context(relations=make_relation_lookup(threads={"$old": None, "$new": None}))
     ctx.client.room_send.return_value = nio.RoomSendResponse("$sent", ctx.room_id)
     ctx.client.room_get_event.side_effect = lambda _, target: nio.RoomGetEventResponse.from_dict(
@@ -532,7 +652,8 @@ async def test_send_event_enforces_all_raw_relation_targets(kind: str) -> None:
         ctx.client.room_get_state.return_value = nio.RoomGetStateResponse([_CREATE], ctx.room_id)
         shared = await tool.matrix_api_write("send_event", event_type=event_type, content=content("$old"))
         assert json.loads(shared)["status"] == "ok"
-        ctx.client.room_get_event.assert_not_awaited()
+        # An edit still reads its target, since that could be an approval card.
+        assert ctx.client.room_get_event.await_count == (1 if kind == "edit" else 0)
 
 
 async def test_unattended_ignores_the_internal_mindroom_user() -> None:

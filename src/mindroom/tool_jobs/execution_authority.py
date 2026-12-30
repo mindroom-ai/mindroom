@@ -30,6 +30,7 @@ __all__ = [
     "check_current_execution_authority",
     "current_job_call",
     "enclosing_grant",
+    "without_tool_call_authority",
 ]
 
 
@@ -79,7 +80,7 @@ _CALL: ContextVar[_BoundCall | None] = ContextVar("tool_job_call", default=None)
 
 
 @contextmanager
-def _bound_call(current: _BoundCall) -> Iterator[None]:
+def _bound_call(current: _BoundCall | None) -> Iterator[None]:
     token = _CALL.set(current)
     try:
         yield
@@ -109,22 +110,35 @@ def enclosing_grant() -> Iterator[None]:
         yield
 
 
+@contextmanager
+def without_tool_call_authority() -> Iterator[None]:
+    """Do not carry an outer call's grant or consumption identity into a workflow node's scope."""
+    with _bound_call(None):
+        yield
+
+
 def current_job_call() -> JobCall | None:
     """Return the exact call whose result a management tool consumes."""
     current = _CALL.get()
     return current.call if current is not None else None
 
 
-def check_current_execution_authority(*, arguments: Mapping[str, Any] | None = None) -> None:
-    """Revalidate after each cooperative checkpoint, including nested calls."""
+def check_current_execution_authority(
+    *,
+    arguments: Mapping[str, Any] | None = None,
+    require_live: bool = False,
+) -> None:
+    """Revalidate after each checkpoint, requiring an exact live grant for opt-in scratch calls."""
     current = _CALL.get()
-    if current is None:
-        return
-    context = get_tool_runtime_context() or get_detached_requester_context()
-    if context is not None and (authorize := get_execution_authorizer(context.runtime_paths)) is not None:
-        # Only the entering call is checked with its accepted arguments; an enclosing grant keeps its own call's.
-        accepted = arguments if arguments is not None and current.entering else current.call.arguments
-        authorize(current.owner, current.call.tool, accepted)
-    elif current.call.tool.sandboxed:
+    if current is not None and (current.entering or not require_live):
+        context = get_tool_runtime_context() or get_detached_requester_context()
+        if context is not None and (authorize := get_execution_authorizer(context.runtime_paths)) is not None:
+            accepted = arguments if arguments is not None and current.entering else current.call.arguments
+            authorize(current.owner, current.call.tool, accepted)
+            return
+    if require_live:
+        msg = "Auxiliary scratch requires a live tool grant."
+        raise PermissionError(msg)
+    if current is not None and current.call.tool.sandboxed:
         msg = "The sandbox tool grant cannot be revalidated without a live authorizer"
         raise PermissionError(msg)

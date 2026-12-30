@@ -172,7 +172,7 @@ async def _triage(
     sections: Sequence[tuple[str, str]],
 ) -> _TriageDecision | None:
     try:
-        model = provider_registry.build_model_provider(
+        model = await provider_registry.abuild_model_provider(
             config,
             runtime_paths,
             model_name,
@@ -297,7 +297,7 @@ async def review_conversation(
         sections.insert(1, ("Unverified Stage 1 hypothesis", proposed))
 
     model_name = editor_model_name(config, runtime_paths, agent_name, identity)
-    model = provider_registry.build_model_provider(
+    model = await provider_registry.abuild_model_provider(
         config,
         runtime_paths,
         model_name,

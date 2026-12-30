@@ -18,6 +18,7 @@ __all__ = [
     "SETTLED_STATE",
     "SQLITE_DIALECT",
     "TOOL_JOB_METADATA_COLUMNS",
+    "UNRESOLVED_EDITS_TABLE",
     "SchemaDialect",
     "create_statement",
     "render",
@@ -38,6 +39,20 @@ TOOL_JOB_METADATA_COLUMNS: tuple[tuple[str, str], ...] = (
     ("delegation_id", "TEXT"),
     ("session_id", "TEXT"),
 )
+
+UNRESOLVED_EDITS_TABLE = """
+    CREATE TABLE IF NOT EXISTS unresolved_edits (
+        principal_id TEXT NOT NULL,
+        room_id TEXT NOT NULL,
+        target_event_id TEXT NOT NULL,
+        sender TEXT NOT NULL,
+        edit_event_id {ordered_text} NOT NULL,
+        edit_ts BIGINT NOT NULL,
+        content_json TEXT NOT NULL,
+        event_type TEXT NOT NULL DEFAULT 'm.room.message',
+        PRIMARY KEY (principal_id, room_id, target_event_id, sender, event_type)
+    )
+"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,10 +120,7 @@ OUTBOX_TABLE = f"""
         attempted INTEGER NOT NULL DEFAULT 0,
         retired INTEGER NOT NULL DEFAULT 0,
         permanent_failure_reason TEXT,
-        -- The device whose transaction ID the homeserver may already hold. A
-        -- transaction ID deduplicates within one device, so a row attempted by
-        -- a device this process is no longer logged in as carries an ID that
-        -- would be accepted as new -- and post the answer twice.
+        -- Unused; dropping it needs a migration.
         sending_device_id TEXT,
         acknowledged_event_id TEXT,
         created_at_ns BIGINT NOT NULL,
@@ -287,6 +299,72 @@ APPROVAL_TABLES = (
 
 _TABLES = (
     """
+    CREATE TABLE IF NOT EXISTS api_runs (
+        id TEXT PRIMARY KEY NOT NULL,
+        caller TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL,
+        requester_id TEXT,
+        agent TEXT NOT NULL,
+        input TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'running',
+        cancel_requested BOOLEAN NOT NULL DEFAULT FALSE,
+        owner TEXT NOT NULL,
+        restarts INTEGER NOT NULL DEFAULT 0,
+        idle_restarts INTEGER NOT NULL DEFAULT 0,
+        last_event BIGINT NOT NULL DEFAULT 0,
+        output TEXT,
+        error TEXT,
+        cost_usd DOUBLE PRECISION,
+        created_at TEXT NOT NULL,
+        ended_at {ordered_text},
+        UNIQUE (caller, idempotency_key)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS api_run_events (
+        run_id TEXT NOT NULL REFERENCES api_runs(id) ON DELETE CASCADE,
+        number BIGINT NOT NULL,
+        kind TEXT NOT NULL,
+        data TEXT NOT NULL,
+        PRIMARY KEY (run_id, number)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS conversation_goals (
+        room_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        goal_id TEXT NOT NULL UNIQUE,
+        owner_entity TEXT NOT NULL,
+        owner_entity_kind TEXT NOT NULL CHECK (owner_entity_kind IN ('agent', 'team')),
+        requester_id TEXT NOT NULL,
+        objective TEXT NOT NULL CHECK (length(objective) BETWEEN 1 AND 4000),
+        origin_invocation TEXT NOT NULL,
+        bound_reply_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('active', 'waiting', 'paused', 'completed')),
+        revision INTEGER NOT NULL DEFAULT 1,
+        outcome TEXT CHECK (outcome IN ('achieved', 'partial', 'blocked')),
+        reason TEXT,
+        auto_wake_count INTEGER NOT NULL DEFAULT 0,
+        consecutive_empty_replies INTEGER NOT NULL DEFAULT 0,
+        last_wake_at TEXT,
+        completed_at TEXT,
+        requester_wait_after_receipt BIGINT,
+        requester_wait_reply_sequence BIGINT,
+        CHECK ((status='completed') = (outcome IS NOT NULL)),
+        PRIMARY KEY (room_id, thread_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS conversation_goal_sources (
+        goal_id TEXT NOT NULL REFERENCES conversation_goals(goal_id) ON DELETE CASCADE ON UPDATE CASCADE,
+        event_id TEXT NOT NULL,
+        PRIMARY KEY (goal_id, event_id)
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS approval_grant_locks (
         principal_id TEXT PRIMARY KEY
     )
@@ -352,26 +430,17 @@ _TABLES = (
         content_json TEXT,
         refresh_token BIGINT,
         membership_epoch BIGINT NOT NULL,
+        event_type TEXT NOT NULL DEFAULT 'm.room.message',
         PRIMARY KEY (principal_id, room_id, logical_event_id)
     )
     """,
-    """
-    CREATE TABLE IF NOT EXISTS unresolved_edits (
-        principal_id TEXT NOT NULL,
-        room_id TEXT NOT NULL,
-        target_event_id TEXT NOT NULL,
-        sender TEXT NOT NULL,
-        edit_event_id {ordered_text} NOT NULL,
-        edit_ts BIGINT NOT NULL,
-        content_json TEXT NOT NULL,
-        PRIMARY KEY (principal_id, room_id, target_event_id, sender)
-    )
-    """,
+    UNRESOLVED_EDITS_TABLE,
     """
     CREATE TABLE IF NOT EXISTS room_membership (
         principal_id TEXT NOT NULL,
         room_id TEXT NOT NULL,
         membership_epoch BIGINT NOT NULL,
+        history_generation BIGINT NOT NULL DEFAULT 0,
         -- Application work may run only within an active membership tenure.
         departure_fenced INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (principal_id, room_id)
@@ -446,6 +515,9 @@ _TABLES = (
         -- next read instead of being trusted for the rest of the membership.
         -- The two facts above belong to that walk and reset with it.
         walk_version BIGINT NOT NULL DEFAULT 0,
+        -- The room gap visible when a thread walk started. A pre-gap walk
+        -- cannot vouch for replies that sync may have skipped since then.
+        recovery_revision BIGINT,
         PRIMARY KEY (principal_id, room_id, thread_id)
     )
     """,
@@ -746,6 +818,8 @@ _TABLES = (
 
 
 _INDEXES = (
+    "CREATE INDEX IF NOT EXISTS api_runs_by_end ON api_runs (ended_at)",
+    "CREATE INDEX IF NOT EXISTS reply_messages_by_id ON reply_messages (reply_id)",
     """
     CREATE INDEX IF NOT EXISTS approval_card_scopes_scope ON approval_card_scopes (principal_id, scope_key)
     """,
@@ -780,6 +854,10 @@ _INDEXES = (
     CREATE INDEX IF NOT EXISTS journal_events_pending_thread
     ON journal_events (principal_id, room_id, thread_id, origin_server_ts)
     WHERE state = 'pending'
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_journal_room_event_receipt
+    ON journal_events (room_id, event_id, receipt_order)
     """,
     """
     CREATE INDEX IF NOT EXISTS visible_messages_page
@@ -906,6 +984,7 @@ _INDEXES = (
     ON matrix_delivery_outbox (principal_id, reply_id, reply_sequence)
     WHERE reply_id IS NOT NULL
     """,
+    "CREATE INDEX IF NOT EXISTS event_redactions_room_event ON event_redactions (room_id, event_id)",
     """
     CREATE INDEX IF NOT EXISTS turns_response ON turns (agent_name, response_event_id)
     """,

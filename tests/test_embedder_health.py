@@ -10,6 +10,7 @@ from unittest.mock import MagicMock
 import httpx
 import pytest
 from openai import APIConnectionError, APIStatusError, AuthenticationError, PermissionDeniedError
+from openai.types import Embedding
 
 import mindroom.knowledge.refresh_runner as refresh_runner_module
 from mindroom.background_tasks import wait_for_background_tasks
@@ -229,6 +230,15 @@ def test_mem0_backend_uses_embedder() -> None:
     assert embedder_in_use(_config(memory={"backend": "mem0"}))
 
 
+def test_plugin_backend_only_embeds_for_independent_consumers(tmp_path: Path) -> None:
+    """File search preferences do not turn a plugin into a core embedder consumer."""
+    memory = {"backend": "plugin:notes", "search": {"mode": "semantic"}}
+    assert not embedder_in_use(_config(memory=memory))
+    assert embedder_in_use(
+        _config(memory=memory, knowledge_bases={"docs": {"mode": "semantic", "path": str(tmp_path)}}),
+    )
+
+
 def test_file_backend_keyword_mode_does_not_use_embedder() -> None:
     """Keyword-only file memory never embeds."""
     assert not embedder_in_use(_config(memory={"backend": "file"}))
@@ -363,7 +373,7 @@ def test_probe_bounds_openai_client_timeout(tmp_path: Path, monkeypatch: pytest.
     """Probes cap the SDK client so a stalled endpoint fails in seconds, not minutes."""
     client = MagicMock()
     client.embeddings.create.return_value = SimpleNamespace(
-        data=[SimpleNamespace(embedding=[0.1, 0.2])],
+        data=[Embedding(index=0, embedding=[0.1, 0.2], object="embedding")],
         usage=None,
     )
     embedder = OpenAIEmbedder(

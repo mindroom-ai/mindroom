@@ -15,10 +15,8 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.constants import (
     ATTACHMENT_IDS_KEY,
+    MID_TURN_MODE_KEY,
     ORIGINAL_SENDER_KEY,
-    ROUTE_EVENT_TYPE,
-    ROUTE_PROMPT_STRUCTURED_KEY,
-    ROUTE_VOICE_TRANSCRIPTS_KEY,
     ROUTER_AGENT_NAME,
     SKIP_MENTIONS_KEY,
     SOURCE_KIND_KEY,
@@ -31,6 +29,7 @@ from mindroom.history.types import HistoryScope
 from mindroom.llm.media import Audio
 from mindroom.matrix.identity import MatrixID
 from mindroom.matrix.thread_history_result import thread_history_result
+from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE, ROUTE_PROMPT_STRUCTURED_KEY, ROUTE_VOICE_TRANSCRIPTS_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.routing_judgment import ResponderSelection
 from mindroom.turn_policy import DispatchPlan
@@ -967,6 +966,7 @@ async def test_router_routes_transcribed_audio_when_multiple_agents_are_present(
         # The steward's prompt: what it transcribed, in place of the audio file's name.
         "body": f"{VOICE_PREFIX}summarize this audio",
         ROUTE_PROMPT_STRUCTURED_KEY: False,
+        MID_TURN_MODE_KEY: "steer",
         ORIGINAL_SENDER_KEY: "@alice:example.com",
         SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
         ATTACHMENT_IDS_KEY: [_attachment_id_for_event("$voice_event")],

@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections import Counter
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Literal
 from unittest.mock import AsyncMock, MagicMock
@@ -18,13 +20,16 @@ from mindroom.approval.receipt import _build_approval_receipt
 from mindroom.approval.response import plan_approval_calls, publish_generation, timed_grant_operation
 from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
 from mindroom.approval.transport import ApprovalMatrixTransport, _approval_delivery_content
-from mindroom.config.approval import ToolApprovalConfig
+from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
+from mindroom.config.authored_overrides import AUTHORED_OVERRIDE_INHERIT
+from mindroom.config.legacy_fields import retired_consolidated_approval_error
 from mindroom.config.main import Config
 from mindroom.config.runtime import (
     validate_config_with_runtime,
     validate_config_with_runtime_tools,
     validate_tool_registry,
 )
+from mindroom.credentials.manager import get_runtime_credentials_manager, get_runtime_shared_credentials_manager
 from mindroom.event_journal import approval_calls, approval_grants
 from mindroom.event_journal.approval_calls import ApprovalCall, BackgroundApprovalDecision, CallKey
 from mindroom.event_journal.approval_cards import ApprovalCardView, ApprovalDecisionMetadata
@@ -34,13 +39,19 @@ from mindroom.event_journal.models import EventClass, EventKind, InboundEvent, M
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.llm.runs import ToolExecution
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
-from mindroom.matrix.large_messages import content_fits_normal_event
+from mindroom.matrix.large_messages import _MATRIX_EVENT_HARD_LIMIT, _calculate_delivery_event_size, fits_one_event
 from mindroom.mcp.config import MCPServerConfig
 from mindroom.message_target import MessageTarget
 from mindroom.reply_lifecycle import ApprovalFailureKind
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.response_sources import ResponseSources
-from mindroom.tool_approval_grants import AUTO_APPROVE_OPTIONS, ApprovalOperation, grant_operation
+from mindroom.tool_approval_grants import (
+    AUTO_APPROVE_OPTIONS,
+    ApprovalOperation,
+    approval_binding,
+    grant_operation,
+    is_current_grant_operation,
+)
 from mindroom.tool_system.registry import builtin_tool_registry
 from tests.approval_card_helpers import (
     card_content,
@@ -64,6 +75,36 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.approval.manager import ApprovalActionResult
+    from mindroom.constants import RuntimePaths
+
+
+_BROWSER_GRANT_REQUESTER = "@alice:example.org"
+
+
+@pytest.mark.parametrize("sandbox", [False, True])
+def test_worker_commands_never_have_a_timed_grant_scope(sandbox: bool) -> None:
+    """The exact command's approval cannot preapprove later images or workspace access."""
+    config = Config()
+    name = "run_worker_command"
+    args = {"worker": "box", "args": "true", "sandbox": sandbox}
+    for toolkit in (None, "shell", "openclaw_compat"):
+        assert grant_operation(config, name, args, toolkit_name=toolkit) is None
+    binding = approval_binding(config)
+    assert not is_current_grant_operation(name, ApprovalOperation(binding, name).key)
+    assert not is_current_grant_operation(name, f'{binding}:["run_worker_command","demo_plugin","list"]')
+
+
+def test_worker_command_homonym_grant_binds_its_toolkit() -> None:
+    """A timed approval for a non-shell command cannot transfer to another toolkit of the same name."""
+    config = Config()
+    name = "run_worker_command"
+    first = grant_operation(config, name, {}, toolkit_name="first_plugin")
+    second = grant_operation(config, name, {}, toolkit_name="second_plugin")
+    assert first is not None
+    assert second is not None
+    assert is_current_grant_operation(name, first.key)
+    assert is_current_grant_operation(name, second.key)
+    assert first.key != second.key
 
 
 @pytest.mark.asyncio
@@ -111,6 +152,9 @@ async def test_terminal_wire_edits_preserve_thread_scope_for_grant_and_revocatio
             assert content["m.new_content"]["auto_approval"]["grant_id"] == grant.grant_id
         assert edits[0]["m.new_content"]["auto_approval"]["revoked_at"] is None
         assert edits[1]["m.new_content"]["auto_approval"]["revoked_at"] is not None
+        revoked_card = edits[1]["m.new_content"]
+        assert revoked_card["io.mindroom.tool_approval"] is True
+        assert revoked_card["body"] == revoked_card["formatted_body"] == "✅ Approved: shell · Auto-approval stopped"
     finally:
         await manager.shutdown()
 
@@ -150,24 +194,38 @@ async def test_origin_expiring_during_decision_does_not_advertise_a_nonexistent_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("approval_type", ["mindroom_policy", "tool_authored"])
+@pytest.mark.parametrize(
+    ("approval_type", "browser_default"),
+    [("mindroom_policy", None), ("tool_authored", None), ("mindroom_policy", "host"), ("mindroom_policy", "desktop")],
+)
 async def test_only_policy_pause_offers_timed_approval(
     journal_database: Callable[[], EventJournalStore],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     approval_type: str,
+    browser_default: str | None,
 ) -> None:
-    """Native confirmation remains per-call through the actual pause publisher."""
+    """Only policy-gated calls that do not route to Desktop get a timed approval on a paused reply."""
     journal = journal_database()
     manager = _manager(journal, tmp_path)
     monkeypatch.setattr("mindroom.approval.manager._MANAGER", manager)
     responder = journal.principal("agent@code")
-    config = Config(tool_approval=ToolApprovalConfig(default="require_approval"))
     runtime_paths = test_runtime_paths(tmp_path)
+    config = validate_config_with_runtime(
+        {
+            "models": {"default": {"provider": "openai", "id": "test-model"}},
+            "tool_approval": {"default": "require_approval"},
+            "agents": {"code": {"display_name": "Code", "worker_scope": "user_agent", "tools": ["browser"]}},
+        },
+        runtime_paths,
+    )
+    if browser_default is not None:
+        store = get_runtime_credentials_manager(runtime_paths).for_primary_runtime_scope("@human:test", "code")
+        store.save_credentials("browser", {"default_target": browser_default})
     tool = ToolExecution(
         tool_call_id="call-authored",
-        tool_name="shell",
-        tool_args={"command": "true"},
+        tool_name="shell" if browser_default is None else "browser_read",
+        tool_args={"command": "true"} if browser_default is None else {"action": "tabs"},
         requires_confirmation=True,
         approval_type=approval_type,
     )
@@ -176,7 +234,7 @@ async def test_only_policy_pause_offers_timed_approval(
         config=config,
         runtime_paths=runtime_paths,
         requester_id="@human:test",
-        toolkit_owners={("code", "shell"): "test_toolkit"},
+        toolkit_owners={("code", "shell"): "test_toolkit", ("code", "browser_read"): "browser"},
         room_id="!room:test",
         thread_id="$thread",
     )
@@ -228,14 +286,14 @@ async def test_only_policy_pause_offers_timed_approval(
             card_event_id="$authored-0-0",
         )
         assert card is not None
-        if approval_type == "mindroom_policy":
-            assert (await card_content(journal.principal("router@shared"), card))["auto_approve_options"] == [
-                300,
-                600,
-                1800,
-            ]
+        content = await card_content(journal.principal("router@shared"), card)
+        if approval_type == "mindroom_policy" and browser_default != "desktop":
+            assert content["auto_approve_options"] == [300, 600, 1800]
+            if browser_default == "host":
+                assert content["approval_scope"]["operation"]["mcp_tool_name"] == "tabs"
         else:
-            assert "auto_approve_options" not in (await card_content(journal.principal("router@shared"), card))
+            assert "auto_approve_options" not in content
+        if approval_type == "tool_authored":
             await _approve(manager, "$authored-0-0")
             current = await responder.approvals.approval_continuation("authored")
             assert current is not None
@@ -369,14 +427,26 @@ async def test_grant_batch_terminal_edits_fit_after_large_inline_argument_cards(
         initial = [delivery for delivery in sent if delivery.stage is DeliveryStage.INITIAL]
         assert len(initial) == 2
         assert all("full_arguments" in delivery.payload for delivery in initial)
-        assert all(content_fits_normal_event(_approval_delivery_content(delivery)) for delivery in initial)
+        client = MagicMock(spec=nio.AsyncClient, olm=None, device_id="DEVICE")
+        assert all(
+            fits_one_event(client, delivery.room_id, _approval_delivery_content(delivery), room_encrypted=True)
+            for delivery in initial
+        )
 
         assert (await _approve(manager, first)).consumed
         finals = [delivery for delivery in sent if delivery.stage is DeliveryStage.FINAL]
         assert {delivery.delivery_id for delivery in finals} == {"card-first", "card-sibling"}
         for delivery in finals:
             wire = _approval_delivery_content(delivery)
-            assert content_fits_normal_event(wire)
+            assert (
+                _calculate_delivery_event_size(
+                    wire,
+                    room_id=delivery.room_id,
+                    room_encrypted=True,
+                    device_id="DEVICE",
+                )
+                <= _MATRIX_EVENT_HARD_LIMIT
+            )
             assert wire["m.new_content"]["status"] == "approved"
             assert wire["m.new_content"]["thread_id"] == "$thread"
             assert wire["m.new_content"]["arguments_truncated"] is True
@@ -508,10 +578,9 @@ async def test_republished_receipt_aliases_remain_terminal(
     tmp_path: Path,
     retire_before_reply: bool,
 ) -> None:
-    """Both physical copies remain approval actions after a changed-device resend."""
+    """Both physical copies remain approval actions when the homeserver no longer deduplicates a resend."""
     journal = journal_database()
     manager = _manager(journal, tmp_path)
-    manager.transport.sender_device_id = AsyncMock(return_value="original-device")
     owner = journal.principal("router@shared")
     try:
         first = await _card(journal, manager, "first")
@@ -523,8 +592,6 @@ async def test_republished_receipt_aliases_remain_terminal(
 
         manager.transport.send_approval_delivery = lose_acknowledgement
         old_event_id = await _card(journal, manager, "subsequent")
-        manager.transport.sender_device_id = AsyncMock(return_value="replacement-device")
-        manager.transport.resolve_approval_delivery = AsyncMock(return_value=None)
         manager.transport.send_approval_delivery = AsyncMock(return_value="$replacement-receipt")
         assert (
             await (await manager._worker("card-subsequent")).flush(
@@ -658,16 +725,13 @@ async def test_approval_receipts_preserve_scope_and_original_timed_decision(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("recovery_device", ["test-device", "replacement-device"])
 async def test_automatic_receipt_recovery_retires_only_acknowledged_payload(
     journal_database: Callable[[], EventJournalStore],
     tmp_path: Path,
-    recovery_device: str,
 ) -> None:
     """A failed receipt send survives recovery and leaves an approval-only tombstone."""
     journal = journal_database()
     manager = _manager(journal, tmp_path)
-    manager.transport.sender_device_id = AsyncMock(return_value="test-device")
     delivered: list[MatrixDelivery] = []
     try:
         first = await _card(journal, manager, "first")
@@ -693,12 +757,6 @@ async def test_automatic_receipt_recovery_retires_only_acknowledged_payload(
         return "$receipt-deferred"
 
     manager.transport.send_approval_delivery = recover_send
-    manager.transport.sender_device_id = AsyncMock(side_effect=lambda _delivery_id: recovery_device)
-
-    async def no_receipt_in_history(_delivery: MatrixDelivery) -> str | None:
-        return None
-
-    manager.transport.resolve_approval_delivery = no_receipt_in_history
     try:
         await manager.recover_cards_on_startup()
         assert len(delivered) == 1
@@ -953,6 +1011,290 @@ async def test_changed_binding_refuses_originating_timed_action(
         await manager.shutdown()
 
 
+@pytest.mark.parametrize(
+    ("tool_name", "arguments"),
+    [
+        ("run_desktop_shell", {"computer": "Office", "args": "pwd"}),
+        ("desktop_read", {"action": "status"}),
+        ("desktop_control", {"action": "focus"}),
+        ("browser_read", {"action": "tabs", "target": "desktop"}),
+        ("browser_read", {"action": "tabs", "target": 1}),
+        ("browser_control", {"action": "open", "computer": "Office"}),
+    ],
+)
+def test_computer_targeted_tools_do_not_offer_timed_grants(
+    tmp_path: Path,
+    tool_name: str,
+    arguments: dict[str, object],
+) -> None:
+    """Computer selectors and defaults can change without changing the grant's config binding."""
+    config = validate_config_with_runtime({}, test_runtime_paths(tmp_path))
+    toolkit = "browser" if tool_name.startswith("browser_") else "desktop"
+    for tools in (None, builtin_tool_registry()):
+        assert grant_operation(config, tool_name, arguments, tools=tools, toolkit_name=toolkit) is None
+
+
+@pytest.mark.parametrize(("tool_name", "action"), [("browser_read", "tabs"), ("browser_control", "open")])
+def test_browser_timed_grants_use_host_default(tmp_path: Path, tool_name: str, action: str) -> None:
+    """A host-only Browser offer can omit target and still get an action-scoped timed grant."""
+    paths = test_runtime_paths(tmp_path)
+    config = validate_config_with_runtime({"defaults": {"tools": ["browser"]}}, paths)
+    registry = builtin_tool_registry()
+
+    def operation(**routing: object) -> ApprovalOperation | None:
+        return grant_operation(config, tool_name, {"action": action, **routing}, tools=registry, toolkit_name="browser")
+
+    host = operation(target="host")
+    assert isinstance(host, ApprovalOperation)
+    assert (host.mcp_server_id, host.mcp_tool_name) == ("browser", action)
+    assert operation() == operation(target=None) == operation(target="") == host
+    assert operation(target=" HOST ", computer=None) == host
+    assert operation(target=" ") is None
+    assert operation(target="host", computer="Office") is None
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        {"defaults": {"tools": [{"browser": {"default_target": "desktop"}}]}},
+        {"agents": {"computer": {"display_name": "Computer", "tools": [{"browser": {"default_target": "desktop"}}]}}},
+        {
+            "personal_agents": {
+                "mind": {"agent": {"display_name": "Mind", "tools": [{"browser": {"default_target": "desktop"}}]}},
+            },
+        },
+        {
+            "personal_agents": {
+                "mind": {
+                    "agent": {"display_name": "Mind"},
+                    "users": {_BROWSER_GRANT_REQUESTER: {"tools": [{"browser": {"default_target": "desktop"}}]}},
+                },
+            },
+        },
+    ],
+    ids=["defaults", "agent", "personal-template", "personal-user"],
+)
+def test_browser_timed_grants_reject_authored_desktop_default(raw: dict[str, object]) -> None:
+    """An omitted target cannot receive a grant when YAML can route the call to a desktop."""
+    config = Config.model_validate(raw)
+    assert grant_operation(config, "browser_read", {"action": "tabs"}) is None
+    assert isinstance(grant_operation(config, "browser_read", {"action": "tabs", "target": "host"}), ApprovalOperation)
+
+
+def _browser_tabs_grant(
+    config: Config,
+    agent_name: str | None,
+    *,
+    runtime_paths: RuntimePaths | None = None,
+) -> ApprovalOperation | None:
+    return grant_operation(
+        config,
+        "browser_read",
+        {"action": "tabs"},
+        tools=builtin_tool_registry(),
+        toolkit_name="browser",
+        runtime_paths=runtime_paths,
+        agent_name=agent_name,
+        requester_id=_BROWSER_GRANT_REQUESTER,
+    )
+
+
+def test_browser_timed_grant_ignores_other_agents_desktop_defaults() -> None:
+    """A different agent's desktop routing does not affect the invoking agent's host Browser."""
+    config = Config.model_validate(
+        {
+            "defaults": {"tools": ["browser"]},
+            "agents": {
+                "agent_a": {"display_name": "Agent A"},
+                "agent_b": {"display_name": "Agent B", "tools": [{"browser": {"default_target": "desktop"}}]},
+            },
+        },
+    )
+
+    host = _browser_tabs_grant(config, "agent_a")
+    assert isinstance(host, ApprovalOperation)
+    assert (host.mcp_server_id, host.mcp_tool_name) == ("browser", "tabs")
+    assert _browser_tabs_grant(config, "agent_b") is None
+    assert _browser_tabs_grant(config, None) is None
+
+
+@pytest.mark.parametrize("host_override", ["authored", "scoped"])
+def test_browser_timed_grant_uses_effective_stored_default(tmp_path: Path, host_override: str) -> None:
+    """A higher-precedence host setting wins over the shared desktop setting."""
+    paths = test_runtime_paths(tmp_path)
+    config = Config.model_validate(
+        {
+            "defaults": {"worker_scope": "shared", "worker_grantable_credentials": ["browser"], "tools": ["browser"]},
+            "agents": {
+                "agent_a": {
+                    "display_name": "Agent A",
+                    "tools": [{"browser": {"default_target": "host"}}] if host_override == "authored" else [],
+                },
+                "agent_b": {"display_name": "Agent B"},
+            },
+        },
+    )
+    manager = get_runtime_credentials_manager(paths)
+    manager.shared_manager().save_credentials("browser", {"default_target": "desktop"})
+    if host_override == "scoped":
+        manager.for_primary_runtime_agent_scope("agent_a").save_credentials("browser", {"default_target": "host"})
+
+    assert isinstance(_browser_tabs_grant(config, "agent_a", runtime_paths=paths), ApprovalOperation)
+    assert _browser_tabs_grant(config, "agent_b", runtime_paths=paths) is None
+
+
+def test_browser_timed_grant_uses_merged_authored_default(tmp_path: Path) -> None:
+    """An authored default wins over saved settings unless the agent clears it with inherit."""
+    paths = test_runtime_paths(tmp_path)
+    config = Config.model_validate(
+        {
+            "defaults": {"tools": [{"browser": {"default_target": "host"}}]},
+            "agents": {
+                "agent_a": {"display_name": "Agent A", "tools": ["browser"]},
+                "agent_b": {
+                    "display_name": "Agent B",
+                    "tools": [{"browser": {"default_target": AUTHORED_OVERRIDE_INHERIT}}],
+                },
+                "agent_c": {"display_name": "Agent C", "tools": ["browser"], "include_default_tools": False},
+            },
+        },
+    )
+    get_runtime_credentials_manager(paths).save_credentials("browser", {"default_target": "desktop"})
+
+    assert isinstance(_browser_tabs_grant(config, "agent_a", runtime_paths=paths), ApprovalOperation)
+    assert _browser_tabs_grant(config, "agent_b", runtime_paths=paths) is None
+    assert _browser_tabs_grant(config, "agent_c", runtime_paths=paths) is None
+
+
+@pytest.mark.parametrize(
+    ("placement", "agent_name"),
+    [
+        pytest.param("global", "computer", id="global"),
+        pytest.param("shared", "computer", id="shared-unscoped-agent"),
+        pytest.param("shared", None, id="shared-unknown-agent"),
+        pytest.param("agent", "computer", id="agent"),
+        pytest.param("user", "computer", id="user"),
+        pytest.param("user_agent", "computer", id="user_agent"),
+    ],
+)
+@pytest.mark.parametrize("unreadable", [False, True], ids=["desktop-default", "unreadable"])
+def test_browser_timed_grants_check_dashboard_default(
+    tmp_path: Path,
+    placement: str,
+    agent_name: str | None,
+    *,
+    unreadable: bool,
+) -> None:
+    """Dashboard settings can route an omitted target to a desktop without an authored config change."""
+    paths = test_runtime_paths(tmp_path)
+    paths = replace(
+        paths,
+        process_env={**paths.process_env, "MINDROOM_SHARED_CREDENTIALS_PATH": str(tmp_path / "shared")},
+    )
+    scope = {"agent": "shared", "user": "user", "user_agent": "user_agent"}.get(placement)
+    agent = {"display_name": "Computer", "tools": ["browser"], **({"worker_scope": scope} if scope else {})}
+    config = validate_config_with_runtime(
+        {"models": {"default": {"provider": "openai", "id": "test-model"}}, "agents": {"computer": agent}},
+        paths,
+    )
+    manager = get_runtime_credentials_manager(paths)
+    if placement == "shared":
+        store = get_runtime_shared_credentials_manager(paths)
+        assert store.base_path != manager.base_path
+    elif placement == "agent":
+        store = manager.for_primary_runtime_agent_scope("computer")
+    elif placement in {"user", "user_agent"}:
+        scoped_agent = "computer" if placement == "user_agent" else None
+        store = manager.for_primary_runtime_scope(_BROWSER_GRANT_REQUESTER, scoped_agent)
+    else:
+        store = manager
+    store.save_credentials("browser", {"default_target": "host"})
+    registry = builtin_tool_registry()
+
+    def operation(**routing: object) -> ApprovalOperation | None:
+        return grant_operation(
+            config,
+            "browser_read",
+            {"action": "tabs", **routing},
+            tools=registry,
+            toolkit_name="browser",
+            runtime_paths=paths,
+            agent_name=agent_name,
+            requester_id=_BROWSER_GRANT_REQUESTER,
+        )
+
+    host = operation()
+    assert isinstance(host, ApprovalOperation)
+    if unreadable:
+        store.get_credentials_path("browser").write_text("not JSON")
+    else:
+        store.save_credentials("browser", {"default_target": "desktop"})
+    if placement == "shared":
+        assert manager.read_saved_credentials("browser") is None
+    assert operation() is None
+    assert operation(target="") is None
+    assert operation(target="host") == host
+
+
+def test_browser_timed_grant_fails_closed_when_store_cannot_open(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unavailable settings store still permits exact-call approval, not a timed grant."""
+    paths = test_runtime_paths(tmp_path)
+    config = Config.model_validate({"agents": {"computer": {"display_name": "Computer", "tools": ["browser"]}}})
+    monkeypatch.setattr("mindroom.tool_approval_grants.get_runtime_credentials_manager", MagicMock(side_effect=OSError))
+
+    assert _browser_tabs_grant(config, "computer", runtime_paths=paths) is None
+
+
+@pytest.mark.parametrize(
+    ("worker_scope", "agent_name"),
+    [(None, None), (None, "code"), ("user_agent", "code")],
+    ids=["unknown-agent", "unscoped", "user-agent"],
+)
+def test_seeded_browser_desktop_default_excludes_timed_grants(
+    tmp_path: Path,
+    worker_scope: str | None,
+    agent_name: str | None,
+) -> None:
+    """Omitted Browser targets use deployment seeds through the shared layer, just as execution does."""
+    paths = test_runtime_paths(tmp_path)
+    runtime_paths = replace(
+        paths,
+        process_env={
+            **paths.process_env,
+            "MINDROOM_CREDENTIAL_SEEDS_JSON": json.dumps(
+                {"service": "browser", "credentials": {"default_target": "desktop"}},
+            ),
+        },
+    )
+    config = validate_config_with_runtime(
+        {
+            "defaults": {"worker_grantable_credentials": ["browser"]},
+            "models": {"default": {"provider": "openai", "id": "test-model"}},
+            "agents": {"code": {"display_name": "Code", "worker_scope": worker_scope, "tools": ["browser"]}},
+        },
+        runtime_paths,
+    )
+    store = get_runtime_credentials_manager(runtime_paths).shared_manager()
+    assert store.read_saved_credentials("browser") is None
+    assert store.load_credentials("browser") == {"default_target": "desktop"}
+    assert (
+        grant_operation(
+            config,
+            "browser_read",
+            {"action": "tabs"},
+            tools=builtin_tool_registry(),
+            toolkit_name="browser",
+            runtime_paths=runtime_paths,
+            agent_name=agent_name,
+            requester_id="@human:test",
+        )
+        is None
+    )
+
+
 def test_mcp_dispatch_identity_includes_remote_operation_and_binding() -> None:
     """Generic dispatch must not authorize every operation exposed by a server."""
     config = Config(
@@ -980,8 +1322,6 @@ def test_mcp_dispatch_identity_includes_remote_operation_and_binding() -> None:
     [
         ("triggers", "triggers_read", ("list", "history", "test")),
         ("triggers", "triggers_write", ("delete", "rotate_key", "set_enabled")),
-        ("desktop", "desktop_read", ("status", "list_apps", "read_file")),
-        ("desktop", "desktop_control", ("launch_app", "click", "type_text")),
         ("browser", "browser_read", ("status", "tabs", "snapshot")),
         ("browser", "browser_control", ("start", "open", "act")),
         ("matrix_api", "matrix_api_read", ("get_event", "get_state", "search")),
@@ -1000,6 +1340,7 @@ def test_mcp_dispatch_identity_includes_remote_operation_and_binding() -> None:
         ("x", "x_read", ("search_posts", "get_home_timeline")),
         ("x", "x_write", ("create_post", "reply_to_post", "send_dm")),
         (None, "attachment", ("list", "get", "register", "inline_image")),
+        ("polls", "polls", ("get", "create", "edit", "close")),
     ],
 )
 def test_action_dispatched_grant_operation_binds_to_action(
@@ -2031,14 +2372,17 @@ def test_plugin_action_scoped_grants_stay_isolated_to_owning_toolkit(tmp_path: P
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("tool_name", "action"), [("dispatch", "create"), ("telegram_send", "message")])
+@pytest.mark.parametrize(
+    ("tool_name", "action"),
+    [("dispatch", "create"), ("telegram_send", "message"), ("run_worker_command", "describe")],
+)
 async def test_plugin_action_scoped_grants_distinguish_same_named_tools_across_toolkits(
     journal_database: Callable[[], EventJournalStore],
     tmp_path: Path,
     tool_name: str,
     action: str,
 ) -> None:
-    """Two plugins declaring action_scoped_grants for the same function name keep distinct grant keys."""
+    """The ledger accepts advertised timed grants and keeps them scoped to both action and toolkit."""
     from mindroom.tool_system.plugins import refresh_plugins  # noqa: PLC0415
 
     issues_root = _write_consolidated_plugin(
@@ -2121,17 +2465,28 @@ async def test_plugin_action_scoped_grants_distinguish_same_named_tools_across_t
     )
     assert timed_grant_operation(config, dispatch_tool, issues_call, tools=registry) == issues_op
     assert timed_grant_operation(config, dispatch_tool, deployments_call, tools=registry) == deployments_op
+    different_action = replace(dispatch_tool, tool_args={"action": "other"})
+    other_action_op = timed_grant_operation(config, different_action, issues_call, tools=registry)
+    assert other_action_op is not None
 
-    # Timed approval covers the same action in issues, but not the same action in deployments.
+    # Only another call of the same action in the same toolkit is auto-approved.
     journal = journal_database()
     manager = _manager(journal, tmp_path)
     try:
         first_issues = await _card(journal, manager, "issues-1", tool_name=tool_name, grant_op=issues_op)
+        store = journal.principal("router@shared")
+        offered = await pending_card(store.approvals, room_id="!room:test", card_event_id=first_issues)
+        assert offered is not None
+        assert (await card_content(store, offered))["auto_approve_options"] == list(AUTO_APPROVE_OPTIONS)
         assert (await _approve(manager, first_issues)).consumed
+        grant = await store.approvals.approval_grant_for_card(room_id="!room:test", card_event_id=first_issues)
+        assert grant is not None
         await _card(journal, manager, "issues-2", tool_name=tool_name, grant_op=issues_op)
         await _card(journal, manager, "deployments-1", tool_name=tool_name, grant_op=deployments_op)
+        await _card(journal, manager, "issues-other", tool_name=tool_name, grant_op=other_action_op)
         assert await _call_row(journal, "issues-2") == ("approved", "@human:test")
         assert await _call_row(journal, "deployments-1") == (None, None)
+        assert await _call_row(journal, "issues-other") == (None, None)
     finally:
         await manager.shutdown()
 
@@ -2457,7 +2812,6 @@ async def test_revocation_edit_goes_out_after_restart_through_the_account_that_s
         return await fake_send(delivery)
 
     manager.transport.send_approval_delivery = send
-    manager.transport.sender_device_id = AsyncMock(return_value="agent-device")
     try:
         card = await _card(journal, manager, "first")
         await _approve(manager, card)
@@ -2950,6 +3304,75 @@ async def test_grant_batches_pending_calls_and_survives_restart_with_fixed_expir
         continuation = await journal.principal("agent@code").approvals.approval_continuation("expired")
         assert continuation is not None
         assert continuation.calls[0].decision is None
+    finally:
+        await manager.shutdown()
+        await journal.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["desktop_read", "desktop_control", "run_desktop_shell", "browser_read"])
+async def test_pre_upgrade_desktop_offers_and_grants_are_stale_after_restart(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tool_name: str,
+) -> None:
+    """Old computer scopes cannot mint grants or approve other calls, even with unchanged config."""
+    config = Config()
+    binding = approval_binding(config)
+    if tool_name == "browser_read":
+        operation = ApprovalOperation(binding, tool_name, "browser", "tabs")
+        legacy_key = binding + ':["browser_read","browser","tabs"]'
+    else:
+        operation = ApprovalOperation(binding, tool_name)
+        legacy_key = binding + ":" + json.dumps([tool_name])
+
+    path = tmp_path / "grants.db"
+    journal = EventJournalStore.open_sqlite(path)
+    manager = _manager(journal, tmp_path)
+    try:
+        with monkeypatch.context() as before_upgrade:
+            before_upgrade.setattr(ApprovalOperation, "key", property(lambda _: legacy_key))
+            first = await _card(journal, manager, "first", tool_name=tool_name, grant_op=operation)
+            await _card(journal, manager, "sibling", tool_name=tool_name, grant_op=operation)
+            await _card(journal, manager, "active", thread="$other-thread", tool_name=tool_name, grant_op=operation)
+        await journal.backend.write(
+            lambda transaction: transaction.execute(
+                """
+                INSERT INTO approval_grants (principal_id, grant_id, delivery_id, expires_at_ns, resolution_json)
+                VALUES ('router@shared', 'old-grant', 'card-active', 9000000000000000000, '{}')
+                """,
+            ),
+        )
+    finally:
+        await manager.shutdown()
+        await journal.close()
+
+    journal = EventJournalStore.open_sqlite(path)
+    manager = _manager(journal, tmp_path)
+    try:
+        result = await handle_card_response_for_test(
+            manager,
+            room_id="!room:test",
+            sender_id="@human:test",
+            card_event_id=first,
+            status="approved",
+            auto_approve_seconds=600,
+            current_binding=binding,
+            authorize_responder=lambda _agent: True,
+        )
+        assert result.recorded_status is None
+        assert manager.cards is not None
+        assert await manager.cards.approvals.approval_grant_for_card(room_id="!room:test", card_event_id=first) is None
+        # The Browser scope now covers host calls only; even a prepared Desktop operation must not reuse an old grant.
+        later = await _card(journal, manager, "later", thread="$other-thread", tool_name=tool_name, grant_op=operation)
+        responder = journal.principal("agent@code")
+        for name in ("first", "sibling", "later"):
+            continuation = await responder.approvals.approval_continuation(name)
+            assert continuation is not None
+            assert continuation.calls[0].decision is None
+        assert (await _approve(manager, first, seconds=None)).recorded_status == "approved"
+        if tool_name == "browser_read":
+            assert (await _approve(manager, later)).recorded_status == "approved"
     finally:
         await manager.shutdown()
         await journal.close()
@@ -5939,8 +6362,6 @@ def test_workflow_retired_filter_guidance_recommends_removal_and_approval_rules(
 
 def test_retired_consolidated_approval_error_accepts_single_toolkit_and_renames() -> None:
     """External plugins calling ``retired_consolidated_approval_error(toolkit_name, ..., renames=...)`` keep working."""
-    from mindroom.config.legacy_fields import retired_consolidated_approval_error  # noqa: PLC0415
-
     approval = Config(
         tool_approval={
             "default": "auto_approve",
@@ -5957,3 +6378,42 @@ def test_retired_consolidated_approval_error_accepts_single_toolkit_and_renames(
     assert error is not None
     assert "link_pull_request" in error
     assert "pull_requests" in error
+
+
+def test_retired_approval_rule_matching_scales_with_tools_not_agents(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A tool needs one rule scan even when several renames, split targets, and agents use it."""
+    matches_tool = ApprovalRuleConfig.matches_tool
+    calls: Counter[str] = Counter()
+
+    def count_matches(rule: ApprovalRuleConfig, name: str) -> bool:
+        calls[name] += 1
+        return matches_tool(rule, name)
+
+    monkeypatch.setattr(ApprovalRuleConfig, "matches_tool", count_matches)
+    error = retired_consolidated_approval_error(
+        toolkit_name="triggers",
+        rules=[
+            ApprovalRuleConfig(match="*", mcp_read_only=True, action="auto_approve"),
+            ApprovalRuleConfig(
+                match=["list_triggers", "triggers", "triggers_read"],
+                agents="agent_final",
+                action="require_approval",
+            ),
+        ],
+        default="auto_approve",
+        renames={
+            "watch_room": "triggers_write",
+            "watch_thread": "triggers_write",
+            "list_triggers": "triggers_read",
+        },
+        agent_names=tuple(f"agent_{index}" for index in range(12)),
+    )
+    assert error == (
+        "tool_approval.rules[1].match ['list_triggers', 'triggers', 'triggers_read'] decided triggers; "
+        "triggers was split into triggers_read and triggers_write (triggers_write now gets a different approval "
+        "decision); rewrite the rules for triggers_read and triggers_write."
+    )
+    assert calls == dict.fromkeys(
+        ("watch_room", "watch_thread", "list_triggers", "triggers", "triggers_read", "triggers_write"),
+        1,
+    )

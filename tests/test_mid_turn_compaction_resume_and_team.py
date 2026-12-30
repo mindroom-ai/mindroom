@@ -1,7 +1,7 @@
 """Mid-turn compaction across approval resumes and team runs, on the owned loop.
 
 The approval cases run one agent turn through ``run_agent`` under the hooks a reply installs, pause it on a gated
-call, and resume it through ``ResumeRunner`` as a saved approval does. The team cases drive the ``squad`` team of
+call, and resume the saved run through the agent response turn. The team cases drive the ``squad`` team of
 ``tests/team_turn_helpers.py`` through the team envelope, where the leader's and each member run's hooks compact
 their own loops.
 """
@@ -12,30 +12,36 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
 
-from mindroom import agents
+from mindroom import agents, ai
 from mindroom.agent_loop.build import prompt_for_turn
 from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import RunContext
-from mindroom.approval.resume import ResumeDecisions, ResumeRunner, forward_resume, resume_from_session
+from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.approval.resume import ResumeDecisions, resume_from_session
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.main import Config
-from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
+from mindroom.config.models import ModelConfig
+from mindroom.dispatch_source import ScheduledHistoryBudget
+from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
 from mindroom.history.replay import configured_replay_plan
 from mindroom.history.request_messages import TurnMessages, build_request, replayed_history
 from mindroom.history.storage import new_scope_session
 from mindroom.history.summary_message import is_compaction_summary
-from mindroom.history.types import CompactionOutcome
+from mindroom.history.types import MID_TURN_COMPACTION_QUEUED_TEXT, CompactionOutcome
+from mindroom.llm.errors import ModelSafeguardRefusal
 from mindroom.llm.events import RunFinished
-from mindroom.llm.messages import Message
+from mindroom.llm.messages import Message, is_compaction_status_message
 from mindroom.llm.provider import TurnCompleted
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.loop_hooks import HookTurn, agent_loop_hooks
 from mindroom.media_inputs import MediaInputs
+from mindroom.providers import registry
 from mindroom.response_turn import CompletedApprovalRun, ResponsePausedForApproval
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -43,8 +49,11 @@ from mindroom.session_storage.store import persist_to
 from mindroom.session_storage.summary_rows import folded_tool_call_ids
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.runtime_context import DetachedRequesterContext, detached_authority_scope, live_config_context
+from mindroom.tool_system.worker_routing import ToolExecutionIdentity, build_requester_execution_identity
 from mindroom.usage.stats import collect_admin_usage
 from mindroom.usage.storage import COMPACTED_REQUESTS_METADATA_KEY, run_usage_snapshot
+from tests.approval_continuation_helpers import resume_agent_attempt
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
 from tests.history_helpers import (
@@ -53,17 +62,20 @@ from tests.history_helpers import (
     RecordingCompactionLifecycle,
     SummaryCalls,
     ToolLoopModel,
+    _completed_run,
     _completed_team_run,
+    _session,
     _team_session,
     folds_of,
     log_of,
+    seed_summary,
     seeded_storage,
     summary_rows_of,
 )
 from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 from tests.scripted_agent_helpers import registered_toolkit
 from tests.support.sessions import seed_session
-from tests.support.turn_mocks import install_model_providers
+from tests.support.turn_mocks import install_model_providers, make_turn_context, make_visible_message
 from tests.team_turn_helpers import (
     SESSION_ID,
     TEAM_SCOPE,
@@ -80,7 +92,10 @@ if TYPE_CHECKING:
 
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.constants import RuntimePaths
+    from mindroom.history.types import ResolvedReplayPlan
+    from mindroom.llm.events import RunEvent
     from mindroom.llm.provider import ModelRequest, StreamEvent
+    from mindroom.response_turn import ResponseTurnContext
     from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.types import ConversationSession
     from tests.fakes.scripted_model import ScriptStep
@@ -88,6 +103,7 @@ if TYPE_CHECKING:
 # Metadata a follow-up after an approval resume seeds from the resumed run, including that run's folded usage.
 _SEEDED_METADATA = {COMPACTED_REQUESTS_METADATA_KEY: [{"input_tokens": 10}], "room_topic": "kept"}
 RESUME_PROBE_TOOL = "compaction_resume_probe"
+_PAUSE_SKIP = "Mid-turn compaction skipped: the run paused before compaction could run."
 
 
 @pytest.fixture
@@ -96,6 +112,30 @@ def summary_calls(monkeypatch: pytest.MonkeyPatch) -> SummaryCalls:
     monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", calls)
     install_model_providers(monkeypatch, {"summary": summary_model()})
     return calls
+
+
+def _personal_fallback(config: Config, monkeypatch: pytest.MonkeyPatch) -> tuple[Mock, ScriptedModel]:
+    alias = "personal-summary"
+    compaction = config.defaults.compaction
+    assert compaction is not None
+    assert compaction.model == "summary"
+    config.models["summary"].fallbacks = [alias]
+    config.models[alias] = ModelConfig(provider="codex", id="gpt-6.2-sol", context_window=100_000)
+    refusal = ModelSafeguardRefusal(provider="openai", usage=MessageMetrics())
+    primary = summary_model(refusal, provider="openai")
+    fallback = summary_model("Summary from personal fallback", model_id="gpt-6.2-sol", provider="codex")
+    install_model_providers(monkeypatch, {"summary": primary, alias: fallback})
+    build_model = Mock(wraps=registry.build_single_model_provider)
+    monkeypatch.setattr(registry, "build_single_model_provider", build_model)
+    return build_model, fallback
+
+
+def _fallback_identities(build_model: Mock) -> list[ToolExecutionIdentity | None]:
+    return [
+        call.kwargs["execution_identity"]
+        for call in build_model.call_args_list
+        if call.args[2:] == ("personal-summary",)
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -107,7 +147,7 @@ class _ResumeProbeToolkit(Toolkit):
     """``probe`` returns one large result; ``approve_me`` waits for the requester under the test's approval rule."""
 
     def __init__(self) -> None:
-        super().__init__(name="probes", tools=[self.probe, self.approve_me])
+        super().__init__(name=RESUME_PROBE_TOOL, tools=[self.probe, self.approve_me])
 
     def probe(self) -> str:
         """Return one large tool result."""
@@ -144,37 +184,37 @@ class _Resumable:
     """
 
     build: AgentBuild
-    model: ToolLoopModel
     config: Config
     runtime_paths: RuntimePaths
     store: ConversationStore
     session: ConversationSession
     replays_history: bool
 
-    def runner(self) -> ResumeRunner:
-        """Return the resume as a saved approval runs it: on the session as the store holds it after the pause."""
+    def stored_runs(self) -> list[RunRecord]:
+        """Read the agent's saved runs instead of reusing the first leg's session."""
         session = self.store.load_session("session-1")
         assert session is not None
-        return ResumeRunner(
-            build=self.build,
-            config=self.config,
-            runtime_paths=self.runtime_paths,
-            model_name="default",
-            storage=RunStorage(self.store, session, TEST_AGENT_SCOPE),
-            user_id=None,
-        )
+        return [run for run in session.runs if isinstance(run, RunRecord)]
 
 
 def _resumable(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    model: ToolLoopModel,
+    model: ToolLoopModel | ScriptedModel,
     *,
     context_window: int | None = 4000,
     replays_history: bool = False,
+    with_compaction_tool: bool = False,
+    deferred_compaction_tool: bool = False,
+    with_code_mode: bool = False,
 ) -> _Resumable:
+    tools: list[object] = [RESUME_PROBE_TOOL]
+    if with_compaction_tool:
+        tools.append({"compact_context": {"defer": True}} if deferred_compaction_tool else "compact_context")
+    if with_code_mode:
+        tools.append("code_mode")
     authored: dict[str, Any] = {
-        "agents": {"test_agent": {"display_name": "Test Agent", "tools": [RESUME_PROBE_TOOL]}},
+        "agents": {"test_agent": {"display_name": "Test Agent", "tools": tools}},
         "defaults": {"tools": [], "compaction": {"model": "summary", "reserve_tokens": 500}},
         "memory": {"backend": "none"},
         "models": {
@@ -193,22 +233,30 @@ def _resumable(
         if replays_history
         else create_session_storage("test_agent", config, paths, execution_identity=None)
     )
+    identity = (
+        replace(
+            build_requester_execution_identity(agent_name="test_agent", runtime_paths=paths, requester_id=None),
+            session_id="session-1",
+        )
+        if with_compaction_tool
+        else None
+    )
     build = agents.create_agent(
         "test_agent",
         config,
         paths,
-        execution_identity=None,
+        execution_identity=identity,
         supports_native_tool_approval=True,
         knowledge=None,
         model=turn_model(config, paths, "test_agent"),
         plugins=config_plugins(config, paths),
     )
     session = store.load_session("session-1") or new_scope_session(session_id="session-1", scope=TEST_AGENT_SCOPE)
-    return _Resumable(build, model, config, paths, store, session, replays_history)
+    return _Resumable(build, config, paths, store, session, replays_history)
 
 
-async def _pause(agent: _Resumable) -> RunRecord:
-    """Run the first leg of a turn as a reply does and return its stored ``PAUSED`` record."""
+async def _run_first_leg(agent: _Resumable, *, ctx: RunContext | None = None) -> RunRecord:
+    """Run the first leg of a turn as a reply does and return its terminal record."""
     build = agent.build
     turn = TurnMessages(prompt=Message(role="user", content="Do the task"))
     plan = configured_replay_plan(history_settings=build.history_settings, estimated_tokens=0)
@@ -220,7 +268,7 @@ async def _pause(agent: _Resumable) -> RunRecord:
     events = run_agent(
         replace(build.spec, system_messages=prompt_for_turn(build)),
         build_request(summary=summary, history=history, turn=turn, media=MediaInputs()),
-        ctx=RunContext(run_id=str(uuid4()), session=agent.session),
+        ctx=ctx or RunContext(run_id=str(uuid4()), session=agent.session),
         hooks=agent_loop_hooks(
             build,
             HookTurn(
@@ -238,34 +286,251 @@ async def _pause(agent: _Resumable) -> RunRecord:
     finished = [event async for event in events][-1]
     assert isinstance(finished, RunFinished)
     assert isinstance(finished.record, RunRecord)
-    assert finished.record.status is RunStatus.paused
     return finished.record
 
 
-def _approved(paused: RunRecord) -> ResumeDecisions:
-    """Approve every call the paused run waits for, as the requester's cards would."""
-    return ResumeDecisions(
-        approved=tuple(
-            ApprovalCall(
-                tool_call_id=str(tool.tool_call_id),
-                tool_name=tool.tool_name,
-                invoking_agent="test_agent",
-                toolkit_name=RESUME_PROBE_TOOL,
-                expires_at_ns=2**62,
-                arguments_digest=approval_arguments_digest(tool.tool_args),
-            )
-            for tool in paused.tools or ()
-            if tool.requires_confirmation
-        ),
+async def _pause(agent: _Resumable, *, ctx: RunContext | None = None) -> RunRecord:
+    paused = await _run_first_leg(agent, ctx=ctx)
+    assert paused.status is RunStatus.paused
+    return paused
+
+
+def _approved(paused: RunRecord) -> tuple[ApprovalCall, ...]:
+    """Approve every call the paused run waits for, as the requester would."""
+    return tuple(
+        ApprovalCall(
+            tool_call_id=tool.tool_call_id,
+            tool_name=tool.tool_name,
+            invoking_agent="test_agent",
+            toolkit_name=RESUME_PROBE_TOOL,
+            expires_at_ns=2**62,
+            arguments_digest=approval_arguments_digest(tool.tool_args),
+            decision=ApprovalDecision.APPROVED,
+        )
+        for tool in paused.tools or ()
+        if tool.requires_confirmation
     )
 
 
-async def _resume(agent: _Resumable, paused: RunRecord) -> RunRecord:
-    return await forward_resume(agent.runner().events(paused, _approved(paused)), None, paused=paused)
+async def _resume(
+    agent: _Resumable,
+    paused: RunRecord,
+    *,
+    identity: ToolExecutionIdentity | None = None,
+    scheduled_history_budget: ScheduledHistoryBudget | None = None,
+) -> RunRecord:
+    return await resume_agent_attempt(
+        paused,
+        agent.config,
+        agent.runtime_paths,
+        agent_name="test_agent",
+        calls=_approved(paused),
+        identity=identity,
+        scheduled_history_budget=scheduled_history_budget,
+    )
+
+
+def _resume_loop_events(
+    agent: _Resumable,
+    paused: RunRecord,
+    decisions: ResumeDecisions,
+    ctx: RunContext,
+    *,
+    live: bool = True,
+    plan: ResolvedReplayPlan | None = None,
+) -> AsyncIterator[RunEvent]:
+    build = agent.build
+    session = agent.session if live else agent.store.load_session("session-1")
+    assert session is not None
+    storage = RunStorage(agent.store, session, TEST_AGENT_SCOPE)
+    return resume_from_session(
+        build.spec,
+        paused,
+        decisions,
+        storage=storage,
+        settings=build.history_settings,
+        plan=plan,
+        user_id=ctx.user_id,
+        hooks=agent_loop_hooks(
+            build,
+            HookTurn(
+                config=agent.config,
+                runtime_paths=agent.runtime_paths,
+                model_name="default",
+                storage=storage,
+                replay_plan=plan,
+                prompt_id=None,
+            ),
+        ),
+        persist=persist_to(agent.store, session),
+        request_template=build.request_template,
+        model_name="default",
+        compaction_requests=ctx.compaction_requests if live else None,
+    )
 
 
 def _summaries(messages: Sequence[Message]) -> list[Message]:
     return [message for message in messages if is_compaction_summary(message)]
+
+
+def _replayed_exchange(request: ModelRequest) -> list[tuple[str, str]]:
+    return [(message.role, message.get_content_string()) for message in request.messages if message.from_history]
+
+
+async def _pause_agent_reply(agent: _Resumable, ctx: ResponseTurnContext) -> RunRecord:
+    """Start a real reply and read its paused run from storage."""
+    with pytest.raises(ResponsePausedForApproval) as raised:
+        await ai.ai_response(ctx, agent.runtime_paths, agent.config)
+    paused = agent.stored_runs()[-1]
+    assert paused.run_id == raised.value.paused.run_id
+    return paused
+
+
+def _assert_compaction_result(record: RunRecord, expected: str) -> None:
+    [result] = [message for message in record.messages if message.tool_call_id == "fold"]
+    [execution] = [tool for tool in record.tools or () if tool.tool_call_id == "fold"]
+    assert result.tool_name == execution.tool_name == "compact_context"
+    assert result.content == execution.result == expected
+    assert not execution.is_error
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("resume_probe")
+@pytest.mark.parametrize("variant", ["direct", "deferred", "reload"])
+async def test_persisted_approval_resume_replays_honest_compaction_skip(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    summary_calls: SummaryCalls,
+    variant: str,
+) -> None:
+    focus = "Keep the measurement"
+    fold = (
+        tool_call("call_tool", "fold", name="compact_context", arguments={"focus": focus})
+        if variant == "deferred"
+        else tool_call("compact_context", "fold", focus=focus)
+    )
+    model = ScriptedModel([calls(fold, tool_call("approve_me", "gate")), answer("Done")])
+    agent = _resumable(
+        tmp_path,
+        monkeypatch,
+        model,
+        context_window=1_000_000,
+        with_compaction_tool=True,
+        deferred_compaction_tool=variant == "deferred",
+    )
+    paused = await _pause(agent)
+
+    [stored] = agent.stored_runs()
+    assert stored.run_id == paused.run_id
+    _assert_compaction_result(stored, MID_TURN_COMPACTION_QUEUED_TEXT)
+    live = agent.config
+    if variant == "reload":
+        live = live.model_copy(deep=True)
+        assert live.defaults.compaction is not None
+        live.defaults.compaction.enabled = False
+        live.models["summary"].context_window = None  # No text compaction policy, even for manual requests.
+    with live_config_context(lambda: live):
+        finished = await _resume(agent, stored)
+
+    assert finished.status is RunStatus.completed
+    assert not summary_calls.inputs
+    first, resumed = model.requests
+    assert _contents(resumed)[: len(first.messages)] == _contents(first)
+    [result] = [message for message in resumed.messages if message.tool_call_id == "fold"]
+    assert result.tool_name == "compact_context"
+    assert result.content == _PAUSE_SKIP
+    _assert_compaction_result(finished, _PAUSE_SKIP)
+    [saved] = agent.stored_runs()
+    assert saved.run_id == paused.run_id
+    assert saved.status is RunStatus.completed
+    _assert_compaction_result(saved, _PAUSE_SKIP)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("resume_probe")
+async def test_manual_compaction_at_model_call_limit_is_saved_as_skipped(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    summary_calls: SummaryCalls,
+) -> None:
+    model = ScriptedModel([calls(tool_call("compact_context", "fold"))])
+    agent = _resumable(tmp_path, monkeypatch, model, context_window=1_000_000, with_compaction_tool=True)
+    agent.build = replace(agent.build, spec=replace(agent.build.spec, max_model_calls_per_turn=1))
+
+    finished = await _run_first_leg(agent)
+
+    assert finished.status is RunStatus.completed
+    assert finished.loop_stop_reason == "max_model_calls"
+    assert len(model.requests) == 1
+    assert not summary_calls.inputs
+    [saved] = agent.stored_runs()
+    _assert_compaction_result(saved, "Mid-turn compaction skipped: the run ended before compaction could run.")
+    assert not any(is_compaction_status_message(message) for message in saved.messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("resume_probe")
+async def test_compaction_requested_by_code_mode_with_sibling_approval(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    summary_calls: SummaryCalls,
+) -> None:
+    """A saved approval reports losing a compaction request made inside Code Mode before the pause."""
+    pytest.importorskip("pydantic_monty")
+    model = ScriptedModel(
+        [
+            calls(
+                tool_call("code_mode", "script", code="tool('compact_context.compact_context')"),
+                tool_call("approve_me", "gate"),
+            ),
+            answer("Done"),
+        ],
+    )
+    agent = _resumable(
+        tmp_path,
+        monkeypatch,
+        model,
+        context_window=1_000_000,
+        with_compaction_tool=True,
+        with_code_mode=True,
+    )
+    requester = "@alice:example.org"
+    agent.config.administrators = [requester]
+    authority = DetachedRequesterContext(
+        requester_id=requester,
+        config=agent.config,
+        runtime_paths=agent.runtime_paths,
+        agent_reply_memberships=AgentReplyMembershipIndex(),
+        config_provider=lambda: agent.config,
+        budget_monitor=None,
+    )
+    identity = ToolExecutionIdentity(
+        channel="headless",
+        agent_name="test_agent",
+        requester_id=requester,
+        room_id=None,
+        thread_id=None,
+        resolved_thread_id=None,
+        session_id=agent.session.session_id,
+    )
+    ctx = RunContext(run_id=str(uuid4()), session=agent.session, user_id=requester)
+    with detached_authority_scope(authority, identity):
+        paused = await _pause(agent, ctx=ctx)
+    [script] = [message for message in paused.messages if message.tool_name == "code_mode"]
+    assert MID_TURN_COMPACTION_QUEUED_TEXT in script.get_content_string()
+
+    [stored] = agent.stored_runs()
+    finished = await _resume(agent, stored, identity=identity)
+
+    assert finished.status is RunStatus.completed
+    first, resumed = model.requests
+    notices = [message for message in resumed.messages if is_compaction_status_message(message)]
+    assert not summary_calls.inputs
+    [notice] = notices
+    assert _PAUSE_SKIP in notice.get_content_string()
+    assert resumed.messages[: len(first.messages)] == first.messages
+    [resumed_script] = [message for message in resumed.messages if message.tool_name == "code_mode"]
+    assert resumed_script.content == script.content
 
 
 @pytest.mark.asyncio
@@ -297,26 +562,162 @@ async def test_folded_request_usage_survives_approval_resume(
 async def test_resumed_run_compacts_before_its_first_request_from_its_paused_response_size(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    summary_calls: SummaryCalls,
 ) -> None:
-    """The response that paused reported a request near the window, so the resume compacts before its first request.
-
-    The resume's first request extends the paused response's request by that response and the approved result, so it
-    is sized from the reported 999,900 tokens and exceeds the 1,000,000 window minus the reserve.
-    """
+    """The paused request size triggers compaction on resume, using the original requester's personal fallback."""
     model = _PausingLoop(
         tool_rounds=5,
         usage=lambda number: MessageMetrics(tokens=TokenCounts(input_tokens=999_900 if number == 5 else 10)),
     )
     agent = _resumable(tmp_path, monkeypatch, model, context_window=1_000_000)
-
+    identity = build_requester_execution_identity(
+        agent_name="test_agent",
+        runtime_paths=agent.runtime_paths,
+        requester_id="@requester:test",
+    )
     paused = await _pause(agent)
-    assert summary_calls.inputs == []
-    await _resume(agent, paused)
+    build_model, fallback = _personal_fallback(agent.config, monkeypatch)
+    await _resume(agent, paused, identity=identity)
 
-    assert len(summary_calls.inputs) == 1
+    assert _fallback_identities(build_model) == [identity]
+    assert len(fallback.requests) == 1
     assert len(model.requests) == 6
     assert len(_summaries(model.requests[5].messages)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("resume_probe", "summary_calls")
+async def test_agent_approval_fold_keeps_the_task_verbatim(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prompt = "Check the forecast and report the high in Celsius."
+    model = ScriptedModel([calls(tool_call("approve_me", "gate"), metrics=usage(1_000_000, 1)), answer("Done.")])
+    agent = _resumable(tmp_path, monkeypatch, model, context_window=16_000)
+    seed_session(agent.store, _session("session-1", runs=[_completed_run("past")]))
+    ctx = replace(
+        make_turn_context(session_id="session-1", reply_to_event_id="$current", requester_id="@user:localhost"),
+        prompt=prompt,
+        thread_history=[make_visible_message(body="older text", event_id="$older", timestamp=1000)],
+        supports_native_tool_approval=True,
+    )
+
+    await _resume(agent, await _pause_agent_reply(agent, ctx))
+
+    first, resumed = model.requests
+    initial = [message.get_content_string() for message in first.messages if message.role == "user"]
+    [older, task] = [text for text in initial if "older text" in text or prompt in text]
+    assert "older text" in older
+    assert prompt in task
+    assert _summaries(resumed.messages)
+    assert task in [message.get_content_string() for message in resumed.messages if message.role == "user"]
+    assert all("older text" not in text for text in _contents(resumed))
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("resume_probe", "summary_calls")
+async def test_agent_approval_does_not_refund_a_history_slot_folded_before_the_pause(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = ScriptedModel(
+        [
+            calls(tool_call("probe", "probe-1"), metrics=usage(1_000_000, 1)),
+            calls(tool_call("approve_me", "gate"), metrics=usage(5, 1)),
+            answer("Done."),
+        ],
+    )
+    agent = _resumable(tmp_path, monkeypatch, model, context_window=16_000)
+    session = _session("session-1", runs=[_completed_run("past")])
+    seed_summary(agent.store, session, TEST_AGENT_SCOPE, "Earlier work summarized.")
+    seed_session(agent.store, session)
+    budget = ScheduledHistoryBudget(limit=1, source_event_id="$current")
+    ctx = replace(
+        make_turn_context(
+            session_id="session-1",
+            reply_to_event_id="$current",
+            requester_id="@user:localhost",
+            scheduled_history_budget=budget,
+        ),
+        prompt="Check the forecast.",
+        thread_history=[make_visible_message(body="older text", event_id="$older", timestamp=1000)],
+        supports_native_tool_approval=True,
+    )
+
+    await _resume(agent, await _pause_agent_reply(agent, ctx), scheduled_history_budget=budget)
+
+    first, paused, resumed = model.requests
+    assert any("older text" in text for text in _contents(first))
+    assert not _replayed_exchange(first)
+    [summary] = _summaries(paused.messages)
+    assert summary.meta.compaction_summary == "run"
+    assert all("older text" not in text for text in _contents(paused))
+    assert not _replayed_exchange(paused)
+    assert not _replayed_exchange(resumed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("resume_probe")
+@pytest.mark.parametrize("message_limit", [None, 3, 1], ids=["unchanged", "both-limits", "tighter"])
+async def test_agent_approval_keeps_the_history_that_fit_before_the_pause(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    message_limit: int | None,
+) -> None:
+    gates = ("gate", "gate-again") if message_limit is None else ("gate",)
+    turns = [calls(tool_call("approve_me", gate), metrics=usage(5, 1)) for gate in gates]
+    model = ScriptedModel([*turns, answer("Done.")])
+    agent = _resumable(tmp_path, monkeypatch, model, context_window=16_000)
+    assert agent.config.defaults.compaction is not None
+    agent.config.defaults.compaction.enabled = False
+    agent.config.agents["test_agent"].num_history_runs = 2
+    old, recent = _completed_run("old"), _completed_run("recent")
+    old.messages[-1].content = "wood " * 30_000
+    seed_session(agent.store, _session("session-1", runs=[old, recent]))
+    ctx = replace(make_turn_context(session_id="session-1"), prompt="Check it.", supports_native_tool_approval=True)
+
+    paused = await _pause_agent_reply(agent, ctx)
+    if message_limit is None:
+        with pytest.raises(ResponsePausedForApproval):
+            await _resume(agent, paused)
+        paused_again = agent.stored_runs()[-1]
+        assert paused_again.run_id == paused.run_id
+        paused = paused_again
+    else:
+        agent.config.agents["test_agent"].num_history_runs = None
+        agent.config.agents["test_agent"].num_history_messages = message_limit
+    await _resume(agent, paused)
+
+    first, *resumed = model.requests
+    fitted = _replayed_exchange(first)
+    assert fitted == [("user", "recent question"), ("assistant", "recent answer")]
+    expected = fitted[-message_limit:] if message_limit is not None else fitted
+    assert [_replayed_exchange(request) for request in resumed] == [expected] * len(gates)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("resume_probe")
+async def test_agent_approval_keeps_summary_only_replay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = ScriptedModel([calls(tool_call("approve_me", "gate"), metrics=usage(5, 1)), answer("Done.")])
+    agent = _resumable(tmp_path, monkeypatch, model, context_window=16_000)
+    assert agent.config.defaults.compaction is not None
+    agent.config.defaults.compaction.enabled = False
+    old = _completed_run("old")
+    old.messages[-1].content = "wood " * 30_000
+    session = _session("session-1", runs=[old])
+    seed_summary(agent.store, session, TEST_AGENT_SCOPE, "Earlier work summarized.")
+    seed_session(agent.store, session)
+    ctx = replace(make_turn_context(session_id="session-1"), prompt="Check it.", supports_native_tool_approval=True)
+
+    await _resume(agent, await _pause_agent_reply(agent, ctx))
+
+    first, resumed = model.requests
+    [summary] = _summaries(first.messages)
+    assert "Earlier work summarized." in summary.get_content_string()
+    assert _replayed_exchange(first) == [("user", summary.get_content_string())]
+    assert _replayed_exchange(resumed) == _replayed_exchange(first)
 
 
 @pytest.mark.asyncio
@@ -412,30 +813,14 @@ async def test_a_continuation_on_the_turns_own_session_replays_no_run_the_fold_s
     before = len(model.requests)
     plan = configured_replay_plan(history_settings=agent.build.history_settings, estimated_tokens=0)
 
-    events = resume_from_session(
-        agent.build.spec,
+    events = _resume_loop_events(
+        agent,
         paused,
-        _approved(paused),
-        storage=RunStorage(store=agent.store, session=agent.session, scope=TEST_AGENT_SCOPE),
-        settings=agent.build.history_settings,
+        ResumeDecisions(approved=_approved(paused)),
+        RunContext(run_id=paused.run_id, session=agent.session),
         plan=plan,
-        user_id=None,
-        hooks=agent_loop_hooks(
-            agent.build,
-            HookTurn(
-                config=agent.config,
-                runtime_paths=agent.runtime_paths,
-                model_name="default",
-                storage=RunStorage(store=agent.store, session=agent.session, scope=TEST_AGENT_SCOPE),
-                replay_plan=plan,
-                prompt_id=None,
-            ),
-        ),
-        persist=persist_to(agent.store, agent.session),
-        request_template=agent.build.request_template,
-        model_name="default",
     )
-    record = await forward_resume(events, None, paused=paused)
+    [record] = [event.record async for event in events if isinstance(event, RunFinished)]
 
     assert record.status is RunStatus.completed
     resumed = model.requests[before]
@@ -503,6 +888,36 @@ def _first_compacted(model: ScriptedModel) -> ModelRequest:
 
 def _contents(request: ModelRequest) -> list[str]:
     return [str(message.content) for message in request.messages]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("squad_probe")
+@pytest.mark.parametrize("member", [False, True], ids=["leader", "member"])
+async def test_team_mid_turn_compaction_builds_personal_fallback_with_turn_identity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    member: bool,
+) -> None:
+    team = squad_turn(
+        tmp_path,
+        monkeypatch,
+        leader=[*_delegations(1 if member else 4), answer("Done")],
+        writer=(
+            [*(calls(tool_call("dig", f"dig-{n}")) for n in range(5)), answer("Dug.")] if member else _big_answers(4)
+        ),
+        context_window=4000,
+    )
+    assert team.identity is not None
+    expected = replace(team.identity, agent_name="writer") if member else team.identity
+    build_model, fallback = _personal_fallback(team.config, monkeypatch)
+
+    assert (await team.respond()).endswith("Done")
+
+    assert _fallback_identities(build_model) == [expected]
+    assert len(fallback.requests) == 1
+    [summary] = _summaries(_first_compacted(team.models["writer-model" if member else "default"]).messages)
+    assert "Summary from personal fallback" in summary.get_content_string()
 
 
 @pytest.mark.asyncio
@@ -716,6 +1131,7 @@ async def test_team_approval_resume_after_mid_turn_compaction(
     assert isinstance(result, CompletedApprovalRun)
     assert ProbeToolkit.calls == ["dangerous"]
     resumed = team.models["default"].requests[before]
+    assert not any(is_compaction_status_message(message) for message in resumed.messages)
     [summary] = _summaries(resumed.messages)
     [paused_summary] = _summaries(paused_request.messages)
     assert summary.content == paused_summary.content
@@ -724,6 +1140,87 @@ async def test_team_approval_resume_after_mid_turn_compaction(
     assert stored is not None
     assert stored.summary is not None
     assert stored.summary.text == rows[-1].summary
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("squad_probe")
+async def test_team_approval_keeps_the_history_that_fit_before_the_pause(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    team = squad_turn(
+        tmp_path,
+        monkeypatch,
+        leader=[_delegation("call-team", "checker", "Check it", metrics=usage(5, 1)), answer("Consensus.")],
+        checker=[calls(tool_call("touch", "call-touch", label="sample")), answer("Checked.")],
+        approval_rules=[ApprovalRuleConfig(match="touch", action="require_approval")],
+        context_window=16_000,
+    )
+    assert team.config.defaults.compaction is not None
+    team.config.defaults.compaction.enabled = False
+    team.config.teams["squad"].num_history_runs = 2
+    old = _completed_team_run("old", team_id="squad")
+    recent = _completed_team_run("recent", team_id="squad")
+    old.messages[-1].content = "wood " * 30_000
+    seed_session(team.storage, _team_session(SESSION_ID, team_id="squad", runs=[old, recent]))
+    with pytest.raises(ResponsePausedForApproval) as raised:
+        await team.stream()
+
+    result = await team.resume(
+        raised.value.paused,
+        approved=True,
+        approvals=(member_approval("call-touch", "sample"),),
+    )
+
+    assert isinstance(result, CompletedApprovalRun)
+    first, resumed = team.models["default"].requests
+    fitted = _replayed_exchange(first)
+    assert fitted == [("user", "recent team question"), ("assistant", "recent team answer")]
+    assert _replayed_exchange(resumed) == fitted
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("squad_probe")
+async def test_saved_team_approval_reports_member_compaction_skip_without_editing_sent_result(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    summary_calls: SummaryCalls,
+) -> None:
+    team = squad_turn(
+        tmp_path,
+        monkeypatch,
+        leader=[_delegation("call-team", "checker", "Compact and then check"), answer("Leader done")],
+        checker=[
+            calls(tool_call("compact_context", "fold")),
+            calls(tool_call("touch", "call-touch", label="check")),
+            answer("Checker done"),
+        ],
+        approval_rules=[ApprovalRuleConfig(match="touch", action="require_approval")],
+        context_window=1_000_000,
+    )
+    checker = team.config.agents["checker"]
+    checker.tools = [*checker.tools, "compact_context"]
+    with pytest.raises(ResponsePausedForApproval) as raised:
+        await team.stream()
+    members = team.models["checker-model"].requests
+    sent = members[-1]
+    assert MID_TURN_COMPACTION_QUEUED_TEXT in _contents(sent)
+
+    result = await team.resume(
+        raised.value.paused,
+        approved=True,
+        approvals=(member_approval("call-touch", "check"),),
+    )
+
+    assert isinstance(result, CompletedApprovalRun)
+    assert not summary_calls.inputs
+    assert _contents(members[-1])[: len(sent.messages)] == _contents(sent)
+    saved, [member] = team.stored_runs()
+    _assert_compaction_result(member, MID_TURN_COMPACTION_QUEUED_TEXT)
+    resumed = team.models["default"].requests[-1]
+    [notice] = [message for message in resumed.messages if is_compaction_status_message(message)]
+    assert _PAUSE_SKIP in notice.get_content_string()
+    assert [message.id for message in saved.messages if is_compaction_status_message(message)] == [notice.id]
 
 
 def _answer_made_at(text: str, metrics: MessageMetrics, created_at: int) -> list[ScriptStep]:
@@ -866,18 +1363,21 @@ async def test_team_member_loop_compacts_run_locally(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("squad_probe")
-async def test_member_recalls_its_folded_output_after_its_own_delegation(
+@pytest.mark.parametrize("folded", [False, True], ids=["live", "folded"])
+async def test_member_recalls_its_output_after_its_own_delegation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     summary_calls: SummaryCalls,
+    folded: bool,
 ) -> None:
+    dig_rounds = 4 if folded else 0
     team = squad_turn(
         tmp_path,
         monkeypatch,
         leader=[_delegation("call-team", "writer", "Research it"), answer("All done.")],
         writer=[
             calls(tool_call("touch", "original", label="unique marker")),
-            *(calls(tool_call("dig", f"dig-{i}")) for i in range(4)),
+            *(calls(tool_call("dig", f"dig-{i}")) for i in range(dig_rounds)),
             calls(tool_call("run_subagent", "call-sub", agent_name="helper", task="Double-check")),
             calls(
                 tool_call("read_tool_output", "exact", tool_call_id="original"),
@@ -886,17 +1386,17 @@ async def test_member_recalls_its_folded_output_after_its_own_delegation(
             answer("Verified."),
         ],
         helper=[answer("Confirmed.")],
-        context_window=4000,
+        context_window=4000 if folded else None,
     )
 
     chunks = await team.stream()
 
     assert chunks[-1].content.endswith("All done.")
-    assert any("touched unique marker" in summary for summary in summary_calls.inputs)
     model = team.models["writer-model"]
-    before_delegation = model.requests[5]
-    assert _summaries(before_delegation.messages)
-    assert not any(m.tool_call_id == "original" for m in before_delegation.messages)
+    before_delegation = model.requests[1 + dig_rounds]
+    assert any("touched unique marker" in summary for summary in summary_calls.inputs) is folded
+    assert bool(_summaries(before_delegation.messages)) is folded
+    assert any(m.tool_call_id == "original" for m in before_delegation.messages) is not folded
     results = {m.tool_call_id: m.get_content_string() for m in model.requests[-1].messages if m.role == "tool"}
     assert "touched unique marker" in results["exact"]
     assert "touched unique marker" in results["search"]

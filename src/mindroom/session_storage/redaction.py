@@ -6,10 +6,12 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
+from mindroom.run_metadata_keys import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
 from mindroom.session_storage.codec import decoded_mapping, seen_event_ids, source_event_ids
 from mindroom.session_storage.dialect import relation
 from mindroom.session_storage.postgres_backend import PostgresSession
 from mindroom.session_storage.schema import NON_VISIBLE_RUN_STATUS_SQL, NON_VISIBLE_RUN_STATUS_VALUES
+from mindroom.usage.turn import predecessor_run_ids
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable, Sequence
@@ -104,10 +106,16 @@ def read_redaction_basis(
     holders: list[_Holder] = [
         (row.key, row.fold_event_ids, row.fold_seen_event_ids) for row in rows if row.id > barrier_id
     ]
-    for _, seq, status, raw_metadata in runs:
+    replies: dict[str, set[str]] = {}
+    # Latest first: only the run that ended a reply is linked to its message, and it names the runs that began the reply.
+    for run_id, seq, status, raw_metadata in sorted(runs, key=lambda run: run[1], reverse=True):
         if seq > retired_through or status in NON_VISIBLE_RUN_STATUS_VALUES:
             metadata = decoded_mapping(raw_metadata)
-            holders.append(((seq, 0), frozenset(source_event_ids(metadata)), frozenset(seen_event_ids(metadata))))
+            if reply := (metadata or {}).get(MATRIX_RESPONSE_EVENT_ID_METADATA_KEY):
+                for earlier in predecessor_run_ids(metadata):
+                    replies.setdefault(earlier, set()).add(reply)
+            seen = seen_event_ids(metadata) | replies.get(run_id, set())
+            holders.append(((seq, 0), frozenset(source_event_ids(metadata)), frozenset(seen)))
     return RedactionBasis(
         tuple(rows),
         tuple(sorted(holders, key=lambda h: h[0])),

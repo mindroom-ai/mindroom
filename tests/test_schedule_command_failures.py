@@ -140,7 +140,9 @@ async def test_cancel_whose_task_cannot_be_read(
 ) -> None:
     """A cancellation whose task read fails or raises says why, and changes nothing."""
     client = make_matrix_client_mock()
-    client.room_get_state_event = AsyncMock(side_effect=[failure])
+    client.room_get_state_event = AsyncMock(
+        side_effect=[nio.RoomGetStateEventError("missing slot", "M_NOT_FOUND"), failure],
+    )
     serve_task_state_events(client)
 
     reply = await _reply(tmp_path, f"!cancel_schedule {TASK_ID}", client=client)

@@ -9,8 +9,10 @@ from pathlib import Path
 import pytest
 
 from mindroom.live_frames import frames
-from mindroom.live_frames.frames import LiveDocs, fitted_tools, live_delta, live_frame, new_publisher_id
+from mindroom.live_frames.frames import LiveDocs, ToolFitCache, fitted_tools, live_delta, live_frame, new_publisher_id
 from mindroom.redaction import REDACTION_FAILED
+from mindroom.tool_jobs.runtime import BackgroundJob, format_job_handle
+from tests.tool_job_helpers import job_owner
 
 _FIXTURE = json.loads((Path(__file__).parent / "fixtures" / "live-frames-v1.json").read_text(encoding="utf-8"))
 
@@ -155,6 +157,36 @@ def test_a_job_handle_result_keeps_its_handle_in_frames() -> None:
     assert fitted_tools((short,), bare=0) == (short,)
     (short_bare,) = fitted_tools((short,), bare=1)
     assert json.loads(short_bare["result_preview"]) == minimal
+
+
+@pytest.mark.parametrize("custom_note", [False, True], ids=["generated", "tool-authored"])
+def test_running_job_handle_keeps_progress_when_only_wait_guidance_needs_cutting(custom_note: bool) -> None:
+    """A cut entry drops only generated guidance; a bare entry drops progress too."""
+    job = BackgroundJob(
+        "0123456789abcdef",
+        job_owner(),
+        "run_shell_command",
+        depth=0,
+        progress="Downloading package 2 of 3",
+    )
+    handle = json.loads(format_job_handle(job, wait_guidance=True))
+    if custom_note:
+        handle["note"] += " The package manager verifies checksums next."
+    raw = json.dumps(handle)
+    assert len(raw) > 200
+    tools = ({"type": "tool_call_completed", "tool_name": job.tool_name, "result_preview": raw},)
+    minimal = {"job_id": job.job_id, "tool": job.tool_name, "status": "running"}
+
+    cache = ToolFitCache()
+    (cut,) = fitted_tools(tools, bare=0, cache=cache)
+    (bare,) = fitted_tools(tools, bare=1, cache=cache)
+
+    preview = cut["result_preview"]
+    assert isinstance(preview, str)
+    assert len(preview) <= 200
+    assert json.loads(preview) == (minimal if custom_note else json.loads(format_job_handle(job)))
+    assert cut["clipped"] is True
+    assert json.loads(bare["result_preview"]) == minimal
 
 
 @pytest.mark.parametrize("service", [True, False, "true"])

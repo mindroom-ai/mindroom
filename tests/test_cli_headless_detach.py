@@ -462,12 +462,12 @@ def test_cancel_reports_completed_or_still_owned_turn(
 
 
 def test_killed_worker_is_persistently_lost_and_can_be_resumed(terminal: Terminal, model_server: ModelServer) -> None:
-    """SIGKILL releases the inherited lock, and status reconciles stale running state without an exit failure."""
+    """SIGKILL releases the inherited lock, and list reconciles stale state without an exit failure."""
     run = terminal.launch()
     _await_text_delta(run)
     os.kill(run["pid"], signal.SIGKILL)
     _until(lambda: not file_lock_is_held(terminal.directory(run) / "lock"), 5)
-    lost = terminal.invoke("status", run["session_id"])
+    [lost] = terminal.invoke("list")["sessions"]
     assert (lost["status"], lost["ok"], lost["error"]["type"]) == ("lost", False, "worker_lost")
     assert json.loads((terminal.directory(run) / "run.json").read_text()) == lost
     assert terminal.invoke("wait", run["session_id"], code=1) == lost

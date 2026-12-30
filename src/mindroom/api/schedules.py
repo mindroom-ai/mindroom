@@ -22,6 +22,7 @@ from mindroom.scheduling.errors import (
     ScheduledTaskStorageError,
     SchedulingError,
 )
+from mindroom.scheduling.history import with_retained_slot_settlements
 from mindroom.scheduling.tasks import (
     build_edited_scheduled_workflow,
     cancel_scheduled_task,
@@ -115,7 +116,7 @@ class CancelScheduleResponse(BaseModel):
 
 
 RoomFilter = Annotated[str | None, Query(description="Optional room ID or alias filter")]
-IncludeCancelled = Annotated[bool, Query(description="Include cancelled schedules in the result")]
+IncludeCancelled = Annotated[bool, Query(description="Include settled schedules retained by Matrix")]
 CancelRoomId = Annotated[str, Query(description="Room ID or alias containing the task")]
 
 
@@ -245,6 +246,13 @@ async def list_schedules(
                     runtime_paths=runtime_paths,
                     include_non_pending=include_cancelled,
                 )
+                if include_cancelled:
+                    room_tasks = await with_retained_slot_settlements(
+                        client,
+                        resolved_room_id,
+                        runtime_paths,
+                        room_tasks,
+                    )
         except ScheduledTaskStateReadError as e:
             unreadable_rooms.append(
                 UnreadableScheduleRoom(

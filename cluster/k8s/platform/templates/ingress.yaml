@@ -1,3 +1,18 @@
+{{- define "mindroom.platform.ingressAnnotations" -}}
+nginx.ingress.kubernetes.io/proxy-buffer-size: "16k"
+nginx.ingress.kubernetes.io/proxy-buffers-number: "8"
+nginx.ingress.kubernetes.io/proxy-read-timeout: {{ .Values.ingress.proxyReadTimeout | quote }}
+nginx.ingress.kubernetes.io/proxy-send-timeout: {{ .Values.ingress.proxySendTimeout | quote }}
+nginx.ingress.kubernetes.io/client-header-buffer-size: "16k"
+nginx.ingress.kubernetes.io/large-client-header-buffers: "4 32k"
+nginx.ingress.kubernetes.io/ssl-redirect: "true"
+nginx.ingress.kubernetes.io/ssl-protocols: "TLSv1.2 TLSv1.3"
+nginx.ingress.kubernetes.io/ssl-ciphers: "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256"
+{{- if .Values.ingress.enableConfigurationSnippet }}
+nginx.ingress.kubernetes.io/configuration-snippet: |
+  add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+{{- end }}
+{{- end -}}
 # Platform Services Ingress
 ---
 apiVersion: networking.k8s.io/v1
@@ -6,20 +21,8 @@ metadata:
   name: platform-ingress
   namespace: mindroom-{{ .Values.environment }}
   annotations:
-    nginx.ingress.kubernetes.io/proxy-buffer-size: "16k"
-    nginx.ingress.kubernetes.io/proxy-buffers-number: "8"
-    nginx.ingress.kubernetes.io/proxy-read-timeout: {{ .Values.ingress.proxyReadTimeout | quote }}
-    nginx.ingress.kubernetes.io/proxy-send-timeout: {{ .Values.ingress.proxySendTimeout | quote }}
-    nginx.ingress.kubernetes.io/client-header-buffer-size: "16k"
-    nginx.ingress.kubernetes.io/large-client-header-buffers: "4 32k"
     cert-manager.io/cluster-issuer: letsencrypt-prod
-    nginx.ingress.kubernetes.io/ssl-redirect: "true"
-    nginx.ingress.kubernetes.io/ssl-protocols: "TLSv1.2 TLSv1.3"
-    nginx.ingress.kubernetes.io/ssl-ciphers: "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256"
-    {{- if .Values.ingress.enableConfigurationSnippet }}
-    nginx.ingress.kubernetes.io/configuration-snippet: |
-      add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
-    {{- end }}
+    {{- include "mindroom.platform.ingressAnnotations" . | nindent 4 }}
 spec:
   ingressClassName: nginx
   rules:
@@ -65,3 +68,27 @@ spec:
     - api.{{ .Values.domain }}
     - webhooks.{{ .Values.domain }}
     secretName: platform-tls-cert
+
+---
+# Google puts the raw authorization code in the query. Disable access logging only for this path.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: platform-google-oauth-callback
+  namespace: mindroom-{{ .Values.environment }}
+  annotations:
+    {{- include "mindroom.platform.ingressAnnotations" . | nindent 4 }}
+    nginx.ingress.kubernetes.io/enable-access-log: "false"
+spec:
+  ingressClassName: nginx
+  rules:
+  - host: api.{{ .Values.domain }}
+    http:
+      paths:
+      - path: /oauth/google/callback
+        pathType: Exact
+        backend:
+          service:
+            name: platform-backend
+            port:
+              number: 8000

@@ -1,4 +1,4 @@
-"""Shared test helpers for process liveness and descriptor limits."""
+"""Shared test helpers for subprocesses and descriptor limits."""
 
 from __future__ import annotations
 
@@ -10,6 +10,59 @@ import pytest
 
 if TYPE_CHECKING:
     from types import ModuleType
+
+
+def with_sigterm_wait(script: str) -> str:
+    """Embed POSIX signal helpers without needing to import tests in the child."""
+    setup = """\
+import signal
+
+def block_sigterm():
+    # Arm before reporting readiness (before fork if either process reports it).
+    # Reset inherited SIG_IGN so an early TERM stays pending until sigwait.
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+
+def wait_for_sigterm():
+    signal.sigwait({signal.SIGTERM})
+
+def arm_sigterm_timeout(seconds):
+    # A default-action alarm need not interrupt sigwait (notably on Darwin).
+    # Block it before arming the timer, and consume it in the same wait as TERM.
+    signal.signal(signal.SIGALRM, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
+    signal.alarm(seconds)
+
+    def wait():
+        if signal.sigwait({signal.SIGTERM, signal.SIGALRM}) != signal.SIGTERM:
+            raise SystemExit('timed out waiting for SIGTERM')
+        signal.alarm(0)
+
+    return wait
+
+"""
+    return setup + script
+
+
+def fork_child_holding_stdio_script(*, parent_stderr: str = "", parent_exit_code: int = 0) -> str:
+    """Make a script whose parent reports the PID of a child that keeps stdio open."""
+    return with_sigterm_wait(f"""\
+import os
+import sys
+from pathlib import Path
+
+sys.stderr.write({parent_stderr!r})
+sys.stderr.flush()
+block_sigterm()
+if pid := os.fork():
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {{signal.SIGTERM}})
+    Path(sys.argv[1]).write_text(str(pid), encoding='utf-8')
+    sys.exit({parent_exit_code})
+
+arm_sigterm_timeout(30)()
+Path(sys.argv[2]).write_text('stopped', encoding='utf-8')
+os._exit(0)
+""")
 
 
 def ensure_high_fd_headroom(request: pytest.FixtureRequest, resource: ModuleType, min_fd: int) -> None:

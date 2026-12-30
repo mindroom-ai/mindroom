@@ -11,11 +11,12 @@ import pytest
 from mindroom.ai import run_delegated_child_response
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.config.models import DefaultsConfig, ModelConfig, ReasoningConfig
+from mindroom.config.models import DefaultsConfig, ModelConfig, ModelPricing, ReasoningConfig
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.custom_tools.workflow import WorkflowTools
 from mindroom.delegation.sessions import load_subagent
 from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.model_defaults import CODEX_GPT_ALIAS, CODEX_GPT_ENDPOINT
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.thread_models import resolve_thread_model_override, set_thread_model_override
 from mindroom.tool_jobs.instances import background_runtime_scope
@@ -30,8 +31,9 @@ from tests.delegation_helpers import (
     _runtime_paths,
     default_delegation_executor,
     direct_failure_text,
-    native_delegation_config,
+    inline_delegation_config,
     respond,
+    subagent_id_from_result,
 )
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
@@ -51,7 +53,7 @@ if TYPE_CHECKING:
 @pytest.fixture
 def restricted_config() -> Config:
     """A leader that delegates its work to a different model than it uses itself."""
-    return native_delegation_config(
+    return inline_delegation_config(
         {
             "leader": AgentConfig(
                 display_name="Leader",
@@ -78,20 +80,83 @@ def restricted_config() -> Config:
 
 
 @pytest.mark.asyncio
-async def test_allowed_model_catalogs(tmp_path: Path, restricted_config: Config) -> None:
-    """Only reasoning levels on offered aliases can add the catalog's reasoning hint."""
+@pytest.mark.parametrize("authored_price", [None, ModelPricing(input=1, output=2)], ids=["inherited", "conflicting"])
+async def test_allowed_model_catalogs(
+    tmp_path: Path,
+    restricted_config: Config,
+    authored_price: ModelPricing | None,
+) -> None:
+    """Show only allowed aliases, but use the ID and price their provider requests actually get."""
     caller = restricted_config.agents["leader"]
     caller.allowed_subagent_models, caller.default_subagent_model = ["plain"], "plain"
+    restricted_config.models["plain"] = ModelConfig(
+        provider="codex",
+        id=f"openai-codex/{CODEX_GPT_ALIAS}",
+        pricing=authored_price,
+    )
+    restricted_config.models["private-codex"] = ModelConfig(
+        provider="codex",
+        id=CODEX_GPT_ENDPOINT,
+        pricing=ModelPricing(input=2, output=8, cache_read=0.2),
+    )
     delegate = DelegateTools("leader", _runtime_paths(tmp_path), restricted_config, tmp_path)
     workflow = WorkflowTools(restricted_config, "leader")
     run = toolkit_offers(delegate, "run_subagent").parameters["properties"]["model"]["description"]
     write = toolkit_offers(workflow, "workflow_write").parameters["properties"]["source"]["description"]
     help_text = await workflow.workflow_read(action="help")
-    assert "Available models: plain." in run
-    assert "Available models: plain." in write
-    assert "\nModels: plain.\n" in help_text
+    choice = (
+        f"plain ({CODEX_GPT_ENDPOINT}) [self-copy default]: unknown ctx, 2/8/0.2/2 "
+        "(rates in USD/1M tokens: input/output/cache-read/cache-write)."
+    )
+    assert f"Available models: {choice}" in run
+    assert f"Available models: {choice}" in write
+    assert f"\nModels: {choice}\n" in help_text
     for text in (run, write, help_text):
-        assert all(leak not in text for leak in ("default (lead)", "default[", "fast[", "append @<level>"))
+        assert all(
+            leak not in text for leak in ("default (lead)", "default[", "fast[", "append @<level>", "private-codex")
+        )
+
+
+@pytest.mark.asyncio
+async def test_self_copy_catalogs_mark_the_scoped_default(tmp_path: Path, restricted_config: Config) -> None:
+    """The room and resolved thread choose the default unless a self-copy default is configured."""
+    config, paths, identity = restricted_config, _runtime_paths(tmp_path), replace(_identity(), thread_id=None)
+    caller = config.agents["leader"]
+    caller.default_subagent_model = None
+    caller.allowed_subagent_models = ["default", "fast", "plain"]
+    delegate = DelegateTools("leader", paths, config, tmp_path, execution_identity=identity)
+    workflow = WorkflowTools(config, "leader", identity.room_id, paths)
+
+    async def assert_default(choice: str | None, selected: str = "") -> None:
+        run = toolkit_offers(delegate, "run_subagent").parameters["properties"]["model"]["description"]
+        write = toolkit_offers(workflow, "workflow_write").parameters["properties"]["source"]["description"]
+        help_text = await workflow.workflow_read(action="help")
+        marker = f" [self-copy default{selected}]"
+        for text in (run, write, help_text):
+            if choice is None:
+                assert " [self-copy default" not in text
+                assert "fast[" not in text
+            else:
+                assert text.count(marker) == 1
+                assert f"{choice}{marker}" in text
+
+    set_room_model_override(paths, room_id="!room:example.org", model_name="plain")
+    await assert_default("plain")
+    set_thread_model_override(
+        paths,
+        thread_id="$thread",
+        model_name="fast@high",
+        entity_names=("leader",),
+        config=config,
+    )
+    with tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=identity)):
+        await assert_default("fast[*high]")
+        config.models["fast"].reasoning = ReasoningConfig(levels=["low", "high"], default="low")
+        await assert_default("fast[*low|high]", ": fast@high")
+        caller.allowed_subagent_models = ["default", "plain"]
+        await assert_default(None)
+        caller.default_subagent_model = "default"
+        await assert_default("default[*high] (lead)")
 
 
 @pytest.mark.asyncio
@@ -247,12 +312,43 @@ async def test_running_child_can_switch_only_to_allowed_models(
 
 
 @pytest.mark.asyncio
-async def test_native_delegation_prepares_inherited_model_with_live_config(
+async def test_a_child_of_a_resumed_team_reply_continues_on_the_model_it_switched_to(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     restricted_config: Config,
 ) -> None:
-    """A parked parent runs its native child on the model the live policy actually authorized."""
+    """Only the resumed team reply itself is held to its models; the child's own turn can still continue."""
+    config, paths, identity = restricted_config, _runtime_paths(tmp_path), _identity()
+    config.agents["leader"].allowed_subagent_models = ["fast", "plain"]
+    config.agents["worker"].tools = ["thread_model"]
+    entity_ids(config, paths)
+    context = replace(
+        _delegate_runtime_context(config, paths, execution_identity=identity),
+        _resumed_team_reply=True,
+    )
+    switch = tool_call("thread_model", "switch", action="switch", model_name="fast", when="after-toolcall")
+    providers = ScriptedAgents({"worker": ScriptedModel([calls(switch), answer("Switched")])})
+    providers.install(monkeypatch)
+    tools = DelegateTools(
+        "leader",
+        paths,
+        config,
+        tmp_path,
+        identity,
+        delegation_executor=default_delegation_executor(),
+    )
+    with tool_runtime_context(context):
+        assert "Switched" in str(await tools.run_subagent("Report", agent_name="worker", model="plain"))
+    assert providers.built_models == ["plain", "fast"]
+
+
+@pytest.mark.asyncio
+async def test_inline_delegation_prepares_inherited_model_with_live_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    restricted_config: Config,
+) -> None:
+    """An inline child selects its inherited model from the live config."""
     config, paths = restricted_config, _runtime_paths(tmp_path)
     config.agents["worker"].model = "default@high"
     child = ScriptedModel([answer("From fast")])
@@ -265,27 +361,29 @@ async def test_native_delegation_prepares_inherited_model_with_live_config(
     )
     leader = DelegatingLeader(config, paths, context.execution_identity, providers)
     with tool_runtime_context(context):
-        paused = await leader.turn(
-            calls(tool_call("run_subagent", "report", task="Report", agent_name="worker")),
+
+        async def reload() -> None:
+            nonlocal live
+            live = config.model_copy(deep=True)
+            live.agents["worker"].model = "fast"
+
+        run = await leader.reply(
+            [Await(reload), *calls(tool_call("run_subagent", "report", task="Report", agent_name="worker"))],
             answer("Done"),
         )
-        assert paused.status is RunStatus.paused
-        live = config.model_copy(deep=True)
-        live.agents["worker"].model = "fast"
-        run = await leader.drive(paused, run_delegated_child_response)
     assert "From fast" in str(answer_of(run, "report").content)
     assert providers.built_models[-1] == "fast"
     assert len(child.requests) == 1
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("native", [False, True], ids=["direct", "native"])
+@pytest.mark.parametrize("through_loop", [False, True], ids=["direct-tool", "inline-turn"])
 async def test_follow_up_reauthorizes_the_saved_model(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     restricted_config: Config,
     *,
-    native: bool,
+    through_loop: bool,
 ) -> None:
     """Neither a follow-up nor a prepared child can run a saved model after the caller's policy changes."""
     config, paths, identity = restricted_config, _runtime_paths(tmp_path), _identity()
@@ -310,7 +408,7 @@ async def test_follow_up_reauthorizes_the_saved_model(
     )
 
     async def follow(subagent_id: str, turn: str) -> str:
-        if not native:
+        if not through_loop:
             result = await tools.continue_subagent(subagent_id, "Next")
             return direct_failure_text(result) if isinstance(result, ToolOutcome) else str(result)
         call = tool_call("continue_subagent", turn, subagent_id=subagent_id, message="Next")
@@ -319,7 +417,7 @@ async def test_follow_up_reauthorizes_the_saved_model(
 
     with tool_runtime_context(context):
         first = await tools.run_subagent("Report", agent_name="worker", model="fast@high")
-        subagent_id = str(first).split("Subagent ID: ")[1].splitlines()[0]
+        subagent_id = subagent_id_from_result(first)
         assert "Follow-up" in await follow(subagent_id, "allowed")
         live = config.model_copy(deep=True)
         live.agents["leader"].default_subagent_model, live.agents["leader"].allowed_subagent_models = "plain", ["plain"]
@@ -329,7 +427,7 @@ async def test_follow_up_reauthorizes_the_saved_model(
         assert refusal in result
         assert "fast" not in result
         assert "@high" not in result
-        if not native:
+        if not through_loop:
             child = await load_subagent(subagent_id, owner=owner, config=config, runtime_paths=paths, depth=0)
             assert (
                 await run_delegated_child_response(
@@ -342,6 +440,56 @@ async def test_follow_up_reauthorizes_the_saved_model(
                 == refusal
             )
     assert len(child_model.requests) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("through_loop", [False, True], ids=["direct-tool", "inline-turn"])
+async def test_follow_up_model_override_replaces_the_saved_choice(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    restricted_config: Config,
+    through_loop: bool,
+) -> None:
+    """The new choice needs its own permission and becomes the default for this child only."""
+    config, paths, owner = restricted_config, _runtime_paths(tmp_path), _identity()
+    config.models["plain"] = ModelConfig(provider="anthropic", id="test-alternate")
+    set_thread_model_override(
+        paths,
+        thread_id="$thread",
+        model_name="default@high",
+        entity_names=("worker",),
+        config=config,
+    )
+    child_model = ScriptedModel([answer("First"), answer("Switched"), answer("Still switched")])
+    providers = ScriptedAgents({"worker": child_model, "leader": ScriptedModel([])})
+    providers.install(monkeypatch)
+    context = _delegate_runtime_context(config, paths, execution_identity=owner)
+    owner = context.execution_identity
+    leader = DelegatingLeader(config, paths, owner, providers)
+    tools = DelegateTools("leader", paths, config, tmp_path, owner, delegation_executor=default_delegation_executor())
+
+    async def follow(turn: str, *, model: str | None = None) -> str:
+        if through_loop:
+            call = tool_call("continue_subagent", turn, subagent_id=subagent_id, message=turn, model=model)
+            run = await leader.reply(calls(call), answer("Done"), run_id=turn)
+            return str(answer_of(run, turn).content)
+        result = await tools.continue_subagent(subagent_id, turn, model=model)
+        return direct_failure_text(result) if isinstance(result, ToolOutcome) else str(result)
+
+    with tool_runtime_context(context):
+        first = await tools.run_subagent("Report", agent_name="worker", model="fast@high")
+        subagent_id = subagent_id_from_result(first)
+        original = await load_subagent(subagent_id, owner=owner, config=config, runtime_paths=paths, depth=0)
+        assert "model is not allowed" in await follow("denied", model="plain")
+        assert len(child_model.requests) == 1
+        config.agents["leader"].allowed_subagent_models = ["fast", "plain"]
+        assert "Switched" in await follow("switch", model="plain")
+        assert "Still switched" in await follow("keep")
+        child = await load_subagent(subagent_id, owner=owner, config=config, runtime_paths=paths, depth=0)
+    assert (child.session_id, child.requested_model_name) == (original.session_id, "plain")
+    assert resolve_thread_model_override(paths, "$thread", config=config).active == {"worker": "default@high"}
+    assert [ref for ref in providers.built_models if ref != "default"] == ["fast@high", "plain", "plain"]
+    assert [m.content for m in child_model.requests[-1].messages if m.role == "assistant"] == ["First", "Switched"]
 
 
 @pytest.mark.asyncio
@@ -371,7 +519,7 @@ async def test_follow_up_does_not_disclose_a_removed_reasoning_level(
     with tool_runtime_context(context):
         result = await tools.run_subagent("Report", agent_name="worker", model="fast@high")
         assert "First" in str(result)
-        subagent_id = str(result).split("Subagent ID: ")[1].splitlines()[0]
+        subagent_id = subagent_id_from_result(result)
         live = config.model_copy(deep=True)
         live.models["fast"].reasoning = ReasoningConfig(levels=["low"], default="low")
         assert direct_failure_text(await tools.continue_subagent(subagent_id, "Next")) == (
@@ -406,19 +554,22 @@ def test_tool_schemas_only_add_the_self_copy_note_when_configured(tmp_path: Path
     assert "Omit model on self-copies" not in delegate + workflow
     config.agents["leader"].default_subagent_model = "default"
     note = "Omit model on self-copies to use default unless the profile sets it."
-    assert descriptions() == (f"{delegate} {note}", f"{workflow}\n{note}")
+    assert descriptions() == (
+        f"{delegate} Fresh self-copy default: default (unless the profile sets it).",
+        f"{workflow}\n{note}",
+    )
     config.agents["leader"].delegate_to = ["worker"]
-    assert descriptions() == (delegate, f"{workflow}\n{note}")
+    assert descriptions() == (delegate.replace(" [self-copy default]", ""), f"{workflow}\n{note}")
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("native", [False, True], ids=["direct", "native"])
+@pytest.mark.parametrize("through_loop", [False, True], ids=["direct-tool", "inline-turn"])
 @pytest.mark.parametrize("agent_name", [None, "worker"], ids=["self", "named"])
 @pytest.mark.parametrize("model", [None, "alternate", "alternate@high", "missing", "alternate@xhigh", "", "   "])
 async def test_subagent_model_selection(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    native: bool,
+    through_loop: bool,
     agent_name: str | None,
     model: str | None,
 ) -> None:
@@ -471,7 +622,7 @@ async def test_subagent_model_selection(
     monkeypatch.setattr("mindroom.providers.registry.build_model_provider", build)
 
     with tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=identity)):
-        if native:
+        if through_loop:
             text = await respond(
                 "leader",
                 "Delegate",
@@ -526,7 +677,7 @@ async def test_subagent_model_selection(
 
 
 def test_run_subagent_offers_model_aliases_with_ids_and_reasoning_levels(tmp_path: Path) -> None:
-    """The override stays an alias, with a distinct configured model ID shown for reference."""
+    """The alias has its ID, reasoning levels, default marker, and configured context and rates."""
     config = Config(
         agents={"leader": AgentConfig(display_name="Leader", delegate_to=["leader"])},
         models={
@@ -534,9 +685,11 @@ def test_run_subagent_offers_model_aliases_with_ids_and_reasoning_levels(tmp_pat
                 provider="openrouter",
                 id="openai/gpt-6.2-sol",
                 reasoning=ReasoningConfig(levels=["low", "high"], default="high"),
+                context_window=200_000,
+                pricing=ModelPricing(input=2, output=8, cache_read=0.2),
             ),
             "devstral": ModelConfig(provider="ollama", id="devstral"),
-            "default": ModelConfig(provider="anthropic", id="claude-opus-5-5"),
+            "default": ModelConfig(provider="anthropic", id="claude-opus-5-6"),
             "unspecified": ModelConfig(provider="openai", id=""),
         },
         defaults=DefaultsConfig(tools=[]),
@@ -548,7 +701,11 @@ def test_run_subagent_offers_model_aliases_with_ids_and_reasoning_levels(tmp_pat
     assert function.parameters["properties"]["model"]["description"] == (
         "Model name or name@level override. "
         "Available models (append @<level> for reasoning effort; * = default): "
-        "default (claude-opus-5-5), devstral, sol[low|*high] (openai/gpt-6.2-sol), unspecified."
+        "default (claude-opus-5-6) [self-copy default]: unknown ctx, unknown rates; "
+        "devstral: unknown ctx, unknown rates; "
+        "sol[low|*high] (openai/gpt-6.2-sol): 200k ctx, 2/8/0.2/2; "
+        "unspecified (unknown ID): unknown ctx, unknown rates "
+        "(rates in USD/1M tokens: input/output/cache-read/cache-write)."
     )
 
 
@@ -611,6 +768,7 @@ async def test_run_subagent_description_fits_when_all_options_are_offered(tmp_pa
     assert "No new Matrix thread." in description
     assert "Waits inline" not in description
     assert "background_after" not in description
+    assert "Subagents that run at the same time can message each other." in description
     assert "Matrix approvals pause the child." in description
     assert "stable subagent ID and audit ref" in description
     assert "Available models" not in description
@@ -630,8 +788,8 @@ async def test_run_subagent_description_fits_when_all_options_are_offered(tmp_pa
     assert "verifier: Checks correctness" in properties["profile"]["description"]
     model_description = properties["model"]["description"]
     assert (
-        "Available models (append @<level> for reasoning effort; * = default): default (gpt-6-astra), "
-        in model_description
+        "Available models (append @<level> for reasoning effort; * = default): "
+        "default (gpt-6-astra) [self-copy default]: unknown ctx, unknown rates; " in model_description
     )
     for name in reasoning_models:
         assert f"{name}[*low|high] (gpt-6.2-sol)" in model_description

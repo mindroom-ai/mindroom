@@ -529,10 +529,10 @@ async def test_hook_matrix_admin_created_room_survives_lifecycle_cleanup(
         room_ids: list[str],
         *,
         leave_room_action: Callable[[str], Awaitable[bool]],
-    ) -> list[str]:
+    ) -> set[str]:
         assert callable(leave_room_action)
         left_room_ids.extend(room_ids)
-        return room_ids
+        return set()
 
     monkeypatch.setattr(
         "mindroom.bot_room_lifecycle.get_joined_rooms",

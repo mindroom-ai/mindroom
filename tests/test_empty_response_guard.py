@@ -12,9 +12,10 @@ from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
-from mindroom.constants import AI_RUN_METADATA_KEY, resolve_runtime_paths
+from mindroom.constants import resolve_runtime_paths
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.response_turn import TurnSinks
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.timing import DispatchPipelineTiming
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for

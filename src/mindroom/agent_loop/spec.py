@@ -5,15 +5,16 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from mindroom.tool_system.invocation import ToolCallContext
+from mindroom.tool_system.invocation import ToolCallContext, ToolSearchState
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from mindroom.history.tool_output_lookup import ToolOutputReader
-    from mindroom.history.types import HistoryScope
+    from mindroom.history.types import HistoryScope, MidTurnCompactionRequest
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider
+    from mindroom.llm.runs import ToolExecution
     from mindroom.session_storage.types import ConversationSession
     from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction
 
@@ -37,6 +38,7 @@ class AgentSpec:
     toolkits: tuple[AdaptedToolkit, ...]
     max_tool_calls_per_turn: int | None = None
     max_model_calls_per_turn: int | None = None
+    thread_worker_key: str | None = None
     functions: Mapping[str, ToolFunction] = field(init=False, repr=False, compare=False)
     model_functions: Mapping[str, ToolFunction] = field(init=False, repr=False, compare=False)
 
@@ -80,9 +82,10 @@ class RunContext:
     run stores none of its team's. ``history_scope`` is the stored conversation a team run and its member runs belong
     to, which tools that address history by scope read; None for an agent's own run, whose scope is its agent's.
     ``model_name`` is the configured model the run resolved, which its tool calls carry; a team's member runs carry
-    the leader's. ``compaction_requests`` maps scopes queued for immediate compaction to their optional focus.
+    the leader's. ``compaction_requests`` maps scopes to their queued mid-turn compaction requests.
     Team members share the leader's requests. None means the caller executes tools without a following model loop.
-    ``tool_output_reader`` lets the run's tools recall eligible tool results.
+    ``tool_output_reader`` lets the run's tools recall eligible tool results. ``tool_search_state`` deduplicates
+    portable search results; a member run gets fresh state when copied from the leader.
     """
 
     run_id: str
@@ -92,8 +95,9 @@ class RunContext:
     metadata: dict[str, Any] | None = None
     history_scope: HistoryScope | None = None
     model_name: str | None = None
-    compaction_requests: dict[HistoryScope, str | None] | None = field(default_factory=dict)
+    compaction_requests: dict[HistoryScope, MidTurnCompactionRequest] | None = field(default_factory=dict)
     tool_output_reader: ToolOutputReader | None = None
+    tool_search_state: ToolSearchState = field(default_factory=ToolSearchState, init=False, repr=False, compare=False)
 
     @property
     def session_id(self) -> str:
@@ -105,7 +109,12 @@ class RunContext:
         """Return the state the run's tool calls share, its session's."""
         return self.session.session_state
 
-    def call_context(self, call_id: str, *, human_approved: bool = False) -> ToolCallContext:
+    def call_context(
+        self,
+        call_id: str,
+        *,
+        execution: ToolExecution | None = None,
+    ) -> ToolCallContext:
         """Return the context of the call ``call_id`` this run makes, sharing the run's state and scope."""
         return ToolCallContext(
             run_id=self.run_id,
@@ -118,7 +127,10 @@ class RunContext:
             model_name=self.model_name,
             compaction_requests=self.compaction_requests,
             tool_output_reader=self.tool_output_reader,
-            human_approved=human_approved,
+            tool_search_state=self.tool_search_state,
+            human_approved=execution is not None and execution.human_approved,
+            approved_worker_digest=execution.approved_worker_digest if execution is not None else None,
+            worker_approval_options=execution.worker_approval_options if execution is not None else None,
         )
 
 

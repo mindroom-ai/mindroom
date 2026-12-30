@@ -50,7 +50,9 @@ A hosted instance runs only while its subscription entitles it, and its data is 
 | Entitled on a different tier while running | Re-provisioned with the tier's resources | Same key with the tier's limit | Kept |
 | Entitled on a cheaper tier while stopped by the customer | Stays stopped, and is redeployed for its tier once the customer starts it | Limit lowered to the tier's budget | Kept |
 
-A `past_due` subscription keeps running only if it has had a successful payment; one that never paid is treated as `unpaid` and stops.
+New hosted signups do not include a free trial.
+Other than an existing unexpired trial, a Stripe subscription can run an instance only after a successful payment for a positive amount on that subscription.
+A zero-charge first invoice does not unlock service, and a failed renewal of a paid subscription keeps its retry grace period.
 Customers whose instance is stopped for an inactive subscription see a dashboard banner with the teardown date and a link to billing.
 While the subscription stays active, an instance a customer or admin stopped manually is never restarted automatically.
 If the subscription becomes inactive, MindRoom holds that instance like any other, and restoring billing starts it again.
@@ -62,11 +64,12 @@ Until the period ends, `Reactivate subscription` on the `Billing` page opens the
 The grace period defaults to 30 days, is at least 1 day, and is set with `cleanupScheduler.teardownGraceDays` (`INSTANCE_TEARDOWN_GRACE_DAYS`).
 The platform operator enables the nightly job that applies this lifecycle, as described in [Subscription Lifecycle](https://docs.mindroom.chat/deployment/saas-platform/#subscription-lifecycle).
 
-Each tier's AI budget is its `included_ai_budget_usd` in `pricing-config.yaml`, and a tier without one gets a zero-dollar limit.
-A plan change or resubscription on another tier always gets that tier's budget and resources, never those of a pricier earlier tier.
+Existing hosted trials run to their scheduled end and include up to $5 of AI usage total (less if the plan includes less), with no reset during the trial.
+Plans without an included AI budget, including BYOK, get no included usage during the trial or after it.
+A hosted Stripe subscription unlocks its plan's monthly AI allowance only after the first successful payment for a positive amount on that subscription.
+Paid allowances reset on the first day of each UTC month, not on the Stripe billing date.
 Plan changes keep the instance's existing OpenRouter key and its accumulated usage.
 Downgrading never shrinks an instance's storage volumes, so a downgrade from `pro` keeps its larger volumes.
-Each Stripe customer gets a plan's trial only once, so cancelling and checking out again starts a paid subscription.
 
 ## Hosted Workspace Members
 
@@ -91,7 +94,15 @@ Ban them from shared rooms (including `#lobby`) in MindRoom Chat.
 Kicking alone still lets them rejoin public rooms.
 On workspaces with personal agents, a removed member can still use an existing session to access their private Mind and spend the workspace's model budget until the owner removes or disables personal agents or resets the instance.
 
+## Export hosted account data
+
+In the hosted dashboard, go to **Settings → Privacy & Data → Export My Data** to download a JSON file of your hosted account records, including subscriptions, instances, payments, and account activity.
+The download does not contain Matrix conversation history; see [Thread Exports](https://docs.mindroom.chat/thread-exports/) to save a conversation thread separately.
+You can export your account data before requesting deletion or while deletion is pending.
+
 ## Account Deletion
+
+[Download your hosted account data](#export-hosted-account-data) before deleting your account if you want to keep a copy.
 
 Request deletion of a hosted account from the platform dashboard under `Settings` -> `Delete Account`, or with `POST /my/gdpr/request-deletion` and the JSON body `{"confirmation": true}`.
 Without that confirmation, the API only returns a warning and schedules nothing.

@@ -786,8 +786,8 @@ def test_dashboard_agent_keys_offers_connect_before_provisioning_an_oauth_client
         "local_provisioning_client_credentials_from_env",
         Mock(return_value=("test-pairing-id", "test-pairing-proof")),
     )
-    provision = AsyncMock(return_value=("test-client", "test-secret"))
-    monkeypatch.setattr(google_oauth, "_fetch_provisioned_google_client", provision)
+    provision = AsyncMock(return_value={"client_id": "test-client", "client_secret": "test-secret"})
+    monkeypatch.setattr(google_oauth, "_fetch_paired_desktop_client", provision)
 
     drive = _service(client, "drive")["oauth"]
     provision.assert_not_awaited()

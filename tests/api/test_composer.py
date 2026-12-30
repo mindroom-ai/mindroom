@@ -8,6 +8,7 @@ import sqlite3
 from contextlib import closing
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from functools import partial
 from threading import Event
 from typing import TYPE_CHECKING
 from unittest.mock import create_autospec
@@ -28,23 +29,25 @@ from mindroom.api import composer, main
 from mindroom.api.app_state import app_state
 from mindroom.api.client_sessions import client_session_store
 from mindroom.budgets.monitor import BudgetMonitor
-from mindroom.budgets.pricing import model_prices
-from mindroom.budgets.spend import collect_monthly_spend
 from mindroom.config.main import Config, ConfigRuntimeValidationError
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.entity_resolution import current_entity_id, persist_offline_entity_accounts
-from mindroom.llm.errors import ProviderUnavailable
-from mindroom.llm.provider import TurnCompleted
+from mindroom.llm.errors import AuthenticationFailed, ModelSafeguardRefusal, ProviderError, ProviderUnavailable
+from mindroom.llm.provider import ReasoningDelta, TurnCompleted, UsageReported
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.providers import registry
 from mindroom.providers.openai.codex_auth import shared_codex_home, user_codex_home, write_codex_auth
+from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.refusal import refusal_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from tests.api.conftest import publish_api_config
+from tests.fakes.scripted_model import Await, ScriptedModel, answer
 from tests.minimal_agent_fixtures import ScriptedProvider
+from tests.providers.golden_support import pipeline_provider
 from tests.runtime_fakes import bind_test_embedded_runtime
+from tests.scripted_agent_helpers import raising
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -62,7 +65,7 @@ _ALICE = "@alice:localhost"
 _BOB = "@bob:localhost"
 _IN_FIX = {"mode": "fix", "target_text": "um i have a typo"}
 _PRIMARY = {"provider": "synthetic", "id": "test-model", "tags": ["local"]}
-_REAL_BUILD_MODEL_PROVIDER = registry.build_composer_model_provider
+_REAL_BUILD_MODEL_PROVIDER = registry._build_composer_model_provider
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("enforce_turn_authorization")]
 
 
@@ -81,6 +84,8 @@ class _Provider(ScriptedProvider):
     failure: Exception | None = None
     stop_reason: StopReason | None = None
     metrics: MessageMetrics | None = None
+    billed_requests: tuple[TokenCounts, ...] | None = None
+    prior_attempt: TokenCounts | None = None
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         self.arrived.put_nowait(None)
@@ -88,10 +93,15 @@ class _Provider(ScriptedProvider):
             await self.gate.wait()
         if self.failure is not None:
             raise self.failure
+        if self.prior_attempt is not None:
+            await request.on_send({})
+            yield UsageReported(MessageMetrics(tokens=self.prior_attempt), final=False)
         async for event in super().stream(request):
             if isinstance(event, TurnCompleted):
                 message = replace(event.message, metrics=self.metrics) if self.metrics is not None else event.message
                 yield replace(event, message=message, stop_reason=self.stop_reason or event.stop_reason)
+            elif isinstance(event, UsageReported) and self.metrics is not None:
+                yield replace(event, usage=self.metrics, request_tokens=self.billed_requests)
             else:
                 yield event
 
@@ -112,6 +122,8 @@ class _Api:
 
     def usage_rows(self) -> list[str]:
         db = self.paths.storage_root / "system" / "sessions" / "system.db"
+        if not db.exists():
+            return []
         with closing(sqlite3.connect(db)) as conn:
             return [usage for (usage,) in conn.execute("SELECT usage_data FROM system_sessions_usage")]
 
@@ -134,8 +146,8 @@ async def api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[
     )
     main.initialize_api_app(main.app, paths)
     provider = _Provider()
-    build = create_autospec(registry.build_composer_model_provider, return_value=provider)
-    monkeypatch.setattr(registry, "build_composer_model_provider", build)
+    build = create_autospec(registry._build_composer_model_provider, return_value=provider)
+    monkeypatch.setattr(registry, "_build_composer_model_provider", build)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=main.app),
         base_url="http://mindroom.test",
@@ -496,11 +508,13 @@ async def test_partial_model_output_cannot_replace_draft(api: _Api, stop_reason:
     assert (response.status_code, response.json()) == (502, {"detail": "Model returned an incomplete rewrite"})
 
 
-async def test_personal_codex_uses_only_the_canonical_requesters_login(api: _Api) -> None:
+@pytest.mark.parametrize("slot", [None, "work"])
+async def test_personal_codex_uses_only_the_canonical_requesters_login(api: _Api, slot: str | None) -> None:
     """Only the signed-in owner can use a personal model, including through the owner's configured alias."""
     alias = "@alicealias:localhost"
+    extra = {"auth_scope": "user"} if slot is None else {"auth_scope": "user", "connection": slot}
     api.publish(
-        models={"default": {"provider": "codex", "id": "gpt-6.2-sol", "extra_kwargs": {"auth_scope": "user"}}},
+        models={"default": {"provider": "codex", "id": "gpt-6.2-sol", "extra_kwargs": extra}},
         authorization={"aliases": {_ALICE: [alias]}},
     )
     write_codex_auth(
@@ -513,7 +527,7 @@ async def test_personal_codex_uses_only_the_canonical_requesters_login(api: _Api
     assert missing.status_code == 503
     assert "Connect your Codex account" in missing.json()["detail"]
     api.build.side_effect = None  # Don't send the draft to Codex once the test login is present.
-    home = user_codex_home(api.paths.storage_root, _ALICE)
+    home = user_codex_home(api.paths.storage_root, _ALICE, slot)
     write_codex_auth(
         home,
         {"auth_mode": "chatgpt", "tokens": {"access_token": "stored-test-access", "refresh_token": "saved"}},
@@ -563,9 +577,22 @@ async def test_zero_cap_uses_fallback_without_dispatching_paid_model(api: _Api, 
 @pytest.mark.parametrize("refused", [False, True], ids=["success", "refusal"])
 async def test_billed_rewrite_counts_immediately_and_after_a_restart(api: _Api, *, refused: bool) -> None:
     """Count reported usage once, without reopening access to paid models while the restart scan is pending."""
+    primary = _PRIMARY
+    if refused:
+        # A refusal carries the adapter's provider route and usage in its error rather than a finished turn.
+        api.provider.identity = replace(api.provider.identity, provider="OpenAI Responses")
+        primary = {"provider": "openai", "id": api.provider.identity.id, "api_key": "test-key"}
     config = api.publish(
         models={
-            "default": _PRIMARY | {"id": api.provider.identity.id, "pricing": {"input": 100, "output": 100}},
+            "default": primary
+            | {
+                "id": api.provider.identity.id,
+                "pricing": {
+                    "input": 10,
+                    "output": 10,
+                    "tiers": [{"above_input_tokens": 8, "input": 100, "output": 100}],
+                },
+            },
             "fallback": _PRIMARY,
         },
         budgets={"monthly_limit_usd": 0.0005, "fallback_model": "fallback"},
@@ -580,19 +607,16 @@ async def test_billed_rewrite_counts_immediately_and_after_a_restart(api: _Api, 
         api.build.return_value = WrappedProvider(api.provider, refusal_stream)
     response = await api.request("POST", target_text=draft)
     assert response.status_code == (502 if refused else 200)
+    if refused:
+        assert response.json() == {"detail": "Could not rewrite the draft."}
     [usage] = api.usage_rows()
     row = json.loads(usage)
     assert (row["kind"], row["user_id"]) == ("composer_edit", _ALICE)
     assert draft not in usage
     assert (await api.request("GET")).json()["model"] == "fallback"
-    snapshot = await asyncio.to_thread(
-        collect_monthly_spend,
-        config,
-        api.paths,
-        datetime.now(UTC),
-        model_prices(config),
-    )
-    assert snapshot.spend_usd == {_ALICE: pytest.approx(0.001)}
+    assert (await api.request("GET", _BOB)).json()["model"] == "default"
+    [spent] = monitor.status().users
+    assert (spent.user_id, spent.spend_usd) == (_ALICE, pytest.approx(0.001))
 
     restarted_monitor = BudgetMonitor(runtime_paths=api.paths, config_provider=lambda: config)
     bind_test_embedded_runtime(main.app, budget_monitor=restarted_monitor)
@@ -607,7 +631,168 @@ async def test_billed_rewrite_counts_immediately_and_after_a_restart(api: _Api, 
 
     await restarted_monitor._scan(requested=True)
     assert restarted_monitor.spend_ready_for(config)
+    assert restarted_monitor.status().users == (spent,)
     assert (await api.request("GET")).json()["model"] == "fallback"
+
+
+@pytest.mark.parametrize("dispatch", ["captured", "redispatched", "unwrapped", "native-singleton"])
+async def test_refusal_pricing_uses_proven_request_boundaries(api: _Api, dispatch: str) -> None:
+    """Price individual captured requests, using an aggregate lower bound when their boundaries aren't known."""
+    native = dispatch == "native-singleton"
+    api.provider.identity = replace(api.provider.identity, provider="Anthropic" if native else "GitHub Copilot")
+    config = api.publish(
+        models={
+            "default": {
+                "provider": "anthropic" if native else "github_copilot",
+                "id": api.provider.identity.id,
+                "pricing": {
+                    "input": 1,
+                    "output": 1,
+                    "tiers": [{"above_input_tokens": 100_000, "input": 5, "output": 5}],
+                },
+            },
+            "fallback": _PRIMARY,
+        },
+        budgets={"monthly_limit_usd": 1, "fallback_model": "fallback"},
+    )
+    monitor = BudgetMonitor(runtime_paths=api.paths, config_provider=lambda: config)
+    bind_test_embedded_runtime(main.app, budget_monitor=monitor)
+    await monitor._scan(requested=True)
+    tokens = TokenCounts(input_tokens=60_000).with_totals()
+    api.provider.metrics = MessageMetrics(tokens=tokens + tokens)
+    api.provider.billed_requests = (tokens + tokens,) if native else (tokens, tokens)
+    api.provider.stop_reason = "content_filter"
+    if dispatch == "redispatched":
+        api.provider.prior_attempt = tokens
+    if dispatch == "unwrapped":
+        api.build.return_value = WrappedProvider(api.provider, refusal_stream)
+    else:
+        api.build.return_value = pipeline_provider(api.provider)
+
+    response = await api.request("POST")
+    assert (response.status_code, response.json()) == (502, {"detail": "Could not rewrite the draft."})
+    expected = pytest.approx({"redispatched": 0.18, "native-singleton": 0.60}.get(dispatch, 0.12))
+    [user] = monitor.status().users
+    assert (user.user_id, user.spend_usd) == (_ALICE, expected)
+    await monitor._scan(requested=True)
+    assert monitor.status().users == (user,)
+    [usage] = api.usage_rows()
+    row = json.loads(usage)
+    assert not row.get("requests")
+    assert row["metrics"]["input_tokens"] == (180_000 if dispatch == "redispatched" else 120_000)
+    if dispatch == "unwrapped":
+        assert not row.get("provider_calls")
+    else:
+        calls = row["provider_calls"]
+        assert len(calls) == (2 if dispatch == "redispatched" else 1)
+        assert all(row["run_id"] == f"composer_edit:{call['run_id']}" for call in calls)
+        assert [item["input_tokens"] for item in calls[-1]["request_tokens"]] == (
+            [120_000] if native else [60_000, 60_000]
+        )
+
+
+@pytest.mark.parametrize("failure", ["refusal", "outage", "timeout"])
+async def test_failed_fallback_counts_billed_attempts_once(
+    api: _Api,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    """A terminal failure cannot discard earlier billed attempts, even when the rewrite deadline cancels it."""
+    primary_id = api.provider.identity
+    prior = MessageMetrics(tokens=TokenCounts(input_tokens=10).with_totals())
+    primary_error = (
+        AuthenticationFailed("rejected", provider=primary_id.provider)
+        if failure == "refusal"
+        else ModelSafeguardRefusal(provider=primary_id.provider, usage=prior)
+    )
+    primary = ScriptedModel([[UsageReported(prior), raising(primary_error)]], identity=primary_id)
+    backup = _Provider(
+        identity=replace(primary_id, id="backup", provider="OpenAI Responses"),
+        metrics=MessageMetrics(tokens=TokenCounts(input_tokens=20).with_totals()),
+        stop_reason="refusal",
+    )
+    if failure == "outage":
+        backup.failure = ProviderError("upstream unavailable", provider=backup.identity.provider, status_code=503)
+    elif failure == "timeout":
+        backup.gate = asyncio.Event()
+        monkeypatch.setattr(composer, "_REWRITE_TIMEOUT_SECONDS", 1)
+    config = api.publish(
+        models={
+            "default": _PRIMARY
+            | {"id": primary_id.id, "fallbacks": ["backup"], "pricing": {"input": 10, "output": 10}},
+            "backup": {"provider": "openai", "id": backup.identity.id, "pricing": {"input": 100, "output": 100}},
+            "free": _PRIMARY,
+        },
+        budgets={"monthly_limit_usd": 1, "fallback_model": "free"},
+    )
+    api.build.return_value = WrappedProvider(
+        pipeline_provider(primary),
+        partial(
+            fallback_stream,
+            model_name="default",
+            chain=(ChainModel("backup", None, lambda: pipeline_provider(backup), "composer-refusal-backup"),),
+            cooldown_key="composer-refusal-primary",
+        ),
+    )
+    monitor = BudgetMonitor(runtime_paths=api.paths, config_provider=lambda: config)
+    bind_test_embedded_runtime(main.app, budget_monitor=monitor)
+    await monitor._scan(requested=True)
+
+    response = await api.request("POST")
+    assert (response.status_code, response.json()) == (502, {"detail": "Could not rewrite the draft."})
+    assert not backup.arrived.empty()
+    rows = api.usage_rows()
+    assert len(rows) == 1
+    row = json.loads(rows[0])
+    # A timeout before the backup emits an event leaves the primary as the selected route.
+    selected = primary_id if failure == "timeout" else backup.identity
+    assert (row["model"], row["model_provider"], row["user_id"]) == (selected.id, selected.provider, _ALICE)
+    billed = {(primary_id.provider, primary_id.id): 10}
+    if failure == "refusal":
+        billed[backup.identity.provider, backup.identity.id] = 20
+        assert [call["outcome"] for call in row["provider_calls"]] == ["failed", "failed"]
+    assert {(m["provider"], m["id"]): m["input_tokens"] for m in row["metrics"]["details"]["model"]} == billed
+    [spent] = monitor.status().users
+    expected_spend = 0.0021 if failure == "refusal" else 0.0001
+    assert (spent.user_id, spent.spend_usd) == (_ALICE, pytest.approx(expected_spend))
+    await monitor._scan(requested=True)
+    assert monitor.status().users == (spent,)
+
+
+@pytest.mark.parametrize("dispatched", [False, True], ids=["pre-dispatch", "unknown-cost"])
+async def test_refusal_without_tokens_keeps_only_observed_evidence(api: _Api, *, dispatched: bool) -> None:
+    """Keep a refusal's unmetered dispatch without inventing token usage or charging for it."""
+    identity = api.provider.identity
+    refusal = ModelSafeguardRefusal(provider=identity.provider)
+    if dispatched:
+        api.build.return_value = pipeline_provider(
+            ScriptedModel([[ReasoningDelta("working"), raising(refusal)]], identity=identity),
+        )
+    else:
+        api.provider.failure = refusal
+    config = api.publish(
+        models={"default": _PRIMARY | {"id": identity.id, "pricing": {"input": 10, "output": 10}}, "free": _PRIMARY},
+        budgets={"monthly_limit_usd": 1, "fallback_model": "free"},
+    )
+    monitor = BudgetMonitor(runtime_paths=api.paths, config_provider=lambda: config)
+    bind_test_embedded_runtime(main.app, budget_monitor=monitor)
+    await monitor._scan(requested=True)
+
+    response = await api.request("POST")
+    assert (response.status_code, response.json()) == (502, {"detail": "Could not rewrite the draft."})
+    rows = api.usage_rows()
+    if dispatched:
+        assert len(rows) == 1
+        row = json.loads(rows[0])
+        assert row["user_id"] == _ALICE
+        [call] = row["provider_calls"]
+        assert (call["outcome"], call["model_id"], call["cost_unknown"]) == ("failed", identity.id, True)
+        assert "tokens" not in call
+    else:
+        assert not rows
+    assert not monitor.status().users
+    await monitor._scan(requested=True)
+    assert not monitor.status().users
 
 
 async def test_pricing_hot_reload_waits_for_a_matching_spend_scan(api: _Api) -> None:
@@ -636,6 +821,64 @@ async def test_pricing_hot_reload_waits_for_a_matching_spend_scan(api: _Api) -> 
     assert monitor.spend_ready_for(config)
     assert (await api.request("GET")).json()["model"] == "fallback"
     assert (await api.request("POST")).json()["model"] == "fallback"
+
+
+@pytest.mark.parametrize("enable_budgets", [False, True], ids=["add-price", "enable-budgets"])
+async def test_in_flight_rewrite_counts_at_current_prices(api: _Api, *, enable_budgets: bool) -> None:
+    """Count a billed refusal and its fallback even if the reload scan finished before the usage was saved."""
+    prior = MessageMetrics(tokens=TokenCounts(input_tokens=10).with_totals())
+    primary = ScriptedModel([[UsageReported(prior), raising(ModelSafeguardRefusal(provider="Synthetic", usage=prior))]])
+    arrived = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def wait_for_reload() -> None:
+        arrived.set()
+        await gate.wait()
+
+    backup = ScriptedModel(
+        [[Await(wait_for_reload), *answer("done", MessageMetrics(tokens=TokenCounts(input_tokens=20).with_totals()))]],
+        identity=replace(primary.identity, id="backup"),
+    )
+    api.build.return_value = WrappedProvider(
+        pipeline_provider(primary),
+        partial(
+            fallback_stream,
+            model_name="default",
+            chain=(ChainModel("backup", None, lambda: pipeline_provider(backup), "composer-reload-backup"),),
+            cooldown_key="composer-reload-primary",
+        ),
+    )
+    budget = {"monthly_limit_usd": 0.0005, "fallback_model": "free"}
+    models = {
+        "default": _PRIMARY
+        | {"id": primary.identity.id, "fallbacks": ["backup"], "pricing": {"input": 10, "output": 10}},
+        "backup": _PRIMARY | {"id": backup.identity.id},
+        "free": _PRIMARY,
+    }
+    priced = models | {"backup": models["backup"] | {"pricing": {"input": 100, "output": 100}}}
+    config = api.publish(models=priced if enable_budgets else models, budgets=None if enable_budgets else budget)
+    monitor = BudgetMonitor(runtime_paths=api.paths, config_provider=lambda: config)
+    bind_test_embedded_runtime(main.app, budget_monitor=monitor)
+    await monitor._scan(requested=True)
+
+    async with asyncio.TaskGroup() as group:
+        rewrite = group.create_task(api.request("POST"))
+        try:
+            await asyncio.wait_for(arrived.wait(), timeout=5.0)
+            assert not api.usage_rows()
+            config = api.publish(models=priced, budgets=budget)
+            await monitor._scan(requested=True)
+            assert (await api.request("GET")).json()["model"] == "default"
+        finally:
+            gate.set()
+
+    response = rewrite.result()
+    assert (response.status_code, response.json()["model"]) == (200, "backup")
+    assert (await api.request("GET")).json()["model"] == "free"
+    [spent] = monitor.status().users
+    assert (spent.user_id, spent.spend_usd) == (_ALICE, pytest.approx(0.0021))
+    await monitor._scan(requested=True)
+    assert monitor.status().users == (spent,)
 
 
 async def test_reenabled_budgets_wait_for_a_new_spend_scan(api: _Api, monkeypatch: pytest.MonkeyPatch) -> None:

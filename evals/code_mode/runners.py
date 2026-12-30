@@ -59,7 +59,7 @@ SHARED_PROMPT = (
 # Pi 1.7.0's published OpenRouter catalog, base rates in USD/M tokens. Unknown models have no estimate.
 _DEFAULT_PRICE = {"input": 2.0, "output": 10.0, "cache_read": 0.1, "cache_write": 2.5}
 PRICES = {
-    "anthropic/claude-sonnet-5.5": _DEFAULT_PRICE,
+    "anthropic/claude-sonnet-5.6": _DEFAULT_PRICE,
     "openai/gpt-6.2-sol": _DEFAULT_PRICE,
     "anthropic/claude-haiku-5.5": {"input": 0.1, "output": 0.5, "cache_read": 0.01, "cache_write": 0.125},
     "google/gemini-3.8-flash": {"input": 0.825, "output": 4.125, "cache_read": 0.0825, "cache_write": 0.041667},
@@ -557,13 +557,13 @@ async def _mindroom_turn(spec: RunSpec, state_file: Path, result: RunResult) -> 
     from mindroom import ai
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
     from mindroom.config.runtime import validate_config_with_runtime
-    from mindroom.constants import AI_RUN_METADATA_KEY
     from mindroom.entity_resolution import persist_offline_entity_accounts
     from mindroom.logging_config import use_library_logging
     from mindroom.mcp.manager import MCPServerManager
     from mindroom.mcp.toolkit import mcp_server_manager_scope
     from mindroom.message_target import MessageTarget
     from mindroom.response_turn import ResponseTurnContext
+    from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
     from mindroom.session_storage.agent_storage import create_session_storage
     from mindroom.tool_system.plugins import config_plugins
     from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context

@@ -21,8 +21,10 @@ from mindroom.commands.desktop_commands import (
     handle_desktop_command,
 )
 from mindroom.commands.encryption_commands import handle_e2ee_command, handle_encrypt_command
+from mindroom.commands.goal_commands import handle_goal_command
 from mindroom.commands.mode_commands import handle_mode_command
 from mindroom.commands.model_commands import handle_model_command, handle_structured_model_command
+from mindroom.commands.now_command import handle_now_command
 from mindroom.commands.parsing import Command, CommandType, get_compact_command_entries
 from mindroom.commands.reply_mode_commands import handle_reply_mode_command
 from mindroom.commands.room_model_commands import handle_room_model_command
@@ -75,6 +77,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.desktop.identity import DesktopControllerIdentity
+    from mindroom.event_journal.goals import GoalStore
+    from mindroom.event_journal.replies import AppliedTransition
     from mindroom.matrix.identity import MatrixID
     from mindroom.model_selection import CommandResultContent
     from mindroom.scheduling.runtime import ScheduledTaskRuntime
@@ -268,7 +272,11 @@ class CommandHandlerContext:
     workflow_engine: WorkflowEngine | None = None
     admit_compaction: AdmitCompaction | None = None
     current_config: Callable[[], Config] | None = None
+    applied_desktop_share_config: Callable[[], Config] | None = None
     agent_name: str = ""
+    goals: GoalStore | None = None
+    receipt_order: int | None = None
+    after_goal_stop: Callable[[str, AppliedTransition], Awaitable[None]] | None = None
 
 
 def _format_agent_description(agent_name: str, config: Config, tools: ToolRegistry) -> str:
@@ -516,6 +524,16 @@ async def handle_command(  # noqa: C901, PLR0912, PLR0915
     elif acts_for_requester and command.type not in _COMMAND_TYPES_AN_ENTITY_MAY_RUN_FOR_A_HUMAN:
         response_text = "❌ Agents cannot run this command for you. Send it yourself."
 
+    elif command.type is CommandType.GOAL:
+        if has_turn_restrictions or contact_owner_substituted:
+            response_text = "Goal commands are unavailable on restricted turns."
+        else:
+            response_text = await handle_goal_command(
+                context,
+                command,
+                requester_user_id,
+                _room_admin_sender(context, event, requester_user_id),
+            )
     elif command.type == CommandType.HELP:
         topic = command.args.get("topic")
         response_text = context.plugins.commands.format_help(topic)
@@ -566,11 +584,12 @@ async def handle_command(  # noqa: C901, PLR0912, PLR0915
 
     elif command.type == CommandType.DESKTOP:
         args_text = command.args.get("args_text", "")
+        live_config = context.current_config() if context.current_config is not None else context.config
         if not room_membership_is_complete(room):
             response_text = "❌ Couldn't confirm this room's membership; try again in a moment."
         elif (
             desktop_agent_name := desktop_room_agent(
-                context.config,
+                live_config,
                 context.runtime_paths,
                 room,
                 requester_user_id,
@@ -586,17 +605,19 @@ async def handle_command(  # noqa: C901, PLR0912, PLR0915
             # An alias may act as the requester for other features, but cannot use a generated agent's Desktop pairing.
             desktop_requester = (
                 event.sender
-                if context.config.generated_agent_owners(desktop_agent_name) is not None
+                if live_config.generated_agent_owners(desktop_agent_name) is not None
                 else requester_user_id
             )
             response_text = handle_desktop_command(
                 args_text,
                 scope=DesktopCommandScope(
-                    config=context.config,
+                    config=live_config,
                     runtime_paths=context.runtime_paths,
                     agent_name=desktop_agent_name,
                     requester_id=desktop_requester,
                     controller_identity=context.controller_identity,
+                    sender_id=event.sender,
+                    applied_share_config=context.applied_desktop_share_config,
                 ),
             )
 
@@ -740,6 +761,16 @@ async def handle_command(  # noqa: C901, PLR0912, PLR0915
             requester_user_id=requester_user_id,
             logger=context.logger,
             membership_index=context.agent_reply_memberships,
+        )
+
+    elif command.type == CommandType.NOW:
+        response_text = handle_now_command(
+            command.args.get("args_text", ""),
+            config=context.config,
+            runtime_paths=context.runtime_paths,
+            requester_user_id=requester_user_id,
+            room_id=room.room_id,
+            event_id=event.event_id,
         )
 
     elif command.type == CommandType.ENCRYPT:

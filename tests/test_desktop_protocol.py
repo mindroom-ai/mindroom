@@ -42,11 +42,13 @@ from mindroom.desktop.protocol import (
     DesktopPairingClaim,
     DesktopPairingConfirm,
     DesktopPairingConfirmed,
+    DesktopPairingMetadata,
     DesktopProtocolError,
     DesktopResponse,
     DesktopSetupDescriptor,
     DesktopSetupOffer,
     DesktopSetupRequest,
+    DesktopTargetedDeviceRequest,
     EncryptedDesktopMedia,
     desktop_app_state_options,
     desktop_full_state,
@@ -170,6 +172,7 @@ def test_browser_commands_share_the_pinned_desktop_wire_protocol(action: str) ->
     ("field", "value", "match"),
     [
         ("action", "shell", "Unsupported desktop action"),
+        ("action", "check_direct_capture", "Unsupported desktop action"),
         ("sequence", -1, "non-negative"),
         ("expires_at_ms", 1_000, "TTL"),
         ("expires_at_ms", 1_000 + MAX_COMMAND_TTL_MS + 1, "TTL"),
@@ -416,7 +419,11 @@ def test_olm_pairing_confirm_and_status_responses_round_trip_and_validate() -> N
     )
     confirm_content = confirm.to_content()
     assert confirm_content["v"] == 1
+    assert "multi_computer" not in confirm_content
     assert DesktopPairingConfirm.from_content(confirm_content) == confirm
+    multi = replace(confirm, multi_computer=True)
+    assert multi.to_content()["multi_computer"] is True
+    assert DesktopPairingConfirm.from_content(multi.to_content()) == multi
     for change in (
         {"v": 2},
         {"nonce": "   "},
@@ -425,9 +432,14 @@ def test_olm_pairing_confirm_and_status_responses_round_trip_and_validate() -> N
         {"verification": "v" * 65},
         {"device_id": "d" * 257},
         {"device_ed25519": "k" * 257},
+        {"multi_computer": "true"},
+        {"multi_computer": 1},
+        {"multi_computer": None},
     ):
         with pytest.raises(DesktopProtocolError):
             DesktopPairingConfirm.from_content({**confirm_content, **change})
+    with pytest.raises(DesktopProtocolError, match="label cannot start with 'pair:'"):
+        DesktopPairingConfirm.from_content({**confirm_content, "label": " PaIr:desk "})
 
     for cls in (DesktopPairingConfirmed, DesktopDisconnectConfirmed):
         ok_reply = cls(nonce=nonce, agent_name="computer", ok=True)
@@ -739,6 +751,7 @@ _CONTRACT_VALID_CASES: tuple[tuple[str, dict[str, object], dict[str, object]], .
     ("scroll", {"element_index": 2}, {"element_index": 2}),
     ("scroll", {"element_index": 2, "direction": "up"}, {"element_index": 2, "direction": "up", "pages": 1}),
     ("scroll", {"direction": "down"}, {"direction": "down", "pages": 1}),
+    ("scroll", {"direction": "left", "pixels": 2000}, {"direction": "left", "pixels": 2000}),
     ("scroll", {"direction": "up", "pages": 2, "x": 5, "y": 6}, {"direction": "up", "pages": 2, "x": 5, "y": 6}),
     ("keypress", {"keys": ["Return"]}, {"keys": ["return"]}),
     (
@@ -765,6 +778,11 @@ _CONTRACT_INVALID_CASES: tuple[tuple[str, dict[str, object]], ...] = (
     ("scroll", {"pages": 2}),
     ("scroll", {"direction": "diagonal"}),
     ("scroll", {"direction": "down", "pages": 11}),
+    ("scroll", {"direction": "down", "pixels": 1, "pages": 1}),
+    ("scroll", {"direction": "down", "pixels": True}),
+    ("scroll", {"direction": "down", "pixels": 0}),
+    ("scroll", {"direction": "down", "pixels": 2001}),
+    ("scroll", {"element_index": 2, "pixels": 1}),
     ("scroll", {"direction": "down", "x": 1001, "y": 0}),
     ("click_element", {"element_index": 0, "click_count": 4}),
     ("click_element", {"element_index": 0, "click_count": True}),
@@ -781,7 +799,42 @@ _CONTRACT_INVALID_CASES: tuple[tuple[str, dict[str, object]], ...] = (
     ("paste", {"text": "bad\x00char"}),
     ("paste", {"text": "ok", "format": "rtf"}),
     ("keypress", {"keys": ["command", "tab"]}),
+    ("keypress", {"keys": ["symbolic:spotlight"]}),
+    ("keypress", {"symbolic_hotkey": "lock_screen"}),
+    ("keypress", {"symbolic_hotkey": "spotlight", "keys": ["tab"]}),
+    ("keypress", {"symbolic_hotkey": "spotlight", "element_index": 1}),
 )
+
+
+def test_motion_parameters_are_bounded_and_round_trip_in_batches() -> None:
+    """Wire values are normalized once, then validated again on the helper."""
+    properties = cast("dict[str, dict[str, object]]", _DESKTOP_CONTROL_PARAMETERS["properties"])
+    assert properties["waypoints"]["maxItems"] == 16
+    assert properties["pixels"]["maximum"] == 2000
+    assert properties["symbolic_hotkey"]["enum"] == [
+        "input_source_next",
+        "input_source_prev",
+        "next_window",
+        "spotlight",
+    ]
+    drag = {"start_x": 0, "start_y": 0, "end_x": 1000, "end_y": 1000, "duration_ms": 100}
+    points = [{"x": i, "y": 1000} for i in range(16)]
+    for invalid in (
+        points * 2,
+        [0],
+        [{"x": 0}],
+        [{"x": True, "y": 0}],
+        [{"x": -1, "y": 0}],
+        [{"x": 1, "y": 2, "z": 3}],
+    ):
+        with pytest.raises(DesktopProtocolError):
+            normalize_gui_control_action("drag", {**drag, "waypoints": invalid})
+    steps = [
+        {"action": "drag", **drag, "waypoints": points},
+        {"action": "scroll", "pixels": 1, "direction": "right"},
+        {"action": "keypress", "symbolic_hotkey": "spotlight"},
+    ]
+    assert validate_batch_steps(validate_batch_steps(steps)) == steps
 
 
 def _standalone_args(raw: dict[str, object]) -> _AppArguments:
@@ -792,8 +845,11 @@ def _standalone_args(raw: dict[str, object]) -> _AppArguments:
 
 
 @pytest.mark.asyncio
-async def test_gui_control_action_contract_matches_across_standalone_batch_and_helper() -> None:
+async def test_gui_control_action_contract_matches_across_standalone_batch_and_helper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Standalone tool, batch step, and gui_actions execution share identical normalization and rejection rules."""
+    monkeypatch.setattr("mindroom.desktop.macos_keycodes._current_layout_letters", lambda **_: None)
     assert set(_BATCH_STEP_ACTIONS) - {"wait", "wait_for"} == set(DESKTOP_GUI_CONTROL_ACTIONS)
     assert len(DESKTOP_GUI_CONTROL_ACTIONS) == 13
 
@@ -855,3 +911,40 @@ async def test_gui_control_action_contract_matches_across_standalone_batch_and_h
         with pytest.raises(DesktopProtocolError):
             await runner(provider, cmd, destination=InputDestination(APP_ID, "s1"))
         assert provider.calls == []
+
+
+def test_pairing_metadata_is_additive_and_sanitized() -> None:
+    """Old payloads still parse; new optional display strings are bounded and cannot carry control characters."""
+    old = DesktopPairingClaim("code").to_content()
+    claim = DesktopPairingClaim.from_content(
+        {**old, "hostname": " mac.local ", "platform": "darwin", "label": "Desk", "computer_name": "unused"},
+    )
+    assert "computer_name" not in claim.to_content()
+    assert claim.metadata == DesktopPairingMetadata(label="Desk", hostname="mac.local", platform="darwin")
+    for invalid in ("a\nb", "a" * 256, 1, "  "):
+        with pytest.raises(DesktopProtocolError, match="hostname"):
+            DesktopPairingClaim.from_content({**old, "hostname": invalid})
+    with pytest.raises(DesktopProtocolError, match="label cannot start with 'pair:'"):
+        DesktopPairingClaim.from_content({**old, "label": " PaIr:desk "})
+    assert DesktopPairingClaim.from_content({**old, "hostname": "pair:desk", "platform": "pair:mac"}).metadata == (
+        DesktopPairingMetadata(hostname="pair:desk", platform="pair:mac")
+    )
+
+
+def test_targeted_disconnect_has_a_distinct_version_and_rename_requires_label_field() -> None:
+    """Old disconnect parsers must never accept a targeted payload, and null explicitly clears a label."""
+    request = DesktopTargetedDeviceRequest("nonce-test-0123456", "code", "DEVICE", "Ref_1")
+    content = request.to_content()
+    assert DesktopTargetedDeviceRequest.from_content(content) == request
+    with pytest.raises(DesktopProtocolError, match="version"):
+        DesktopDisconnectRequest.from_content(content)
+    for fields in ({"device_id": " "}, {"pairing_ref": "invalid.ref"}, {"pairing_ref": None}):
+        with pytest.raises(DesktopProtocolError):
+            DesktopTargetedDeviceRequest.from_content({**content, **fields})
+    rename = request.to_content(update_label=True)
+    assert DesktopTargetedDeviceRequest.from_content(rename, update_label=True) == request
+    with pytest.raises(DesktopProtocolError, match="label cannot start with 'pair:'"):
+        DesktopTargetedDeviceRequest.from_content({**rename, "label": " PaIr:desk "}, update_label=True)
+    del rename["label"]
+    with pytest.raises(DesktopProtocolError, match="missing label"):
+        DesktopTargetedDeviceRequest.from_content(rename, update_label=True)

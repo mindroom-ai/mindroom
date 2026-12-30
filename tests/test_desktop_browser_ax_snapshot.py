@@ -36,7 +36,7 @@ from mindroom.browser.browser_snapshot_models import (
     redact_secrets,
 )
 from mindroom.browser.browser_state_diff import compute_snapshot_diff
-from mindroom.browser.cdp_targeting import ResolvedRef, dispatch_click, dispatch_drag, dispatch_fill, dispatch_select
+from mindroom.browser.cdp_targeting import ResolvedRef, cdp_fill, cdp_select, dispatch_click, dispatch_drag
 from mindroom.browser.input_authority import (
     BROWSER_INPUT_GUARD,
     BrowserInputDeniedError,
@@ -49,6 +49,7 @@ from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.custom_tools.browser import BrowserTools
 from mindroom.desktop.browser_contract import PlaywrightBrowserError
 from mindroom.desktop.local_browser_actions import ACTION_HANDLERS
+from tests.cpu_budget_helpers import cpu_budget
 from tests.support.playwright_browser import (  # noqa: F401
     SharedChromium,
     playwright_driver_only,
@@ -112,12 +113,16 @@ async def _headless_chromium_page(
     executable = _find_chromium_executable()
     if executable is None:
         pytest.skip("Chromium binary required for real CDP AX snapshot integration tests")
-    async with chromium.context(
-        executable,
-        args=("--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", *extra_args),
-        viewport={"width": 1280, "height": 720},
-    ) as context:
-        yield context, await context.new_page()
+    # On a busy machine Chromium can outlast the production budgets, and the snapshot then omits frames.
+    with pytest.MonkeyPatch.context() as patch:
+        for name in ("main_frame_timeout_s", "per_frame_timeout_s", "total_timeout_s"):
+            patch.setitem(capture_cdp_ax_snapshot.__kwdefaults__, name, 30.0)
+        async with chromium.context(
+            executable,
+            args=("--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", *extra_args),
+            viewport={"width": 1280, "height": 720},
+        ) as context:
+            yield context, await context.new_page()
 
 
 # ---------------------------------------------------------------------------
@@ -640,10 +645,34 @@ async def test_cdp_unavailable_falls_back_cleanly_and_detaches_on_error() -> Non
     assert detached is True
 
 
+async def _stall_frame_tree(method: str) -> None:
+    assert method == "Page.getFrameTree"
+    await asyncio.sleep(5.0)
+
+
 @pytest.mark.asyncio
-async def test_cdp_per_frame_timeout_skips_slow_child_frame_and_keeps_main_frame() -> None:
-    """A stalled child frame times out within per-frame budget while main frame elements still succeed."""
-    detached = False
+@pytest.mark.parametrize(
+    "case",
+    ["ax-timeout", "observation", "read", "hidden", "same-process", "oopif-tree-timeout", "oopif-attach-error"],
+)
+async def test_cdp_iframe_warning_keeps_main_frame_and_warns_only_for_unread_frames(
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    """Warn on a stalled or failed iframe read, but not on read or deliberately excluded frames."""
+    slow_ax = case in {"ax-timeout", "observation"}
+    oopif = case in {"oopif-tree-timeout", "oopif-attach-error"}
+    child_frames = [{"frame": {"id": "child", "url": "https://site.example/child"}, "childFrames": []}]
+    clock = MagicMock(return_value=0.0)
+    if case == "hidden":
+        owner = bds.DomNodeInfo("iframe", "", "", None, False, None, False)
+        button = bds.DomNodeInfo("button", "", "", None, True, (0, 0, 50, 20), False)
+        monkeypatch.setattr(bas, "time", SimpleNamespace(monotonic=clock))
+        monkeypatch.setattr(
+            bas,
+            "_index_dom_with_owners",
+            MagicMock(return_value=({"main": {20: owner, 42: button}}, {}, {"child": ("main", 20)})),
+        )
 
     class _PartialTimeoutCDP:
         async def send(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -651,17 +680,17 @@ async def test_cdp_per_frame_timeout_skips_slow_child_frame_and_keeps_main_frame
                 return {
                     "frameTree": {
                         "frame": {"id": "main", "url": "https://site.example/"},
-                        "childFrames": [
-                            {"frame": {"id": "slow-child", "url": "https://slow.example/"}, "childFrames": []},
-                        ],
+                        "childFrames": [] if oopif else child_frames,
                     },
                 }
             if method == "DOMSnapshot.captureSnapshot":
                 return {"documents": [], "strings": []}
             if method == "Accessibility.getFullAXTree":
                 fid = (params or {}).get("frameId")
-                if fid == "slow-child":
+                if fid == "child" and slow_ax:
                     await asyncio.sleep(5.0)
+                if case == "hidden" and fid == "main":
+                    clock.return_value = 1.0  # The budget expires before the hidden child is considered.
                 return {
                     "nodes": [
                         {"nodeId": "1", "role": {"value": "RootWebArea"}, "childIds": ["2"]},
@@ -669,7 +698,7 @@ async def test_cdp_per_frame_timeout_skips_slow_child_frame_and_keeps_main_frame
                             "nodeId": "2",
                             "parentId": "1",
                             "role": {"value": "button"},
-                            "name": {"value": "Still Works"},
+                            "name": {"value": "Still Works" if fid == "main" else "Child Button"},
                             "backendDOMNodeId": 42,
                         },
                     ],
@@ -677,31 +706,45 @@ async def test_cdp_per_frame_timeout_skips_slow_child_frame_and_keeps_main_frame
             return {}
 
         async def detach(self) -> None:
-            nonlocal detached
-            detached = True
+            pass
 
-    ctx = SimpleNamespace(new_cdp_session=AsyncMock(return_value=_PartialTimeoutCDP()))
+    child_cdp = SimpleNamespace(send=AsyncMock(side_effect=_stall_frame_tree), detach=AsyncMock())
+    child_sessions = {
+        "same-process": RuntimeError(
+            "This frame does not have a separate CDP session, it is a part of the parent frame's session",
+        ),
+        "oopif-tree-timeout": child_cdp,
+        "oopif-attach-error": RuntimeError("Could not attach to target"),
+    }
+    child = SimpleNamespace()
+    attach = AsyncMock(side_effect=[_PartialTimeoutCDP(), child_sessions.get(case)])
     page: Any = SimpleNamespace(
-        context=ctx,
-        frames=[],
-        main_frame=None,
+        context=SimpleNamespace(new_cdp_session=attach),
+        frames=[child] if case in child_sessions else [],
+        main_frame=SimpleNamespace(),
         url="https://site.example/",
         title=AsyncMock(return_value="Site"),
     )
-    captured = await capture_cdp_ax_snapshot(
-        page,
-        limit=50,
-        depth=12,
-        interactive_only=True,
-        main_frame_timeout_s=0.3,
-        per_frame_timeout_s=0.05,
-        total_timeout_s=0.4,
-    )
-    assert detached is True
-    assert not isinstance(captured, str)
-    assert len(captured.elements) == 1
-    assert captured.elements[0].name == "Still Works"
-    assert captured.elements[0].backend_dom_node_id == 42
+
+    async def _fast_cdp(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        return await capture_cdp_ax_snapshot(*args, **kwargs, per_frame_timeout_s=0.05, total_timeout_s=0.4)
+
+    monkeypatch.setattr(ps, "capture_cdp_ax_snapshot", _fast_cdp)
+    tab = BrowserTabState(target_id="tab-iframes", page=page)
+    snapshotter = page_act_schema.capture_observation_snapshot if case == "observation" else capture_snapshot
+    try:
+        snap = await snapshotter(tab)
+    finally:
+        await tab.cdp_session.close()
+    assert snap is not None
+    assert "[e1] button: Still Works" in snap["snapshot"]
+    assert ("Child Button" in snap["snapshot"]) == (case in {"read", "same-process"})
+    warnings = {key: snap[key] for key in ("warning", "snapshotWarning") if key in snap}
+    warning = "Some iframes could not be read and may be missing. A re-read may return them."
+    warning_key = "snapshotWarning" if case == "observation" else "warning"
+    assert warnings == ({warning_key: warning} if slow_ax or oopif else {})
+    assert attach.await_count == (2 if case in child_sessions else 1)
+    assert child_cdp.detach.await_count == (1 if case == "oopif-tree-timeout" else 0)
 
 
 @pytest.mark.asyncio
@@ -736,11 +779,11 @@ async def test_cdp_checked_function_call_raises_on_exception_details_and_unmatch
         ),
     )
     with pytest.raises(RuntimeError, match="TypeError: not editable"):
-        await dispatch_fill(exc_page, target, "hello")
+        await cdp_fill(exc_page, target, "hello")
 
     # 2. JS exception during select raises RuntimeError
     with pytest.raises(RuntimeError, match="TypeError: not editable"):
-        await dispatch_select(exc_page, target, ["pro"])
+        await cdp_select(exc_page, target, ["pro"])
 
     # 3. Unmatched option during select raises ValueError
     unmatched_page: Any = SimpleNamespace(
@@ -749,7 +792,7 @@ async def test_cdp_checked_function_call_raises_on_exception_details_and_unmatch
         ),
     )
     with pytest.raises(ValueError, match="No matching <option>"):
-        await dispatch_select(unmatched_page, target, ["nonexistent"])
+        await cdp_select(unmatched_page, target, ["nonexistent"])
 
 
 def test_dom_snapshot_handles_negative_string_index_and_ancestor_opacity_zero() -> None:
@@ -786,7 +829,7 @@ def test_dom_snapshot_handles_negative_string_index_and_ancestor_opacity_zero() 
 def test_dom_snapshot_indexes_3000_list_items_in_linear_time_with_lazy_selectors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Indexing a flat <ul> with 3,000 <li> items runs in O(N) well under 0.5s and builds CSS selectors lazily."""
+    """Index 3,000 <li> items within 0.5s of thread CPU time and build CSS selectors lazily."""
     item_count = 3000
     strings = ["frame-1", "#document", "HTML", "BODY", "UL", "LI", "1", "visible", "block"]
     payload = {
@@ -820,11 +863,8 @@ def test_dom_snapshot_indexes_3000_list_items_in_linear_time_with_lazy_selectors
 
     monkeypatch.setattr(bds, "_build_dom_selector", _counting_build)
 
-    start = time.perf_counter()
-    by_frame, _ = index_dom_snapshot_documents(payload)
-    elapsed = time.perf_counter() - start
-
-    assert elapsed < 0.5, f"Indexing 3,000 <li> items took {elapsed:.3f}s (expected < 0.5s)"
+    with cpu_budget(0.5):
+        by_frame, _ = index_dom_snapshot_documents(payload)
     assert selector_calls == 0
 
     nodes = by_frame["frame-1"]
@@ -1304,6 +1344,7 @@ async def test_chromium_same_origin_cross_origin_and_nested_oopif_iframes(shared
             assert "Same Origin Button" in text
             assert "Cross Origin Button" in text
             assert "Deep Nested Button" in text
+            assert "warning" not in snap
 
             same_ref = next(
                 ref

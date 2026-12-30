@@ -84,7 +84,7 @@ class _JudgmentReranker:
         count, request = self._packed([question for _index, question in judged], message)
         result = await self.batch.evaluate(request)
         if result.failure is not None or result.decision is None:
-            raise JudgmentError(failure=result.failure or "invalid_response")
+            raise JudgmentError(failure=result.failure or "invalid_response", retryable=result.retryable)
         probabilities = [0.0 if probability is None else probability for probability in result.decision]
         cap = probabilities.pop() if self.gate else 1.0
         scores = [0.0] * len(documents)

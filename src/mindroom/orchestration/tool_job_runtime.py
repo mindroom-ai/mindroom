@@ -12,8 +12,8 @@ from typing import TYPE_CHECKING, Any, NoReturn
 from uuid import uuid4
 
 from mindroom.ai_policy import current_ai_policy_scope
-from mindroom.authorization import ReplyMembershipPendingError, accessed_entities, is_sender_allowed_for_responder
-from mindroom.constants import CONVERSATION_CONTENT_KEY, EXACT_MENTIONS_KEY
+from mindroom.authorization import accessed_entities
+from mindroom.constants import EXACT_MENTIONS_KEY
 from mindroom.contacts.parties import remote_target
 from mindroom.contacts.turns import contact_room
 from mindroom.custom_tools.job import JobTools
@@ -28,11 +28,16 @@ from mindroom.delegation.lifecycle import (
     bot_in_room,
     caller_grants_child,
     delegation_grant,
+    execution_caller_access,
+    requester_access,
+    running_child_run,
+    transport_allows_actor,
     workflow_runs_agent,
 )
 from mindroom.delegation.parent_updates import latest_blocker_seq
 from mindroom.delegation.recovery import interrupt_stopped_child
 from mindroom.delegation.storage import freeze_delegation_storage
+from mindroom.delegation.workers import dedicated_worker_caller_refusal
 from mindroom.event_journal import turn_rows
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import send_message_result
@@ -40,9 +45,11 @@ from mindroom.matrix.mentions import format_user_mention
 from mindroom.matrix.message_builder import build_message_content, markdown_to_html
 from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.state import matrix_state_for_runtime
+from mindroom.matrix_content_keys import CONVERSATION_CONTENT_KEY
 from mindroom.matrix_identifiers import is_concrete_matrix_user_id
 from mindroom.message_target import MessageTarget
 from mindroom.requester_identity import is_human_requester_id
+from mindroom.session_storage.checkpoint import retry_checkpoint_read
 from mindroom.tool_jobs.approvals import end_tool_call_approval, prune_job_approvals
 from mindroom.tool_jobs.authorization import locally_allowed, toolkit_offered
 from mindroom.tool_jobs.conversation import current_source_turn, restored_job_context, unheld_jobs
@@ -58,9 +65,11 @@ from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_backg
 from mindroom.tool_jobs.provenance import function_provenance
 from mindroom.tool_jobs.publication import JobStatePublisher
 from mindroom.tool_jobs.runtime import (
+    DESKTOP_PAIRING_REF_KEY,
     BackgroundJob,
     JobAccessError,
     JobGrant,
+    JobRecoveryBlockedError,
     ToolJobRuntime,
     is_workflow_node_job,
     parent_channel,
@@ -99,28 +108,12 @@ __all__ = ["ToolJobRuntimeCoordinator"]
 logger = get_logger(__name__)
 # How long the worker sleeps between passes without a change, which also sets how soon a running job past its grace is listed.
 _RETRY_SECONDS = 5.0
+_SHUTDOWN_PUBLICATION_TIMEOUT_SECONDS = 2.0
 # How long a stopped subagent job waits for its requester's access to resolve once its bot has synced.
 _ACCESS_WAIT_SECONDS = 600.0
 _REFUSED_NOT_AUTHORIZED = "Tool execution is no longer authorized for this caller."
 _REFUSED_RUNTIME_UNAVAILABLE = "This tool is currently unavailable in the current runtime."
 _REFUSED_PLUGIN_NOT_LOADED = "The plugin that supplied this tool for this turn did not load in the current runtime."
-
-
-def _caller_refusal_reason(
-    *,
-    valid_transport: bool,
-    allowed_edges: bool,
-    requester_id: str | None,
-    requester_access: JobGrant | None,
-) -> str | None:
-    """Return the caller-side refusal reason, or None when transport, delegation, and requester access pass."""
-    if not valid_transport:
-        return "invalid_transport"
-    if not allowed_edges:
-        return "delegation_revoked"
-    if requester_id is None:
-        return "missing_requester"
-    return "requester_denied" if requester_access == "denied" else None
 
 
 def _refuse_execution(
@@ -178,21 +171,9 @@ def _unavailability_reason(
         return None
 
 
-def _transport_allows_actor(config: Config, recipient: str, actor: str) -> bool:
-    """Validate a runtime-owned actor against its configured or ad hoc transport."""
-    if recipient == actor:
-        return True
-    team = config.teams.get(recipient)
-    if team is not None:
-        return actor in team.agents
-    # Ad hoc teams use an ordinary agent's Matrix account. Their actual members
-    # are materialized by the team driver; requester access is rechecked below.
-    return recipient in config.agents and actor in config.agents
-
-
 def _is_subagent_job(job: BackgroundJob) -> bool:
     """Return whether a restart leaves the job running to continue it: a subagent's turn continues, a tool call never."""
-    return job.kind == "delegation"
+    return job.kind == "delegation" and (job.depth == 0 or is_workflow_node_job(job))
 
 
 def _continues(job: BackgroundJob) -> bool:
@@ -292,9 +273,12 @@ class ToolJobRuntimeCoordinator:
     _instance: ToolJobInstance | None = field(default=None, init=False)
     _runtime: ToolJobRuntime | None = field(default=None, init=False)
     _task: asyncio.Task[None] | None = field(default=None, init=False)
+    _cancelled_task: asyncio.Task[None] | None = field(default=None, init=False)
     _initialized: bool = field(default=False, init=False)
+    _recovered: bool = field(default=False, init=False)
     _journal: EventJournalStore | None = field(default=None, init=False)
     _publisher: JobStatePublisher = field(default_factory=JobStatePublisher, init=False)
+    _shutdown_publication_finished: bool = field(default=False, init=False)
     # Follow-ups this process admitted for jobs still waiting to be reported, which later passes leave alone.
     _admitted_follow_ups: set[str] = field(default_factory=set, init=False)
     # Held-jobs notices this process posted, by the jobs each names; kept until one of those jobs is reported or gone.
@@ -388,16 +372,18 @@ class ToolJobRuntimeCoordinator:
             # A gated tool call that runs as a job may wait on its approval card.
             return end_tool_call_approval(job)
         config = self.config_provider()
-        return await reconcile_delegation(
-            job,
-            cleanup=partial(
-                interrupt_stopped_child,
+        with retry_checkpoint_read(JobRecoveryBlockedError):
+            return await reconcile_delegation(
+                job,
                 config=config,
+                cleanup=partial(
+                    interrupt_stopped_child,
+                    config=config,
+                    runtime_paths=self.runtime_paths,
+                    cancel_reason="Background execution was cancelled; tools were not replayed.",
+                ),
                 runtime_paths=self.runtime_paths,
-                cancel_reason="Background execution was cancelled; tools were not replayed.",
-            ),
-            runtime_paths=self.runtime_paths,
-        )
+            )
 
     async def _reply_stopped(self, job: BackgroundJob) -> bool:
         """Return whether the reply that started a job recorded a Stop since the job began.
@@ -418,7 +404,10 @@ class ToolJobRuntimeCoordinator:
             return "denied"
         if owner.agent_name not in config.agents:
             return "denied"
-        entities = accessed_entities(config, owner.recipient, owner.agent_name)
+        answers_for_caller = job.depth == 0 or is_workflow_node_job(job)
+        entities = (
+            accessed_entities(config, owner.recipient, owner.agent_name) if answers_for_caller else {owner.agent_name}
+        )
         tools = config_plugins(config, self.runtime_paths).tools
         runs: bool | None = True
         if job.kind == "delegation":
@@ -455,38 +444,26 @@ class ToolJobRuntimeCoordinator:
                 depth=job.depth,
                 authority=job.adapter.get("authority", {}),
                 runtime_paths=self.runtime_paths,
+                # A pairing generation authorizes live work, not access to its saved result.
+                **(
+                    {DESKTOP_PAIRING_REF_KEY: job.adapter[DESKTOP_PAIRING_REF_KEY]}
+                    if not job.is_terminal and DESKTOP_PAIRING_REF_KEY in job.adapter
+                    else {}
+                ),
             )
         ):
             return "denied"
-        if not _transport_allows_actor(config, owner.recipient, owner.agent_name):
+        if answers_for_caller and not transport_allows_actor(config, owner.recipient, owner.agent_name):
             return "denied"
-        access = self._requester_access(config, owner.requester_id, owner.room_id, entities)
+        access = requester_access(
+            config,
+            owner.requester_id,
+            owner.room_id,
+            entities,
+            self.runtime_paths,
+            self.agent_reply_memberships,
+        )
         return "pending" if runs is None and access == "allowed" else access
-
-    def _requester_access(
-        self,
-        config: Config,
-        requester_id: str,
-        room_id: str | None,
-        entities: Iterable[str],
-    ) -> JobGrant:
-        """Whether the requester may still converse with every entity, or membership is still resolving."""
-        pending = False
-        for entity_name in entities:
-            try:
-                if not is_sender_allowed_for_responder(
-                    requester_id,
-                    entity_name,
-                    room_id,
-                    config,
-                    self.runtime_paths,
-                    self.agent_reply_memberships,
-                    require_resolved_membership=True,
-                ):
-                    return "denied"
-            except ReplyMembershipPendingError:
-                pending = True
-        return "pending" if pending else "allowed"
 
     def _authorize_execution(
         self,
@@ -495,8 +472,8 @@ class ToolJobRuntimeCoordinator:
         arguments: Mapping[str, Any] | None = None,
     ) -> None:
         """Recheck retained functions immediately before application execution."""
-        if isinstance(tool.toolkit, JobTools):
-            return  # Every action checks its exact stored owner through the runtime.
+        if isinstance(tool.toolkit, JobTools) and running_child_run() is None:
+            return  # Root controls check their exact stored owner through the runtime.
 
         config = self.config_provider()
         if tool.sandboxed and get_tool_runtime_context() is None and (detached := get_detached_requester_context()):
@@ -526,38 +503,21 @@ class ToolJobRuntimeCoordinator:
             if isinstance(construction, dict) and isinstance(construction.get("name"), str)
             else None
         )
-        if tool.sandboxed and edges:
-            # The immediate caller granted this sandbox, not necessarily the transport or root agent.
-            caller = config.agents.get(edges[-1][0])
-            if caller is None or not caller.dedicated_subagent_workers:
-                _refuse_execution(owner, tool, constructed_toolkit=constructed_name, reason="dedicated_worker_revoked")
+        # The immediate caller granted this sandbox, not necessarily the transport or root agent.
+        if tool.sandboxed and edges and dedicated_worker_caller_refusal(edges[-1][0], config, self.runtime_paths):
+            _refuse_execution(owner, tool, constructed_toolkit=constructed_name, reason="dedicated_worker_revoked")
 
         # Evaluate caller, transport, delegation, and requester access before inspecting tool availability.
-        root = edges[0][0] if edges else owner.agent_name
-        recipient = owner.transport_agent_name or root
-        valid_transport = _transport_allows_actor(config, recipient, root)
-        # A workflow participant is granted by its caller's workflow tool, any other child by its delegate list.
-        allowed_edges = all(caller_grants_child(caller, child, config, grant) for caller, child, grant in edges)
-        agent_configured = owner.agent_name in config.agents
-        requester_access: JobGrant | None = None
-        if agent_configured and valid_transport and allowed_edges and owner.requester_id is not None:
-            # Delegated children and their callers need their own grants; the root actor may hold its team's.
-            callers = ({owner.agent_name, *(caller for caller, _, _ in edges)} - {root}) | accessed_entities(
-                config,
-                recipient,
-                root,
-            )
-            requester_access = self._requester_access(config, owner.requester_id, owner.room_id, callers)
-
-        caller_failure = _caller_refusal_reason(
-            valid_transport=valid_transport,
-            allowed_edges=allowed_edges,
-            requester_id=owner.requester_id,
-            requester_access=requester_access,
+        caller_failure, access = execution_caller_access(
+            config,
+            owner,
+            edges,
+            self.runtime_paths,
+            self.agent_reply_memberships,
         )
         if isinstance(tool.toolkit, WorkflowPeerTools | SubagentParentTools):
             # Runtime-attached to a live child; authorize its binding instead of config tools.
-            if not (agent_configured and tool.toolkit.matches_caller(owner)):
+            if owner.agent_name not in config.agents or not tool.toolkit.matches_caller(owner):
                 reason = (
                     "workflow_peer_mismatch"
                     if isinstance(tool.toolkit, WorkflowPeerTools)
@@ -568,9 +528,13 @@ class ToolJobRuntimeCoordinator:
                 _refuse_execution(owner, tool, constructed_toolkit=constructed_name, reason=caller_failure)
             return
 
-        # Accepted work keeps executing while membership resolves; only a proven denial stops it, as revocation does.
         if caller_failure is not None:
             _refuse_execution(owner, tool, constructed_toolkit=constructed_name, reason=caller_failure)
+
+        if isinstance(tool.toolkit, JobTools):
+            if not edges:
+                _refuse_execution(owner, tool, constructed_toolkit=constructed_name, reason="job_owner_mismatch")
+            return
 
         live_plugins = config_plugins(config, self.runtime_paths)
         check_local = partial(
@@ -583,17 +547,11 @@ class ToolJobRuntimeCoordinator:
             depth=len(edges),
             authority=dict(tool.authority),
             runtime_paths=self.runtime_paths,
-            require_worker=tool.sandboxed,
+            sandboxed=tool.sandboxed,
         )
         if not check_local(tools=live_plugins.tools):
             diagnostic = (
-                _unavailability_reason(live_plugins, construction, check_local)
-                if agent_configured
-                and valid_transport
-                and allowed_edges
-                and owner.requester_id is not None
-                and requester_access == "allowed"
-                else None
+                _unavailability_reason(live_plugins, construction, check_local) if access == "allowed" else None
             )
             reason, message = diagnostic or ("not_locally_allowed", _REFUSED_NOT_AUTHORIZED)
             _refuse_execution(owner, tool, constructed_toolkit=constructed_name, reason=reason, message=message)
@@ -609,19 +567,45 @@ class ToolJobRuntimeCoordinator:
                 error = self._task.exception()
                 if error is not None:
                     logger.error("Tool job worker stopped; restarting", error=str(error))
-            await runtime.recover()
-            register_background_runtime(self.runtime_paths, runtime)
+            await self._recover(runtime)
             self._task = asyncio.create_task(self._run(), name="tool_job_worker")
         runtime.changed.set()
+
+    async def _recover(self, runtime: ToolJobRuntime) -> None:
+        while not self._recovered:
+            runtime.changed.clear()
+            try:
+                await runtime.recover()
+            except JobRecoveryBlockedError:
+                logger.warning("Tool job recovery blocked; retrying")
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(runtime.changed.wait(), timeout=_RETRY_SECONDS)
+            else:
+                self._recovered = True
+                register_background_runtime(self.runtime_paths, runtime)
+
+    def _cancel_task(self, task: asyncio.Task[None] | None) -> None:
+        """Cancel the worker once, independently of its own timeouts."""
+        if task is not None and task is not self._cancelled_task and not task.done():
+            task.cancel()
+            self._cancelled_task = task
+
+    def begin_shutdown(self) -> None:
+        """Cancel the worker and its executions now; quiesce still joins both."""
+        self._cancel_task(self._task)
+        if self._runtime is not None:
+            self._runtime.begin_shutdown()
 
     async def quiesce(self) -> None:
         """Stop the worker and execution while live response owners finish their receipts."""
         task, self._task = self._task, None
         if task is not None:
-            task.cancel()
+            self._cancel_task(task)
             await asyncio.gather(task, return_exceptions=True)
         if (runtime := self._runtime) is not None:
             await runtime.quiesce()
+            if self._shutdown_publication_finished:
+                return
             # The jobs it ended leave the rooms' state now; the subagent jobs it kept for the next start to continue
             # stay listed, unless the authored config turned jobs off for that start, when every job, published as
             # ended, clears its room. Jobs turned off while MindRoom is down leave them listed until a start with jobs
@@ -631,13 +615,18 @@ class ToolJobRuntimeCoordinator:
             ended_rooms = runtime.ended_rooms()
             if not enabled:
                 ended_rooms |= {(j.owner.recipient, j.owner.room_id) for j in live if j.owner.room_id is not None}
-            await self._publisher.publish(
-                self.bot_provider,
-                live if enabled else (),
-                awaited=runtime.awaited_job_ids(),
-                ended_rooms=ended_rooms,
-                waiting_on=runtime.waiting_on_by_job(),
-            )
+            try:
+                async with asyncio.timeout(_SHUTDOWN_PUBLICATION_TIMEOUT_SECONDS):
+                    await self._publisher.publish(
+                        self.bot_provider,
+                        live if enabled else (),
+                        awaited=runtime.awaited_job_ids(),
+                        ended_rooms=ended_rooms,
+                        waiting_on=runtime.waiting_on_by_job(),
+                    )
+            except TimeoutError:
+                logger.warning("background_job_shutdown_publication_timed_out")
+            self._shutdown_publication_finished = True
 
     async def stop(self) -> None:
         """Release the service after response finalization has stopped using its receipts."""
@@ -650,10 +639,11 @@ class ToolJobRuntimeCoordinator:
         finally:
             self.release_instance()
             self._runtime = self._journal = None
+            self._cancelled_task = None
             self._follow_up_known.clear()
             self._sent_notice_revisions.clear()
             self._follow_up_known_runtime = None
-            self._initialized = False
+            self._initialized = self._recovered = self._shutdown_publication_finished = False
 
     async def _run(self) -> None:
         next_retention = 0.0

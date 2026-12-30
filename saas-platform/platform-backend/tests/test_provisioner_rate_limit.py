@@ -40,6 +40,7 @@ def _setup_provisioner_stubs(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(prov_service, "run_helm", _fake_helm)
 
 
+@pytest.mark.usefixtures("byok_start_db")
 def test_start_rate_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     """10 requests allowed; 11th returns 429."""
     _setup_provisioner_stubs(monkeypatch)

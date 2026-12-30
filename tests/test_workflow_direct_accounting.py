@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -14,14 +15,13 @@ import pytest
 import pytest_asyncio
 
 from mindroom.agent_cli.protocol import ToolCallOperation
-from mindroom.ai_run_metadata import with_prior_usage
 from mindroom.budgets.pricing import model_prices
 from mindroom.budgets.spend import collect_monthly_spend
 from mindroom.config.models import ModelPricing
-from mindroom.constants import DIRECT_CHILD_RUNS_KEY, RECEIVED_DELEGATIONS_KEY, primary_records_dir
+from mindroom.constants import primary_records_dir
 from mindroom.delegation.background import child_snapshot, delegation_child
-from mindroom.delegation.recovery import read_child_run
-from mindroom.delegation.state import DELEGATION_STATE_KEY, SPENT_RUNS_KEY, DelegationChild, DelegationState
+from mindroom.delegation.recovery import read_child_evidence, read_child_run
+from mindroom.delegation.state import SPENT_RUNS_KEY, DelegationChild
 from mindroom.delegation.storage import delegation_storage_config
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.types import (
@@ -34,8 +34,9 @@ from mindroom.hooks.types import (
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.provider import UsageReported
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
-from mindroom.llm.usage import ProviderCall, RunMetrics, TokenCounts
+from mindroom.llm.usage import Decoded, ProviderCall, RunMetrics, TokenCounts
 from mindroom.private_storage.private_instance_identity_store import ensure_private_instance_identity
+from mindroom.run_metadata_keys import DIRECT_CHILD_RUNS_KEY, RECEIVED_DELEGATIONS_KEY
 from mindroom.run_telemetry import workflow_reply_summary
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.script_runs import manager
@@ -45,6 +46,7 @@ from mindroom.tool_jobs.runtime import BackgroundOutcome, JobSpec
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions
+from mindroom.usage.turn import project_turn_usage, with_prior_usage
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs.models import WorkflowRunState
 from mindroom.workflow_runs.saved import save_source
@@ -320,18 +322,25 @@ async def test_unpriced_received_grandchild_attempt_is_reported_without_granting
         paths: RuntimePaths,
         *,
         tool_evidence: ChildToolEvidence | None = None,
-    ) -> RunRecord | None:
-        if unreadable and isinstance(child, DelegationChild) and child.child_agent_name == "writer":
+    ) -> Decoded[RunRecord | None]:
+        agent = (
+            child.child_agent_name if isinstance(child, DelegationChild) else child["execution_identity"]["agent_name"]
+        )
+        if unreadable and agent == "writer":
             msg = "Child evidence could not be read"
             raise OSError(msg)
-        return await read_child_run(child, config, paths, tool_evidence=tool_evidence)
+        return await read_child_evidence(child, config, paths, tool_evidence=tool_evidence)
 
-    monkeypatch.setattr(agent_nodes, "read_child_run", read)
+    monkeypatch.setattr(agent_nodes, "read_child_evidence", read)
     task = await _start(turn, stack)
     assert await stack.result("@0", "agent", {"prompt": "Use a collaborator."}) == "Finished."
     record = await _stored_child_run(turn, stack.node_job("@0"))
     assert record.metadata is not None
-    [worker] = DelegationState.from_metadata(record.metadata).children
+    [worker] = [
+        DelegationChild.from_dict(json.loads(path.read_text())["child"])
+        for path in (turn.bot.runtime_paths.storage_root / "subagent_sessions").glob("*.json")
+        if json.loads(path.read_text())["child"]["child_agent_name"] == "writer"
+    ]
     assert worker.delegation_id in record.metadata[RECEIVED_DELEGATIONS_KEY]
     assert worker.workflow_run_id is None
     child_record = await read_child_run(worker, turn.bot.config, turn.bot.runtime_paths)
@@ -456,7 +465,10 @@ async def test_direct_reply_includes_its_script_resume_but_not_an_independent_on
             {"cost_usd": 0.5, "cost_unknown": True, "tokens": {"input_tokens": 19}},
         )
         await _report(stack, inner.run_id, "Resumed independently.")
-    assert independent.result() == "Resumed independently."
+    delivery = json.loads(independent.result())
+    assert delivery["report"] == "Resumed independently."
+    assert delivery["run_id"] == inner.run_id
+    assert "budget_stopped" not in delivery
 
     report = await _finish_and_read_run(stack, task, ended)
     assert report.subagents_cost_usd == Decimal("0.375")
@@ -543,7 +555,7 @@ async def test_received_job_does_not_count_an_attempt_twice_when_final_run_carri
     runtime = agent_nodes.AgentRuntime(stack.jobs, config, paths)
     entry = await agent_nodes._spent(
         parent,
-        None,
+        project_turn_usage(parent, runtime.config, scope="turn"),
         runtime,
         "workflow",
         node_name="node",
@@ -565,7 +577,7 @@ async def test_count_each_tool_execution_when_a_run_reuses_a_call_id(direct: tup
     runtime = agent_nodes.AgentRuntime(stack.jobs, stack.context.config, stack.context.runtime_paths)
     entry = await agent_nodes._spent(
         run,
-        None,
+        project_turn_usage(run, runtime.config, scope="turn"),
         runtime,
         "workflow",
         node_name="node",
@@ -575,11 +587,9 @@ async def test_count_each_tool_execution_when_a_run_reuses_a_call_id(direct: tup
 
 
 @pytest.mark.parametrize("legacy_owner", [False, True], ids=["new-scope", "legacy-owner"])
-@pytest.mark.parametrize("metadata_key", [DIRECT_CHILD_RUNS_KEY, DELEGATION_STATE_KEY])
 async def test_workflow_reads_missing_child_telemetry_without_materializing_it(
     direct: tuple[_Turn, WorkflowStack],
     legacy_owner: bool,
-    metadata_key: str,
 ) -> None:
     """Untrusted references in a stored run do not grant authority to create a private instance."""
     _, stack = direct
@@ -609,15 +619,7 @@ async def test_workflow_reads_missing_child_telemetry_without_materializing_it(
         "storage_bindings": child.storage_bindings,
         "execution_identity": child.execution_identity,
     }
-    metadata = (
-        {DIRECT_CHILD_RUNS_KEY: {"call": ref}}
-        if metadata_key == DIRECT_CHILD_RUNS_KEY
-        else {
-            DELEGATION_STATE_KEY: DelegationState(children=[child]).to_dict(),
-            RECEIVED_DELEGATIONS_KEY: [child.delegation_id],
-        }
-    )
-    parent = RunRecord(run_id="parent", metadata=metadata)
+    parent = RunRecord(run_id="parent", metadata={DIRECT_CHILD_RUNS_KEY: {"call": ref}})
     runtime = agent_nodes.AgentRuntime(stack.jobs, config, paths)
 
     assert await agent_nodes._received_runs(parent, runtime, {parent.run_id}, {}) == []
@@ -658,7 +660,7 @@ async def test_independent_children_can_reuse_a_tool_call_id(direct: tuple[_Turn
     runtime = agent_nodes.AgentRuntime(stack.jobs, config, paths)
     entry = await agent_nodes._spent(
         parent,
-        None,
+        project_turn_usage(parent, runtime.config, scope="turn"),
         runtime,
         "workflow",
         node_name="node",
@@ -712,7 +714,6 @@ async def test_minimal_workflow_agent_accounts_for_its_direct_cli_delegation(
     assert await stack.result("@0", "agent", {"prompt": "Delegate work.", "minimal": True}) == "Finished."
     record = await _stored_child_run(turn, stack.node_job("@0"))
     assert record.metadata is not None
-    assert DelegationState.from_metadata(record.metadata).children == []
     (receipt,) = receipts
     assert receipt["status"] == "completed", receipt
     assert len(leaf.requests) == 1

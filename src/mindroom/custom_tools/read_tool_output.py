@@ -1,4 +1,4 @@
-"""Read bounded excerpts of a conversation's pruned and compacted tool results."""
+"""Read bounded excerpts of current or retained inline tool results."""
 
 from __future__ import annotations
 
@@ -170,7 +170,7 @@ class ReadToolOutputTools(Toolkit):
         query: str | None = None,
         message_id: str | None = None,
     ) -> str:
-        """Read pruned or compacted tool output. Omit tool_call_id to search across outputs by query.
+        """Read current, pruned, or compacted tool output. Omit tool_call_id to search by literal query.
 
         Args:
             tool_call_id: Tool call ID from a placeholder, summary, or search result.
