@@ -346,7 +346,7 @@ def _render_coalesced_prompt(
 
 def _batch_payload_metadata(
     pending_events: list[PendingEvent],
-    groups: list[list[PendingEvent]],
+    addresses: list[PendingEvent],
 ) -> DispatchPayloadMetadata:
     """Aggregate canonical per-event payload metadata for one prepared turn.
 
@@ -363,7 +363,6 @@ def _batch_payload_metadata(
         )
         for pending_event in pending_events
     ]
-    addresses = [submission_address(group) for group in groups]
     address_ids = {id(address) for address in addresses}
     return DispatchPayloadMetadata(
         attachment_ids=tuple(
@@ -513,6 +512,14 @@ def _batch_thread_model_choice(events: list[PendingEvent]) -> ThreadModelChoice 
     return None
 
 
+def _submission_mid_turn_mode(tail: PendingEvent, address: PendingEvent) -> MidTurnMode:
+    if (marker := submission_marker(tail)) is not None and marker.more:
+        return MidTurnMode.QUEUE
+    mode = tail.facts.mid_turn_mode(tail.event)
+    # A steward's handoff must not turn a send for an absent agent into a Steer for its substitute.
+    return MidTurnMode.QUEUE if mode is MidTurnMode.STEER and address.off_room_address else mode
+
+
 def build_prepared_turn(
     key: CoalescingKey,
     pending_events: list[PendingEvent],
@@ -525,6 +532,7 @@ def build_prepared_turn(
     """Build the logical turn represented by one coalescing-gate flush."""
     ordered_pending_events = list(pending_events)
     groups = submission_groups(ordered_pending_events, pending_event=lambda pending: pending)
+    addresses = [submission_address(group) for group in groups]
     primary_pending_event = ordered_pending_events[-1]
     # A turn that ends inside a split reply answers that reply: its first segment carries the mentions and the reply
     # it finishes.
@@ -597,7 +605,7 @@ def build_prepared_turn(
         coalescing_key=key,
         active_follow_up=active_follow_up,
         stopped_reply=any(event.notice.stopped_reply for event in ordered_pending_events if event.notice is not None),
-        payload=_batch_payload_metadata(ordered_pending_events, groups),
+        payload=_batch_payload_metadata(ordered_pending_events, addresses),
         current_prompt_is_structured=prompt_rendering.is_structured,
         media_events=tuple(
             pending_event.event.raw_event
@@ -612,9 +620,6 @@ def build_prepared_turn(
         queued_submission_for_another=queued_submission_for_another,
         detach_notices=detach_notices,
         mid_turn_mode=coalesced_mid_turn_mode(
-            MidTurnMode.QUEUE
-            if (marker := submission_marker(tail)) is not None and marker.more
-            else tail.facts.mid_turn_mode(tail.event)
-            for tail in (group[-1] for group in groups)
+            _submission_mid_turn_mode(group[-1], address) for group, address in zip(groups, addresses, strict=True)
         ),
     )

@@ -305,6 +305,7 @@ A client-marked [submission](https://docs.mindroom.chat/attachments/#files-sent-
 Its latest explicitly addressed part decides who it is for, and its last part supplies the live mode and any judgeable text.
 An incomplete submission that reaches its wait limit contributes Queue, even if the steward hands it off to another agent.
 A mention of an absent agent counts toward that address or blocks a direct Steer only if the sender can address the agent outside the room and the message is not in a contact room.
+A Steer addressed to an absent agent contributes Queue when the steward routes it to someone else, so the handoff does not interrupt that agent’s running reply.
 There is no config setting for this; the mode travels on each message.
 
 ```json

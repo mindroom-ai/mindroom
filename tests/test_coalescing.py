@@ -4418,18 +4418,62 @@ async def test_an_edit_of_a_queued_message_keeps_its_original_mid_turn_mode(
     assert dispatch.await_args.args[0].mid_turn_mode is expected_mode
 
 
-def test_textless_upload_keeps_its_mode_for_handoff() -> None:
-    """A captionless upload reaches the steward's relay with the mode it was sent with."""
+@pytest.mark.parametrize(("off_room", "expected"), [(False, MidTurnMode.STEER), (True, MidTurnMode.QUEUE)])
+def test_textless_upload_resolves_handoff_mode(*, off_room: bool, expected: MidTurnMode) -> None:
+    """A bare upload can steer unless it explicitly addresses an absent agent."""
     room = nio.MatrixRoom("!room:localhost", "@mindroom:localhost")
     image = _image_event("$image:localhost", 1_774_019_700_000)
     image.source["content"][MID_TURN_MODE_KEY] = "steer"
     facts = replace(make_ingress_facts(image.sender, source_kind=IMAGE_SOURCE_KIND), physical_sender_is_human=True)
+    pending = make_pending_event(image, room, source_kind=IMAGE_SOURCE_KIND, facts=facts)
+    pending.off_room_address = off_room
     batch = build_prepared_turn(
         requester_coalescing_key(room.room_id, None, image.sender),
-        [make_pending_event(image, room, source_kind=IMAGE_SOURCE_KIND, facts=facts)],
+        [pending],
         queues_other_run=nothing_else_queued,
     )
-    assert batch.mid_turn_mode is MidTurnMode.STEER
+    assert batch.mid_turn_mode is expected
+    assert batch.payload.off_room_address is off_room
+
+
+@pytest.mark.parametrize(
+    ("closing_mode", "sibling_mode", "overrides_address", "expected"),
+    [
+        ("steer", None, False, MidTurnMode.QUEUE),
+        ("steer", "queue", False, MidTurnMode.QUEUE),
+        ("steer", "steer", False, MidTurnMode.STEER),
+        ("steer", None, True, MidTurnMode.STEER),
+        ("auto", None, False, MidTurnMode.AUTO),
+        ("queue", None, False, MidTurnMode.QUEUE),
+    ],
+)
+def test_submission_handoff_folds_mode_per_effective_address(
+    closing_mode: str,
+    sibling_mode: str | None,
+    expected: MidTurnMode,
+    *,
+    overrides_address: bool,
+) -> None:
+    """An inherited off-room address downgrades only its own send's Steer, not an independent one."""
+    photo = _image_pending("$photo", 1_000, submission=_open())
+    photo.off_room_address = True
+    caption = _pending(_text_event("$caption", "Look at this", 1_010, submission=_final()))
+    caption.event.source["content"][MID_TURN_MODE_KEY] = closing_mode
+    if overrides_address:
+        caption.event = replace(caption.event, for_another_participant=False)
+    events = [photo, caption]
+    if sibling_mode is not None:
+        sibling = _pending(_text_event("$sibling", "One more thing", 1_020))
+        sibling.event.source["content"][MID_TURN_MODE_KEY] = sibling_mode
+        events.append(sibling)
+    batch = build_prepared_turn(
+        requester_coalescing_key(photo.room.room_id, None, photo.event.sender),
+        events,
+        queues_other_run=nothing_else_queued,
+    )
+    assert batch.mid_turn_mode is expected
+    assert batch.payload.off_room_address is not overrides_address
+    assert caption.event.source["content"][MID_TURN_MODE_KEY] == closing_mode
 
 
 def test_batch_facts_take_latest_evidence_priority_modality_and_deepest_hook_chain() -> None:

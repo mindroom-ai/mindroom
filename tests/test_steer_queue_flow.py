@@ -1816,31 +1816,48 @@ async def test_steered_follow_up_survives_stale_history(  # noqa: C901, PLR0915 
     assert helper.homeserver.bodies[-1] == delivered
 
 
-@pytest.mark.usefixtures("tools")
-@pytest.mark.parametrize("submission", ["legacy-audio", "open-photo", "closed-photo"])
-async def test_steward_relay_uses_the_completed_sends_mode(
+@pytest.mark.usefixtures("tools", "enforce_turn_authorization")
+@pytest.mark.parametrize("submission", ["legacy-audio", "open-photo", "closed-photo", "off-room-photo"])
+async def test_steward_relay_uses_the_completed_sends_mode(  # noqa: C901, PLR0915 - exercise real journal handoff
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     submission: str,
 ) -> None:
     """Only a complete send can relay Steer, and its last part owns the mode."""
     legacy = submission == "legacy-audio"
-    closed = submission == "closed-photo"
-    turn = await _flow(tmp_path, monkeypatch, scripts={"default": [], "judge": [answer(_WAIT)]}, judge=True)
-    router, _writer = _thread_observers(turn)
+    off_room = submission == "off-room-photo"
+    closed = submission in {"closed-photo", "off-room-photo"}
+    scripts = {"default": [], "judge": [answer(_WAIT)]}
+    if off_room:
+        scripts["route"] = [answer('{"entity_name":"general","reasoning":"General can help"}')]
+    turn = await _flow(tmp_path, monkeypatch, scripts=scripts, judge=True)
+    router, writer = _thread_observers(turn)
     turn.bot.orchestrator.steward = ROUTER_AGENT_NAME
+    config = turn.bot.config
     for name in ("general", "writer"):
-        turn.bot.config.agents[name].thread_mode = "room"
+        config.agents[name].thread_mode = "room"
+        config.agents[name].access = ResponderAccessConfig(users=[_REQUESTER])
     room = _room(_RELAY_SENDER)
-    room.add_member(router.bot.matrix_id.full_id, "Router", None)
+    room.add_member(router.bot.matrix_id.full_id, "Steward", None)
+    room.add_member(writer.bot.matrix_id.full_id, "Writer", None)
     room.members_synced = True
-    for observer in (turn, router):
+    for observer in (turn, router, writer):
         observer.bot.client.rooms[_ROOM] = room
+    if off_room:
+        config.rooms[_ROOM] = RoomConfig(reply_mode="auto")
+        config.models["route"] = ModelConfig(provider="openai", id="route")
+        config.router.model = "route"
+        config.agents["research"] = AgentConfig(
+            display_name="Research",
+            access=ResponderAccessConfig(users=[_REQUESTER], current_room_members=False),
+        )
+        persist_entity_accounts(config, turn.bot.runtime_paths)
+    else:
+        monkeypatch.setattr(
+            "mindroom.router.relay.suggest_responder_for_message",
+            AsyncMock(return_value=ResponderSelection("general")),
+        )
     monkeypatch.setattr("mindroom.voice.handler._download_audio", AsyncMock(return_value=None))
-    monkeypatch.setattr(
-        "mindroom.router.relay.suggest_responder_for_message",
-        AsyncMock(return_value=ResponderSelection("general")),
-    )
     if not legacy:
         monkeypatch.setattr(gate_module, "_SUBMISSION_WAIT_SECONDS", 5.0 if closed else 0.15)
         for observer in (turn, router):
@@ -1860,12 +1877,25 @@ async def test_steward_relay_uses_the_completed_sends_mode(
                     SUBMISSION_CONTENT_KEY: {"id": "send", "more": True},
                 },
             )
-        last_source = "$last" if closed else source
+        closing = content | {SUBMISSION_CONTENT_KEY: {"id": "send", "more": False}, MID_TURN_MODE_KEY: "queue"}
+        if off_room:
+            content.update({MID_TURN_MODE_KEY: "queue", "m.mentions": {"user_ids": [_RESEARCH_ID]}})
+            closing = {
+                "msgtype": "m.text",
+                "body": "Look at the photo",
+                MID_TURN_MODE_KEY: "steer",
+                SUBMISSION_CONTENT_KEY: {"id": "send", "more": False},
+            }
         for observer in (turn, router):
             await _dispatch_room_message(observer, source, 2, content, kind=EventKind.MEDIA)
             if closed:
-                closing = content | {SUBMISSION_CONTENT_KEY: {"id": "send", "more": False}, MID_TURN_MODE_KEY: "queue"}
-                await _dispatch_room_message(observer, last_source, 3, closing, kind=EventKind.MEDIA)
+                await _dispatch_room_message(
+                    observer,
+                    "$last",
+                    3,
+                    closing,
+                    kind=EventKind.MESSAGE if off_room else EventKind.MEDIA,
+                )
         # Watch normal gate expiry, not drain_all (which would flush the opener early).
         gate = router.bot._coalescing_gate
         while gate.has_pending_source_event(source):  # noqa: ASYNC110 - allow the actual deadline to expire
@@ -1876,8 +1906,12 @@ async def test_steward_relay_uses_the_completed_sends_mode(
         routes = _published_routes(router)
         [route] = routes
         assert route[ROUTE_EVENT_TYPE]["event_ids"] == ([source, "$last"] if closed else [source])
+        assert route[ROUTE_EVENT_TYPE]["entity"] == _AGENT_ID
         sent_modes.append(route[MID_TURN_MODE_KEY])
-        await _deliver_routes(routes, router, turn, _writer, timestamp=4)
+        await _deliver_routes(routes, router, turn, writer, timestamp=4)
+        if off_room:
+            while turn.bot._coalescing_gate.lanes.has_pending_source_event("$route0"):  # noqa: ASYNC110
+                await asyncio.sleep(0.001)
 
     model = turn.models["default"]
     model.turns.extend(
@@ -1887,10 +1921,13 @@ async def test_steward_relay_uses_the_completed_sends_mode(
         await turn.runner.generate_response(_first_request())
         await drain_coalescing(turn.bot)
     final = _last_edit(turn, (await _reply(turn, _SOURCE)).event_id)
-    assert local_modes == ([MidTurnMode.STEER] if legacy else [MidTurnMode.QUEUE] if closed else [])
+    assert local_modes == ([MidTurnMode.STEER] if legacy else [MidTurnMode.QUEUE] if closed and not off_room else [])
     assert _completed_run_metadata(final).get("ended_for") == ("steer" if legacy else None)
     assert sent_modes == ["steer" if legacy else "queue"]
     assert not turn.models["judge"].requests
+    if off_room:
+        assert len(turn.models["route"].requests) == 1
+        assert turn.homeserver.bodies[-1] == "Audio follow-up."
 
 
 @pytest.mark.usefixtures("tools", "enforce_turn_authorization")
