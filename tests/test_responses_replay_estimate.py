@@ -41,7 +41,8 @@ from mindroom.llm.messages import Message, stable_serialize
 from mindroom.llm.provider import ModelRequest, NativeCompactionReplay
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.providers.openai.replay_estimate import responses_visual_patch_version
-from mindroom.providers.openai.responses_wire import _responses_input, _responses_replay, conversation_digest
+from mindroom.providers.openai.responses_replay_plan import _responses_replay, conversation_digest
+from mindroom.providers.openai.responses_wire import _responses_input
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.token_counting.counts import count, opaque_tokens
 from mindroom.token_counting.requests import MEDIA_ALLOWANCE_TOKENS

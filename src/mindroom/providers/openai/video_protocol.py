@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 
     from mindroom.llm.media import Video
     from mindroom.llm.messages import Message
-    from mindroom.providers.openai.responses_wire import VideoExchange
+    from mindroom.providers.openai.responses_replay_plan import VideoExchange
 
 __all__ = [
     "VIDEO_CALL_TYPES",

@@ -38,7 +38,8 @@ from mindroom.llm.provider import ModelIdentity, TextDelta, TurnCompleted, Usage
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.llm.usage import RunMetrics, TokenCounts
 from mindroom.media_inputs import MediaInputs
-from mindroom.providers.openai.responses_wire import ResponsesWire, conversation_digest, responses_request_kwargs
+from mindroom.providers.openai.responses_replay_plan import ResponsesWire, conversation_digest
+from mindroom.providers.openai.responses_wire import responses_request_kwargs
 from mindroom.providers.openai.settings import ResponsesSettings
 from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.store import persist_to

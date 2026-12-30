@@ -60,6 +60,10 @@ TLS_CERTIFICATE_ERROR = "tls_certificate_error"
 _MODEL_SAFEGUARD_REFUSAL_MESSAGE = "The model's safeguards refused the response"
 
 
+class RequestAnchorUnavailableError(ValueError):
+    """The effective request cannot be sized as a delta from the nominated answer."""
+
+
 class ModelStageError(RuntimeError):
     """A selected model stage rejected a request or could not run; never retry or fail over."""
 
@@ -312,6 +316,7 @@ __all__ = [
     "ProviderError",
     "ProviderUnavailable",
     "RateLimited",
+    "RequestAnchorUnavailableError",
     "RequiredInputUnavailableError",
     "ToolFreeRequestUnsupported",
     "WarmCacheUnavailableError",

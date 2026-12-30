@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 from mindroom.llm.media import image_header_dimensions
 from mindroom.providers.model_families import parse_openai_gpt_version
 from mindroom.providers.openai.response_replay import recorded_output
-from mindroom.providers.openai.responses_wire import VideoExchange
+from mindroom.providers.openai.responses_replay_plan import VideoExchange
 from mindroom.token_counting.counts import opaque_tokens
 
 if TYPE_CHECKING:

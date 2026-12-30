@@ -79,7 +79,7 @@ from mindroom.native_compaction import (
 from mindroom.providers.anthropic.native_compaction import native_replay_messages_for_route
 from mindroom.providers.assistant_turn import _stamp_model
 from mindroom.providers.claude_wire_blocks import CLAUDE_BLOCKS_KEY
-from mindroom.providers.openai.responses_wire import _responses_replay, conversation_digest
+from mindroom.providers.openai.responses_replay_plan import _responses_replay, conversation_digest
 from mindroom.providers.registry import build_model_provider
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage import summary_rows

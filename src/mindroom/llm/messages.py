@@ -229,6 +229,8 @@ class Message:
     is_turn_context: bool = False
     # Standing owner instructions are reconstructed from journal authority, never serialized or replayed.
     ephemeral: bool = False
+    # A process-only unread-tool-results packet, set by the fold owner before optional admission.
+    unread_results: bool = field(default=False, repr=False, compare=False)
     # An otherwise model-only prompt augmentation should not enter the next turn's history.
     history_content: str | None = field(default=None, repr=False)
     # Only the live batch's hooks need the typed file receipt; the stored message has its presentation text.

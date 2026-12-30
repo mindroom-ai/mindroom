@@ -28,7 +28,7 @@ from mindroom.config.models import CompactionConfig, ModelConfig, ToolConfigEntr
 from mindroom.custom_tools.compact_context import CompactContextTools
 from mindroom.custom_tools.dynamic_tools import DynamicToolsToolkit
 from mindroom.dispatch_source import ScheduledHistoryBudget
-from mindroom.event_journal.approval_calls import approval_arguments_digest
+from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
 from mindroom.helper_usage import HelperUsageOwner, helper_usage_owner_context
 from mindroom.history import compaction, mid_turn_compaction
 from mindroom.history.compaction import compact_running_turn
@@ -73,7 +73,7 @@ from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE, EnrichmentItem
 from mindroom.llm.errors import ContextWindowExceeded
 from mindroom.llm.events import RunFinished
-from mindroom.llm.media import File, Image
+from mindroom.llm.media import File, Image, Video
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.llm.messages import (
     Message,
@@ -91,6 +91,7 @@ from mindroom.llm.provider import (
     Capabilities,
     DeferredTools,
     ModelIdentity,
+    ModelProvider,
     ModelRequest,
     NativeCompactionReplay,
     TokenCounter,
@@ -107,7 +108,8 @@ from mindroom.prompts import BACKGROUND_JOBS_FOLLOW_UP_PROMPT
 from mindroom.providers.anthropic.wire import format_claude_messages
 from mindroom.providers.cache_ladder import mark_message_cache_rungs
 from mindroom.providers.gemini.wire import MediaRoute, format_contents
-from mindroom.providers.openai.responses_wire import ResponsesWire, conversation_digest, responses_request_kwargs
+from mindroom.providers.openai.responses_replay_plan import ResponsesWire, conversation_digest
+from mindroom.providers.openai.responses_wire import responses_request_kwargs
 from mindroom.providers.openai.settings import ResponsesSettings
 from mindroom.providers.session_prompt import answer_of, plan_continuation
 from mindroom.response_turn import TurnSinks
@@ -169,6 +171,8 @@ from tests.history_helpers import (
     seeded_storage,
     summary_rows_of,
 )
+from tests.providers.golden_support import streamed_reply
+from tests.providers.openai_family_support import openai_family_adapter
 from tests.support.sessions import seed_session
 from tests.support.turn_mocks import install_model_providers, make_turn_context, make_visible_message
 from tests.support.turn_preparation import prepare_history_for_run_for_test
@@ -177,6 +181,8 @@ from tests.team_turn_helpers import SESSION_ID, squad_turn
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
     from pathlib import Path
+
+    import httpx
 
     from mindroom.agent_loop.model_loop import BeforeRequestHook, RequestDecision, TextContinuation
     from mindroom.agent_modes import AgentMode
@@ -240,7 +246,7 @@ class _Agent:
     ``before_request`` hooks run ahead of the compaction hook; ``records`` keeps every run record a run stored.
     """
 
-    model: ToolLoopModel | ScriptedModel
+    model: ModelProvider
     config: Config
     runtime_paths: RuntimePaths
     tools: list[Callable[..., object]] = field(default_factory=lambda: [probe])
@@ -531,6 +537,171 @@ async def test_portable_search_reoffers_definitions_and_instructions_only_after_
             for message in rediscovery.messages
         )
         assert rediscovered == first
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("store", [False, True])
+@pytest.mark.parametrize("approve", [False, True])
+async def test_fold_one_shot_results_do_not_break_mixed_native_video_approval(  # noqa: PLR0915
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    summary_calls: SummaryCalls,
+    *,
+    store: bool,
+    approve: bool,
+) -> None:
+    """Fold a real tool batch, admit its packet, then settle a mixed video batch across persistence."""
+    config, paths = _config(tmp_path, enabled=False, context_window=48_000)
+    sent: list[dict[str, Any]] = []
+    executed: list[str] = []
+    reads: list[bytes] = []
+    marker = "synthetic unread result"
+    reasoning = {"type": "reasoning", "id": "rs_fold", "summary": [], "encrypted_content": "opaque-fold"}
+
+    def probe_packet() -> str:
+        """Return the unread synthetic value."""
+        return marker
+
+    def approve_video() -> str:
+        """Run the gated ordinary function once."""
+        executed.append("gated")
+        return "approved test value"
+
+    async def metadata(source: bytes, *_args: object, **_kwargs: object) -> dict[str, float]:
+        reads.append(source)
+        return {"duration_seconds": 1.0}
+
+    monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", metadata)
+
+    def function(name: str) -> dict[str, Any]:
+        return {
+            "type": "function_call",
+            "id": f"fc_{name}",
+            "call_id": f"call_{name}",
+            "status": "completed",
+            "name": name,
+            "arguments": "{}",
+        }
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(body := json.loads(request.content))
+        if len(sent) == 1:
+            output = [function("probe_packet"), function("compact_context")]
+        elif len(sent) == 2:
+            [ref] = [
+                part["video_id"]
+                for item in body["input"]
+                if isinstance(item.get("content"), list)
+                for part in item["content"]
+                if part.get("type") == "input_video_reference"
+            ]
+            output = [
+                reasoning,
+                function("approve_video"),
+                {
+                    "type": "video_metadata_call",
+                    "execution": "client",
+                    "id": "vmc_fold",
+                    "call_id": "call_video",
+                    "video_id": ref,
+                },
+            ]
+        else:
+            output = [
+                {
+                    "type": "message",
+                    "id": "msg_ready",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "Ready", "annotations": []}],
+                },
+            ]
+        return streamed_reply(
+            {
+                "object": "response",
+                "status": "completed",
+                "id": f"resp_{len(sent)}",
+                "output": output,
+                "usage": {"input_tokens": 200, "output_tokens": 10},
+            },
+        )
+
+    (tmp_path / "openai").mkdir()
+    model = openai_family_adapter(
+        {
+            "provider": "openai",
+            "id": "video-fold",
+            "api": "responses",
+            "api_key": "test-key",
+            "extra_kwargs": {"store": store},
+        },
+        tmp_path / "openai",
+        respond,
+    )
+    agent = _Agent(
+        model,
+        config,
+        paths,
+        tools=[probe_packet],
+        extra_toolkits=(
+            _compact_context_toolkit(config, paths),
+            gated(approve_video),
+        ),
+    )
+    runtime, _ = _observed_compaction_hooks(config, paths)
+    with tool_runtime_context(runtime):
+        paused = await _run(agent, "Inspect", media=MediaInputs(videos=[Video(content=b"clip")]))
+
+    assert paused.status is RunStatus.paused
+    assert len(sent) == 2
+    assert summary_calls.inputs
+    assert reads == [b"clip"]
+    assert "<untrusted_tool_results>" in json.dumps(sent[1]["input"])
+    assert marker in json.dumps(sent[1]["input"])
+    saved = json.dumps(paused.to_dict())
+    assert "<untrusted_tool_results>" not in saved
+    assert "video_metadata_call" not in saved
+    stored = RunRecord.from_dict(json.loads(saved))
+    assert any(is_compaction_summary(message) for message in stored.messages)
+    approval = ApprovalCall(
+        tool_call_id="fc_approve_video",
+        tool_name="approve_video",
+        invoking_agent="test_agent",
+        expires_at_ns=1,
+        decision=ApprovalDecision.APPROVED if approve else ApprovalDecision.DENIED,
+        human_approval_required=True,
+        toolkit_name="gated",
+        arguments_digest=approval_arguments_digest({}),
+    )
+    _, finished = await collect(
+        resume_agent(
+            agent.spec(),
+            stored,
+            build_resume_request(paused=stored.messages, summary=None, history=[]),
+            approved=[approval] if approve else [],
+            denied={} if approve else {"fc_approve_video": "Declined"},
+            context=lambda run_id: loop_context(run_id=run_id),
+            persist=None,
+            request_template=ModelRequest(messages=()),
+            hooks=LoopHooks(),
+        ),
+    )
+    assert finished.content == "Ready"
+    assert executed == (["gated"] if approve else [])
+    assert reads == [b"clip"]
+    assert len(sent) == 3
+    assert "previous_response_id" not in sent[2]
+    items = sent[2]["input"]
+    assert "<untrusted_tool_results>" not in json.dumps(items)
+    assert [item["type"] for item in items[items.index(reasoning) :]] == [
+        "reasoning",
+        "function_call",
+        "video_metadata_call",
+        "function_call_output",
+        "video_metadata_call_output",
+    ]
+    assert items[-2]["call_id"] == "call_approve_video"
+    assert items[-1]["call_id"] == "call_video"
 
 
 @pytest.mark.asyncio

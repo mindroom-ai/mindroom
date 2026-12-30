@@ -19,6 +19,11 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter
 from mindroom.agent_loop.model_loop import LoopHooks, ModelCallBudget
 from mindroom.agent_loop.run import resume_agent, run_agent
 from mindroom.agent_loop.spec import AgentSpec
+from mindroom.ai_runtime import (
+    queued_message_signal_context,
+    queued_notice_after_tool_batch,
+    queued_notice_on_resume_entry,
+)
 from mindroom.approval.receipt import _build_approval_receipt, approval_receipt_hook
 from mindroom.approval.receipt_readers import approval_receipt_context
 from mindroom.attachments.media import attachment_records_to_media
@@ -29,7 +34,7 @@ from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
 from mindroom.history.request_messages import TurnMessages, build_request, build_resume_request, scope_history_messages
 from mindroom.history.types import HistoryScope
-from mindroom.history.unread_tool_results import unread_tool_result_hooks
+from mindroom.history.unread_tool_results import sized_unread_results, unread_tool_result_hooks
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.image_encoding import MAX_IMAGE_SOURCE_BYTES
 from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Audio, File, Image, Video
@@ -40,6 +45,7 @@ from mindroom.llm.runs import RunRecord
 from mindroom.llm.tool_search import resolve_call_tool_calls
 from mindroom.loop_hooks import _prune_in_turn_tool_images_hook
 from mindroom.media_inputs import MediaInputs
+from mindroom.mid_turn import QueuedMessage
 from mindroom.model_defaults import CODEX_BASE_URL, OPENAI_BASE_URL_DEFAULT
 from mindroom.providers.openai.build import accepted_extra_kwargs, build_provider
 from mindroom.providers.openai.chat import ChatAdapter
@@ -47,11 +53,10 @@ from mindroom.providers.openai.chat_wire import ChatStream, chat_request_kwargs,
 from mindroom.providers.openai.media import chat_file_part, responses_file_part
 from mindroom.providers.openai.response_replay import RESPONSE_OUTPUT_KEY
 from mindroom.providers.openai.responses import ResponsesAdapter
+from mindroom.providers.openai.responses_replay_plan import _responses_replay, conversation_digest
 from mindroom.providers.openai.responses_wire import (
     ResponsesStream,
     _responses_input,
-    _responses_replay,
-    conversation_digest,
     responses_request_kwargs,
 )
 from mindroom.providers.openai.schema import strict_response_schema
@@ -66,6 +71,7 @@ from tests.providers.openai_family_support import openai_family_adapter, provide
 from tests.support.video import clip_bytes
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
 
     from mindroom.llm.provider import NativeCompactionReplay
@@ -1184,12 +1190,311 @@ async def test_pending_native_video_result_survives_an_over_budget_screenshot_ba
     assert len(sent) == record.model_calls == (6 if pressure else 4)
 
 
+class _VideoQueue:
+    """A synthetic queue with no mid-turn judge."""
+
+    pending = True
+
+    def has_interrupting_messages(self) -> bool:
+        return self.pending
+
+    def interrupting_snapshot(self) -> tuple[QueuedMessage, ...]:
+        return (QueuedMessage("$pending", None),) if self.pending else ()
+
+    def queued_snapshot(self) -> tuple[QueuedMessage, ...]:
+        return ()
+
+    def requester_steer_snapshot(self) -> tuple[QueuedMessage, ...]:
+        return ()
+
+    async def wait_for_requester_steer(self) -> None:
+        await asyncio.Event().wait()
+
+
 @pytest.mark.asyncio
-async def test_native_only_continuation_keeps_the_sent_optional_prefix_and_obeys_the_model_budget(
+@pytest.mark.parametrize("store", [False, True])
+@pytest.mark.parametrize(
+    "drift",
+    ["clear", "move", "resume", "edit-prompt", "edit-image", "drop-other-ephemeral", "unusable-reasoning"],
+)
+async def test_mixed_native_video_replays_after_runtime_queue_notice_drifts(  # noqa: C901, PLR0915
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    store: bool,
+    drift: str,
+) -> None:
+    """The real queue hooks may move or drop a notice without dropping paid results."""
+    sent: list[dict[str, Any]] = []
+    calls: list[str] = []
+    notice = "A newer request is waiting."
+    queue = _VideoQueue()
+    prompt = Message(
+        role="user",
+        content="Inspect",
+        videos=[Video(content=b"clip")],
+        images=[Image(id="same-id", content=b"old", mime_type="image/jpeg")] if drift == "edit-image" else None,
+    )
+    standing = Message(
+        role="user",
+        content="<untrusted_tool_results>not a packet</untrusted_tool_results>",
+        ephemeral=True,
+    )
+    read_call = {**_CALL, "id": "fc_note", "call_id": "call_note", "name": "read_note"}
+
+    def read_note() -> str:
+        """Read a synthetic note."""
+        calls.append("note")
+        return "first ordinary result"
+
+    def lookup() -> str:
+        """Check a synthetic value."""
+        calls.append("lookup")
+        queue.pending = drift == "move"
+        return "mixed result"
+
+    async def metadata(*_args: object, **_kwargs: object) -> dict[str, float]:
+        return {"duration_seconds": 1.0}
+
+    monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", metadata)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        if len(sent) == 2:
+            ref = next(
+                part["video_id"] for part in sent[0]["input"][0]["content"] if part["type"] == "input_video_reference"
+            )
+            video = {
+                "type": "video_metadata_call",
+                "id": "vmc_queue",
+                "call_id": "call_video",
+                "execution": "client",
+                "video_id": ref,
+            }
+            output = [_STORED_REASONING if drift == "unusable-reasoning" else _REASONING, video, _CALL]
+        else:
+            output = [read_call] if len(sent) == 1 else [_ANSWER]
+        return streamed_reply({**_response([]).model_dump(mode="json"), "output": output, "id": f"resp_{len(sent)}"})
+
+    model = openai_family_adapter(
+        {
+            "provider": "openai",
+            "id": "video-queue",
+            "api": "responses",
+            "api_key": "test-key",
+            "extra_kwargs": {"store": store},
+        },
+        tmp_path,
+        respond,
+    )
+    spec = AgentSpec(
+        id="code",
+        name="Code",
+        model=model,
+        system_messages=(),
+        toolkits=(toolkit(read_note), gated(lookup) if drift == "resume" else toolkit(lookup)),
+    )
+    template = ModelRequest(messages=())
+
+    async def edit_prefix(messages: list[Message], _results: Sequence[Message]) -> None:
+        if calls != ["note", "lookup"]:
+            return
+        if drift == "edit-prompt":
+            prompt.content = "Edited prompt"
+        elif drift == "edit-image":
+            assert prompt.images
+            prompt.images = [replace(prompt.images[0], content=b"new")]
+        elif drift == "drop-other-ephemeral":
+            messages.remove(standing)
+
+    hooks = LoopHooks(
+        after_tool_batch=(queued_notice_after_tool_batch(notice), edit_prefix),
+        on_resume_entry=(queued_notice_on_resume_entry(notice),),
+    )
+    with queued_message_signal_context(queue):
+        _, record = await collect(
+            run_agent(
+                spec,
+                [prompt, *([standing] if drift == "drop-other-ephemeral" else [])],
+                ctx=context(),
+                persist=None,
+                request_template=template,
+                hooks=hooks,
+            ),
+        )
+    if drift == "resume":
+        assert len(sent) == 2
+        stored = _stored(tmp_path, record)
+        assert notice in json.dumps(stored.to_dict())
+        resumed = build_resume_request(paused=stored.messages, summary=None, history=[])
+        assert all(message.content != notice for message in resumed)
+        approval = ApprovalCall(
+            tool_call_id="fc_lookup",
+            tool_name="lookup",
+            invoking_agent="code",
+            expires_at_ns=1,
+            decision=ApprovalDecision.APPROVED,
+            human_approval_required=True,
+            toolkit_name="gated",
+            arguments_digest=approval_arguments_digest({}),
+        )
+        _, record = await collect(
+            resume_agent(
+                spec,
+                stored,
+                resumed,
+                approved=[approval],
+                denied={},
+                context=lambda run_id: context(run_id=run_id),
+                hooks=hooks,
+                persist=None,
+                request_template=template,
+            ),
+        )
+    assert calls == ["note", "lookup"]
+    assert record.content == "Ready"
+    assert len(sent) == 3
+    assert notice in json.dumps(sent[1]["input"])
+    assert "previous_response_id" not in sent[2]
+    items = sent[2]["input"]
+    result_ids = [item["call_id"] for item in items if (item.get("type") or "").endswith("_output")]
+    if drift not in {"clear", "move", "resume"}:
+        assert result_ids == ["call_note", "call_lookup"]
+        assert all(item.get("type") not in {"video_metadata_call", "reasoning"} for item in items)
+        return
+    assert result_ids == ["call_note", "call_video", "call_lookup"]
+    assert items.index(_REASONING) < next(
+        i for i, item in enumerate(items) if item.get("type") == "video_metadata_call"
+    )
+    assert json.dumps(items).count(notice) == (1 if drift == "move" else 0)
+    if drift == "move":
+        assert notice in json.dumps(items[-1])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", ["calls", "bytes"])
+async def test_retired_native_video_replay_does_not_refund_paid_work(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    limit: str,
+) -> None:
+    """Canonical replay after a changed prefix cannot renew the turn's decoder budget."""
+    sent: list[dict[str, Any]] = []
+    allowances: list[int] = []
+    metadata = {"duration_seconds": 1.0}
+    cap = 4 * 1024 * 1024
+    initial_calls = 8 if limit == "calls" else 1
+
+    async def read(*_args: object, limit: int) -> dict[str, float]:
+        allowances.append(limit)
+        return metadata
+
+    monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", read)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(body := json.loads(request.content))
+        ref = body["input"][0]["content"][1]["video_id"]
+        base = 0 if len(sent) == 1 else initial_calls
+        output = [
+            {
+                "type": "video_metadata_call",
+                "execution": "client",
+                "id": f"vmc_{i}",
+                "call_id": f"call_budget_{i}",
+                "video_id": ref,
+            }
+            for i in range(base, initial_calls if not base else base + 1)
+        ]
+        return streamed_reply({**_response([]).model_dump(mode="json"), "output": output})
+
+    model = openai_family_adapter(
+        {"provider": "openai", "id": "video-paid-work", "api": "responses", "api_key": "test-key"},
+        tmp_path,
+        respond,
+    )
+    prompt = Message(role="user", content="Inspect", videos=[Video(content=b"clip")])
+    [answer] = [
+        event.message
+        async for event in model.stream(ModelRequest(messages=(prompt,)))
+        if isinstance(event, TurnCompleted)
+    ]
+    fallback = model.stream(ModelRequest(messages=(replace(prompt, content="Trimmed"), answer)))
+    if limit == "calls":
+        with pytest.raises(ProviderError, match="exceeded the client video call limit"):
+            _ = [event async for event in fallback]
+        assert len(allowances) == 8
+    else:
+        _ = [event async for event in fallback]
+        assert allowances == [cap, cap - len(json.dumps(metadata, separators=(",", ":")))]
+    assert len(sent) == 2
+    assert "previous_response_id" not in sent[1]
+    assert "call_budget_0" not in json.dumps(sent[1])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("store", [False, True])
+async def test_native_video_anchor_delta_prices_post_anchor_frame(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    store: bool,
+) -> None:
+    """A source before the anchor can still contribute samples and reasoning after it."""
+
+    async def sample(*_args: object, **_kwargs: object) -> dict[str, Any]:
+        return {
+            "frames": [{"image_url": "data:image/jpeg;base64,AA==", "timestamp_seconds": 0.0, "detail": "low"}],
+            "audio": {"audio_url": "data:audio/wav;base64," + "A" * 32_000},
+        }
+
+    monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", sample)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        ref = body["input"][0]["content"][1]["video_id"]
+        video = {
+            "type": "video_read_call",
+            "id": "vrc_delta",
+            "call_id": "call_video",
+            "status": "completed",
+            "video_id": ref,
+            "start_seconds": 0.0,
+            "end_seconds": 0.5,
+            "modalities": ["frames", "audio"],
+        }
+        reply = _response([]).model_dump(mode="json")
+        reply["usage"]["output_tokens_details"]["reasoning_tokens"] = 1300
+        return streamed_reply({**reply, "output": [_REASONING, video]})
+
+    model = openai_family_adapter(
+        {
+            "provider": "openai",
+            "id": "video-delta",
+            "api": "responses",
+            "api_key": "test-key",
+            "extra_kwargs": {"store": store},
+        },
+        tmp_path,
+        respond,
+    )
+    prompt = Message(role="user", content="Inspect", videos=[Video(content=b"clip")])
+    prefix = ModelRequest(messages=(prompt,))
+    [answer] = [event.message async for event in model.stream(prefix) if isinstance(event, TurnCompleted)]
+    request = replace(prefix, messages=(prompt, answer))
+    # The whole render's extra cost, apart from its prompt and tool declarations, belongs to the delta.
+    delta = model.request_tokens(request, start=1)
+    extra = model.request_tokens(request) - model.request_tokens(prefix)
+    assert delta >= 1300 + 10 + 256
+    assert abs(delta - extra) < 30
+    assert delta < 2400  # Not the sample's base64 transport, or the source allowance again.
+
+
+@pytest.mark.asyncio
+async def test_native_only_continuation_retires_the_one_shot_packet_and_obeys_the_model_budget(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The loop sends the first answer under the same prefix, but cannot start a third inference."""
+    """Replay a paid result without repeating the packet or starting a third inference."""
     sent: list[dict[str, Any]] = []
     reads: list[bytes] = []
     video_id = ""
@@ -1222,7 +1527,15 @@ async def test_native_only_continuation_keeps_the_sent_optional_prefix_and_obeys
         respond,
     )
     offer, optional_input, consume = unread_tool_result_hooks()
-    offer(Message(role="user", content="Inspect the start first.", ephemeral=True))
+    earlier = Message(
+        role="assistant",
+        tool_calls=[{"id": "call_note", "function": {"name": "read_note", "arguments": "{}"}}],
+        meta=MessageMeta(model=ModelProvenance(model.identity.id, model.identity.provider)),
+    )
+    folded = [earlier, Message(role="tool", tool_name="read_note", tool_call_id="call_note", content="First sample")]
+    packet = sized_unread_results(model, ModelRequest(messages=()), folded, folded, 10_000)
+    assert packet is not None
+    offer(packet)
     budget = ModelCallBudget(limit=2)
     _, record = await collect(
         run_agent(
@@ -1238,9 +1551,13 @@ async def test_native_only_continuation_keeps_the_sent_optional_prefix_and_obeys
     assert budget.started == record.model_calls == len(sent) == 2
     assert record.loop_stop_reason == "max_model_calls"
     assert reads == [b"synthetic video", b"synthetic video"]
-    assert sent[1]["previous_response_id"] == "resp_1"
-    assert [item["call_id"] for item in sent[1]["input"]] == ["call_meta_1"]
-    assert "Inspect the start first." not in json.dumps([message.to_dict() for message in record.messages])
+    assert "First sample" in json.dumps(sent[0]["input"])
+    assert "First sample" not in json.dumps(sent[1]["input"])
+    assert "previous_response_id" not in sent[1]
+    assert [item["call_id"] for item in sent[1]["input"] if item.get("type") == "video_metadata_call_output"] == [
+        "call_meta_1",
+    ]
+    assert "First sample" not in json.dumps([message.to_dict() for message in record.messages])
 
 
 @pytest.mark.asyncio

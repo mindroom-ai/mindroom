@@ -69,15 +69,17 @@ from mindroom.providers.openai.replay_estimate import (
     responses_visual_patch_version,
 )
 from mindroom.providers.openai.response_replay import RESPONSE_OUTPUT_KEY, video_history
-from mindroom.providers.openai.responses_wire import (
-    ResponsesStream,
+from mindroom.providers.openai.responses_replay_plan import (
     ResponsesWire,
     VideoExchange,
     conversation_digest,
-    is_heartbeat_event,
-    replays_encrypted_state,
     request_replay,
     request_store,
+)
+from mindroom.providers.openai.responses_wire import (
+    ResponsesStream,
+    is_heartbeat_event,
+    replays_encrypted_state,
     responses_request_kwargs,
     responses_stop_reason,
     usage_report,
@@ -103,7 +105,8 @@ if TYPE_CHECKING:
         StreamEvent,
         TokenCounter,
     )
-    from mindroom.providers.openai.responses_wire import ResponsesEvent, ResponsesReplay, ResponsesTurnParts
+    from mindroom.providers.openai.responses_replay_plan import ResponsesReplay
+    from mindroom.providers.openai.responses_wire import ResponsesEvent, ResponsesTurnParts
     from mindroom.providers.openai.settings import ResponsesSettings
     from mindroom.token_counting.requests import RequestParts
 
@@ -370,7 +373,13 @@ class ResponsesAdapter:
         encrypted_owner = self._planned_encrypted_owner()
         patch_version = responses_visual_patch_version(self._effective_model_id() or "")
         media_messages = None
-        if self.wire.route == "codex" and request.native_compaction is not None:
+        video_plan = None
+        if self.wire.client_video and any(message.videos for message in request.messages):
+            original = self._possible_replay(request, encrypted_owner=encrypted_owner)
+            positions, delta = original.sizing_projection(request.messages, start)
+            video_plan = original, positions, delta
+            media_messages = original.history[delta:]
+        elif self.wire.route == "codex" and request.native_compaction is not None:
             suffix = replace(request, messages=request.messages[start:]) if start else request
             media_messages = request_replay(self.wire, suffix, encrypted_owner=encrypted_owner).history
         size = partial(
@@ -378,7 +387,12 @@ class ResponsesAdapter:
             counter,
             request,
             start,
-            partial(self._parts, full_request=request, encrypted_owner=encrypted_owner, patch_version=patch_version),
+            partial(
+                self._parts,
+                video_plan=video_plan,
+                encrypted_owner=encrypted_owner,
+                patch_version=patch_version,
+            ),
             reset_scope=scope,
             media_messages=media_messages,
         )
@@ -434,32 +448,27 @@ class ResponsesAdapter:
         start: int,
         parts: RequestParts,
         *,
-        full_request: ModelRequest,
+        video_plan: tuple[ResponsesReplay, tuple[int, ...], int] | None,
         encrypted_owner: str | None,
         patch_version: tuple[int, int] | None,
     ) -> None:
-        # Each message replays as its own items, so the answer at ``start`` and what follows it render alone, and only
-        # a whole request counts the instructions, tools, and settings (``static``).
-        video = self.wire.client_video and any(message.videos for message in full_request.messages)
-        original = self._possible_replay(full_request if video else request, encrypted_owner=encrypted_owner)
         rendered = replace(request, messages=request.messages[start:], portable_replay=True, compact_on_demand=False)
-        replay = request_replay(self.wire, rendered, encrypted_owner=encrypted_owner)
-        if video:
-            # Resolve native replay against the actual history, but render against the media-free sizing projection.
-            # Native compaction projects both lists at the same message boundaries.
-            actual = (
-                self._possible_replay(
-                    replace(full_request, messages=full_request.messages[start:]),
-                    encrypted_owner=encrypted_owner,
-                )
-                if start
-                else original
+        if video_plan is None:
+            original = self._possible_replay(request, encrypted_owner=encrypted_owner)
+            replay = request_replay(self.wire, rendered, encrypted_owner=encrypted_owner)
+        else:
+            # Keep full canonical IDs and frame ownership, but price only the delta and its projected media.
+            original, positions, delta = video_plan
+            replay = replace(
+                original,
+                history=[request.messages[index] for index in positions],
+                sent_from=delta,
+                previous_response_id=None,
             )
-            replay = replace(replay, videos=actual.videos, video_frames=actual.video_frames)
         kwargs = self._request_kwargs(rendered, replay)
         responses_body_parts(
             sdk_request_body(kwargs, SDK_OPTION_KEYS),
-            replay.history,
+            replay.history[replay.sent_from :],
             parts,
             patch_version=patch_version,
             chained=original.previous_response_id is not None,
@@ -678,10 +687,10 @@ class ResponsesAdapter:
         results, used = await answer_video_calls(
             output,
             replay.videos,
-            tuple(replay.video_frames.values()),
+            replay.video_work,
             provider=self.identity.provider,
         )
-        if not replay.videos or not (results or event.message.tool_calls):
+        if replay.video_prefix is None or not (results or event.message.tool_calls):
             return event
         if not VideoExchange.matches_output(event.message, output):
             if results:

@@ -56,7 +56,7 @@ from mindroom.providers.openai.codex_auth import shared_codex_home, write_codex_
 from mindroom.providers.openai.errors import provider_error as openai_provider_error
 from mindroom.providers.openai.errors import rejected_media as openai_rejected_media
 from mindroom.providers.openai.kimi_auth import KIMI_BASE_URL
-from mindroom.providers.openai.responses_wire import conversation_digest
+from mindroom.providers.openai.responses_replay_plan import conversation_digest
 from mindroom.providers.pipeline import retry as retry_stage
 from mindroom.providers.pipeline import webp as webp_stage
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream

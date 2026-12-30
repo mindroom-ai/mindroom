@@ -62,7 +62,8 @@ from mindroom.participation import ParticipationDecision, ParticipationGate
 from mindroom.providers import registry as provider_registry
 from mindroom.providers.anthropic.native_compaction import native_replay_messages_for_route
 from mindroom.providers.anthropic.wire import format_claude_messages
-from mindroom.providers.openai.responses_wire import ResponsesWire, responses_request_kwargs
+from mindroom.providers.openai.responses_replay_plan import ResponsesWire
+from mindroom.providers.openai.responses_wire import responses_request_kwargs
 from mindroom.providers.openai.settings import ResponsesSettings
 from mindroom.reply_turn.locked_turn import participation_silence
 from mindroom.reply_turn.request import ResponseRequest

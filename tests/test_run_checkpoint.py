@@ -78,7 +78,8 @@ from mindroom.owner_run_options import OwnerRun, OwnerRunOption, restore_owner_r
 from mindroom.providers.anthropic.wire import format_claude_messages
 from mindroom.providers.claude_wire_blocks import CLAUDE_BLOCKS_KEY
 from mindroom.providers.gemini.wire import MediaRoute, format_contents
-from mindroom.providers.openai.responses_wire import ResponsesWire, responses_request_kwargs
+from mindroom.providers.openai.responses_replay_plan import ResponsesWire
+from mindroom.providers.openai.responses_wire import responses_request_kwargs
 from mindroom.providers.openai.settings import ResponsesSettings
 from mindroom.reply_turn.enrichment import interrupted_attempt_model_prompt
 from mindroom.response_turn import TurnSinks, build_matrix_run_metadata
