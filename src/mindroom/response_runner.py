@@ -2781,7 +2781,9 @@ class ResponseRunner:
             )
         cost = None
         # A CLI tool approval can resume inside this same span.
-        if outcome.completed and not (handle.span.approval_id or handle.replayed_approval):
+        if isinstance(outcome.ending, Completed | Suppressed) and not (
+            handle.span.approval_id or handle.replayed_approval
+        ):
             if completed:
                 cost = own_turn_budget_cost_usd(completed[-1].record, self.deps.runtime.config)
             elif turn.collect_only:

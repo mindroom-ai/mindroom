@@ -370,6 +370,7 @@ async def test_scan_failure_keeps_previous_snapshot_and_reply_costs(
     monitor.response_finished(ALICE, 0.5, OCTOBER)
 
     assert monitor._spend_usd(ALICE) == 13.5
+    assert scans.calls == 2
     await monitor.stop()
 
 
@@ -786,9 +787,45 @@ async def test_reply_overlapping_a_scan_recounts_without_double_booking(
         await _until(lambda: scans.calls == 3 and monitor._spend_usd(ALICE) == 0.50)
         await _quiet()
         assert scans.calls == 3
-        # A new turn at the published scan timestamp can still book immediately.
+        # A new turn at the publication time can still book immediately.
         monitor.response_finished(ALICE, 0.25, clock.now)
         assert _decide(monitor, ALICE, "astra") == "luna"
+    finally:
+        scans.release.set()
+        await monitor.stop()
+
+
+@pytest.mark.asyncio
+async def test_reply_started_during_scan_and_finished_after_publication_recounts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = _Clock()
+    config = _config(monthly_limit_usd=0.75)
+    scans = _Scans(monkeypatch, {ALICE: 0.375})
+    monitor, _current = _monitor(tmp_path, config, clock)
+    scans.release.clear()
+    await monitor.sync(config)
+    try:
+        await _until(lambda: scans.calls == 1)
+        started_during_scan = OCTOBER + timedelta(seconds=1)
+        clock.now = started_during_scan + timedelta(seconds=1)
+        scans.release.set()
+        await _until(lambda: monitor.status().snapshot is not None)
+        assert monitor.status().to_dict()["generated_at"] == OCTOBER.isoformat()
+
+        clock.now += timedelta(seconds=1)
+        monitor.response_finished(BOB, 0.25, clock.now)
+        assert monitor._spend_usd(BOB) == 0.25
+        assert not monitor._wake.is_set()
+
+        scans.spend = {ALICE: 0.50, BOB: 0.25}
+        monitor.response_finished(ALICE, 0.50, started_during_scan)
+        assert monitor._spend_usd(ALICE) == 0.375  # Not 0.875: the published scan already counted part of the turn.
+        assert _decide(monitor, ALICE, "astra") == "astra"
+        await _until(lambda: scans.calls == 2 and monitor._spend_usd(ALICE) == 0.50)
+        await _quiet()
+        assert scans.calls == 2
     finally:
         scans.release.set()
         await monitor.stop()

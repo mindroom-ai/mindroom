@@ -280,6 +280,8 @@ class BudgetMonitor:
     caps: BudgetCaps = field(init=False)
     _snapshot: SpendSnapshot | None = field(default=None, init=False)
     _snapshot_fingerprint: str | None = field(default=None, init=False)
+    # generated_at dates the collection, not when its result became visible to replies.
+    _snapshot_published_at: datetime | None = field(default=None, init=False)
     # The scan fingerprint of the config the latest sync applied.
     _synced_fingerprint: str | None = field(default=None, init=False)
     _scan_in_flight: bool = field(default=False, init=False)
@@ -297,6 +299,7 @@ class BudgetMonitor:
         """Refresh when enabled and forget the last scan when budgets are disabled."""
         if config.budgets is None:
             self._snapshot = self._snapshot_fingerprint = self._synced_fingerprint = None
+            self._snapshot_published_at = None
             self._wake.clear()
             self._costs_since_scan.clear()
             # An in-flight scan predates usage recorded with budgets off and must not publish after re-enable.
@@ -328,14 +331,13 @@ class BudgetMonitor:
         user_id = budget_user_id(requester_id, config, self.runtime_paths)
         if user_id is None:
             return
-        snapshot = self._snapshot
         # A scan may already have read this turn's usage, or prices may have changed since it began.
         if (
             cost_usd is None
             or started_at is None
             or month_bounds(started_at)[0] != month_bounds(self.clock())[0]
             or self._scan_in_flight
-            or (snapshot is not None and started_at < snapshot.generated_at)
+            or (self._snapshot_published_at is not None and started_at < self._snapshot_published_at)
         ):
             self._request_scan()
         elif cost_usd:
@@ -463,6 +465,7 @@ class BudgetMonitor:
             logger.warning("budget_scan_failed", exc_info=snapshot)
             return scan_started, scan_seconds
         self._snapshot, self._snapshot_fingerprint = snapshot, fingerprint
+        self._snapshot_published_at = self.clock()
         self._costs_since_scan.clear()
         logger.info(
             "budget_scan_completed",

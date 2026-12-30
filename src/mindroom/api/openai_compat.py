@@ -560,6 +560,7 @@ async def chat_completions(
     authorization: Annotated[str | None, Header()] = None,
 ) -> JSONResponse | StreamingResponse:
     """Create a chat completion (non-streaming or streaming)."""
+    cost = _CompletionCost()
     runtime_paths = config_lifecycle.bind_current_request_snapshot(request).runtime_paths
     caller = authenticate_request(request, authorization, runtime_paths)
     if isinstance(caller, JSONResponse):
@@ -590,6 +591,7 @@ async def chat_completions(
             authority,
             activity,
             session_namespace=caller.session_namespace,
+            cost=cost,
         )
     if isinstance(response, StreamingResponse):
         body_iterator = response.body_iterator
@@ -611,6 +613,7 @@ async def _chat_completions(
     activity: ActiveResponseIdentity,
     *,
     session_namespace: str,
+    cost: _CompletionCost,
 ) -> JSONResponse | StreamingResponse:
     """Execute a completion inside its authenticated requester boundary."""
     # Resolve auto-routing if model is "auto"
@@ -648,7 +651,6 @@ async def _chat_completions(
     )
     execution_identity = api_execution_identity(agent_name, requester_id, session_id, runtime_paths)
     runtime = app_state(request.app).runtime
-    cost = _CompletionCost()
     completion_lock = _openai_completion_lock(
         runtime_paths=runtime_paths,
         agent_name=agent_name,
