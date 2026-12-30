@@ -53,7 +53,8 @@ Set `cli_path` manually when a service's `PATH` does not include it.
 MindRoom's storage directory must allow executing files for this provider.
 MindRoom never reads Claude Code's credentials, ignores an authored `api_key`, and does not accept a token, endpoint, or headers for this provider.
 MindRoom removes inherited `ANTHROPIC_*`, `CLAUDE_CODE_*`, `CLAUDE_BG_AUTH_SNAPSHOT_PATH`, and `CLAUDE_AUTO_BACKGROUND_TASKS` variables from Claude Code's environment (except settings MindRoom explicitly allows), so Claude Code never uses an `ANTHROPIC_API_KEY` exported for other models.
-The provider supports text and image input; the model is told when an audio, video, or file attachment was left out.
+The provider supports text, images, and inline PDF and text documents.
+The model is told when an audio, video, or unsupported file attachment was left out.
 Use [reasoning levels](#reasoning-levels) to select effort with a model reference like `opus@high`.
 These conversations do not appear in Claude Code's own session history.
 MindRoom runs at most 8 Claude Code processes at a time; while all 8 are answering, another reply is retried and fails if none finishes meanwhile.
@@ -97,5 +98,5 @@ models:
 Each profile is an operator-owned sign-in, not a private connection for the person talking to the agent.
 Each account's extra-usage setting still applies, so a request can incur extra charges on the selected account without trying a fallback.
 Usage shows each profile's subscription windows separately.
-With explicit profiles configured, seven-day Claude Code tokens and costs appear as unattributed because history does not identify the account.
-If you return to the inherited login only, totals that include recorded explicit-profile usage stay unattributed until that usage leaves the seven-day window.
+With explicit profiles configured, seven-day tokens and estimated costs appear under **Anthropic (Claude Code)** rather than under a particular subscription because usage history does not identify the account.
+Returning to the inherited login does not assign recorded explicit-profile usage to it.

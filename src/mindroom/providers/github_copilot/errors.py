@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import re
+from typing import TYPE_CHECKING
+
+from copilot.session_events import SessionErrorData
 
 from mindroom.llm.errors import (
     DLP_BLOCKED,
@@ -15,6 +18,11 @@ from mindroom.llm.errors import (
     RateLimited,
 )
 from mindroom.providers.errors import SAFEGUARD_CODES, classify_provider_error
+
+if TYPE_CHECKING:
+    from copilot import JsonRpcError
+
+    from mindroom.providers.github_copilot.prompt import Documents
 
 __all__ = ["classify_copilot_error"]
 
@@ -30,18 +38,24 @@ _PUBLIC_HINTS: dict[type[ProviderError], str] = {
 }
 
 
-def classify_copilot_error(
-    message: str,
-    *,
+def classify_copilot_error(  # noqa: C901 - keep refusal and rejection precedence together
+    error: JsonRpcError | SessionErrorData,
     provider: str,
-    status_code: int | None = None,
-    code: str | None = None,
-    error_type: str | None = None,
-    provider_code: str | None = None,
-    provider_error_type: str | None = None,
-    dlp_block: bool = False,
+    *,
+    documents: Documents | None = None,
+    route: str | None = None,
+    undelivered: frozenset[str] | None = None,
 ) -> ProviderError:
-    """Classify an RPC failure or streamed error; diagnostic text and codes are only inputs."""
+    """Classify an SDK rejection, attributing files without leaking the private diagnostic."""
+    message = error.message
+    if isinstance(error, SessionErrorData):
+        code, provider_code = error.error_code, error.provider_error_code
+        error_type, provider_error_type = error.error_type, error.provider_error_type
+        status_code, dlp_block = error.status_code, error.dlp_block is not None
+    else:
+        code, provider_code = str(error.code), None
+        error_type = provider_error_type = None
+        status_code, dlp_block = (error.code if 400 <= error.code <= 599 else None), False
     codes = tuple(value.casefold() for value in (provider_code, code) if value)
     error_types = tuple(value.casefold() for value in (provider_error_type, error_type) if value)
     refusal_detail = " ".join((*codes, *error_types, message)).casefold().replace("_", " ")
@@ -91,13 +105,20 @@ def classify_copilot_error(
         return _policy_refusal(provider, status_code, failure.provider_code)
     hint = _QUOTA_HINT if failure.code == QUOTA_EXHAUSTED else _PUBLIC_HINTS.get(type(failure), _GENERIC_HINT)
     # Build the public error without the runtime-supplied provider_code.
-    return type(failure)(
+    public = type(failure)(
         hint,
         provider=provider,
         status_code=failure.status_code,
         code=failure.code,
         explicit_rejection=failure.explicit_rejection,
     )
+    if (
+        documents
+        and isinstance(public, InvalidRequest)
+        and (rejected := _rejected_document_ids(message, public.status_code, codes, documents, undelivered))
+    ):
+        public.rejecting_files(rejected, route)
+    return public
 
 
 def _policy_refusal(provider: str, status_code: int | None, provider_code: str | None) -> ModelSafeguardRefusal:
@@ -109,3 +130,25 @@ def _policy_refusal(provider: str, status_code: int | None, provider_code: str |
         provider_code=public_code,
         explicit_rejection=True,
     )
+
+
+def _rejected_document_ids(
+    message: str,
+    status_code: int | None,
+    codes: tuple[str, ...],
+    documents: Documents,
+    undelivered: frozenset[str] | None,
+) -> frozenset[str]:
+    diagnostic = message[:2000]
+    detail = re.search(r"\b(?:invalid|malformed|corrupt(?:ed)?) (pdf|document)\b", diagnostic, re.IGNORECASE)
+    corrupted_upload = status_code == 400 and re.search(
+        r"\bthe file you uploaded is [^.!?\n]{0,60}\bor corrupted[.!]?\s+"
+        r"please [\w-]+ the file and try again\b",
+        diagnostic,
+        re.IGNORECASE,
+    )
+    if not (detail or corrupted_upload or {"invalid_document", "invalid_pdf"}.intersection(codes)):
+        return (undelivered or frozenset()) if status_code == 400 else frozenset()
+    pdf_only = "invalid_pdf" in codes or (detail is not None and detail[1].casefold() == "pdf")
+    ids = (mid for mid, mime in documents.values() if not pdf_only or mime == "application/pdf")
+    return frozenset(ids).union(undelivered or ())

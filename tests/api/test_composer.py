@@ -43,7 +43,7 @@ from mindroom.providers.pipeline.refusal import refusal_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from tests.api.conftest import publish_api_config
-from tests.fakes.scripted_model import ScriptedModel
+from tests.fakes.scripted_model import Await, ScriptedModel, answer
 from tests.minimal_agent_fixtures import ScriptedProvider
 from tests.providers.golden_support import pipeline_provider
 from tests.runtime_fakes import bind_test_embedded_runtime
@@ -821,6 +821,64 @@ async def test_pricing_hot_reload_waits_for_a_matching_spend_scan(api: _Api) -> 
     assert monitor.spend_ready_for(config)
     assert (await api.request("GET")).json()["model"] == "fallback"
     assert (await api.request("POST")).json()["model"] == "fallback"
+
+
+@pytest.mark.parametrize("enable_budgets", [False, True], ids=["add-price", "enable-budgets"])
+async def test_in_flight_rewrite_counts_at_current_prices(api: _Api, *, enable_budgets: bool) -> None:
+    """Count a billed refusal and its fallback even if the reload scan finished before the usage was saved."""
+    prior = MessageMetrics(tokens=TokenCounts(input_tokens=10).with_totals())
+    primary = ScriptedModel([[UsageReported(prior), raising(ModelSafeguardRefusal(provider="Synthetic", usage=prior))]])
+    arrived = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def wait_for_reload() -> None:
+        arrived.set()
+        await gate.wait()
+
+    backup = ScriptedModel(
+        [[Await(wait_for_reload), *answer("done", MessageMetrics(tokens=TokenCounts(input_tokens=20).with_totals()))]],
+        identity=replace(primary.identity, id="backup"),
+    )
+    api.build.return_value = WrappedProvider(
+        pipeline_provider(primary),
+        partial(
+            fallback_stream,
+            model_name="default",
+            chain=(ChainModel("backup", None, lambda: pipeline_provider(backup), "composer-reload-backup"),),
+            cooldown_key="composer-reload-primary",
+        ),
+    )
+    budget = {"monthly_limit_usd": 0.0005, "fallback_model": "free"}
+    models = {
+        "default": _PRIMARY
+        | {"id": primary.identity.id, "fallbacks": ["backup"], "pricing": {"input": 10, "output": 10}},
+        "backup": _PRIMARY | {"id": backup.identity.id},
+        "free": _PRIMARY,
+    }
+    priced = models | {"backup": models["backup"] | {"pricing": {"input": 100, "output": 100}}}
+    config = api.publish(models=priced if enable_budgets else models, budgets=None if enable_budgets else budget)
+    monitor = BudgetMonitor(runtime_paths=api.paths, config_provider=lambda: config)
+    bind_test_embedded_runtime(main.app, budget_monitor=monitor)
+    await monitor._scan(requested=True)
+
+    async with asyncio.TaskGroup() as group:
+        rewrite = group.create_task(api.request("POST"))
+        try:
+            await asyncio.wait_for(arrived.wait(), timeout=5.0)
+            assert not api.usage_rows()
+            config = api.publish(models=priced, budgets=budget)
+            await monitor._scan(requested=True)
+            assert (await api.request("GET")).json()["model"] == "default"
+        finally:
+            gate.set()
+
+    response = rewrite.result()
+    assert (response.status_code, response.json()["model"]) == (200, "backup")
+    assert (await api.request("GET")).json()["model"] == "free"
+    [spent] = monitor.status().users
+    assert (spent.user_id, spent.spend_usd) == (_ALICE, pytest.approx(0.0021))
+    await monitor._scan(requested=True)
+    assert monitor.status().users == (spent,)
 
 
 async def test_reenabled_budgets_wait_for_a_new_spend_scan(api: _Api, monkeypatch: pytest.MonkeyPatch) -> None:

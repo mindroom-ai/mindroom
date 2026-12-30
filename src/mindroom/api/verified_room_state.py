@@ -14,7 +14,6 @@ from mindroom.config.personal_agents import read_personal_agent_roster
 from mindroom.matrix.identity import try_parse_historical_matrix_user_id
 from mindroom.matrix.personal_room_store import (
     PERSONAL_ROOM_OWNERSHIP_EVENT,
-    personal_room_ownership,
     personal_room_record_path,
     read_personal_room,
 )
@@ -202,9 +201,6 @@ async def _verify_private_personal_room(client: nio.AsyncClient, room_id: str, r
     response = await read_filtered_room_state(client, room_id, _PERSONAL_ROOM_STATE_TYPES)
     state = indexed_external_room_state(response, room_id, _PERSONAL_ROOM_STATE_TYPES, _PERSONAL_ROOM_READ_FAILED)
     agent_id, user_id = client.user_id, record.user_id
-    adoption = record.adoption
-    creator = agent_id if adoption is None else adoption.creator_user_id
-    history = "invited" if adoption is None else adoption.expected_history_visibility
     ownership = state.get((PERSONAL_ROOM_OWNERSHIP_EVENT, ""), {})
     create = state.get(("m.room.create", ""), {})
 
@@ -224,14 +220,11 @@ async def _verify_private_personal_room(client: nio.AsyncClient, room_id: str, r
     levels = content_for("m.room.power_levels")
     if not valid_power_levels(levels, room_version=version):
         raise HTTPException(503, _PERSONAL_ROOM_READ_FAILED)
+    history = content_for("m.room.history_visibility")
     if (
-        history == "shared"
-        or (adoption is not None and adoption.agent_user_id != agent_id)
-        or create.get("sender") != creator
-        or ownership.get("sender") != agent_id
-        or ownership.get("content") != personal_room_ownership(user_id, agent_id)
-        or content_for("m.room.join_rules").get("join_rule") != "invite"
-        or content_for("m.room.history_visibility").get("history_visibility") != history
+        history.get("history_visibility") == "shared"
+        or not record.matches_identity(agent_id, create.get("sender"), ownership)
+        or not record.matches_join_and_history(content_for("m.room.join_rules"), history)
     ):
         return False
     required = send_power_level(levels, "m.room.message")

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -39,7 +40,7 @@ from mindroom.constants import (
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.history.compaction import compact_scope_history
 from mindroom.history.policy import resolve_history_preparation_inputs
-from mindroom.history.replay import HistorySummaryBudgetError
+from mindroom.history.replay import HistorySummaryBudgetError, estimate_summary_text_tokens
 from mindroom.history.runtime import _clear_manual_compaction_request
 from mindroom.history.storage import has_queued_force_compaction, read_scope_state
 from mindroom.history.summarizer import (
@@ -60,6 +61,7 @@ from mindroom.history.summary_call import (
     _SummaryRetryDecision,
     generate_compaction_summary,
 )
+from mindroom.history.summary_focus import format_compaction_focus, format_summary_body_budget
 from mindroom.history.summary_input import build_summary_input
 from mindroom.history.types import (
     COMPACTION_SUMMARY_RETRY_FLOOR_TOKENS,
@@ -76,7 +78,7 @@ from mindroom.llm.errors import (
     ProviderUnavailable,
 )
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import ModelIdentity, StreamProgress
+from mindroom.llm.provider import ModelIdentity, StreamProgress, TokenCounter
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import MessageMetrics
 from mindroom.prompts import COMPACTION_SUMMARY_PROMPT
@@ -84,12 +86,12 @@ from mindroom.providers import registry
 from mindroom.providers.errors import classify_provider_error, provider_failure
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
-from mindroom.token_counting.counts import count
+from mindroom.token_counting.counts import count, utf8_byte_bound
 from mindroom.token_counting.families import counter_for_model, load_o200k
 from mindroom.tool_system.runtime_context import live_config_context
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from tests.fakes.scripted_model import Await, ScriptedModel
-from tests.fakes.summary_model import summary_model, summary_turn
+from tests.fakes.summary_model import formatted_summary, summary_model, summary_turn
 from tests.fakes.token_counter import quarter_tokens
 from tests.history_helpers import (
     _reported,
@@ -166,6 +168,7 @@ def _make_config(
                     compaction=CompactionOverrideConfig(enabled=True),
                 ),
             },
+            prompts={"COMPACTION_SUMMARY_PROMPT": "Summarize the conversation in plain text."},
             defaults=DefaultsConfig(tools=[], compaction=CompactionConfig()),
             models={
                 "default": ModelConfig(provider="openai", id="test-model", context_window=context_window),
@@ -1023,7 +1026,7 @@ async def test_summary_chunk_switches_to_fallback_once_with_unchanged_prompt_and
     run = _completed_run("run-1")
     primary = summary_model()
     fallback = summary_model(model_id="fallback-model-id")
-    recovered_summary = "recovered summary"
+    recovered_summary = formatted_summary("recovered summary")
     generate_summary = AsyncMock(
         side_effect=[ModelSafeguardRefusal(provider="fake", usage=MessageMetrics()), recovered_summary],
     )
@@ -1040,6 +1043,7 @@ async def test_summary_chunk_switches_to_fallback_once_with_unchanged_prompt_and
             primary,
             4_000,
             fallback=SummaryModel(fallback, "fallback-model", 4_000),
+            prompt=COMPACTION_SUMMARY_PROMPT,
             timeout_seconds=420.0,
         )
         chunk_state = ChunkState(summarizer.model, summarizer.fallbacks)
@@ -1165,28 +1169,304 @@ async def test_summary_chunk_does_not_retry_or_fail_over_after_committed_work(*,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("committed", [False, True], ids=["no-hosted-work", "hosted-work"])
-async def test_summary_chunk_replay_budget_failure_only_falls_back_before_committed_work(*, committed: bool) -> None:
-    turn = summary_turn("too big " * 800)
-    primary = summary_model([StreamProgress(commits=True), turn] if committed else turn, default=None)
-    fallback = summary_model("A short summary", model_id="backup")
-    summarizer = _summarizer(primary, fallback=SummaryModel(fallback, "backup", 16_000))
+@pytest.mark.parametrize(
+    ("committed", "base_prompt"),
+    [(False, COMPACTION_SUMMARY_PROMPT), (False, "Write a maintenance handoff."), (True, COMPACTION_SUMMARY_PROMPT)],
+    ids=["default-prompt", "custom-prompt", "hosted-work"],
+)
+async def test_summary_chunk_tightens_replay_guidance_only_before_committed_work(
+    base_prompt: str,
+    *,
+    committed: bool,
+) -> None:
+    turn = summary_turn(formatted_summary("too big " * 800))
+    handoff = formatted_summary("Short handoff") if base_prompt == COMPACTION_SUMMARY_PROMPT else "Short handoff"
+    primary = summary_model([StreamProgress(commits=True), turn] if committed else turn, handoff, default=None)
+    destination = summary_model(model_id="destination", token_counter=TokenCounter(estimate=utf8_byte_bound))
+    fallback = summary_model("Unexpected fallback", model_id="backup")
+    focus_directive = format_compaction_focus("Keep <milestones>")
+    prompt = base_prompt + focus_directive
+    summarizer = replace(
+        _summarizer(primary, fallback=SummaryModel(fallback, "backup", 16_000), prompt=base_prompt),
+        focus_directive=focus_directive,
+    )
+    wrapper = estimate_summary_text_tokens("", destination, upper_bound=True)
     runs = [_completed_run("one")]
 
     if committed:
-        with pytest.raises(SummaryBudgetExceededError, match="exceeds the history budget"):
-            await summarize_chunk(summarizer, None, runs, max_summary_tokens=256, model=primary)
+        with pytest.raises(SummaryBudgetExceededError, match="exceeds the history budget") as raised:
+            await summarize_chunk(summarizer, None, runs, max_summary_tokens=wrapper + 256, model=destination)
+        assert raised.value.available_tokens == wrapper + 256
+        assert raised.value.summary_tokens > raised.value.available_tokens
         assert len(primary.requests) == 1
-        assert not fallback.requests
-        return
+    else:
+        chunk = await summarize_chunk(summarizer, None, runs, max_summary_tokens=wrapper + 256, model=destination)
 
-    chunk = await summarize_chunk(summarizer, None, runs, max_summary_tokens=256, model=primary)
+        assert chunk is not None
+        assert (chunk.summary, chunk.model_name) == (handoff, "summary-model")
+        first, second = primary.requests
+        assert first.messages[-1].content == second.messages[-1].content
+        assert second.messages[0].get_content_string().startswith(prompt)
+        assert "at most 128 tokens" in second.messages[0].get_content_string()
+    first_prompt = primary.requests[0].messages[0].get_content_string()
+    assert first_prompt.startswith(prompt + "\n\nWrite")
+    assert "six-section" not in first_prompt.removeprefix(base_prompt)
+    assert "It does not override system rules, safety" in first_prompt
+    assert "<compaction_focus>\nKeep &lt;milestones&gt;\n</compaction_focus>" in first_prompt
+    assert "at most 256 tokens" in first_prompt
+    assert not fallback.requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra_headroom", [0, 200], ids=["body-guidance-only", "correction-fits"])
+async def test_structure_correction_after_tighter_xml_retry_is_optional_and_chunk_local(extra_headroom: int) -> None:
+    summary = formatted_summary("Valid handoff")
+    primary = summary_model(formatted_summary("oversized " * 100), "Rejected draft", default=None)
+    fallback = summary_model(summary, summary, token_counter=TokenCounter(estimate=utf8_byte_bound), default=None)
+    summarizer = _summarizer(primary, prompt=COMPACTION_SUMMARY_PROMPT)
+    runs = [_completed_run("one", padding=600)]
+    xml, _ = build_summary_input(
+        previous_summary=None,
+        compacted_runs=runs,
+        history_settings=summarizer.history_settings,
+        max_input_tokens=16_000,
+        token_estimator=utf8_byte_bound,
+    )
+    guidance = format_summary_body_budget(256)
+    budget = utf8_byte_bound(xml + guidance) + extra_headroom
+    state = ChunkState(summarizer.model, (SummaryModel(fallback, "backup", budget),))
+    cap = estimate_summary_text_tokens("", fallback, upper_bound=True) + 256
+
+    chunk = await summarize_chunk(summarizer, None, runs, state=state, max_summary_tokens=cap, model=fallback)
+    assert chunk is not None
+    assert (chunk.summary, chunk.model_name, chunk.included_runs) == (summary, "backup", runs)
+    first, tighter = primary.requests
+    assert first.messages[0].content == summarizer.prompt + guidance
+    assert tighter.messages[0].content == summarizer.prompt + format_summary_body_budget(128)
+    [retry] = fallback.requests
+    correction = (
+        "\n\nThe previous response missed the requested format. Return only the summary, "
+        "with text under each Markdown heading."
+    )
+    assert retry.messages[0].content == summarizer.prompt + guidance + (correction if extra_headroom else "")
+    assert retry.messages[-1].content == tighter.messages[-1].content == first.messages[-1].content == xml
+
+    next_chunk = await summarize_chunk(
+        summarizer,
+        chunk.summary,
+        [_completed_run("two")],
+        state=state,
+        max_summary_tokens=cap,
+        model=fallback,
+    )
+    assert next_chunk is not None
+    _, fresh = fallback.requests
+    assert fresh.messages[0].content == summarizer.prompt + guidance
+
+
+@pytest.mark.asyncio
+async def test_cold_wrapper_byte_bound_does_not_drive_a_tighter_retry() -> None:
+    destination = summary_model(token_counter=TokenCounter(estimate=lambda _text: None))
+    primary = summary_model("Long draft " * 100, default=None)
+    summarizer = _summarizer(primary)
+    cap = estimate_summary_text_tokens("", destination, upper_bound=True) + 256
+
+    with pytest.raises(SummaryBudgetExceededError, match="exceeds the history budget"):
+        await summarize_chunk(summarizer, None, [_completed_run("one")], max_summary_tokens=cap, model=destination)
+
+    [request] = primary.requests
+    assert request.messages[0].content == summarizer.prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("extra_tokens", "cold_at_start"),
+    [(-1, False), (0, False), (None, False), (0, True)],
+    ids=["less-than-wrapper", "just-wrapper", "zero-while-cold", "warms-before-xml"],
+)
+async def test_summary_chunk_fails_before_dispatch_when_only_the_replay_wrapper_fits(
+    extra_tokens: int | None,
+    *,
+    cold_at_start: bool,
+) -> None:
+    cold = False
+
+    def estimate(text: str) -> int | None:
+        nonlocal cold
+        if extra_tokens is None or cold:
+            cold = False
+            return None
+        return utf8_byte_bound(text)
+
+    primary = summary_model("would fit only without the wrapper", token_counter=TokenCounter(estimate=estimate))
+    wrapper = estimate_summary_text_tokens("", primary, upper_bound=True)
+    cap = 0 if extra_tokens is None else wrapper + extra_tokens
+    cold = cold_at_start
+    with pytest.raises(SummaryBudgetExceededError, match="exceeds the history budget"):
+        await summarize_chunk(
+            _summarizer(primary),
+            None,
+            [_completed_run("one")],
+            max_summary_tokens=cap,
+            model=primary,
+        )
+    assert not primary.requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("warm_on", "primary_replies", "serving_name", "cold_body_room"),
+    [
+        pytest.param("summary-model", ("Short handoff",), "summary-model", 1, id="primary-fits"),
+        pytest.param(
+            "summary-model",
+            ("Long draft " * 2_500, "Short handoff"),
+            "summary-model",
+            5_000,
+            id="retry-after-warming",
+        ),
+        pytest.param("backup", ("Short handoff",), "backup", -1, id="backup-fits"),
+        pytest.param("summary-model", ("Long draft " * 100, TimeoutError()), "backup", 1, id="backup-after-warming"),
+        pytest.param(
+            "summary-model",
+            (RuntimeError("summary service unavailable"),),
+            "backup",
+            1,
+            id="backup-after-ordinary-failure",
+        ),
+    ],
+)
+async def test_cold_wrapper_estimate_does_not_reject_a_positive_replay_cap(
+    warm_on: str,
+    primary_replies: tuple[str | Exception, ...],
+    serving_name: str,
+    cold_body_room: int,
+) -> None:
+    warm = False
+
+    def estimate(text: str) -> int | None:
+        return (len(text) + 3) // 4 if warm else None
+
+    def begin_attempt(name: str) -> None:
+        nonlocal warm
+        warm = warm or name == warm_on
+
+    destination = summary_model(token_counter=TokenCounter(estimate=estimate))
+    primary = summary_model(*primary_replies, default=None)
+    fallback = summary_model("Backup handoff", default=None)
+    summarizer = replace(
+        _summarizer(primary, 6_000, fallback=SummaryModel(fallback, "backup", 4_000)),
+        on_model_attempt=begin_attempt,
+    )
+    cold_wrapper = estimate_summary_text_tokens("", destination, upper_bound=True)
+    cap = cold_wrapper + cold_body_room
+
+    chunk = await summarize_chunk(summarizer, None, [_completed_run("one")], max_summary_tokens=cap, model=destination)
 
     assert chunk is not None
-    assert (chunk.summary, chunk.model_name) == ("A short summary", "backup")
-    [first] = primary.requests
-    [second] = fallback.requests
-    assert first.messages[-1].content == second.messages[-1].content
+    assert chunk.model_name == serving_name
+    assert estimate_summary_text_tokens(chunk.summary, destination, upper_bound=True) <= cap
+    body_tokens = cap - estimate_summary_text_tokens("", destination, upper_bound=True)
+    request, *retries = primary.requests
+    assert request.messages[0].content == summarizer.prompt
+    if len(primary_replies) > 1:
+        [retry] = retries
+        assert retry.messages[-1].content == request.messages[-1].content
+        assert retry.messages[0].content == summarizer.prompt + format_summary_body_budget(body_tokens // 2)
+    else:
+        assert not retries
+    assert len(fallback.requests) == (serving_name == "backup")
+    if warm_on == "summary-model" and serving_name == "backup":
+        [backup_request] = fallback.requests
+        assert backup_request.messages[0].content == summarizer.prompt + format_summary_body_budget(body_tokens)
+
+
+@pytest.mark.asyncio
+async def test_optional_guidance_does_not_strand_carried_summary_or_skip_the_primary() -> None:
+    budget = 4_000
+    previous = "c" * (budget - 220)
+    runs = [_completed_run("next", padding=4_000)]
+    primary = summary_model("Short handoff", token_counter=TokenCounter(estimate=utf8_byte_bound), default=None)
+    fallback = summary_model("Unneeded fallback")
+    summarizer = _summarizer(primary, budget, fallback=SummaryModel(fallback, "backup", budget * 2))
+    cap = estimate_summary_text_tokens("", primary, upper_bound=True) + 128
+    xml, included = build_summary_input(
+        previous_summary=previous,
+        compacted_runs=runs,
+        max_input_tokens=budget,
+        history_settings=summarizer.history_settings,
+        token_estimator=utf8_byte_bound,
+    )
+    assert included == runs
+    assert utf8_byte_bound(xml) <= budget < utf8_byte_bound(xml + format_summary_body_budget(128))
+
+    chunk = await summarize_chunk(summarizer, previous, runs, max_summary_tokens=cap, model=primary)
+
+    assert chunk is not None
+    assert (chunk.summary, chunk.included_runs) == ("Short handoff", runs)
+    assert not fallback.requests
+    [request] = primary.requests
+    assert request.messages[0].content == summarizer.prompt
+    assert request.messages[-1].content == xml
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra_tokens", [0, 1], ids=["no-body-room", "positive-body-room"])
+async def test_run_local_xml_uses_full_input_budget_without_replay_guidance(extra_tokens: int) -> None:
+    input_budget = 4_000
+    carried = "c" * (input_budget - 220)
+    primary = summary_model(
+        carried,
+        "Final handoff",
+        token_counter=TokenCounter(estimate=utf8_byte_bound),
+        default=None,
+    )
+    summarizer = _summarizer(primary, input_budget)
+    wrapper = estimate_summary_text_tokens("", primary, upper_bound=True)
+
+    result = await summarize_runs(
+        summarizer,
+        None,
+        [_completed_run("one", padding=1_200), _completed_run("two", padding=4_000)],
+        max_summary_tokens=wrapper + extra_tokens,
+        model=primary,
+    )
+
+    assert result == ("Final handoff", "summary-model")
+    first, second = primary.requests
+    assert first.messages[0].content == second.messages[0].content == summarizer.prompt
+    assert utf8_byte_bound(first.messages[-1].get_content_string() + format_summary_body_budget(1)) <= input_budget
+    xml = second.messages[-1].get_content_string()
+    assert f"<previous_summary>\n{carried}\n</previous_summary>" in xml
+    assert 'run_id="two"' in xml
+
+
+@pytest.mark.asyncio
+async def test_summary_guidance_leaves_room_on_intermediate_chunks_and_smaller_routes() -> None:
+    primary = summary_model("First run handoff", RuntimeError("summary service unavailable"), default=None)
+    fallback = summary_model("Final handoff", model_id="backup")
+    summarizer = _summarizer(primary, 6_000, fallback=SummaryModel(fallback, "backup", 2_400))
+    wrapper = estimate_summary_text_tokens("", primary, upper_bound=True)
+
+    summary, served = await summarize_runs(
+        summarizer,
+        None,
+        [_completed_run("one", padding=14_000), _completed_run("two", padding=14_000)],
+        max_summary_tokens=wrapper + 5_000,
+        model=primary,
+        enforce_xml_budget=True,
+    )
+
+    assert (summary, served) == ("Final handoff", "backup")
+    first, final = primary.requests
+    [smaller] = fallback.requests
+    assert "at most 1500 tokens" in first.messages[0].get_content_string()
+    assert "at most 5000 tokens" in final.messages[0].get_content_string()
+    assert "at most 600 tokens" in smaller.messages[0].get_content_string()
+    xml = smaller.messages[-1].get_content_string()
+    assert "<previous_summary>\nFirst run handoff\n</previous_summary>" in xml
+    assert 'run_id="two"' in xml
+    assert 'run_id="one"' not in xml
 
 
 def _load_fallback_summarizer(
@@ -1286,9 +1566,11 @@ async def test_dedicated_summary_model_failure_on_second_chunk_falls_back_to_act
     refusal = ModelSafeguardRefusal(provider="anthropic", usage=MessageMetrics(), model_id="summary-model")
     # The replay cap applies to the final chunk, not an intermediate summary carried into the next request.
     first_summary = "first chunk summary" + (" detail" * 500 if rejection != "refusal" else "")
+    rejected = "too big " * 800
     primary = summary_model(
         first_summary,
-        "too big " * 800 if rejection != "refusal" else refusal,
+        refusal if rejection == "refusal" else rejected,
+        *([rejected] if rejection == "replay-budget" else []),
         provider="anthropic",
         default=None,
     )
@@ -1315,9 +1597,10 @@ async def test_dedicated_summary_model_failure_on_second_chunk_falls_back_to_act
         validate_final_summary=validate_rewrite if rejection == "rewrite-fit" else None,
     )
 
-    assert (summary, served, len(primary.requests)) == ("integrated summary", "default", 2)
+    assert (summary, served) == ("integrated summary", "default")
+    assert len(primary.requests) == (3 if rejection == "replay-budget" else 2)
     if rejection == "rewrite-fit":
-        assert checked == [("too big " * 800).strip(), "integrated summary"]
+        assert checked == [rejected.strip(), "integrated summary"]
     [request] = active.requests
     assert first_summary in str(request.messages[-1].content)
     assert "two content" in str(request.messages[-1].content)
@@ -1818,6 +2101,63 @@ async def test_unloadable_dedicated_summary_model_uses_active_model(
     summarizer = _load_fallback_summarizer(inputs, config, runtime_paths, active_model=active)
     summary, served = await summarize_runs(summarizer, None, [_completed_run("one")])
     assert (summary, served, len(active.requests)) == ("recovered summary", "default", 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backup_window", [6_000, 10_000], ids=["smaller", "same-size"])
+async def test_promoted_summary_model_guidance_uses_configured_primary_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    backup_window: int,
+) -> None:
+    config, paths = _make_config(tmp_path)
+    config.defaults.compaction = CompactionConfig(model="summary", reserve_tokens=500)
+    config.models["summary"] = ModelConfig(
+        provider="openai",
+        id="summary-model",
+        context_window=10_000,
+        fallbacks=["backup"],
+    )
+    config.models["backup"] = ModelConfig(provider="openai", id="backup-model", context_window=backup_window)
+    inputs = resolve_history_preparation_inputs(
+        config=config,
+        history_settings=config.resolve_scope("test_agent").history_settings,
+        active_model_name="default",
+    )
+    backup = summary_model("Recovered handoff", model_id="backup-model", default=None)
+    destination = summary_model(model_id="test-model")
+    # The configured primary cannot load; the backup is promoted before any request is sent.
+    install_model_providers(monkeypatch, {"backup": backup})
+    summarizer = load_summarizer(
+        inputs.execution_plan,
+        inputs.history_settings,
+        config=config,
+        runtime_paths=paths,
+        session_id="session-1",
+        scope=_SCOPE,
+        on_usage=None,
+        focus="Keep milestones",
+        active_model=destination,
+    )
+    assert summarizer.model.name == "backup"
+    wrapper = estimate_summary_text_tokens("", destination, upper_bound=True)
+
+    result = await summarize_runs(
+        summarizer,
+        None,
+        [_completed_run("one")],
+        max_summary_tokens=wrapper + 5_000,
+        model=destination,
+        enforce_xml_budget=True,
+    )
+
+    assert result == ("Recovered handoff", "backup")
+    [request] = backup.requests
+    target = summarizer.model.input_budget_tokens // 4 if backup_window < 10_000 else 5_000
+    assert request.messages[0].content == summarizer.prompt + format_compaction_focus(
+        "Keep milestones",
+    ) + format_summary_body_budget(target)
+    assert not destination.requests
 
 
 @pytest.mark.asyncio

@@ -8,6 +8,7 @@ import sys
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -21,10 +22,10 @@ from mindroom.providers.identity import model_identity
 from mindroom.providers.openai.codex_auth import user_codex_usage_scope
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
-from mindroom.usage import provider_limits
+from mindroom.usage import provider_limits, provider_probes
 from mindroom.usage.provider_accounts import discover_accounts
-from mindroom.usage.provider_analytics import attribute_7d_usage
-from mindroom.usage.provider_limits import _usage_sources_signature
+from mindroom.usage.provider_analytics import TokenMix, attribute_7d_usage
+from mindroom.usage.provider_limits import _usage_sources_signature, get_provider_usage_snapshot
 from mindroom.usage.provider_usage_scan import scan_provider_usage
 from mindroom.usage.stats import UsageDailyBreakdownRow, UsageModelBreakdownRow
 from tests.runtime_fixture_helpers import test_runtime_paths
@@ -63,7 +64,7 @@ def test_analytics_attribute_precomputed_costs_without_repricing_report_buckets(
 
 
 @pytest.mark.parametrize("change", ["remove-alias", "repoint-alias", "ambient-and-explicit"])
-def test_claude_history_stays_unattributed_after_profile_changes(tmp_path: Path, change: str) -> None:
+def test_claude_history_keeps_only_provider_attribution_after_profile_changes(tmp_path: Path, change: str) -> None:
     """The sole current profile cannot lay claim to rows that do not identify their original profile."""
     primary = ModelConfig(provider="claude_code", id="claude-invented", extra_kwargs={"config_dir": "/profiles/one"})
     backup = primary.model_copy(update={"extra_kwargs": {"config_dir": "/profiles/two"}})
@@ -84,14 +85,16 @@ def test_claude_history_stays_unattributed_after_profile_changes(tmp_path: Path,
     paths = test_runtime_paths(tmp_path)
     for config in (before, after):
         result = attribute_7d_usage(discover_accounts(config, paths), report, config, now)
-        assert result.tokens_by_account == {}
-        assert all(cost is None for cost in result.cost_by_account.values())
-        assert not result.mix_by_account
-        assert (result.unattributed_tokens_7d, result.unattributed_cost_usd_7d) == (100_000, 0.1)
+        assert result.tokens_by_account == {"claude_code:provider": 100_000}
+        assert {key: cost for key, cost in result.cost_by_account.items() if cost is not None} == {
+            "claude_code:provider": 0.1,
+        }
+        assert result.mix_by_account == {"claude_code:provider": TokenMix(input_tokens=100_000)}
+        assert (result.unattributed_tokens_7d, result.unattributed_cost_usd_7d) == (0, None)
         (daily,) = result.daily_7d
-        assert not daily.by_account
-        assert not daily.cost_by_account
-        assert (daily.unattributed_tokens, daily.unattributed_cost_usd) == (100_000, 0.1)
+        assert daily.by_account == {"claude_code:provider": 100_000}
+        assert daily.cost_by_account == {"claude_code:provider": 0.1}
+        assert (daily.unattributed_tokens, daily.unattributed_cost_usd) == (0, None)
         (rollup,) = result.top_models_7d
         assert (rollup.account_id, rollup.tokens_7d, rollup.cost_usd_7d) == (None, 100_000, 0.1)
 
@@ -262,6 +265,8 @@ async def test_removed_personal_codex_still_prevents_shared_account_attribution(
         return await spawn(program, *args, **kwargs)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", record_spawn)
+    probe = AsyncMock(return_value=provider_probes.ProbeResult(unavailable_reason="not_signed_in"))
+    monkeypatch.setattr(provider_limits, "probe_codex", probe)
     after = Config(agents=agent, models=shared)
     for config in (before, after):
         key = (paths.config_path, paths.storage_root, _usage_sources_signature(config))
@@ -273,14 +278,42 @@ async def test_removed_personal_codex_still_prevents_shared_account_attribution(
         for day in days:
             assert set(day.to_dict()) == {"date", "totals", "run_count", "model_breakdown"}
             assert scope not in repr(day.to_dict())
-        result = attribute_7d_usage(discover_accounts(config, paths), report, config, now)
-        assert result.tokens_by_account == {"codex:default": 20_000}
-        assert result.cost_by_account == {"codex:default": pytest.approx(0.02)}
-        assert result.unattributed_tokens_7d == 100_000
-        assert result.unattributed_cost_usd_7d == pytest.approx(0.10)
-        assert sum(model.tokens_7d for model in result.top_models_7d) == 120_000
-        assert sum(model.cost_usd_7d or 0 for model in result.top_models_7d) == pytest.approx(0.12)
+        result = await get_provider_usage_snapshot(config=config, runtime_paths=paths, now=now)
+        real, group = result.accounts
+        assert (real.id, real.model_keys, real.tokens_7d, real.cost_usd_7d) == (
+            "codex:default",
+            ("default", "shared_only"),
+            20_000,
+            0.02,
+        )
+        assert group.to_dict() == {
+            "id": "codex:provider",
+            "provider": "OpenAI Codex",
+            "display_name": "OpenAI Codex",
+            "model_keys": [],
+            "windows": [],
+            "stale": False,
+            "tokens_7d": 100_000,
+            "cost_usd_7d": 0.1,
+            "cost_estimated": True,
+            "token_mix_7d": TokenMix(input_tokens=100_000).to_dict(),
+        }
+        assert (result.unattributed_tokens_7d, result.unattributed_cost_usd_7d) == (0, None)
+        assert [day.by_account for day in result.daily_7d] == [
+            {"codex:provider": 60_000},
+            {"codex:provider": 40_000, "codex:default": 20_000},
+        ]
+        assert [day.cost_by_account for day in result.daily_7d] == [
+            {"codex:provider": 0.06},
+            {"codex:provider": 0.04, "codex:default": 0.02},
+        ]
+        assert [(m.account_id, m.tokens_7d, m.cost_usd_7d) for m in result.top_models_7d] == [
+            (None, 100_000, 0.1),
+            ("codex:default", 20_000, 0.02),
+        ]
+        assert scope not in repr(result.to_dict())
     assert len(spawn_calls) == 2
+    assert probe.await_count == 2
 
 
 @pytest.mark.parametrize("during_spawn", [True, False], ids=["spawn", "communicate"])

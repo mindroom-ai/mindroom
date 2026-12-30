@@ -33,7 +33,6 @@ from mindroom.api.open_access import open_access_rejection
 from mindroom.api.openai_request_parsing import (
     AUTO_MODEL_NAME,
     RESERVED_MODEL_NAMES,
-    TEAM_MODEL_PREFIX,
     ChatMessage,
     convert_messages,
     derive_session_id,
@@ -57,6 +56,7 @@ from mindroom.api.openai_streaming_protocol import (
 from mindroom.api.response_activity import track_openai_request
 from mindroom.authorization import is_sender_allowed_for_responder
 from mindroom.config.access import validate_concrete_matrix_user_ids
+from mindroom.constants import TEAM_MODEL_PREFIX
 from mindroom.error_handling import needs_provider_key
 from mindroom.failure_text import failure_text
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async

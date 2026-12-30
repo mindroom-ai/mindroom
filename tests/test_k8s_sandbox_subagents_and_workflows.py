@@ -10,6 +10,7 @@ import sys
 import threading
 from contextlib import AsyncExitStack, nullcontext
 from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
 
@@ -139,7 +140,6 @@ from tests.workflow_helpers import NodeFailed, tool_args, workflow_stack
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator, Mapping
-    from pathlib import Path
 
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.workers.protocol import ExecuteRequest
@@ -2897,7 +2897,11 @@ async def test_workflow_agent_can_delegate_an_ordinary_directory_child(
                     tool_call(
                         "run_shell_command",
                         "write",
-                        args=[sys.executable, "-c", "from pathlib import Path; Path('marker').write_text('done')"],
+                        args=[
+                            str(Path(sys.executable).resolve()),
+                            "-c",
+                            "from pathlib import Path; Path('marker').write_text('done')",
+                        ],
                     ),
                 ),
                 answer("Local child done"),

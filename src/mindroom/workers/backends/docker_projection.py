@@ -114,11 +114,10 @@ def _directory_state_fingerprint(path: Path) -> str:
     root_stat = path.stat()
     state_entries = [f"root-dir::{_mode_bits(root_stat.st_mode)}"]
     for asset_path, relative_path in iter_local_copy_source_entries(path):
-        stat = asset_path.stat()
-        kind = "dir" if asset_path.is_dir() else "file"
-        size = 0 if asset_path.is_dir() else stat.st_size
+        status = os.stat(asset_path)  # noqa: PTH116 - source names are strings
+        kind, size = ("dir", 0) if stat.S_ISDIR(status.st_mode) else ("file", status.st_size)
         state_entries.append(
-            f"{kind}:{relative_path.as_posix()}:{size}:{stat.st_mtime_ns}:{_mode_bits(stat.st_mode)}",
+            f"{kind}:{relative_path}:{size}:{status.st_mtime_ns}:{_mode_bits(status.st_mode)}",
         )
     return hashlib.sha256("\0".join(state_entries).encode("utf-8")).hexdigest()
 
@@ -148,13 +147,13 @@ def _compute_path_contents_hash(host_path: Path) -> str:
             root_stat = resolved_host_path.stat()
             hasher.update(f"root-dir:{_mode_bits(root_stat.st_mode)}\0".encode())
             for asset_path, relative_path in iter_local_copy_source_entries(resolved_host_path):
-                asset_stat = asset_path.stat()
-                if asset_path.is_dir():
-                    hasher.update(f"dir:{relative_path.as_posix()}:{_mode_bits(asset_stat.st_mode)}\0".encode())
+                asset_stat = os.stat(asset_path)  # noqa: PTH116 - source names are strings
+                if stat.S_ISDIR(asset_stat.st_mode):
+                    hasher.update(f"dir:{relative_path}:{_mode_bits(asset_stat.st_mode)}\0".encode())
                     continue
 
-                hasher.update(f"file:{relative_path.as_posix()}:{_mode_bits(asset_stat.st_mode)}\0".encode())
-                with asset_path.open("rb") as f:
+                hasher.update(f"file:{relative_path}:{_mode_bits(asset_stat.st_mode)}\0".encode())
+                with open(asset_path, "rb") as f:  # noqa: PTH123 - walker already returns native path strings
                     while True:
                         chunk = f.read(1024 * 1024)
                         if not chunk:
@@ -187,7 +186,7 @@ def _remove_path(path: Path) -> None:
 
 def _copy_file_from(source_fd: int, destination: Path) -> None:
     status = os.fstat(source_fd)
-    with os.fdopen(os.dup(source_fd), "rb") as source, destination.open("wb") as output:
+    with os.fdopen(source_fd, "rb", closefd=False) as source, destination.open("wb") as output:
         shutil.copyfileobj(source, output)
         os.fchmod(output.fileno(), _mode_bits(status.st_mode))
         os.utime(output.fileno(), ns=(status.st_atime_ns, status.st_mtime_ns))
@@ -369,12 +368,11 @@ class DockerProjectionManager:
             assets=tuple(assets.entries),
             ready=False,
         )
-        projection = replace(projection, ready=self._projection_ready(projection))
         if materialize:
             self._write_projected_config(projection)
             self._prune_projected_configs(paths, keep=projection.root)
             return replace(projection, ready=True)
-        return projection
+        return replace(projection, ready=self._projection_ready(projection))
 
     def _worker_projected_configs_root(self, paths: LocalWorkerStatePaths) -> Path:
         """Return the directory containing one worker root's projected config snapshots."""

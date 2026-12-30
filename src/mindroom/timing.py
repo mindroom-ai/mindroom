@@ -33,7 +33,9 @@ __all__ = [
     "emit_timing_event",
     "event_timing_scope",
     "get_dispatch_pipeline_timing",
+    "mark_pipeline_timing",
     "reply_timing_binding",
+    "start_first_model_preparation",
     "timed",
     "timed_block",
     "timing_scope",
@@ -102,15 +104,41 @@ _PRIMARY_TOTALS: tuple[tuple[str, str, str], ...] = (
     ("total_pipeline_ms", "message_received", "response_complete"),
 )
 
+# Drill-down spans can overlap; only _PRIMARY_SEGMENTS are additive.
 _DIAGNOSTIC_SPANS: tuple[tuple[str, str, str], ...] = (
     ("diag_ingress_normalize_ms", "ingress_normalize_start", "ingress_normalize_ready"),
+    ("diag_gate_prepare_submission_ms", "gate_enter", "gate_submitted"),
+    ("diag_gate_lane_wait_ms", "gate_submitted", "gate_admitted"),
+    ("diag_gate_admitted_to_dispatch_ms", "gate_admitted", "gate_exit"),
     ("diag_dispatch_prepare_ms", "dispatch_prepare_start", "dispatch_prepare_ready"),
     ("diag_dispatch_plan_ms", "dispatch_plan_start", "dispatch_plan_ready"),
     ("diag_response_payload_setup_ms", "response_payload_start", "response_payload_ready"),
     ("diag_thread_refresh_ms", "thread_refresh_start", "thread_refresh_ready"),
     ("diag_lock_wait_ms", "lock_wait_start", "lock_acquired"),
+    ("diag_placeholder_send_ms", "placeholder_send_start", "placeholder_sent"),
+    ("diag_claimed_request_and_goal_ms", "claimed_prepare_start", "system_enrichment_start"),
+    ("diag_system_enrichment_ms", "system_enrichment_start", "system_enrichment_ready"),
+    ("diag_agent_input_setup_ms", "system_enrichment_ready", "turn_plan_start"),
+    ("diag_turn_plan_and_model_selection_ms", "turn_plan_start", "response_runtime_start"),
     ("diag_runtime_prepare_ms", "response_runtime_start", "response_runtime_ready"),
+    ("diag_runtime_to_knowledge_access_ms", "response_runtime_ready", "knowledge_access_start"),
     ("diag_knowledge_access_ms", "knowledge_access_start", "knowledge_access_ready"),
+    ("diag_room_context_ms", "knowledge_access_ready", "room_context_ready"),
+    ("diag_scope_session_load_ms", "scope_session_load_start", "scope_session_load_ready"),
+    ("diag_placeholder_to_ai_prepare_ms", "placeholder_sent", "first_ai_prepare_start"),
+    ("diag_placeholder_to_first_model_run_ms", "placeholder_sent", "first_model_run_start"),
+    ("diag_ai_prepare_to_first_model_run_ms", "first_ai_prepare_start", "first_model_run_start"),
+    ("diag_first_model_request_to_run_ms", "first_model_request_sent", "first_model_run_start"),
+    ("diag_ai_attempt_setup_ms", "first_ai_prepare_start", "provider_setup_start"),
+    ("diag_turn_model_provider_setup_ms", "provider_setup_start", "provider_setup_ready"),
+    ("diag_prompt_branch_setup_ms", "provider_setup_ready", "prompt_prepare_start"),
+    ("diag_prompt_prepare_ms", "prompt_prepare_start", "prompt_prepare_ready"),
+    ("diag_prompt_render_ms", "prompt_prepare_ready", "execution_prepare_start"),
+    ("diag_execution_prepare_ms", "execution_prepare_start", "execution_prepare_ready"),
+    ("diag_provisional_request_prepare_ms", "execution_prepare_start", "provisional_request_ready"),
+    ("diag_static_request_sizing_ms", "static_request_sizing_start", "static_request_sizing_ready"),
+    ("diag_unseen_context_refresh_ms", "unseen_context_refresh_start", "unseen_context_refresh_ready"),
+    ("diag_execution_ready_to_first_model_run_ms", "execution_prepare_ready", "first_model_run_start"),
     ("diag_llm_prepare_ms", "ai_prepare_start", "history_ready"),
     ("diag_prompt_branch_join_ms", "prompt_branches_start", "prompt_branches_ready"),
     ("diag_memory_prepare_ms", "memory_prepare_start", "memory_prepare_ready"),
@@ -168,6 +196,12 @@ class DispatchPipelineTiming:
         self.marks.setdefault("first_model_request_sent", now)
         self.marks["model_request_sent"] = now
 
+    def mark_ai_prepare(self) -> None:
+        """Keep one startup boundary and the existing latest preparation boundary."""
+        self.mark("ai_prepare_start", overwrite=True)
+        if "first_model_request_sent" not in self.marks:
+            self.marks.setdefault("first_ai_prepare_start", self.marks["ai_prepare_start"])
+
     def mark_first_visible_reply(self, kind: str, *, substantive: bool = False) -> None:
         """Record the first visible reply and, when confirmed, the first substantive reply."""
         needs_visible = "first_visible_reply" not in self.marks
@@ -186,7 +220,7 @@ class DispatchPipelineTiming:
         """Return elapsed time between two recorded phase boundaries."""
         start = self.marks.get(start_label)
         end = self.marks.get(end_label)
-        if start is None or end is None:
+        if start is None or end is None or end < start:
             return None
         return elapsed_ms_between(start, end)
 
@@ -284,6 +318,20 @@ def get_dispatch_pipeline_timing(source: object) -> DispatchPipelineTiming | Non
     if isinstance(raw_timing, DispatchPipelineTiming):
         return raw_timing
     return None
+
+
+def mark_pipeline_timing(timing: DispatchPipelineTiming | None, label: str) -> None:
+    """Record one boundary when the turn has a tracker."""
+    if timing is not None:
+        timing.mark(label)
+
+
+def start_first_model_preparation(timing: DispatchPipelineTiming | None, label: str) -> DispatchPipelineTiming | None:
+    """Open a startup phase once; retries cannot supply an omitted end for it."""
+    if timing is None or label in timing.marks or "first_model_request_sent" in timing.marks:
+        return None
+    timing.mark(label)
+    return timing
 
 
 def event_timing_scope(event_id: str | None) -> str:

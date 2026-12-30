@@ -10,7 +10,7 @@ import socket
 import subprocess
 import sys
 import threading
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -30,6 +30,7 @@ from mindroom.shell.local_sandbox import (
     LocalSandboxPolicy,
     PreparedLocalSandbox,
     _probe_local_sandbox,
+    local_sandbox_launch_settings,
     prepare_local_sandbox,
 )
 from mindroom.shell.runner import run_foreground
@@ -358,6 +359,8 @@ async def test_backend_unavailable_never_runs_unsandboxed(
 @pytest.mark.parametrize("session_root", ["storage", ".", " \t "], ids=["storage-root", "hidden-parent", "blank"])
 async def test_read_only_does_not_write_from_parent(policy: LocalSandboxPolicy, session_root: str) -> None:
     """Normal workspaces remain usable without letting the primary save output in read-only mode."""
+    build = policy.workspace / "build"
+    build.mkdir()
     paths = resolve_runtime_paths(
         config_path=policy.storage_root.parent / "config.yaml",
         storage_path=policy.storage_root,
@@ -377,14 +380,17 @@ async def test_read_only_does_not_write_from_parent(policy: LocalSandboxPolicy, 
     )
     function = toolkit_function(toolkit, "run_shell_command")
     assert function is not None
-    command = [str(Path(sys.executable).resolve()), "-I", "-c", "print('output' * 10000)"]
+    code = "import os; assert os.environ['HOME'] == os.environ['TMPDIR']; print('output' * 10000); print(os.getcwd())"
+    command = [str(Path(sys.executable).resolve()), "-I", "-c", code]
     refused = await function.entrypoint(args=command, mindroom_output_path="refused.txt")
     assert isinstance(refused, ToolOutcome)
     assert "read_only mode" in refused.content
-    output = await function.entrypoint(args=command)
+    output = await function.entrypoint(args=command, workdir="~/build")
     assert isinstance(output, str)
     assert "outputoutput" in output
-    assert not list(policy.workspace.iterdir())
+    assert output.endswith(f"\n{build.resolve()}")
+    assert list(policy.workspace.iterdir()) == [build]
+    assert not list(build.iterdir())
 
 
 @pytest.mark.asyncio
@@ -843,6 +849,74 @@ for dest in (pathlib.Path('.venv/new'), pathlib.Path('written')):
         refused = await _run(replace(child, workspace=root), "raise AssertionError('must not start')")
         assert refused.failed
         assert "Unsafe local shell sandbox root" in refused.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="directory sandboxes use bubblewrap")
+@pytest.mark.usefixtures("real_backend")
+@pytest.mark.parametrize(
+    ("install_dir", "xdg_data_home", "relative_python_root"),
+    [
+        ("{root}/custom/uv-python", "{root}/xdg-data", "custom/uv-python"),
+        ("~/custom/uv-python", "", "home/custom/uv-python"),
+        ("", "{root}/xdg-data", "xdg-data/uv/python"),
+        ("relative", "{root}/xdg-data", "xdg-data/uv/python"),
+        ("", "relative", "home/.local/share/uv/python"),
+    ],
+    ids=["install-dir-wins", "host-home-tilde", "xdg", "relative-install-dir", "relative-xdg"],
+)
+@pytest.mark.parametrize("overlap", [False, True], ids=["read-only-mount", "unsafe-grant"])
+async def test_directory_subagent_uv_python_root(
+    policy: LocalSandboxPolicy,
+    tmp_path: Path,
+    install_dir: str,
+    xdg_data_home: str,
+    relative_python_root: str,
+    *,
+    overlap: bool,
+) -> None:
+    """Use the configured uv interpreter through a project venv without granting writes to its install tree."""
+    paths = resolve_runtime_paths(
+        config_path=policy.config_dir / "config.yaml",
+        storage_path=policy.storage_root,
+        process_env={
+            "HOME": str(policy.host_home),
+            "UV_PYTHON_INSTALL_DIR": install_dir.format(root=tmp_path),
+            "XDG_DATA_HOME": xdg_data_home.format(root=tmp_path),
+        },
+    )
+    uv_python = tmp_path / relative_python_root
+    installed = uv_python / "cpython-3.13.18" / "bin" / "python3.13"
+    installed.parent.mkdir(parents=True)
+    installed.write_text("installed interpreter")
+    (uv_python / "cpython-3.13").symlink_to("cpython-3.13.18", target_is_directory=True)
+    project = policy.workspace / "project"
+    venv_bin = project / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    (venv_bin / "python").symlink_to(uv_python / "cpython-3.13" / "bin" / "python3.13")
+    with pytest.raises(LocalSandboxError, match="Unsafe local shell sandbox root") if overlap else nullcontext():
+        child, _ = local_sandbox_launch_settings(
+            paths,
+            mode="workspace_write",
+            network="off",
+            workspace=uv_python.parent if overlap else project,
+            directory_sandbox=policy.workspace,
+        )
+    if overlap:
+        return
+    result = await _run(
+        child,
+        """
+from contextlib import suppress
+from pathlib import Path
+python = Path('.venv/bin/python')
+assert python.read_text() == 'installed interpreter'
+with suppress(OSError):
+    python.write_text('modified')
+assert python.read_text() == 'installed interpreter'
+""",
+    )
+    assert not result.failed, result.message
 
 
 @pytest.mark.asyncio
