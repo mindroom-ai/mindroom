@@ -1052,6 +1052,46 @@ async def test_a_team_turn_stores_its_own_notice_once_and_leaves_an_earlier_one_
     assert _notices(team, notice_context.response_turn_id) == [("run-1", True, "Custom team queued notice.")]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answers_after_notice", [False, True])
+async def test_team_reply_text_requires_an_answer_after_a_queued_notice(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    answers_after_notice: bool,
+) -> None:
+    """A refused tool can end the leader's completed run without a final answer."""
+    member_text = "Invented violet delegation draft."
+    leader_text = "The delegation is complete."
+    last = answer(leader_text) if answers_after_notice else delegate("refused", "general", "Work again")
+    team = _team(
+        tmp_path,
+        monkeypatch,
+        leader=[delegate("first", "general", "Work"), last],
+        general=[answer(member_text)],
+    )
+    team.config.debug.log_llm_requests = True
+    with (
+        queued_message_signal_context(NewerMessageWaits()),
+        bind_logging_config(lambda: team.config),
+        capture_logs() as logs,
+    ):
+        reply = await team.respond(show_tool_calls=False)
+
+    assert _leader(team).requests[-1].messages[-1].content == QUEUED_MESSAGE_NOTICE_TEXT
+    assert member_text in reply
+    assert (leader_text in reply) is answers_after_notice
+    leader, [_] = team.stored_runs()
+    assert leader.status is RunStatus.completed
+    assert leader.loop_stop_reason is None
+    [completed] = [log for log in logs if log["event"] == "team_response_completed"]
+    if answers_after_notice:
+        assert completed["response_text"] == reply
+    else:
+        assert "response_shape" in completed
+        assert member_text not in repr(completed)
+
+
 async def _resolved_members(team: TeamTurn) -> ResolvedExactTeamMembers:
     return await resolve_team_members(
         list(team.member_names),

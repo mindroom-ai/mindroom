@@ -443,7 +443,7 @@ This setting does not change conversation history or remove existing records, an
 The `executing_team_response`, `team_response_completed`, and `team_mode_decided` events normally show only text shapes: character, line, and triple-backtick counts and whether the text is ASCII.
 With `debug.log_llm_requests: true`, those events can show the credential-redacted team prompt, successful terminal reply, or ad hoc mode reasoning instead, only when the current configuration identifies the full team and no member opts out.
 The reply event describes the model turn, not whether its reply was delivered.
-A reply does not qualify for text logging if the leader or any member run fails or stops early.
+Reply text logging requires a clean final answer from the leader and from every member run that ended, not draft text followed by a tool call that ended the run.
 Ordinary search-input and interactive parser diagnostics remain shape-only regardless of this setting.
 Credential redaction does not make the text safe to share, and these ordinary log events do not use the provider request log's retention settings.
 

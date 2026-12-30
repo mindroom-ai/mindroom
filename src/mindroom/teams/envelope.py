@@ -93,7 +93,6 @@ from mindroom.tool_system.context_bound_streams import closing_async_stream, con
 from mindroom.tool_system.events import FailedReply, StructuredStreamChunk
 from mindroom.tool_system.runtime_context import detached_tool_scope, live_config_context
 from mindroom.tool_system.worker_routing import execution_channel
-from mindroom.turn_continuation import stopped_calls
 from mindroom.turn_model import ModelScope, TurnModel, resolve_team_turn_models, resolve_turn_model
 from mindroom.usage.turn import project_turn_usage, turn_members, with_prior_usage
 
@@ -911,12 +910,7 @@ class _TeamTurn:
             or (sinks.model_call_budget is not None and sinks.model_call_budget.stops_response)
             or (sinks.stopped_by_user is not None and sinks.stopped_by_user())
             or reply_ended_for_follow_up()
-            or bool(stopped_calls(resolution.tool_executions))
-            # Completed runs can still render a loop-stop diagnostic, including from a member.
-            or any(
-                run.status is not RunStatus.completed or run.error is not None or run.loop_stop_reason is not None
-                for run in (record, *record.ended_member_runs)
-            )
+            or any(run.terminal_answer() is None for run in (record, *record.ended_member_runs))
         )
         logger.info(
             "team_response_completed",

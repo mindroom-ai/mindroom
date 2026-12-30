@@ -1170,7 +1170,6 @@ visibility = [
     "mindroom.ai",
     "mindroom.agent_cli.cli_approval_recovery",
     "mindroom.response_turn",
-    "mindroom.teams",
 ]
 
 [[modules]]
@@ -7409,7 +7408,6 @@ depends_on = [
     "mindroom.usage.turn",
     "mindroom.usage.turn_storage",
     "mindroom.teams.logging",
-    "mindroom.turn_continuation",
 ]
 visibility = [
     "mindroom.headless_runtime.team",
