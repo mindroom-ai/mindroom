@@ -11,12 +11,15 @@ import pytest
 from claude_agent_sdk import AssistantMessage, ClaudeSDKError, ResultMessage, TextBlock
 
 from mindroom import claude_sdk_process as process_module
+from mindroom.config.agent import AgentConfig
+from mindroom.config.main import Config
 from mindroom.custom_tools import claude_agent as claude_agent_module
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.tool_function import ToolFunction
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterable
+    from pathlib import Path
 
 
 @dataclass
@@ -97,7 +100,7 @@ class _NightlySoakSDKClient:
     os.environ.get("RUN_NIGHTLY_SOAK") != "1",
     reason="Set RUN_NIGHTLY_SOAK=1 to run long soak test",
 )
-async def test_claude_agent_nightly_soak_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_claude_agent_nightly_soak_loop(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Run a long, mixed workload loop and fail on deadlocks, leaks, or unexpected tool errors."""
     _NightlySoakSDKClient.instances = []
     _NightlySoakSDKClient.shared_files = {}
@@ -113,6 +116,9 @@ async def test_claude_agent_nightly_soak_loop(monkeypatch: pytest.MonkeyPatch) -
         api_key="sk-test",
         max_sessions=12,
         session_ttl_minutes=5,
+        agent_name="coder",
+        agent_state_root=tmp_path / "agent_state",
+        runtime_config=Config(agents={"coder": AgentConfig(display_name="Synthetic coder")}),
     )
 
     # The tool reads its session from the call it runs for, which every turn below shares.

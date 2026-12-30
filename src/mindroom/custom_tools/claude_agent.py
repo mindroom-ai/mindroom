@@ -25,6 +25,7 @@ from claude_agent_sdk import (
 
 from mindroom.background_tasks import create_background_task, wait_for_background_tasks
 from mindroom.claude_sdk_process import ClaudeProcess, user_message
+from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contract introspection
 from mindroom.helper_usage import HelperUsageOwner, get_helper_usage_owner, record_helper_usage
 from mindroom.llm.usage import HelperUsage, MessageMetrics, RunMetrics, TokenCounts
 from mindroom.logging_config import get_logger
@@ -32,10 +33,11 @@ from mindroom.providers.names import ROUTE_PROVIDERS
 from mindroom.runtime_shutdown import close_at_process_shutdown
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.context_scope import current_call, current_requester_id, get_tool_runtime_context
-from mindroom.tool_system.invocation import DETACHED_SESSION_ID
 from mindroom.tool_system.native_helpers import validate_action_params
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from mindroom.tool_system.tool_function import ToolFunction
 
 __all__ = ["ClaudeAgentTools"]
@@ -52,7 +54,6 @@ _VALID_PERMISSION_MODES: tuple[_PermissionMode, ...] = get_args(_PermissionMode)
 _DEFAULT_PERMISSION_MODE: _PermissionMode = "default"
 _DEFAULT_SESSION_TTL_MINUTES = 60
 _DEFAULT_MAX_SESSIONS = 200
-_DEFAULT_LIMITS = (_DEFAULT_SESSION_TTL_MINUTES * 60, _DEFAULT_MAX_SESSIONS)
 _MIN_SESSION_TTL_SECONDS = 60
 # As often as the shortest TTL, so an idle session closes at most that long after its TTL passed.
 _SWEEP_INTERVAL_SECONDS = _MIN_SESSION_TTL_SECONDS
@@ -61,6 +62,8 @@ _MAX_STDERR_LINES = 12
 logger = get_logger(__name__)
 _SYNTHETIC_MODEL = "<synthetic>"
 _NO_TEXT = "Claude session completed without text output."
+_NO_SCOPE = "Claude sessions require a resolved agent and conversation."
+_NO_SESSION = "No active Claude session for this conversation and label."
 
 
 def _parse_csv_list(raw_value: str | None) -> list[str]:
@@ -84,12 +87,27 @@ def _parse_int(value: int | None, *, default: int, minimum: int) -> int:
     return max(minimum, value)
 
 
+@dataclass(frozen=True, slots=True)
+class _SessionScope:
+    """The exact agent and its canonical state owner (paths can normalize distinct names alike)."""
+
+    agent_name: str
+    state_root: Path
+    is_private: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _SessionKey:
+    scope: _SessionScope
+    conversation_id: str
+    label: str
+
+
 @dataclass
 class _ClaudeSessionState:
     """Runtime state for one persistent Claude coding session."""
 
-    key: str
-    namespace: str
+    key: _SessionKey
     process: ClaudeProcess
     model: str | None
     destination_fingerprint: str = field(repr=False)
@@ -113,34 +131,25 @@ class _ClaudeTurn:
     text_parts: list[str] = field(default_factory=list)
     responses: dict[str, AssistantMessage] = field(default_factory=dict)
     result: ResultMessage | None = None
+    has_private_diagnostic: bool = False
 
 
 class _ClaudeSessionManager:
     """Process-wide manager for persistent ClaudeSDKClient sessions."""
 
     def __init__(self) -> None:
-        self._sessions: dict[str, _ClaudeSessionState] = {}
+        self._sessions: dict[_SessionKey, _ClaudeSessionState] = {}
         self._lock = asyncio.Lock()
-        self._namespace_limits: dict[str, tuple[int, int]] = {}
         self._sweep: asyncio.Task[None] | None = None
-
-    def configure_namespace(
-        self,
-        *,
-        namespace: str,
-        ttl_minutes: int,
-        max_sessions: int,
-    ) -> None:
-        """Update limits for one namespace (typically one agent)."""
-        ttl_seconds = max(_MIN_SESSION_TTL_SECONDS, ttl_minutes * 60)
-        self._namespace_limits[namespace] = (ttl_seconds, max(1, max_sessions))
 
     async def get_or_create(
         self,
-        session_key: str,
-        namespace: str,
+        session_key: _SessionKey,
         options: ClaudeAgentOptions,
         fingerprint: str,
+        *,
+        ttl_seconds: int,
+        max_sessions: int,
     ) -> tuple[_ClaudeSessionState, bool]:
         """Reuse a session for the same key and destination, or start a replacement."""
         closing = self._close_many([])
@@ -149,20 +158,19 @@ class _ClaudeSessionManager:
                 existing = self._sessions.get(session_key)
                 if existing is not None and existing.destination_fingerprint == fingerprint:
                     existing.last_used_at = monotonic()
-                    existing.ttl_seconds = self._namespace_ttl_seconds(namespace)
+                    existing.ttl_seconds = ttl_seconds
                     return existing, False
 
                 # Removed sessions close while this one starts, so a shutdown meanwhile waits for their closes.
                 retired = [self._sessions.pop(session_key)] if existing is not None else []
-                closing = self._close_many(retired + self._evict_if_needed_locked(namespace))
+                closing = self._close_many(retired + self._evict_if_needed_locked(session_key.scope, max_sessions))
 
                 session = _ClaudeSessionState(
                     key=session_key,
-                    namespace=namespace,
                     process=await ClaudeProcess.open(options),
                     model=options.model,
                     destination_fingerprint=fingerprint,
-                    ttl_seconds=self._namespace_ttl_seconds(namespace),
+                    ttl_seconds=ttl_seconds,
                 )
                 self._sessions[session_key] = session
                 if self._sweep is None or self._sweep.done():
@@ -175,7 +183,7 @@ class _ClaudeSessionManager:
         finally:
             await closing
 
-    async def close(self, session_key: str) -> bool:
+    async def close(self, session_key: _SessionKey) -> bool:
         """Close and remove a session by key."""
         async with self._lock:
             session = self._sessions.pop(session_key, None)
@@ -192,7 +200,7 @@ class _ClaudeSessionManager:
             del self._sessions[session.key]
         await self._close_many([session])
 
-    async def get(self, session_key: str) -> _ClaudeSessionState | None:
+    async def get(self, session_key: _SessionKey) -> _ClaudeSessionState | None:
         """Get a session by key."""
         async with self._lock:
             session = self._sessions.get(session_key)
@@ -231,26 +239,19 @@ class _ClaudeSessionManager:
         ]
         return [self._sessions.pop(key) for key in expired_keys]
 
-    def _evict_if_needed_locked(self, namespace: str) -> list[_ClaudeSessionState]:
+    def _evict_if_needed_locked(self, scope: _SessionScope, max_sessions: int) -> list[_ClaudeSessionState]:
         evicted: list[_ClaudeSessionState] = []
-        max_sessions = self._namespace_max_sessions(namespace)
         while True:
-            namespace_sessions = [key for key, session in self._sessions.items() if session.namespace == namespace]
-            if len(namespace_sessions) < max_sessions:
+            scope_sessions = [key for key in self._sessions if key.scope == scope]
+            if len(scope_sessions) < max_sessions:
                 break
-            evictable_sessions = [key for key in namespace_sessions if not self._sessions[key].lock.locked()]
+            evictable_sessions = [key for key in scope_sessions if not self._sessions[key].lock.locked()]
             if not evictable_sessions:
                 # Avoid stalling new requests on active session locks.
                 break
             oldest_key = min(evictable_sessions, key=lambda key: self._sessions[key].last_used_at)
             evicted.append(self._sessions.pop(oldest_key))
         return evicted
-
-    def _namespace_ttl_seconds(self, namespace: str) -> int:
-        return self._namespace_limits.get(namespace, _DEFAULT_LIMITS)[0]
-
-    def _namespace_max_sessions(self, namespace: str) -> int:
-        return self._namespace_limits.get(namespace, _DEFAULT_LIMITS)[1]
 
     def _close_many(self, sessions: list[_ClaudeSessionState]) -> asyncio.Future[list[None]]:
         """Start closing sessions that have left the manager, on tasks of their own that a stopped caller cannot cut short.
@@ -351,15 +352,17 @@ def _self_started(result: ResultMessage) -> bool:
     return (result.origin or {}).get("kind") not in {None, "human"}
 
 
-def _turn_text(turn: _ClaudeTurn) -> str:
-    """Return one turn's text, falling back to its result summary and marking an error the turn reported."""
+def _turn_text(turn: _ClaudeTurn, *, private: bool) -> str:
+    """Return a turn's text or result summary, omitting raw summaries from private errors and diagnostics."""
     text = "\n".join(part for part in turn.text_parts if part).strip()
     result = turn.result
-    if not text and result is not None and result.result:
+    if result is None:
+        return text
+    if private and result.is_error:
+        return f"Claude reported an error: {text}" if text else "Claude reported an error."
+    if not text and result.result and not turn.has_private_diagnostic:
         text = result.result.strip()
-    if result is not None and result.is_error:
-        return f"Claude reported an error: {text or _NO_TEXT}"
-    return text
+    return f"Claude reported an error: {text or _NO_TEXT}" if result.is_error else text
 
 
 class ClaudeAgentTools(Toolkit):
@@ -384,7 +387,19 @@ class ClaudeAgentTools(Toolkit):
         cli_path: str | None = None,
         session_ttl_minutes: int | None = _DEFAULT_SESSION_TTL_MINUTES,
         max_sessions: int | None = _DEFAULT_MAX_SESSIONS,
+        *,
+        agent_name: str | None = None,
+        agent_state_root: Path | None = None,
+        runtime_config: Config | None = None,
     ) -> None:
+        self._scope: _SessionScope | None = None
+        if runtime_config is not None and agent_name and agent_state_root is not None:
+            try:
+                agent = runtime_config.get_agent(agent_name)
+            except ValueError:
+                pass  # An unknown agent cannot own a session.
+            else:
+                self._scope = _SessionScope(agent_name, agent_state_root, agent.private is not None)
         self.api_key = api_key
         self.anthropic_base_url = anthropic_base_url
         self.anthropic_auth_token = anthropic_auth_token
@@ -392,7 +407,7 @@ class ClaudeAgentTools(Toolkit):
         self.cwd = cwd
         self.model = model
         self.permission_mode = _normalize_permission_mode(permission_mode)
-        self.continue_conversation = continue_conversation
+        self.continue_conversation = continue_conversation and self._scope is not None and not self._scope.is_private
         self.allowed_tools = allowed_tools
         self.disallowed_tools = disallowed_tools
         self.max_turns = max(1, max_turns) if max_turns is not None else None
@@ -437,6 +452,10 @@ class ClaudeAgentTools(Toolkit):
         if self.disable_experimental_betas:
             env["CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"] = "1"
 
+        # Echo each prompt inside the turn that uses it, which tells that turn apart from ones Claude Code starts.
+        extra_args = {"replay-user-messages": None}
+        if self._scope is not None and self._scope.is_private:
+            extra_args["no-session-persistence"] = None
         return ClaudeAgentOptions(
             cwd=self.cwd,
             model=model,
@@ -451,8 +470,7 @@ class ClaudeAgentTools(Toolkit):
             cli_path=self.cli_path,
             env=env,
             stderr=stderr_callback,
-            # Echo each prompt inside the turn that uses it, which tells that turn apart from the ones Claude Code starts.
-            extra_args={"replay-user-messages": None},
+            extra_args=extra_args,
         )
 
     @staticmethod
@@ -469,41 +487,37 @@ class ClaudeAgentTools(Toolkit):
     def _format_session_error(
         self,
         message: str,
+        error: Exception,
         *,
-        session_key: str,
         model: str | None,
         resume: str | None,
         fork_session: bool,
-        stderr_lines: collections.deque[str] | list[str],
+        stderr_lines: collections.deque[str],
     ) -> str:
+        if self._scope is not None and self._scope.is_private:
+            # SDK errors and stderr can include paths, Claude session IDs, and raw transcript data.
+            logger.warning("private_claude_session_error", error_type=type(error).__name__)
+            return f"{message} check the Claude CLI and gateway configuration."
         details = [
             "Session context:",
-            f"- session_key: {session_key}",
             f"- model: {model or '(sdk default)'}",
             f"- continue_conversation: {self.continue_conversation}",
-            f"- resume: {resume or '(none)'}",
+            f"- resume: {'requested' if resume else '(none)'}",
             f"- fork_session: {fork_session}",
-            f"- cwd: {self.cwd or '(default)'}",
         ]
         if resume:
             details.append("- note: `resume` must exist for the selected working-directory conversation context.")
         if stderr_lines:
             details.append("Recent Claude CLI stderr:")
             details.extend(f"- {line}" for line in list(stderr_lines)[-5:])
-        return "\n".join([message, *details])
+        return "\n".join([f"{message} {error}", *details])
 
-    def _namespace(self) -> str:
-        context = get_tool_runtime_context()
-        agent_name = context.agent_name.strip() if context is not None else ""
-        return agent_name or "mindroom"
-
-    def _session_key(self, *, session_label: str | None) -> str:
-        agent_name = self._namespace()
+    def _session_key(self, *, session_label: str | None) -> _SessionKey | None:
         call = current_call()
-        run_session = call.session_id if call is not None else DETACHED_SESSION_ID
-        if session_label and session_label.strip():
-            return f"{agent_name}:{run_session}:{session_label.strip()}"
-        return f"{agent_name}:{run_session}"
+        if self._scope is None or call is None:
+            return None
+        key = _SessionKey(self._scope, call.session_id, (session_label or "").strip())
+        return key if key.conversation_id else None
 
     def _resolve_model(self) -> str | None:
         if self.model and self.model.strip():
@@ -523,25 +537,18 @@ class ClaudeAgentTools(Toolkit):
         session_label: str | None,
         resume: str | None,
         fork_session: bool,
-    ) -> tuple[_ClaudeSessionState, bool, str, str | None] | str:
-        """Shared session acquisition logic.
-
-        Returns ``(session, created, session_key, resolved_model)`` on success,
-        or an error string on failure.
-        """
+    ) -> tuple[_ClaudeSessionState, bool, str | None] | str:
+        """Return the session, whether it was created, and the desired model; or an error."""
+        session_key = self._session_key(session_label=session_label)
+        if session_key is None:
+            return _NO_SCOPE
+        if session_key.scope.is_private and (resume is not None or fork_session):
+            return "Claude disk continuation (resume and fork_session) is unavailable for private agents."
         normalized_resume = resume.strip() if resume is not None else None
         if fork_session and not normalized_resume:
             return "Invalid session options: `fork_session` requires a non-empty `resume` session ID."
 
-        namespace = self._namespace()
         resolved_model = self._resolve_model()
-        self._session_manager.configure_namespace(
-            namespace=namespace,
-            ttl_minutes=self.session_ttl_minutes,
-            max_sessions=self.max_sessions,
-        )
-        session_key = self._session_key(session_label=session_label)
-
         stderr_lines: collections.deque[str] = collections.deque(maxlen=_MAX_STDERR_LINES)
 
         try:
@@ -556,24 +563,30 @@ class ClaudeAgentTools(Toolkit):
             # Under policy, only the configured model is part of the destination; the reply's model can change in place.
             configured_model = (self.model or "").strip() if policy is not None else ""
             fingerprint = sha256(repr((options.env, configured_model, tags)).encode()).hexdigest()
-            session, created = await self._session_manager.get_or_create(session_key, namespace, options, fingerprint)
+            session, created = await self._session_manager.get_or_create(
+                session_key,
+                options,
+                fingerprint,
+                ttl_seconds=self.session_ttl_minutes * 60,
+                max_sessions=self.max_sessions,
+            )
             if created:
                 session.stderr_lines = stderr_lines
             elif normalized_resume or fork_session:
                 return (
-                    f"Session `{session_key}` already exists; runtime `resume`/`fork_session` apply only when creating "
+                    "The Claude session already exists; runtime `resume`/`fork_session` apply only when creating "
                     'a new session. Use a different `session_label` or call `claude_agent_write(action="end")` first.'
                 )
         except Exception as exc:
             return self._format_session_error(
-                f"Failed to start Claude session: {exc}",
-                session_key=session_key,
+                "Failed to start Claude session:",
+                exc,
                 model=resolved_model,
                 resume=normalized_resume,
                 fork_session=fork_session,
                 stderr_lines=stderr_lines,
             )
-        return session, created, session_key, resolved_model
+        return session, created, resolved_model
 
     async def claude_agent_write(
         self,
@@ -614,7 +627,7 @@ class ClaudeAgentTools(Toolkit):
             )
             if isinstance(result, str):
                 return result
-            return f"{'Started' if result[1] else 'Reusing'} Claude session `{result[2]}`."
+            return "Started Claude session." if result[1] else "Reusing Claude session."
         if action == "send":
             return await self._send_prompt(
                 prompt,
@@ -645,7 +658,7 @@ class ClaudeAgentTools(Toolkit):
         )
         if isinstance(acquire_result, str):
             return acquire_result
-        session, _created, session_key, resolved_model = acquire_result
+        session, _created, resolved_model = acquire_result
 
         normalized_resume = resume.strip() if resume is not None else None
         session_error: str | None = None
@@ -664,8 +677,8 @@ class ClaudeAgentTools(Toolkit):
             except Exception as exc:
                 # Any failure leaves the session unusable, such as a control request Claude Code never answered.
                 session_error = self._format_session_error(
-                    f"Claude session error: {exc}",
-                    session_key=session_key,
+                    "Claude session error:",
+                    exc,
                     model=resolved_model,
                     resume=normalized_resume,
                     fork_session=fork_session,
@@ -714,17 +727,21 @@ class ClaudeAgentTools(Toolkit):
                 answered = True
             elif isinstance(message, AssistantMessage):
                 _add_response(turn, message)
+                private_diagnostic = session.key.scope.is_private and message.error is not None
+                turn.has_private_diagnostic |= private_diagnostic
                 for block in message.content:
-                    if isinstance(block, TextBlock) and block.text:
+                    if isinstance(block, TextBlock) and block.text and not private_diagnostic:
                         turn.text_parts.append(block.text)
                     elif isinstance(block, ToolUseBlock):
                         tool_names.append(block.name)
             elif isinstance(message, ResultMessage):
                 turn.result = message
-                session.claude_session_id = message.session_id
+                if not session.key.scope.is_private:
+                    session.claude_session_id = message.session_id
                 await _record_turn_usage(turn, session.model, session.usage_owner, session.requester_id)
                 if answered or not _self_started(message):
-                    text = "\n".join(filter(None, map(_turn_text, turns))) or _NO_TEXT
+                    parts = (_turn_text(item, private=session.key.scope.is_private) for item in turns)
+                    text = "\n".join(filter(None, parts)) or _NO_TEXT
                     return self._format_response_output(text, tool_names, message)
                 turns.append(_ClaudeTurn())
 
@@ -748,20 +765,19 @@ class ClaudeAgentTools(Toolkit):
     ) -> str:
         """Show age, idle time, and Claude session ID for the current persistent Claude session."""
         session_key = self._session_key(session_label=session_label)
+        if session_key is None:
+            return _NO_SCOPE
         session = await self._session_manager.get(session_key)
         if session is None:
-            return f"No active Claude session for `{session_key}`."
+            return _NO_SESSION
 
         now = monotonic()
         age_seconds = int(now - session.created_at)
         idle_seconds = int(now - session.last_used_at)
-        claude_id = session.claude_session_id or "(not available yet)"
-        return (
-            f"Claude session `{session_key}` is active.\n"
-            f"- age: {age_seconds}s\n"
-            f"- idle: {idle_seconds}s\n"
-            f"- claude_session_id: {claude_id}"
-        )
+        status = f"Claude session is active.\n- age: {age_seconds}s\n- idle: {idle_seconds}s"
+        if not session_key.scope.is_private:
+            status += f"\n- claude_session_id: {session.claude_session_id or '(not available yet)'}"
+        return status
 
     async def _interrupt_session(
         self,
@@ -769,16 +785,20 @@ class ClaudeAgentTools(Toolkit):
         session_label: str | None = None,
     ) -> str:
         session_key = self._session_key(session_label=session_label)
+        if session_key is None:
+            return _NO_SCOPE
         session = await self._session_manager.get(session_key)
         if session is None:
-            return f"No active Claude session for `{session_key}`."
+            return _NO_SESSION
 
         try:
             await session.process.client.interrupt()
             session.last_used_at = monotonic()
         except ClaudeSDKError as exc:
+            if session_key.scope.is_private:
+                return "Failed to interrupt Claude session."
             return f"Failed to interrupt Claude session: {exc}"
-        return f"Interrupt sent to Claude session `{session_key}`."
+        return "Interrupt sent to Claude session."
 
     async def _end_session(
         self,
@@ -786,10 +806,12 @@ class ClaudeAgentTools(Toolkit):
         session_label: str | None = None,
     ) -> str:
         session_key = self._session_key(session_label=session_label)
+        if session_key is None:
+            return _NO_SCOPE
         removed = await self._session_manager.close(session_key)
         if not removed:
-            return f"No active Claude session for `{session_key}`."
-        return f"Closed Claude session `{session_key}`."
+            return _NO_SESSION
+        return "Closed Claude session."
 
 
 # The runtime's orderly shutdown closes the sessions, which counts the turns no call read, such as a stopped call's answer.

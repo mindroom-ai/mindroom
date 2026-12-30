@@ -9,6 +9,7 @@ from mindroom.tool_system.declarations import (
     SetupType,
     ToolCategory,
     ToolFileAccess,
+    ToolManagedInitArg,
     ToolStatus,
     bool_config_field,
 )
@@ -33,6 +34,11 @@ __all__ = ["claude_agent_tools"]
     setup_type=SetupType.API_KEY,
     icon="Bot",
     icon_color="text-orange-500",
+    managed_init_args=(
+        ToolManagedInitArg.RUNTIME_CONFIG,
+        ToolManagedInitArg.AGENT_NAME,
+        ToolManagedInitArg.AGENT_STATE_ROOT,
+    ),
     config_fields=[
         ConfigField(name="api_key", label="Anthropic API Key", type="password", required=False, default=None),
         ConfigField(
@@ -71,7 +77,7 @@ __all__ = ["claude_agent_tools"]
             "continue_conversation",
             "Continue Conversation",
             default=False,
-            description="Continue the same Claude conversation context across queries in a session.",
+            description="Start from the latest saved Claude conversation in the working directory (shared agents only).",
         ),
         ConfigField(
             name="allowed_tools",

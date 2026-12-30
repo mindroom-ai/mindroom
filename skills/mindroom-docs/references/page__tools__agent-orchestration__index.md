@@ -722,12 +722,16 @@ To make Claude on a Claude subscription the agent's own model, with MindRoom's t
 
 The tool exposes `claude_agent_read()` and `claude_agent_write(action=...)` (`start`, `send`, `interrupt`, and `end`).
 `claude_agent_write(action="send")` creates the session if needed, so `claude_agent_write(action="start")` is optional.
-Each agent gets one session per conversation, and a `session_label` opens additional independent sessions in the same conversation.
+Each shared agent gets one session per conversation, while a private agent gets one per requester and conversation.
+Use a `session_label` to open additional independent sessions in that conversation.
 Calls to the same session run one after another.
 When Claude Code reports on its own between calls, such as when a background task finishes, that report starts the next `claude_agent_write(action="send")` reply.
 `resume` (a Claude session ID) and `fork_session=True` apply only when a session is created; `fork_session` requires `resume`, and passing either for an existing session returns an error asking for another `session_label` or `claude_agent_write(action="end")` first.
-`claude_agent_read()` reports age, idle time, and the Claude session ID once Claude has returned a result.
-When Claude fails while processing a prompt, `claude_agent_write(action="send")` returns the error with the last lines of Claude CLI stderr, to help debug gateway or CLI problems, and closes that session, so the next call starts a new one.
+`claude_agent_read()` reports age and idle time, and for shared agents it reports the Claude session ID once Claude has returned a result.
+Private agents keep context while the session stays open, but cannot resume after it closes or MindRoom restarts.
+Private agents do not save Claude session history for later resumption and reject explicit `resume` and `fork_session` requests.
+When the CLI connection fails during `send`, the next call starts a new session.
+Failures on shared agents include recent Claude CLI stderr when available, while failures on private agents omit raw diagnostics.
 Through the OpenAI-compatible API, keep the same `X-Session-Id` across requests to reuse one Claude session; see [Session continuity](https://docs.mindroom.chat/openai-api/#session-continuity).
 
 | Option | Type | Default | Notes |
@@ -739,14 +743,14 @@ Through the OpenAI-compatible API, keep the same `X-Session-Id` across requests 
 | `cwd` | text | `null` | Working directory for Claude. |
 | `model` | text | `null` | Claude model; defaults to the agent's own model ID. |
 | `permission_mode` | text | `default` | `default`, `acceptEdits`, `plan`, or `bypassPermissions`; other values fall back to `default`. |
-| `continue_conversation` | boolean | `false` | Continue the same Claude conversation context across queries in one session. |
+| `continue_conversation` | boolean | `false` | Start from the latest saved Claude conversation in the working directory; ignored for private agents. |
 | `allowed_tools` | text | `null` | Comma-separated Claude Code tool names to allow. |
 | `disallowed_tools` | text | `null` | Comma-separated Claude Code tool names to deny. |
 | `max_turns` | number | `null` | Maximum Claude turns per query; minimum 1. |
 | `system_prompt` | text | `null` | Extra system prompt passed to Claude. |
 | `cli_path` | text | `null` | Path to the Claude CLI executable, Claude Code 2.1.124 or later. |
 | `session_ttl_minutes` | number | `60` | Idle sessions close after this many minutes; minimum 1. |
-| `max_sessions` | number | `200` | Maximum live sessions per agent; at the limit, the least recently used idle session closes. Minimum 1. |
+| `max_sessions` | number | `200` | Live-session limit per shared agent or per requester of a private agent; opening a session at the limit closes the least recently used idle session when one is available. Minimum 1. |
 
 Credentials set in the dashboard and in `mindroom_data/credentials/claude_agent_credentials.json` fill the same fields.
 

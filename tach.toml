@@ -10836,6 +10836,7 @@ depends_on = [
 path = "mindroom.tool_system.context_scope"
 depends_on = []
 visibility = [
+    "mindroom.tool_system.metadata",
     "mindroom.api.run_service",
     "mindroom.turns.interactive_answers",
     "mindroom.memory.functions",
@@ -10975,6 +10976,8 @@ visibility = [
 [[modules]]
 path = "mindroom.tool_system.metadata"
 depends_on = [
+    "mindroom.runtime_resolution",
+    "mindroom.tool_system.context_scope",
     "mindroom.tool_system.runtime_context",
     "mindroom.ai_policy",
     "mindroom.constants",
@@ -21024,11 +21027,11 @@ depends_on = [
 [[modules]]
 path = "mindroom.custom_tools.claude_agent"
 depends_on = [
+    "mindroom.config.main",
     "mindroom.helper_usage",
     "mindroom.llm",
     "mindroom.providers.names",
     "mindroom.tool_system.authoring",
-    "mindroom.tool_system.invocation",
     "mindroom.tool_system.native_helpers",
     "mindroom.background_tasks",
     "mindroom.claude_sdk_process",
