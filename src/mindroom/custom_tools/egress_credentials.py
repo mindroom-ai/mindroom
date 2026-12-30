@@ -21,17 +21,16 @@ import copy
 import functools
 import json
 import stat
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from pydantic import ValidationError
 
 from mindroom.approval.tool_approval import resolve_tool_approval_approver
-from mindroom.config.commit import guard_current_config_source
 from mindroom.config.egress_broker import EGRESS_SERVICE_NAME_PATTERN, EgressService
-from mindroom.config.main import ConfigFileChangedError, validation_issue_message
-from mindroom.config.personal_agents import live_generated_agent_owners
+from mindroom.config.main import validation_issue_message
+from mindroom.config.personal_agents import live_generated_agent_owners, personal_agent_roster_lock_path
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.egress_broker.agent_scope import egress_agent_scope
 from mindroom.egress_broker.env import personal_page_served
@@ -52,6 +51,7 @@ from mindroom.egress_broker.user_services import (
     services_for_agent,
     user_service_hosts_error,
 )
+from mindroom.file_locks import advisory_file_lock
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_data
 from mindroom.runtime_resolution import resolve_agent_execution
@@ -350,21 +350,29 @@ def _current_edit_scope(
     *,
     rule_edit: bool,
 ) -> Iterator[tuple[Config, str, ResolvedWorkerTarget]]:
-    with consistent_read():
-        # A config provider can take the API publication lock. Never call it inside the config file fence.
-        config = context.current_config
-        paths = context.runtime_paths
-        approver = resolve_tool_approval_approver(config, paths, context.requester_id)
-        if approver is None:
-            raise ValueError(_NO_PERSON_NOTE)
-        target = _edit_target(context, config, approver, bound, rule_edit=rule_edit)
-        with guard_current_config_source(paths, config):
-            agent = bound.routing_agent_name
-            assert agent is not None
-            owners = config.generated_agent_owners(agent)
-            # A created agent can be deleted from the roster without changing the YAML source.
+    orchestrator = context.orchestrator
+    if orchestrator is None:
+        msg = "The published configuration is unavailable in this context."
+        raise ValueError(msg)
+    paths = context.runtime_paths
+    agent = bound.routing_agent_name
+    assert agent is not None
+    # Match the broker's store -> API order and the editor's API -> roster order.
+    with consistent_read(), orchestrator.hold_published_config(paths) as config:
+        owners = config.generated_agent_owners(agent)
+        roster = (
+            advisory_file_lock(personal_agent_roster_lock_path(paths), exclusive=False)
+            if owners is not None
+            else nullcontext()
+        )
+        with roster:
             if owners is not None and tuple(live_generated_agent_owners(paths).get(agent, ())) != owners:
-                raise ConfigFileChangedError
+                msg = "The generated agent's ownership changed."
+                raise ValueError(msg)
+            approver = resolve_tool_approval_approver(config, paths, context.requester_id)
+            if approver is None:
+                raise ValueError(_NO_PERSON_NOTE)
+            target = _edit_target(context, config, approver, bound, rule_edit=rule_edit)
             yield config, approver, target
 
 

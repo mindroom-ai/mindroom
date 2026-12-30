@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Mapping
+    from contextlib import AbstractContextManager
 
     import nio
 
@@ -65,6 +66,10 @@ class OrchestratorRuntime(SupportsRunningState, Protocol):
     def effective_policy_config(self) -> Config: ...  # noqa: D102
 
     def applied_config(self) -> Config: ...  # noqa: D102
+
+    def hold_published_config(self, runtime_paths: RuntimePaths) -> AbstractContextManager[Config]:
+        """Hold the embedded API's published config for a synchronous Agent Keys operation."""
+        ...
 
     @property
     def runtime_paths(self) -> RuntimePaths: ...  # noqa: D102

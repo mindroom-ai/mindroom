@@ -11434,7 +11434,7 @@ depends_on = []
 [[modules]]
 path = "mindroom.custom_tools.egress_credentials"
 depends_on = [
-    "mindroom.config.commit",
+    "mindroom.file_locks",
     "mindroom.config.personal_agents",
     "mindroom.egress_broker.rule_edits",
     "mindroom.egress_broker.rule_summaries",

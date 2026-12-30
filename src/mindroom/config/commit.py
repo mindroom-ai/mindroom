@@ -1,8 +1,7 @@
-"""The commit and read-fence protocol for the authored config file."""
+"""The one write protocol for the authored config file."""
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import product
 from typing import TYPE_CHECKING, Any
@@ -23,20 +22,14 @@ from mindroom.config.personal_agents import (
     personal_agent_roster_lock_path,
     read_personal_agent_roster_file,
 )
-from mindroom.config.yaml_includes import (
-    load_yaml_config_source_with_digests,
-    partial_source_uses_includes,
-    source_files_fingerprint,
-)
+from mindroom.config.yaml_includes import load_yaml_config_source_with_digests, partial_source_uses_includes
 from mindroom.file_locks import advisory_file_lock
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
-
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
-__all__ = ["ConfigCommit", "ConfigComposedFromIncludesError", "guard_current_config_source", "write_config_commit"]
+__all__ = ["ConfigCommit", "ConfigComposedFromIncludesError", "write_config_commit"]
 
 
 class ConfigComposedFromIncludesError(ConfigRuntimeValidationError):
@@ -106,36 +99,6 @@ def write_config_commit(
         if loaded is not None and _current_file_fingerprint(runtime_paths) != loaded.source_fingerprint:
             raise ConfigFileChangedError
         yaml_io.write_text_atomic(runtime_paths.config_path, commit.source, copy_when_rename_fails=True)
-
-
-@contextmanager
-def guard_current_config_source(runtime_paths: RuntimePaths, loaded: Config) -> Iterator[None]:
-    """Fence cooperating commits while acting on the loaded config; refuse stale or unreadable source.
-
-    Capture the config before entering: API commits take their publication locks before this file lock.
-    This checks only source identity, without loading a new runtime config.
-    """
-    with advisory_file_lock(personal_agent_roster_lock_path(runtime_paths), exclusive=False):
-        try:
-            if loaded.source_fingerprint is None:
-                # Only a config constructed without a backing file can lack source metadata.
-                try:
-                    runtime_paths.config_path.lstat()
-                except FileNotFoundError:
-                    current = None
-                else:
-                    raise ConfigFileChangedError
-            elif loaded.uses_includes:
-                # Re-enumerate include directories: the loaded file list cannot detect additions.
-                _, digests, _ = load_yaml_config_source_with_digests(runtime_paths.config_path)
-                current = source_files_fingerprint(runtime_paths.config_path, digests)
-            else:
-                current = _current_file_fingerprint(runtime_paths)
-        except (OSError, ValueError, yaml.YAMLError):
-            raise ConfigFileChangedError from None
-        if current != loaded.source_fingerprint:
-            raise ConfigFileChangedError
-        yield
 
 
 def _current_file_fingerprint(runtime_paths: RuntimePaths) -> str | None:

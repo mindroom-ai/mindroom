@@ -224,8 +224,8 @@ Besides the Agent Keys pages, the requester can set a key through an agent's sec
 A human requester who can manage a personal or named shared Agent Keys store may approve a single rule edit on a user-authored API-key service; unscoped stores are not editable in chat.
 The room can read the exact changed destinations and authentication mechanisms on the card, but not key values, basic usernames, custom templates, or unrelated rules.
 Only the requester's explicit approval counts, and the edit is refused if their authority, the service, or the key file's identity changes while they decide.
-Named rule discovery and both approval checks refuse stale on-disk policy, even before the bot reloads a dashboard commit.
-A dashboard config commit or an API-key rotation or deletion in the primary cannot take effect between the final check and service write.
+Named rule discovery and both approval checks use the same published policy as the editor and broker, even when the bot has not applied it, and are unavailable when no valid policy is published.
+A config publication or a key rotation or deletion in the primary cannot take effect between the final check and service write.
 The card refuses overlapping rules in the store's effective broker configuration rather than concealing a change in which rule can send a credential.
 Label and restriction edits remain personal-only, and no edit reads or replaces a key.
 The credential managers of one key scope, and of all unscoped agents, can change each other's keys and services (see [Egress Broker Design Decisions](egress-broker-design.md#secrets-and-identity)).

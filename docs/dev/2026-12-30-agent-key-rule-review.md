@@ -20,10 +20,14 @@ Chat should show the complete literal edit before the decision controls instead 
 No new card protocol or approval endpoint is needed.
 
 Recheck the human, management authority, store, authored definition, resolved rules, reviewed candidate and current editor policy at apply time.
-Keep the service write under the existing consistency boundary and never read or rewrite the key value.
+Use the editor and broker’s published policy so a comment-only reload or a change not yet applied to the bot cannot make the bot’s config the authority.
+Direct YAML edits change that authority at publication, not when file bytes change.
+Serialize the service write with config publication, generated-agent roster edits where applicable, and key writes without holding locks while waiting for approval.
+Never read or rewrite the key value.
 Reject a changed key file using non-secret file identity where available, without treating the file as an input to the rule edit.
 No approval survives a changed proposal or grants future edits.
-The broker still enforces operator restrictions, as described in [Security posture](../architecture/security-posture.md).
+Describe the rule as a permission, not a promise of routing: operator restrictions may still deny matching requests, and a rule can change which paths other user-service restrictions permit in the same store.
+Leave routing decisions to the broker, as described in [Security posture](../architecture/security-posture.md).
 
 ## Verification
 

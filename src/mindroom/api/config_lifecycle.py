@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 import weakref
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from enum import Enum, auto
 from typing import TYPE_CHECKING
@@ -30,7 +30,7 @@ from mindroom.startup_pinned_settings import has_pending_restart
 from mindroom.tool_system.plugins import config_plugins
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Iterator, Mapping
 
     from fastapi.requests import HTTPConnection
 
@@ -53,6 +53,7 @@ __all__ = [
     "config_pending_restart",
     "config_uses_includes",
     "embedded_room_api_app",
+    "hold_committed_runtime_config",
     "last_good_runtime_config",
     "load_config_into_app",
     "publish_runtime_paths",
@@ -432,6 +433,28 @@ def _loaded_runtime_config(snapshot: ApiSnapshot) -> tuple[Config, constants.Run
     if error is not None or snapshot.runtime_config is None:
         raise HTTPException(status_code=500, detail="Failed to load configuration")
     return snapshot.runtime_config, snapshot.runtime_paths
+
+
+@contextmanager
+def hold_committed_runtime_config(api_app: FastAPI, runtime_paths: constants.RuntimePaths) -> Iterator[Config]:
+    """Hold this runtime's published policy through a synchronous operation, failing closed without it.
+
+    Do not reenter the nonreentrant config lock via another reader or publisher in the body.
+    """
+    unavailable = "The published configuration is unavailable."
+    try:
+        state = require_api_state(api_app)
+    except TypeError:
+        raise ValueError(unavailable) from None
+    with state.config_lock:
+        snapshot = state.snapshot
+        if (
+            snapshot.runtime_paths != runtime_paths
+            or snapshot.load_error is not None
+            or snapshot.runtime_config is None
+        ):
+            raise ValueError(unavailable)
+        yield snapshot.runtime_config
 
 
 def read_app_committed_runtime_config(

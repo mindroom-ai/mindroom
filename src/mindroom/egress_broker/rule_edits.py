@@ -146,22 +146,21 @@ def review_rule_edit(
     if before is None:
         assert after is not None
         detail = f"{action.title()} rule {position + 1}: {_rule_details(after)}"
-        key_effect = "can be sent by the new rule"
+        key_effect = "This rule permits sending it on matching requests only if administrator policy allows."
     elif after is None:
         detail = f"{action.title()} rule {position + 1}: {_rule_details(before)}"
-        key_effect = "will no longer be sent by this rule; other rules still apply"
+        key_effect = "This rule will no longer permit sending it; other rules still apply."
     else:
         detail = f"{action.title()} rule {position + 1}: {_rule_details(before)} → {_rule_details(after)}"
-        key_effect = "will follow the updated rule instead"
+        key_effect = "The updated rule permits sending it on matching requests only if administrator policy allows."
     effects = [
-        f"The saved key is unchanged and {key_effect}." if key_present else "No key is saved; this edit adds none.",
+        f"The saved key is unchanged. {key_effect}" if key_present else "No key is saved; this edit adds none.",
+        "Changing rules can also change which paths this store allows on matching hosts and ports.",
     ]
     if any(rule is not None and rule.host.startswith("*.") for rule in (before, after)):
         effects.append("A wildcard matches any single subdomain label.")
     if any(rule is not None and rule.auth is not None and rule.auth.type == "query" for rule in (before, after)):
         effects.append("URL query authentication can expose the key in URLs and logs.")
-    if old.restrict_to_rules:
-        effects.append("This edit can also change which requests are blocked by the store's path restriction.")
     if old.preset is not None and "rules" not in old.model_fields_set:
         effects.append(f"This replaces the inherited {old.preset} rules; future preset rule changes will not apply.")
     return candidate, detail, " ".join(effects)

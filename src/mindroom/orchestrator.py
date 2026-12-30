@@ -148,7 +148,12 @@ from .orchestration.agent_state_migration import agent_state_prerequisites_error
 from .orchestration.api_only import apply_api_only_config, require_offline_storage
 from .orchestration.call_transcripts_runtime import CallTranscriptsRuntimeCoordinator
 from .orchestration.computer_runtime import ComputerRuntimeCoordinator
-from .orchestration.config_lifecycle import ConfigReloadLifecycle, load_published_config, load_startup_config
+from .orchestration.config_lifecycle import (
+    ConfigReloadLifecycle,
+    hold_published_config,
+    load_published_config,
+    load_startup_config,
+)
 from .orchestration.config_updates import (
     catalog_change_restarts,
     catalog_refresh_restarts,
@@ -198,7 +203,7 @@ from .thread_export.workspace_sync import WorkspaceThreadExportDeps, WorkspaceTh
 if TYPE_CHECKING:
     import socket
     from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
-    from contextlib import AbstractAsyncContextManager
+    from contextlib import AbstractAsyncContextManager, AbstractContextManager
     from pathlib import Path
     from types import FrameType
 
@@ -1211,6 +1216,13 @@ class _MultiAgentOrchestrator:
     def effective_policy_config(self) -> Config:
         """Return the incoming config during reload teardown, otherwise the published config."""
         return self._incoming_reload_config or self.config
+
+    def hold_published_config(self, runtime_paths: RuntimePaths) -> AbstractContextManager[Config]:
+        """Hold the editor and broker's published config for a synchronous Agent Keys operation."""
+        if runtime_paths != self.runtime_paths:
+            msg = "The published configuration is unavailable for this runtime."
+            raise ValueError(msg)
+        return hold_published_config(runtime_paths, api_enabled=self.api_enabled)
 
     def _publish_config(self, plan: ConfigUpdatePlan, staged: _StagedPlugins | None) -> None:
         """Make the new config, its plugins, and its hook registry live in one step, with what running bots derive."""
