@@ -2798,6 +2798,8 @@ async def _run_runtime(  # noqa: C901, PLR0915
             async def before_conversion() -> None:
                 nonlocal startup_config
                 startup_config = await load_startup_config(runtime_paths, api_enabled=api)
+                # Legacy store preparation can already use this embedder.
+                publish_embedder_health_config(startup_config, new_lifetime=True)
                 try:
                     pin_database_settings(startup_config, runtime_paths)
                 except ValueError as exc:
@@ -2839,8 +2841,6 @@ async def _run_runtime(  # noqa: C901, PLR0915
             )
         # Before the config watcher starts, so it covers every included file while startup waits.
         orchestrator.config_reload.record_load_sources(startup_config.source_files, loaded=True)
-        # Bind the startup embedder before auxiliary tasks or API requests can use it.
-        publish_embedder_health_config(startup_config)
         config_reload = orchestrator.config_reload
         # Bound before the API and the bots start, and kept until the worker manager has shut down; a reload that
         # is still applying, or failed partway, never reaches a worker launch. Until startup records its config as

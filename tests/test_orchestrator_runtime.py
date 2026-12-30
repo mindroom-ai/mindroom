@@ -61,7 +61,11 @@ from mindroom.constants import (
     RuntimePaths,
     resolve_runtime_paths,
 )
-from mindroom.embeddings.health_state import capture_embedder_health_recorder, get_embedder_failure
+from mindroom.embeddings.health_state import (
+    capture_embedder_health_recorder,
+    get_embedder_failure,
+    publish_embedder_health_config,
+)
 from mindroom.event_journal.opening import _record_opened_event_journal
 from mindroom.file_locks import file_lock_is_held, release_file_lock, try_exclusive_file_lock
 from mindroom.heap_probe import start_heap_tasks
@@ -85,6 +89,7 @@ from mindroom.orchestration.runtime import (
     run_with_retry,
     wait_for_matrix_homeserver,
 )
+from mindroom.orchestration.storage_preparation import prepare_configured_storage
 from mindroom.orchestrator import (
     _EmbeddedApiServerContext,
     _finish_runtime_shutdown,
@@ -609,13 +614,19 @@ def test_orchestrator_ignores_poison_from_a_stale_bot_or_after_stopping(tmp_path
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("restarting", [False, True], ids=["fresh", "same-config-restart"])
 async def test_mindroom_run_publishes_its_first_config_load_before_the_api_serves_and_the_homeserver_answers(
     tmp_path: Path,
+    restarting: bool,
 ) -> None:
     """The dashboard has the config while the homeserver is unreachable, and no request precedes that load."""
     config_path = tmp_path / "config.yaml"
     config_path.write_text("router:\n  model: default\n", encoding="utf-8")
     runtime_paths = resolve_runtime_paths(config_path=config_path, storage_path=tmp_path / "data", process_env={})
+    if restarting:
+        publish_embedder_health_config(Config(router=RouterConfig(model="default")))
+    previous_writer = capture_embedder_health_recorder()
+    failure = "embedder endpoint unreachable"
     homeserver_waiting = asyncio.Event()
     started_with: list[Config] = []
     served_with: list[Config | None] = []
@@ -632,6 +643,11 @@ async def test_mindroom_run_publishes_its_first_config_load_before_the_api_serve
         watched_at_start.append(orchestrator.config_reload.watched_source_files)
         await real_start(orchestrator)
 
+    async def preparing_storage(paths: RuntimePaths, config: Config, **kwargs: Any) -> tuple[str, ...]:  # noqa: ANN401
+        # Legacy Mem0 storage conversion can report an embedding failure before the API serves.
+        assert capture_embedder_health_recorder(config).record(failure)
+        return await prepare_configured_storage(paths, config, **kwargs)
+
     async def serving_api(*args: object, **_kwargs: object) -> None:
         # The first thing a real server does is serve, so the snapshot it sees now is what requests see.
         assert get_execution_authorizer(runtime_paths) is not None
@@ -639,8 +655,7 @@ async def test_mindroom_run_publishes_its_first_config_load_before_the_api_serve
         config = api_config_lifecycle.require_api_state(api_main.app).snapshot.runtime_config
         assert config is not None
         served_with.append(config)
-        failure = "embedder endpoint unreachable"
-        assert capture_embedder_health_recorder(config).record(failure)
+        assert not previous_writer.record(None)
         stale = config.model_copy(deep=True)
         stale.memory.embedder.config.model = "not-the-startup-model"
         assert not capture_embedder_health_recorder(stale).record(None)
@@ -657,6 +672,7 @@ async def test_mindroom_run_publishes_its_first_config_load_before_the_api_serve
 
     with (
         patch("mindroom.orchestrator.setup_logging"),
+        patch("mindroom.orchestrator.prepare_configured_storage", preparing_storage),
         patch("mindroom.orchestration.storage_preparation.retire_state_root_worker_mounts"),
         patch("mindroom.orchestrator.wait_for_matrix_homeserver", side_effect=unreachable_homeserver),
         patch.object(_MultiAgentOrchestrator, "start", recording_start),

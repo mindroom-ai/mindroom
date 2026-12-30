@@ -349,11 +349,10 @@ def _build_published_index_reader(
     *,
     config: Config,
     runtime_paths: RuntimePaths,
-    health_recorder: EmbedderHealthRecorder | None = None,
+    health_recorder: EmbedderHealthRecorder,
 ) -> PublishedIndexReader:
     from mindroom.knowledge.index_reader import PublishedIndexReader  # noqa: PLC0415
 
-    health_recorder = health_recorder or capture_embedder_health_recorder(config)
     # Searching needs numpy, which installs on first use.
     ensure_optional_deps(["numpy"], "numpy", runtime_paths)
     return PublishedIndexReader(

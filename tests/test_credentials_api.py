@@ -135,17 +135,19 @@ class TestCredentialsAPI:
         # Verify the key was saved
         assert mock_credentials_manager.get_api_key("openai") == "sk-test123"
 
-    def test_set_embedder_api_key_invalidates_inflight_health_writers(self, test_client: TestClient) -> None:
-        """A dashboard key rotation starts a new health generation."""
+    def test_embedder_api_key_rotation_invalidates_old_writers_and_probes(self, test_client: TestClient) -> None:
+        """A dashboard key rotation starts a new health generation and verifies the replacement."""
         old_recorder = capture_embedder_health_recorder()
         old_recorder.record("embedder authentication failed (HTTP 401)")
 
-        publish_api_config(test_client.app, _embedder_config())
+        config = _embedder_config()
+        publish_api_config(test_client.app, config)
         with (
+            patch("mindroom.embeddings.embedder_health.check_embedder_health") as check_health,
             patch(
                 "mindroom.embeddings.embedder_health.create_background_task",
                 side_effect=lambda coroutine, **_kwargs: coroutine.close(),
-            ),
+            ) as create_task,
         ):
             response = test_client.post(
                 "/api/credentials/embedder/api-key",
@@ -155,6 +157,10 @@ class TestCredentialsAPI:
         assert response.status_code == 200
         assert get_embedder_failure() is None
         assert not old_recorder.record("embedder authentication failed (HTTP 401)")
+        check_health.assert_called_once()
+        assert check_health.call_args.args[0] is config
+        assert check_health.call_args.kwargs["reason"] == "credential_change"
+        create_task.assert_called_once()
 
     @pytest.mark.parametrize(
         ("reloaded", "shared_binding"),
@@ -281,28 +287,6 @@ class TestCredentialsAPI:
         assert bound_response.status_code == 200
         assert get_embedder_failure() is None
         assert not recorder.record("embedder authentication failed (HTTP 401)")
-
-    def test_effective_embedder_key_change_schedules_immediate_probe(self, test_client: TestClient) -> None:
-        """Health is revalidated immediately after a real key rotation."""
-        config = Config(memory={"backend": "mem0"}, router=RouterConfig(model="default"))
-
-        publish_api_config(test_client.app, config)
-        with (
-            patch("mindroom.embeddings.embedder_health.check_embedder_health", return_value=object()) as check_health,
-            patch(
-                "mindroom.embeddings.embedder_health.create_background_task",
-                side_effect=lambda coroutine, **_kwargs: coroutine.close(),
-            ) as create_task,
-        ):
-            response = test_client.post(
-                "/api/credentials/embedder/api-key",
-                json={"service": "embedder", "api_key": "rotated-key", "key_name": "api_key"},
-            )
-
-        assert response.status_code == 200
-        check_health.assert_called_once()
-        assert check_health.call_args.kwargs["reason"] == "credential_change"
-        create_task.assert_called_once()
 
     def test_rejects_raw_worker_key_query_param(
         self,

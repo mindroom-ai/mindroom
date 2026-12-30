@@ -51,7 +51,7 @@ def publication(
     _publish(space, key, "original")
     monkeypatch.setattr(registry, "create_configured_embedder", lambda *_args, **_kwargs: _FakeEmbedder())
     monkeypatch.setattr(registry, "_published_indexes", {})
-    reader = registry._build_published_index_reader(key, config=config, runtime_paths=paths)
+    reader = registry._cached_reader(key, config=config, runtime_paths=paths)
     return space, key, reader
 
 

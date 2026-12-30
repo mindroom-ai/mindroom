@@ -33,11 +33,17 @@ class EmbedderHealthRecorder:
 
     def record(self, error: str | None) -> bool:
         """Record an outcome only while this recorder is current."""
-        return _record_embedder_health_for_generation(self.generation, error)
+        global _current_failure
+        with _failure_lock:
+            if self.generation != _health_generation:
+                return False
+            _current_failure = error
+            return True
 
     def is_current(self) -> bool:
         """Return whether this recorder still belongs to the active config."""
-        return self.generation == _health_generation_snapshot()
+        with _failure_lock:
+            return self.generation == _health_generation
 
 
 INERT_EMBEDDER_HEALTH_RECORDER = EmbedderHealthRecorder(-1)
@@ -49,11 +55,6 @@ def get_embedder_failure() -> str | None:
         return _current_failure
 
 
-def _health_generation_snapshot() -> int:
-    with _failure_lock:
-        return _health_generation
-
-
 def _health_config(config: Config) -> _HealthConfig:
     return (
         config.memory.embedder,
@@ -62,23 +63,18 @@ def _health_config(config: Config) -> _HealthConfig:
     )
 
 
+def _matches_active_config(identity: _HealthConfig | None) -> bool:
+    """Compare against the bound identity while holding the owner lock."""
+    return identity is None or _active_config is None or identity == _active_config
+
+
 def capture_embedder_health_recorder(config: Config | None = None) -> EmbedderHealthRecorder:
     """Capture a writer for this config, before resolving credentials or deferring work."""
     identity = _health_config(config) if config is not None else None
     with _failure_lock:
-        if identity is not None and _active_config is not None and identity != _active_config:
+        if not _matches_active_config(identity):
             return INERT_EMBEDDER_HEALTH_RECORDER
         return EmbedderHealthRecorder(_health_generation)
-
-
-def _record_embedder_health_for_generation(generation: int, error: str | None) -> bool:
-    """Record a probe outcome unless the config generation moved on."""
-    global _current_failure
-    with _failure_lock:
-        if _health_generation != generation:
-            return False
-        _current_failure = error
-        return True
 
 
 def _reset_generation() -> EmbedderHealthRecorder:
@@ -93,7 +89,7 @@ def reset_embedder_health_generation(config: Config | None = None) -> EmbedderHe
     """Clear health after rotating the active config's credentials."""
     identity = _health_config(config) if config is not None else None
     with _failure_lock:
-        if identity is not None and _active_config is not None and identity != _active_config:
+        if not _matches_active_config(identity):
             return INERT_EMBEDDER_HEALTH_RECORDER
         return _reset_generation()
 
@@ -102,17 +98,18 @@ def publish_embedder_health_config(
     config: Config,
     *,
     previous: Config | None = None,
+    new_lifetime: bool = False,
 ) -> EmbedderHealthRecorder | None:
-    """Bind health at publication and return a fresh writer only when the identity changes."""
+    """Bind published config and advance health when it changes or a runtime starts."""
     global _active_config
     embedder, in_use, tags = _health_config(config)
     identity = embedder.model_copy(deep=True), in_use, tags
     with _failure_lock:
         prior = _active_config
-        if prior is None and previous is not None:
+        if prior is None and not new_lifetime and previous is not None:
             prior = _health_config(previous)
         _active_config = identity
-        return _reset_generation() if prior != identity else None
+        return _reset_generation() if new_lifetime or prior != identity else None
 
 
 def embedder_in_use(config: Config) -> bool:

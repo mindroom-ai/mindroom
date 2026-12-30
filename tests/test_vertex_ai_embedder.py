@@ -35,7 +35,6 @@ from mindroom.embeddings.vertex_ai_embedder import VertexAIEmbedder
 from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
@@ -43,13 +42,6 @@ if TYPE_CHECKING:
 _MODEL_PATH = "/v1beta1/projects/test-project/locations/global/publishers/google/models/gemini-embedding-2:embedContent"
 
 _Reply = list[float] | httpx.Response
-
-
-@pytest.fixture(autouse=True)
-def _reset_embedder_health() -> Iterator[None]:
-    capture_embedder_health_recorder().record(None)
-    yield
-    capture_embedder_health_recorder().record(None)
 
 
 @pytest.fixture(autouse=True)
