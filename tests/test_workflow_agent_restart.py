@@ -1116,12 +1116,12 @@ async def test_agent_of_a_run_that_was_cancelled_while_jobs_were_off_is_not_cont
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["cancel", "rejoin"])
-async def test_departed_workflow_jobs_room_cannot_restart_a_cached_owner(  # noqa: PLR0915 - one workflow restart.
+async def test_restart_roster_miss_cannot_replay_workflow_from_cache(  # noqa: PLR0915 - one workflow restart.
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     action: str,
 ) -> None:
-    """Maintenance cannot replay the held owner; explicit Stop or a genuinely ready room moves it on."""
+    """A restart roster miss holds the owner until explicit Stop or a genuinely ready room."""
     monkeypatch.setattr(manager_module, "background_script_supervision_supported", lambda: True)
     with workflow_stack(tmp_path, extra_tools=("workflow",), require_approval=()) as stack:
         stack.continues = job_coordinator_module._continues
