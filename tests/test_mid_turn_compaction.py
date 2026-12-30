@@ -2541,9 +2541,8 @@ async def test_mid_turn_checkpoint_must_fit_after_summary_route_changes(
     config, paths, storage = chunked_scope
     session = storage.load_session("session-1")
     assert session is not None
-    first_run = session.runs[0]
-    first_run.messages[0].content = "FIRST-HISTORY " + "note " * 625
-    assert storage.save_interrupted_record(session, first_run) == "written"
+    session.runs[0].messages[0].content = "FIRST-HISTORY " + "note " * 625
+    assert storage.save_interrupted_record(session, session.runs[0]) == "written"
 
     config.models["summary"].fallbacks = ["backup"]
     config.models["backup"] = ModelConfig(provider="openai", id="summary-backup")
@@ -2566,7 +2565,10 @@ async def test_mid_turn_checkpoint_must_fit_after_summary_route_changes(
         "mindroom.providers.registry.build_single_model_provider",
         lambda _config, _paths, name, **_kwargs: available[name],
     )
-    monkeypatch.setattr("mindroom.providers.registry.fallback_eligibility", lambda *_args, **_kwargs: available.__contains__)
+    monkeypatch.setattr(
+        "mindroom.providers.registry.fallback_eligibility",
+        lambda *_args, **_kwargs: available.__contains__,
+    )
 
     # The unsafe drafts shrink replay but overflow the smaller route after escaping or family scaling.
     recap = {"escaped": "&" * 600, "dense": "a1" * 725, "ordinary": "Measured notes."}[kind]
@@ -2581,9 +2583,11 @@ async def test_mid_turn_checkpoint_must_fit_after_summary_route_changes(
     await _run(_scoped_agent(ToolLoopModel(tool_rounds=5), config, paths, storage), "Do the task")
 
     first, second = summary_calls.inputs
-    assert "FIRST-HISTORY" in first and "SECOND-HISTORY" not in first
+    assert "FIRST-HISTORY" in first
+    assert "SECOND-HISTORY" not in first
     assert "Run truncated to fit compaction budget." not in first
-    assert escape(recap) in second and "SECOND-HISTORY" in second
+    assert escape(recap) in second
+    assert "SECOND-HISTORY" in second
 
     reopened = create_session_storage("test_agent", config, paths, execution_identity=None)
     checkpoint_rows = summary_rows_of(reopened, TEST_AGENT_SCOPE.key)
@@ -2597,7 +2601,8 @@ async def test_mid_turn_checkpoint_must_fit_after_summary_route_changes(
     assert "SECOND-HISTORY" in "\n".join(summary_calls.inputs)
     if kind == "ordinary":
         assert [row.summary for row in checkpoint_rows] == [recap]
-        assert recap in summary_calls.inputs[0] and "FIRST-HISTORY" not in summary_calls.inputs[0]
+        assert recap in summary_calls.inputs[0]
+        assert "FIRST-HISTORY" not in summary_calls.inputs[0]
     else:
         assert checkpoint_rows == []
         assert "FIRST-HISTORY" in summary_calls.inputs[0]
