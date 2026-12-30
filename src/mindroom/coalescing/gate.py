@@ -12,7 +12,12 @@ from itertools import islice
 from typing import TYPE_CHECKING, Any
 
 from mindroom.cancellation import request_task_cancel
-from mindroom.constants import MID_TURN_MODE_KEY, SUBMISSION_CONTENT_KEY, VOICE_RAW_AUDIO_FALLBACK_KEY
+from mindroom.constants import (
+    MID_TURN_MODE_KEY,
+    SUBMISSION_CONTENT_KEY,
+    VOICE_RAW_AUDIO_FALLBACK_KEY,
+    VOICE_TRANSCRIPT_KEY,
+)
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
 from mindroom.dispatch_source import VOICE_SOURCE_KIND, source_kind_bypasses_coalescing
 from mindroom.logging_config import get_logger
@@ -336,7 +341,8 @@ class CoalescingGate:
                 ):
                     continue
                 content = dict(new_content)
-                # An edit changes neither the original send choices nor whether audio was transcribed.
+                # The event stays trusted for runtime metadata, but the replacement body is authored by its sender.
+                content.pop(VOICE_TRANSCRIPT_KEY, None)
                 original_content = event.source.get("content", {})
                 composer_keys = ("m.relates_to", MID_TURN_MODE_KEY, SUBMISSION_CONTENT_KEY, THREAD_MODEL_CONTENT_KEY)
                 for kept_key in (*composer_keys, VOICE_RAW_AUDIO_FALLBACK_KEY):

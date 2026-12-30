@@ -221,20 +221,21 @@ class ResponsePayloadPreparer:
                 disposition=disposition,
             )
         dispatch = preparation.dispatch
+        edited_envelope = replace(dispatch.envelope, body=source.body, voice_transcript=False)
         return (
             replace(
                 request,
                 prompt=source.body,
                 mention_names=facts.mention_names,
                 disposition=disposition,
-                response_envelope=replace(request.response_envelope, body=source.body),
+                response_envelope=replace(request.response_envelope, body=source.body, voice_transcript=False),
                 current_prompt_is_structured=False,
                 matrix_run_metadata=metadata,
             ),
             replace(
                 preparation,
                 prompt=source.body,
-                dispatch=replace(dispatch, envelope=replace(dispatch.envelope, body=source.body)),
+                dispatch=replace(dispatch, envelope=edited_envelope),
             ),
         )
 

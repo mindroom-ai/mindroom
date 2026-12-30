@@ -224,6 +224,8 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](hooks.md) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
+Plugin API 1.77 adds [`MessageEnvelope.voice_transcript`](hooks.md#message-enrichment-messageenrich).
+
 Plugin API 1.76 adds [`embed_texts`](plugins.md#embedding-with-a-configured-model).
 
 Plugin API 1.75 adds [model stages](#model-stages), including the `model_module` manifest field and the types and helpers for rewriting requests and streaming events.

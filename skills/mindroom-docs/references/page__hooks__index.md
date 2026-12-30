@@ -524,6 +524,10 @@ Custom events default to 1000 ms.
 ## Message enrichment (`message:enrich`)
 
 `message:enrich` adds context to the user's message for the current turn.
+Since plugin API 1.77, `ctx.envelope.voice_transcript` is `True` when the selected turn includes at least one trusted voice transcript, even when it also includes typed text or untranscribed audio.
+It defaults to `False`; a voice placeholder, a caption without a transcript, or replacement text alone does not count.
+Use this field, not `body` prefixes or the envelope's `source_kind`, to identify a trusted transcript.
+
 Add items with `ctx.add_metadata()`:
 
 ```python
@@ -842,6 +846,7 @@ MessageEnvelope(
     origin: TurnOrigin,
     hook_source: str | None,                 # "<plugin>:<event>" for hook-sent messages, "<plugin>:http" for a plugin route's, "automation/<name>" for automation prompts and notices
     dispatch_policy_source_kind: str | None,
+    voice_transcript: bool = False,
 )
 # Derived properties: room_id (from target), requester_id, sender_id, source_kind (from origin).
 # target.source_thread_id is the raw inbound thread ID, target.resolved_thread_id the delivery thread,

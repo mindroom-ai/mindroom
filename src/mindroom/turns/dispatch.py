@@ -1274,7 +1274,7 @@ class TurnDispatcher:
             facts=facts,
             target=target,
             mentioned_agents=mentioned_agents,
-            attachment_ids=turn.payload.attachment_ids,
+            payload_metadata=turn.payload,
             active_follow_up=turn.active_follow_up,
         )
         if await self._message_received_hook_settles_turn(
@@ -1405,7 +1405,7 @@ class TurnDispatcher:
             facts=facts,
             target=target,
             mentioned_agents=context.mentioned_agents,
-            attachment_ids=turn.payload.attachment_ids,
+            payload_metadata=turn.payload,
             active_follow_up=turn.active_follow_up,
         )
         emit_elapsed_timing(
@@ -1538,7 +1538,11 @@ class TurnDispatcher:
                 source_id = handled_turn.prompt_source_event_id(route_ids[0])
                 prompt = (handled_turn.source_event_prompts or {}).get(source_id, "")
                 if selected := (handled_turn.source_event_revisions or {}).get(source_id):
-                    routed_revision = list(selected)
+                    selected_revision = list(selected)
+                    if dispatch.envelope.voice_transcript and selected_revision != routed_revision:
+                        # The ledger selected replacement text, not the revision the steward transcribed.
+                        dispatch = replace(dispatch, envelope=replace(dispatch.envelope, voice_transcript=False))
+                    routed_revision = selected_revision
                 commit_routed_edit = partial(self._commit_routed_edit, handled_turn, route_ids[0])
             too_large = bool(route_ids and event.source["content"].get(ROUTE_TOO_LARGE_KEY))
             payload_preparation = (

@@ -16,9 +16,11 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+import wave
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, fields, replace
 from functools import partial
+from io import BytesIO
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -103,7 +105,7 @@ from mindroom.hooks.context import HookContextSupport, MessageReceivedContext
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.ingress import IngressHookRunner
 from mindroom.hooks.registry import HookRegistry, HookRegistryState
-from mindroom.hooks.types import EVENT_MESSAGE_RECEIVED
+from mindroom.hooks.types import EVENT_MESSAGE_ENRICH, EVENT_MESSAGE_RECEIVED
 from mindroom.inbound_turn_normalizer import (
     InboundTurnNormalizer,
     InboundTurnNormalizerDeps,
@@ -221,7 +223,7 @@ if TYPE_CHECKING:
     from mindroom.coalescing.gate import CoalescingDrainResult
     from mindroom.coalescing.ingress_ticket import IngressTicket
     from mindroom.delivery_gateway import DeliveryGateway, EditTextRequest, SendTextRequest
-    from mindroom.hooks.context import MessageEnvelope
+    from mindroom.hooks.context import MessageEnrichContext, MessageEnvelope
     from mindroom.judgment.state import JudgmentRequest
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.event_info import EventInfo
@@ -631,6 +633,28 @@ class _Harness:
         await self.ingress.handle_text_event(room, event)
         await self.gate.drain_all()
         await self.runner.settle_inbox_responses()
+
+
+async def _enrich_response(harness: _Harness, request: ResponseRequest) -> tuple[MessageEnvelope, str]:
+    """Run the captured response request through the real preparation and collect the plugin's view."""
+    deps = harness.dispatcher.deps
+    runner = deps.ingress_hook_runner
+    registry = runner.hook_context.hook_registry_state
+    assert isinstance(registry, HookRegistryState)
+    seen: list[MessageEnvelope] = []
+
+    @hook(EVENT_MESSAGE_ENRICH)
+    async def capture(ctx: MessageEnrichContext) -> None:
+        seen.append(ctx.envelope)
+
+    registry.registry = HookRegistry.from_plugins([_hook_plugin("capture", [capture])])
+    preparer = ResponsePayloadPreparer(deps.normalizer, runner, deps.agent_name, deps.logger, deps.ingress)
+    if request.can_refresh_route:
+        request = await preparer.refresh_route(request)
+    result = await preparer.prepare(request)
+    [envelope] = seen
+    assert envelope is result.response_envelope
+    return envelope, result.prompt
 
 
 def _conversation_page(messages: Iterable[ResolvedVisibleMessage]) -> ConversationPage:
@@ -10231,6 +10255,60 @@ async def test_a_correction_a_waiting_message_took_survives_a_restart(
 
 
 @pytest.mark.asyncio
+async def test_routed_enrichment_uses_transcript_until_it_selects_replacement_text(tmp_path: Path) -> None:
+    """An authenticated route without a transcript map keeps the fact until a text edit replaces its prompt."""
+    config = _two_agent_config(tmp_path)
+    harness = _build_harness(config, tmp_path)
+    harness.runner.answers = False
+    room = _room_with_members(config, "general", "research")
+    journal = _obligation_runner(
+        harness,
+        tracking_path=tmp_path / "journal",
+        matrix_user_id=_entity_user_id(config, "general"),
+        entity_name="general",
+        room=room,
+    )
+    steward = _entity_user_id(config, "research")
+    journal.sender_is_managed = lambda sender: sender == steward
+    original_id = "$question:localhost"
+    transcript = f"{constants.VOICE_PREFIX}A routed sample."
+    route = parsed_route(
+        {**_route_content(config, thread_id=_THREAD_ROOT, body=transcript), constants.VOICE_TRANSCRIPT_KEY: True},
+        sender=steward,
+        event_id="$route:localhost",
+        origin_server_ts=1_000_001,
+        room_id=_ROOM_ID,
+    )
+    await admit_dispatch_event(journal, room, route, EventKind.ROUTE, EventClass.ACTIONABLE)
+    await journal.drain_once()
+    await harness.gate.drain_all()
+    await harness.runner.settle_inbox_responses()
+    [request] = harness.runner.requests
+    caption = replace(
+        make_visible_message(event_id=original_id, body="An edited caption.", content={"msgtype": "m.audio"}),
+        edited_timestamp=1_000_002,
+        latest_event_id="$caption:localhost",
+    )
+    envelope, prompt = await _enrich_response(harness, replace(request, thread_history=[caption]))
+    assert prompt == envelope.body == transcript
+    assert envelope.voice_transcript is True
+
+    corrected = "The sender's replacement text."
+    edit = replace(caption, body=corrected, content={"msgtype": "m.text", "body": corrected})
+    envelope, prompt = await _enrich_response(harness, replace(request, thread_history=[edit]))
+    assert prompt == envelope.body == corrected
+    assert envelope.voice_transcript is False
+
+    # Replay the original route while the accepted revision is still in the ledger.
+    await harness.deliver(room, _route_as_message(route))
+    _, replayed = harness.runner.requests
+    envelope, prompt = await _enrich_response(harness, replace(replayed, thread_history=[edit]))
+    assert prompt == corrected
+    assert envelope.body == transcript  # The existing route envelope body is unchanged on replay.
+    assert envelope.voice_transcript is False
+
+
+@pytest.mark.asyncio
 async def test_a_steward_routes_a_message_as_its_sender_edited_it_while_it_waited(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -10826,6 +10904,75 @@ def test_carried_media_content_preserves_mid_turn_mode() -> None:
     without_mode = _thread_upload_event("m.audio", event_id="$voice-auto:localhost", origin_server_ts=1_000_001)
     assert isinstance(without_mode, nio.RoomMessageAudio)
     assert constants.MID_TURN_MODE_KEY not in carried_media_content(without_mode)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case", "expected_text", "expected_transcript"),
+    [
+        ("transcribed", "A new sample.", True),
+        ("no-caption", "[Attached voice message]", False),
+        ("caption", "An audio caption.", False),
+        ("edited", "A replacement typed by the sender.", False),
+    ],
+)
+async def test_voice_enrichment_uses_normalized_transcript_provenance(
+    config: Config,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    expected_text: str,
+    *,
+    expected_transcript: bool,
+) -> None:
+    """Run synthesized audio through readiness and dispatch, including fallback and queued replacement text."""
+    config.voice.enabled = True
+    edited = case == "edited"
+    harness = _build_harness(config, tmp_path)
+    room = _room_with_members(config, "general")
+    audio = BytesIO()
+    with wave.open(audio, "wb") as wav:
+        wav.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+        wav.writeframes(b"\0\0" * 800)
+    clip = audio.getvalue()
+    harness.runtime.client.download = AsyncMock(return_value=MagicMock(spec=nio.DownloadResponse, body=clip))
+    transcribe = AsyncMock(return_value="a new sample" if case in {"transcribed", "edited"} else None)
+    monkeypatch.setattr("mindroom.voice.handler._transcribe_audio", transcribe)
+    monkeypatch.setattr("mindroom.voice.handler._process_transcription", AsyncMock(return_value="A new sample."))
+    event = _thread_upload_event("m.audio", event_id="$voice:localhost", origin_server_ts=1_000_000)
+    content = event.source["content"]
+    content.update({"filename": "sample.wav", "info": {"mimetype": "audio/wav"}, constants.VOICE_TRANSCRIPT_KEY: True})
+    content["body"] = expected_text if case == "caption" else "sample.wav"
+    if edited:
+        # An open composer submission leaves the normalized transcript queued for another message.
+        content[constants.SUBMISSION_CONTENT_KEY] = {"id": "voice-submission", "more": True}
+    parsed = nio.Event.parse_event(event.source)
+    assert isinstance(parsed, nio.RoomMessageAudio)
+    await harness.ingress.handle_media_event(room, parsed)
+    expected_body = f"{constants.VOICE_PREFIX}{expected_text}"
+    if edited:
+        key = requester_coalescing_key(_ROOM_ID, _THREAD_ROOT, _SENDER)
+        async with asyncio.timeout(5):
+            while not (pending := harness.gate._queued_pending_events(key)):  # noqa: ASYNC110
+                await asyncio.sleep(0.001)
+        assert pending[0].event.body == f"{constants.VOICE_PREFIX}A new sample."
+        edit = _text_event(f"* {expected_body}", event_id="$typed-edit:localhost", origin_server_ts=1_000_001)
+        edit.source["content"].update(
+            {
+                "m.relates_to": {"rel_type": "m.replace", "event_id": parsed.event_id},
+                "m.new_content": {"body": expected_body, "msgtype": "m.text", constants.VOICE_TRANSCRIPT_KEY: True},
+            },
+        )
+        await harness.ingress.handle_text_event(room, edit)
+    await harness.gate.drain_all()
+    await harness.runner.settle_inbox_responses()
+    [request] = harness.runner.requests
+    envelope, _ = await _enrich_response(harness, request)
+
+    transcribe.assert_awaited_once()
+    assert transcribe.await_args.args[0] == clip
+    assert envelope.body == expected_body
+    assert envelope.voice_transcript is expected_transcript
 
 
 @pytest.mark.asyncio

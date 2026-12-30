@@ -309,13 +309,14 @@ class ConversationResolver:
         facts: IngressFacts,
         target: MessageTarget,
         mentioned_agents: Sequence[MatrixID] = (),
-        attachment_ids: Sequence[str] | None = None,
+        payload_metadata: DispatchPayloadMetadata | None = None,
         body: str | None = None,
         active_follow_up: bool = False,
     ) -> MessageEnvelope:
         """Build the normalized inbound envelope consumed by message hooks from one turn's classified provenance."""
         from mindroom.hooks.context import MessageEnvelope  # noqa: PLC0415
 
+        attachment_ids = payload_metadata.attachment_ids if payload_metadata is not None else None
         return MessageEnvelope(
             source_event_id=event.event_id,
             target=target,
@@ -329,6 +330,7 @@ class ConversationResolver:
             message_received_depth=facts.message_received_depth,
             dispatch_policy_source_kind=ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND if active_follow_up else None,
             origin=facts.origin,
+            voice_transcript=payload_metadata is not None and payload_metadata.voice_transcript is True,
         )
 
     async def coalescing_thread_id(

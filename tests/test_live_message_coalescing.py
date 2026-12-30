@@ -45,6 +45,7 @@ from mindroom.constants import (
     SOURCE_KIND_KEY,
     SUBMISSION_CONTENT_KEY,
     VISIBLE_ROUTER_VOICE_ECHO_KEY,
+    VOICE_PREFIX,
     VOICE_RAW_AUDIO_FALLBACK_KEY,
     VOICE_TRANSCRIPT_KEY,
 )
@@ -70,6 +71,9 @@ from mindroom.event_journal.models import AdmissionResult, EventClass, EventKind
 from mindroom.event_journal.store import PrincipalStore
 from mindroom.event_journal.views import PendingTurnView
 from mindroom.hooks.context import MessageEnvelope
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_MESSAGE_ENRICH
 from mindroom.inbound_turn_normalizer import (
     BatchMediaAttachmentRequest,
     DispatchPayload,
@@ -102,7 +106,7 @@ from mindroom.turn_record import SourceEventMetadata, TurnRecord
 from mindroom.turns.dispatch import TurnDispatcher, _attachment_parts
 from mindroom.turns.facts import command_for
 from tests.access_schema_support import with_current_room_member_access
-from tests.bot_helpers import make_test_agent_bot
+from tests.bot_helpers import _hook_plugin, make_test_agent_bot
 from tests.journal_helpers import admit_dispatch_event
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import streamed_answer
@@ -135,6 +139,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.bot import AgentBot
+    from mindroom.hooks.context import MessageEnrichContext
     from mindroom.response_turn import ResponseTurnContext
 
 
@@ -7669,13 +7674,14 @@ async def test_untrusted_coalesced_payload_metadata_spoofing_does_not_reach_enve
     bot = _make_bot(tmp_path, debounce_ms=10)
     room = _make_room(joined_user_id=bot.matrix_id.full_id)
     first = _text_event(event_id="$coalesced-first", body="first")
-    second = _text_event(event_id="$coalesced-spoof", body="@test_agent second", server_timestamp=1001)
+    second = _text_event(event_id="$coalesced-spoof", body=f"{VOICE_PREFIX}@test_agent second", server_timestamp=1001)
     second_content = second.source["content"]
     assert isinstance(second_content, dict)
     second_content["m.mentions"] = {"user_ids": ["@mindroom_test_agent:localhost"]}
     second_content[ATTACHMENT_IDS_KEY] = ["spoofed-attachment"]
     second_content[ORIGINAL_SENDER_KEY] = "@spoofed:localhost"
     second_content[VOICE_RAW_AUDIO_FALLBACK_KEY] = True
+    second_content[VOICE_TRANSCRIPT_KEY] = True
     second_content[SKIP_MENTIONS_KEY] = True
     captured_extra_content: list[object] = []
 
@@ -7693,6 +7699,7 @@ async def test_untrusted_coalesced_payload_metadata_spoofing_does_not_reach_enve
     assert envelopes[0].mentioned_agents == ("test_agent",)
     assert envelopes[0].requester_id == "@user:localhost"
     assert envelopes[0].attachment_ids == ()
+    assert envelopes[0].voice_transcript is False
     assert payload_requests[0].current_attachment_ids == []
     assert captured_extra_content == [None]
 
@@ -7784,11 +7791,14 @@ async def test_trusted_voice_normalized_payload_metadata_reaches_envelope_and_pa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("coalesced", [False, True], ids=["voice-only", "voice-then-text"])
 async def test_trusted_voice_transcript_metadata_reaches_envelope_and_payload(
     tmp_path: Path,
+    *,
+    coalesced: bool,
 ) -> None:
     """Successful voice transcript metadata should survive handoff as hidden payload guidance."""
-    bot = _make_bot(tmp_path, debounce_ms=0)
+    bot = _make_bot(tmp_path, debounce_ms=10 if coalesced else 0)
     bot.config.agents["test_agent"].thread_mode = "room"
     room = _make_room()
     voice_event = PreparedIngress(
@@ -7808,15 +7818,37 @@ async def test_trusted_voice_transcript_metadata_reaches_envelope_and_payload(
         payload_trusted=True,
     )
     captured_extra_content: list[object] = []
+    enriched: list[MessageEnvelope] = []
 
+    @hook(EVENT_MESSAGE_ENRICH)
+    async def capture(ctx: MessageEnrichContext) -> None:
+        enriched.append(ctx.envelope)
+
+    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("capture", [capture])])
+
+    enqueued: list[tuple[nio.Event | PreparedIngress, str, str | None, dict[str, object]]] = [
+        (voice_event, "voice", None, {"payload_trusted": True}),
+    ]
+    if coalesced:
+        typed = _text_event(event_id="$typed", body="Typed follow-up", server_timestamp=1001)
+        enqueued.append((typed, "message", None, {}))
     envelopes, _media_batches, payload_requests = await _capture_gate_dispatches(
         bot,
         room,
-        [(voice_event, "voice", None, {"payload_trusted": True})],
+        enqueued,
         captured_plan_extra_content=captured_extra_content,
     )
 
     assert envelopes[0].source_kind == "voice"
+    [envelope] = enriched
+    assert envelope.body == envelopes[0].body
+    if coalesced:
+        assert envelope.source_event_id == "$typed"
+        assert "voice transcript" in envelope.body
+        assert "Typed follow-up" in envelope.body
+    else:
+        assert envelope.body == "voice transcript"
+    assert envelope.voice_transcript is True
     assert payload_requests[0].current_attachment_ids == ["voice-attachment"]
     assert payload_requests[0].trusted_current_attachment_ids == ["voice-attachment"]
     assert payload_requests[0].voice_transcript is True

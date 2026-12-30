@@ -426,7 +426,7 @@ _SIGNATURES = {
     "MessageEnrichContext": f"({_HOOK}, envelope, target_entity_name, target_member_names, *, {_HOOK_HELPERS})",
     "MessageEnvelope": (
         "(source_event_id, target, body, attachment_ids, mentioned_agents, agent_name, hook_source, "
-        "message_received_depth, dispatch_policy_source_kind, *, origin)"
+        "message_received_depth, dispatch_policy_source_kind, voice_transcript, *, origin)"
     ),
     "MessageReceivedContext": f"({_HOOK}, envelope, skip_plugin_names, suppress, *, {_HOOK_HELPERS})",
     "MessageTarget": "(room_id, source_thread_id, resolved_thread_id, reply_to_event_id, session_id)",
@@ -1018,7 +1018,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 76), "25fcce329cd1cf2ff413312f0178cf443679a83f5ef655a6e9ca44df554640ba")
+_PINNED_VERSION = ((1, 77), "dedca3af91431c3f6e718972e282c4c6bd11b88ba6ccf60f2f09645ad92335f3")
 
 
 def _is_enum(obj: object) -> bool:
