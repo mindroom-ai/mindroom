@@ -20,6 +20,7 @@ from mindroom.tool_approval_grants import grant_operation
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.toolkits import adapt_toolkit
+from mindroom.tools import brightdata
 from mindroom.tools.brightdata import brightdata_tools
 from mindroom.tools.browserbase import browserbase_tools
 from mindroom.tools.oxylabs import oxylabs_tools
@@ -37,6 +38,47 @@ def browserbase_sessions(monkeypatch: pytest.MonkeyPatch) -> Mock:
     fake_bb_mod.Browserbase = Mock(return_value=SimpleNamespace(sessions=sessions))  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "browserbase", fake_bb_mod)
     return sessions
+
+
+@pytest.mark.parametrize(
+    ("request_duration", "snapshot_data", "expected_sleeps"),
+    [
+        pytest.param(1.25, {"status": "running"}, [0.75], id="partial-sleep"),
+        pytest.param(2.25, [{"title": "Demo Product"}], [], id="late-result"),
+    ],
+)
+def test_brightdata_web_data_feed_respects_poll_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+    request_duration: float,
+    snapshot_data: dict[str, str] | list[dict[str, str]],
+    expected_sleeps: list[float],
+) -> None:
+    """Snapshot requests and sleeps share the polling budget."""
+    now = 0.0
+    request_timeouts: list[float] = []
+    sleeps: list[float] = []
+
+    def fake_get(_url: str, *, timeout: float, **_kwargs: object) -> SimpleNamespace:
+        nonlocal now
+        request_timeouts.append(timeout)
+        now += request_duration
+        return SimpleNamespace(json=lambda: snapshot_data)
+
+    def fake_sleep(duration: float) -> None:
+        nonlocal now
+        sleeps.append(duration)
+        now += duration
+
+    monkeypatch.setattr(brightdata, "time", SimpleNamespace(monotonic=lambda: now, sleep=fake_sleep))
+    monkeypatch.setattr(requests, "post", Mock(return_value=SimpleNamespace(json=lambda: {"snapshot_id": "snap-1"})))
+    monkeypatch.setattr(requests, "get", fake_get)
+
+    tool = brightdata_tools()(api_key="k", timeout=2)
+    result = tool.brightdata("web_data_feed", source_type="amazon_product", url="https://example.test/product")
+
+    assert result == "Timeout after 2 seconds waiting for amazon_product data"
+    assert sleeps == expected_sleeps
+    assert request_timeouts == [2]
 
 
 def test_brightdata_youtube_videos_submits_correct_dataset_id(monkeypatch: pytest.MonkeyPatch) -> None:
