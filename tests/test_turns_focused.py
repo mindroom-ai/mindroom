@@ -34,6 +34,7 @@ from mindroom import matrix_content_keys as content_keys
 from mindroom import timing as timing_module
 from mindroom.ai_policy import AIPolicyError
 from mindroom.ai_runtime import queued_message_signal_context, queued_notice_after_tool_batch
+from mindroom.approval.wait_notice import mark_waiting_for_approval
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.bot_runtime_view import BotRuntimeState, RunPhase
@@ -174,7 +175,6 @@ from mindroom.turns.interactive_selection import (
     InteractiveSelections,
     InteractiveSelectionsDeps,
 )
-from mindroom.turns.queued_notice import mark_waiting_for_approval
 from mindroom.visible_response_reconciliation import VisibleResponseReconciler, VisibleResponseReconcilerDeps
 from mindroom.voice import handler as voice_handler
 from mindroom.voice.ingress import VoiceIngress, VoiceIngressDeps

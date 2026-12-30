@@ -150,7 +150,6 @@ ALLOWED_UPWARD_LAYER_EDGES = frozenset(
         ("usage", "history"),
         ("usage", "tool_system"),
         ("voice", "coalescing"),
-        ("voice", "turns"),
     },
 )
 

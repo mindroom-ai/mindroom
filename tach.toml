@@ -12421,7 +12421,7 @@ depends_on = [
 visibility = ["mindroom.bot"]
 
 [[modules]]
-path = "mindroom.turns.queued_notice"
+path = "mindroom.approval.wait_notice"
 depends_on = ["mindroom.background_tasks"]
 visibility = [
     "mindroom.turns.ingress",
@@ -12438,7 +12438,7 @@ depends_on = [
     "mindroom.dispatch_callback_outcome",
     "mindroom.dispatch_recovery_context",
     "mindroom.matrix.provenance",
-    "mindroom.turns.queued_notice",
+    "mindroom.approval.wait_notice",
     "mindroom.coalescing.batch",
     "mindroom.coalescing.ingress_lanes",
     "mindroom.thread_utils",
@@ -12469,7 +12469,7 @@ depends_on = [
     "mindroom.matrix.transport_progress",
     "mindroom.model_selection",
     "mindroom.turn_record",
-    "mindroom.turns.queued_notice",
+    "mindroom.approval.wait_notice",
     "mindroom.matrix.media",
     "mindroom.coalescing.batch",
     "mindroom.coalescing.ingress_lanes",
