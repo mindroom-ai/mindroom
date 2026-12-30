@@ -75,7 +75,14 @@ from mindroom.tool_system.events import (
 from mindroom.tool_system.runtime_context import retained_runtime_attachment_ids
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT, continuation_decision_from_tools, stopped_calls
 from mindroom.usage.storage import carry_request_usage
-from mindroom.usage.turn import attempt_metrics, carry_provider_calls, carry_usage, merge_usage, prior_usage_by_run
+from mindroom.usage.turn import (
+    attempt_metrics,
+    carry_provider_calls,
+    carry_usage,
+    merge_usage,
+    prior_usage_by_run,
+    with_prior_usage,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
@@ -892,7 +899,7 @@ async def _record_interrupted(
         # Between two attempts, such as a continuation's or an empty run's retry, the attempt about to start names the
         # turn, so the record does not replace a run an earlier attempt stored.
         run_id=snapshot.attempt_run_id or continuation.active_run_id or ctx.run_id,
-        run_metadata=_interrupted_run_metadata(ctx, run),
+        run_metadata=with_prior_usage(_interrupted_run_metadata(ctx, run), run.prior_usage),
         assistant_text=snapshot.assistant_text,
         completed_tools=(*run.prior_completed_tools, *snapshot.completed_tools),
         interrupted_tools=snapshot.interrupted_tools,
