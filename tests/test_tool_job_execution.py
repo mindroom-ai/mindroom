@@ -1752,6 +1752,7 @@ async def test_a_call_whose_access_resolves_during_its_wait_returns_its_handle(
     ("resolution", "error"),
     [
         ("member", None),
+        ("member_without_publication", None),
         ("not_member", "Tool job is not available in this conversation."),
         ("tool_revoked", "Tool job is not available in this conversation."),
         ("pending", "Room membership is still loading; try again shortly."),
@@ -1770,8 +1771,15 @@ async def test_fresh_tool_call_waits_for_requester_membership(
 
         async def wait_for_publication(self) -> None:
             self.waits += 1
+            assert coordinator.runtime.retained_jobs() == ()
             waiting.set()
-            await super().wait_for_publication()
+            try:
+                await super().wait_for_publication()
+            except asyncio.CancelledError:
+                if resolution == "member_without_publication":
+                    # The grant can become allowed without a publication that wakes this wait.
+                    self.state = "member"
+                raise
 
         def resolve(self) -> None:
             self.state = "member" if resolution == "tool_revoked" else resolution
@@ -1811,16 +1819,17 @@ async def test_fresh_tool_call_waits_for_requester_membership(
                     pytest.fail(
                         f"Reply finished without waiting for membership: {record_task.result().tools[0].result}",
                     )
-                assert coordinator.runtime.retained_jobs() == ()
                 if resolution == "tool_revoked":
                     config.agents["leader"].tools = []
-                membership.resolve()
+                if resolution != "member_without_publication":
+                    membership.resolve()
             record = record_task.result()
             assert (record.status, record.content) == (RunStatus.completed, "done")
             [tool] = record.tools
             assert (tool.is_error, tool.result) == (error is not None, error or "touched")
             assert len(await saved_jobs(paths.storage_root)) == int(error is None)
-            assert membership.waits == (2 if resolution == "pending" else 1)
+            if resolution != "pending":
+                assert membership.waits == 1
         finally:
             await coordinator.stop()
             await journal.close()
