@@ -1207,6 +1207,37 @@ async def test_a_cancelled_lookup_still_lets_the_store_close(store: GraphitiStor
 
 
 @pytest.mark.asyncio
+async def test_cancelled_graph_submission_before_start_settles(store: GraphitiStore) -> None:
+    """An accepted coroutine cancelled before its first step settles and lets the graph loop close."""
+    assert await store.entity(ALPHA, "missing") is None
+    assert store._graph_loop is not None
+    paused, resume = threading.Event(), threading.Event()
+
+    def pause() -> None:
+        paused.set()
+        assert resume.wait(5)
+
+    async def work() -> None:
+        pytest.fail("A prestart cancellation should not execute the graph operation")
+
+    store._graph_loop.loop.call_soon_threadsafe(pause)
+    assert await asyncio.to_thread(paused.wait, 5)
+    coroutine = work()
+    pending = asyncio.create_task(store._graph_loop.submit(coroutine))
+    try:
+        await asyncio.sleep(0)
+        pending.cancel()
+        await asyncio.sleep(0)
+        assert not pending.done()
+    finally:
+        resume.set()
+        outcome = await asyncio.gather(pending, return_exceptions=True)
+    assert isinstance(outcome[0], asyncio.CancelledError)
+    assert coroutine.cr_frame is None
+    await store.close()
+
+
+@pytest.mark.asyncio
 async def test_closing_the_store_fails_a_lookup_it_interrupts(store: GraphitiStore) -> None:
     """A lookup cut short by closing the store fails like an outage, which the tool reports as unavailable."""
     await _seed_fact(store, ALPHA, fact="Alice leads Project Atlas", source_description="conversation: a", valid_at=JAN)

@@ -18562,7 +18562,7 @@ visibility = ["mindroom.knowledge_graph.store"]
 
 [[modules]]
 path = "mindroom.knowledge_graph.async_support"
-depends_on = []
+depends_on = ["mindroom.background_tasks"]
 visibility = [
     "mindroom.knowledge_graph.clients",
     "mindroom.knowledge_graph.ingestion",

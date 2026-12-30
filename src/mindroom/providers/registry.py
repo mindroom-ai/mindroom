@@ -621,12 +621,14 @@ def _guard_stage(
     config: Config,
     paths: RuntimePaths,
     binding: StageBinding | None,
+    check_policy: Callable[[], None],
 ) -> Callable[[ModelProvider, ModelRequest], AsyncIterator[StreamEvent]]:
     def check() -> None:
         current = model_stage_binding(config, paths)
         if (current[0] if current else None) != (binding[0] if binding else None):
             msg = "The model stage publication changed; rebuild the model provider"
             raise ModelStageError(msg)
+        check_policy()
 
     def guard(inner: ModelProvider, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         async def on_send(body: Mapping[str, Any]) -> None:
@@ -689,7 +691,14 @@ def _build_single_provider(
         ),
     )
 
-    guard = _guard_stage(config, runtime_paths, binding)
+    scope_check = _MODEL_POLICY_CHECK.get()
+
+    def check_scoped_policy() -> None:
+        if scope_check is not None:
+            with model_policy_check(scope_check), rebind_ai_policy_scope(bound_scope):
+                require_model_policy(config, model_name, purpose=purpose)
+
+    guard = _guard_stage(config, runtime_paths, binding, check_scoped_policy)
     policy_guard = _policy_guard_stage(config, model_name, purpose, bound_scope)
     provider = wrap_provider(
         WrappedProvider(WrappedProvider(adapter, guard), policy_guard),

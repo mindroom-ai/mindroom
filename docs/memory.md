@@ -88,6 +88,7 @@ The same [AI Policy & Trust Zones](ai-policy.md#tagging-destinations) apply to t
 The plugin does not probe the embedder at startup, and scoped embedding failures affect the operation, not `/api/health`.
 
 The provider learns on a best-effort basis from the final redacted user prompt that MindRoom hands off after an eligible reply, not from appended history, assistant replies, or tool output.
+Only the first `knowledge_graph.ingest.max_episode_chars` characters of the prompt are submitted for learning; longer prompts are not split into multiple episodes.
 It does not identify a speaker, so it cannot reliably turn a first-person statement into a fact about a particular person unless the text itself names them.
 The host decides which turns are eligible, and an eligible prompt can contain commands or ask to save or delete a note.
 The graph learns relationships between identifiable entities, such as “Mira Patel leads Project Atlas,” rather than storing arbitrary strings for exact retrieval.

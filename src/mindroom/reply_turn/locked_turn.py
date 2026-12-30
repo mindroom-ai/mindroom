@@ -367,8 +367,9 @@ class LockedTurns:
 
         async def save(source: MemorySource) -> None:
             # Pin the turn's destination, not permission to send data to it.
-            live = self.deps.runtime.config
-            with entity_ai_policy_scope(live, agent_name), live_config_context(lambda: self.deps.runtime.config):
+            effective_config = self.deps.runtime.orchestrator.effective_policy_config
+            live = effective_config()
+            with entity_ai_policy_scope(live, agent_name), live_config_context(effective_config, override_request=True):
                 if not allows_completed_conversation_write(selector, config, live):
                     return
                 try:

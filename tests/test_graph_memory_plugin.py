@@ -29,6 +29,7 @@ from mindroom import plugin_graph
 from mindroom.agent_loop.helper import HelperResult
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.bundled_plugins.graph_memory.memory import create_memory_backend
+from mindroom.config.agent import AgentConfig
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.custom_tools.memory import MemoryTools
@@ -55,14 +56,18 @@ from mindroom.memory.contracts import (
 from mindroom.memory.runtime import retire_memory
 from mindroom.memory.shared import MemoryNotFoundError, MemoryResult
 from mindroom.message_target import MessageTarget
+from mindroom.orchestration.config_updates import ConfigUpdatePlan
+from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.plugin_check import check_plugin, imports_outside_plugin_api, resolve_plugin_root
 from mindroom.plugin_graph import ScopedGraph, memory_state_root
+from mindroom.providers import registry as provider_registry
 from mindroom.redaction import REDACTED
 from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.runtime_context import live_config_context, tool_runtime_context
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from tests.authorization_helpers import make_test_tool_runtime_context
+from tests.fakes.scripted_model import ScriptedModel
 from tests.memory_plugin_support import bound_memory_plugins
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.support.sessions import seed_session_row
@@ -81,7 +86,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.embeddings.health_state import EmbedderHealthRecorder
     from mindroom.knowledge_graph.scope import GraphScope
-    from mindroom.llm.provider import ModelProvider
+    from mindroom.llm.provider import ModelProvider, ModelRequest, StreamEvent
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 _PLUGIN = "python:mindroom.bundled_plugins.graph_memory"
@@ -121,10 +126,9 @@ def _read_context(config: Config, paths: RuntimePaths) -> MemoryCallContext:
     )
 
 
-def _empty_graph(config: Config, paths: RuntimePaths) -> None:
-    ctx = _read_context(config, paths)
-    scope = graph_scope_for_storage(config, plugin_graph._memory_storage(ctx), ctx.identity)
-    (paths.storage_root / "graph_memory" / "relate" / scope.graph_name).mkdir(parents=True)
+def _empty_graph(ctx: MemoryCallContext) -> None:
+    scope = graph_scope_for_storage(ctx.config, plugin_graph._memory_storage(ctx), ctx.identity)
+    (ctx.runtime_paths.storage_root / "graph_memory" / "relate" / scope.graph_name).mkdir(parents=True)
 
 
 async def _matching_notes(config: Config, paths: RuntimePaths, *, count: int = 3) -> list[MemoryResult]:
@@ -435,7 +439,7 @@ async def test_search_reports_graph_outage_but_not_total_note_outage(tmp_path: P
     ctx = _read_context(config, paths)
     async with _turn(config, paths) as turn:
         notes = await _matching_notes(config, paths)
-        _empty_graph(config, paths)
+        _empty_graph(ctx)
         with (
             patch.object(graph_store, "ensure_tool_deps", side_effect=ImportError),
             tool_runtime_context(replace(turn, _memory_exposures=exposures)),
@@ -464,7 +468,7 @@ async def test_scoped_search_cannot_change_serving_embedder_health(tmp_path: Pat
     """A detached graph with an equal config neither sets nor clears serving health."""
     config, paths = _config(), test_runtime_paths(tmp_path / "detached")
     ctx = _read_context(config, paths)
-    _empty_graph(config, paths)
+    _empty_graph(ctx)
     graph = ScopedGraph(paths)
     serving = config.model_copy(deep=True)
     publish_embedder_health_config(serving, new_lifetime=True)
@@ -502,6 +506,7 @@ async def test_completed_handoff_keeps_raw_prompt_without_attribution(tmp_path: 
     async with _turn(config, paths, "private") as turn:
         locked = LockedTurns(MagicMock(runtime_paths=paths))
         locked.deps.runtime.config = config
+        locked.deps.runtime.orchestrator.effective_policy_config.side_effect = lambda: locked.deps.runtime.config
         queue = locked.memory_persistence(
             agent_name="private",
             config=config,
@@ -534,6 +539,136 @@ async def test_completed_handoff_keeps_raw_prompt_without_attribution(tmp_path: 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("already_running", [False, True])
+async def test_completed_graph_save_checks_incoming_scope_before_publication(
+    tmp_path: Path,
+    already_running: bool,
+) -> None:
+    """Bot teardown sees incoming privacy, even in a pending save that inherited the old tool context."""
+    config, paths = _config(), test_runtime_paths(tmp_path)
+    runtime = _MultiAgentOrchestrator(paths, config=config)
+    incoming = config.model_copy(deep=True)
+    incoming.agents["alpha"] = AgentConfig.model_validate({"display_name": "Alpha", "private": {"per": "user"}})
+    ready, resume = threading.Event(), threading.Event()
+    locked = LockedTurns(MagicMock(runtime_paths=paths))
+    locked.deps.runtime.config = config
+    locked.deps.runtime.orchestrator = runtime
+
+    def prepare(*_args: object) -> None:
+        ready.set()
+        assert not already_running or resume.wait(5)
+
+    async with _turn(config, paths) as turn:
+        runtime._plugin_generation = turn.plugins.generation
+        queue = locked.memory_persistence(
+            agent_name="alpha",
+            config=config,
+            plugins=turn.plugins,
+            turn_id="turn",
+            memory_exposures=None,
+            session_id="session",
+            execution_identity=turn.execution_identity,
+            prompt="Mira leads Project Atlas",
+            thread_history=(),
+            user_id=_ALICE,
+            hook_source=None,
+            origin=message_origin(sender_id=_ALICE, requester_id=_ALICE),
+        )
+        assert queue is not None
+        stop_boundary = RuntimeError("synthetic bot stop boundary")
+
+        async def stop(*_args: object, **_kwargs: object) -> None:
+            assert runtime.config is config
+            assert runtime.effective_policy_config() is incoming
+            if not already_running:
+                queue()
+            resume.set()
+            assert await wait_for_background_tasks(timeout=5, owner=locked.deps.runtime)
+            raise stop_boundary
+
+        with (
+            tool_runtime_context(replace(turn, config_provider=lambda: runtime.config)),
+            patch.object(runtime.fleet, "stop", side_effect=stop),
+            patch.object(graph_store, "ensure_tool_deps", side_effect=prepare) as install,
+            patch.object(
+                graph_clients.MindRoomLLMClient,
+                "_extract",
+                new_callable=AsyncMock,
+                return_value={
+                    "extracted_entities": [],
+                    "edges": [],
+                    "summaries": [],
+                    "entity_resolutions": [],
+                },
+            ) as extract,
+        ):
+            try:
+                if already_running:
+                    queue()
+                    assert await asyncio.to_thread(ready.wait, 5)
+                with pytest.raises(RuntimeError, match="synthetic bot stop boundary"):
+                    await runtime._apply_config_update_plan(config, ConfigUpdatePlan(new_config=incoming))
+            finally:
+                resume.set()
+        assert runtime.config is runtime.effective_policy_config() is config
+        extract.assert_not_awaited()
+        assert install.call_count == int(already_running)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revoke", ["scope", "purpose", "principal"])
+async def test_scoped_extraction_rechecks_policy_at_dispatch(tmp_path: Path, revoke: str) -> None:
+    """The final guard runs after adapter preparation, without exposing any extraction request."""
+    config, paths = _config(), test_runtime_paths(tmp_path)
+    live = config
+    ready, resume = asyncio.Event(), asyncio.Event()
+    sent = MagicMock()
+
+    async def stream(request: ModelRequest) -> AsyncIterator[StreamEvent]:
+        ready.set()
+        await resume.wait()
+        if revoke == "scope":
+            await request.on_send({})
+        else:
+            assert request.check_dispatch is not None
+            request.check_dispatch()
+        sent()
+        for event in ():
+            yield event
+
+    adapter = ScriptedModel([])
+    graph = ScopedGraph(paths)
+    ctx = replace(_read_context(config, paths), session_id="session")
+    try:
+        with (
+            patch.object(adapter, "stream", new=stream),
+            patch.object(provider_registry, "_build_adapter", return_value=adapter),
+            live_config_context(lambda: live),
+        ):
+            ingest = asyncio.create_task(graph.ingest(ctx, "Mira leads Project Atlas"))
+            try:
+                await asyncio.wait_for(ready.wait(), 5)
+                live = config.model_copy(deep=True)
+                if revoke == "scope":
+                    live.agents["alpha"] = AgentConfig.model_validate(
+                        {"display_name": "Alpha", "private": {"per": "user"}},
+                    )
+                elif revoke == "purpose":
+                    live.ai_policy = AIPolicyConfig(default="any", purposes={"memory": []})
+                else:
+                    live.agents["alpha"].allow_ai_tags = []
+                resume.set()
+                with pytest.raises(MemoryPolicyError):
+                    await ingest
+            finally:
+                resume.set()
+                await asyncio.gather(ingest, return_exceptions=True)
+        sent.assert_not_called()
+    finally:
+        await graph.aclose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("revoke_at", "attempts"), [("construction", 0), ("retry", 1), (None, 2)])
 async def test_scoped_vertex_attempts_recheck_policy(
     tmp_path: Path,
@@ -545,7 +680,7 @@ async def test_scoped_vertex_attempts_recheck_policy(
     config, paths = _config(), test_runtime_paths(tmp_path)
     config.memory.embedder.provider = "vertex_ai"
     ctx = _read_context(config, paths)
-    _empty_graph(config, paths)
+    _empty_graph(ctx)
     live = config
     denied = config.model_copy(update={"ai_policy": AIPolicyConfig(default="any", purposes={"embedding": []})})
     send = AsyncMock()
@@ -590,7 +725,7 @@ async def test_cancelled_vertex_sdk_construction_closes_owned_transport(tmp_path
     config, paths = _config(), test_runtime_paths(tmp_path)
     config.memory.embedder.provider = "vertex_ai"
     ctx = _read_context(config, paths)
-    _empty_graph(config, paths)
+    _empty_graph(ctx)
     started, release, built = threading.Event(), threading.Event(), threading.Event()
     runtime_loop = asyncio.get_running_loop()
 
@@ -633,7 +768,7 @@ async def test_scoped_embedding_failure_joins_siblings_before_ollama_close(tmp_p
     config, paths = _config(), test_runtime_paths(tmp_path)
     config.memory.embedder.provider = "ollama"
     ctx = _read_context(config, paths)
-    _empty_graph(config, paths)
+    _empty_graph(ctx)
     started = asyncio.Event()
     settled = False
 
@@ -728,7 +863,7 @@ async def test_new_client_waits_for_native_close_and_rechecks_scope(tmp_path: Pa
     """Even a cancelled close drains the native handle before any same-path client can reopen it."""
     config, paths = _config(), test_runtime_paths(tmp_path)
     ctx = _read_context(config, paths)
-    _empty_graph(config, paths)
+    _empty_graph(ctx)
     first, second = ScopedGraph(paths), ScopedGraph(paths)
     closing, release = threading.Event(), threading.Event()
     live = config
@@ -943,10 +1078,7 @@ async def test_scoped_ingestion_leaves_handles_for_cold_recall(tmp_path: Path, a
         await hold.wait()
 
     try:
-        with (
-            patch.object(graph_store.GraphitiStore, "_add_episode", new=ingest),
-            patch.object(graph_store, "create_configured_embedder", return_value=_HashEmbedder()),
-        ):
+        with patch.object(graph_store.GraphitiStore, "_add_episode", new=ingest):
             writes = {
                 name: asyncio.create_task(graph.ingest(replace(ctx, caller=name, session_id="session"), "Atlas"))
                 for name in names
@@ -973,30 +1105,55 @@ async def test_scoped_ingestion_leaves_handles_for_cold_recall(tmp_path: Path, a
 
 
 @pytest.mark.asyncio
-async def test_retiring_binding_keeps_graph_write_alive(tmp_path: Path, atlas_prompt: AsyncMock) -> None:
-    """A replacement binding can search while the retiring binding finishes its graph write."""
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_retiring_binding_keeps_graph_write_alive(
+    tmp_path: Path,
+    atlas_prompt: AsyncMock,
+    cancelled: bool,
+) -> None:
+    """A successor can search, but retirement cannot outlive the old extraction's cancellation cleanup."""
     config, paths = _config(), test_runtime_paths(tmp_path)
     args = ("alpha", config, paths)
-    extracting, resume = asyncio.Event(), asyncio.Event()
+    extracting, resume, cleaning, settled = (asyncio.Event() for _ in range(4))
 
     async def pause(_text: str) -> None:
         extracting.set()
-        await resume.wait()
+        try:
+            await resume.wait()
+        except asyncio.CancelledError:
+            cleaning.set()
+            await resume.wait()
+            settled.set()
+            raise
 
     atlas_prompt.side_effect = pause
     async with _turn(config, paths) as first, asyncio.TaskGroup() as tasks:
         save = tasks.create_task(memory.store_conversation_memory(_ATLAS_FACT, "alpha", "session", config, paths))
         try:
             await asyncio.wait_for(extracting.wait(), timeout=10)
-            await retire_memory(first.plugins.generation)
             async with _turn(config, paths):
                 before = await memory.search_agent_memories("Project Atlas", *args)
                 assert before.results == []
                 assert before.degraded_reason is None
-                resume.set()
-                await save
+                await retire_memory(first.plugins.generation)
+                with patch.object(ScopedGraph, "aclose", autospec=True, side_effect=ScopedGraph.aclose) as close:
+                    if cancelled:
+                        save.cancel()
+                        await asyncio.wait_for(cleaning.wait(), 5)
+                        save.cancel()
+                        await asyncio.sleep(0)
+                        close.assert_not_awaited()
+                        assert not save.done()
+                    resume.set()
+                    if cancelled:
+                        with pytest.raises(asyncio.CancelledError):
+                            await save
+                        assert settled.is_set()
+                    else:
+                        await save
+                    close.assert_awaited_once()
                 after = await memory.search_agent_memories("Project Atlas", *args)
-                assert after.results == [{"memory": _ATLAS_FACT}]
+                assert after.results == ([] if cancelled else [{"memory": _ATLAS_FACT}])
         finally:
             resume.set()
 

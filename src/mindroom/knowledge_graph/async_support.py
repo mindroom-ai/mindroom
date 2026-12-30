@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import Future
 from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any
+
+from mindroom.background_tasks import wait_for_future_until_complete
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Coroutine
-    from concurrent.futures import Future
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -44,20 +47,43 @@ def run_on_loop[T](
     """Submit to another loop with the caller's context, or await directly on the same loop."""
     if loop is asyncio.get_running_loop():
         return coroutine
-    return _await_other_loop(asyncio.run_coroutine_threadsafe(coroutine, loop))
+    # Publish completion only from the owner task, not from cancellation of the cross-loop waiter.
+    result: Future[T] = Future()
+    task: asyncio.Task[T] | None = None
 
+    def start() -> None:
+        nonlocal task
+        task = loop.create_task(coroutine)
+        task.add_done_callback(partial(_publish_completion, result))
 
-async def _await_other_loop[T](future: Future[T]) -> T:
+    def cancel_on_owner() -> None:
+        if task is not None and not task.cancelling():
+            task.cancel()
+
+    def cancel() -> None:
+        if not result.done():
+            try:
+                loop.call_soon_threadsafe(cancel_on_owner)
+            except RuntimeError:
+                if not result.done():
+                    raise
+
     try:
-        return await asyncio.wrap_future(future)
-    except asyncio.CancelledError:
-        task = asyncio.current_task()
-        if task is not None and task.cancelling():
-            raise
-        # The work was cancelled on its own loop, for example by closing the store, not by this caller; a caller
-        # such as an agent's tool call must see an ordinary failure rather than its own turn being cancelled.
-        msg = "The work was cancelled on the other event loop"
-        raise RuntimeError(msg) from None
+        loop.call_soon_threadsafe(start)
+    except RuntimeError:
+        coroutine.close()
+        raise
+    return wait_for_future_until_complete(asyncio.wrap_future(result), on_cancel=cancel)
+
+
+def _publish_completion[T](result: Future[T], completed: asyncio.Task[T]) -> None:
+    if completed.cancelled():
+        # Shutdown on the owning loop is an outage, not cancellation of the requesting turn.
+        result.set_exception(RuntimeError("The work was cancelled on the other event loop"))
+    elif (error := completed.exception()) is not None:
+        result.set_exception(error)
+    else:
+        result.set_result(completed.result())
 
 
 async def cancel_tasks(tasks: Collection[asyncio.Task[Any]]) -> None:

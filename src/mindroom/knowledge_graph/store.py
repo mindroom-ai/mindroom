@@ -30,7 +30,7 @@ from mindroom.knowledge_graph.extraction import ENTITY_TYPES, EXCLUDED_ENTITY_TY
 from mindroom.knowledge_graph.names import entity_names
 from mindroom.knowledge_graph.scope import graph_embedder_signature
 from mindroom.knowledge_graph.usage import usage_target
-from mindroom.providers.model_http_client import aclose_model_http_client
+from mindroom.providers.model_http_client import closing_model_connections
 from mindroom.tool_system.dependencies import ensure_tool_deps, optional_dependency_environment
 from mindroom.tool_system.runtime_context import live_runtime_config
 
@@ -309,7 +309,16 @@ class _GraphLoop:
             finally:
                 self._calls.remove(task)
 
-        return run_on_loop(self.loop, call())
+        pending = run_on_loop(self.loop, call())
+
+        async def wait() -> T:
+            try:
+                return await pending
+            finally:
+                # Shutdown can cancel the wrapper before its first step, leaving the inner coroutine unentered.
+                coroutine.close()
+
+        return wait()
 
     async def stop(self, close_client: Callable[[], Coroutine[Any, Any, None]]) -> None:
         """Drain graph work before closing its clients and stopping the loop."""
@@ -318,10 +327,7 @@ class _GraphLoop:
             # Let Relate's native open/close and transaction cleanup finish before cancelling any leftover tasks.
             await cancel_tasks(list(self._calls))
             await cancel_tasks([task for task in asyncio.all_tasks() if task is not asyncio.current_task()])
-            try:
-                await close_client()
-            finally:
-                await aclose_model_http_client()
+            await closing_model_connections(close_client())
 
         try:
             await run_on_loop(self.loop, shutdown())
