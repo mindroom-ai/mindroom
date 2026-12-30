@@ -34,6 +34,7 @@ from mindroom.turn_restrictions import TurnRestrictions, from_legacy_hook_source
 from . import (
     approval_cards,
     approval_continuations,
+    approval_decisions,
     interactive_questions,
     membership_hooks,
     outbox,
@@ -804,7 +805,7 @@ def _advance_membership_epoch(
         principal_id,
         room_id=room_id,
     )
-    approval_cards.deny_for_departed_card_owner(
+    approval_decisions.deny_for_departed_card_owner(
         transaction,
         principal_id,
         room_id=room_id,
@@ -831,7 +832,7 @@ def _advance_membership_epoch(
     # Approval cards are kept by the bookkeeping principal, while the paused
     # run belongs to the responding entity principal. Decide its calls and keep
     # the cards' terminal Matrix edit debt before this fence removes it.
-    approval_cards.expire_for_departed_responder(
+    approval_decisions.expire_for_departed_responder(
         transaction,
         principal_id,
         room_id=room_id,
