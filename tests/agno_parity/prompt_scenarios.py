@@ -45,7 +45,7 @@ from mindroom.matrix_rtc.call_tools import CallAgentTooling, build_call_tools
 from mindroom.media_inputs import MediaInputs
 from mindroom.memory.auto_flush import _extract_memory_summary
 from mindroom.message_target import MessageTarget
-from mindroom.participation import ParticipationGate
+from mindroom.participation.gate import ParticipationGate
 from mindroom.providers import registry
 from mindroom.providers.assistant_turn import _stamp_model
 from mindroom.providers.pipeline.wrapped import WrappedProvider

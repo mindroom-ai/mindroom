@@ -77,8 +77,8 @@ from mindroom.message_target import MessageTarget
 from mindroom.mid_turn_judgment import create_mid_turn_gate
 from mindroom.orchestration.runtime import log_cancelled_response
 from mindroom.owner_run_options import can_offer_goal_start
-from mindroom.participation import ParticipationGate
-from mindroom.participation_judgment import create_participation_decider, live_participation_settings
+from mindroom.participation.gate import ParticipationGate
+from mindroom.participation.judgment import create_participation_decider, live_participation_settings
 from mindroom.post_response_effects import ResponseOutcome
 from mindroom.providers import registry as provider_registry
 from mindroom.reply_presentation import AGENT_PLACEHOLDER, TEAM_PLACEHOLDER, Presentation

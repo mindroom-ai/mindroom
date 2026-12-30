@@ -1865,7 +1865,7 @@ depends_on = [
     "mindroom.history.run_checkpoint",
     "mindroom.history.types",
     "mindroom.llm",
-    "mindroom.participation_hook",
+    "mindroom.participation.hook",
     "mindroom.plugin_loop_hooks",
     "mindroom.providers.registry",
     "mindroom.tool_jobs.consumption",
@@ -5961,7 +5961,7 @@ visibility = [
     "mindroom.history.native",
     "mindroom.history.replay",
     "mindroom.history.request_messages",
-    "mindroom.participation_hook",
+    "mindroom.participation.hook",
     "mindroom.history.context_gauge",
 ]
 
@@ -7173,8 +7173,8 @@ depends_on = [
     "mindroom.matrix.guarded_rooms",
     "mindroom.mid_turn_judgment",
     "mindroom.orchestration.runtime",
-    "mindroom.participation",
-    "mindroom.participation_judgment",
+    "mindroom.participation.gate",
+    "mindroom.participation.judgment",
     "mindroom.post_response_effects",
     "mindroom.reply_lifecycle",
     "mindroom.reply_presentation",
@@ -7983,7 +7983,7 @@ visibility = [
     "mindroom.ai",
     "mindroom.execution_preparation",
     "mindroom.matrix_rtc.transcript",
-    "mindroom.participation_hook",
+    "mindroom.participation.hook",
     "mindroom.reply_turn.enrichment",
     "mindroom.user_turn_time",
 ]
@@ -15264,7 +15264,7 @@ visibility = [
     "mindroom.history.summary_input",
     "mindroom.history.unread_tool_results",
     "mindroom.loop_hooks",
-    "mindroom.participation_hook",
+    "mindroom.participation.hook",
 ]
 
 [[modules]]
@@ -15343,7 +15343,7 @@ visibility = [
     "mindroom.history.summary_input",
     "mindroom.knowledge_graph.episodes",
     "mindroom.memory.auto_flush",
-    "mindroom.participation_hook",
+    "mindroom.participation.hook",
     "mindroom.skill_learning.transcript",
 ]
 
@@ -15362,12 +15362,12 @@ depends_on = [
 visibility = ["mindroom.history.summarizer"]
 
 [[modules]]
-path = "mindroom.participation"
+path = "mindroom.participation.gate"
 depends_on = ["mindroom.judgment.state", "mindroom.logging_config"]
-visibility = ["mindroom.participation_hook", "mindroom.response_runner", "mindroom.participation_judgment"]
+visibility = ["mindroom.participation.hook", "mindroom.response_runner", "mindroom.participation.judgment"]
 
 [[modules]]
-path = "mindroom.participation_hook"
+path = "mindroom.participation.hook"
 depends_on = [
     "mindroom.ai_policy",
     "mindroom.history.conversation_text",
@@ -15377,7 +15377,7 @@ depends_on = [
     "mindroom.json_utils",
     "mindroom.judgment.state",
     "mindroom.llm",
-    "mindroom.participation",
+    "mindroom.participation.gate",
     "mindroom.attachments.storage",
     "mindroom.logging_config",
     "mindroom.memory.prompting",
@@ -15391,7 +15391,7 @@ visibility = [
     "mindroom.judgment.client",
     "mindroom.judgment.llm",
     "mindroom.mcp.results",
-    "mindroom.participation_hook",
+    "mindroom.participation.hook",
     "mindroom.private_storage.private_instance_identity_store",
     "mindroom.api.mcp_scim",
     "mindroom.api.script_gateway",
@@ -17870,14 +17870,14 @@ depends_on = [
 visibility = ["mindroom.response_runner", "mindroom.turn_plan"]
 
 [[modules]]
-path = "mindroom.participation_judgment"
+path = "mindroom.participation.judgment"
 depends_on = [
     "mindroom.ai_policy",
     "mindroom.config.judgment_resolution",
     "mindroom.entity_resolution",
     "mindroom.judgment.evaluator",
     "mindroom.judgment.state",
-    "mindroom.participation",
+    "mindroom.participation.gate",
     "mindroom.requester_identity",
 ]
 visibility = ["mindroom.response_runner"]

@@ -105,7 +105,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.memory.contracts import MemoryExposure
     from mindroom.message_target import MessageTarget
-    from mindroom.participation import ParticipationGate
+    from mindroom.participation.gate import ParticipationGate
     from mindroom.post_response_effects import PostResponseEffectsDeps, PostResponseEffectsSupport, ResponseOutcome
     from mindroom.reply_scope import ReplyRuntime, SpanHandle
     from mindroom.reply_turn.request import ResponseRequest

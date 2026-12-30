@@ -55,7 +55,7 @@ from mindroom.matrix_content_keys import (
     TOOL_TRACE_CONTENT_KEY,
 )
 from mindroom.mid_turn import MidTurnGate
-from mindroom.participation import ParticipationDecision
+from mindroom.participation.gate import ParticipationDecision
 from mindroom.reactive_triggers.matching import observed_room_message_denials
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import (
