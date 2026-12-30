@@ -27,7 +27,7 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.matrix._owned_session import MatrixCredentials, open_owned_matrix_session
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.orchestrator import _MultiAgentOrchestrator
-from tests.api.conftest import api_snapshot, make_api_app
+from tests.api.conftest import api_snapshot, commit_tool_change, make_api_app
 from tests.runtime_fakes import ready_runtime
 from tests.support.config_reload import make_config_reload_lifecycle
 
@@ -142,7 +142,7 @@ async def test_comment_only_edit_is_acknowledged(tmp_path: Path) -> None:
     assert lifecycle.status.status == "applied"
     assert lifecycle.status.fingerprint != current.source_fingerprint
     # The dashboard's generation advanced with the new bytes, so trigger delivery rebinds to it.
-    lifecycle.rebind_published_config_consumers.assert_called_once_with(lifecycle.fully_applied_config)
+    lifecycle.rebind_published_config_consumers.assert_called_once_with()
 
 
 @pytest.mark.asyncio
@@ -290,9 +290,74 @@ async def test_api_only_reload_publishes_an_accepted_sync_mode_edit(tmp_path: Pa
 
     live = api_snapshot(app)
     assert runtime.config_reload.status.status == "applied"
-    assert live.generation == live.editor_generation == staged.editor_generation
+    assert live.generation > staged.generation
+    assert live.editor_generation == staged.editor_generation
     assert live.runtime_config is runtime.config
     assert runtime.config.matrix_sync.mode == "sliding"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_repair", ["none", "newer_save", "failure"])
+async def test_api_only_mode_rollback_republishes_live_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    during_repair: str,
+) -> None:
+    """Repair publishes what actually runs, even if the saved source is different."""
+    paths = _paths(tmp_path)
+    paths.config_path.write_text("matrix_sync: {mode: classic}\n")
+    app = api_main.app
+    api_main.initialize_api_app(app, paths)
+    startup = load_config_into_app(paths, app).loaded_config()
+    runtime = _MultiAgentOrchestrator(runtime_paths=paths, config=startup, no_matrix=True)
+    runtime.running = True
+    api_main.bind_embedded_runtime(app, runtime.embedded_runtime())
+    lifecycle = runtime.config_reload
+
+    async def fail_after_publication(*_args: object) -> None:
+        assert runtime.config.matrix_sync.mode == "sliding"
+        msg = "failure after mode publication"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(runtime, "_emit_config_reloaded", fail_after_publication)
+    paths.config_path.write_text("matrix_sync: {mode: sliding}\n")
+    await lifecycle._apply_queued_config_reload()
+    assert lifecycle.status.status == "failed"
+    failed = api_snapshot(app)
+    assert failed.runtime_config is runtime.config
+    assert lifecycle.fully_applied_config is startup
+
+    paths.config_path.write_text("# Restore the original settings\nmatrix_sync:\n  mode: classic\n")
+    restored = load_config(paths)
+    assert restored.source_fingerprint != startup.source_fingerprint
+
+    async def during_rollback(*_args: object) -> None:
+        assert runtime.config is startup
+        if during_repair == "newer_save":
+            commit_tool_change(
+                {"matrix_sync": {"mode": "classic"}, "defaults": {"enable_streaming": False}},
+                paths,
+                loaded=restored,
+            )
+        if during_repair == "failure":
+            msg = "failure after repair publication"
+            raise RuntimeError(msg)
+
+    monkeypatch.setattr(runtime, "_emit_config_reloaded", during_rollback)
+    await lifecycle._apply_queued_config_reload()
+
+    live = api_snapshot(app)
+    assert live.runtime_config is not None
+    assert live.runtime_config.effective_reload_state() == runtime.config.effective_reload_state()
+    assert live.generation > failed.generation
+    assert lifecycle.status == ConfigReloadStatus(
+        status="failed" if during_repair == "failure" else "applied",
+        fingerprint=restored.source_fingerprint,
+    )
+    saved = load_config(paths)
+    assert live.source_fingerprint == saved.source_fingerprint
+    assert live.authored_config is not None
+    assert live.authored_config.effective_reload_state() == saved.effective_reload_state()
 
 
 @pytest.mark.asyncio

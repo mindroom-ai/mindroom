@@ -146,9 +146,11 @@ class ConfigReloadLifecycle:
     apply_update_plan: Callable[[Config, ConfigUpdatePlan], Awaitable[bool]]
     response_admission_gate: ResponseAdmissionGate
     before_runtime_replacement: Callable[[], Awaitable[None]]
+    # Acknowledge the editor's source only after the live plan (or a no-op) completes.
+    settle_api_config: Callable[[Config], bool]
     # Rebinds runtime consumers of the published API config: a load that changes no effective
     # config, such as a comment edit, still advances the API generation they are bound to.
-    rebind_published_config_consumers: Callable[[Config], None]
+    rebind_published_config_consumers: Callable[[], None]
     # Releases the background script launch fence a reload took; launches read the applied config this publishes.
     finish_reload: Callable[[], Awaitable[None]]
     # Presentation writes run after reply admission reopens.
@@ -335,9 +337,10 @@ class ConfigReloadLifecycle:
                 self._incomplete_config is None
                 and current_effective_config == new_effective_config == runtime_effective_config
             ):
-                logger.info("Configuration content unchanged; skipping publication")
+                logger.info("Configuration content unchanged; skipping replacement")
+                self.settle_api_config(new_config)
+                self.rebind_published_config_consumers()
                 self._record_applied(new_config)
-                self.rebind_published_config_consumers(new_config)
                 return False
             repair_config = self._incomplete_config
             if repair_config is None and runtime_effective_config != current_effective_config:
@@ -408,8 +411,10 @@ class ConfigReloadLifecycle:
                 # published or the reload failed, and still under the lock, so a plugin reload waiting for it never
                 # shares a fence this reload then ends.
                 await self.finish_reload()
-        if not self.shutting_down:
-            self._record_applied(requested_config)
+            if not self.shutting_down:
+                if self.settle_api_config(requested_config):
+                    self.rebind_published_config_consumers()
+                self._record_applied(requested_config)
         return updated
 
     def _plan_config_transition(self, current_config: Config, new_config: Config) -> ConfigUpdatePlan:

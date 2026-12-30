@@ -193,8 +193,8 @@ def _publish_committed_runtime_config(
     publish_api_payload(api_app, authored_payload)
 
 
-def test_config_lifecycle_published_snapshot_owns_optional_runtime_fields(tmp_path: Path) -> None:
-    """Snapshot publication should preserve, replace, and clear every committed field centrally."""
+def test_config_lifecycle_discards_source_only_on_runtime_move(tmp_path: Path) -> None:
+    """Reinitializing an app preserves its pending source only for the same runtime."""
     first_runtime = constants.resolve_primary_runtime_paths(
         config_path=tmp_path / "first.yaml",
         process_env={},
@@ -205,35 +205,37 @@ def test_config_lifecycle_published_snapshot_owns_optional_runtime_fields(tmp_pa
     )
     runtime_config = validate_config_with_runtime(_authored_config_payload("old"), first_runtime)
     load_error = ValueError("broken source")
-    snapshot = config_lifecycle.ApiSnapshot(
+    app = FastAPI()
+    main.initialize_api_app(app, first_runtime)
+    state = config_lifecycle.require_api_state(app)
+    state.snapshot = config_lifecycle.ApiSnapshot(
         generation=7,
+        editor_generation=8,
         runtime_paths=first_runtime,
         runtime_config=runtime_config,
         load_error=load_error,
         source_fingerprint="old-source",
+        mode_reload_pending=True,
     )
 
-    preserved = config_lifecycle._published_snapshot(snapshot, increment_generation=False)
-
-    assert preserved.generation == 7
+    main.initialize_api_app(app, first_runtime)
+    preserved = state.snapshot
     assert preserved.runtime_paths == first_runtime
     assert preserved.runtime_config is runtime_config
     assert preserved.load_error is load_error
     assert preserved.source_fingerprint == "old-source"
+    assert preserved.mode_reload_pending
 
-    cleared = config_lifecycle._published_snapshot(
-        snapshot,
-        runtime_paths=second_runtime,
-        runtime_config=None,
-        load_error=None,
-        source_fingerprint=None,
-    )
-
-    assert cleared.generation == 8
+    main.initialize_api_app(app, second_runtime)
+    cleared = state.snapshot
+    assert cleared.generation > preserved.generation
+    assert cleared.editor_generation > preserved.editor_generation
     assert cleared.runtime_paths == second_runtime
     assert cleared.runtime_config is None
+    assert cleared.authored_config is None
     assert cleared.load_error is None
     assert cleared.source_fingerprint is None
+    assert not cleared.mode_reload_pending
 
 
 def _supabase_settings(url: str | None, anon_key: str | None) -> auth._ApiAuthSettings:

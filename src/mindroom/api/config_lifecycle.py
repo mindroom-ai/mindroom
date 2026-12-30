@@ -6,7 +6,6 @@ import threading
 import weakref
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
-from enum import Enum, auto
 from typing import TYPE_CHECKING
 
 from fastapi import FastAPI, HTTPException, Request
@@ -56,7 +55,7 @@ __all__ = [
     "embedded_room_api_app",
     "last_good_runtime_config",
     "load_config_into_app",
-    "publish_deferred_config",
+    "publish_runtime_config",
     "publish_runtime_paths",
     "read_app_committed_runtime_config",
     "read_authored_config",
@@ -78,25 +77,12 @@ _REGISTERED_API_APPS: weakref.WeakSet[FastAPI] = weakref.WeakSet()
 _REGISTERED_API_APPS_LOCK = threading.Lock()
 
 
-@dataclass(frozen=True)
-class _DeferredEdit:
-    """An authored sync-mode change awaiting publication by the reload owner."""
-
-    config: Config
-    generation: int
-
-
 @dataclass
 class ApiSnapshot:
-    """One published API runtime snapshot.
+    """The API's live config and the last observed config source.
 
-    ``generation`` is what runtime consumers bind to. A deferred edit only
-    advances the dashboard's ``editor_generation``. ``revision`` advances on every
-    publication without exception, including ones that deliberately leave the
-    generation alone -- a refused or failed load. Writers compare-and-swap on
-    ``revision``: a request that pinned a snapshot before such a publication
-    would otherwise still pass a generation check and commit its stale copy of
-    the payload over whatever the operator had just edited on disk.
+    Runtime consumers bind to ``generation``; editors compare ``editor_generation``.
+    Writers also compare-and-swap on ``revision``, which advances on every publication.
     """
 
     generation: int
@@ -106,17 +92,14 @@ class ApiSnapshot:
     load_error: Exception | None = None
     source_fingerprint: str | None = None
     uses_includes: bool = False
-    deferred_edit: _DeferredEdit | None = None
-
-    @property
-    def editor_generation(self) -> int:
-        """Return the generation of the saved source, even if runtime has not applied it."""
-        return self.generation if self.deferred_edit is None else self.deferred_edit.generation
+    editor_generation: int = 0
+    saved_config: Config | None = None
+    mode_reload_pending: bool = False
 
     @property
     def authored_config(self) -> Config | None:
         """Return the last validated editor config."""
-        return self.runtime_config if self.deferred_edit is None else self.deferred_edit.config
+        return self.saved_config or self.runtime_config
 
 
 def snapshot_oauth_providers(snapshot: ApiSnapshot) -> Mapping[str, OAuthProvider]:
@@ -228,37 +211,6 @@ def _request_or_current_snapshot(request: Request) -> ApiSnapshot:
     return require_api_state(request.app).snapshot
 
 
-class _Keep(Enum):
-    """Default for a ``_published_snapshot`` field the caller leaves unchanged."""
-
-    FIELD = auto()
-
-
-def _published_snapshot(
-    snapshot: ApiSnapshot,
-    *,
-    increment_generation: bool = True,
-    runtime_paths: constants.RuntimePaths | _Keep = _Keep.FIELD,
-    runtime_config: Config | None | _Keep = _Keep.FIELD,
-    load_error: Exception | None | _Keep = _Keep.FIELD,
-    source_fingerprint: str | None | _Keep = _Keep.FIELD,
-    uses_includes: bool | _Keep = _Keep.FIELD,
-    deferred_edit: _DeferredEdit | None = None,
-) -> ApiSnapshot:
-    """Return ``snapshot`` with the given fields as one new publication, always with a fresh commit revision."""
-    return replace(
-        snapshot,
-        generation=snapshot.editor_generation + 1 if increment_generation else snapshot.generation,
-        revision=snapshot.revision + 1,
-        runtime_paths=snapshot.runtime_paths if runtime_paths is _Keep.FIELD else runtime_paths,
-        runtime_config=snapshot.runtime_config if runtime_config is _Keep.FIELD else runtime_config,
-        load_error=snapshot.load_error if load_error is _Keep.FIELD else load_error,
-        source_fingerprint=snapshot.source_fingerprint if source_fingerprint is _Keep.FIELD else source_fingerprint,
-        uses_includes=snapshot.uses_includes if uses_includes is _Keep.FIELD else uses_includes,
-        deferred_edit=deferred_edit,
-    )
-
-
 def _publish_config_source(
     api_app: FastAPI,
     current: ApiSnapshot,
@@ -269,44 +221,56 @@ def _publish_config_source(
     load_error: Exception | None = None,
     increment_generation: bool = True,
 ) -> ApiSnapshot:
-    """Show saved mode edits in the editor without publishing them to embedded consumers."""
-    deferred_edit = None
-    if (
-        config is not None
-        and current.runtime_config is not None
-        and app_state(api_app).embedded is not None
-        and config.matrix_sync.mode != current.runtime_config.matrix_sync.mode
-    ):
-        deferred_edit = _DeferredEdit(config, current.editor_generation + increment_generation)
-    return _published_snapshot(
+    """Publish edits to the editor; once a mode change is pending only reload may publish live."""
+    runtime = current.runtime_config
+    mode_changed = config is not None and runtime is not None and config.matrix_sync.mode != runtime.matrix_sync.mode
+    pending = app_state(api_app).embedded is not None and (current.mode_reload_pending or mode_changed)
+    return replace(
         current,
-        increment_generation=deferred_edit is None and (increment_generation or current.deferred_edit is not None),
-        runtime_config=config if config is not None and deferred_edit is None else _Keep.FIELD,
+        generation=current.generation + (increment_generation and not pending),
+        editor_generation=current.editor_generation + increment_generation,
+        revision=current.revision + 1,
+        runtime_config=runtime if pending else config or runtime,
+        saved_config=config or current.authored_config,
         load_error=load_error,
         source_fingerprint=source_fingerprint,
         uses_includes=uses_includes,
-        deferred_edit=deferred_edit,
+        mode_reload_pending=pending,
     )
 
 
-def publish_deferred_config(api_app: FastAPI, runtime_paths: constants.RuntimePaths, config: Config) -> None:
-    """Make the reload owner's accepted mode edit live without replacing newer saved source."""
+def publish_runtime_config(
+    api_app: FastAPI,
+    runtime_paths: constants.RuntimePaths,
+    config: Config,
+    *,
+    settled: bool = False,
+) -> bool:
+    """Mirror a mode reload's live config and report whether consumers need to rebind.
+
+    Repair can publish an older config while the editor holds different bytes.
+    Only completing the reload of the current source ends the deferral.
+    """
     state = require_api_state(api_app)
     with state.config_lock:
         current = state.snapshot
-        if (
-            current.runtime_paths == runtime_paths
-            and current.deferred_edit is not None
-            and config.source_fingerprint is not None
-            and config.source_fingerprint == current.source_fingerprint
+        if current.runtime_paths != runtime_paths or not current.mode_reload_pending:
+            return False
+        if settled and (
+            current.load_error is not None
+            or config.source_fingerprint is None
+            or config.source_fingerprint != current.source_fingerprint
         ):
-            state.snapshot = replace(
-                current,
-                generation=current.editor_generation,
-                revision=current.revision + 1,
-                runtime_config=config,
-                deferred_edit=None,
-            )
+            return False
+        changed = current.runtime_config is not config
+        state.snapshot = replace(
+            current,
+            generation=current.generation + changed,
+            revision=current.revision + 1,
+            runtime_config=config,
+            mode_reload_pending=not settled,
+        )
+        return changed
 
 
 def publish_runtime_paths(state: ApiState, runtime_paths: constants.RuntimePaths) -> bool:
@@ -315,17 +279,11 @@ def publish_runtime_paths(state: ApiState, runtime_paths: constants.RuntimePaths
     with _REGISTERED_API_APPS_LOCK, state.config_lock:
         current = state.snapshot
         changed = current.runtime_paths != runtime_paths
-        state.snapshot = (
-            _published_snapshot(
-                current,
-                runtime_paths=runtime_paths,
-                runtime_config=None,
-                load_error=None,
-                source_fingerprint=None,
-                uses_includes=False,
-            )
-            if changed
-            else _published_snapshot(current)
+        state.snapshot = replace(
+            ApiSnapshot(generation=current.generation, runtime_paths=runtime_paths) if changed else current,
+            generation=current.generation + 1,
+            editor_generation=current.editor_generation + 1,
+            revision=current.revision + 1,
         )
     return changed
 
@@ -401,7 +359,7 @@ def commit_dashboard_config(
         raise HTTPException(status_code=500, detail=f"Failed to save configuration: {exc!s}") from exc
     assert published is not None
     # The save replaced exactly the pinned config: the writer's revision check proved nothing was published between.
-    if published.deferred_edit is None:
+    if not published.mode_reload_pending:
         _reconcile_knowledge_mode(pinned.runtime_config, commit.config, pinned.runtime_paths)
     return published
 
@@ -508,14 +466,17 @@ def load_config_into_app(
     return attempt
 
 
-def _loaded_runtime_config(snapshot: ApiSnapshot) -> tuple[Config, constants.RuntimePaths]:
-    """Return the snapshot's validated runtime config and runtime, or raise its load failure or the missing-config error."""
-    error = snapshot.load_error
+def _loaded_config(config: Config | None, error: Exception | None) -> Config:
+    """Return a validated config or raise its load failure or the missing-config error."""
     if isinstance(error, CONFIG_LOAD_USER_ERROR_TYPES):
         raise HTTPException(status_code=422, detail=config_error_detail(error))
-    if error is not None or snapshot.runtime_config is None:
+    if error is not None or config is None:
         raise HTTPException(status_code=500, detail="Failed to load configuration")
-    return snapshot.runtime_config, snapshot.runtime_paths
+    return config
+
+
+def _loaded_runtime_config(snapshot: ApiSnapshot) -> tuple[Config, constants.RuntimePaths]:
+    return _loaded_config(snapshot.runtime_config, snapshot.load_error), snapshot.runtime_paths
 
 
 def read_app_committed_runtime_config(
@@ -537,9 +498,7 @@ def read_committed_runtime_config(
 def read_authored_config(request: Request) -> Config:
     """Read the validated saved config for editing, even if the running bots declined it."""
     snapshot = _request_or_current_snapshot(request)
-    if snapshot.deferred_edit is not None:
-        return snapshot.deferred_edit.config
-    return _loaded_runtime_config(snapshot)[0]
+    return _loaded_config(snapshot.authored_config, snapshot.load_error)
 
 
 def last_good_runtime_config(request: Request) -> Config | None:

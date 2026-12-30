@@ -844,10 +844,14 @@ async def test_trigger_keeps_delivering_after_rejected_sync_mode_edit(
     assert _post_signed(trigger_api, nonce="before-rejection").status_code == 202
 
     generation_header = config_lifecycle.CONFIG_GENERATION_HEADER
+    original_editor_generation = client.post("/api/config/load").headers[generation_header]
     edit = {**before.runtime_config.authored_model_dump(), "matrix_sync": {"mode": "sliding"}}
     if writer == "dashboard":
-        saved = client.put("/api/config/save", json=edit, headers={generation_header: str(before.generation)})
-        assert saved.status_code == 200
+        client.put(
+            "/api/config/save",
+            json=edit,
+            headers={generation_header: original_editor_generation},
+        ).raise_for_status()
     elif writer == "tool":
         commit_tool_change(edit, paths, loaded=before.runtime_config)
     else:
@@ -861,11 +865,10 @@ async def test_trigger_keeps_delivering_after_rejected_sync_mode_edit(
     assert _post_signed(trigger_api, body=_body(event_id="after-rejection"), nonce="after-rejection").status_code == 202
     assert execute.call_args.kwargs["config"] is before.runtime_config
     authored = client.post("/api/config/load")
-    assert authored.status_code == 200
     assert authored.json()["matrix_sync"]["mode"] == "sliding"
-    assert authored.headers[generation_header] != str(before.generation)
-    restored = {**edit, "matrix_sync": {"mode": "classic"}}
-    stale = client.put("/api/config/save", json=restored, headers={generation_header: str(before.generation)})
+    assert authored.headers[generation_header] != original_editor_generation
+    restored = before.runtime_config.authored_model_dump()
+    stale = client.put("/api/config/save", json=restored, headers={generation_header: original_editor_generation})
     assert stale.status_code == 409
     raw = client.get("/api/config/raw")
     assert raw.status_code == 200
@@ -877,6 +880,13 @@ async def test_trigger_keeps_delivering_after_rejected_sync_mode_edit(
         headers={generation_header: raw.headers[generation_header]},
     )
     assert saved.status_code == 200
+    assert config_lifecycle.require_api_state(app).snapshot.runtime_config is before.runtime_config
+
+    await runtime.config_reload._apply_queued_config_reload()
+
+    assert runtime.config_reload.status.status == "applied"
+    assert client.post("/api/config/load").headers[generation_header] == saved.headers[generation_header]
+    assert _post_signed(trigger_api, body=_body(event_id="after-restore"), nonce="after-restore").status_code == 202
 
 
 @pytest.mark.asyncio
