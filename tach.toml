@@ -14046,7 +14046,7 @@ from = ["mindroom.tool_system.events"]
 visibility = ["mindroom.response_turn"]
 
 [[interfaces]]
-expose = ["tool_entry_live_started_at", "tool_trace_identity", "tool_traces_match"]
+expose = ["render_canonical_tool_markdown", "tool_entry_live_started_at", "tool_trace_identity", "tool_traces_match"]
 from = ["mindroom.tool_system.events"]
 visibility = ["mindroom.streaming"]
 
