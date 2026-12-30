@@ -22,6 +22,8 @@ All commands below are run from `local/instances/deploy/`.
 
 ### 1. Create an Instance
 
+Choose one `create` example below, or follow the [fresh upstream Synapse setup](#fresh-upstream-synapse-setup).
+
 ```bash
 cd local/instances/deploy
 
@@ -34,15 +36,34 @@ cd local/instances/deploy
 # Instance with lightweight Tuwunel Matrix server
 ./deploy.py create myapp --matrix tuwunel
 
-# Instance with full Synapse Matrix server (PostgreSQL + Redis)
-./deploy.py create myapp --matrix synapse
-
 # Instance with custom domain and authentication
 ./deploy.py create myapp --domain myapp.example.com --auth authelia
 
 # Full setup: Matrix + Authentication
 ./deploy.py create myapp --domain myapp.example.com --matrix tuwunel --auth authelia
 ```
+
+#### Fresh upstream Synapse setup
+
+Before `create`, choose an unused instance name and verify that `envs/<instance>.env`, `envs/<instance>.matrix-hosts.yml`, and the instance directory under `defaults.data_dir_base` in `instances.json` (or `instance_data/` beside `deploy.py` if no base is saved) do not exist.
+Confirm that the Docker project name is unused and its [named volumes](#data-storage) do not exist, including `<instance>_sandbox-workspace`.
+A missing registry is not evidence of freshness; this is not a migration for an existing instance.
+Leave `MINDROOM_DATA_BASE` unset to preserve your saved custom base, since a nonempty override becomes the default for future creates.
+The upstream tag below is an example; add your API keys when the editor opens.
+
+```bash
+(
+  instance=myapp
+  unset MINDROOM_DATA_BASE SYNAPSE_IMAGE INSTANCE_NAME DATA_DIR INSTANCE_ENV_FILE &&
+    ./deploy.py create "$instance" --matrix synapse &&
+    printf '%s\n' 'SYNAPSE_IMAGE=matrixdotorg/synapse:v1.167.1' >> "envs/$instance.env" &&
+    nano "envs/$instance.env" &&
+    ./deploy.py start "$instance"
+)
+```
+
+Run the same `unset` before each later `start` or `restart` so Compose uses the instance env file.
+Even an empty exported `SYNAPSE_IMAGE` overrides `--env-file`; an effective unset or empty value selects the older fork image `ghcr.io/mindroom-ai/mindroom-synapse:develop`.
 
 ### 2. Configure Your Instance
 
@@ -169,12 +190,10 @@ Output:
 ```
 
 ### Running Multiple Instances Simultaneously
-```bash
-# Create and start production instance with Synapse
-./deploy.py create prod --domain prod.mindroom.com --matrix synapse
-nano envs/prod.env  # Add API keys
-./deploy.py start prod
 
+For the production instance, follow the [fresh upstream Synapse setup](#fresh-upstream-synapse-setup) with `instance=prod` and add `--domain prod.mindroom.com` to `create`.
+
+```bash
 # Create and start development instance with Tuwunel
 ./deploy.py create dev --domain dev.mindroom.com --matrix tuwunel
 nano envs/dev.env  # Add API keys
@@ -200,7 +219,7 @@ nano envs/test.env  # Add API keys
 ### Synapse (Full-featured)
 - **When to use**: Production, large deployments, when you need all Matrix features
 - **Resources**: ~500MB+ RAM, PostgreSQL, Redis
-- **Command**: `--matrix synapse`
+- **Setup**: [Fresh upstream Synapse](#fresh-upstream-synapse-setup)
 - **Features**: Complete Matrix spec implementation, battle-tested
 
 ### No Matrix
@@ -337,12 +356,12 @@ docker logs {instance_name}-tuwunel
 The system uses parameterized Docker Compose files:
 - `docker-compose.yml` - Base MindRoom services (runtime + bundled dashboard/API)
 - `docker-compose.tuwunel.yml` - Adds the MindRoom Tuwunel fork (`ghcr.io/mindroom-ai/mindroom-tuwunel:latest`)
-- `docker-compose.synapse.yml` - Adds the MindRoom Synapse fork (`ghcr.io/mindroom-ai/mindroom-synapse:develop`) with PostgreSQL and Redis
+- `docker-compose.synapse.yml` - Adds Synapse with PostgreSQL and Redis (see [fresh upstream Synapse setup](#fresh-upstream-synapse-setup))
 
 Container names use `${INSTANCE_NAME}` prefix to avoid conflicts.
 
 ### Direct Docker Compose Usage
-You can also use Docker Compose directly:
+For an already initialized Tuwunel instance, you can also use Docker Compose directly:
 ```bash
 # From project root
 docker compose --env-file local/instances/deploy/envs/myapp.env \
@@ -350,6 +369,16 @@ docker compose --env-file local/instances/deploy/envs/myapp.env \
   -f local/instances/deploy/docker-compose.tuwunel.yml \
   -f local/instances/deploy/docker-compose.wellknown.yml \
   -p myapp up -d
+```
+
+### Check the Synapse Compose Image
+
+From `local/instances/deploy/`, inspect Synapse's images without starting services (replace `myapp` with your instance name); use `deploy.py start` for first startup so it prepares the runtime config, data directories, and external `mynetwork`.
+
+```bash
+env -u SYNAPSE_IMAGE -u INSTANCE_NAME -u DATA_DIR -u INSTANCE_ENV_FILE \
+  docker compose --env-file envs/myapp.env -f docker-compose.yml \
+  -f docker-compose.synapse.yml -f docker-compose.wellknown.yml -p myapp config --images
 ```
 
 ## Environment Variables
@@ -425,23 +454,11 @@ echo "ANTHROPIC_API_KEY=sk-ant-..." >> envs/dev.env
 ```
 
 ### Production Setup
-```bash
-# Create production instance with Synapse
-./deploy.py create prod \
-  --domain mindroom.example.com \
-  --matrix synapse
 
-# Configure with production API keys
-nano envs/prod.env
-
-# Start the instance
-./deploy.py start prod
-
-# Attach Traefik to mynetwork before relying on the HTTPS/domain routes above.
-# Match its entrypoint and certresolver names to the instance's TRAEFIK_* settings.
-# The provided compose files use Traefik labels, not nginx configuration.
-./deploy.py list
-```
+Follow the [fresh upstream Synapse setup](#fresh-upstream-synapse-setup) with `instance=prod`, add `--domain mindroom.example.com` to `create`, and enter your production API keys when editing the env file.
+Attach Traefik to `mynetwork` before relying on the HTTPS/domain routes, and match its entrypoint and certresolver names to the instance's `TRAEFIK_*` settings.
+The provided Compose files use Traefik labels, not nginx configuration.
+Run `./deploy.py list` to see the instance's ports.
 
 The homeserver refuses anonymous self-registration; create your own account as described in [Matrix Registration](#matrix-registration).
 
