@@ -8,7 +8,6 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from mindroom import response_attempt as response_attempt_module
 from mindroom.cancellation import (
     _SYNC_RESTART_CANCEL_MSG,
     USER_STOP_CANCEL_MSG,
@@ -17,7 +16,8 @@ from mindroom.cancellation import (
 )
 from mindroom.final_delivery import Cancelled
 from mindroom.message_target import MessageTarget
-from mindroom.response_attempt import (
+from mindroom.reply_turn import attempt as response_attempt_module
+from mindroom.reply_turn.attempt import (
     ResponseAttemptDeps,
     ResponseAttemptRequest,
     ResponseAttemptRunner,

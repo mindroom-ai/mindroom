@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from mindroom.agent_loop.model_loop import ModelCallBudget
-from mindroom.agent_run_context import append_knowledge_availability_enrichment
 from mindroom.ai_policy import team_ai_policy_scope, with_ai_policy_scope
 from mindroom.ai_run_metadata import build_prepared_history_metadata_content, model_payload
 from mindroom.ai_runtime import reply_ended_for_follow_up
@@ -37,6 +36,7 @@ from mindroom.history.runtime import note_prepared_history_timing
 from mindroom.history.session_context import load_bound_scope_session
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.hooks.enrichment import render_enrichment_block, render_system_enrichment_block
+from mindroom.knowledge.enrichment import append_knowledge_availability_enrichment
 from mindroom.llm.messages import Message, render_transient_context, wake_prompt_event
 from mindroom.llm.provider import ModelRequest, RequestOverrides
 from mindroom.llm.request_context import (
@@ -47,7 +47,6 @@ from mindroom.llm.request_context import (
 )
 from mindroom.llm.runs import RunStatus, TeamRunRecord, run_tool_executions
 from mindroom.logging_config import exception_log_fields, get_logger
-from mindroom.logging_text import text_log_field
 from mindroom.loop_hooks import HookTurn, leader_loop_hooks, offered_tool_output_version
 from mindroom.metadata_merge import deep_merge_metadata
 from mindroom.model_usage import context_input_tokens_from_counts
@@ -96,6 +95,7 @@ from mindroom.tool_jobs.notices import turn_start_job_context_messages
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled
 from mindroom.tool_system.context_bound_streams import closing_async_stream, context_bound_async_stream
 from mindroom.tool_system.events import FailedReply, StructuredStreamChunk
+from mindroom.tool_system.logging_text import text_log_field
 from mindroom.tool_system.runtime_context import detached_tool_scope, live_config_context
 from mindroom.tool_system.worker_routing import execution_channel
 from mindroom.turn_model import ModelScope, TurnModel, resolve_team_turn_models, resolve_turn_model

@@ -8,8 +8,8 @@ from typing import TYPE_CHECKING, Any, Literal
 import httpx
 
 from mindroom.logging_config import get_logger
-from mindroom.logging_text import text_log_field
 from mindroom.tool_system.authoring import Toolkit, tool
+from mindroom.tool_system.logging_text import text_log_field
 from mindroom.tools.native_helpers import (
     format_http_error,
     reject_unexpected_args,

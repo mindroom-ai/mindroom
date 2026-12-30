@@ -10,7 +10,6 @@ from uuid import uuid4
 
 from mindroom.llm.media import Image
 from mindroom.logging_config import get_logger
-from mindroom.logging_text import text_log_field
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.declarations import (
     ConfigField,
@@ -20,6 +19,7 @@ from mindroom.tool_system.declarations import (
     ToolStatus,
     bool_config_field,
 )
+from mindroom.tool_system.logging_text import text_log_field
 from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tools.native_helpers import reject_unexpected_args, require_enabled_action, restrict_actions

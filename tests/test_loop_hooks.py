@@ -58,7 +58,7 @@ from mindroom.llm.runs import FailingTool, RunRecord, ToolExecution
 from mindroom.llm.tool_search import resolve_call_tool_calls
 from mindroom.loop_hooks import HookTurn, agent_loop_hooks, leader_loop_hooks
 from mindroom.mid_turn import MidTurnGate, MidTurnMode
-from mindroom.participation import ParticipationDecision, ParticipationGate
+from mindroom.participation.gate import ParticipationDecision, ParticipationGate
 from mindroom.providers import registry as provider_registry
 from mindroom.providers.anthropic.native_compaction import native_replay_messages_for_route
 from mindroom.providers.anthropic.wire import format_claude_messages

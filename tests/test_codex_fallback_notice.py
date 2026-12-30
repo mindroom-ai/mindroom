@@ -25,7 +25,7 @@ from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.llm.errors import ProviderError, RateLimited
 from mindroom.llm.provider import ModelRequest, ModelSelected
 from mindroom.message_target import MessageTarget
-from mindroom.participation import ParticipationDecision
+from mindroom.participation.gate import ParticipationDecision
 from mindroom.providers.login_notices import (
     FallbackLoginNotice,
     disconnected_notice_sent,

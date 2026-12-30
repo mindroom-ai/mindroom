@@ -17,12 +17,13 @@ from unittest.mock import Mock
 import pytest
 from pydantic import TypeAdapter
 
-from mindroom import _headless_gateway, execution_preparation
+from mindroom import execution_preparation
 from mindroom import headless as sdk
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.cli import headless_runs, headless_worker
 from mindroom.cli.headless_turn import _result_fields
 from mindroom.config.main import Config
+from mindroom.headless_runtime import gateway as _headless_gateway
 from mindroom.history.runtime import finalize_history_preparation
 from mindroom.providers import registry
 from mindroom.providers.openai.responses import ResponsesAdapter
@@ -40,8 +41,8 @@ if TYPE_CHECKING:
 
     from starlette.types import ASGIApp
 
-    from mindroom._headless_config import ValidatedConfig
     from mindroom.constants import RuntimePaths
+    from mindroom.headless_runtime.config import ValidatedConfig
     from tests.headless_cli_helpers import Cli
 
 

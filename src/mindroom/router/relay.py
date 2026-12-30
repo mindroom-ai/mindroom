@@ -39,9 +39,9 @@ from mindroom.matrix_content_keys import (
     SUPPRESS_PUSH_KEY,
 )
 from mindroom.mid_turn import MidTurnMode
+from mindroom.router.judgment import ResponderSelection, judge_thread_responder
 from mindroom.router.route_event import build_route_content
-from mindroom.routing import suggest_responder_for_message
-from mindroom.routing_judgment import ResponderSelection, judge_thread_responder
+from mindroom.router.selection import suggest_responder_for_message
 from mindroom.teams.formation import TeamOutcome
 from mindroom.thread_utils import (
     get_agents_in_thread,

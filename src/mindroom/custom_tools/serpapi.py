@@ -9,8 +9,8 @@ from urllib.parse import quote, quote_plus
 import serpapi
 
 from mindroom.logging_config import get_logger
-from mindroom.logging_text import text_log_field
 from mindroom.tool_system.authoring import Toolkit, tool
+from mindroom.tool_system.logging_text import text_log_field
 
 if TYPE_CHECKING:
     from collections.abc import Callable

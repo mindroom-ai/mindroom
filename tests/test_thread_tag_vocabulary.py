@@ -12,11 +12,11 @@ from weakref import WeakValueDictionary
 import nio
 import pytest
 
-from mindroom import thread_tag_vocabulary
 from mindroom.config.main import Config
 from mindroom.matrix.client_session import _RoomStateResponse
 from mindroom.matrix_filtered_state import AUTHORIZATION_STATE_TYPES
-from mindroom.thread_tag_vocabulary import (
+from mindroom.thread_summary import tag_vocabulary as thread_tag_vocabulary
+from mindroom.thread_summary.tag_vocabulary import (
     _MAX_TRACKED_ROOM_SCOPES,
     _REBUILD_BOUNDARY_HOUR,
     _REBUILD_FAILURE_RETRY_DELAY,

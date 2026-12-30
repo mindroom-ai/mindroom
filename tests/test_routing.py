@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, cast
 import nio
 import pytest
 
-import mindroom.routing
+import mindroom.router.selection
 import mindroom.thread_utils
 from mindroom.agent_descriptions import describe_agent
 from mindroom.config.agent import AgentConfig
@@ -22,7 +22,7 @@ from mindroom.entity_resolution import entity_identity_registry
 from mindroom.llm.errors import ProviderError
 from mindroom.matrix.identity import MatrixID
 from mindroom.requester_identity import mindroom_user_id
-from mindroom.routing_judgment import ResponderSelection
+from mindroom.router.judgment import ResponderSelection
 from mindroom.tool_system.registry import builtin_tool_registry
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
 from tests.identity_helpers import persist_entity_accounts
@@ -48,7 +48,7 @@ async def suggest_responder_for_message(
     thread_history: Sequence[ResolvedVisibleMessage] = (),
 ) -> ResponderSelection | None:
     """Run routing for a message in a room's main timeline with the test config's bound runtime context."""
-    return await mindroom.routing.suggest_responder_for_message(
+    return await mindroom.router.selection.suggest_responder_for_message(
         message,
         agents,
         config,

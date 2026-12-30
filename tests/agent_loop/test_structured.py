@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 
 from mindroom.agent_loop.structured import output_format_prompt, parse_structured
 from mindroom.llm.provider import Capabilities, json_output_prompt
-from mindroom.routing import _RoutingSuggestion
+from mindroom.router.selection import _RoutingSuggestion
 from mindroom.teams.formation import _TeamModeDecision
 from mindroom.thread_summary.generation import _ThreadEnrichment, _ThreadSummary
 from mindroom.topic_generator import _RoomTopic

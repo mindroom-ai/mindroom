@@ -6,7 +6,7 @@ import asyncio
 
 import pytest
 
-from mindroom.participation import ParticipationDecision, ParticipationGate
+from mindroom.participation.gate import ParticipationDecision, ParticipationGate
 
 
 @pytest.mark.asyncio

@@ -23,9 +23,9 @@ from mindroom.judgment.evaluator import create_choice_evaluator
 from mindroom.judgment.state import ChoiceQuestion, JudgmentMessage, fit_judgment_request
 from mindroom.llm.provider import RequestOverrides
 from mindroom.logging_config import get_logger
-from mindroom.logging_text import text_log_field
 from mindroom.providers import registry as provider_registry
 from mindroom.teams.spec import TeamMode
+from mindroom.tool_system.logging_text import text_log_field
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

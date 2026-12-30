@@ -8,8 +8,8 @@ import wikipedia
 from wikipedia.exceptions import DisambiguationError
 
 from mindroom.logging_config import get_logger
-from mindroom.logging_text import text_log_field
 from mindroom.tool_system.authoring import Toolkit, tool
+from mindroom.tool_system.logging_text import text_log_field
 
 __all__ = ["WikipediaTools"]
 

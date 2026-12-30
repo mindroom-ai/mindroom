@@ -18,8 +18,8 @@ from mindroom.config.main import Config
 from mindroom.constants import TEAM_MODEL_PREFIX
 from mindroom.llm.request_context import bind_logging_config
 from mindroom.logging_config import text_shape
-from mindroom.logging_text import text_log_field
 from mindroom.tool_system.call_record import recording_tool_call_summaries
+from mindroom.tool_system.logging_text import text_log_field
 from mindroom.tool_system.runtime_context import member_tool_scope
 from mindroom.tool_system.worker_routing import (
     ExecutionChannel,

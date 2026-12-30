@@ -27,8 +27,8 @@ from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import RunMetrics, TokenCounts
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption
-from mindroom.participation import ParticipationGate
-from mindroom.participation_hook import _external_decision_messages
+from mindroom.participation.gate import ParticipationGate
+from mindroom.participation.hook import _external_decision_messages
 from mindroom.prompts import BACKGROUND_JOBS_FOLLOW_UP_PROMPT
 from mindroom.providers.errors import missing_api_key_error
 from mindroom.response_turn import (

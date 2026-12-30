@@ -18,10 +18,10 @@ from mindroom.interactive_models import (
     valid_recommended_key,
 )
 from mindroom.logging_config import get_logger
-from mindroom.logging_text import text_log_field
 from mindroom.matrix.client_delivery import send_room_event_result
 from mindroom.matrix.message_builder import build_reaction_content
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
+from mindroom.tool_system.logging_text import text_log_field
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

@@ -11,11 +11,11 @@ import pytest_asyncio
 
 from mindroom.config.models import ModelPricing
 from mindroom.live_frames import subagents as subagents_module
-from mindroom.live_frames import workflow as workflow_frames_module
 from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
 from mindroom.matrix.large_messages import fits_one_event
 from mindroom.script_runs.models import ScriptRunState
 from mindroom.script_runs.reasons import PLUGIN_TOOLS_CHANGED
+from mindroom.workflow_runs import live_publisher as workflow_frames_module
 from mindroom.workflow_runs import view as view_module
 from mindroom.workflow_runs.graph import graph_meta, node_label
 from mindroom.workflow_runs.models import WorkflowNode, WorkflowNodeState, WorkflowRunState
