@@ -22,6 +22,8 @@ All commands below are run from `local/instances/deploy/`.
 
 ### 1. Create an Instance
 
+Choose one of these `create` commands for a new instance.
+
 ```bash
 cd local/instances/deploy
 
@@ -34,8 +36,9 @@ cd local/instances/deploy
 # Instance with lightweight Tuwunel Matrix server
 ./deploy.py create myapp --matrix tuwunel
 
-# Instance with full Synapse Matrix server (PostgreSQL + Redis)
-./deploy.py create myapp --matrix synapse
+# Fresh instance with upstream Synapse (PostgreSQL + Redis)
+./deploy.py create myapp --matrix synapse &&
+  printf '%s\n' 'SYNAPSE_IMAGE=matrixdotorg/synapse:v1.167.1' >> envs/myapp.env
 
 # Instance with custom domain and authentication
 ./deploy.py create myapp --domain myapp.example.com --auth authelia
@@ -58,6 +61,20 @@ ANTHROPIC_API_KEY=sk-ant-...
 GOOGLE_API_KEY=...
 # etc.
 ```
+
+#### Upstream Synapse image
+
+For a fresh `--matrix synapse` instance that does not reuse existing [Synapse data or named volumes](#data-storage), set `SYNAPSE_IMAGE` in the generated `envs/<instance>.env` after `create` and before the first `start`.
+Use a versioned upstream image, for example:
+
+```env
+SYNAPSE_IMAGE=matrixdotorg/synapse:v1.167.1
+```
+
+Run `unset SYNAPSE_IMAGE` in the shell that launches the instance so Compose uses the env file.
+An exported value takes precedence over `--env-file`, and even an empty export masks the value in the file.
+If the effective value is unset or empty, the multi-instance overlay still falls back to the older fork image `ghcr.io/mindroom-ai/mindroom-synapse:develop`.
+Do not use these fresh-setup steps to switch an existing instance to upstream without checking compatibility, backing up its data and volumes, and planning the migration.
 
 #### Authelia accounts (required with `--auth authelia`)
 
@@ -170,10 +187,11 @@ Output:
 
 ### Running Multiple Instances Simultaneously
 ```bash
-# Create and start production instance with Synapse
-./deploy.py create prod --domain prod.mindroom.com --matrix synapse
-nano envs/prod.env  # Add API keys
-./deploy.py start prod
+# Create and start a fresh production instance with upstream Synapse
+./deploy.py create prod --domain prod.mindroom.com --matrix synapse &&
+  printf '%s\n' 'SYNAPSE_IMAGE=matrixdotorg/synapse:v1.167.1' >> envs/prod.env &&
+  nano envs/prod.env &&  # Add API keys
+  ./deploy.py start prod
 
 # Create and start development instance with Tuwunel
 ./deploy.py create dev --domain dev.mindroom.com --matrix tuwunel
@@ -337,12 +355,14 @@ docker logs {instance_name}-tuwunel
 The system uses parameterized Docker Compose files:
 - `docker-compose.yml` - Base MindRoom services (runtime + bundled dashboard/API)
 - `docker-compose.tuwunel.yml` - Adds the MindRoom Tuwunel fork (`ghcr.io/mindroom-ai/mindroom-tuwunel:latest`)
-- `docker-compose.synapse.yml` - Adds the MindRoom Synapse fork (`ghcr.io/mindroom-ai/mindroom-synapse:develop`) with PostgreSQL and Redis
+- `docker-compose.synapse.yml` - Adds Synapse with PostgreSQL and Redis (see [Upstream Synapse image](#upstream-synapse-image))
 
 Container names use `${INSTANCE_NAME}` prefix to avoid conflicts.
 
 ### Direct Docker Compose Usage
-You can also use Docker Compose directly:
+You can also use Docker Compose directly with the generated instance env file passed to `--env-file`.
+For Synapse, follow [Upstream Synapse image](#upstream-synapse-image), then replace `docker-compose.tuwunel.yml` below with `docker-compose.synapse.yml`.
+
 ```bash
 # From project root
 docker compose --env-file local/instances/deploy/envs/myapp.env \
@@ -426,16 +446,13 @@ echo "ANTHROPIC_API_KEY=sk-ant-..." >> envs/dev.env
 
 ### Production Setup
 ```bash
-# Create production instance with Synapse
+# Create a fresh production instance with upstream Synapse
 ./deploy.py create prod \
   --domain mindroom.example.com \
-  --matrix synapse
-
-# Configure with production API keys
-nano envs/prod.env
-
-# Start the instance
-./deploy.py start prod
+  --matrix synapse &&
+  printf '%s\n' 'SYNAPSE_IMAGE=matrixdotorg/synapse:v1.167.1' >> envs/prod.env &&
+  nano envs/prod.env &&  # Add production API keys
+  ./deploy.py start prod
 
 # Attach Traefik to mynetwork before relying on the HTTPS/domain routes above.
 # Match its entrypoint and certresolver names to the instance's TRAEFIK_* settings.
