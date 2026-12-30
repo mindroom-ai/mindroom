@@ -36,4 +36,3 @@ For several synthetic trials, concatenate rows with distinct `series` values; wi
 Synthetic observations validate the comparison, not caching, route selection, the historical miss rates, or whether production voice turns are at parity.
 Any future provider trial requires separate approval and should verify cold starts and consistent upstreams, repeat fresh trials, and confirm the token counts before interpreting misses.
 Reconsider omission only with sustained voice/text parity across repeated, comparable measurements, including request-position evidence, rather than a single probe or a cache-control write.
-EOF'
