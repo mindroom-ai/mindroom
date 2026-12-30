@@ -102,7 +102,6 @@ __all__ = [
     "BackgroundOutcome",
     "EncodedResultPayload",
     "JobAccessError",
-    "JobAdmissionGrant",
     "JobClaim",
     "JobGrant",
     "JobRecoveryBlockedError",
@@ -197,8 +196,6 @@ type _Cleanup = Callable[[BackgroundJob], Awaitable[BackgroundOutcome | None]]
 type _Continues = Callable[[BackgroundJob], bool]
 # A job's current access: proven allowed, proven denied, or still resolving, such as while room membership loads.
 type JobGrant = Literal["allowed", "denied", "pending"]
-# Distinguish the pending grant that a room membership publication can help resolve for a new job.
-type JobAdmissionGrant = JobGrant | Literal["membership_pending"]
 
 
 def validate_source_turn(payload: object, *, allow_missing: bool = False) -> dict[str, Any]:
@@ -994,7 +991,7 @@ class ToolJobRuntime:
         self,
         store: ToolJobStore,
         *,
-        grant: Callable[[BackgroundJob], JobAdmissionGrant],
+        grant: Callable[[BackgroundJob], JobGrant],
         authorize_execution: Callable[[ToolExecutionIdentity, JobTool, Mapping[str, Any]], None],
         cancel: _Cleanup,
         wait_for_membership: Callable[[], Awaitable[None]] | None = None,
@@ -1643,7 +1640,7 @@ class ToolJobRuntime:
     ) -> tuple[BackgroundJob, JobClaim | None]:
         """Durably accept exact operation ownership before spawning execution, claiming its outcome for the caller.
 
-        Only a fresh job pending requester membership waits for publication, outside the runtime lock.
+        Only a fresh job with unresolved access waits for membership publication, outside the runtime lock.
         A job whose reply span ``span_stopped`` says a Stop reached is cancelled before it runs.
         The claim is taken after the last await, so a cancelled start leaves no claim its caller never received.
         """
@@ -1705,7 +1702,7 @@ class ToolJobRuntime:
         span_stopped: Callable[[], bool] | None,
         pre_execution_approval: bool,
     ) -> tuple[_Entry, bool] | None:
-        """Admit or reattach under the lock; only a fresh job pending membership returns None."""
+        """Admit or reattach under the lock; only a fresh job with unresolved access returns None."""
         job_id = job.job_id
         if (existing := self._entries.get(job_id)) is not None:
             if not reattach:
@@ -1715,14 +1712,14 @@ class ToolJobRuntime:
         grant = self._grant(job) if job.owner.session_id and job.depth >= 0 else "denied"
         if grant != "allowed" and reattach and (cold := await self._find_exact_entry(job_id)) is not None:
             return self._reattach_entry(cold, job)
-        if grant == "membership_pending":
+        if grant == "pending":
             # Even a caller that disallows reattachment must not wait on an already accepted ID.
             if not reattach and await self.has_job(job_id):
                 raise JobAccessError(_UNAVAILABLE)
             # Publication may already have happened while reading the journal.
             self._ensure_open(accepting=True)
             grant = self._grant(job)
-            if grant == "membership_pending":
+            if grant == "pending":
                 return None
         if grant != "allowed":
             raise JobAccessError(_UNAVAILABLE)

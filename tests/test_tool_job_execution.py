@@ -2543,7 +2543,7 @@ async def test_refusal_cleanup_preserves_start_error_when_has_job_fails(
 
 
 @pytest.mark.asyncio
-async def test_cancelling_a_membership_pending_call_shields_its_refusal_cleanup(
+async def test_cancelling_a_call_waiting_for_membership_shields_its_refusal_cleanup(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2571,7 +2571,7 @@ async def test_cancelling_a_membership_pending_call_shields_its_refusal_cleanup(
     context = _delegate_runtime_context(Config(agents={"leader": AgentConfig(display_name="Leader")}), paths)
     runtime = await tool_job_runtime(
         tmp_path,
-        grant=lambda _job: "membership_pending",
+        grant=lambda _job: "pending",
         wait_for_membership=wait_for_membership,
     )
     pin_background_tool_jobs(context.config, paths)

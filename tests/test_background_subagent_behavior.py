@@ -115,7 +115,7 @@ if TYPE_CHECKING:
     from mindroom.hooks.context import AfterAnswerContext
     from mindroom.llm.events import RunEvent
     from mindroom.reply_scope import SpanHandle
-    from mindroom.tool_jobs.runtime import BackgroundJob, JobAdmissionGrant, JobGrant
+    from mindroom.tool_jobs.runtime import BackgroundJob, JobGrant
     from tests.tool_job_helpers import ProcessRuntime
 
 _IDENTITY = ToolExecutionIdentity("matrix", "leader", DELEGATING_REQUESTER, "!room:example.org", None, None, "parent")
@@ -137,7 +137,7 @@ class _Conversation:
     monkeypatch: pytest.MonkeyPatch
     config: Config = field(default_factory=_config)
     allowed: bool = True
-    grant: Callable[[BackgroundJob], JobAdmissionGrant] | None = None
+    grant: Callable[[BackgroundJob], JobGrant] | None = None
     crashed: list[ProcessRuntime] = field(default_factory=list)
     runtime: ProcessRuntime = field(init=False)
     paths: RuntimePaths = field(init=False)
@@ -1951,7 +1951,7 @@ async def test_one_stopped_job_that_fails_does_not_hold_up_the_pass(
         failing, other = (job.job_id for job in conversation.runtime.awaiting_continuation())
         assert {failing, other} == {first, second}
 
-        def failing_grant(job: BackgroundJob) -> JobAdmissionGrant:
+        def failing_grant(job: BackgroundJob) -> str:
             if job.job_id == failing:
                 msg = "membership store is down"
                 raise RuntimeError(msg)
@@ -2651,7 +2651,7 @@ async def test_cancelling_a_lead_drains_revoked_descendants(tmp_path: Path, monk
     conversation = _Conversation(tmp_path, monkeypatch, config)
     coordinator = None
 
-    def grant(job: BackgroundJob) -> JobAdmissionGrant:
+    def grant(job: BackgroundJob) -> JobGrant:
         assert coordinator is not None
         return coordinator._grant(job)
 
