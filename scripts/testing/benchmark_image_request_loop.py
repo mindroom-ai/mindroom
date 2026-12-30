@@ -35,6 +35,7 @@ from openai import AsyncAzureOpenAI
 from openai import AsyncOpenAI as UpstreamOpenAI
 
 from mindroom.config.models import DebugConfig
+from mindroom.model_defaults import AZURE_OPENAI_API_VERSION_DEFAULT
 from mindroom.providers.openai.adapter_common import with_large_fields_untyped
 from mindroom.providers.openai.sdk_client import AsyncOpenAI
 from mindroom.providers.pipeline.request_log import RequestLog, _write_request_record, _write_when_enabled
@@ -196,7 +197,7 @@ async def _run_case(
         else AsyncAzureOpenAI(
             api_key="synthetic-key",
             azure_endpoint="https://azure.example.test",
-            api_version="2024-10-21",
+            api_version=AZURE_OPENAI_API_VERSION_DEFAULT,
             http_client=http,
             max_retries=0,
         )
