@@ -98,6 +98,8 @@ class PreparedDispatch:
     current_prompt_is_structured: bool = False
     # Whether this turn's message cut the running response short: its requester's Steer or the judge's "cannot wait".
     stopped_reply: bool = False
+    # This turn contains an unaddressed send that stopped the running response.
+    unaddressed_stop: bool = False
     mid_turn_mode: MidTurnMode = MidTurnMode.AUTO
     routed_team: bool = False
     # The wire thread, which journal admission uses even when the bot resolves a different delivery target.
@@ -188,8 +190,11 @@ class TurnPolicy:
     def _unaddressed_stop(self, dispatch: PreparedDispatch) -> bool:
         """A stop can fill a gap in reply policy, never override an explicitly addressed turn."""
         context, disposition = dispatch.context, dispatch.source_disposition
-        addressed = not self._is_unmentioned(context) or dispatch.off_room_address
-        return dispatch.stopped_reply and not addressed and (disposition is None or disposition.fixed_reply is None)
+        return (
+            dispatch.unaddressed_stop
+            and self._is_unmentioned(context)
+            and (disposition is None or disposition.fixed_reply is None)
+        )
 
     def _is_multi_human_thread(
         self,

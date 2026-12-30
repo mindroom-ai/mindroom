@@ -1470,6 +1470,7 @@ class TurnDispatcher:
             envelope=envelope,
             current_prompt_is_structured=turn.current_prompt_is_structured,
             stopped_reply=turn.stopped_reply,
+            unaddressed_stop=turn.unaddressed_stop,
             mid_turn_mode=turn.mid_turn_mode,
             routed_team=bool(facts.routed_event_ids) and ROUTE_TEAM_OWNER_KEY in event.source,
             source_thread_id=EventInfo.from_event(event.source).thread_id,

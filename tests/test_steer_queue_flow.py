@@ -1242,18 +1242,21 @@ async def test_off_room_marked_caption_cannot_supersede_the_neighboring_photo(
 
 @pytest.mark.usefixtures("tools", "enforce_turn_authorization")
 @pytest.mark.parametrize("steer_first", [True, False], ids=["steer-first", "queue-first"])
-@pytest.mark.parametrize("multipart", [False, True], ids=["photo", "inherited-caption"])
+@pytest.mark.parametrize("send_kind", ["photo", "inherited-caption", "thread-steer-text", "thread-queue-text"])
 async def test_off_room_queue_cannot_mask_a_steered_photo(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
     steer_first: bool,
-    multipart: bool,
+    send_kind: str,
 ) -> None:
     """An independent off-room send cannot suppress the follow-up that stopped this reply."""
     turn = await _flow(tmp_path, monkeypatch, scripts={"default": []})
+    thread = "$thread:localhost" if send_kind.startswith("thread-") else None
+    multipart = send_kind == "inherited-caption"
     config = turn.bot.config
-    config.rooms[_ROOM] = RoomConfig(reply_mode="mentions")
+    config.rooms[_ROOM] = RoomConfig(reply_mode="auto" if thread else "mentions")
+    config.agents["general"].thread_mode = "thread" if thread else "room"
     config.agents["general"].access = ResponderAccessConfig(users=[_REQUESTER])
     config.agents["research"] = AgentConfig(
         display_name="Research",
@@ -1263,30 +1266,59 @@ async def test_off_room_queue_cannot_mask_a_steered_photo(
     room = _room()
     room.members_synced = True
     turn.bot.client.rooms[_ROOM] = room
-    _serve_photo(turn)
+    photos = {"steer": image_bytes((73, 53)), "queue": image_bytes((79, 59))}
+
+    async def download(mxc: str, **_kwargs: object) -> nio.DownloadResponse:
+        return nio.DownloadResponse(body=photos[mxc.rsplit("/", 1)[-1]], content_type="image/png", filename="photo.png")
+
+    turn.bot.client.download = AsyncMock(side_effect=download)
+    visible = [make_visible_message(sender=_AGENT_ID, body="Earlier reply", timestamp=1, thread_id=thread)]
+
+    async def history(*_args: object, **_kwargs: object) -> ThreadHistoryResult:
+        return thread_history_result(visible, is_full_history=True)
+
+    monkeypatch.setattr(ConversationResolver, "fetch_thread_history", history)
+    monkeypatch.setattr(ConversationResolver, "_dispatch_thread_snapshot", history)
     gate = turn.bot._coalescing_gate
-    photo = {"msgtype": "m.image", "body": "photo.png", "url": "mxc://localhost/photo"}
-    steer = photo | {MID_TURN_MODE_KEY: "steer", SUBMISSION_CONTENT_KEY: {"id": "steer", "more": False}}
-    off_room = {
-        **photo,
-        "m.mentions": {"user_ids": [_RESEARCH_ID]},
-        MID_TURN_MODE_KEY: "queue",
-        SUBMISSION_CONTENT_KEY: {"id": "off-room", "more": multipart},
-    }
-    queued = [("$off-room", off_room, EventKind.MEDIA)]
-    if multipart:
-        caption = {
-            "msgtype": "m.text",
-            "body": "Look at this",
-            MID_TURN_MODE_KEY: "queue",
-            SUBMISSION_CONTENT_KEY: {"id": "off-room", "more": False},
+    relation = {"m.relates_to": {"rel_type": "m.thread", "event_id": thread}} if thread else {}
+
+    def send(mode: str) -> dict[str, object]:
+        if send_kind == f"thread-{mode}-text":
+            return relation | {"msgtype": "m.text", "body": "Check this too", MID_TURN_MODE_KEY: mode}
+        return relation | {
+            "msgtype": "m.image",
+            "body": "photo.png",
+            "url": f"mxc://localhost/{mode}",
+            MID_TURN_MODE_KEY: mode,
+            SUBMISSION_CONTENT_KEY: {"id": mode, "more": mode == "queue" and multipart},
         }
-        queued.append(("$caption", caption, EventKind.MESSAGE))
+
+    steering = [(_STEER, send("steer"))]
+    queued = [("$off-room", send("queue") | {"m.mentions": {"user_ids": [_RESEARCH_ID]}})]
+    if multipart:
+        queued.append(
+            (
+                "$caption",
+                {
+                    "msgtype": "m.text",
+                    "body": "Look at this",
+                    MID_TURN_MODE_KEY: "queue",
+                    SUBMISSION_CONTENT_KEY: {"id": "queue", "more": False},
+                },
+            ),
+        )
+    arrivals = steering + queued if steer_first else queued + steering
 
     async def arrive() -> None:
-        steering = [(_STEER, steer, EventKind.MEDIA)]
-        for timestamp, (source, content, kind) in enumerate(steering + queued if steer_first else queued + steering, 2):
-            await _dispatch_room_message(turn, source, timestamp, content, kind=kind)
+        for ts, (source, content) in enumerate(arrivals, start=2):
+            visible.append(make_visible_message(event_id=source, content=content, timestamp=ts, thread_id=thread))
+            await _dispatch_room_message(
+                turn,
+                source,
+                ts,
+                content,
+                kind=EventKind.MEDIA if "url" in content else EventKind.MESSAGE,
+            )
             while gate.lanes.has_pending_source_event(source):  # noqa: ASYNC110 - wait for receipt handoff to the gate
                 await asyncio.sleep(0.001)
             assert gate.has_pending_source_event(source)
@@ -1294,16 +1326,23 @@ async def test_off_room_queue_cannot_mask_a_steered_photo(
     model = turn.models["default"]
     model.turns.extend([_first_batch_during(arrive), answer("Next.")])
     async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
-        await turn.runner.generate_response(_first_request())
+        await turn.runner.generate_response(_first_request(thread_id=thread))
         await drain_coalescing(turn.bot)
 
     _assert_steered(_last_edit(turn, (await _reply(turn, _SOURCE)).event_id))
-    await _assert_settled(turn, _STEER)
-    assert _answered_sources(turn) == [_SOURCE, _STEER]
-    assert [_current_images(request) for request in model.requests] == [[], [image_bytes()]]
-    for source, _, _ in queued:
+    sources = tuple(source for source, _ in arrivals)
+    assert sum(write.get("m.relates_to", {}).get("rel_type") != "m.replace" for write in turn.homeserver.writes) == 2
+    assert [_current_images(request) for request in model.requests] == [
+        [],
+        [photos["steer" if source == _STEER else "queue"] for source, content in arrivals if "url" in content],
+    ]
+    for source in sources:
+        record = await turn.bot._turn_store.get_turn_record(source)
+        assert record is not None
+        assert record.completed
+        assert record.source_event_ids == sources
         assert not await turn.bot.journal_principal().is_pending(source)
-        assert await turn.bot._turn_store.get_turn_record(source) is None
+        assert not turn.bot._turn_store.has_live_turn_claim(source)
 
 
 @pytest.mark.parametrize("degraded", [False, True], ids=["full-history", "journal-fallback"])
