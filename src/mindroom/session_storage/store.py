@@ -2374,8 +2374,8 @@ def _select_sqlite_runs(
         ),
     )
     run_ids = [row[1] for row in rows]
-    messages = _select_rows_by_run(connection, names.log_messages, run_ids, "folded_by IS NULL")
-    tools = _select_rows_by_run(connection, names.log_tools, run_ids)
+    messages = _collect_rows_by_run(connection, names.log_messages, run_ids, "folded_by IS NULL")
+    tools = _collect_rows_by_run(connection, names.log_tools, run_ids)
 
     def consume() -> Iterator[tuple[Any, ...]]:
         # All SQL has completed; drop each run's raw payloads as decoding advances.
@@ -2387,22 +2387,31 @@ def _select_sqlite_runs(
     return consume()
 
 
-def _select_rows_by_run(
+def _collect_rows_by_run(
     connection: Connection,
     table: str,
     run_ids: list[str],
     condition: str = "TRUE",
 ) -> dict[str, list[str]]:
-    """Fetch the raw JSON rows of ``table`` for ``run_ids``, by run, in ``ord`` order."""
     rows: defaultdict[str, list[str]] = defaultdict(list)
+    for run_id, data in _select_rows_by_run(connection, table, run_ids, condition):
+        rows[run_id].append(data)
+    return rows
+
+
+def _select_rows_by_run(
+    connection: Connection,
+    table: str,
+    run_ids: Sequence[str],
+    condition: str,
+) -> Iterable[tuple[Any, ...]]:
+    """Select raw JSON rows grouped by run and ordered by ``ord``."""
     predicate = matching(connection, "run_id")
-    for run_id, data in connection.execute(
+    return connection.execute(
         f"SELECT run_id, data FROM {relation(connection, table)} WHERE {condition} "  # noqa: S608
         f"AND {predicate} ORDER BY run_id, ord",
         (array(connection, run_ids),),
-    ):
-        rows[run_id].append(data)
-    return rows
+    )
 
 
 def read_run_messages(
@@ -2413,8 +2422,10 @@ def read_run_messages(
     """Decode the unfolded stored messages of ``run_ids`` in ``ord`` order using the store's message codec."""
     if not run_ids:
         return {}
-    raw = _select_rows_by_run(connection, names.log_messages, list(run_ids), "folded_by IS NULL")
-    return {run_id: [Message.from_dict(json.loads(item)) for item in items] for run_id, items in raw.items()}
+    messages: dict[str, list[Message]] = {}
+    for run_id, data in _select_rows_by_run(connection, names.log_messages, run_ids, "folded_by IS NULL"):
+        messages.setdefault(run_id, []).append(Message.from_dict(json.loads(data)))
+    return messages
 
 
 def _loads_sql(alias: str, summaries: str) -> str:

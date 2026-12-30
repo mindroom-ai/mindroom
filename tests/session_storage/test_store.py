@@ -1241,7 +1241,7 @@ def test_standalone_load_releases_snapshot_before_decoding(
 
     def decode(data: str | bytes | bytearray) -> object:
         nonlocal attempted
-        if not attempted and isinstance(data, str) and '"id": "r0-user"' in data:
+        if not attempted:
             attempted = True
             _write_now(
                 store,
