@@ -4323,9 +4323,9 @@ def test_protected_read_keeps_auth_time_snapshot_after_runtime_swap(tmp_path: Pa
     }
     original_read = config_lifecycle.read_committed_runtime_config
 
-    def _swap_then_read(request: Request) -> object:
+    def _swap_then_read(request: Request, *, editor: bool = False) -> object:
         _publish_committed_runtime_config(main.app, runtime_b, payload_b)
-        return original_read(request)
+        return original_read(request, editor=editor)
 
     client = TestClient(main.app)
     with patch.object(config_lifecycle, "read_committed_runtime_config", side_effect=_swap_then_read):
