@@ -46,9 +46,9 @@ def test_csv_inspect_and_query_end_to_end(tmp_path: Path) -> None:
 
     queried = tool.csv_query(
         "my-orders",
-        "SELECT item || '; ripe' AS item FROM \"my-orders\" WHERE price >= 4 ORDER BY id; SELECT 0",
+        "SELECT item || '; `ripe`' AS `item; label` FROM `my-orders` WHERE price >= 4 ORDER BY id; SELECT 0",
     )
-    assert queried == "item\npear; ripe\nplum; ripe"
+    assert queried == "item; label\npear; `ripe`\nplum; `ripe`"
 
     # Unconfigured CSV stems and raw paths are refused.
     assert "not found" in tool.csv_inspect("read", "secret")
@@ -164,6 +164,27 @@ def test_duckdb_inspect_query_and_manage_lifecycle(tmp_path: Path) -> None:
     assert "items" in reader.duckdb_inspect("show_tables")
     assert "read-only" in reader.duckdb_run_query("INSERT INTO items VALUES (1)").lower()
     reader.connection.close()
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("SELECT\u00a0$$it's ready$$ AS value; INSERT INTO seed VALUES (8); SELECT 2 AS ignored", "value\nit's ready"),
+        ("SELECT 1 -- note; ready\n + 1 AS value; /* unfinished", "value\n2"),
+        ("SELECT '`ready`' AS `a;b`; SELECT 2", "a;b\n`ready`"),
+        ("  ```\nSELECT /* note; ready */ 1 AS value;\n```  ", "value\n1"),
+        ("`SELECT 1 AS `a;b``", "a;b\n1"),
+    ],
+    ids=["normalized-space", "malformed-suffix", "backticks", "fence", "wrapper"],
+)
+def test_duckdb_run_query_preserves_first_statement(query: str, expected: str) -> None:
+    """Run only the first real statement without rewriting its identifiers or values."""
+    duckdb_cls = cast("Any", builtin_tool_registry().factory("duckdb")())
+    with duckdb.connect(":memory:") as conn:
+        conn.execute("CREATE TABLE seed AS SELECT 7 AS n")
+        tool = duckdb_cls(connection=conn)
+        assert tool.duckdb_run_query(query) == expected
+        assert conn.sql("SELECT n FROM seed").fetchall() == [(7,)]
 
 
 def test_wave6_batch1_action_scoped_grants_and_fail_closed_migration(tmp_path: Path) -> None:

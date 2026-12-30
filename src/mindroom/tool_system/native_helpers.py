@@ -12,7 +12,9 @@ from urllib.parse import quote
 import httpx
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+
+    from duckdb import Statement
 
     from mindroom.tool_system.tool_function import ToolFunction
 
@@ -177,17 +179,28 @@ def escape_sql_literal(value: str) -> str:
     return value.replace("'", "''")
 
 
-def first_sql_statement(query: str) -> str:
-    """Strip backticks and keep only the first semicolon-delimited SQL statement."""
+def first_sql_statement(query: str, parse: Callable[[str], list[Statement]]) -> str:
+    """Keep the first DuckDB statement and unwrap backticks only around the whole query."""
     from duckdb import token_type, tokenize  # noqa: PLC0415 - keep DuckDB optional for non-SQL toolkits
 
-    sql = query.replace("`", "")
-    # DuckDB reports UTF-8 byte offsets, not Python character indices.
+    sql = query.strip()
+    for wrapper in ("```", "`"):
+        if sql.startswith(wrapper) and sql.endswith(wrapper):
+            sql = sql.removeprefix(wrapper).removesuffix(wrapper).strip()
+            break
+
+    # The tokenizer provides UTF-8 byte offsets and can find a boundary before a malformed suffix.
     sql_bytes = sql.encode("utf-8")
     for offset, token in tokenize(sql):
         if token == token_type.operator and sql_bytes.startswith(b";", offset):
-            return sql_bytes[:offset].decode("utf-8").strip()
-    return sql.strip()
+            sql = sql_bytes[:offset].decode("utf-8").strip()
+            break
+
+    # Parsing normalizes Unicode spaces, so it can see separators the tokenizer missed.
+    if ";" in sql:
+        statements = parse(sql)
+        return statements[0].query.strip() if statements else ""
+    return sql
 
 
 def require_non_empty(value: str | None, field_name: str) -> str:

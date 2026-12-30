@@ -167,7 +167,7 @@ class _CsvTools(Toolkit):
                 try:
                     con.execute(stmt, [str(file_path)])
                     created_temp = True
-                    formatted_sql = first_sql_statement(sql_query)
+                    formatted_sql = first_sql_statement(sql_query, con.extract_statements)
                     query_result = con.sql(formatted_sql)
                     if query_result is None:
                         return "No output"
