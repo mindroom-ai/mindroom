@@ -33,7 +33,7 @@ from mindroom.custom_tools.matrix_conversation_operations import MatrixMessageOp
 from mindroom.custom_tools.poll_snapshot import LoadedPoll
 from mindroom.custom_tools.poll_write import PollPower
 from mindroom.custom_tools.reminders import RemindersTools
-from mindroom.desktop.client import DesktopResponseRouter
+from mindroom.desktop.client import DesktopRequestError, DesktopResponseRouter
 from mindroom.desktop.protocol import DesktopResponse
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
@@ -60,6 +60,7 @@ from tests.runtime_fakes import bind_test_embedded_runtime
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.desktop.protocol import DesktopCommand
     from mindroom.hooks.context import ToolBeforeCallContext, ToolResultTransformContext
     from mindroom.tool_system.invocation import CallResult
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
@@ -259,6 +260,60 @@ async def test_browser_partial_batch_audits_raw_receipt_before_redirect(
     detail = audit.get(f"/{item['action_id']}").json()
     assert (detail["status"], detail["metadata"]) == ("failed", {"raw_status": "partial"})
     assert marker.encode() not in audit.store.path.read_bytes()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport_failed_at", ["status", "act", None], ids=["probe", "dispatch", "execution-receipt"])
+async def test_paired_browser_audit_requires_requested_action_evidence(
+    audit: AuditAPI,
+    desktop_receipts: AsyncMock,
+    transport_failed_at: str | None,
+) -> None:
+    """Only the helper's execution receipt distinguishes an unknown effect from a generic transport failure."""
+
+    async def respond(_target: object, command: DesktopCommand, **_kwargs: object) -> DesktopResponse:
+        action = command.parameters["browser_action"]
+        if action == transport_failed_at:
+            msg = "Fixture request timed out"
+            raise DesktopRequestError(msg, request_id=command.request_id)
+        result = {"stable_targeting": True} if action == "status" else {"action_outcome": "unknown"}
+        return DesktopResponse(command.request_id, command.session_id, True, result)
+
+    desktop_receipts.side_effect = respond
+    function = toolkit_function(
+        BrowserTools(audit.paths, credentials_manager=MagicMock()),
+        "browser_control",
+        registered="browser",
+    )
+    assert function is not None
+    [result] = await _run_audited_calls(
+        audit,
+        (
+            function,
+            {
+                "action": "act",
+                "target": "desktop",
+                "targetId": "tab",
+                "request": {"kind": "batch", "steps": [{"kind": "press", "key": "Enter"}]},
+            },
+        ),
+        client=MagicMock(spec=nio.AsyncClient),
+    )
+    sent = [call.args[1] for call in desktop_receipts.await_args_list]
+    assert [command.parameters["browser_action"] for command in sent] == (
+        ["status"] if transport_failed_at == "status" else ["status", "act"]
+    )
+    assert result.status == "failed"
+    assert isinstance(result.value, ToolValue)
+    payload = json.loads(result.value.content)
+    assert payload["action_outcome"] == "unknown"
+    assert payload.get("request_id") == (sent[-1].request_id if transport_failed_at else None)
+    [item] = audit.get().json()["items"]
+    assert item["status"] == "failed"
+    assert item["summary"] == ("Tool call failed" if transport_failed_at else "Tool action outcome unknown")
+    assert audit.get(f"/{item['action_id']}").json()["metadata"] == (
+        {} if transport_failed_at else {"raw_status": "unknown"}
+    )
 
 
 @pytest.mark.asyncio

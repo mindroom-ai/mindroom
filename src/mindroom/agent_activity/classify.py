@@ -486,10 +486,11 @@ def gui_tool_outcome(tool: tuple[str | None, str], result: object) -> ToolActivi
     status = result.get("status")
     desktop = tool[0] == "desktop"
     batch = tool == ("browser", "browser_control") and result.get("action") == "act" and result.get("kind") == "batch"
+    # Paired browser transport errors carry request_id even when the failed request was only a capability probe.
     trusted = (
         result.get("tool") == "desktop" and status in ("ok", "partial", "error")
         if desktop
-        else batch or isinstance(result.get("computer"), dict)
+        else batch or (isinstance(result.get("computer"), dict) and "request_id" not in result)
     )
     if not trusted:
         return None
