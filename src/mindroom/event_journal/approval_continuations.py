@@ -303,6 +303,8 @@ class ApprovalContinuation:
     # Raw envelope text for hooks and memory writes. The paused run owns the model-facing prompt.
     request_body: str = ""
     attachment_ids: tuple[str, ...] = ()
+    # Exact validated grants from an incoming handoff, not attachment IDs found in the conversation history.
+    trusted_attachment_ids: tuple[str, ...] = ()
     # Files registered by tools this turn, not incoming attachments or Matrix reply metadata.
     # LEGACY_COMPAT: Approval continuation contexts without runtime attachment IDs.
     # Legacy format: stored continuations have attachment_ids but no runtime_attachment_ids key.

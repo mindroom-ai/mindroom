@@ -218,6 +218,9 @@ class ToolRuntimeContext:
     _background_worker: bool = field(default=False, kw_only=True, repr=False, compare=False)
     # Vetted fork parent ``(room_id, thread_id)`` scopes loaded into this turn's history.
     fork_parent_scopes: frozenset[tuple[str, str]] = frozenset()
+    _trusted_attachment_ids: tuple[str, ...] = field(default=(), kw_only=True, repr=False)
+    # Only this session's incoming/runtime IDs were rechecked against the current fork cut at approval.
+    _attachment_approval_session_id: str | None = field(default=None, kw_only=True, repr=False)
     automation_origin: str | None = None
     # Only reply contexts collect contributions; member and delegated views share the reply's list.
     _memory_exposures: list[MemoryExposure] | None = field(default=None, kw_only=True, repr=False, compare=False)
@@ -593,6 +596,7 @@ class ToolRuntimeSupport:
             room=self.resolver.cached_room(target.room_id),
             storage_path=self.storage_path,
             attachment_ids=tuple(attachment_ids or ()),
+            _trusted_attachment_ids=source_envelope._trusted_attachment_ids if source_envelope is not None else (),
             fork_parent_scopes=frozenset(fork_parent_scopes),
             hooks=replace(self.hook_context.bindings(), registry=plugins.hooks),
             correlation_id=correlation_id,

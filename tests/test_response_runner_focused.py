@@ -3476,6 +3476,102 @@ async def test_pause_republishes_the_acknowledged_interactive_body(tmp_path: Pat
 
 
 @pytest.mark.asyncio
+async def test_trusted_video_handoff_survives_approval_journal_roundtrip(tmp_path: Path) -> None:
+    """A validated same-room handoff keeps the sender's retained ID across a pause."""
+    from mindroom.attachments.storage import register_local_attachment  # noqa: PLC0415
+    from mindroom.tool_system.media_attachments import reauthorize_resumed_videos  # noqa: PLC0415
+
+    bot = _bot(tmp_path)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    store = runner.deps.replies.store
+    await _admit_approval_source(store)
+    target = _target(thread_id="$recipient")
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"retained original")
+    for attachment_id in ("att_handoff", "att_forged"):
+        assert (
+            register_local_attachment(
+                bot.storage_path,
+                clip,
+                kind="video",
+                attachment_id=attachment_id,
+                room_id=target.room_id,
+                thread_id="$sender",
+            )
+            is not None
+        )
+    request = _plain_request(target, source_event_id="$source")
+    preparation = _preparation(target, request.response_envelope)
+    request = await runner.deps.request_preparer.prepare(
+        replace(
+            request,
+            payload_preparation=replace(
+                preparation,
+                dispatch=replace(preparation.dispatch, context=replace(preparation.dispatch.context, thread_id=None)),
+                payload_inputs=replace(
+                    preparation.payload_inputs,
+                    message_attachment_ids=("att_handoff", "att_forged"),
+                    trusted_attachment_ids=("att_handoff", "att_missing"),
+                ),
+            ),
+        ),
+    )
+    assert request.attachment_ids == ("att_handoff",)
+    assert request.media is not None
+    [video] = request.media.videos or ()
+    assert video.id == "att_handoff"
+    tool = ToolExecution(tool_call_id="call-1", tool_name="inspect", tool_args={})
+    paused = _ordered_pause(
+        PausedAttempt(
+            session_id=target.session_id,
+            run_id="run-1",
+            requirements=(RunRequirement(tool),),
+            toolkit_owners={("general", "inspect"): "test_toolkit"},
+        ),
+    )
+    with (
+        patch("mindroom.approval.response.resolve_tool_approval_approver", return_value="@user:localhost"),
+        patch("mindroom.approval.response.evaluate_tool_approval", new=AsyncMock(return_value=(True, 60.0))),
+        patch.object(runner.approvals, "_publish_generation", new=AsyncMock()),
+    ):
+        async with _in_reply_span(runner, request, placeholder_event_id="$stream"):
+            await runner.approvals.suspend_for_approval(
+                paused,
+                request=request,
+                target=target,
+                execution_identity=runner.deps.tool_runtime.build_execution_identity(
+                    target=target,
+                    user_id=request.user_id,
+                ),
+                entity_kind="agent",
+                history_scope=runner.deps.state_writer.history_scope(),
+                show_tool_calls=True,
+            )
+    reloaded = await runner.deps.approval_store.approval_continuation_for_source("$source")
+    assert reloaded is not None
+    assert reloaded.trusted_attachment_ids == ("att_handoff",)
+    reloaded = replace(reloaded, attachment_ids=("att_handoff", "att_forged"))
+    incoming, _, _ = await runner.approvals._resume_fork_attachments(reloaded, target=target)
+    assert incoming == ("att_handoff",)
+    restored = runner.approvals.approval_response_request(reloaded, target=target)
+    context = runner.deps.tool_runtime.build_turn_context(
+        target,
+        user_id=restored.user_id,
+        source_envelope=restored.response_envelope,
+        attachment_ids=incoming,
+        turn_id=restored.turn_id,
+    )
+    with tool_runtime_context(context):
+        [message] = await reauthorize_resumed_videos([Message(role="user", videos=[video])])
+    assert message.videos == [video]
+    legacy, _, _ = await runner.approvals._resume_fork_attachments(
+        replace(reloaded, trusted_attachment_ids=()),
+        target=target,
+    )
+    assert not legacy
+
+
+@pytest.mark.asyncio
 async def test_pause_publication_rejects_an_unanchored_agent_tool(tmp_path: Path) -> None:
     """The approval coordinator must not repair or persist an unacknowledged tool start."""
     runner = unwrap_extracted_collaborator(_bot(tmp_path)._response_runner)
@@ -9456,6 +9552,41 @@ async def _seed_cross_room_fork_with_attachments(
             is not None
         )
     return source_room_id, target_room_id
+
+
+@pytest.mark.asyncio
+async def test_approval_rechecks_exact_video_reference_in_fork_cut(tmp_path: Path) -> None:
+    """A live parent scope alone cannot restore a video outside the vetted history cut."""
+    from mindroom.attachments.storage import register_local_attachment  # noqa: PLC0415
+
+    bot = _bot(tmp_path)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    source_room_id, room_id = await _seed_cross_room_fork_with_attachments(
+        bot,
+        tmp_path,
+        authorized=True,
+        parent_attachment_ids=("att_inside_cut",),
+    )
+    clips = ("att_inside_cut", "att_outside_cut")
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"retained original")
+    for attachment_id in clips:
+        assert (
+            register_local_attachment(
+                bot.storage_path,
+                clip,
+                kind="video",
+                attachment_id=attachment_id,
+                room_id=source_room_id,
+                thread_id="$parent",
+            )
+            is not None
+        )
+    target = _target(thread_id="$fork")
+    continuation = approval_continuation(room_id=room_id, thread_id="$fork", attachment_ids=clips)
+    incoming, _, parent_scopes = await runner.approvals._resume_fork_attachments(continuation, target=target)
+    assert parent_scopes == frozenset({(source_room_id, "$parent")})
+    assert incoming == ("att_inside_cut",)
 
 
 @pytest.mark.asyncio

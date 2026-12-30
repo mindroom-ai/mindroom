@@ -232,7 +232,7 @@ async def test_approval_resume_counts_requests_the_team_and_member_started_befor
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("source_state", ["granted", "grant-lost", "file-replaced"])
+@pytest.mark.parametrize("source_state", ["granted", "grant-lost", "unrefreshed", "file-replaced"])
 async def test_team_approval_rechecks_saved_parent_video_for_leader_and_member(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -281,6 +281,8 @@ async def test_team_approval_rechecks_saved_parent_video_for_leader_and_member(
         )
         store.save_run(session, run, record_usage=False)
 
+    if source_state != "unrefreshed":
+        team.runtime = replace(team.runtime, _attachment_approval_session_id=team.runtime.target.session_id)
     if source_state == "grant-lost":
         team.runtime = replace(team.runtime, attachment_ids=(), fork_parent_scopes=frozenset())
     elif source_state == "file-replaced":

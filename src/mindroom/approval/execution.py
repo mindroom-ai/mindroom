@@ -60,7 +60,6 @@ from mindroom.tool_jobs.execution_scope import owned_tool_execution
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation, FailedReply, with_stored_calls
-from mindroom.tool_system.media_attachments import reauthorize_resumed_videos
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import EXPLICIT_CONFIRMATION_APPROVAL_TYPE
 from mindroom.turn_model import ModelScope, resolve_turn_model
@@ -481,7 +480,6 @@ class AgentApprovalExecution:
                 if handler is not None:
                     tool_context = replace(tool_context, cli_approval_handler=handler)
                 with tool_runtime_context(tool_context):
-                    persisted = replace(persisted, messages=await reauthorize_resumed_videos(persisted.messages))
                     if cli_call is not None:
                         prepared = await self._prepare_cli_turn(
                             ctx,

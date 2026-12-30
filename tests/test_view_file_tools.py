@@ -291,8 +291,24 @@ async def test_view_video_retains_original_and_reopens_without_registering_again
         ungranted = await media_attachments.reauthorize_resumed_videos([follow_up])
     with tool_runtime_context(_tool_context(tmp_path, attachment_ids=(handle,))):
         granted = await media_attachments.reauthorize_resumed_videos([replace(follow_up, videos=[original, tampered])])
+    [no_context] = await media_attachments.reauthorize_resumed_videos([follow_up])
     assert ungranted[0].videos is None
     assert granted[0].videos == [original]
+    assert no_context.videos is None
+
+    assert context.resolved_thread_id is not None
+    fork = replace(
+        context,
+        target=replace(context.target, resolved_thread_id="$fork", session_id="fork"),
+        fork_parent_scopes=frozenset({(context.room_id, context.resolved_thread_id)}),
+        _attachment_approval_session_id="fork",
+    )
+    with tool_runtime_context(fork):
+        [fresh] = await media_attachments.reauthorize_resumed_videos([follow_up])
+    with tool_runtime_context(replace(fork, target=replace(fork.target, session_id="child"))):
+        [inherited] = await media_attachments.reauthorize_resumed_videos([follow_up])
+    assert fresh.videos == [original]
+    assert inherited.videos is None
 
 
 @pytest.mark.asyncio
