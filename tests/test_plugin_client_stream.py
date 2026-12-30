@@ -84,6 +84,14 @@ async def echo_without_room(websocket: WebSocket) -> None:
             await websocket.send_text(f"{user.user_id}: {text}")
 
 
+@router.websocket("/slow-echo")
+async def slow_echo(websocket: WebSocket) -> None:
+    async with client_stream(websocket) as user:
+        async for text in websocket.iter_text():
+            await websocket.send_text(f"{user.user_id}: {text}")
+            await _probe.read_next.wait()
+
+
 @router.websocket("/waits")
 async def waits(websocket: WebSocket) -> None:
     # Waits on something other than the websocket, as a stream pushing server events does.
@@ -237,11 +245,14 @@ def _revoke(client: TestClient, token: str) -> None:
 
 
 @asynccontextmanager
-async def _serving(app: FastAPI) -> AsyncIterator[int]:
+async def _serving(app: FastAPI, *, keepalive: float | None = None) -> AsyncIterator[int]:
     """Serve ``app`` on a free local port with the websocket transport `mindroom run` uses, and yield the port."""
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
-    server = uvicorn.Server(uvicorn.Config(app, ws="websockets-sansio", log_level="critical"))
+    config = uvicorn.Config(app, ws="websockets-sansio", log_level="critical")
+    if keepalive is not None:
+        config.ws_ping_interval = config.ws_ping_timeout = keepalive
+    server = uvicorn.Server(config)
     serving = asyncio.create_task(server.serve(sockets=[listener]))
     try:
         async with asyncio.timeout(10):
@@ -833,16 +844,40 @@ async def test_the_embedded_servers_transport_accepts_and_refuses_well_formed(ap
 
 @pytest.mark.asyncio
 async def test_a_client_reads_the_too_many_streams_refusal_on_the_embedded_servers_transport(app: FastAPI) -> None:
-    """Under the transport `mindroom run` uses, a real client sees the 17th stream refused with 503, never open."""
+    """A real client sees a 503 while all slots are in use and can retry once a stream closes."""
     token = client_session_store(app).create(ALICE).token
     async with _serving(app) as port, aiohttp.ClientSession() as session, AsyncExitStack() as streams:
         url = f"http://127.0.0.1:{port}/api/plugins/demo/echo"
-        for _ in range(STREAMS_PER_USER):
+        for _ in range(STREAMS_PER_USER - 1):
             await streams.enter_async_context(session.ws_connect(url, protocols=_offers(token), origin=CLIENT_ORIGIN))
-        with pytest.raises(aiohttp.WSServerHandshakeError) as refused:
-            await session.ws_connect(url, protocols=_offers(token), origin=CLIENT_ORIGIN)
+        async with session.ws_connect(url, protocols=_offers(token), origin=CLIENT_ORIGIN):
+            with pytest.raises(aiohttp.WSServerHandshakeError) as refused:
+                await session.ws_connect(url, protocols=_offers(token), origin=CLIENT_ORIGIN)
+            assert refused.value.status == 503
+        async with session.ws_connect(url, protocols=_offers(token), origin=CLIENT_ORIGIN) as websocket:
+            await websocket.send_str("retry")
+            assert await websocket.receive_str(timeout=5) == f"{ALICE}: retry"
 
-    assert refused.value.status == 503
+
+@pytest.mark.asyncio
+async def test_a_slow_reading_plugin_does_not_lose_a_healthy_websocket(app: FastAPI) -> None:
+    """A plugin can leave a second message queued while the client still answers keepalive pings."""
+    token = client_session_store(app).create(ALICE).token
+    read_next = sys.modules[PROBE_MODULE].read_next = asyncio.Event()
+    keepalive = 0.25
+    async with _serving(app, keepalive=keepalive) as port, aiohttp.ClientSession() as session:
+        url = f"http://127.0.0.1:{port}/api/plugins/demo/slow-echo"
+        async with session.ws_connect(url, protocols=_offers(token), origin=CLIENT_ORIGIN) as websocket:
+            with ExitStack() as cleanup:
+                cleanup.callback(read_next.set)
+                await websocket.send_str("first")
+                assert await websocket.receive_str(timeout=5) == f"{ALICE}: first"
+                await websocket.send_str("second")
+                # Don't let the handler read again until after a ping and its deadline can have elapsed.
+                resume = asyncio.get_running_loop().call_later(4 * keepalive, read_next.set)
+                cleanup.callback(resume.cancel)
+                # aiohttp answers pings while receiving the next message.
+                assert await websocket.receive_str(timeout=5) == f"{ALICE}: second"
 
 
 @pytest.mark.asyncio
