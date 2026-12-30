@@ -36,6 +36,7 @@ __all__ = [
     "forget_pending_stops",
     "forget_reply",
     "forgettable_replies",
+    "has_deletion_endings",
     "has_open_delivery",
     "has_unresolved_create",
     "held_by",
@@ -307,6 +308,17 @@ def record_deletion_ending(transaction: Transaction, principal_id: str, ending: 
         ON CONFLICT (principal_id, reply_id) DO NOTHING
         """,
         (principal_id, ending.reply_id, ending.span_id),
+    )
+
+
+def has_deletion_endings(transaction: Transaction, principal_id: str) -> bool:
+    """Return whether any source deletion effects remain for this principal, even without a span to cancel."""
+    return (
+        transaction.fetchone(
+            "SELECT 1 FROM reply_deletion_endings WHERE principal_id = ? LIMIT 1",
+            (principal_id,),
+        )
+        is not None
     )
 
 

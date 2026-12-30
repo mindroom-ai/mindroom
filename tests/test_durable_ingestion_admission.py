@@ -20,6 +20,7 @@ from nio.durable.model import CryptoEvidence, OwnMembership
 
 from mindroom.constants import AGENT_AUTHORED_KEY
 from mindroom.event_journal import journal
+from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.models import (
     AdmissionFacts,
     DeliveryProjectionPendingError,
@@ -41,10 +42,13 @@ from mindroom.matrix.journal_ingress import parse_journal_event
 from mindroom.matrix.olm_to_device import authenticated_sender_is_current
 from mindroom.matrix_content_keys import ROUTE_REVISION_KEY, STREAM_STATUS_KEY
 from mindroom.pending_event_worker import PendingEventWorker
+from mindroom.reply_lifecycle import ReplyState
+from mindroom.response_sources import ResponseSources
 from tests import test_event_journal_store as event_journal_store_tests
+from tests.approval_continuation_helpers import approval_continuation
 from tests.journal_helpers import membership_position
 from tests.journal_membership_helpers import admit_room_membership
-from tests.reply_span_helpers import paused_for_approval
+from tests.reply_span_helpers import paused_for_approval, reply_span
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -85,6 +89,12 @@ def own_streaming_edit(event_id: str) -> SyncRecord:
     return replace(message(event_id), source=source)
 
 
+def redaction_of(event_id: str, target: str) -> SyncRecord:
+    """Return a live Matrix redaction of one event."""
+    record = message(event_id)
+    return replace(record, source=record.source | {"type": "m.room.redaction", "redacts": target, "content": {}})
+
+
 class Session:
     """Keep committed input until acknowledgement, like the durable session."""
 
@@ -108,8 +118,8 @@ class Session:
         self.dispatched.append(record)
 
 
-async def principal_for(store: EventJournalStore, stream: UUID) -> PrincipalStore:
-    principal = store.principal(ACCOUNT)
+async def principal_for(store: EventJournalStore, stream: UUID, principal_id: str = ACCOUNT) -> PrincipalStore:
+    principal = store.principal(principal_id)
     consumer = await principal.load_or_create_ingestion_consumer(new_generation=uuid4())
     await principal.bind_ingestion_stream(generation=consumer.generation, stream_id=stream)
     return principal
@@ -609,23 +619,142 @@ async def test_redelivery_matches_a_legacy_sqlite_thread_id(tmp_path: Path) -> N
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("with_message", [False, True], ids=["redaction-only", "mixed"])
+async def test_projected_redaction_without_debt_settles_with_its_receipt(
+    journal_database: Callable[[], EventJournalStore],
+    with_message: bool,
+) -> None:
+    """Completed feedback leaves no semantic work, but still deletes the target and notifies observers."""
+    store = journal_database()
+    stream = uuid4()
+    principal = await principal_for(store, stream)
+    notice = message("$notice")
+    notice.source.update(sender=ACCOUNT, content={"msgtype": "m.notice", "body": "Temporary feedback"})
+    await _consume_one_ingestion_batch(Session(SyncBatch(stream, 1, (notice,))), principal, account_id=ACCOUNT)
+    page = await principal.read_conversation(room_id=ROOM, thread_id=None, limit=10)
+    assert [visible.logical_event_id for visible in page.messages] == ["$notice"]
+
+    records: tuple[SyncRecord, ...] = (redaction_of("$redaction", "$notice"),)
+    if with_message:
+        records += (message("$hot"),)
+    batch = SyncBatch(stream, 2, records)
+    session = Session(batch)
+    observed: list[SyncRecord] = []
+    facts = await _consume_one_ingestion_batch(
+        session,
+        principal,
+        account_id=ACCOUNT,
+        on_timeline_record=observed.append,
+    )
+
+    expected = (AdmissionFacts(True, False),) + (AdmissionFacts(True, True),) * with_message
+    assert facts == AdmissionFacts(True, with_message, expected)
+    assert session.acked == [batch]
+    assert session.dispatched == []
+    assert observed == list(records)
+    assert await store.redacted_event_ids([(ROOM, "$notice")]) == {(ROOM, "$notice")}
+    pending = ["$hot"] if with_message else []
+    page = await principal.read_conversation(room_id=ROOM, thread_id=None, limit=10)
+    assert [visible.logical_event_id for visible in page.messages] == pending
+
+    await store.close()
+    reopened = journal_database().principal(ACCOUNT)
+    for retry, receipt_new in ((batch, False), (replace(batch, sequence=3), True)):
+        session = Session(retry)
+        facts = await _consume_one_ingestion_batch(session, reopened, account_id=ACCOUNT)
+        assert facts == AdmissionFacts(receipt_new, False, (AdmissionFacts(receipt_new, False),) * len(records))
+        assert session.acked == [retry]
+        assert await reopened.is_settled("$redaction")
+        assert [event.event_id for event in await reopened.pending()] == pending
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner", ["running", "paused", "other-login"])
+async def test_later_redaction_debt_preserves_callbacks_only_for_its_principal(
+    journal_store: EventJournalStore,
+    owner: str,
+) -> None:
+    """A later record can owe cancellation or approval work, even in a different room or login."""
+    other_room = "!other:example.org"
+    stream = uuid4()
+    local_debt = owner != "other-login"
+    principal = await principal_for(journal_store, stream, journal_principal_id("agent", ACCOUNT))
+    source = replace(message("$prompt"), room_id=other_room)
+    reply_owner = principal
+    owner_stream, owner_account = stream, ACCOUNT
+    if not local_debt:
+        owner_stream, owner_account = uuid4(), "@previous:example.org"
+        reply_owner = await principal_for(journal_store, owner_stream, journal_principal_id("agent", owner_account))
+    await _consume_one_ingestion_batch(
+        Session(SyncBatch(owner_stream, 1, (source,))),
+        reply_owner,
+        account_id=owner_account,
+    )
+
+    if owner == "paused":
+        span_id = None
+        paused = await paused_for_approval(
+            reply_owner,
+            approval_continuation(
+                entity_name="agent",
+                room_id=other_room,
+                thread_id=None,
+                response_event_id="$placeholder",
+                sources=ResponseSources(("$prompt",), ("$prompt",)),
+            ),
+        )
+        assert paused is not None
+    else:
+        async with reply_span(
+            reply_owner,
+            source_event_id="$prompt",
+            room_id=other_room,
+            placeholder_event_id="$placeholder",
+        ) as handle:
+            span_id = handle.span_id
+
+    late = replace(redaction_of("$late", "$prompt"), room_id=other_room)
+    reaction = message("$stop")
+    reaction.source.update(
+        type="m.reaction",
+        content={"m.relates_to": {"rel_type": "m.annotation", "event_id": "$unrelated", "key": "🛑"}},
+    )
+    records = (redaction_of("$early", "$feedback"), reaction, late)
+    batch = SyncBatch(stream, 2 if local_debt else 1, records)
+    facts = await _consume_one_ingestion_batch(Session(batch), principal, account_id=ACCOUNT)
+
+    assert facts is not None
+    assert [record.semantic_event_new for record in facts.record_facts] == [local_debt, True, local_debt]
+    pending = [event.event_id for event in await principal.pending()]
+    if local_debt:
+        # An approval may still own $prompt, but it does not replace either redaction callback.
+        assert [event_id for event_id in pending if event_id != "$prompt"] == ["$early", "$stop", "$late"]
+        assert await principal.is_pending("$prompt") is (owner == "paused")
+    else:
+        assert pending == ["$stop"]
+        assert await principal.replies.take_deletion_endings() == ()
+    reply = await reply_owner.replies.for_event("$placeholder")
+    assert reply is not None
+    assert reply.state is ReplyState.GONE
+    assert reply.redaction_pending == ("$placeholder",)
+    [ending] = await reply_owner.replies.take_deletion_endings()
+    assert (ending.reply_id, ending.span_id) == (reply.reply_id, span_id)
+    if local_debt:
+        # A duplicate must not retire existing callback work even after its debt is gone.
+        redelivery = Session(replace(batch, sequence=batch.sequence + 1))
+        replayed = await _consume_one_ingestion_batch(redelivery, principal, account_id=ACCOUNT)
+        assert replayed == AdmissionFacts(True, False, (AdmissionFacts(True, False),) * len(records))
+        assert [event.event_id for event in await principal.pending()] == pending
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("target", ["", "$target\x00suffix", "$target\ud800"], ids=["empty", "nul", "surrogate"])
 async def test_redaction_naming_no_event_settles_and_later_input_is_delivered(
     journal_database: Callable[[], EventJournalStore],
     target: str,
 ) -> None:
     """A redaction without a storable target must not stall the whole sync."""
-    redaction = replace(
-        message("$redaction"),
-        source={
-            "type": "m.room.redaction",
-            "sender": "@alice:example.org",
-            "event_id": "$redaction",
-            "origin_server_ts": 10,
-            "redacts": target,
-            "content": {},
-        },
-    )
+    redaction = redaction_of("$redaction", target)
     batch = SyncBatch(uuid4(), 1, (redaction, message("$valid")))
     principal = await principal_for(journal_database(), batch.stream_id)
     session = Session(batch)
