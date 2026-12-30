@@ -194,6 +194,7 @@ Its default storage is `mindroom_data/` beside `config.yaml` and `.env` in `~/.m
 For unattended first runs, keep the options above and pass [`--provider`](getting-started.md#set-up-from-a-script-or-service).
 This mode requires the API and cannot be installed with `--service`.
 See [Verify the API](openai-api.md#3-verify) to send a request.
+To switch to MindRoom Chat, stop the API, unset `MINDROOM_CONFIG_PATH` and `MINDROOM_STORAGE_PATH`, then follow the [MindRoom Chat setup](getting-started.md#recommended-your-computer-mindroom-chat) from a directory outside `~/.mindroom-api/` that has no `config.yaml`.
 
 ### Debug logging
 
