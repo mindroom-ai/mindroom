@@ -4,18 +4,17 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from pathlib import Path
 from threading import Event
 from typing import TYPE_CHECKING
 
 from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.call_transcripts.diarization import RemoteClip, attribute_remote
-from mindroom.call_transcripts.nemotron_worker import MAX_CLIPS, MAX_MEDIA_SECONDS
 from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
+    from mindroom.call_transcripts.diarization import DiarizationProvider
     from mindroom.call_transcripts.segments import SpeechSegment
     from mindroom.call_transcripts.store import StoredLine
     from mindroom.config.main import Config
@@ -25,6 +24,9 @@ __all__ = ["RemoteSpeech"]
 logger = get_logger(__name__)
 _CALL_BYTES = 128 * 1024**2
 _TOTAL_BYTES = 256 * 1024**2
+# The isolated Nemotron child independently enforces the media extent and byte caps.
+_MAX_CLIPS = 4096
+_MAX_MEDIA_SECONDS = 3600
 _MAX_CALLS = 64
 _LIVE_RETENTION = 7200.0
 _ENDED_RETENTION = 90.0
@@ -45,28 +47,26 @@ class RemoteSpeech:
 
     def __init__(self) -> None:
         self._config: Config | None = None
-        self._directory: str | None = None
+        self._provider: DiarizationProvider | None = None
         self._pending: dict[str, _Capture] = {}
         self._active: tuple[str, float, asyncio.Task[_Splits]] | None = None
         self._used = 0
         # One lease per enabled binding, shared with admission and SQLite. Retiring it is irreversible.
         self.lease: Event | None = None
 
-    def configure(self, config: Config | None) -> bool:
+    def configure(self, config: Config | None, provider: DiarizationProvider | None) -> bool:
         """Invalidate retained audio and running work on config change or unbind, returning whether it changed."""
-        settings = None if config is None else config.calls.transcripts
-        directory = settings.nemotron_model_dir if settings is not None and settings.enabled else None
-        config = config if directory is not None else None
-        if config is self._config and directory == self._directory:
+        config = config if provider is not None else None
+        if config is self._config and provider == self._provider:
             return False
         if self.lease is not None:
             self.lease.set()
-        self.lease = Event() if directory is not None else None
+        self.lease = Event() if provider is not None else None
         for call_id in list(self._pending):
             self.discard(call_id)
         if self._active is not None:
             self.discard(self._active[0])
-        self._config, self._directory = config, directory
+        self._config, self._provider = config, provider
         return True
 
     def begin(self, call_id: str, now: float, lease: Event | None) -> None:
@@ -94,8 +94,8 @@ class RemoteSpeech:
         # Charge media plus its auxiliary Python metadata, including the original text held with the line.
         cost = len(clip.audio) + 256 * len(clip.words) + 4 * len(clip.line.text or "") + 512
         if (
-            len(capture.clips) >= MAX_CLIPS
-            or capture.seconds + clip.line.seconds > MAX_MEDIA_SECONDS
+            len(capture.clips) >= _MAX_CLIPS
+            or capture.seconds + clip.line.seconds > _MAX_MEDIA_SECONDS
             or capture.cost + cost > _CALL_BYTES
             or self._used + cost > _TOTAL_BYTES
         ):
@@ -128,16 +128,12 @@ class RemoteSpeech:
         if (capture := self._pending.pop(call_id, None)) is None:
             return None
         self._used -= capture.cost
-        if (
-            self._directory is None
-            or self._active is not None
-            or not any(clip.words for clip in capture.clips.values())
-        ):
+        if self._provider is None or self._active is not None or not any(clip.words for clip in capture.clips.values()):
             return None
         originals = {line.id: line for line in lines if line.kind == "speech" and line.speaker_role == "remote"}
         if originals != {key: clip.line for key, clip in capture.clips.items()}:
             return None
-        task = asyncio.create_task(attribute_remote(Path(self._directory), [capture.clips[key] for key in originals]))
+        task = asyncio.create_task(attribute_remote(self._provider, [capture.clips[key] for key in originals]))
         self._active = (call_id, capture.expires, task)
         self._used += capture.cost
         try:

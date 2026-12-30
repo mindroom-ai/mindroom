@@ -12,15 +12,20 @@ import sys
 import wave
 from contextlib import suppress
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom.call_transcripts import diarization, nemotron_worker
-from mindroom.call_transcripts.diarization import RemoteClip, attribute_remote
+from mindroom.call_transcripts import nemotron, nemotron_worker, remote_speech
+from mindroom.call_transcripts.diarization import DiarizationClip, RemoteClip, attribute_remote
+from mindroom.call_transcripts.nemotron import Nemotron
 from mindroom.call_transcripts.ogg_opus import ogg_opus_seconds
 from mindroom.call_transcripts.store import StoredLine
 from mindroom.voice.word_times import transcription_words
 from tests.call_transcripts.test_ogg_opus import _many_packets
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 
 def _clip(
@@ -38,6 +43,65 @@ def _clip(
 
 
 @pytest.mark.asyncio
+async def test_frame_free_provider_projects_original_punctuation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A detector gets only audio and relative seconds and can label words without a worker or frame grid."""
+    first = _clip("a", 100, "Wait— really?! Yes.", ("Wait", 0.12341, 0.45789), ("Yes", 1.23456, 1.54321))
+    second = _clip("b", 104.0625, "Again?", ("Again", 0.23456, 0.67891))
+
+    async def labels(clips: Sequence[DiarizationClip]) -> tuple[tuple[int, ...], ...]:
+        assert [(clip.audio, clip.seconds, clip.gap, clip.words) for clip in clips] == [
+            (b"a", 4, 0.0, ((0.12341, 0.45789), (1.23456, 1.54321))),
+            (b"b", 4, 0.0625, ((0.23456, 0.67891),)),
+        ]
+        return ((2, 1), (2,))
+
+    async def reject_subprocess(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("Attribute via the frame-free provider instead of launching the local worker.")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", reject_subprocess)
+    result = await attribute_remote(labels, [second, first])
+    assert [(s.remote_speaker, s.text) for s in result["a"]] == [(2, "Wait—"), (None, "really?!"), (1, "Yes.")]
+    assert [(s.remote_speaker, s.text) for s in result["b"]] == [(2, "Again?")]
+    assert [s.start_ms for s in result["a"]] == pytest.approx([0, 457.89, 1234.56])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("labels", "kept"),
+    [
+        (((1,),), set()),
+        (((1,), (2, 1), (1,)), set()),
+        (((), (2, 1)), {"b"}),
+        (((1, 1), (2, 1)), {"b"}),
+        (((True,), (2, 1)), {"b"}),
+        (((17,), (2, 1)), {"b"}),
+    ],
+    ids=["missing-clip", "extra-clip", "missing-word", "extra-word", "bool-label", "out-of-range"],
+)
+async def test_unaligned_or_invalid_labels_never_shift_words(
+    labels: tuple[tuple[int, ...], ...],
+    kept: set[str],
+) -> None:
+    """Reject an unaligned batch, or just the bad row when the clip positions are intact."""
+    first = _clip("a", 0, "First.", ("First", 0.1, 0.5))
+    second = _clip("b", 4, "Still, here?", ("Still", 0.1, 0.5), ("here", 0.6, 1))
+
+    async def provider(_clips: Sequence[DiarizationClip]) -> tuple[tuple[int, ...], ...]:
+        return labels
+
+    result = await attribute_remote(provider, [first, second])
+    assert set(result) == kept
+    if kept:
+        assert [(s.remote_speaker, s.text) for s in result["b"]] == [(2, "Still,"), (1, "here?")]
+
+
+def test_host_media_caps_match_the_isolated_worker() -> None:
+    """Host admission must not permit an extent the independently isolated child cannot accept."""
+    assert remote_speech._MAX_CLIPS == nemotron_worker.MAX_CLIPS
+    assert remote_speech._MAX_MEDIA_SECONDS == nemotron_worker.MAX_MEDIA_SECONDS
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("interference", [nemotron_worker.OVERLAP, 2], ids=["overlap", "competitor"])
 async def test_off_phase_activity_vetoes_a_short_word(
     monkeypatch: pytest.MonkeyPatch,
@@ -46,13 +110,13 @@ async def test_off_phase_activity_vetoes_a_short_word(
     """One 10 ms rival frame is enough even when the rest of the short word is exclusive."""
     clip = _clip("a", 0, "Before word? After.", ("Before", 0.2, 0.4), ("word", 1.01, 1.06), ("After", 2, 2.2))
 
-    async def frames(_model: Path, _chunks: list[diarization._AudioChunk]) -> bytes:
+    async def frames(_model: Path, _chunks: list[nemotron._AudioChunk]) -> bytes:
         # Match the worker's output length on either frame grid. The old 80 ms stride misses 1.02 s.
         native = bytes([7] * 102 + [interference] + [7] * 297)
         return native[:: nemotron_worker.FRAME_SAMPLES // 160]
 
-    monkeypatch.setattr(diarization, "_run_worker", frames)
-    result = await attribute_remote(Path("/model"), [clip])
+    monkeypatch.setattr(nemotron, "_run_worker", frames)
+    result = await attribute_remote(Nemotron("/model"), [clip])
     assert [(segment.remote_speaker, segment.text) for segment in result["a"]] == [
         (1, "Before"),
         (None, "word?"),
@@ -69,24 +133,40 @@ async def test_projects_only_words_with_exclusive_evidence_and_keeps_joined_medi
     second = _clip("b", 14.04, "Now? Overlap. Weak.", ("Now", 0.1, 0.5), ("Overlap", 1, 1.28), ("Weak", 2, 2.4))
     third = _clip("c", 1e12, "Back.", ("Back", 0.2, 0.5))
 
-    async def frames(_model: Path, clips: list[diarization._AudioChunk]) -> bytes:
+    async def frames(_model: Path, clips: list[nemotron._AudioChunk]) -> bytes:
         assert clips == [
-            diarization._AudioChunk(b"a", 64_000, 0),
-            diarization._AudioChunk(b"b", 64_000, 0),
-            diarization._AudioChunk(b"c", 64_000, 1280),
+            nemotron._AudioChunk(b"a", 64_000, 0),
+            nemotron._AudioChunk(b"b", 64_000, 0),
+            nemotron._AudioChunk(b"c", 64_000, 1280),
         ]
         # First and last are channel 7, with a rival in "there"; middle is channel 2 with overlap and silence.
         first_track = bytes([7] * 104 + [2] * 8 + [7] * 288)
         second_track = bytes([2] * 104 + [9] * 24 + [2] * 72 + [0] * 48 + [2] * 152)
         return first_track + second_track + bytes(8) + b"\x07" * 400
 
-    monkeypatch.setattr(diarization, "_run_worker", frames)
-    output = await attribute_remote(Path("/model"), [third, first, second])
+    monkeypatch.setattr(nemotron, "_run_worker", frames)
+    output = await attribute_remote(Nemotron("/model"), [third, first, second])
     assert {key: [(s.remote_speaker, s.text) for s in result] for key, result in output.items()} == {
         "a": [(1, "Hello,"), (None, "untimed there!")],
         "b": [(2, "Now?"), (None, "Overlap. Weak.")],
         "c": [(1, "Back.")],
     }
+
+
+@pytest.mark.asyncio
+async def test_padding_uses_the_unrounded_gap_from_last_playable_coverage(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A sub-sample upload cannot move a join; do not round an actual gap up to 80 ms."""
+    first = _clip("a", 0, "One.", ("One", 0.1, 0.5))
+    tiny = _clip("tiny", 4.04, "Hm.", seconds=1 / 48_000)
+    second = _clip("b", 4.08001, "Two.", ("Two", 0.1, 0.5))
+    third = _clip("c", 8.160, "Three.", ("Three", 0.1, 0.5))
+
+    async def frames(_model: Path, chunks: list[nemotron._AudioChunk]) -> bytes:
+        assert [(chunk.audio, chunk.separator) for chunk in chunks] == [(b"a", 0), (b"b", 1280), (b"c", 0)]
+        return b"\x07" * 1208
+
+    monkeypatch.setattr(nemotron, "_run_worker", frames)
+    assert list(await attribute_remote(Nemotron("/model"), [tiny, third, first, second])) == ["a", "b", "c"]
 
 
 @pytest.mark.asyncio
@@ -99,24 +179,29 @@ async def test_a_shared_frame_can_veto_attribution_at_either_side_of_a_join(
     first = _clip("a", 0, "Intro tail.", ("Intro", 0.08, 0.48), ("tail", 3.8, 4.031), seconds=4.032)
     second = _clip("b", 4.032, "Edge. Next.", ("Edge", 0.001, 0.29), ("Next", 0.5, 1))
 
-    async def frames(_model: Path, chunks: list[diarization._AudioChunk]) -> bytes:
+    async def frames(_model: Path, chunks: list[nemotron._AudioChunk]) -> bytes:
         assert chunks[1].separator == 0
         return bytes([7] * 403 + [boundary] + [7] * 399)
 
-    monkeypatch.setattr(diarization, "_run_worker", frames)
-    output = await attribute_remote(Path("/model"), [first, second])
+    monkeypatch.setattr(nemotron, "_run_worker", frames)
+    output = await attribute_remote(Nemotron("/model"), [first, second])
     assert {key: [(s.remote_speaker, s.text) for s in result] for key, result in output.items()} == {
         "a": [(1, "Intro"), (None, "tail.")],
         "b": [(None, "Edge."), (1, "Next.")],
     }
 
 
-def test_shared_frame_gives_neither_clip_positive_support() -> None:
+@pytest.mark.asyncio
+async def test_shared_frame_gives_neither_clip_positive_support(monkeypatch: pytest.MonkeyPatch) -> None:
     """Even an exclusive hop cannot support a word inside the part of a frame shared with another clip."""
     first = _clip("a", 0, "Intro tail.", ("Intro", 0.1, 0.4), ("tail", 4.026, 4.032), seconds=4.032)
     second = _clip("b", 4.032, "Edge. Next.", ("Edge", 0.001, 0.009), ("Next", 0.5, 1))
-    _, placements = diarization._pack([first, second])
-    result = diarization._project(b"\x07" * 803, placements)
+
+    async def frames(_model: Path, _chunks: list[nemotron._AudioChunk]) -> bytes:
+        return b"\x07" * 803
+
+    monkeypatch.setattr(nemotron, "_run_worker", frames)
+    result = await attribute_remote(Nemotron("/model"), [first, second])
     assert {key: [(s.remote_speaker, s.text) for s in segments] for key, segments in result.items()} == {
         "a": [(1, "Intro"), (None, "tail.")],
         "b": [(None, "Edge."), (1, "Next.")],
@@ -130,12 +215,12 @@ async def test_replay_cannot_supply_extra_evidence_or_get_its_own_label(monkeypa
     replay = _clip("b", 4, "Hi.", ("Hi", 0.1, 0.5), audio=b"same")
     c = _clip("c", 8, "Yes! Short?", ("Yes", 0.1, 0.5), ("Short", 3.8, 3.98))
 
-    async def frames(_model: Path, clips: list[diarization._AudioChunk]) -> bytes:
+    async def frames(_model: Path, clips: list[nemotron._AudioChunk]) -> bytes:
         assert [clip.audio for clip in clips] == [b"same", b"c"]
         return bytes([1] * 279 + [0] * 129 + [3] * 300 + [0] * 80 + [1] * 20)
 
-    monkeypatch.setattr(diarization, "_run_worker", frames)
-    output = await attribute_remote(Path("/model"), [a, replay, c])
+    monkeypatch.setattr(nemotron, "_run_worker", frames)
+    output = await attribute_remote(Nemotron("/model"), [a, replay, c])
     assert list(output) == ["c"]
     assert [(s.remote_speaker, s.text) for s in output["c"]] == [(1, "Yes!"), (None, "Short?")]
 
@@ -203,10 +288,10 @@ async def test_worker_deadline_and_cancellation_reap_the_child(
     launched = asyncio.Event()
     release = asyncio.Event()
     processes: list[asyncio.subprocess.Process] = []
-    chunks = [diarization._AudioChunk(b"audio", 1280, 0)]
+    chunks = [nemotron._AudioChunk(b"audio", 1280, 0)]
     if action == "valid-long":
-        chunks = [diarization._AudioChunk(b"audio", 480_000, 0)] * 119
-        chunks.append(diarization._AudioChunk(b"audio", 480_000, 1280))
+        chunks = [nemotron._AudioChunk(b"audio", 480_000, 0)] * 119
+        chunks.append(nemotron._AudioChunk(b"audio", 480_000, 1280))
     payload = b"".join(struct.pack("!III", len(c.audio), c.samples, c.separator) + c.audio for c in chunks)
     check = f"import sys, time; assert sys.stdin.buffer.read() == {payload!r}; "
     script = (
@@ -221,7 +306,7 @@ async def test_worker_deadline_and_cancellation_reap_the_child(
     )
     stand_in = tmp_path / "worker.py"
     stand_in.write_text(script, encoding="utf-8")
-    monkeypatch.setattr(diarization, "_WORKER", stand_in)
+    monkeypatch.setattr(nemotron, "_WORKER", stand_in)
 
     async def spawn(
         *argv: str,
@@ -249,7 +334,7 @@ async def test_worker_deadline_and_cancellation_reap_the_child(
         return process
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
-    task = asyncio.create_task(diarization._run_worker(Path("/model"), chunks))
+    task = asyncio.create_task(nemotron._run_worker(Path("/model"), chunks))
     await launched.wait()
     if action == "cancel-during-launch":
         task.cancel()
@@ -285,7 +370,7 @@ async def test_worker_exits_after_parent_only_sigkill_even_after_eof(tmp_path: P
         "-I",
         "-B",
         "-c",
-        "import asyncio, sys; from pathlib import Path; from mindroom.call_transcripts import diarization as d; "
+        "import asyncio, sys; from pathlib import Path; from mindroom.call_transcripts import nemotron as d; "
         "d._WORKER = Path(sys.argv[1]); "
         "asyncio.run(d._run_worker(Path(sys.argv[2]), [d._AudioChunk(b'synthetic audio', 1280, 0)]))",
         str(worker),

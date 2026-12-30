@@ -23,6 +23,7 @@ from mindroom.call_transcripts.access import CallRefusedError
 from mindroom.call_transcripts.diarization import REMOTE_PASS_SECONDS, RemoteClip
 from mindroom.call_transcripts.external_access import ExternalAccess, ExternalRoomReader
 from mindroom.call_transcripts.hints import participant_prompt
+from mindroom.call_transcripts.nemotron import Nemotron
 from mindroom.call_transcripts.ogg_opus import InvalidOggOpusError, OggOpusTooLongError, ogg_opus_seconds
 from mindroom.call_transcripts.remote_speech import RemoteSpeech
 from mindroom.call_transcripts.segments import MAX_REMOTE_SPEAKER, validated_segments
@@ -776,14 +777,17 @@ class CallTranscriptService:
 
     def configure_remote_speakers(self, config: Config | None) -> None:
         """Apply the runtime's effective binding; only it can grant eligibility, never the live config reader."""
-        if self._remote_speech.configure(config):
+        settings = None if config is None else config.calls.transcripts
+        directory = settings.nemotron_model_dir if settings is not None and settings.enabled else None
+        provider = None if directory is None else Nemotron(directory)
+        if self._remote_speech.configure(config, provider):
             # Only pre-notes work is optional. Paid notes and a confirmed revocation have their own lifetimes.
             for task in self._remote_speaker_passes:
                 task.cancel()
 
     def cancel_writes(self) -> None:
         """Cancel the calls' Matrix writes in progress at once: each is made after the next start, and posted once."""
-        self._remote_speech.configure(None)
+        self._remote_speech.configure(None, None)
         for task in self._settling.values():
             task.cancel()
 

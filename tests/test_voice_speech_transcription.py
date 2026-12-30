@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import re
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import httpx
 import pytest
 from structlog.testing import capture_logs
 
-from mindroom.call_transcripts import diarization
+from mindroom.call_transcripts import nemotron
 from mindroom.call_transcripts.diarization import RemoteClip, attribute_remote
+from mindroom.call_transcripts.nemotron import Nemotron
 from mindroom.call_transcripts.segments import SpeechResult
 from mindroom.call_transcripts.store import StoredLine
 from mindroom.call_transcripts.transcriber import SpeechTranscriber
@@ -27,6 +27,7 @@ from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from pathlib import Path
 
 _FORM_FIELD = re.compile(rb'Content-Disposition: form-data; name="([^"]+)"\r\n\r\n([^\r]*)\r\n')
 
@@ -418,10 +419,10 @@ async def test_zero_duration_word_stays_anonymous_between_reliable_words(
         reply["words"] = first + last
     requests = _patch_stt(monkeypatch, lambda _: httpx.Response(200, json=reply))
 
-    async def frames(_model: Path, _chunks: list[diarization._AudioChunk]) -> bytes:
+    async def frames(_model: Path, _chunks: list[nemotron._AudioChunk]) -> bytes:
         return bytes([7] * 400)
 
-    monkeypatch.setattr(diarization, "_run_worker", frames)
+    monkeypatch.setattr(nemotron, "_run_worker", frames)
     result = await SpeechTranscriber(test_runtime_paths(tmp_path)).transcribe(
         b"audio",
         config=_config(model="whisper-1"),
@@ -433,7 +434,7 @@ async def test_zero_duration_word_stays_anonymous_between_reliable_words(
     assert result is not None
     assert result == SpeechResult("Go, go? Home!", words=(SpeechWord(0, 3, 0.08, 0.48), SpeechWord(8, 13, 1, 1.2)))
     line = StoredLine("clip", "c", "u", 0, 4, "speech", result.text, None, "remote")
-    projected = await attribute_remote(Path("/model"), [RemoteClip(line, b"audio", result.words)])
+    projected = await attribute_remote(Nemotron("/model"), [RemoteClip(line, b"audio", result.words)])
     assert [(s.text, s.remote_speaker) for s in projected["clip"]] == [("Go,", 1), ("go?", None), ("Home!", 1)]
     [request] = requests
     assert _form_fields(request) == {"model": "whisper-1"}

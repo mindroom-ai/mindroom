@@ -1010,7 +1010,7 @@ async def test_api_shutdown_fences_remote_speakers_without_unbinding_transcripts
             call_id = await _end_timed_capture(service, clock, personal_only=True)
         assert not service._remote_speech.collects(call_id, clock())
         agent.client.room_send.return_value = nio.RoomSendResponse("$sent", ROOM)
-        with patch("mindroom.call_transcripts.diarization._run_worker", return_value=bytes([7] * 400)) as worker:
+        with patch("mindroom.call_transcripts.nemotron._run_worker", return_value=bytes([7] * 400)) as worker:
             await _settle_capture(service)
         worker.assert_not_awaited()
         _assert_capture_posted_once(CallTranscriptStore(paths.storage_root), call_id, agent)
@@ -1078,7 +1078,7 @@ async def test_private_recheck_after_diarization_distinguishes_reload_from_failu
         assert service is not None
         call_id = await _end_timed_capture(service, clock, personal_only=True)
         agent.client.room_get_visibility.side_effect = visibility
-        with patch("mindroom.call_transcripts.diarization._run_worker", return_value=bytes([7] * 400)) as worker:
+        with patch("mindroom.call_transcripts.nemotron._run_worker", return_value=bytes([7] * 400)) as worker:
             async with asyncio.timeout(5):
                 await service.tick()
                 await checking.wait()
@@ -1207,7 +1207,7 @@ async def test_unbinding_during_diarization_does_not_postpone_transcript(  # noq
         assert service is not None
         call_id = await _end_timed_capture(service, clock)
         before.client.room_get_state.side_effect = room_state
-        with patch("mindroom.call_transcripts.diarization._run_worker", side_effect=worker) as infer:
+        with patch("mindroom.call_transcripts.nemotron._run_worker", side_effect=worker) as infer:
             async with asyncio.timeout(5):
                 await service.tick()
                 await started.wait()
