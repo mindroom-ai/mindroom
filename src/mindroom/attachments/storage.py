@@ -28,7 +28,7 @@ from mindroom.atomic_file import atomic_write_bytes_at, atomic_write_file_at
 from mindroom.background_tasks import create_background_task, run_blocking_until_complete, wait_for_background_tasks
 from mindroom.constants import ATTACHMENT_IDS_KEY
 from mindroom.llm.media import canonical_mime_type, is_text_mime_type, named_mime_type, rendered_label
-from mindroom.logging_config import get_logger
+from mindroom.logging_config import get_logger, tool_log_details
 from mindroom.matrix.media import (
     FileOrVideoMessageEvent,
     ImageMessageEvent,
@@ -880,7 +880,11 @@ def register_local_attachment(
         ):
             size_bytes, content_sha256 = _retain_media_copy(source_fd, media_fd, media_name)
     except (OSError, ValueError) as exc:
-        logger.warning("Attachment file cannot be retained", path=str(local_path), kind=kind, error=str(exc))
+        logger.warning(
+            "Attachment file cannot be retained",
+            kind=kind,
+            **tool_log_details(path=str(local_path), error=partial(str, exc)),
+        )
         return None
 
     record = AttachmentRecord(

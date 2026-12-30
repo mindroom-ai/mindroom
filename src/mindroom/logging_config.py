@@ -42,6 +42,7 @@ __all__ = [
     "setup_logging",
     "setup_subprocess_logging",
     "subprocess_logging_env",
+    "tool_log_details",
     "tool_payload_log_guard",
     "use_library_logging",
     "uses_default_logging",
@@ -70,6 +71,13 @@ def tool_payload_log_guard(vetoed: Callable[[], bool]) -> Iterator[None]:
 def _tool_payload_logging_vetoed() -> bool:
     vetoed = _TOOL_LOG_VETO.get()
     return vetoed is not None and vetoed()
+
+
+def tool_log_details(**fields: str | bool | Callable[[], str]) -> dict[str, str | bool]:
+    """Keep explicitly supplied log details only when tool payload logging is not vetoed."""
+    if _tool_payload_logging_vetoed():
+        return {}
+    return {name: value if isinstance(value, (str, bool)) else value() for name, value in fields.items()}
 
 
 def _filter_httpx_request_log(record: logging.LogRecord) -> bool:
