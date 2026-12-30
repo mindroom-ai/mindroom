@@ -408,7 +408,9 @@ class WorkflowTools(Toolkit, ManagedWorkflowToolkit):
         if action == "cancel":
             return await self._cancel(run_id)
         if action in ("steer", "amend", "skip"):
-            return await _live_control(action, run_id, arguments)
+            engine, context = _runtime()
+            with engine.live_control_admission():
+                return await _live_control(engine, context, action, run_id, arguments)
         assert name is not None
         async with _storage() as (store, owner):
             run = await run_blocking_until_complete(_owned, store, owner, run_id)
@@ -919,13 +921,22 @@ def _control_reason(reason: str, *, subject: str) -> str:
     return reason
 
 
-async def _live_control(action: str, run_id: str, arguments: dict[str, Any]) -> str:
-    engine, context = _runtime()
+async def _live_control(
+    engine: WorkflowEngine,
+    context: ToolRuntimeContext,
+    action: str,
+    run_id: str,
+    arguments: dict[str, Any],
+) -> str:
     run = await run_blocking_until_complete(_owned, engine.store, context, run_id)
     _require_live_owner(context, run)
     op_id = f"owner:{_inline_origin(context)}"
     source, reason = None, ""
     if action == "skip":
+        # The owner read can finish after the engine has already started draining its tasks.
+        if engine.closed:
+            msg = "This workflow is no longer accepting live controls."
+            raise WorkflowRunStoreError(msg)
         return await engine.spawn(None, _live_skip(engine, context, run, op_id, arguments), finishing=True)
     if action == "amend":
         prior = await run_blocking_until_complete(engine.store.amendment, run_id, op_id)

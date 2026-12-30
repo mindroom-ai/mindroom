@@ -87,6 +87,7 @@ from tests.test_workflow_shell_sandbox import _k8s_shell_harness, _wait_retired
 from tests.workflow_helpers import (
     HeldWrite,
     NodeFailed,
+    StoreEntryGate,
     WorkflowStack,
     maintenance_deadline,
     set_run,
@@ -1383,51 +1384,6 @@ async def test_inline_attend_cancellation_during_listener_drain(tmp_path: Path, 
             await stack.engine.close()
 
 
-class _StoreEntryGate:
-    """Hold one operation just outside the real store while shutdown tries to close it."""
-
-    def __init__(self) -> None:
-        self.loop = asyncio.get_running_loop()
-        self.entering = asyncio.Event()
-        self.release = threading.Event()
-
-    def block(self) -> None:
-        self.loop.call_soon_threadsafe(self.entering.set)
-        assert self.release.wait(SETTLE_TIMEOUT_SECONDS)
-
-    async def finish_during_shutdown(
-        self,
-        runtime: WorkflowRuntimeLifecycle,
-        admission: asyncio.Task[WorkflowRun],
-        *,
-        cancel_at: asyncio.Event | None = None,
-    ) -> WorkflowRun:
-        async def shutdown() -> None:
-            if not runtime.engine.closed:
-                await runtime.shutdown()
-            await runtime.close_store()
-
-        stop = None
-        try:
-            await asyncio.wait_for((cancel_at or self.entering).wait(), SETTLE_TIMEOUT_SECONDS)
-            stop = asyncio.create_task(shutdown())
-            await asyncio.wait_for(self.entering.wait(), SETTLE_TIMEOUT_SECONDS)
-            # On the baseline, shutdown completes while the store operation is still gated.
-            await asyncio.wait({stop}, timeout=1)
-            self.release.set()
-            stored = await asyncio.wait_for(admission, SETTLE_TIMEOUT_SECONDS)
-            await asyncio.wait_for(stop, SETTLE_TIMEOUT_SECONDS)
-            return stored
-        finally:
-            self.release.set()
-            admission.cancel()
-            await asyncio.gather(admission, return_exceptions=True)
-            if stop is None:
-                await runtime.shutdown()
-            else:
-                await stop
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("phase", ["in-flight", "after-signal", "during-quiescence", "resume-take"])
 async def test_shutdown_drains_workflow_launch_result_before_closing_store(
@@ -1439,7 +1395,7 @@ async def test_shutdown_drains_workflow_launch_result_before_closing_store(
     with workflow_stack(tmp_path) as stack:
         run = stack.reserve()
         runtime = WorkflowRuntimeLifecycle(engine=stack.engine, script_runtime=_script_runtime(stack))  # type: ignore[arg-type]
-        gate, admitted = _StoreEntryGate(), asyncio.Event()
+        gate, admitted = StoreEntryGate(), asyncio.Event()
         get_run, update_run = stack.store.get_run, stack.store.update_run
 
         async def blocked_launch(*_args: object, **_kwargs: object) -> ScriptRunRecord:
@@ -1491,7 +1447,7 @@ async def test_store_close_drains_resume_from_its_first_read(
         run = set_run(stack.store, stack.reserve(owner="original").run_id, state=WorkflowRunState.INTERRUPTED)
         runtime = WorkflowRuntimeLifecycle(engine=stack.engine, script_runtime=_script_runtime(stack))  # type: ignore[arg-type]
         await runtime.shutdown()
-        gate = _StoreEntryGate()
+        gate = StoreEntryGate()
         get_run = stack.store.get_run
 
         def pause_first_read(run_id: str) -> WorkflowRun:

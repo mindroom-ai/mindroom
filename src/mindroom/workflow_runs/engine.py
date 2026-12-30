@@ -477,6 +477,16 @@ class WorkflowEngine:
             self._store_admissions.remove(done)
             done.set_result(None)
 
+    @contextmanager
+    def live_control_admission(self) -> Iterator[None]:
+        """Drain admitted inline controls through their receipt or refusal when the engine closes."""
+        # The earlier listener shutdown fences writes but still allows retries to retrieve committed receipts.
+        if self.closed or self._store_closing:
+            msg = "This workflow is no longer accepting live controls."
+            raise WorkflowRunStoreError(msg)
+        with self._store_admission():
+            yield
+
     async def notify(self, run_id: str) -> None:
         """Wake the run's waiters after a call of it changed, and show whether the run waits for a person now."""
         async with (cond := self.condition(run_id)):

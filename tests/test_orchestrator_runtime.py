@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 from collections.abc import Awaitable, Callable
-from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
+from contextlib import asynccontextmanager, closing, contextmanager, nullcontext, suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -48,6 +48,7 @@ from mindroom.approval.manager import (
 )
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.bot import AgentBot
+from mindroom.cancellation import request_task_cancel
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig
 from mindroom.config.budgets import BudgetsConfig
@@ -61,6 +62,7 @@ from mindroom.constants import (
     RuntimePaths,
     resolve_runtime_paths,
 )
+from mindroom.custom_tools.workflow import WorkflowTools
 from mindroom.embeddings.health_state import (
     capture_embedder_health_recorder,
     get_embedder_failure,
@@ -126,8 +128,10 @@ from mindroom.tailnet_ssh.links import GatewayStatus
 from mindroom.tool_jobs.instances import get_background_runtime, get_execution_authorizer
 from mindroom.tool_jobs.runtime import BackgroundOutcome
 from mindroom.tool_system import plugins as plugins_module
+from mindroom.tool_system.construction import ToolConstruction
 from mindroom.tool_system.dedicated_threads import JOB_CALL_EXECUTOR
 from mindroom.tool_system.plugins import PluginGeneration, config_plugins
+from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.sync_entrypoint import run_sync_tool_entrypoint
 from mindroom.tool_system.tool_hooks import owned_sync_tool_completion
 from mindroom.tool_system.worker_routing import resolve_worker_key
@@ -135,7 +139,9 @@ from mindroom.workers.backends import docker as docker_backend_module
 from mindroom.workers.models import ConfiguredWorkerBackend, WorkerSpec
 from mindroom.workflow_runs.limits import WorkflowLimits
 from mindroom.workflow_runs.models import WorkflowRun, WorkflowRunState
+from mindroom.workflow_runs.peers import all_messages
 from mindroom.workflow_runs.start import reserve_workflow
+from mindroom.workflow_runs.store import WorkflowRunStore, WorkflowRunStoreError
 from tests.bot_helpers import (
     AgentBotTestBase,
     _configured_team_test_config,
@@ -155,7 +161,8 @@ from tests.support.plugins import cached_plugin_module
 from tests.support.turn_inputs import bound_worker_launch_config
 from tests.test_docker_worker_backend import _backend, _install_health, _use_real_wait_for_ready
 from tests.test_script_run_manager import _context as _script_launch_context
-from tests.tool_job_helpers import start_job
+from tests.tool_job_helpers import call_job_tool, job_actor, start_job, toolkit_job_tools
+from tests.workflow_helpers import StoreEntryGate, set_run
 
 
 def _mock_cfg(**attributes: object) -> MagicMock:
@@ -6384,6 +6391,80 @@ async def test_no_api_shutdown_joins_workflow_recovery_before_closing_engine(tmp
         await (orchestrator.stop() if stop is None else stop)
 
     assert engine.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled", [False, True], ids=["refused", "cancelled"])
+async def test_shutdown_drains_inline_steer_at_its_first_store_entry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    cancelled: bool,
+) -> None:
+    """Shutdown can refuse new mail, but cannot close storage under an already dispatched owner read."""
+    context = _script_launch_context(tmp_path)
+    context.config.agents[context.agent_name].tools.append("workflow")
+    orchestrator = _MultiAgentOrchestrator(
+        runtime_paths=context.runtime_paths,
+        config=context.config,
+        api_enabled=False,
+    )
+    context = replace(context, orchestrator=orchestrator)
+    engine = orchestrator.workflow_engine
+    run = await reserve_workflow(
+        WorkflowLimits(),
+        engine,
+        context,
+        "owner-turn",
+        {"source": "def main(args): return args"},
+    )
+    run = set_run(engine.store, run.run_id, state=WorkflowRunState.RUNNING, attempt=1)
+    toolkit = WorkflowTools(context.config)
+    toolkit.tool_construction = ToolConstruction("workflow", None)
+    actor = job_actor(*toolkit_job_tools(toolkit, authored_name="workflow").values(), name=context.agent_name)
+    steer = {"action": "steer", "run_id": run.run_id, "message": "add a benchmark"}
+    gate = StoreEntryGate()
+    get_run = engine.store.get_run
+
+    def hold_first_read(run_id: str) -> WorkflowRun:
+        if not gate.release.is_set():
+            gate.block()
+        return get_run(run_id)
+
+    monkeypatch.setattr(engine.store, "get_run", hold_first_read)
+    stop = None
+    with tool_runtime_context(context):
+        control = asyncio.create_task(call_job_tool(actor, "workflow_write", steer, session_id=context.session_id))
+        try:
+            await asyncio.wait_for(gate.entering.wait(), SETTLE_TIMEOUT_SECONDS)
+            if cancelled:
+                request_task_cancel(control, process_shutdown=True)
+            stop = asyncio.create_task(orchestrator.stop())
+            # If shutdown can overtake the read, let the real store close before releasing the offload.
+            await asyncio.wait({stop}, timeout=1)
+            assert engine.shutting_down
+        finally:
+            gate.release.set()
+            await asyncio.wait_for(orchestrator.stop() if stop is None else stop, SETTLE_TIMEOUT_SECONDS)
+
+        if cancelled:
+            with pytest.raises(asyncio.CancelledError) as exc:
+                await control
+            assert exc.value.__cause__ is None
+        else:
+            refused = await control
+            assert refused.is_error
+            assert "no longer accepting live controls" in refused.content
+
+        late = await call_job_tool(actor, "workflow_write", steer, call_id="late", session_id=context.session_id)
+        assert late.is_error
+        assert "no longer accepting live controls" in late.content
+
+    with pytest.raises(WorkflowRunStoreError, match=r"^Workflow run store is closed\.$"):
+        get_run(run.run_id)
+    with closing(WorkflowRunStore(engine.store.database_path)) as disk:
+        assert disk.get_run(run.run_id) == run
+        assert all_messages(disk, run.run_id) == []
 
 
 @pytest.mark.asyncio
