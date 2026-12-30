@@ -11,34 +11,32 @@ import os
 import re
 import threading
 from collections import OrderedDict
-from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from concurrent.futures import Future
+from contextlib import asynccontextmanager, nullcontext
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from math import ceil
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
-from mindroom.ai_policy import (
-    refresh_active_ai_policy_scope,
-    require_embedder_allowed,
-    require_tags_allowed,
-    retained_destination,
-)
+from mindroom.ai_policy import require_embedder_allowed
 from mindroom.background_tasks import retry_delay_seconds, run_coroutine_until_complete
 from mindroom.embeddings.factory import create_configured_embedder, embedder_client_signature
-from mindroom.embeddings.health_state import capture_embedder_health_recorder
+from mindroom.embeddings.health_state import INERT_EMBEDDER_HEALTH_RECORDER, capture_embedder_health_recorder
 from mindroom.entity_resolution import prepared_entity_names_by_user_id
 from mindroom.event_loop_stall import event_loop_stall_stack_threshold_seconds
-from mindroom.knowledge_graph.async_support import run_on_loop
+from mindroom.knowledge_graph.async_support import SCOPED_GRAPH_CALL, cancel_tasks, run_on_loop, scoped_graph_borrow
 from mindroom.knowledge_graph.extraction import ENTITY_TYPES, EXCLUDED_ENTITY_TYPES, extraction_instructions
 from mindroom.knowledge_graph.names import entity_names
 from mindroom.knowledge_graph.scope import graph_embedder_signature
 from mindroom.knowledge_graph.usage import usage_target
-from mindroom.providers.model_http_client import aclose_model_http_client
+from mindroom.providers.model_http_client import closing_model_connections
 from mindroom.tool_system.dependencies import ensure_tool_deps, optional_dependency_environment
+from mindroom.tool_system.runtime_context import live_runtime_config
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
-    from datetime import datetime
+    from pathlib import Path
 
     from graphiti_core import Graphiti
     from graphiti_core.driver.driver import GraphDriver
@@ -46,9 +44,9 @@ if TYPE_CHECKING:
     from graphiti_core.nodes import EpisodicNode
 
     from mindroom.config.main import Config
-    from mindroom.constants import RuntimePaths
     from mindroom.embeddings.base import Embedder
     from mindroom.embeddings.health_state import EmbedderHealthRecorder
+    from mindroom.knowledge_graph.async_support import GraphCall
     from mindroom.knowledge_graph.clients import MindRoomEmbedder, MindRoomRelateDriver
     from mindroom.knowledge_graph.names import KnownEntity
     from mindroom.knowledge_graph.scope import GraphScope
@@ -70,6 +68,7 @@ __all__ = [
 type EpisodeKind = Literal["conversation", "tool_results"]
 
 _DOTENV_DISABLED = "PYTHON_DOTENV_DISABLED"
+_GRAPHITI_IMPORT_LOCK = threading.Lock()
 _FIRST_STARTUP_RETRY_SECONDS = 5
 _MAX_STARTUP_RETRY_SECONDS = 300
 # Four ingestion slots plus room for tool lookups. Each open store owns native resources and threads.
@@ -231,16 +230,17 @@ def _import_graphiti() -> None:
     Graphiti calls ``load_dotenv()`` at import, which copies the first ``.env`` above its install into ``os.environ``;
     MindRoom reads ``.env`` files only deliberately, so that load is switched off while Graphiti imports.
     """
-    previous = os.environ.get(_DOTENV_DISABLED)
-    os.environ[_DOTENV_DISABLED] = "1"
-    try:
-        with optional_dependency_environment():
+    # Legacy ingestion and memory providers can start on distinct graph threads.
+    with optional_dependency_environment(), _GRAPHITI_IMPORT_LOCK:
+        previous = os.environ.get(_DOTENV_DISABLED)
+        os.environ[_DOTENV_DISABLED] = "1"
+        try:
             import mindroom.knowledge_graph.clients  # noqa: F401, PLC0415
-    finally:
-        if previous is None:
-            os.environ.pop(_DOTENV_DISABLED, None)
-        else:
-            os.environ[_DOTENV_DISABLED] = previous
+        finally:
+            if previous is None:
+                os.environ.pop(_DOTENV_DISABLED, None)
+            else:
+                os.environ[_DOTENV_DISABLED] = previous
 
 
 def _search_query(query: str) -> str:
@@ -290,7 +290,6 @@ class _GraphLoop:
     def __init__(self) -> None:
         self.loop = asyncio.new_event_loop()
         self._calls: set[asyncio.Task[Any]] = set()
-        self._stopping = False
         self._thread = threading.Thread(target=self._serve, name="mindroom-knowledge-graph", daemon=True)
         self._thread.start()
 
@@ -298,14 +297,10 @@ class _GraphLoop:
         asyncio.set_event_loop(self.loop)
         self.loop.run_forever()
 
-    async def run[T](self, coroutine: Coroutine[Any, Any, T]) -> T:
+    def submit[T](self, coroutine: Coroutine[Any, Any, T]) -> Coroutine[Any, Any, T]:
         """Track calls separately from the cleanup tasks that they await."""
 
         async def call() -> T:
-            if self._stopping:
-                coroutine.close()
-                msg = "The knowledge graph store is closing"
-                raise RuntimeError(msg)
             task = asyncio.current_task()
             assert task is not None
             self._calls.add(task)
@@ -314,20 +309,25 @@ class _GraphLoop:
             finally:
                 self._calls.remove(task)
 
-        return await run_on_loop(self.loop, call())
+        pending = run_on_loop(self.loop, call())
+
+        async def wait() -> T:
+            try:
+                return await pending
+            finally:
+                # Shutdown can cancel the wrapper before its first step, leaving the inner coroutine unentered.
+                coroutine.close()
+
+        return wait()
 
     async def stop(self, close_client: Callable[[], Coroutine[Any, Any, None]]) -> None:
         """Drain graph work before closing its clients and stopping the loop."""
 
         async def shutdown() -> None:
-            self._stopping = True
             # Let Relate's native open/close and transaction cleanup finish before cancelling any leftover tasks.
-            await _cancel_tasks(list(self._calls))
-            await _cancel_tasks([task for task in asyncio.all_tasks() if task is not asyncio.current_task()])
-            try:
-                await close_client()
-            finally:
-                await aclose_model_http_client()
+            await cancel_tasks(list(self._calls))
+            await cancel_tasks([task for task in asyncio.all_tasks() if task is not asyncio.current_task()])
+            await closing_model_connections(close_client())
 
         try:
             await run_on_loop(self.loop, shutdown())
@@ -337,42 +337,35 @@ class _GraphLoop:
             self.loop.close()
 
 
-async def _cancel_tasks(tasks: Sequence[asyncio.Task[Any]]) -> None:
-    for task in tasks:
-        # Let a caller that already received cancellation finish cleaning up.
-        if not task.cancelling():
-            task.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
-
-
 @dataclass
 class _OpenGraph:
-    graphiti: Graphiti
     driver: MindRoomRelateDriver
+    graphiti: Graphiti | None
     in_flight: int = 0
+    write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    def reusable(self, embedder: MindRoomEmbedder | None) -> bool:
+        return not self.driver.failed and (self.graphiti is None or self.graphiti.embedder is embedder)
 
 
 class GraphitiStore:
     """Own scoped Graphiti clients and their shared embedder, all used on the graph loop."""
 
-    def __init__(
-        self,
-        config_provider: Callable[[], Config],
-        runtime_paths: RuntimePaths,
-        runtime_loop: asyncio.AbstractEventLoop,
-    ) -> None:
-        self._config_provider = config_provider
-        self._runtime_paths = runtime_paths
-        # The runtime's loop, which extraction calls go back to; taken from the owner, not from whoever calls first.
-        self._runtime_loop = runtime_loop
+    def __init__(self, graph_root: Path, call: GraphCall | None = None) -> None:
+        self._call = SCOPED_GRAPH_CALL.get if call is None else lambda: call
+        self._scoped = call is None
+        self._graph_root = graph_root
+        self._start_lock = threading.Lock()
         self._graph_loop: _GraphLoop | None = None
-        self._closing = False
+        self._closing: Future[None] | None = None
         self._lock: asyncio.Lock | None = None
         # Edits run one at a time: two merges in one batch of tool calls would each move a fact between their
         # duplicates and then delete the other's copy with their own duplicate.
         self._edit_lock: asyncio.Lock | None = None
+        self._episode_slots: asyncio.Semaphore | None = None
         self._released: asyncio.Event | None = None
         self._graphs: OrderedDict[str, _OpenGraph] = OrderedDict()
+        self._scoped_ready = False
         self._embedder: MindRoomEmbedder | None = None
         self._signature: tuple[str, EmbedderHealthRecorder] | None = None
         self._startup_backoff_until: float
@@ -382,19 +375,23 @@ class GraphitiStore:
 
     async def _run[T](self, coroutine: Coroutine[Any, Any, T]) -> T:
         """Run ``coroutine`` on the graph loop, starting it on first use."""
-        if self._closing:
-            coroutine.close()
-            msg = "The knowledge graph store is closing"
-            raise RuntimeError(msg)
-        if self._graph_loop is None:
-            self._graph_loop = _GraphLoop()
-            self._lock = asyncio.Lock()
-            self._edit_lock = asyncio.Lock()
-            self._released = asyncio.Event()
-        return await self._graph_loop.run(coroutine)
+        with self._start_lock:
+            if self._closing is not None:
+                coroutine.close()
+                msg = "The knowledge graph store is closing"
+                raise RuntimeError(msg)
+            if self._graph_loop is None:
+                self._graph_loop = _GraphLoop()
+                self._lock = asyncio.Lock()
+                self._edit_lock = asyncio.Lock()
+                self._episode_slots = asyncio.Semaphore(_MAX_OPEN_GRAPHS // 2) if self._scoped else None
+                self._released = asyncio.Event()
+            # Queue cross-loop calls before a concurrent close can queue shutdown.
+            pending = self._graph_loop.submit(coroutine)
+        return await pending
 
     @asynccontextmanager
-    async def _graphiti_client(self, scope: GraphScope) -> AsyncIterator[Graphiti]:
+    async def _graphiti_client(self, scope: GraphScope, *, write: bool = False) -> AsyncIterator[Graphiti]:
         lock, released = self._lock, self._released
         assert lock is not None, "the pool is only used on the graph loop"
         assert released is not None, "the event is created with the pool lock"
@@ -409,37 +406,42 @@ class GraphitiStore:
                 released.clear()
             await released.wait()
         try:
-            yield entry.graphiti
+            async with entry.write_lock if write else nullcontext():
+                if write and entry.driver.failed:
+                    msg = "The knowledge graph handle failed while the episode was queued"
+                    raise RuntimeError(msg)
+                if entry.graphiti is None:
+                    # Only the driver is shared; each call constructs its own AI clients from its binding.
+                    call = self._call()
+                    call.check_scope()
+                    embedder = self._new_embedder(call.config(), INERT_EMBEDDER_HEALTH_RECORDER)
+                    async with scoped_graph_borrow(embedder.aclose):
+                        yield self._new_graphiti(entry.driver, embedder)
+                else:
+                    yield entry.graphiti
         finally:
             # No await before releasing the reference, even when the borrower was cancelled.
             entry.in_flight -= 1
             if entry.in_flight == 0:
                 released.set()
-                if entry.driver.failed or entry.graphiti.embedder is not self._embedder:
+                if not entry.reusable(self._embedder):
                     async with lock:
                         if self._graphs.get(name) is entry and not entry.in_flight:
                             await self._evict(name)
 
     async def _acquire_graph(self, scope: GraphScope) -> _OpenGraph | None:
         """Acquire under the pool lock, or return None to wait for an in-flight call to release a handle."""
-        config = self._config_provider()
+        call = self._call()
+        call.check_scope()
+        config = call.config()
         if scope.embedder_signature and scope.embedder_signature != graph_embedder_signature(config):
             msg = f"Knowledge graph scope {scope.graph_name!r} no longer matches the configured embedder"
             raise StaleGraphScopeError(msg)
         name = scope.graph_name
-        health_recorder = capture_embedder_health_recorder(config)
-        signature = embedder_client_signature(config, self._runtime_paths), health_recorder
-        if self._signature != signature:
-            self._signature = signature
-            self._embedder = None
-            self._reset_startup_backoff()
-            for key in [key for key, handle in self._graphs.items() if not handle.in_flight]:
-                await self._evict(key)
-        if self._embedder is None:
-            self._embedder = await self._prepare_embedder(config, health_recorder)
+        await self._prepare_clients(call, config)
         entry = self._graphs.get(name)
         if entry is not None:
-            if not entry.driver.failed and entry.graphiti.embedder is self._embedder:
+            if entry.reusable(self._embedder):
                 return entry
             if entry.in_flight:
                 return None
@@ -449,17 +451,35 @@ class GraphitiStore:
             if idle is None:
                 return None
             await self._evict(idle)
-        entry = await self._open_graph(name, self._embedder)
+        entry = await self._open_graph(name)
         self._graphs[name] = entry
         return entry
+
+    async def _prepare_clients(self, call: GraphCall, config: Config) -> None:
+        if self._scoped:
+            if not self._scoped_ready:
+                await self._prepare()
+                self._scoped_ready = True
+            return
+        health_recorder = capture_embedder_health_recorder(config)
+        signature = embedder_client_signature(config, call.paths), health_recorder
+        if self._signature != signature:
+            self._signature = signature
+            self._embedder = None
+            self._reset_startup_backoff()
+            for key in [key for key, handle in self._graphs.items() if not handle.in_flight]:
+                await self._evict(key)
+        if self._embedder is None:
+            await self._prepare()
+            self._embedder = self._new_embedder(config, health_recorder)
 
     async def _evict(self, name: str) -> None:
         entry = self._graphs[name]
         assert not entry.in_flight, "a borrowed graph cannot be closed"
         del self._graphs[name]
-        await entry.graphiti.close()
+        await entry.driver.close()
 
-    async def _prepare_embedder(self, config: Config, health_recorder: EmbedderHealthRecorder) -> MindRoomEmbedder:
+    async def _prepare(self) -> None:
         # Dependency startup is shared; a failure opening one scope's files does not back off other scopes.
         remaining = self._startup_backoff_until - monotonic()
         if remaining > 0:
@@ -470,10 +490,12 @@ class GraphitiStore:
                 ensure_tool_deps,
                 ["graphiti-core", "relate-db"],
                 "knowledge_graph",
-                self._runtime_paths,
+                self._call().paths,
             )
             await asyncio.to_thread(_import_graphiti)
         except Exception as exc:
+            if self._scoped:
+                raise  # Do not back off a separate runtime with different paths.
             self._startup_failures += 1
             self._startup_backoff_until = monotonic() + retry_delay_seconds(
                 self._startup_failures,
@@ -483,7 +505,6 @@ class GraphitiStore:
             self._last_startup_error = str(exc) or type(exc).__name__
             raise
         self._reset_startup_backoff()
-        return self._new_embedder(config, health_recorder)
 
     def _reset_startup_backoff(self) -> None:
         self._startup_backoff_until = 0.0
@@ -493,82 +514,90 @@ class GraphitiStore:
     def _new_embedder(self, config: Config, health_recorder: EmbedderHealthRecorder) -> MindRoomEmbedder:
         from mindroom.knowledge_graph.clients import MindRoomEmbedder  # noqa: PLC0415
 
+        call = self._call()
+
         def check_embedder() -> None:
-            live = self._config_provider()
-            retained = retained_destination(config.memory.embedder, live.memory.embedder)
-            with refresh_active_ai_policy_scope(live):
-                require_tags_allowed(
-                    live.ai_policy,
-                    purpose="embedding",
-                    destination="memory.embedder",
-                    tags=retained.tags,
-                )
+            call.check_scope()
+            live = live_runtime_config() if self._scoped else call.config()
+            require_embedder_allowed(config, live=live or config)
 
         # Loading an embedder is only needed for AI operations, not database edits or exact lookups.
         async def load_embedder() -> Embedder:
-            return await asyncio.to_thread(
-                create_configured_embedder,
-                config,
-                self._runtime_paths,
-                health_recorder=health_recorder,
-            )
+            create = functools.partial(create_configured_embedder, config, call.paths, health_recorder=health_recorder)
+            if self._scoped:
+                # Only attempts visible to MindRoom can recheck the current scope and policy.
+                return await asyncio.to_thread(create, check_attempt=check_embedder)
+            return await asyncio.to_thread(create)
 
         return MindRoomEmbedder(load_embedder, check_policy=check_embedder)
 
-    async def _open_graph(self, name: str, embedder: MindRoomEmbedder) -> _OpenGraph:
+    def _new_graphiti(self, driver: MindRoomRelateDriver, embedder: MindRoomEmbedder) -> Graphiti:
         from mindroom.knowledge_graph.clients import (  # noqa: PLC0415
             MindRoomGraphiti,
             MindRoomLLMClient,
-            MindRoomRelateDriver,
             UnusedCrossEncoder,
         )
 
+        return MindRoomGraphiti(
+            graph_driver=driver,
+            llm_client=MindRoomLLMClient(self._call()),
+            embedder=embedder,
+            cross_encoder=UnusedCrossEncoder(),
+        )
+
+    async def _open_graph(self, name: str) -> _OpenGraph:
+        from mindroom.knowledge_graph.clients import MindRoomRelateDriver  # noqa: PLC0415
+
+        call = self._call()
+        call.check_scope()
         # Relate's clone(database=...) returns the same driver. UUID and raw Cypher reads have no group filter.
-        root = self._runtime_paths.storage_root / "knowledge_graph" / "relate"
-        root.mkdir(parents=True, exist_ok=True)
+        self._graph_root.mkdir(parents=True, exist_ok=True)
         try:
-            slow_operation_threshold_seconds = event_loop_stall_stack_threshold_seconds(self._runtime_paths)
+            slow_operation_threshold_seconds = event_loop_stall_stack_threshold_seconds(call.paths)
         except ValueError:
             # The detector may be off, leaving its stack threshold unvalidated. Don't block graph access.
             slow_operation_threshold_seconds = None
         driver = await MindRoomRelateDriver.open(
-            root / name,
+            self._graph_root / name,
             slow_operation_threshold_seconds=slow_operation_threshold_seconds,
         )
         try:
-            graphiti = MindRoomGraphiti(
-                graph_driver=driver,
-                llm_client=MindRoomLLMClient(self._config_provider, self._runtime_paths, self._runtime_loop),
-                embedder=embedder,
-                cross_encoder=UnusedCrossEncoder(),
-            )
-            await graphiti.build_indices_and_constraints()
+            call.check_scope()
+            await driver.build_indices_and_constraints()
+            graphiti = self._new_graphiti(driver, self._embedder) if self._embedder is not None else None
         except BaseException:
             await driver.close()
             raise
-        return _OpenGraph(graphiti, driver)
+        return _OpenGraph(driver, graphiti)
 
     async def _run_scoped[T](
         self,
         scope: GraphScope,
         operation: Callable[[Graphiti], Coroutine[Any, Any, T]],
         *,
-        edit: bool = False,
+        mode: Literal["read", "edit", "episode"] = "read",
     ) -> T:
         async def leased() -> T:
-            async with self._graphiti_client(scope) as graphiti:
+            assert self._edit_lock is not None, "the lock is created with the graph loop"
+            # Ingestion can spend a long time on extraction. Reserve handles for cold lookups before borrowing.
+            gate = self._edit_lock if mode == "edit" else self._episode_slots if mode == "episode" else None
+            async with gate or nullcontext(), self._graphiti_client(scope, write=mode == "episode") as graphiti:
                 return await operation(graphiti)
 
-        async def locked() -> T:
-            assert self._edit_lock is not None, "the lock is created with the graph loop"
-            async with self._edit_lock:
-                return await leased()
+        return await self._run(leased())
 
-        return await self._run(locked() if edit else leased())
-
-    async def add_episode(self, scope: GraphScope, episode: EpisodeInput, usage: UsageTarget) -> None:
+    async def add_episode(
+        self,
+        scope: GraphScope,
+        episode: EpisodeInput,
+        usage: UsageTarget,
+    ) -> None:
         """Extract an episode into the scope's graph, charging extraction to ``usage``."""
-        await self._run_scoped(scope, functools.partial(self._add_episode, scope, episode, usage))
+        await self._run_scoped(
+            scope,
+            functools.partial(self._add_episode, scope, episode, usage),
+            mode="episode",
+        )
 
     async def search_facts(self, scope: GraphScope, query: str, limit: int) -> list[GraphFact]:
         """Return the scope's facts most relevant to ``query``, without an LLM call."""
@@ -577,28 +606,44 @@ class GraphitiStore:
             return []
         return await self._run_scoped(scope, functools.partial(self._search_facts, query, limit))
 
+    async def search_current_facts(self, scope: GraphScope, query: str, limit: int) -> list[tuple[str, str]]:
+        """Return current fact references and text, without reading historical episode provenance."""
+        query = _search_query(query)
+        if not query or limit <= 0:
+            return []
+
+        async def search(graphiti: Graphiti) -> list[tuple[str, str]]:
+            edges = await self._search_edges(query, limit, graphiti, current=True)
+            return [(edge.uuid, edge.fact) for edge in edges]
+
+        return await self._run_scoped(scope, search)
+
     async def entity(self, scope: GraphScope, name: str) -> _GraphEntity | None:
         """Return the scope's entity with id ``name``, named ``name`` or the name it stands for, else the best fuzzy match."""
         return await self._run_scoped(scope, functools.partial(self._entity, name))
 
     async def delete_fact(self, scope: GraphScope, fact_id: str) -> str | None:
         """Delete the scope's fact with id ``fact_id`` and return its text, or None when it has none."""
-        return await self._run_scoped(scope, functools.partial(self._delete_fact, fact_id), edit=True)
+        return await self._run_scoped(scope, functools.partial(self._delete_fact, fact_id), mode="edit")
 
     async def delete_entity(self, scope: GraphScope, entity_id: str) -> str | None:
         """Delete the scope's entity with id ``entity_id`` and its facts and return its name, or None when it has none."""
-        return await self._run_scoped(scope, functools.partial(self._delete_entity, entity_id), edit=True)
+        return await self._run_scoped(scope, functools.partial(self._delete_entity, entity_id), mode="edit")
 
     async def merge_entities(self, scope: GraphScope, duplicate_id: str, into_id: str) -> _MergedEntities | None:
         """Move one entity's facts onto another of the scope and delete it, or return None when either is missing."""
-        return await self._run_scoped(scope, functools.partial(self._merge_entities, duplicate_id, into_id), edit=True)
+        return await self._run_scoped(
+            scope,
+            functools.partial(self._merge_entities, duplicate_id, into_id),
+            mode="edit",
+        )
 
     async def update_entity_summary(self, scope: GraphScope, entity_id: str, summary: str) -> str | None:
         """Replace the summary of the scope's entity with id ``entity_id`` and return its name, or None when it has none."""
         return await self._run_scoped(
             scope,
             functools.partial(self._update_entity_summary, entity_id, summary),
-            edit=True,
+            mode="edit",
         )
 
     async def _add_episode(
@@ -608,7 +653,7 @@ class GraphitiStore:
         usage: UsageTarget,
         graphiti: Graphiti,
     ) -> None:
-        require_embedder_allowed(self._config_provider())
+        require_embedder_allowed(self._call().config())
         from graphiti_core.nodes import EpisodeType  # noqa: PLC0415
 
         with usage_target(usage):
@@ -617,7 +662,7 @@ class GraphitiStore:
                 episode_body=episode.body,
                 source_description=episode.source_description,
                 reference_time=episode.reference_time,
-                source=EpisodeType.message if episode.kind == "conversation" else EpisodeType.text,
+                source=EpisodeType.message if episode.kind == "conversation" and not self._scoped else EpisodeType.text,
                 group_id=scope.graph_name,
                 # Graphiti otherwise adds the graph's ten newest episodes, from any conversation, to every prompt,
                 # which multiplies extraction cost and overflows smaller context windows; an episode carries its own context.
@@ -625,22 +670,44 @@ class GraphitiStore:
                 entity_types=ENTITY_TYPES,
                 excluded_entity_types=EXCLUDED_ENTITY_TYPES,
                 custom_extraction_instructions=extraction_instructions(
-                    self._config_provider().knowledge_graph.extraction_instructions,
+                    self._call().config().knowledge_graph.extraction_instructions,
                     episode.known_entities,
+                    unattributed=self._scoped,
                 ),
             )
 
     async def _search_facts(self, query: str, limit: int, graphiti: Graphiti) -> list[GraphFact]:
-        require_embedder_allowed(self._config_provider())
-        from graphiti_core.search.search_config_recipes import EDGE_HYBRID_SEARCH_RRF  # noqa: PLC0415
+        return await _facts(graphiti.driver, await self._search_edges(query, limit, graphiti))
 
+    async def _search_edges(
+        self,
+        query: str,
+        limit: int,
+        graphiti: Graphiti,
+        *,
+        current: bool = False,
+    ) -> list[EntityEdge]:
+        require_embedder_allowed(self._call().config())
+        from graphiti_core.search.search_config_recipes import EDGE_HYBRID_SEARCH_RRF  # noqa: PLC0415
+        from graphiti_core.search.search_filters import ComparisonOperator, DateFilter, SearchFilters  # noqa: PLC0415
+
+        filters = None
+        if current:
+            now = datetime.now(UTC)
+            unknown = DateFilter(comparison_operator=ComparisonOperator.is_null)
+            filters = SearchFilters(
+                valid_at=[[unknown], [DateFilter(date=now, comparison_operator=ComparisonOperator.less_than_equal)]],
+                invalid_at=[[unknown], [DateFilter(date=now, comparison_operator=ComparisonOperator.greater_than)]],
+                expired_at=[[unknown], [DateFilter(date=now, comparison_operator=ComparisonOperator.greater_than)]],
+            )
         # This store already isolates the scope; Relate's grouped fulltext query can miss lexical matches.
         results = await graphiti.search_(
             query,
             config=EDGE_HYBRID_SEARCH_RRF.model_copy(update={"limit": limit}),
             group_ids=None,
+            search_filter=filters,
         )
-        return await _facts(graphiti.driver, results.edges)
+        return results.edges
 
     async def _entity(self, name: str, graphiti: Graphiti) -> _GraphEntity | None:
         from graphiti_core.edges import EntityEdge  # noqa: PLC0415
@@ -650,8 +717,8 @@ class GraphitiStore:
         driver = graphiti.driver
         # Ingestion names a known agent or person by one name, which an alias, agent key, or Matrix ID stands for; a
         # graph extracted before that name was settled can still hold only the name asked for.
-        config = self._config_provider()
-        agent_keys = await asyncio.to_thread(prepared_entity_names_by_user_id, config, self._runtime_paths)
+        config = self._call().config()
+        agent_keys = await asyncio.to_thread(prepared_entity_names_by_user_id, config, self._call().paths)
         canonical = entity_names(config, agent_keys).canonical(name)
         # Hybrid search ranks an entity whose summary or longer name mentions the text above one named exactly that
         # (a bare first name), so an exact name is looked up first. The entity under the one name comes first, and the
@@ -758,28 +825,34 @@ class GraphitiStore:
 
     async def close(self) -> None:
         """Close the scoped stores and stop the graph loop."""
-        graph_loop = self._graph_loop
-        if graph_loop is None or self._closing:
+        with self._start_lock:
+            graph_loop = self._graph_loop
+            if graph_loop is None:
+                return
+            closing = self._closing
+            if closing is None:
+                closing = self._closing = Future()
+                owns_close = True
+            else:
+                owns_close = False
+        if not owns_close:
+            await asyncio.shield(asyncio.wrap_future(closing))
             return
-        self._closing = True
         try:
-            await run_coroutine_until_complete(graph_loop.stop(self._close_on_graph_loop))
+            await run_coroutine_until_complete(graph_loop.stop(self._close_graphs))
         finally:
-            self._graph_loop = None
-            self._closing = False
+            with self._start_lock:
+                self._graph_loop = self._closing = None
+            closing.set_result(None)
 
-    async def _close_on_graph_loop(self) -> None:
-        assert self._lock is not None, "the client is only used on the graph loop"
-        async with self._lock:
-            await self._close_unlocked()
-
-    async def _close_unlocked(self) -> None:
+    async def _close_graphs(self) -> None:
         errors: list[Exception] = []
         for name in list(self._graphs):
             try:
                 await self._evict(name)
             except Exception as exc:
                 errors.append(exc)
+        self._scoped_ready = False
         self._embedder = None
         self._signature = None
         self._reset_startup_backoff()

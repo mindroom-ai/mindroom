@@ -42,6 +42,7 @@ class OllamaEmbedder:
     api_key: str | None = field(default=None, repr=False)
     client: Client | None = field(default=None, repr=False)
     async_client: AsyncClient | None = field(default=None, repr=False)
+    _owns_async_client: bool = field(default=False, init=False, repr=False)
 
     @property
     def sends_batches(self) -> bool:
@@ -56,7 +57,13 @@ class OllamaEmbedder:
     def _async_client(self) -> AsyncClient:
         if self.async_client is None:
             self.async_client = AsyncClient(**ollama_client_options(self.host, self.api_key))
+            self._owns_async_client = True
         return self.async_client
+
+    async def aclose(self) -> None:
+        """Close an owned async transport after its requests have drained."""
+        if self._owns_async_client and self.async_client is not None:
+            await self.async_client.close()
 
     def embed(self, texts: Sequence[str], *, purpose: EmbeddingPurpose) -> list[list[float]]:
         """Return one vector per text; raise a classified error on failure."""

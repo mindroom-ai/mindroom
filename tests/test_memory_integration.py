@@ -398,6 +398,7 @@ async def test_selected_plugin_handles_memory_from_explicit_save_to_completed_tu
         assert await tools.memory("delete", memory_id=memory_id) == f"Deleted memory [id={memory_id}]"
         locked = LockedTurns(MagicMock(runtime_paths=paths))
         locked.deps.runtime.config = config
+        locked.deps.runtime.orchestrator.effective_policy_config.side_effect = lambda: locked.deps.runtime.config
         queue = locked.memory_persistence(
             agent_name="general",
             config=config,

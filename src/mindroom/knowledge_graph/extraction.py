@@ -87,21 +87,27 @@ ENTITY_TYPES: dict[str, type[BaseModel]] = {
 EXCLUDED_ENTITY_TYPES = ["Entity"]
 
 # Appended to Graphiti's node and edge extraction prompts, before any instructions the operator configures and the
-# names of the episode's known entities. A speaker is labeled by name, and the list marks which names are agents.
+# names of the episode's known entities.
 _BUILT_IN_INSTRUCTIONS = """\
 Name each person, agent, organization, and project by its full name when the text gives one, and use that same name every time.
 Never create entities for file paths, source files, URLs, environment variables, configuration keys, commit hashes, branch names, command lines, or log files; mention them inside the facts that use them.
 Date each fact by when it happened or held, as the text states or implies, never by when it was discussed. When a document states dates, use them.
-Lines from a speaker listed below as an agent are written by an AI assistant. Record the facts it reports about their subjects, never as something the assistant said, found, or reported.
+{authorship}
 Never create facts about an assistant's own lookups and housekeeping, such as searches, reads, notes it saved, and tool calls, about its access, accounts, tools, configuration, or instructions, about progress or counts in its own tasks, or about what a search or listing returned; extract the knowledge they contain instead. Something the assistant did that changed things for others, such as sending a message or filing an issue, is a fact."""
 
+_LABELED_AUTHORS = (
+    "Lines from a speaker listed below as an agent are written by an AI assistant. "
+    "Record the facts it reports about their subjects, never as something the assistant said, found, or reported."
+)
+_UNATTRIBUTED_TEXT = "Do not guess who wrote this text or resolve first-person references to an unnamed person."
 
-def extraction_instructions(configured: str, known: Sequence[KnownEntity]) -> str:
+
+def extraction_instructions(configured: str, known: Sequence[KnownEntity], *, unattributed: bool = False) -> str:
     """Return the built-in instructions, the operator's own when set, and the one name to use for each known entity.
 
-    The rules come before the episode's names, so the text up to the names is the same for every episode.
+    The rules come before the episode's names, with authorship guidance determined by the text's source.
     """
-    lines = [_BUILT_IN_INSTRUCTIONS]
+    lines = [_BUILT_IN_INSTRUCTIONS.format(authorship=_UNATTRIBUTED_TEXT if unattributed else _LABELED_AUTHORS)]
     if extra := configured.strip():
         lines.append(extra)
     lines.append("When the text mentions one of these, use exactly this name:")

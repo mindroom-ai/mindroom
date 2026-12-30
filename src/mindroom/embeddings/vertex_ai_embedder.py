@@ -16,11 +16,12 @@ from typing import TYPE_CHECKING, Any
 from google import genai
 from google.genai.errors import APIError
 
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.embeddings.errors import EMBEDDER_EMPTY_VECTOR_DETAIL, EmbedderRequestError, embedder_request_error
 from mindroom.providers.errors import classify_provider_error, provider_failure, retry_after_seconds
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from google.genai.types import EmbedContentResponse
 
@@ -75,6 +76,8 @@ class VertexAIEmbedder:
     #: fails fast.
     timeout: float = 60.0
     client: genai.Client | None = field(default=None, repr=False)
+    check_attempt: Callable[[], None] | None = field(default=None, repr=False)
+    _owns_client: bool = field(default=False, init=False, repr=False)
     _client_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
     @property
@@ -100,7 +103,16 @@ class VertexAIEmbedder:
             if self.credentials is not None:
                 params["credentials"] = self.credentials
             self.client = client = genai.Client(**params)
+            self._owns_client = True
             return client
+
+    async def aclose(self) -> None:
+        """Close both SDK transports if this adapter built them."""
+        if self._owns_client and (client := self.client) is not None:
+            try:
+                await client.aio.aclose()
+            finally:
+                client.close()
 
     def _request(self, text: str, purpose: EmbeddingPurpose) -> dict[str, Any]:
         prefix = self.query_prefix if purpose == "query" else self.document_prefix
@@ -133,17 +145,28 @@ class VertexAIEmbedder:
 
     async def _aembed_one(self, text: str, purpose: EmbeddingPurpose) -> list[float]:
         for attempt in range(1, _ATTEMPTS + 1):
+            client = self.client
+            if client is None and self.check_attempt is not None:
+                self.check_attempt()
             try:
                 # Without a project, building the client looks up Application Default Credentials, which blocks.
-                client = self.client if self.client is not None else await asyncio.to_thread(self._sdk_client)
-                response = await client.aio.models.embed_content(**self._request(text, purpose))
+                if client is None:
+                    load = run_blocking_until_complete if self.check_attempt is not None else asyncio.to_thread
+                    client = await load(self._sdk_client)
             except Exception as exc:
                 error = _request_error(exc)
-                if (delay := self._retry_delay(error, attempt)) is None:
-                    raise self._failed(error) from None
-                await asyncio.sleep(delay)
             else:
-                return self._vector(response)
+                if self.check_attempt is not None:
+                    self.check_attempt()
+                try:
+                    response = await client.aio.models.embed_content(**self._request(text, purpose))
+                except Exception as exc:
+                    error = _request_error(exc)
+                else:
+                    return self._vector(response)
+            if (delay := self._retry_delay(error, attempt)) is None:
+                raise self._failed(error) from None
+            await asyncio.sleep(delay)
         raise AssertionError  # pragma: no cover - the last attempt returns or raises
 
     def _vector(self, response: EmbedContentResponse) -> list[float]:

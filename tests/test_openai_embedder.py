@@ -14,13 +14,17 @@ import pytest
 from openai import AsyncOpenAI, AuthenticationError, OpenAI
 from openai.types import Embedding
 
+from mindroom.config.main import Config
 from mindroom.embeddings.errors import (
     EMBEDDER_EMPTY_VECTOR_DETAIL,
     EmbedderRequestError,
     extract_classified_embedder_detail,
 )
+from mindroom.embeddings.factory import create_configured_embedder
 from mindroom.embeddings.health_state import capture_embedder_health_recorder, get_embedder_failure
-from mindroom.embeddings.openai_embedder import OpenAIEmbedder
+from mindroom.embeddings.openai_embedder import _MAX_TEXTS_PER_REQUEST, OpenAIEmbedder
+from mindroom.memory.contracts import MemoryPolicyError
+from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.test_helpers import make_test_ca_pem
 
 if TYPE_CHECKING:
@@ -117,6 +121,32 @@ async def test_async_batch_raises_without_per_item_retry() -> None:
     # One batch request only: no per-item retries against the same rejected key.
     assert async_client.embeddings.create.await_count == 1
     assert get_embedder_failure() == EMBEDDER_AUTH_FAILED_DETAIL
+
+
+@pytest.mark.asyncio
+async def test_aembed_rechecks_before_sending_next_batch(tmp_path: Path) -> None:
+    """A refusal between chunks is not classified as a failed provider request."""
+    async_client = MagicMock()
+    async_client.embeddings.create = AsyncMock(
+        return_value=_success_response(count=_MAX_TEXTS_PER_REQUEST),
+    )
+    config = Config(memory={"embedder": {"provider": "openai", "config": {"api_key": SECRET}}})
+    paths = test_runtime_paths(tmp_path)
+    embedder = create_configured_embedder(
+        config,
+        paths,
+        health_recorder=capture_embedder_health_recorder(),
+        check_attempt=Mock(side_effect=[None, MemoryPolicyError()]),
+    )
+    assert isinstance(embedder, OpenAIEmbedder)
+    assert embedder.max_retries == 0
+    embedder.async_client = async_client
+
+    with pytest.raises(MemoryPolicyError):
+        await embedder.aembed(["hello"] * (_MAX_TEXTS_PER_REQUEST + 1), purpose="document")
+
+    async_client.embeddings.create.assert_awaited_once()
+    assert get_embedder_failure() is None
 
 
 def test_raised_error_never_carries_the_key() -> None:

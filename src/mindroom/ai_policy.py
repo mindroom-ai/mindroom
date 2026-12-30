@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import inspect
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import wraps
@@ -364,10 +364,18 @@ def retained_destination[T: _TaggedDestination](pinned: T, live: _TaggedDestinat
     return pinned.model_copy(update={"tags": tags})
 
 
-def require_embedder_allowed(config: Config) -> None:
-    """Refuse to use the configured memory embedder before constructing a client."""
-    tags = config.memory.embedder.tags
-    require_tags_allowed(config.ai_policy, purpose="embedding", destination="memory.embedder", tags=tags)
+def require_embedder_allowed(config: Config, *, live: Config | None = None) -> None:
+    """Check the configured embedder, or its retained destination under the live policy when supplied."""
+    embedder = config.memory.embedder
+    if live is not None:
+        embedder = retained_destination(embedder, live.memory.embedder)
+    with refresh_active_ai_policy_scope(live) if live is not None else nullcontext():
+        require_tags_allowed(
+            (live or config).ai_policy,
+            purpose="embedding",
+            destination="memory.embedder",
+            tags=embedder.tags,
+        )
 
 
 def require_mem0_llm_allowed(config: Config) -> None:

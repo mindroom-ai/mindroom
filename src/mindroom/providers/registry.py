@@ -8,6 +8,8 @@ limit, the media fallback prompt, and the request log, then through its fallback
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 from enum import Enum
 from functools import cache, partial
@@ -78,7 +80,7 @@ from mindroom.tool_system.plugins import model_stage_binding
 from mindroom.tool_system.runtime_context import current_execution_identity, live_runtime_config, logging_runtime_config
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+    from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 
     from mindroom.ai_policy import AIPolicyError, AIPolicyScope
     from mindroom.budgets.monitor import BudgetMonitor
@@ -100,7 +102,9 @@ __all__ = [
     "check_extra_kwargs",
     "configured_model",
     "fallback_eligibility",
+    "model_policy_check",
     "model_token_counter",
+    "require_model_policy",
     "supports_tool_free_requests",
 ]
 
@@ -245,6 +249,29 @@ def _model_denial(
     )
 
 
+_MODEL_POLICY_CHECK: ContextVar[Callable[[], None] | None] = ContextVar("model_policy_check", default=None)
+
+
+@contextmanager
+def model_policy_check(check: Callable[[], None]) -> Iterator[None]:
+    """Guard a helper's outbound model attempts with its caller's live scope check."""
+    token = _MODEL_POLICY_CHECK.set(check)
+    try:
+        yield
+    finally:
+        _MODEL_POLICY_CHECK.reset(token)
+
+
+def require_model_policy(config: Config, model_name: str, *, purpose: AIPurpose) -> None:
+    """Refuse a pinned model destination before using it under the current policy."""
+    if (check := _MODEL_POLICY_CHECK.get()) is not None:
+        check()
+    live = live_runtime_config() or config
+    with refresh_active_ai_policy_scope(live):
+        if denial := _model_denial(config, model_name, purpose, site="model_provider", live=live):
+            raise denial
+
+
 def _policy_guard_stage(
     config: Config,
     model_name: str,
@@ -254,10 +281,8 @@ def _policy_guard_stage(
     """Build a stream stage that refuses a request under the model's live policy and bound scope."""
 
     def stream_in_scope(inner: ModelProvider, request: ModelRequest) -> AsyncIterator[StreamEvent]:
-        live = live_runtime_config() or config
-        with rebind_ai_policy_scope(bound_scope), refresh_active_ai_policy_scope(live):
-            if denial := _model_denial(config, model_name, purpose, site="model_provider", live=live):
-                raise denial
+        with rebind_ai_policy_scope(bound_scope):
+            require_model_policy(config, model_name, purpose=purpose)
         return inner.stream(request)
 
     return stream_in_scope
@@ -598,12 +623,14 @@ def _guard_stage(
     config: Config,
     paths: RuntimePaths,
     binding: StageBinding | None,
+    check_policy: Callable[[], None],
 ) -> Callable[[ModelProvider, ModelRequest], AsyncIterator[StreamEvent]]:
     def check() -> None:
         current = model_stage_binding(config, paths)
         if (current[0] if current else None) != (binding[0] if binding else None):
             msg = "The model stage publication changed; rebuild the model provider"
             raise ModelStageError(msg)
+        check_policy()
 
     def guard(inner: ModelProvider, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         async def on_send(body: Mapping[str, Any]) -> None:
@@ -644,10 +671,8 @@ def _build_single_provider(
     fallback: bool = False,
 ) -> ModelProvider:
     """Return the provider of the model configured as ``model_name`` alone, without its fallback chain."""
-    live = live_runtime_config() or config
-    with rebind_ai_policy_scope(bound_scope), refresh_active_ai_policy_scope(live):
-        if denial := _model_denial(config, model_name, purpose, site="model_provider", live=live):
-            raise denial
+    with rebind_ai_policy_scope(bound_scope):
+        require_model_policy(config, model_name, purpose=purpose)
     model_config = configured_model(config, runtime_paths, model_name)
     codex_owner = (
         _codex_owner(config, runtime_paths, execution_identity) if is_user_scoped_codex_model(model_config) else None
@@ -684,7 +709,14 @@ def _build_single_provider(
         ),
     )
 
-    guard = _guard_stage(config, runtime_paths, binding)
+    scope_check = _MODEL_POLICY_CHECK.get()
+
+    def check_scoped_policy() -> None:
+        if scope_check is not None:
+            with model_policy_check(scope_check), rebind_ai_policy_scope(bound_scope):
+                require_model_policy(config, model_name, purpose=purpose)
+
+    guard = _guard_stage(config, runtime_paths, binding, check_scoped_policy)
     policy_guard = _policy_guard_stage(config, model_name, purpose, bound_scope)
     provider = wrap_provider(
         WrappedProvider(WrappedProvider(adapter, guard), policy_guard),

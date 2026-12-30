@@ -51,6 +51,63 @@ Conversation history is separate and stays in the session; see [History & Compac
 Memories retrieved for a reply [stay in that conversation's history](https://docs.mindroom.chat/configuration/history/#history-settings), so its later replies can still see them after the memory is deleted.
 OpenClaw-compatible agents use this same backend selection.
 
+## Backend: `plugin:graph_memory`
+
+The bundled Graphiti plugin learns facts from new conversations and recalls current matches without enabling the separate [knowledge graph](https://docs.mindroom.chat/knowledge-graph/).
+Enable the plugin and select it for an agent:
+
+```yaml
+plugins:
+  - path: python:mindroom.bundled_plugins.graph_memory
+models:
+  luna:
+    provider: openai
+    id: gpt-6-luna
+knowledge_graph:
+  model: luna
+memory:
+  embedder:
+    provider: openai
+    config:
+      model: text-embedding-3-small
+agents:
+  research:
+    display_name: Research
+    model: luna
+    memory_backend: plugin:graph_memory
+    tools: [memory]
+```
+
+Use a model with reliable structured output for `knowledge_graph.model` and configure access to that model and the [embedder](#embedder).
+The graph dependencies load only when learning or searching a graph; install `mindroom[knowledge_graph]` ahead of time when automatic installs are disabled.
+The same [AI Policy & Trust Zones](https://docs.mindroom.chat/ai-policy/#tagging-destinations) apply to the extraction model (`memory`) and the embedder (`embedding`).
+The plugin does not probe the embedder at startup, and scoped embedding failures affect the operation, not `/api/health`.
+
+The provider learns on a best-effort basis from the final redacted user prompt that MindRoom hands off after an eligible reply, not from appended history, assistant replies, or tool output.
+Only the first `knowledge_graph.ingest.max_episode_chars` characters of the prompt are submitted for learning; longer prompts are not split into multiple episodes.
+It does not identify a speaker, so it cannot reliably turn a first-person statement into a fact about a particular person unless the text itself names them.
+The host decides which turns are eligible, and an eligible prompt can contain commands or ask to save or delete a note.
+The graph learns relationships between identifiable entities, such as “Mira Patel leads Project Atlas,” rather than storing arbitrary strings for exact retrieval.
+Use explicit notes when you want to save exact text, such as a standalone inscription.
+It does not backfill history, guarantee learning, or undo earlier learning after a message is redacted.
+
+Learned facts are read-only through the `memory` tool; search and recall return current matches, not superseded facts.
+When both notes and learned facts match, search and recall make room for both, giving the note priority when there is only one slot.
+If embedding policy denies automatic recall, the reply can continue with a notice that memory was not checked, without any notes or facts from that search.
+Explicit graph search and learning still refuse the operation when policy denies them.
+Use `memory` add, list, get, update, or delete for exact editable notes; identical text can exist independently as a note and a fact.
+Saving or editing a note does not submit it for extraction, and deleting it does not delete an independent fact.
+
+A shared agent shares its facts and notes across requesters and conversations; private instances keep their own, and the plugin does not save team turns or share team memory.
+Each exact agent name owns separate records even when two names normalize to the same primary state path, and a private owner is further scoped by its worker key.
+Explicit notes live in a `graph_memory/<opaque owner key>` subdirectory of the owner's primary state directory.
+The learned graphs live separately from historical knowledge graphs under `graph_memory/relate/` in the storage directory.
+The graph key uses the configured embedding settings, including `memory.embedder.config.host` as written, and `knowledge_graph.generation`; changes to the key select a different graph without backfilling, and returning to an earlier key reopens its graph.
+Credential rotation alone keeps the same graph.
+Changing an externally resolved endpoint, for example through `OPENAI_BASE_URL` or external Ollama settings, can also keep the same graph if the config is unchanged.
+Increase `knowledge_graph.generation` if that endpoint change makes its vectors incompatible with the stored ones.
+Explicit notes and their IDs are unchanged.
+
 ## Find Anything Embeddings
 
 Set `recall.enabled: true` to let eligible signed-in MindRoom Chat users opt into meaning search using this instance's `memory.embedder`.
@@ -186,7 +243,7 @@ With no key at all, keyless local OpenAI-compatible endpoints still work, while 
 An Ollama server that requires a key gets `OLLAMA_API_KEY`.
 For knowledge bases, the knowledge graph, and semantic file-memory search, MindRoom reads it from the process environment, then the `.env` beside `config.yaml`.
 Mem0's own Ollama clients, for its embedder and an `ollama` memory LLM, read it only from the process environment.
-When the embedder rejects its credential, semantic memory search reports the cause in `memory` tool output and in the agent's prompt instead of returning empty results, and `/api/health` includes an `embedder` block until a request succeeds again.
+For non-plugin memory backends with semantic search, a rejected embedder credential is reported in `memory` tool output and the agent's prompt instead of returning empty results, and `/api/health` includes an `embedder` block until a request succeeds again.
 
 ### Memory LLM
 

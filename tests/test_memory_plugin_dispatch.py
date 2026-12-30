@@ -407,6 +407,7 @@ async def test_deferred_save_freezes_at_completion_not_preparation_or_execution(
     async with memory_turn(tmp_path, stores_conversations=True) as turn:
         locked = LockedTurns(MagicMock(runtime_paths=turn.runtime_paths))
         locked.deps.runtime.config = turn.config
+        locked.deps.runtime.orchestrator.effective_policy_config.side_effect = lambda: locked.deps.runtime.config
         ledger: list[MemoryExposure] = []
         queue = _completed_handoff(locked, replace(turn, _memory_exposures=ledger), team=False)
         assert queue is not None
@@ -434,6 +435,7 @@ async def test_completed_turn_routes_builtin_writes_by_scope_and_live_policy(tmp
         turn.config.memory.backend = backend
         locked = LockedTurns(MagicMock(runtime_paths=turn.runtime_paths))
         locked.deps.runtime.config = turn.config
+        locked.deps.runtime.orchestrator.effective_policy_config.side_effect = lambda: locked.deps.runtime.config
         solo = _completed_handoff(locked, turn, team=False)
         if backend == "file":
             assert solo is None
@@ -472,6 +474,7 @@ async def test_completed_plugin_turn_keeps_origin_across_reload(
         publish_plugins(turn.plugins.generation)
         locked = LockedTurns(MagicMock(runtime_paths=paths))
         locked.deps.runtime.config = turn.config
+        locked.deps.runtime.orchestrator.effective_policy_config.side_effect = lambda: locked.deps.runtime.config
         queue = _completed_handoff(locked, turn, team=team)
         assert queue is not None
         with patch("mindroom.reply_turn.locked_turn.create_background_task") as schedule:
@@ -533,6 +536,7 @@ async def test_plugin_conversation_save_gates_and_failures(tmp_path: Path, case:
     async with memory_turn(tmp_path, stores_conversations=case != "disabled") as turn:
         locked = LockedTurns(MagicMock(runtime_paths=turn.runtime_paths))
         locked.deps.runtime.config = turn.config
+        locked.deps.runtime.orchestrator.effective_policy_config.side_effect = lambda: locked.deps.runtime.config
         queue = _completed_handoff(locked, turn, team=True)
         if case == "disabled":
             assert queue is None

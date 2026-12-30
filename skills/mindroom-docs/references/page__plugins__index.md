@@ -23,7 +23,7 @@ Choose a task or match the URL fragment:
   `#plugin-context` `#plugin-lifecycle` `#model-stages`
 
 - Build a memory backend: `page__plugins__build-a-memory-backend.md`
-  `#memory-backends` `#minimal-provider` `#activation-and-reloads` `#calls-and-results` `#prompt-reuse-and-reply-references`
+  `#memory-backends` `#minimal-provider` `#activation-and-reloads` `#calls-and-results` `#prompt-reuse-and-reply-references` `#scoped-graph-operations`
 
 - Build plugin event sources: `page__plugins__build-plugin-event-sources.md`
   `#event-sources` `#wake-message-limits` `#delivery-receipts` `#idempotent-notices`

@@ -210,7 +210,7 @@ async def test_finished_loop_pool_is_dropped(tmp_path: Path, server: _ModelsServ
 async def test_knowledge_graph_loop_closes_its_pool_when_it_stops(tmp_path: Path, server: _ModelsServer) -> None:
     """Stopping the knowledge graph's loop closes the model connections it opened."""
     provider = _provider(tmp_path, "openai", server.url)
-    store = GraphitiStore(Config, test_runtime_paths(tmp_path), asyncio.get_running_loop())
+    store = GraphitiStore(tmp_path / "knowledge_graph" / "relate")
     await store._run(_send(provider))
     await store.close()
     await asyncio.wait_for(server.closed.wait(), timeout=5)

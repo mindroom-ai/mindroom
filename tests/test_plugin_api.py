@@ -30,7 +30,7 @@ import typing_extensions
 from aiohttp import ClientError
 from fastapi import HTTPException
 
-from mindroom import plugin_api, plugin_http, plugin_testing
+from mindroom import plugin_api, plugin_graph, plugin_http, plugin_testing
 from mindroom.ai_policy import AIPolicyError, agent_ai_policy_scope
 from mindroom.api import room_reads
 from mindroom.config.ai_policy import AIPolicyConfig
@@ -815,6 +815,11 @@ _MEMBERS = {
             "(self, room_id, body, thread_id, source_hook, extra_content, *, trigger_dispatch, mentions, wake_mentioned)"
         ),
     },
+    "mindroom.plugin_graph.ScopedGraph": {
+        "ingest": "(self, ctx, text)",
+        "search": "(self, ctx, query, *, limit)",
+        "aclose": "(self)",
+    },
     "mindroom.plugin_http.RoomReader": {
         "human_members": "(self)",
         "power": "(self)",
@@ -946,6 +951,7 @@ _MANIFEST = {
 
 # What docs/plugins.md has plugins and their tests import from other modules, which `mindroom.plugin_api` cannot re-export without
 # loading FastAPI or heavier runtime dependencies, with each one's parameters written as `_SIGNATURES` writes them.
+_GRAPH_EXPORTS = ["GraphEmbeddingDeniedError", "ScopedGraph", "memory_state_root"]
 _HTTP_EXPORTS = [
     "AgentWorkspace",
     "ClientUser",
@@ -977,6 +983,9 @@ _HTTP_EXPORTS = [
 ]
 _TESTING_EXPORTS = ["LoadedPlugin", "Room", "SentMessage", "TurnRefused", "load_plugin"]
 _ELSEWHERE_SIGNATURES = {
+    "mindroom.plugin_graph.GraphEmbeddingDeniedError": "()",
+    "mindroom.plugin_graph.ScopedGraph": "(runtime_paths)",
+    "mindroom.plugin_graph.memory_state_root": "(ctx)",
     "mindroom.custom_tools.google_service.GoogleCloudToolkit": (
         "(*, name, tools, runtime_paths, credentials_manager, worker_target, runtime_config, **kwargs)"
     ),
@@ -1018,7 +1027,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 76), "25fcce329cd1cf2ff413312f0178cf443679a83f5ef655a6e9ca44df554640ba")
+_PINNED_VERSION = ((1, 77), "db8ecb99ecc13f7888d704d287529bf7c5dfed4cf484298e639d110fadcd553b")
 
 
 def _is_enum(obj: object) -> bool:
@@ -1433,9 +1442,10 @@ def test_each_documented_manifest_field_is_read(tmp_path: Path) -> None:
 
 
 def test_the_entry_points_plugins_import_from_other_modules_keep_their_parameter_names_and_kinds() -> None:
-    """`mindroom.plugin_http` and `mindroom.plugin_testing` export exactly their helpers, and each keeps its parameters."""
+    """Each companion module exports exactly its documented helpers, which keep their parameters."""
     shapes = {path: _parameter_shape(pkgutil.resolve_name(path)) for path in _ELSEWHERE_SIGNATURES}
 
+    assert plugin_graph.__all__ == _GRAPH_EXPORTS
     assert plugin_http.__all__ == _HTTP_EXPORTS
     assert plugin_testing.__all__ == _TESTING_EXPORTS
     assert shapes == _ELSEWHERE_SIGNATURES
@@ -1451,6 +1461,7 @@ def test_the_pins_record_the_plugin_api_version_they_describe() -> None:
         _EXCEPTION_ATTRIBUTES,
         _CONSTANTS,
         _MANIFEST,
+        _GRAPH_EXPORTS,
         _HTTP_EXPORTS,
         _TESTING_EXPORTS,
         _ELSEWHERE_SIGNATURES,

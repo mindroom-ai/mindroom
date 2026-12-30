@@ -36,6 +36,7 @@ _PLUGIN_API = (
     "mindroom.memory.refresh_agent_memory_search",
     "mindroom.memory.write_scope_markdown_file",
     "mindroom.plugin_api",
+    "mindroom.plugin_graph",
     "mindroom.plugin_http",
     "mindroom.script_sdk",
     "mindroom.workflow",

@@ -89,7 +89,7 @@ visibility = ["mindroom.embeddings.factory"]
 
 [[modules]]
 path = "mindroom.embeddings.vertex_ai_embedder"
-depends_on = ["mindroom.embeddings.errors", "mindroom.providers.errors"]
+depends_on = ["mindroom.background_tasks", "mindroom.embeddings.errors", "mindroom.providers.errors"]
 visibility = ["mindroom.embeddings.embedder_health", "mindroom.embeddings.factory"]
 
 [[modules]]
@@ -7082,6 +7082,7 @@ visibility = [
 [[modules]]
 path = "mindroom.reply_turn.locked_turn"
 depends_on = [
+    "mindroom.tool_system.runtime_context",
     "mindroom.goal_admission",
     "mindroom.ai_policy",
     "mindroom.memory.contracts",
@@ -7739,6 +7740,7 @@ visibility = [
     "mindroom.memory.functions",
     "mindroom.memory.runtime",
     "mindroom.plugin_api",
+    "mindroom.plugin_graph",
 ]
 
 [[modules]]
@@ -11118,11 +11120,27 @@ depends_on = [
     "mindroom.turn_origin",
     "mindroom.workspaces",
 ]
-visibility = []
+visibility = ["mindroom.bundled_plugins.graph_memory.memory"]
 
 [[interfaces]]
 from = ["mindroom.plugin_api"]
 expose = ["embed_texts"]
+
+[[interfaces]]
+from = ["mindroom.plugin_api"]
+expose = [
+    "MemoryAddResult",
+    "MemoryBackendUnavailableError",
+    "MemoryCallContext",
+    "MemoryCapabilities",
+    "MemoryEntrypointContext",
+    "MemoryNotFoundError",
+    "MemoryProvider",
+    "MemoryResult",
+    "MemorySearchOutcome",
+    "RuntimePaths",
+]
+visibility = ["mindroom.bundled_plugins.graph_memory.memory"]
 
 [[modules]]
 path = "mindroom.plugin_testing"
@@ -11175,6 +11193,37 @@ expose = [
     "TurnRefused",
     "load_plugin",
 ]
+
+[[modules]]
+path = "mindroom.bundled_plugins.graph_memory.memory"
+depends_on = ["mindroom.plugin_api", "mindroom.plugin_graph"]
+visibility = []
+
+# The manifest names this factory dynamically, not through a Python import.
+[[interfaces]]
+from = ["mindroom.bundled_plugins.graph_memory.memory"]
+expose = ["create_memory_backend"]
+
+[[modules]]
+path = "mindroom.plugin_graph"
+depends_on = [
+    "mindroom.ai_policy",
+    "mindroom.background_tasks",
+    "mindroom.knowledge_graph.async_support",
+    "mindroom.knowledge_graph.names",
+    "mindroom.knowledge_graph.scope",
+    "mindroom.knowledge_graph.store",
+    "mindroom.knowledge_graph.usage",
+    "mindroom.memory.contracts",
+    "mindroom.providers.registry",
+    "mindroom.runtime_resolution",
+    "mindroom.tool_system.runtime_context",
+    "mindroom.workspaces",
+]
+
+[[interfaces]]
+from = ["mindroom.plugin_graph"]
+expose = ["GraphEmbeddingDeniedError", "ScopedGraph", "memory_state_root"]
 
 [[modules]]
 path = "mindroom.plugin_check"
@@ -13770,7 +13819,7 @@ visibility = ["mindroom.ai", "mindroom.providers.registry", "mindroom.tool_syste
 [[interfaces]]
 expose = ["live_config_context"]
 from = ["mindroom.tool_system.runtime_context"]
-visibility = ["mindroom.api.openai_compat", "mindroom.api.run_service", "mindroom.knowledge_graph.clients", "mindroom.response_runner", "mindroom.router.relay", "mindroom.teams"]
+visibility = ["mindroom.api.openai_compat", "mindroom.api.run_service", "mindroom.knowledge_graph.clients", "mindroom.reply_turn.locked_turn", "mindroom.response_runner", "mindroom.router.relay", "mindroom.teams"]
 
 [[interfaces]]
 from = ["mindroom.tool_system.runtime_context"]
@@ -18513,7 +18562,7 @@ visibility = ["mindroom.knowledge_graph.store"]
 [[modules]]
 path = "mindroom.knowledge_graph.names"
 depends_on = ["mindroom.constants"]
-visibility = ["mindroom.knowledge_graph.ingestion", "mindroom.knowledge_graph.store"]
+visibility = ["mindroom.knowledge_graph.ingestion", "mindroom.knowledge_graph.store", "mindroom.plugin_graph"]
 
 [[modules]]
 path = "mindroom.knowledge_graph.clients"
@@ -18534,11 +18583,13 @@ visibility = ["mindroom.knowledge_graph.store"]
 
 [[modules]]
 path = "mindroom.knowledge_graph.async_support"
-depends_on = []
+depends_on = ["mindroom.background_tasks"]
 visibility = [
     "mindroom.knowledge_graph.clients",
     "mindroom.knowledge_graph.ingestion",
     "mindroom.knowledge_graph.store",
+    "mindroom.knowledge_graph.runtime",
+    "mindroom.plugin_graph",
 ]
 
 [[modules]]
@@ -18553,10 +18604,10 @@ depends_on = [
 [[modules]]
 path = "mindroom.knowledge_graph.store"
 depends_on = [
-    "mindroom.embeddings.health_state",
     "mindroom.ai_policy",
     "mindroom.background_tasks",
     "mindroom.embeddings.factory",
+    "mindroom.embeddings.health_state",
     "mindroom.entity_resolution",
     "mindroom.event_loop_stall",
     "mindroom.knowledge_graph.async_support",
@@ -18566,6 +18617,7 @@ depends_on = [
     "mindroom.knowledge_graph.scope",
     "mindroom.knowledge_graph.usage",
     "mindroom.tool_system.dependencies",
+    "mindroom.tool_system.runtime_context",
     "mindroom.providers.model_http_client",
 ]
 
@@ -18632,7 +18684,7 @@ visibility = ["mindroom.knowledge_graph.ingestion"]
 
 [[modules]]
 path = "mindroom.knowledge_graph.runtime"
-depends_on = ["mindroom.knowledge_graph.ingestion", "mindroom.knowledge_graph.store", "mindroom.background_tasks"]
+depends_on = ["mindroom.knowledge_graph.async_support", "mindroom.knowledge_graph.ingestion", "mindroom.knowledge_graph.store", "mindroom.background_tasks"]
 visibility = ["mindroom.orchestrator"]
 
 [[modules]]

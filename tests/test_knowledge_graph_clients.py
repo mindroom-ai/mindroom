@@ -25,12 +25,14 @@ from mindroom.embeddings.errors import EmbedderRequestError
 from mindroom.embeddings.health_state import capture_embedder_health_recorder
 from mindroom.embeddings.openai_embedder import OpenAIEmbedder
 from mindroom.knowledge_graph import clients
-from mindroom.knowledge_graph.async_support import UnusableExtractionError
+from mindroom.knowledge_graph.async_support import GraphCall, UnusableExtractionError
 from mindroom.knowledge_graph.clients import MindRoomEmbedder, MindRoomLLMClient, UnusedCrossEncoder
 from mindroom.knowledge_graph.usage import UsageTarget, usage_target
 from mindroom.llm.errors import ProviderError, ProviderUnavailable
+from mindroom.memory.contracts import MemoryPolicyError
 from mindroom.providers import registry as provider_registry
 from mindroom.providers.pipeline import retry
+from mindroom.tool_system.runtime_context import live_config_context
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
 from tests.support.turn_mocks import install_model_providers
 
@@ -62,6 +64,25 @@ def _config() -> Config:
 
 
 @pytest.mark.asyncio
+async def test_legacy_extraction_reads_the_current_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A retained legacy graph client follows its own runtime's extraction model after reload."""
+    live = _config()
+    live.models["other"] = ModelConfig(provider="openai", id="other-model")
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path)
+    client = MindRoomLLMClient(GraphCall(lambda: live, paths, asyncio.get_running_loop()))
+    install_model_providers(
+        monkeypatch,
+        {"luna": _json_model('{"names": ["Alice"]}'), "other": _json_model('{"names": ["Bob"]}')},
+    )
+    messages = [GraphitiMessage(role="user", content="x")]
+
+    assert await client._generate_response(messages, _Entities) == {"names": ["Alice"]}
+    live = live.model_copy(deep=True)
+    live.knowledge_graph.model = "other"
+    assert await client._generate_response(messages, _Entities) == {"names": ["Bob"]}
+
+
+@pytest.mark.asyncio
 async def test_llm_client_does_not_block_runtime_loop_during_provider_build(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -70,7 +91,7 @@ async def test_llm_client_does_not_block_runtime_loop_during_provider_build(
     config = _config()
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path)
     loop = asyncio.get_running_loop()
-    client = MindRoomLLMClient(lambda: config, paths, loop)
+    client = MindRoomLLMClient(GraphCall(lambda: config, paths, loop))
     model = _json_model('{"names": []}')
     beat = threading.Event()
     lag = 0.0
@@ -99,7 +120,7 @@ async def test_llm_client_returns_structured_output_and_records_usage(tmp_path: 
     config = _config()
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path)
     model = _json_model(json.dumps({"names": ["Alice", "Project Atlas"]}))
-    client = MindRoomLLMClient(lambda: config, paths, asyncio.get_running_loop())
+    client = MindRoomLLMClient(GraphCall(lambda: config, paths, asyncio.get_running_loop()))
     record = AsyncMock()
     messages = [
         GraphitiMessage(role="system", content="Extract entities."),
@@ -133,7 +154,9 @@ async def test_llm_client_without_usage_target_records_nothing(tmp_path: Path, m
 
     install_model_providers(monkeypatch, {"luna": model})
     with patch.object(clients, "record_helper_usage", record):
-        await MindRoomLLMClient(lambda: config, paths, asyncio.get_running_loop())._generate_response(
+        await MindRoomLLMClient(
+            GraphCall(lambda: config, paths, asyncio.get_running_loop()),
+        )._generate_response(
             [GraphitiMessage(role="user", content="x")],
             _Entities,
         )
@@ -154,19 +177,28 @@ async def test_llm_client_reports_the_providers_error(tmp_path: Path, monkeypatc
 
     install_model_providers(monkeypatch, {"luna": ScriptedModel([[Await(_reject_key)]])})
     with pytest.raises(ProviderError, match="invalid api key"):
-        await MindRoomLLMClient(lambda: config, paths, asyncio.get_running_loop())._generate_response(
+        await MindRoomLLMClient(
+            GraphCall(lambda: config, paths, asyncio.get_running_loop()),
+        )._generate_response(
             [GraphitiMessage(role="user", content="x")],
             _Entities,
         )
 
 
 @pytest.mark.asyncio
-async def test_extraction_retry_rechecks_live_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("source", ["legacy", "inherited", "scope"])
+async def test_extraction_retry_rechecks_live_policy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+) -> None:
     """Revoking the memory grant during an outage keeps the retry from reaching the adapter."""
     config = _config()
     config.models["luna"].tags = ["local"]
     config.ai_policy = AIPolicyConfig(default=["local"])
     revoked = config.model_copy(update={"ai_policy": AIPolicyConfig(default=["local"], purposes={"memory": []})})
+    if source == "scope":
+        revoked = config.model_copy(update={"agents": {}})
     live = config
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path)
 
@@ -176,16 +208,26 @@ async def test_extraction_retry_rechecks_live_policy(tmp_path: Path, monkeypatch
         msg = "Transient outage"
         raise ProviderUnavailable(msg, provider="openai")
 
+    def check_scope() -> None:
+        if "mind" not in live.agents:
+            raise MemoryPolicyError
+
+    call = GraphCall(
+        lambda: live if source == "legacy" else config,
+        paths,
+        asyncio.get_running_loop(),
+        scope_check=None if source == "legacy" else check_scope,
+    )
+    extract = MindRoomLLMClient(call)._generate_response([GraphitiMessage(role="user", content="x")], _Entities)
+
     adapter = ScriptedModel([[Await(outage)], answer('{"names": []}')])
     monkeypatch.setattr(retry, "_retry_delay_seconds", lambda _attempt: 0.0)
     with (
         patch.object(provider_registry, "_build_adapter", return_value=adapter),
-        pytest.raises(AIPolicyError, match=r"models\.luna is blocked for memory"),
+        live_config_context(lambda: config if source == "legacy" else live),
+        pytest.raises(MemoryPolicyError if source == "scope" else AIPolicyError),
     ):
-        await MindRoomLLMClient(lambda: live, paths, asyncio.get_running_loop())._generate_response(
-            [GraphitiMessage(role="user", content="x")],
-            _Entities,
-        )
+        await asyncio.to_thread(asyncio.run, extract)
 
     assert len(adapter.requests) == 1
 
@@ -203,7 +245,9 @@ async def test_llm_client_rejects_output_of_the_wrong_shape(
 
     install_model_providers(monkeypatch, {"luna": _json_model(answer_text)})
     with pytest.raises(ValueError, match="knowledge graph extraction"):
-        await MindRoomLLMClient(lambda: config, paths, asyncio.get_running_loop())._generate_response(
+        await MindRoomLLMClient(
+            GraphCall(lambda: config, paths, asyncio.get_running_loop()),
+        )._generate_response(
             [GraphitiMessage(role="user", content="x")],
             _Entities,
         )
@@ -223,7 +267,8 @@ async def test_extraction_runs_on_the_runtime_loop(tmp_path: Path, monkeypatch: 
     model = ScriptedModel([[Await(record_loop), *answer(json.dumps({"names": ["Alice"]}))]])
     record = AsyncMock()
     target = UsageTarget(agent_name="mind", session_id="!room:x:$thread", execution_identity=None)
-    client = MindRoomLLMClient(lambda: config, paths, runtime_loop)
+    call = GraphCall(lambda: config, paths, runtime_loop)
+    client = MindRoomLLMClient(call)
 
     async def from_graph_loop() -> dict[str, object]:
         with usage_target(target):
@@ -243,10 +288,14 @@ async def test_unusable_extraction_crosses_back_to_the_caller(tmp_path: Path, mo
     """Output the model got wrong reaches Graphiti's loop as the error ingestion counts toward dropping the episode."""
     config = _config()
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path)
-    client = MindRoomLLMClient(lambda: config, paths, asyncio.get_running_loop())
+    runtime_loop = asyncio.get_running_loop()
+    client = MindRoomLLMClient(GraphCall(lambda: config, paths, runtime_loop))
     call = client._generate_response([GraphitiMessage(role="user", content="x")], _Entities)
 
-    install_model_providers(monkeypatch, {"luna": _json_model("no")})
+    async def check_loop() -> None:
+        assert asyncio.get_running_loop() is runtime_loop
+
+    install_model_providers(monkeypatch, {"luna": ScriptedModel([[Await(check_loop), *answer("no")]])})
     with pytest.raises(UnusableExtractionError):
         await asyncio.to_thread(asyncio.run, call)
 

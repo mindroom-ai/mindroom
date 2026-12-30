@@ -757,16 +757,20 @@ class CallOutputStream:
 _CALL_OUTPUT_STREAM: ContextVar[CallOutputStream | None] = ContextVar("call_output_stream", default=None)
 
 
-_LIVE_CONFIG_PROVIDER: ContextVar[Callable[[], Config | None] | None] = ContextVar(
+_LIVE_CONFIG_PROVIDER: ContextVar[tuple[Callable[[], Config | None] | None, bool]] = ContextVar(
     "live_config_provider",
-    default=None,
+    default=(None, False),
 )
 
 
 @contextmanager
-def live_config_context(provider: Callable[[], Config | None] | None) -> Iterator[None]:
-    """Bind live config for a request without establishing requester authority."""
-    token = _LIVE_CONFIG_PROVIDER.set(provider)
+def live_config_context(
+    provider: Callable[[], Config | None] | None,
+    *,
+    override_request: bool = False,
+) -> Iterator[None]:
+    """Bind live config without establishing authority, optionally preferring it to an inherited request."""
+    token = _LIVE_CONFIG_PROVIDER.set((provider, override_request))
     try:
         yield
     finally:
@@ -775,13 +779,15 @@ def live_config_context(provider: Callable[[], Config | None] | None) -> Iterato
 
 def live_runtime_config() -> Config | None:
     """Return a live config source's current value, never a detached tool snapshot."""
+    provider, override_request = _LIVE_CONFIG_PROVIDER.get()
+    if override_request and provider is not None:
+        return provider()
     if (context := get_tool_runtime_context()) is not None:
         if context.config_provider is not None:
             return context.config_provider()
         return context.orchestrator.config if context.orchestrator is not None else None
     if (detached := get_detached_requester_context()) is not None:
         return detached.config_provider()
-    provider = _LIVE_CONFIG_PROVIDER.get()
     return provider() if provider is not None else None
 
 

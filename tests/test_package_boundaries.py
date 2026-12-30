@@ -26,7 +26,7 @@ PACKAGES_BY_LAYER = {
         worker_computer workers workflow_runs
     """,
     "integrations_and_tools": """
-        call_transcripts custom_tools desktop email_invites external_triggers matrix_rtc reactive_triggers
+        bundled_plugins call_transcripts custom_tools desktop email_invites external_triggers matrix_rtc reactive_triggers
         report_publishing skill_learning slack tailnet_ssh thread_export tools voice
     """,
     "orchestration": """

@@ -43,7 +43,12 @@ from relate.exceptions import ProgrammingError
 from mindroom.agent_loop.helper import complete_prompt
 from mindroom.embeddings.errors import EmbedderRequestError, embedder_batch_cardinality_mismatch
 from mindroom.helper_usage import HelperUsageOwner, record_helper_usage
-from mindroom.knowledge_graph.async_support import UnusableExtractionError, run_on_loop
+from mindroom.knowledge_graph.async_support import (
+    SCOPED_GRAPH_CALL,
+    UnusableExtractionError,
+    enroll_graph_task,
+    run_on_loop,
+)
 from mindroom.knowledge_graph.usage import current_usage_target
 from mindroom.llm.provider import RequestOverrides
 from mindroom.logging_config import get_logger
@@ -66,9 +71,8 @@ if TYPE_CHECKING:
     from graphiti_core.prompts.models import Message
     from graphiti_core.search.search_filters import SearchFilters
 
-    from mindroom.config.main import Config
-    from mindroom.constants import RuntimePaths
     from mindroom.embeddings.base import Embedder
+    from mindroom.knowledge_graph.async_support import GraphCall
 
 __all__ = ["MindRoomEmbedder", "MindRoomGraphiti", "MindRoomLLMClient", "MindRoomRelateDriver", "UnusedCrossEncoder"]
 
@@ -141,17 +145,10 @@ class MindRoomGraphiti(Graphiti):
 class MindRoomLLMClient(LLMClient):
     """Run Graphiti's extraction prompts on the ``knowledge_graph.model`` entry with structured output."""
 
-    def __init__(
-        self,
-        config_provider: Callable[[], Config],
-        runtime_paths: RuntimePaths,
-        runtime_loop: asyncio.AbstractEventLoop,
-    ) -> None:
-        # The model is read from config on every call; Graphiti uses its own copy only as a cache key, and caching is off.
+    def __init__(self, call: GraphCall) -> None:
+        # Graphiti uses its own model only as a cache key, and caching is off.
         super().__init__(None)
-        self._config_provider = config_provider
-        self._runtime_paths = runtime_paths
-        self._runtime_loop = runtime_loop
+        self._call = call
 
     async def _generate_response(
         self,
@@ -164,13 +161,21 @@ class MindRoomLLMClient(LLMClient):
     ) -> dict[str, Any]:
         # The configured model entry decides its output limit, and one model serves every prompt.
         del max_tokens, model_size, model
+        enroll_graph_task()
         # Graphiti calls from the knowledge graph loop, but the runtime loop owns the model providers' pooled HTTP
         # connections, so the extraction itself runs there.
-        return await run_on_loop(self._runtime_loop, self._extract(messages, response_model))
+        return await run_on_loop(self._call.loop, self._extract(messages, response_model))
 
     async def _extract(self, messages: list[Message], response_model: type[BaseModel] | None) -> dict[str, Any]:
-        with live_config_context(self._config_provider):
-            config = self._config_provider()
+        call = self._call
+        # Scoped calls retain the live source copied from their turn. Historical ingestion owns its config source.
+        binding = (
+            provider_registry.model_policy_check(call.scope_check)
+            if call.scope_check is not None
+            else live_config_context(call.config)
+        )
+        with binding:
+            config = call.config()
             model_name = config.knowledge_graph.model
             if model_name is None:
                 msg = "knowledge_graph.model is not set"
@@ -179,7 +184,7 @@ class MindRoomLLMClient(LLMClient):
             identity = target.execution_identity if target is not None else None
             provider = await provider_registry.abuild_model_provider(
                 config,
-                self._runtime_paths,
+                call.paths,
                 model_name,
                 execution_identity=identity,
                 purpose="memory",
@@ -201,7 +206,7 @@ class MindRoomLLMClient(LLMClient):
                         create_session_storage,
                         target.agent_name,
                         config,
-                        self._runtime_paths,
+                        call.paths,
                         execution_identity=identity,
                     ),
                     session_id=target.session_id,
@@ -241,7 +246,17 @@ class MindRoomEmbedder(EmbedderClient):
         # Cleared once the server answers a batch with the wrong number of vectors.
         self._batches = True
 
+    async def aclose(self) -> None:
+        """Close an initialized adapter, without loading one."""
+        if (close := getattr(self._embedder, "aclose", None)) is not None:
+            try:
+                await close()
+            except Exception as exc:
+                # A transport cleanup failure must not replace a policy refusal or other operation result.
+                logger.warning("Scoped graph embedder close failed", error_type=type(exc).__name__)
+
     async def _configured_embedder(self) -> Embedder:
+        enroll_graph_task()
         async with self._lock:
             if self._check_policy is not None:
                 self._check_policy()
@@ -283,6 +298,7 @@ class MindRoomEmbedder(EmbedderClient):
         slots = asyncio.Semaphore(_EMBED_CONCURRENCY)
 
         async def embed_one(text: str) -> list[float]:
+            enroll_graph_task()
             async with slots:
                 if self._check_policy is not None:
                     self._check_policy()
@@ -310,6 +326,12 @@ class _GuardedRelateTransaction(RelateTransaction):
     # Coverage: tests/test_knowledge_graph_store.py::test_indeterminate_commit_disposes_the_handle
     #           tests/test_knowledge_graph_store.py::test_cancelled_queued_commit_disposes_the_handle
     async def commit(self) -> str | None:
+        if (call := SCOPED_GRAPH_CALL.get(None)) is not None:
+            try:
+                call.check_scope()
+            except Exception:
+                await self.rollback()
+                raise
         try:
             return await super().commit()
         except (TransactionOutcomeIndeterminateError, asyncio.CancelledError):
@@ -493,6 +515,7 @@ class MindRoomRelateDriver(RelateDriver):
         **kwargs: object,
     ) -> tuple[list[dict[str, Any]], list[str], None]:
         """Run Graphiti's query without reading entity and fact embeddings back."""
+        enroll_graph_task()
         if isinstance(cypher_query_, str):
             for selected, projected in _WITHOUT_EMBEDDINGS:
                 cypher_query_ = cypher_query_.replace(selected, projected)

@@ -203,7 +203,8 @@ Implement unused optional methods as no-ops, returning `None` or `MemoryEntrypoi
 
 An empty result or missing read is not a refusal; raise `MemoryNotFoundError(memory_id)` for a missing mutation target, `MemoryPolicyError()` to refuse access, and `MemoryBackendUnavailableError()` for an outage.
 The last two report `Memory access denied.` and `Memory backend unavailable.`, respectively; unexpected provider errors are reported as unavailable without their raw details.
-Only put a safe partial-search notice in `MemorySearchOutcome.degraded_reason`, never a denial or a raw provider error.
+Only put a safe notice in `MemorySearchOutcome.degraded_reason`, never a raw provider error or a substitute for enforcing access rules.
+For scoped graph automatic recall only, an embedding-policy refusal may be reported as skipped recall, with no returned rows or exposures.
 
 ### Prompt reuse and reply references
 
@@ -212,7 +213,8 @@ Opt into `supports_entrypoint_context` only for stable, file-like text safe for 
 Keep dynamic or audience-dependent material in recall, not the preamble.
 Turn-local placement does not erase replayed history, summaries, saved tool results, displayed progress, provider caches, or earlier replies, and a final transform cannot take back text already streamed or data already seen by the model.
 
-A denial or outage during automatic recall or entrypoint loading, including an entrypoint reload after compaction, aborts preparation of a fresh reply before its model request is dispatched.
+A `MemoryPolicyError` or `MemoryBackendUnavailableError` raised during automatic recall or entrypoint loading, including an entrypoint reload after compaction, aborts preparation of a fresh reply before its model request is dispatched.
+A skipped scoped graph recall instead lets the reply proceed with a notice that stored memories were not checked and without contributing any memory from that search.
 A refusal from a tool during generation affects only that operation, and a deferred save failure does not undo a delivered reply.
 These pre-generation checks do not cover resumed attempts that reuse stored prompts, prior history or summaries, or changes to the audience or policy after recall.
 
@@ -224,3 +226,26 @@ A deferred `store_conversation` receives the completed reply's frozen tuple, inc
 Exposure records are provenance, not permission to publish.
 Plugin API 1.71 does not provide a send-time authorization hook that rechecks reply memory against the live audience.
 Use non-secret strings and see [Reply memory exposures](https://docs.mindroom.chat/hooks/#reply-memory-exposures) for the snapshots and approval retention.
+
+### Scoped graph operations
+
+Use `ScopedGraph` and `memory_state_root` from `mindroom.plugin_graph` in a memory provider that needs a scoped graph and its own explicit records.
+`memory_state_root(ctx)` returns the resolved caller's `graph_memory/<opaque owner key>` subdirectory within primary state and denies access if a private requester cannot be resolved or the call is for a team.
+The owner key distinguishes exact agent names even if their primary paths normalize to the same directory, and includes the resolved worker key only for a private agent.
+Use a unique filename for your own records within that directory.
+
+Create `ScopedGraph(runtime_paths)` in the memory factory and await `graph.aclose()` when the provider closes, after all graph operations finish.
+It opens nothing until needed and uses separate physical graphs for individual scopes, disjoint from the historical knowledge graph.
+`await graph.ingest(ctx, text)` learns from the text you supply using the configured `memory.embedder`.
+Ingestion requires a configured `knowledge_graph.model` for extraction and a non-`None` `ctx.session_id` for usage attribution; if either is missing, it raises `MemoryBackendUnavailableError`.
+Graph search and explicit note storage do not require either.
+Graph ingestion treats the text as unattributed and does not infer an author from the requester or the calling agent.
+It extracts relationships between identifiable entities rather than storing the supplied text for exact recall.
+`await graph.search(ctx, query, limit=...)` returns current `(opaque_reference, text)` matches, using the configured embedder.
+The operations check live scope and check AI policy before using a model, refuse with `MemoryPolicyError`, and report outages with `MemoryBackendUnavailableError`.
+Search checks scope but returns `[]` for blank queries, nonpositive limits, or absent graphs without using the embedder or checking its policy, so it is not an embedding-policy probe.
+An embedding-policy denial specifically raises `GraphEmbeddingDeniedError`, a `MemoryPolicyError` subclass from `mindroom.plugin_graph`, so automatic recall can report that it did not check stored memories without returning or exposing any memory results.
+Scoped graph embedders are not probed at startup, and their failures are local to the operation rather than reported through runtime embedder health.
+Propagate scope refusals and refusals from explicit operations without returning partial results or recording exposures.
+Learning is not an exact write receipt: extraction may yield no facts, and later evidence may supersede facts.
+The shipped [`graph_memory` provider](https://docs.mindroom.chat/memory/#backend-plugingraph_memory) uses this API; other providers using it access the same learned graph for a given physical scope and embedding generation.
