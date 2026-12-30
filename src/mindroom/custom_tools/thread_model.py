@@ -12,7 +12,7 @@ from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contr
 from mindroom.config.models import split_model_reference, unsupported_level_message
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
 from mindroom.delegation.lifecycle import running_child_run
-from mindroom.matrix.room_membership import ensure_room_membership_synced
+from mindroom.matrix.room_membership import ensure_room_membership_synced, room_membership_is_complete
 from mindroom.model_selection_scope import joined_model_picker_entities, model_selection_targets
 from mindroom.thread_models import (
     THREAD_MODEL_STORAGE_ERROR,
@@ -20,6 +20,8 @@ from mindroom.thread_models import (
     resolve_thread_model_override,
     set_thread_model_override,
 )
+from mindroom.tool_jobs.control import job_checkpoint
+from mindroom.tool_jobs.execution_authority import check_current_execution_authority
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.native_helpers import validate_action_params
 from mindroom.tool_system.tool_function import ToolOutcome
@@ -76,12 +78,17 @@ class ThreadModelTools(Toolkit):
     @classmethod
     async def _selection_room(cls, context: ToolRuntimeContext, action: _Action) -> nio.MatrixRoom | str:
         room = context.room or context.client.rooms.get(context.room_id)
+        if room is not None and room_membership_is_complete(room):
+            return room
         if room is None or not await ensure_room_membership_synced(
             context.client,
             room,
             sender_id=context.requester_id,
         ):
             return cls._payload("error", action=action, message="Room membership is unavailable for model selection.")
+        # The membership wait may have stopped the job or revoked the admitted call's grant.
+        job_checkpoint()
+        check_current_execution_authority()
         return room
 
     @staticmethod
