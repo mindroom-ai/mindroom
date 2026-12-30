@@ -128,6 +128,7 @@ from mindroom.response_turn import (
     ResponsePausedForApproval,
     ResponseTurnContext,
     TurnSinks,
+    attempt_budget_quote,
     collect_streamed_response_content,
 )
 from mindroom.room_activity.note import room_activity_context_message
@@ -173,7 +174,6 @@ from mindroom.turn_origin import SenderKind, TurnIntent
 from mindroom.turn_plan import has_turn_planners, resolve_turn_plan
 from mindroom.turn_record import FixedReply, RevisionSnapshotChangedError, SourceDisposition
 from mindroom.turn_restrictions import TurnRestrictions, restamp_derived_turn_restrictions
-from mindroom.usage.turn import turn_budget_quote
 from mindroom.usage.turn_storage import prior_provider_calls
 
 from .delivery_gateway import (
@@ -2767,10 +2767,9 @@ class ResponseRunner:
         attempt = finished[-1]
         return replace(
             outcome,
-            response_cost_usd=turn_budget_quote(
-                attempt.record,
+            response_cost_usd=attempt_budget_quote(
+                attempt,
                 recorder.telemetry.config if recorder.telemetry is not None else self.deps.runtime.config,
-                completed=isinstance(attempt, CompletedAttempt),
             ),
             login_fallback=(attempt.login_fallback if isinstance(attempt, CompletedAttempt) else None)
             or outcome.login_fallback,

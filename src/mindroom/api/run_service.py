@@ -539,19 +539,17 @@ class RunService:
         recovered = await _recover(row, config, self.paths)
         paused = recovered.paused
         zero_roots = recovered.zero_dispatch_roots
+
+        def quote(record: RunRecord) -> BudgetQuote | None:
+            return turn_budget_quote(record, config, completed=True, require_dated=True, zero_dispatch_roots=zero_roots)
+
         if row.cancel_requested:
             budget = None
             # A running cancellation may have dispatched beyond its last saved record.
             if row.state == "waiting" and paused is not None:
                 request = next((event for event in reversed(events) if event.kind == "approval_requested"), None)
                 if request is not None and request.data["approval_id"] in pending_approval_ids(paused):
-                    budget = turn_budget_quote(
-                        paused,
-                        config,
-                        completed=True,
-                        require_dated=True,
-                        zero_dispatch_roots=zero_roots,
-                    )
+                    budget = quote(paused)
             return _Ending("cancelled", cost=recovered.cost, budget_cost=budget)
         last = next((event.kind for event in reversed(events) if event.kind != "restarted"), None)
         # Any later event means the approved calls may have started, so their answers no longer apply.
@@ -576,13 +574,7 @@ class RunService:
                 record = recovered.record
                 budget = None
                 if record.status is RunStatus.completed and record.content is not None:
-                    budget = turn_budget_quote(
-                        record,
-                        config,
-                        completed=True,
-                        require_dated=True,
-                        zero_dispatch_roots=zero_roots,
-                    )
+                    budget = quote(record)
                 return _Ending("completed", cost=recovered.cost, budget_cost=budget)
         if row.idle_restarts > 5:
             return _Ending("failed", error="Stopped after 5 restarts in which no call finished", cost=recovered.cost)

@@ -73,6 +73,7 @@ if TYPE_CHECKING:
     from starlette.types import Message as ASGIMessage
     from starlette.types import Receive, Scope, Send
 
+    from mindroom.bot import AgentBot
     from mindroom.constants import RuntimePaths
     from mindroom.hooks.context import BeforeResponseContext
     from mindroom.response_runner import ResponseRunner
@@ -148,6 +149,24 @@ def _with_interrupted_call(model: ScriptedModel) -> ScriptedModel:
     return model
 
 
+def _last_published_run(bot: AgentBot) -> dict[str, Any]:
+    assert bot.client is not None
+    return [
+        body[AI_RUN_METADATA_KEY]
+        for call in bot.client.room_send.call_args_list
+        if AI_RUN_METADATA_KEY in (body := call.kwargs["content"].get("m.new_content", call.kwargs["content"]))
+    ][-1]
+
+
+def _number_room_responses(bot: AgentBot) -> None:
+    assert bot.client is not None
+    event_ids = count()
+    bot.client.room_send.side_effect = lambda **_: nio.RoomSendResponse(
+        event_id=f"$response-{next(event_ids)}",
+        room_id="!room:localhost",
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize(
@@ -217,13 +236,9 @@ async def test_a_completed_reply_adds_its_cost_for_its_requester(
 
     # 1,000 input tokens at $5 and 100 output tokens at $30 per million, dated by when the turn was requested.
     if usage_kind in {"partial", "unknown-child"}:
-        published = [
-            call.kwargs["content"].get("m.new_content", call.kwargs["content"])[AI_RUN_METADATA_KEY]
-            for call in bot.client.room_send.call_args_list
-            if AI_RUN_METADATA_KEY in call.kwargs["content"].get("m.new_content", call.kwargs["content"])
-        ]
-        assert published[-1]["cost"] == {"usd": "0.008"}
-        assert published[-1]["cost_unknown"] is True
+        published = _last_published_run(bot)
+        assert published["cost"] == {"usd": "0.008"}
+        assert published["cost_unknown"] is True
     expected = {"partial": 0.0, "unpriced": 0.0, "repriced-after-delivery": 0.053}
     assert monitor._wake.is_set() is (usage_kind == "partial")
     assert monitor._spend_usd("@user:localhost") == pytest.approx(expected.get(usage_kind, 0.008))
@@ -257,12 +272,7 @@ async def test_matrix_dispatch_after_price_reload_and_scan(
         config_provider=lambda: bot.orchestrator.config,
     )
     monkeypatch.setattr(bot.orchestrator, "_budgets", monitor)
-    assert bot.client is not None
-    event_ids = count()
-    bot.client.room_send.side_effect = lambda **_: nio.RoomSendResponse(
-        event_id=f"$response-{next(event_ids)}",
-        room_id="!room:localhost",
-    )
+    _number_room_responses(bot)
     dispatched, release = asyncio.Event(), asyncio.Event()
 
     async def hold_usage() -> None:
@@ -303,12 +313,7 @@ async def test_matrix_dispatch_after_price_reload_and_scan(
             assert monitor._spend_usd("@user:localhost") == pytest.approx(0.053 if scan_after_save else 0.0)
             release.set()
         immediate_spend = monitor._spend_usd("@user:localhost")
-        public = [
-            call.kwargs["content"].get("m.new_content", call.kwargs["content"])[AI_RUN_METADATA_KEY]
-            for call in bot.client.room_send.call_args_list
-            if AI_RUN_METADATA_KEY in call.kwargs["content"].get("m.new_content", call.kwargs["content"])
-        ]
-        assert public[-1]["cost"]["usd"] == ("0.008" if used_rate_changes else "0.053")
+        assert _last_published_run(bot)["cost"]["usd"] == ("0.008" if used_rate_changes else "0.053")
         next_request = _plain_request(_target(reply_to_event_id="$next"), source_event_id="$next")
         await coordinator.generate_response(next_request)
         assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS, owner=coordinator.deps.runtime)
@@ -337,12 +342,7 @@ async def test_saved_matrix_turn_replaces_its_old_rate_before_recount(
     live.models["default"].pricing = None if new_rate is None else ModelPricing(input=new_rate, output=30)
     monitor = BudgetMonitor(runtime_paths=runner.deps.runtime_paths, config_provider=lambda: bot.orchestrator.config)
     monkeypatch.setattr(bot.orchestrator, "_budgets", monitor)
-    assert bot.client is not None
-    event_ids = count()
-    bot.client.room_send.side_effect = lambda **_: nio.RoomSendResponse(
-        event_id=f"$response-{next(event_ids)}",
-        room_id="!room:localhost",
-    )
+    _number_room_responses(bot)
 
     async def reload_after_save(**_kwargs: object) -> None:
         if bot.orchestrator.config is generation:
@@ -363,12 +363,7 @@ async def test_saved_matrix_turn_replaces_its_old_rate_before_recount(
     ):
         await runner.generate_response(_plain_request(_target()))
         first_spend = monitor._spend_usd("@user:localhost")
-        public = [
-            body[AI_RUN_METADATA_KEY]
-            for call in bot.client.room_send.call_args_list
-            if AI_RUN_METADATA_KEY in (body := call.kwargs["content"].get("m.new_content", call.kwargs["content"]))
-        ]
-        assert public[-1]["cost"]["usd"] == ("0.008" if new_rate == 50 else "0.053")
+        assert _last_published_run(bot)["cost"]["usd"] == ("0.008" if new_rate == 50 else "0.053")
         await runner.generate_response(_plain_request(_target(reply_to_event_id="$next"), source_event_id="$next"))
         assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS, owner=runner.deps.runtime)
     assert (len(primary.requests), len(fallback.requests)) == ((1, 1) if new_rate == 50 else (2, 0))

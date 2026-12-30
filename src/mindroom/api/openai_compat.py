@@ -68,7 +68,7 @@ from mindroom.model_usage import context_input_tokens_from_counts
 from mindroom.redaction import redact_sensitive_text
 from mindroom.requester_identity import is_human_requester_id, resolve_human_requester_alias
 from mindroom.response_activity import ActiveResponseIdentity  # noqa: TC001 - FastAPI evaluates dependency annotations.
-from mindroom.response_turn import CompletedAttempt, ResponseTurnContext, TurnSinks, detached_turn_context
+from mindroom.response_turn import ResponseTurnContext, TurnSinks, attempt_budget_quote, detached_turn_context
 from mindroom.routing import suggest_responder
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.run_storage import TerminalRecord
@@ -85,7 +85,6 @@ from mindroom.tool_system.runtime_context import (
 )
 from mindroom.tool_system.worker_routing import build_tool_execution_identity
 from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
-from mindroom.usage.turn import turn_budget_quote
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Iterator, Sequence
@@ -99,7 +98,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
-    from mindroom.response_turn import HandledAttempt
+    from mindroom.response_turn import CompletedAttempt, HandledAttempt
     from mindroom.teams.runtime import TeamRunEvent
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -154,7 +153,7 @@ def _release_openai_completion_lock(completion_lock: asyncio.Lock) -> None:
 
 @dataclass
 class _CompletionCost:
-    """The USD cost of one completion's turn: zero when it used no priced model, None until known."""
+    """The completion's own cost or deferred quote and the start time used for settlement."""
 
     quote: BudgetCost = field(default=None, repr=False)
     started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
@@ -914,12 +913,7 @@ async def _stream_completion(  # noqa: C901, PLR0915
             stream_completed = failure_body is None
         finally:
             await stream.aclose()
-            attempt = finished[-1] if finished else None
-            cost.quote = turn_budget_quote(
-                attempt.record if attempt else None,
-                config,
-                completed=isinstance(attempt, CompletedAttempt),
-            )
+            cost.quote = attempt_budget_quote(finished[-1] if finished else None, config)
 
     response = OpenAIStreamingResponse(
         event_generator(),

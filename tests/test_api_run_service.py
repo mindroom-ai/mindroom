@@ -83,6 +83,18 @@ if TYPE_CHECKING:
 IDENTITY = ModelIdentity(id="test-model", provider="Ollama")
 
 
+def keyed_paths(tmp_path: Path) -> RuntimePaths:
+    """Bind the HTTP fixture key to the requester whose budget the turns settle."""
+    return resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "data",
+        process_env={
+            "OPENAI_COMPAT_API_KEYS": "fixture-key",
+            "OPENAI_COMPAT_API_KEY_REQUESTERS": json.dumps({"fixture-key": PERSON}),
+        },
+    )
+
+
 def run_config() -> Config:
     """A detached agent on a priced test model, with an inline test tool."""
     return Config(
@@ -183,14 +195,7 @@ async def test_fresh_api_turn_enforces_live_rates_after_reload_before_usage(
     used_rate_changes: bool,
 ) -> None:
     """The next request uses live rates even when a completed reload scan missed the held request."""
-    paths = resolve_runtime_paths(
-        config_path=tmp_path / "config.yaml",
-        storage_path=tmp_path / "data",
-        process_env={
-            "OPENAI_COMPAT_API_KEYS": "fixture-key",
-            "OPENAI_COMPAT_API_KEY_REQUESTERS": json.dumps({"fixture-key": PERSON}),
-        },
-    )
+    paths = keyed_paths(tmp_path)
     config = run_config()
     config.agents["general"].access = ResponderAccessConfig(users=[PERSON])
     config.agents["general"].tools = []

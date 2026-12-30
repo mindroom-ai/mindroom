@@ -74,7 +74,14 @@ from mindroom.tool_system.events import (
 from mindroom.tool_system.runtime_context import retained_runtime_attachment_ids
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT, continuation_decision_from_tools, stopped_calls
 from mindroom.usage.storage import carry_request_usage
-from mindroom.usage.turn import attempt_metrics, carry_provider_calls, carry_usage, merge_usage, prior_usage_by_run
+from mindroom.usage.turn import (
+    attempt_metrics,
+    carry_provider_calls,
+    carry_usage,
+    merge_usage,
+    prior_usage_by_run,
+    turn_budget_quote,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
@@ -82,6 +89,7 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.build import AgentBuild, InlineToolApproval
     from mindroom.agent_loop.model_loop import ModelCallBudget, TurnLoopControl
     from mindroom.agent_modes import AgentMode
+    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.state import SubagentPersona
     from mindroom.dispatch_source import ScheduledHistoryBudget
@@ -133,6 +141,7 @@ __all__ = [
     "TurnRunState",
     "TurnSinks",
     "apply_exact_approval_decisions",
+    "attempt_budget_quote",
     "build_llm_request_log_context",
     "build_matrix_run_metadata",
     "collect_streamed_response_content",
@@ -804,6 +813,14 @@ class HandledAttempt:
     # Structured ``io.mindroom.ai_run["error"]`` payload when no run-record metadata builder carries it.
     error_info: Mapping[str, Any] | None = None
     record: AnyRunRecord | None = None
+
+
+def attempt_budget_quote(
+    ending: CompletedAttempt | HandledAttempt | None,
+    config: Config,
+) -> Callable[[Config], float | None] | None:
+    """Quote own spend using generation completion, regardless of answer delivery."""
+    return turn_budget_quote(ending.record if ending else None, config, completed=isinstance(ending, CompletedAttempt))
 
 
 @dataclass(frozen=True)

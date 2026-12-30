@@ -112,6 +112,7 @@ from mindroom.response_turn import (
     TurnPartialSnapshot,
     TurnResume,
     TurnSinks,
+    attempt_budget_quote,
     build_llm_request_log_context,
     build_matrix_run_metadata,
     collect_streamed_response_content,
@@ -159,7 +160,7 @@ from mindroom.tool_system.runtime_context import current_plugins, detached_tool_
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT
 from mindroom.turn_model import ModelScope, TurnModel, resolve_turn_model
 from mindroom.turn_restrictions import restamp_derived_turn_restrictions
-from mindroom.usage.turn import turn_budget_quote, with_prior_usage
+from mindroom.usage.turn import with_prior_usage
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping
@@ -1714,8 +1715,7 @@ class TurnResult:
 
     def budget_quote(self, config: Config) -> Callable[[Config], float | None] | None:
         """Prepare a live quote for the turn's own spend, without reading its reporting metadata."""
-        ending = self.completed or self.failed
-        return turn_budget_quote(ending.record if ending else None, config, completed=self.completed is not None)
+        return attempt_budget_quote(self.completed or self.failed, config)
 
     @cached_property
     def run_metadata(self) -> dict[str, Any]:

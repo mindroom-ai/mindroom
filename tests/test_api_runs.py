@@ -36,7 +36,15 @@ from tests.providers.golden_support import pipeline_provider
 from tests.runtime_fakes import openai_compat_app
 from tests.scripted_agent_helpers import raising, registered_probe_tools
 from tests.support.turn_mocks import install_model_providers
-from tests.test_api_run_service import PERSON, api_run_runtime, gated_run_config, run_config, wait_approvals, wait_ended
+from tests.test_api_run_service import (
+    PERSON,
+    api_run_runtime,
+    gated_run_config,
+    keyed_paths,
+    run_config,
+    wait_approvals,
+    wait_ended,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -52,14 +60,7 @@ async def test_run_http_settles_known_usage_without_recount(
     priced: bool,
 ) -> None:
     """A rejected 429 adds no usage to the metered retry, and an unpriced completion has no charge."""
-    paths = resolve_runtime_paths(
-        config_path=tmp_path / "config.yaml",
-        storage_path=tmp_path / "data",
-        process_env={
-            "OPENAI_COMPAT_API_KEYS": "fixture-key",
-            "OPENAI_COMPAT_API_KEY_REQUESTERS": json.dumps({"fixture-key": PERSON}),
-        },
-    )
+    paths = keyed_paths(tmp_path)
     config = run_config()
     if not priced:
         config.models["default"].pricing = None
@@ -191,14 +192,7 @@ async def test_run_http_cancel_settles_only_the_waiting_pause(
     mode: str,
 ) -> None:
     """A metered wait settles before the next dispatch, but a resumed call may have unrecorded usage."""
-    paths = resolve_runtime_paths(
-        config_path=tmp_path / "config.yaml",
-        storage_path=tmp_path / "data",
-        process_env={
-            "OPENAI_COMPAT_API_KEYS": "fixture-key",
-            "OPENAI_COMPAT_API_KEY_REQUESTERS": json.dumps({"fixture-key": PERSON}),
-        },
-    )
+    paths = keyed_paths(tmp_path)
     config = gated_run_config()
     config.agents["general"].access = ResponderAccessConfig(users=[PERSON])
     dispatched = asyncio.Event()

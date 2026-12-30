@@ -18,7 +18,7 @@ from anthropic.types import Usage
 
 from mindroom.ai import ai_response
 from mindroom.budgets.monitor import BudgetMonitor
-from mindroom.budgets.pricing import PricedModel, cost_usd, model_prices
+from mindroom.budgets.pricing import PricedModel, cost_usd, is_priced_model, model_prices
 from mindroom.budgets.spend import SpendSnapshot, _UnpricedModelUsage, collect_monthly_spend, month_bounds
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.auth import AuthorizationConfig
@@ -234,6 +234,9 @@ async def test_finish_debits_only_work_missing_from_the_last_successful_scan(  #
 )
 async def test_dated_turn_replaces_only_covered_current_month_roots(tmp_path: Path, covered: str) -> None:
     config, paths = _config(), usage_paths(tmp_path)
+    unpriced = covered in {"settled-without-counters", "interrupted"}
+    if unpriced:
+        config.models["astra"].pricing = None
     monitor = BudgetMonitor(runtime_paths=paths, config_provider=lambda: config, clock=lambda: NOW)
     await monitor._scan(requested=True)
     model = model_identity(config.models["astra"])
@@ -259,11 +262,10 @@ async def test_dated_turn_replaces_only_covered_current_month_roots(tmp_path: Pa
     )
     if covered == "settled-without-counters":
         # With no verified tariff or counters, even a currently unpriced model cannot clear this old quote.
-        config.models["astra"].pricing = None
         first = replace(first, outcome="failed", tokens=None)
     if covered == "interrupted":
-        config.models["astra"].pricing = None
         first = replace(first, outcome="interrupted", cost_usd=None)
+    assert is_priced_model(config, "astra") is not unpriced
     record = RunRecord(
         run_id="last",
         session_id="session",

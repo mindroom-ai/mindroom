@@ -3401,7 +3401,6 @@ depends_on = [
     "mindroom.requester_identity",
     "mindroom.api.app_state",
     "mindroom.tool_system.context_scope",
-    "mindroom.usage.turn",
 ]
 
 [[modules]]
@@ -7200,7 +7199,6 @@ depends_on = [
     "mindroom.cancellation",
     "mindroom.tool_jobs.instances",
     "mindroom.usage.turn_storage",
-    "mindroom.usage.turn",
 ]
 
 [[modules]]
