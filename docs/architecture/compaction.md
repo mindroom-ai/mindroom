@@ -109,11 +109,13 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
   A run-local summary is an ordinary message of its own run, covers any history the request did replay, and is saved only when that run is.
   A conversation's first turn has no stored history yet, but its fold is still scoped.
 - A scoped mid-turn fold can save an intermediate XML summary only when it covers whole runs from the start of the stored history and fits the reply's history budget on its own.
-  The summary and the uncovered suffix together must also replay within the original stored history's estimated size, so a checkpoint does not consume more of the paused turn's resume budget.
+  The summary and the uncovered suffix together must not exceed the estimated size of the original replay projection; this does not guarantee a fit under a later replay policy.
   Focused compaction and requests that did not replay the full stored basis do not save intermediate rows.
   Any configured or effective replay limit, including a scheduled message cap that the current history fits within, disables intermediate rows because a later replay can drop older messages but keep their summary.
   A turn paused in the same session blocks further intermediate rows without invalidating an otherwise valid final fold.
-  A config reload also blocks intermediate rows, because approval can resume with different replay limits or provider settings than the live turn used.
+  A config reload observed by the last admission check inside the write transaction blocks that checkpoint and stops further checkpoints during the fold, because approval can resume with different replay limits or provider settings.
+  Reload is not synchronized with commit, so a checkpoint admitted before reload can still commit.
+  Committed checkpoints remain ordinary saved summaries; later run or message caps limit raw history, not the saved summary.
   Intermediate rows are also disabled when the request has a native checkpoint or enables native replay, the primary can bind pending tool calls or signed thinking to the replayed prefix, the turn has used a fallback, or the primary has configured fallbacks.
   A route that manages its own history also blocks intermediate rows unless the request uses explicit portable replay without a native checkpoint.
   An approval resume rebuilds history from storage, so replacing the prefix could invalidate a native checkpoint or signed thinking, or prevent continuation of provider-stored history or a parked session.

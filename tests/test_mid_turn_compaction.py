@@ -2439,8 +2439,10 @@ async def test_mid_turn_checkpoint_is_not_published_after_reload(
         await _run(_scoped_agent(model, config, paths, storage), "Do the task")
 
     first, second = summary_calls.inputs
-    assert "FIRST-HISTORY" in first and "SECOND-HISTORY" not in first
-    assert "SUMMARY-1" in second and "SECOND-HISTORY" in second
+    assert "FIRST-HISTORY" in first
+    assert "SECOND-HISTORY" not in first
+    assert "SUMMARY-1" in second
+    assert "SECOND-HISTORY" in second
     assert hooks == (["FIRST-HISTORY"] if reload_at == "before-hook" else [])
     assert summary_rows_of(storage, TEST_AGENT_SCOPE.key) == []
     assert folds_of(storage, TEST_AGENT_SCOPE.key) == []
