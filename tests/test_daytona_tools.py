@@ -573,11 +573,11 @@ def test_daytona_rejects_reserved_labels(label: str) -> None:
         _TOOL_CLASS(api_key="test-key", sandbox_labels={label: "override"})
 
 
-def test_daytona_rejects_ambient_target_and_org_before_sdk_construction(
+def test_daytona_rejects_ambient_settings_before_sdk_construction(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Ambient DAYTONA_TARGET / DAYTONA_ORGANIZATION_ID fail closed before Daytona(config) constructs services."""
+    """Unscoped Daytona settings fail closed before Daytona(config) constructs services."""
     import daytona  # noqa: PLC0415
 
     constructed: list[object] = []
@@ -603,6 +603,13 @@ def test_daytona_rejects_ambient_target_and_org_before_sdk_construction(
         _TOOL_CLASS(api_key="dt-scoped")._get_client()
     assert constructed == []
     monkeypatch.delenv("DAYTONA_ORGANIZATION_ID")
+
+    monkeypatch.setenv("DAYTONA_JWT_TOKEN", "ambient-jwt")
+    for target in (None, "us"):
+        with pytest.raises(ValueError, match="DAYTONA_JWT_TOKEN"):
+            _TOOL_CLASS(api_key="dt-scoped", sandbox_target=target)._get_client()
+        assert constructed == []
+    monkeypatch.delenv("DAYTONA_JWT_TOKEN")
 
     # Dotenv files in CWD are also blocked before Daytona() runs.
     (tmp_path / ".env").write_text("DAYTONA_TARGET=dotenv-region\n", encoding="utf-8")
