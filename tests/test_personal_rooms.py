@@ -6,6 +6,8 @@
 import asyncio
 import json
 import threading
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,6 +17,7 @@ from unittest.mock import AsyncMock, Mock
 
 import nio
 import pytest
+from nio.durable import DurableSync, DurableSyncConfig, SlidingSyncConfig
 from pydantic import ValidationError
 from structlog.testing import capture_logs
 
@@ -69,6 +72,7 @@ from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.support.common import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD
 from tests.support.config_reload import swap_fleet_bot
 from tests.support.turn_deps import install_runtime_journal_support
+from tests.test_durable_ingestion_runtime import _consume_frame, _owned_session
 from tests.test_personal_agents_config import BASE as PERSONAL_AGENTS_BASE
 from tests.test_personal_agents_config import _entry as personal_agent_entry
 from tests.test_room_member_hooks import _dispatch_member, _room_member_event
@@ -149,6 +153,7 @@ class MatrixServer:
         self.messages: dict[str, dict[str, Any]] = {}
         self.fail_invite = False
         self.refused_invites: set[str] = set()
+        self.invites: list[tuple[str, str]] = []
         self.fail_kick = False
         self.unkickable: set[str] = set()
         self.kicks: list[tuple[str, str]] = []
@@ -240,6 +245,7 @@ class MatrixServer:
         del reason
         if self.fail_invite or user_id in self.refused_invites:
             return nio.RoomInviteError("retry", "M_UNKNOWN")
+        self.invites.append((room_id, user_id))
         self.set_member(room_id, user_id, "invite")
         return nio.RoomInviteResponse()
 
@@ -1874,6 +1880,114 @@ async def test_default_backfill_does_not_create_for_existing_members(
     router, _ = bots(tmp_path, server, monkeypatch)
     await router._personal_room_lifecycle._reconcile()
     assert not server.state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["classic", "sliding"])
+async def test_first_lobby_sync_does_not_onboard_from_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """Even a join after the steward's own join is silent when nio delivers it as cold history."""
+    lobby = "!lobby:localhost"
+    server = MatrixServer()
+    server.lobby_members = {"@alice:localhost", "@existing:localhost", "@earlier:localhost"}
+    config = DurableSyncConfig(sliding=SlidingSyncConfig() if mode == "sliding" else None)
+
+    @asynccontextmanager
+    async def owned_router() -> AsyncIterator[tuple[AgentBot, DurableSync]]:
+        router, _ = bots(tmp_path, server, monkeypatch, commands=["!personal"])
+        router.config.agents["helper"].access.users.extend(
+            ["@existing:localhost", "@earlier:localhost", "@invited:localhost", "@departed:localhost"],
+        )
+        try:
+            async with _owned_session(router, config) as session:
+                monkeypatch.setattr(router.client, "joined_members", server.joined_members)
+                monkeypatch.setattr(router.client, "room_get_state_event", server.room_get_state_event)
+                yield router, session
+        finally:
+            await router._journal_dispatcher.stop()
+            await router._journal_store.close()
+
+    def frame(
+        token: str,
+        *timeline: dict[str, object],
+        state: tuple[dict[str, object], ...] = (),
+        initial: bool = False,
+    ) -> bytes:
+        if mode == "sliding":
+            room = {
+                "initial": initial,
+                "membership": "join",
+                "required_state": state,
+                "timeline": timeline,
+                "num_live": len(timeline),
+            }
+            return json.dumps({"pos": token, "rooms": {lobby: room}}).encode()
+        room = {"state": {"events": state}, "timeline": {"events": timeline, "limited": False}}
+        return json.dumps({"next_batch": token, "rooms": {"join": {lobby: room}}}).encode()
+
+    command = {
+        "type": "m.room.message",
+        "event_id": "$older-command",
+        "sender": "@earlier:localhost",
+        "origin_server_ts": 1,
+        "content": {"msgtype": "m.text", "body": "!personal"},
+    }
+    joined = _room_member_event(event_id="$ordinary-join", user_id="@bob:localhost", prev_membership=None)
+    async with owned_router() as (router, session):
+        own = _room_member_event(event_id="$steward-joined", user_id=router.matrix_id.full_id).source
+        state = (_room_member_event(event_id="$state", user_id="@existing:localhost").source,)
+        initial = frame(
+            "first",
+            _room_member_event(event_id="$earlier", user_id="@earlier:localhost").source,
+            command,
+            own,
+            _room_member_event(event_id="$first-eligible").source,
+            _room_member_event(event_id="$invited", user_id="@invited:localhost", membership="invite").source,
+            state=(*state, own) if mode == "sliding" else state,
+            initial=True,
+        )
+        await _consume_frame(router, session, initial)
+        assert not await router.journal_principal().is_pending("$older-command")
+        await router._journal_dispatcher.drain_once()
+        await router._personal_room_lifecycle._reconcile()
+        assert server.create_count == 0
+        assert not server.invites
+
+        server.lobby_members.update({"@bob:localhost", "@denied:localhost"})
+        live = frame(
+            "live",
+            joined.source,
+            _room_member_event(event_id="$denied", user_id="@denied:localhost").source,
+            _room_member_event(event_id="$departing-join", user_id="@departed:localhost").source,
+            _room_member_event(
+                event_id="$departed",
+                user_id="@departed:localhost",
+                membership="leave",
+                prev_membership="join",
+            ).source,
+        )
+        await _consume_frame(router, session, live)
+        await router._journal_dispatcher.drain_once()
+        assert server.create_count == 1
+        assert server.invites == [("!personal1:localhost", "@bob:localhost")]
+
+    async with owned_router() as (router, session):
+        await _consume_frame(router, session, frame("restart", joined.source, state=(own,), initial=True))
+        await router._journal_dispatcher.drain_once()
+        await router._personal_room_lifecycle._reconcile()
+        assert server.create_count == len(server.invites) == 1
+
+        recover = {**command, "event_id": "$live-command", "sender": "@alice:localhost"}
+        await _consume_frame(router, session, frame("recover", recover))
+        await router._journal_dispatcher.drain_once()
+        assert server.create_count == 2
+        assert server.invites == [
+            ("!personal1:localhost", "@bob:localhost"),
+            ("!personal2:localhost", "@alice:localhost"),
+        ]
 
 
 @pytest.mark.asyncio

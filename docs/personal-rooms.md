@@ -75,6 +75,9 @@ If the homeserver joins the owner itself within two seconds, as Tuwunel does wit
 
 ## Troubleshooting Personal Rooms
 
+If the lobby's first sync includes your join only as history, it does not trigger onboarding with `backfill` off.
+To request just your room, have the operator configure a command such as `!personal` in `personal_rooms.commands`, then send it in the lobby.
+
 An onboarding failure affects only that human, and the onboarding room keeps working for everyone else.
 Failed onboarding is retried automatically, first after 30 seconds and then at doubling intervals up to one hour, and a config reload retries it immediately.
 Onboarding blocked by an adopted room's unlisted members is also retried as soon as that room's membership changes.
