@@ -1640,7 +1640,8 @@ class ToolJobRuntime:
     ) -> tuple[BackgroundJob, JobClaim | None]:
         """Durably accept exact operation ownership before spawning execution, claiming its outcome for the caller.
 
-        Only a fresh job with unresolved access waits for membership publication, outside the runtime lock.
+        A fresh job with unresolved access can wait for membership publication outside the runtime lock.
+        Workflow node starts do not wait.
         A job whose reply span ``span_stopped`` says a Stop reached is cancelled before it runs.
         The claim is taken after the last await, so a cancelled start leaves no claim its caller never received.
         """
@@ -1702,7 +1703,7 @@ class ToolJobRuntime:
         span_stopped: Callable[[], bool] | None,
         pre_execution_approval: bool,
     ) -> tuple[_Entry, bool] | None:
-        """Admit or reattach under the lock; only a fresh job with unresolved access returns None."""
+        """Admit or reattach under the lock, or return None to wait for membership publication."""
         job_id = job.job_id
         if (existing := self._entries.get(job_id)) is not None:
             if not reattach:
@@ -1712,7 +1713,8 @@ class ToolJobRuntime:
         grant = self._grant(job) if job.owner.session_id and job.depth >= 0 else "denied"
         if grant != "allowed" and reattach and (cold := await self._find_exact_entry(job_id)) is not None:
             return self._reattach_entry(cold, job)
-        if grant == "pending":
+        # Workflow dispatch can hold the run condition that Cancel needs.
+        if grant == "pending" and not is_workflow_node_job(job):
             # Even a caller that disallows reattachment must not wait on an already accepted ID.
             if not reattach and await self.has_job(job_id):
                 raise JobAccessError(_UNAVAILABLE)

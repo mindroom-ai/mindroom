@@ -310,12 +310,14 @@ async def test_pending_start_does_not_reserve_the_runtime_or_own_execution(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reattach", [False, True])
+@pytest.mark.parametrize("kind", ["tool", "delegation"])
 async def test_start_rechecks_membership_that_resolved_during_cold_lookup(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     reattach: bool,
+    kind: str,
 ) -> None:
-    """A publication during the cold lookup cannot leave a new job waiting for a second publication."""
+    """A cold lookup can unblock a reply call but cannot turn a refused workflow start into an admission."""
     grant: runtime_module.JobGrant = "pending"
     load_by_id = ToolJobStore.load_by_id
 
@@ -328,18 +330,27 @@ async def test_start_rechecks_membership_that_resolved_during_cold_lookup(
     monkeypatch.setattr(ToolJobStore, "load_by_id", resolve_during_lookup)
     wait = AsyncMock(side_effect=AssertionError("Membership already resolved during the journal read"))
     runtime = await tool_job_runtime(tmp_path, grant=lambda _job: grant, wait_for_membership=wait)
+    workflow_node = kind == "delegation"
+    adapter = {"child": asdict(replace(job_child(), workflow_run_id="wf-run-1"))} if workflow_node else {}
+    refusal = pytest.raises(JobAccessError, match="not available") if workflow_node else nullcontext()
     try:
-        await start_job(
-            runtime,
-            "job-1",
-            tool_name="pay",
-            depth=0,
-            adapter={},
-            owner=job_owner(),
-            operation=_completed,
-            reattach=reattach,
-        )
-        await wait_for_status(runtime, "job-1", "completed")
+        with refusal:
+            await start_job(
+                runtime,
+                "job-1",
+                tool_name="pay",
+                depth=0,
+                kind=kind,
+                adapter=adapter,
+                owner=job_owner(),
+                operation=_completed,
+                reattach=reattach,
+            )
+        if workflow_node:
+            assert grant == ("allowed" if reattach else "pending")
+            assert runtime.retained_jobs() == ()
+        else:
+            await wait_for_status(runtime, "job-1", "completed")
         wait.assert_not_awaited()
     finally:
         await runtime.shutdown()
