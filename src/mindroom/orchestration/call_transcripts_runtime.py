@@ -53,6 +53,7 @@ class CallTranscriptsRuntimeCoordinator:
     clock: Callable[[], float] = time.time
     """Wall-clock time, which calls are kept by."""
     entity_is_disabled: Callable[[str], bool] = lambda _: False
+    shutdown_pending: Callable[[], bool] = lambda: False
     _bound: bool = field(default=False, init=False)
     _service: CallTranscriptService | None = field(default=None, init=False)
     _agent_rooms: dict[str, CallRoom] = field(default_factory=dict, init=False)
@@ -73,7 +74,7 @@ class CallTranscriptsRuntimeCoordinator:
         """Invalidate retained media and stop disabled writes as soon as the new config is published."""
         if self._service is not None:
             if config.calls.transcripts.enabled:
-                self._service.configure_remote_speakers(config if self._bound else None)
+                self._service.configure_remote_speakers(config if self._bound and not self.shutdown_pending() else None)
             else:
                 # Writes under way stop now, and none is sent while call transcripts are off.
                 self._service.cancel_writes()
@@ -81,6 +82,10 @@ class CallTranscriptsRuntimeCoordinator:
     def unbind(self) -> None:
         """Stop reading and posting through the bots, before any stops or is replaced; calls wait for the next bind."""
         self._bound = False
+        self.retire_remote_speakers()
+
+    def retire_remote_speakers(self) -> None:
+        """Stop optional speaker work without withdrawing ordinary Matrix settlement during API drain."""
         if self._service is not None:
             self._service.configure_remote_speakers(None)
 

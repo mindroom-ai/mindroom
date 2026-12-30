@@ -964,6 +964,61 @@ async def test_suspended_external_join_cannot_acquire_new_audio_eligibility(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lazy", [False, True], ids=["existing", "lazy"])
+async def test_api_shutdown_fences_remote_speakers_without_unbinding_transcripts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    lazy: bool,
+) -> None:
+    """API drain drops optional media immediately but leaves ordinary external transcripts available."""
+    paths, config, agent, _ = _private_capture(tmp_path)
+    config.calls.transcripts.nemotron_model_dir = "/model"
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=paths, config=config)
+    orchestrator.running = True
+    monkeypatch.setattr(orchestrator.fleet, "bots", {"assistant": agent})
+    runtime = orchestrator._call_transcripts_runtime
+    clock = FakeClock()
+    runtime.clock = clock
+    runtime.sleep = lambda _: asyncio.Event().wait()
+    orchestrator._bind_trigger_runtimes()
+    lent = orchestrator.embedded_runtime()
+
+    try:
+        call_id = None
+        if not lazy:
+            service = lent.call_transcripts()
+            assert service is not None
+            call_id = await _end_timed_capture(service, clock, personal_only=True)
+            assert service._remote_speech.collects(call_id, clock())
+        else:
+            assert runtime._service is None
+
+        orchestrator.begin_shutdown()
+        assert orchestrator.running  # The API is still draining, before stop().
+        service = lent.call_transcripts()
+        assert service is not None
+        assert service._remote_speech.lease is None
+
+        with patch.object(runtime, "bind_if_ready", wraps=runtime.bind_if_ready) as bind:
+            orchestrator._bind_trigger_runtimes()
+        bind.assert_not_called()
+        runtime.apply_published_config(config.model_copy(deep=True))
+        assert service._remote_speech.lease is None
+
+        if call_id is None:
+            call_id = await _end_timed_capture(service, clock, personal_only=True)
+        assert not service._remote_speech.collects(call_id, clock())
+        agent.client.room_send.return_value = nio.RoomSendResponse("$sent", ROOM)
+        with patch("mindroom.call_transcripts.diarization._run_worker", return_value=bytes([7] * 400)) as worker:
+            await _settle_capture(service)
+        worker.assert_not_awaited()
+        _assert_capture_posted_once(CallTranscriptStore(paths.storage_root), call_id, agent)
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
 async def test_publishing_an_embedder_reload_immediately_discards_remote_audio(tmp_path: Path) -> None:
     """The new config retires both remote audio and the previous embedder's health writer before any await."""
     paths, config, agent, _ = _private_capture(tmp_path)
