@@ -809,7 +809,11 @@ class TurnPolicy:
             room_id=room.room_id,
         )
         # A steward that may not answer this requester only routes their message.
-        if not is_router and self.can_reply_to_sender_in_room(dispatch.requester_user_id, room.room_id):
+        if (
+            not is_router
+            and self.can_reply_to_sender_in_room(dispatch.requester_user_id, room.room_id)
+            and (explicit_members is not None or not self._is_observer_of_individual_mention(room, dispatch))
+        ):
             action = await self._resolve_response_action(
                 dispatch,
                 room,
@@ -1055,6 +1059,27 @@ class TurnPolicy:
             return ResponseAction(kind="skip")
         # The agent stopped its running response for this message, so it answers it and carries on.
         return ResponseAction(kind="individual", participation=None if dispatch.stopped_reply else participation)
+
+    def _is_observer_of_individual_mention(self, room: nio.MatrixRoom, dispatch: PreparedDispatch) -> bool:
+        """Prove silence without losing a retry or a room-membership observation."""
+        context = dispatch.context
+        if context.am_i_mentioned or context.has_non_agent_mentions or len(context.mentioned_agents) != 1:
+            return False
+        target = context.mentioned_agents[0]
+        if context.all_mentioned_agents != [target] or target.full_id not in cached_joined_member_ids(room):
+            return False
+
+        config, paths = self.deps.runtime.config, self.deps.runtime_paths
+        registry = entity_identity_registry(config, paths)
+        entity_name = registry.current_entity_name_for_user_id(target.full_id, include_router=False)
+        if entity_name is None or entity_name == self.deps.agent_name or entity_name not in config.agents:
+            return False
+        memberships = self.deps.agent_reply_memberships
+        # Even unrelated candidates can start or clear the shared join-lag timer.
+        sender_id = dispatch.requester_user_id
+        return not memberships.may_observe_join_lag(sender_id, room.room_id, config, paths) and (
+            is_sender_allowed_for_responder(sender_id, entity_name, room.room_id, config, paths, memberships)
+        )
 
     async def _resolve_response_action(  # noqa: PLR0911
         self,
