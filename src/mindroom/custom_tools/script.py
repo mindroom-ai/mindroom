@@ -127,7 +127,7 @@ class ScriptTools(Toolkit):
     ) -> str:
         """Start or cancel a background Python script.
 
-        - `start`: provide exactly one of `source` or `path` (snapshotted, no CLI args); call tools via `mindroom-agent tools call TOOLKIT FUNCTION '{...}'` or `mindroom.script_sdk.MindRoomTools().call("toolkit", "function", ...)`.
+        - `start`: provide exactly one of `source` or `path` (snapshotted, no CLI args); call tools from Python with `from mindroom.workflow import tool; tool("toolkit", "function", ...)` or from shell with `mindroom-agent tools call TOOLKIT FUNCTION '{...}'`.
         - `cancel`: revoke tool access and stop one owned run.
 
         Args:
