@@ -14,7 +14,7 @@ import pytest
 from PIL import Image
 from pydantic import ValidationError
 
-from mindroom.providers.openai.client_video import VideoRead, _run, read_video
+from mindroom.providers.openai.client_video import VideoRead, _read_video, _run, _trusted_nix_seccomp_dir
 from tests.support.video import clip_bytes
 
 _linux_decoder = pytest.mark.skipif(sys.platform != "linux", reason="The decoder requires the Linux process sandbox")
@@ -69,8 +69,6 @@ async def test_video_decoder_never_inherits_ambient_loader_settings(
 @pytest.mark.parametrize("status", ["trusted", "escape", "wrong-library", "writable", "not-root", "unsafe-store"])
 def test_video_decoder_nix_store_provenance(monkeypatch: pytest.MonkeyPatch, status: str) -> None:
     """A store-shaped path is not enough: require the canonical, immutable package output and library."""
-    from mindroom.providers.openai.client_video import _trusted_nix_seccomp_dir  # noqa: PLC0415
-
     directory = Path(_NIX_SECCOMP)
     actual_library = directory / "libseccomp.so.2.6.1"
 
@@ -111,14 +109,14 @@ async def test_non_linux_video_decoder_returns_unavailable_without_launching(mon
         pytest.fail("The non-Linux diagnostic must not start a decoder")
 
     monkeypatch.setattr("mindroom.providers.openai.client_video._run", launch)
-    assert await read_video(clip_bytes(), None) == "The isolated video decoder is unavailable."
+    assert await _read_video(clip_bytes(), None) == "The isolated video decoder is unavailable."
 
 
 @_linux_decoder
 @pytest.mark.asyncio
 async def test_video_metadata_reports_display_rotation_and_audio() -> None:
     """Metadata uses displayed dimensions, not coded dimensions."""
-    result = await read_video(clip_bytes(audio=True, rotation=90, start=3), None)
+    result = await _read_video(clip_bytes(audio=True, rotation=90, start=3), None)
     # The shifted AAC stream starts one priming frame earlier than the video.
     assert result == {
         "duration_seconds": pytest.approx(2 + 1024 / 24000, abs=1e-6),
@@ -134,8 +132,8 @@ async def test_video_metadata_reports_display_rotation_and_audio() -> None:
 async def test_video_duration_and_frames_use_the_container_clock_when_audio_starts_first() -> None:
     """Five seconds of audio and two seconds of delayed video share the same container clock."""
     source = clip_bytes(audio=True, start=3, audio_lead=3)
-    metadata = await read_video(source, None)
-    result = await read_video(
+    metadata = await _read_video(source, None)
+    result = await _read_video(
         source,
         _read(start_seconds=3.5, end_seconds=5.5, modalities=["frames"], frames={"fps": 2}),
     )
@@ -148,7 +146,7 @@ async def test_video_duration_and_frames_use_the_container_clock_when_audio_star
 @pytest.mark.asyncio
 async def test_video_frames_are_cropped_then_scaled_at_requested_source_times() -> None:
     """The source's nonzero container clock is not exposed as the timestamp, and the end is exclusive."""
-    result = await read_video(
+    result = await _read_video(
         clip_bytes(start=3),
         _read(
             start_seconds=0.5,
@@ -172,13 +170,27 @@ async def test_video_frames_are_cropped_then_scaled_at_requested_source_times() 
 
 @_linux_decoder
 @pytest.mark.asyncio
+async def test_video_frame_tolerance_cannot_sample_at_the_exclusive_end() -> None:
+    """An instant at the end is excluded even if a decoded frame lands just before it."""
+    result = await _read_video(
+        clip_bytes(seconds=49),
+        _read(start_seconds=0.00001, end_seconds=48.00001, modalities=["frames"], frames={"fps": 2}),
+    )
+    assert isinstance(result, dict)
+    frames = dict(result)["frames"]
+    assert len(frames) == 96
+    assert frames[-1]["timestamp_seconds"] == 47.5
+
+
+@_linux_decoder
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("modalities", "audio"),
     [(["audio"], True), (["frames", "audio"], True), (["frames", "audio"], False)],
 )
 async def test_video_audio_only_combined_and_silent(modalities: list[str], audio: bool) -> None:
     """Audio clips contain only the requested half-second of source audio, if any."""
-    result = await read_video(
+    result = await _read_video(
         clip_bytes(audio=audio),
         _read(
             start_seconds=1,
@@ -203,7 +215,7 @@ async def test_video_audio_only_combined_and_silent(modalities: list[str], audio
 @pytest.mark.parametrize("bad_source", [b"broken", b"#EXTM3U\n#EXTINF:1\nfile:///private/not-a-video.mp4\n"])
 async def test_video_decoder_rejects_unknown_container_without_host_details(bad_source: bytes) -> None:
     """Corrupt videos and external-reference manifests fail as sanitized diagnostics."""
-    result = await read_video(bad_source, None)
+    result = await _read_video(bad_source, None)
     assert result == "The video could not be decoded safely."
 
 
@@ -219,7 +231,7 @@ async def test_video_decoder_never_returns_partial_over_budget_output(monkeypatc
         return result
 
     monkeypatch.setattr("mindroom.providers.openai.client_video._run", run)
-    result = await read_video(
+    result = await _read_video(
         clip_bytes(),
         _read(start_seconds=0, end_seconds=2, modalities=["frames"], frames={"fps": 4}),
         limit=300,
@@ -234,23 +246,21 @@ async def test_video_decoder_never_returns_partial_over_budget_output(monkeypatc
 @pytest.mark.asyncio
 async def test_cancelled_read_stops_the_process(monkeypatch: pytest.MonkeyPatch) -> None:
     """Cancellation kills and reaps the child instead of leaving a native decode running."""
-    spawned = asyncio.Event()
+    spawned: asyncio.Future[asyncio.subprocess.Process] = asyncio.Future()
     original = asyncio.create_subprocess_exec
-    children: list[asyncio.subprocess.Process] = []
 
     async def launch(*_args: str, **kwargs: object) -> asyncio.subprocess.Process:
         child = await original(sys.executable, "-I", "-c", "import time; time.sleep(30)", **kwargs)
-        children.append(child)
-        spawned.set()
+        spawned.set_result(child)
         return child
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
-    read = asyncio.create_task(read_video(clip_bytes(), None))
-    await spawned.wait()
+    read = asyncio.create_task(_read_video(clip_bytes(), None))
+    child = await spawned
     read.cancel()
     with pytest.raises(asyncio.CancelledError):
         await read
-    assert children[0].returncode is not None
+    assert child.returncode is not None
 
 
 @pytest.mark.parametrize(

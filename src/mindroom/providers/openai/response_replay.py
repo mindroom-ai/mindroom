@@ -8,15 +8,25 @@ is rebuilt from its canonical text and calls.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from mindroom.native_compaction import checkpoint_items
 from mindroom.providers.openai.legacy_response_replay import legacy_tool_search_items
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator, Sequence
+
     from mindroom.llm.messages import Message
 
-__all__ = ["RESPONSE_OUTPUT_KEY", "assistant_replay_items", "output_text", "recorded_output", "replay_safe_compaction"]
+__all__ = [
+    "RESPONSE_OUTPUT_KEY",
+    "assistant_replay_items",
+    "message_parts",
+    "output_text",
+    "recorded_output",
+    "replay_safe_compaction",
+]
 
 RESPONSE_OUTPUT_KEY = "mindroom_response_output"
 _TOOL_SEARCH_ITEM_TYPES = frozenset({"tool_search_call", "tool_search_output"})
@@ -76,14 +86,23 @@ def _function_call_items(message: Message) -> list[dict[str, Any]]:
     ]
 
 
-def output_text(output: list[dict[str, Any]]) -> str:
+def message_parts(output: Sequence[Mapping[str, Any]]) -> Iterator[Mapping[str, Any]]:
+    """Walk the content parts of assistant output items."""
+    return (
+        part
+        for item in output
+        if item.get("type") == "message" and isinstance(content := item.get("content"), list)
+        for part in content
+        if isinstance(part, Mapping)
+    )
+
+
+def output_text(output: Sequence[Mapping[str, Any]]) -> str:
     """Read the assistant text of a canonical Responses output."""
     return "".join(
-        part.get("text", "")
-        for item in output
-        if item.get("type") == "message"
-        for part in item.get("content", [])
-        if part.get("type") == "output_text"
+        text
+        for part in message_parts(output)
+        if part.get("type") == "output_text" and isinstance(text := part.get("text"), str)
     )
 
 

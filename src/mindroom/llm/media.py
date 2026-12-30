@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import codecs
 import io
+import json
 import mimetypes
 import struct
 from dataclasses import dataclass, field, fields, replace
@@ -533,6 +534,18 @@ def named_by_resource[T: Image | Audio | Video | File](
     return replace(media, mime_type=mime_type, format=media_format)
 
 
+def ready_view_receipt(content: str | list[Any] | None) -> dict[str, Any] | None:
+    """Read the structured receipt of a tool that delivered viewable media."""
+    if isinstance(content, str):
+        try:
+            receipt = json.loads(content)
+        except ValueError:
+            return None
+        if isinstance(receipt, dict) and receipt.get("view_status") == "ready":
+            return receipt
+    return None
+
+
 __all__ = [
     "IMAGE_HEADER_BYTES",
     "MEDIA_MIME_FAMILIES",
@@ -553,6 +566,7 @@ __all__ = [
     "named_audio_mime_type",
     "named_by_resource",
     "named_mime_type",
+    "ready_view_receipt",
     "rendered_label",
     "url_file_name",
 ]

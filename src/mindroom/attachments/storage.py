@@ -1433,9 +1433,7 @@ def filter_attachments_for_context(
             continue
 
         if (record.room_id == room_id and record.thread_id == thread_id) or (
-            record.room_id is not None
-            and record.thread_id is not None
-            and (record.room_id, record.thread_id) in allowed_parent_scopes
+            (record.room_id, record.thread_id) in allowed_parent_scopes
         ):
             allowed_records.append(record)
         else:

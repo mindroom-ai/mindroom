@@ -228,6 +228,18 @@ class ProviderRuntime:
     codex_requester_id: str | None = None
 
 
+_VIDEO_BODY_OVERRIDES = (
+    "input",
+    "tools",
+    "previous_response_id",
+    "conversation",
+    "context_management",
+    "prompt",
+    "background",
+    "truncation",
+)
+
+
 def _configured_key(route_key: str, model_config: ModelConfig, runtime: ProviderRuntime) -> str | None:
     """Return the configured key, else the provider's shared key; routes in ``_NO_SHARED_KEY`` take no shared key."""
     if route_key in _NO_SHARED_KEY:
@@ -789,23 +801,13 @@ def _build_responses(
     url = urlsplit(endpoint)
     media_endpoint = url._replace(netloc=url.netloc.lower().removesuffix(":443")).geturl()
     client_video = route_key == "openai" and media_endpoint == OPENAI_BASE_URL_DEFAULT
-    video_policy_owned = not settings.has_body_overrides(
-        (
-            "input",
-            "tools",
-            "previous_response_id",
-            "conversation",
-            "context_management",
-            "prompt",
-            "background",
-            "truncation",
-        ),
-    ) and settings.effective_body_field("tool_choice") in (None, "auto")
     include = settings.effective_body_field("include", settings.include)
-    valid_include = include is None or (
-        isinstance(include, list | tuple) and all(isinstance(item, str) for item in include)
+    native_video = (
+        client_video
+        and not settings.has_body_overrides(_VIDEO_BODY_OVERRIDES)
+        and settings.effective_body_field("tool_choice") in (None, "auto")
+        and (include is None or (isinstance(include, list | tuple) and all(isinstance(item, str) for item in include)))
     )
-    native_video = client_video and video_policy_owned and valid_include
     capabilities = Capabilities(
         structured_output="native",
         omitted_media=(

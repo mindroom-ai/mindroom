@@ -414,8 +414,8 @@ class StreamProgress:
 
     It shows that the provider is still sending: idle limits count it as activity, and output consumers skip it.
     ``commits`` marks local or hosted work whose rerun would repeat work or cost, so a later failure is final.
-    Local adapter work remains steerable until visible output or committing hosted work.
-    ``produced_work`` marks model output still buffered by the adapter; it can incur spend but does not block retries.
+    Local commits remain steerable and do not imply the provider has more unreported usage.
+    ``produced_work`` marks buffered model output that can incur spend but does not itself block retries.
     ``hosted_tool`` marks any hosted tool start, even if it does not block retries.
     ``tool_args`` carries only the new argument text, keyed by the provider's call ID or index when available.
     """

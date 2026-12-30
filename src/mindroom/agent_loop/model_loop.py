@@ -1261,7 +1261,7 @@ async def _request_events(  # noqa: C901, PLR0912
                     raise item
                 if isinstance(item, _StoppedBeforeOutput):
                     break
-                private_work = isinstance(item, StreamProgress) and item.produced_work and not item.hosted_tool
+                private_work = isinstance(item, StreamProgress) and not item.hosted_tool
                 visible_commit = commits_attempt(item) and not private_work
                 if waiter is not None and (isinstance(item, TurnCompleted) or visible_commit):
                     await _cancel_stream_tasks(waiter)

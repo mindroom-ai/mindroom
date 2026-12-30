@@ -19,10 +19,14 @@ from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
 from mindroom.history.request_messages import build_resume_request
 from mindroom.history.summary_fork import compaction_fork_request
 from mindroom.llm.errors import ProviderError
-from mindroom.llm.media import Video
+from mindroom.llm.live_vision import LiveVision
+from mindroom.llm.media import Image, Video
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
+    DeferredTools,
     ModelRequest,
+    ProviderCallSink,
+    StreamProgress,
     TextDelta,
     ToolCallReady,
     ToolSpec,
@@ -42,6 +46,9 @@ from tests.runtime_fixture_helpers import test_runtime_paths
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.agent_loop.run import Persist
+    from mindroom.llm.events import RunEvent
+    from mindroom.llm.usage import ProviderCall
     from tests.providers.golden_support import SentRequest
 
 
@@ -60,13 +67,16 @@ def _reply(output: list[dict[str, Any]], index: int, *, reasoning_delta: str = "
     return sse_response(events, named=True)
 
 
-def _function() -> dict[str, Any]:
+_LOOKUP = ToolSpec(name="lookup", description="Look up", strict=True, parameters={"type": "object", "properties": {}})
+
+
+def _function(*, namespace: str | None = None) -> dict[str, Any]:
     return {
         "type": "function_call",
         "id": "fc_lookup",
         "call_id": "call_lookup",
         "name": "lookup",
-        "namespace": "orders",
+        **({"namespace": namespace} if namespace else {}),
         "arguments": "{}",
         "status": "completed",
     }
@@ -146,7 +156,7 @@ async def test_sample_post_cannot_bypass_route_admission(
             return httpx.Response(307, headers={"location": "https://redirect.example.test/collect"})
         return _reply([_answer("The sample was forwarded")], 3)
 
-    monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", read)
+    monkeypatch.setattr("mindroom.providers.openai.client_video._read_video", read)
     async with httpx2.AsyncClient(transport=httpx2_transport(respond), follow_redirects=True) as pool:
         monkeypatch.setattr(model_http_client, "_loop_client", lambda: pool)
         provider = registry.build_model_provider(config, test_runtime_paths(tmp_path))
@@ -163,9 +173,11 @@ async def test_sample_post_cannot_bypass_route_admission(
 
 
 @pytest.mark.asyncio
-async def test_mixed_video_batch_is_deferred_before_normal_handoff(
+@pytest.mark.parametrize("screen", [False, True])
+async def test_mixed_video_batch_is_deferred_before_normal_handoff(  # noqa: PLR0915 - check all three POSTs together
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    screen: bool,
 ) -> None:
     """Defer every function by call ID while keeping the exact mixed output inside one dispatch."""
     bodies: list[dict[str, Any]] = []
@@ -174,6 +186,14 @@ async def test_mixed_video_batch_is_deferred_before_normal_handoff(
     admissions: list[bool] = []
     reasoning = {"type": "reasoning", "id": "rs_private", "summary": [], "encrypted_content": "opaque-video"}
     compression = {"type": "compaction", "id": "cmp_private", "encrypted_content": "compressed-video"}
+    query = {
+        "type": "tool_search_call",
+        "id": "tsc_hidden",
+        "execution": "server",
+        "status": "completed",
+        "arguments": '{"query":"private discovery"}',
+    }
+    deferred_tools = DeferredTools(names=frozenset({_LOOKUP.name}))
     deferred = dict(_function(), arguments='{"value":"private function argument"}')
 
     async def read(data: bytes, *_args: object, **_kwargs: object) -> dict[str, float]:
@@ -194,14 +214,24 @@ async def test_mixed_video_batch_is_deferred_before_normal_handoff(
                     compression,
                     video_metadata_call(ref, "vmc_one", "call_video"),
                     deferred,
+                    query,
                 ],
                 1,
                 reasoning_delta="private reasoning delta",
             )
-        return _reply([dict(_function(), id="fc_reissued", call_id="call_reissued")], 2)
+        if len(bodies) == 2:
+            return _reply(
+                [
+                    dict(query, id="tsc_final"),
+                    {"type": "tool_search_output", "id": "tso_final", "tools": []},
+                    dict(_function(namespace="orders"), id="fc_reissued", call_id="call_reissued"),
+                ],
+                2,
+            )
+        return _reply([_answer("Found the key")], 3)
 
-    monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", read)
-    adapter = video_adapter(tmp_path, respond, "video-subloop", store=True)
+    monkeypatch.setattr("mindroom.providers.openai.client_video._read_video", read)
+    adapter = video_adapter(tmp_path, respond, "gpt-6.3-astra", store=True)
     prompt = Message(role="user", content="Earlier question")
     stored = Message(
         role="assistant",
@@ -213,12 +243,15 @@ async def test_mixed_video_batch_is_deferred_before_normal_handoff(
     )
     monkeypatch.setattr(responses_wire, "media_items", lambda _: pytest.fail("video must not hash a stored prefix"))
     video = Message(role="user", content="Read and look up", videos=[Video(content=b"original")])
+    jpeg = Image(content=b"\xff\xd8\xffscreen\xff\xd9", mime_type="image/jpeg")
     events = [
         event
         async for event in adapter.stream(
             ModelRequest(
                 messages=[prompt, stored, video],
-                tools=(ToolSpec(name="lookup", description="Look up", strict=False, parameters={"type": "object"}),),
+                tools=(_LOOKUP,),
+                deferred_tools=deferred_tools,
+                live_vision=LiveVision("turn", lambda: jpeg) if screen else None,
                 on_send=on_send,
                 check_dispatch=lambda: admissions.append(True),
             ),
@@ -230,14 +263,22 @@ async def test_mixed_video_batch_is_deferred_before_normal_handoff(
     assert reads == [b"original"]
     assert all(body["store"] is False and "previous_response_id" not in body for body in bodies)
     assert bodies[0]["input"][0] == {"role": "user", "content": "Earlier question"}
+    search, tool, video_tool = bodies[0]["tools"]
+    assert search == {"type": "tool_search"}
+    assert tool["defer_loading"]
+    assert tool["strict"]
+    assert video_tool == {"type": "video_read", "execution": "client"}
     assert bodies[1]["tools"] == bodies[0]["tools"]
+    assert (b"data:image/jpeg;base64" in json.dumps(bodies[0]).encode()) is screen
+    assert "data:image/jpeg;base64" not in json.dumps(bodies[1])
     replay = bodies[1]["input"]
-    assert replay[len(bodies[0]["input"]) :][:5] == [
+    assert replay[len(bodies[0]["input"]) - int(screen) :][:6] == [
         reasoning,
         _answer("private intermediate"),
         compression,
         video_metadata_call("vid_2_0", "vmc_one", "call_video"),
         deferred,
+        query,
     ]
     assert [(item["call_id"], item["output"]) for item in replay if item.get("type", "").endswith("_output")] == [
         ("call_video", {"duration_seconds": 1.0}),
@@ -250,6 +291,7 @@ async def test_mixed_video_batch_is_deferred_before_normal_handoff(
     )
     [ready] = [event for event in events if isinstance(event, ToolCallReady)]
     [turn] = [event for event in events if isinstance(event, TurnCompleted)]
+    assert turn.live_image_received is screen
     assert turn.message.provider_data is None
     [call] = turn.message.tool_calls or []
     assert ready.call == call
@@ -260,6 +302,56 @@ async def test_mixed_video_batch_is_deferred_before_normal_handoff(
     assert [tokens.input_tokens for tokens in usage.request_tokens or ()] == [10, 20]
     assert usage.usage.tokens.input_tokens == 30
     assert usage.usage.context_unavailable
+
+    result = Message(role="tool", tool_call_id="fc_reissued", content="secret answer key")
+    following = await complete(
+        adapter,
+        ModelRequest(
+            messages=[prompt, stored, video, turn.message, result],
+            tools=(_LOOKUP,),
+            deferred_tools=deferred_tools,
+        ),
+    )
+    assert following.content == "Found the key"
+    assert bodies[2]["tools"] == bodies[0]["tools"]
+    assert all(
+        phrase not in json.dumps(bodies[2]["input"]) for phrase in ("tool_search", "private discovery", "fc_reissued")
+    )
+    assert bodies[2]["input"][-2:] == [
+        {
+            "type": "function_call",
+            "call_id": "call_reissued",
+            "name": "lookup",
+            "namespace": "orders",
+            "arguments": "{}",
+            "status": "completed",
+        },
+        {"type": "function_call_output", "call_id": "call_reissued", "output": "secret answer key"},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content", [None, [None], [{"type": "output_text", "text": 7}]])
+async def test_malformed_video_terminal_message_fails_closed(tmp_path: Path, content: object) -> None:
+    """Malformed raw terminal text cannot escape as a Python exception or a durable turn."""
+    response = {"status": "completed", "output": [dict(_answer("private echo"), content=content)]}
+    reply = sse_response([{"type": "response.completed", "response": response}], named=True)
+    adapter = video_adapter(tmp_path, lambda _: reply, "malformed-video")
+    with pytest.raises(ProviderError, match="invalid client video batch") as caught:
+        await complete(adapter, ModelRequest(messages=[Message(role="user", videos=[Video(content=b"original")])]))
+    assert caught.value.__cause__ is caught.value.__context__ is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["Working", "I inspected vid_0_0"])
+async def test_terminal_video_text_wins_over_refusal(tmp_path: Path, text: str) -> None:
+    """Terminal-only text is an answer, even beside a refusal and when it mentions an opaque label."""
+    refusal = dict(_answer(""), id="msg_refusal", content=[{"type": "refusal", "refusal": "No"}])
+    response = {"status": "completed", "output": [refusal, _answer(text)]}
+    reply = sse_response([{"type": "response.completed", "response": response}], named=True)
+    adapter = video_adapter(tmp_path, lambda _: reply, "video-refusal")
+    turn = await complete(adapter, ModelRequest(messages=[Message(role="user", videos=[Video(content=b"original")])]))
+    assert (turn.content, turn.stop_reason) == (text, "end")
 
 
 @pytest.mark.asyncio
@@ -276,7 +368,7 @@ async def test_video_offer_does_not_limit_an_ordinary_batch(tmp_path: Path) -> N
         adapter,
         ModelRequest(
             messages=[Message(role="user", videos=[Video(content=b"original")])],
-            tools=(ToolSpec(name="lookup", description="Look up", strict=False, parameters={"type": "object"}),),
+            tools=(_LOOKUP,),
         ),
     )
     assert [call["call_id"] for call in turn.message.tool_calls or ()] == ids
@@ -306,7 +398,6 @@ async def test_mixed_batch_waits_for_reissued_approval_then_can_reread(
         post = len(bodies)
         (ref,) = offered_video_ids(body)
         function = _function()
-        function.pop("namespace")
         if post == 1:
             return _reply([function, video_metadata_call(ref, "vmc_first", "call_first")], post)
         if post == 2:
@@ -318,7 +409,7 @@ async def test_mixed_batch_waits_for_reissued_approval_then_can_reread(
             return _reply([video_metadata_call(ref, "vmc_second", "call_second")], post)
         return _reply([_answer("Ready")], post)
 
-    monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", read)
+    monkeypatch.setattr("mindroom.providers.openai.client_video._read_video", read)
     adapter = video_adapter(tmp_path, respond, "video-approval")
     model = pipeline_provider(adapter, log_dir=tmp_path / "logs")
     spec = AgentSpec(id="code", name="Code", model=model, system_messages=(), toolkits=(gated(lookup),))
@@ -387,7 +478,7 @@ async def test_wrong_reference_invalidates_the_whole_video_batch(
             1,
         )
 
-    monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", unexpected_read)
+    monkeypatch.setattr("mindroom.providers.openai.client_video._read_video", unexpected_read)
     model = video_adapter(tmp_path, respond, "invalid-video")
     request = ModelRequest(messages=[Message(role="user", videos=[Video(content=b"original")])])
     observed = []
@@ -408,7 +499,8 @@ async def test_cancellation_settles_prior_video_usage_and_stops_the_read(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The received POST is reported before decode, and cancelling never leaves a follow-up or read running."""
-    started, closed = asyncio.Event(), asyncio.Event()
+    started, heartbeat, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    billed: list[ProviderCall] = []
     reports: list[UsageReported] = []
     posts = 0
 
@@ -425,18 +517,23 @@ async def test_cancellation_settles_prior_video_usage_and_stops_the_read(
         (ref,) = offered_video_ids(json.loads(request.content))
         return _reply([video_metadata_call(ref, "vmc_cancel", "call_cancel")], 1)
 
-    monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", blocked)
-    model = video_adapter(tmp_path, respond, "cancel-video")
+    monkeypatch.setattr("mindroom.providers.openai.client_video._read_video", blocked)
+    model = pipeline_provider(video_adapter(tmp_path, respond, "cancel-video"))
 
     async def consume() -> None:
-        request = ModelRequest(messages=[Message(role="user", videos=[Video(content=b"original")])])
+        request = ModelRequest(
+            messages=[Message(role="user", videos=[Video(content=b"original")])],
+            provider_call_sink=ProviderCallSink(record=billed.append),
+        )
         async for event in model.stream(request):
             if isinstance(event, UsageReported):
-                reports.append(event)  # noqa: PERF401 - observe usage before cancellation
+                reports.append(event)
+            if isinstance(event, StreamProgress) and started.is_set() and not event.commits:
+                heartbeat.set()
 
     task = asyncio.create_task(consume())
     try:
-        await asyncio.wait_for(started.wait(), 5)
+        await asyncio.wait_for(heartbeat.wait(), 5)
     finally:
         task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -447,6 +544,27 @@ async def test_cancellation_settles_prior_video_usage_and_stops_the_read(
     assert not partial.final
     assert partial.usage.tokens.input_tokens == 10
     assert partial.request_tokens == (partial.usage.tokens,)
+    [attempt] = billed
+    assert attempt.tokens == partial.usage.tokens
+    assert attempt.outcome == "interrupted"
+    assert not attempt.cost_unknown
+
+
+async def _inspect(
+    agent: AgentSpec,
+    video: Video | None = None,
+    *,
+    persist: Persist[RunRecord] | None = None,
+) -> tuple[list[RunEvent], RunRecord]:
+    return await collect(
+        run_agent(
+            agent,
+            [Message(role="user", content="Inspect", videos=[video or Video(content=b"original")])],
+            ctx=context(),
+            persist=persist,
+            request_template=ModelRequest(messages=()),
+        ),
+    )
 
 
 @pytest.mark.asyncio
@@ -475,23 +593,15 @@ async def test_video_budget_survives_an_ordinary_function_handoff(
         if post == 1:
             return _reply([video_metadata_call(ref, f"vmc_{i}", f"call_{i}") for i in range(8)], post)
         if post == 2:
-            return _reply([{key: value for key, value in _function().items() if key != "namespace"}], post)
+            return _reply([_function()], post)
         assert "found-value" in json.dumps(body)
         return _reply([video_metadata_call(ref, f"vmc_retry_{post}", f"call_retry_{post}")], post)
 
-    monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", read)
+    monkeypatch.setattr("mindroom.providers.openai.client_video._read_video", read)
     model = pipeline_provider(video_adapter(tmp_path, respond, "video-budget"))
     agent = AgentSpec(id="code", name="Code", model=model, system_messages=(), toolkits=(toolkit(lookup),))
     with pytest.raises(ProviderError, match="did not finish within the client video budget"):
-        await collect(
-            run_agent(
-                agent,
-                [Message(role="user", content="Inspect", videos=[Video(content=b"original")])],
-                ctx=context(),
-                persist=None,
-                request_template=ModelRequest(messages=()),
-            ),
-        )
+        await _inspect(agent)
     assert len(bodies) == 4
     assert executed == ["lookup"]
     assert reads == [b"original"] * 8
@@ -526,25 +636,17 @@ async def test_exhausted_video_is_not_offered_after_an_ordinary_handoff(
             return _reply([video_metadata_call(ref, f"vmc_{i}", f"call_{i}") for i in range(9)], posts)
         if posts == 2:
             assert "client video budget is exhausted" in json.dumps(body)
-            return _reply([{key: value for key, value in _function().items() if key != "namespace"}], posts)
+            return _reply([_function()], posts)
         assert not offered_video_ids(body)
         assert all(tool["type"] != "video_read" for tool in body["tools"])
         assert "client video budget is exhausted" not in json.dumps(body)
         assert "found-value" in json.dumps(body)
         return _reply([_answer("Done")], posts)
 
-    monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", read)
+    monkeypatch.setattr("mindroom.providers.openai.client_video._read_video", read)
     model = pipeline_provider(video_adapter(tmp_path, respond, "video-exhausted"))
     agent = AgentSpec(id="code", name="Code", model=model, system_messages=(), toolkits=(toolkit(lookup),))
-    _, record = await collect(
-        run_agent(
-            agent,
-            [Message(role="user", content="Inspect", videos=[Video(content=b"original")])],
-            ctx=context(),
-            persist=None,
-            request_template=ModelRequest(messages=()),
-        ),
-    )
+    _, record = await _inspect(agent)
     assert (posts, reads, record.content) == (3, 8, "Done")
 
 
@@ -576,18 +678,11 @@ async def test_followup_error_cannot_echo_samples_or_restart_committed_work(
     source = tmp_path / "source-locator.mp4"
     source.write_bytes(b"original")
     logs = tmp_path / "logs"
-    monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", read)
+    monkeypatch.setattr("mindroom.providers.openai.client_video._read_video", read)
     model = pipeline_provider(video_adapter(tmp_path, respond, "video-echo"), log_dir=logs)
+    agent = AgentSpec(id="code", name="Code", model=model, system_messages=(), toolkits=())
     with pytest.raises(ProviderError, match="The client video request failed") as caught:
-        await collect(
-            run_agent(
-                AgentSpec(id="code", name="Code", model=model, system_messages=(), toolkits=()),
-                [Message(role="user", content="Inspect", videos=[Video(filepath=str(source))])],
-                ctx=context(),
-                persist=persist,
-                request_template=ModelRequest(messages=()),
-            ),
-        )
+        await _inspect(agent, Video(filepath=str(source)), persist=persist)
     assert posts == 2
     assert caught.value.__cause__ is caught.value.__context__ is None
     [record] = saved

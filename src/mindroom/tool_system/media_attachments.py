@@ -6,7 +6,7 @@ import asyncio
 import json
 from dataclasses import replace
 from hashlib import sha256
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from mindroom.attachments.storage import (
@@ -15,7 +15,7 @@ from mindroom.attachments.storage import (
     register_bytes_attachment,
     retained_attachment_matches,
 )
-from mindroom.llm.media import VIEWED_VIDEO_ID_PREFIX, Video
+from mindroom.llm.media import VIEWED_VIDEO_ID_PREFIX, Video, ready_view_receipt
 from mindroom.path_confinement import open_regular_file_within_root
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.runtime_context import append_tool_runtime_attachment_id
@@ -29,21 +29,12 @@ if TYPE_CHECKING:
 __all__ = ["finalize_tool_media", "reauthorize_resumed_videos", "reusable_inline_video_attachment"]
 
 
-def _ready_receipt(result: ToolValue) -> dict[str, Any] | None:
-    """Return the JSON receipt of a ready media view, or None when ``result`` is not one."""
-    try:
-        receipt = json.loads(result.content)
-    except ValueError:
-        return None
-    return receipt if isinstance(receipt, dict) and receipt.get("view_status") == "ready" else None
-
-
 def finalize_tool_media(result: ToolValue) -> ToolValue:
     """Keep a ready view's delivered bytes as an attachment without reopening the source path."""
     context = get_tool_runtime_context()
     if context is None or context.storage_path is None or len(result.images) + len(result.videos) != 1:
         return result
-    metadata = _ready_receipt(result)
+    metadata = ready_view_receipt(result.content)
     if metadata is None or metadata.get("attachment_id"):
         return result
     media = (result.images or result.videos)[0]
@@ -78,6 +69,7 @@ def finalize_tool_media(result: ToolValue) -> ToolValue:
         metadata["attachment_id"] = record.attachment_id
         metadata["attachment_is_viewed_copy"] = True
         if isinstance(media, Video):
+            metadata.pop("view_id", None)
             result = replace(result, videos=(replace(media, id=record.attachment_id),))
     return replace(result, content=json.dumps(metadata, sort_keys=True))
 
@@ -140,9 +132,8 @@ async def reauthorize_resumed_videos(messages: list[Message]) -> list[Message]:
             )
 
         return [
-            replace(message, videos=kept or None)
+            replace(message, videos=[video for video in message.videos if allowed(video)] or None)
             if message.videos
-            and len(kept := [video for video in message.videos if allowed(video)]) != len(message.videos)
             else message
             for message in messages
         ]

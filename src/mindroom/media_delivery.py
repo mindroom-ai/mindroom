@@ -136,7 +136,7 @@ def video_result(
             f"Video is empty or exceeds the {MAX_IMAGE_SOURCE_BYTES}-byte source limit.",
             metadata=metadata,
         )
-    mime = mime_type or named_mime_type(filename) or "video/unknown"
+    mime = mime_type or named_mime_type(filename) or ""
     if not mime.startswith("video/"):
         mime = "video/unknown"
     receipt = {**metadata, "view_status": "ready", "view_kind": "video", "mime_type": mime, "size_bytes": len(data)}
@@ -146,6 +146,8 @@ def video_result(
         mime_type=mime,
         format=PurePath(filename).suffix.lstrip(".").lower() or None,
     )
+    if attachment_id is None:
+        receipt["view_id"] = video.id
     return ToolValue(content=json.dumps(receipt, sort_keys=True), videos=(video,))
 
 
@@ -183,6 +185,6 @@ def view_agent_media(path: str, *, workspace: Path | None, file_access: FileAcce
         )
     filename = authorized.relative.name
     mime = named_mime_type(filename)
-    if mime and mime.startswith("video/") and image_format(data) not in {"png", "jpeg", "gif", "webp"}:
+    if mime and mime.startswith("video/") and (image_format(data) or "").upper() not in SUPPORTED_IMAGE_FORMATS:
         return video_result(data, filename=filename, metadata=metadata, mime_type=mime)
     return image_result(data, metadata=metadata)

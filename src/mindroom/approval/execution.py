@@ -481,9 +481,7 @@ class AgentApprovalExecution:
                 if handler is not None:
                     tool_context = replace(tool_context, cli_approval_handler=handler)
                 with tool_runtime_context(tool_context):
-                    messages = await reauthorize_resumed_videos(persisted.messages)
-                    if messages is not persisted.messages:
-                        persisted = replace(persisted, messages=messages)
+                    persisted = replace(persisted, messages=await reauthorize_resumed_videos(persisted.messages))
                     if cli_call is not None:
                         prepared = await self._prepare_cli_turn(
                             ctx,

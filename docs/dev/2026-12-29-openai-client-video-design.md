@@ -17,7 +17,9 @@ There is no model allowlist, no forced serialization and no change to compatible
 The adapter uses stateless replay with `store: false` for these exchanges and follows the ordinary Responses wire contract rather than adding a second history planner.
 A completed batch containing video calls is validated before any decode, replayed in order with its valid encrypted reasoning and compression, and answered by call ID.
 Every ordinary function in such a batch receives a paired “Deferred, not run; call again separately without any video calls.” result, with no execution, approval, or user-visible tool event.
-Only the final nonnative response releases normal text or ordinary functions with canonical IDs and namespaces, retaining necessary hosted discovery without a replay chain that depends on hidden video.
+Only the final nonnative response releases normal text or ordinary functions with both canonical IDs and any namespace, never private provider data or hosted discovery.
+A stateless Astra probe answered a deferred function result with the rebuilt call and its result alone, without replaying or repeating hosted search.
+Keep offering deferred tools through hosted search rather than loading their schemas eagerly or retaining video-derived queries.
 Intermediate visible output waits until the batch is classified, but progress, steering and cancellation remain active and each stream is closed.
 A genuine unsupported-route rejection may retry selectively before committing work, preserving siblings and ordinary tools and learning only after verified success on the same route.
 

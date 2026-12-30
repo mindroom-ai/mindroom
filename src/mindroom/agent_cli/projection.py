@@ -136,15 +136,15 @@ def register_cli_media(
     references: list[dict[str, object]] = []
     for kind, item in response.media():
         reference = media_reference(kind, item)
+        references.append(reference)
         if item.url:
-            references.append(reference)
             continue
         if (
             isinstance(item, Video)
             and context is not None
             and (attachment_id := reusable_inline_video_attachment(context, item)) is not None
         ):
-            references.append({**reference, "attachment_id": attachment_id})
+            reference["attachment_id"] = attachment_id
             continue
         filepath = item.filepath
         content = item.content
@@ -174,7 +174,6 @@ def register_cli_media(
                     context.runtime_attachment_ids.append(record.attachment_id)
         if "attachment_id" not in reference:
             reference["error"] = "Attachment reference unavailable; media retained in Bash result"
-        references.append(reference)
     return references
 
 

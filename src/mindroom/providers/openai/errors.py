@@ -53,6 +53,7 @@ _PART_KINDS: dict[str, MediaKind] = {
     "input_audio": "audio",
     "video_url": "video",
     "input_video": "video",
+    "input_video_reference": "video",
     "file": "file",
     "input_file": "file",
 }
@@ -311,7 +312,7 @@ def client_video_tool_rejection(error: Exception) -> bool:
     )
 
 
-def rejected_media(  # noqa: C901, PLR0911 - one branch per wire diagnostic
+def rejected_media(  # noqa: C901, PLR0911, PLR0912 - one branch per wire diagnostic
     error: Exception,
     body: Mapping[str, Any],
     messages: Sequence[Message],
@@ -320,6 +321,7 @@ def rejected_media(  # noqa: C901, PLR0911 - one branch per wire diagnostic
     provider: str = "",
     endpoint: str | None = None,
     typed_content: bool = True,
+    video_reference_ids: Mapping[str, str] | None = None,
 ) -> frozenset[str]:
     """Return the ids of the attachments an SDK rejection names, among ``messages``, the ones the request ``body`` sent.
 
@@ -353,6 +355,10 @@ def rejected_media(  # noqa: C901, PLR0911 - one branch per wire diagnostic
         if part is not None and (kind := _PART_KINDS.get(part["type"])) is not None:
             if kind == "file" and tokens[-1:] != ["type"]:
                 return _files_like(part, body, messages, chat=chat)
+            if video_reference_ids and part["type"] == "input_video_reference" and tokens[-1:] != ["type"]:
+                ref = part.get("video_id")
+                if isinstance(ref, str) and ref in video_reference_ids:
+                    return frozenset({video_reference_ids[ref]})
             return media_ids(messages, kind)
     if "download" in lowered and (at_url := _media_at_urls(text, messages)):
         return at_url

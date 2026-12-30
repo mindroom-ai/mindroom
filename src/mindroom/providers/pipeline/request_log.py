@@ -351,7 +351,9 @@ class _RequestAttempt:
             self.raw_stop_reason = event.raw_stop_reason
         else:
             output = isinstance(event, TextDelta | ReasoningDelta | ToolCallReady)
-            if output or (isinstance(event, StreamProgress) and (event.commits or event.produced_work)):
+            if output or (
+                isinstance(event, StreamProgress) and (event.produced_work or (event.commits and event.hosted_tool))
+            ):
                 self.unmetered_work = True
             if output and self.provider_attempt_id is not None and self.time_to_first_token_ms is None:
                 self.time_to_first_token_ms = (monotonic() - self.started_monotonic) * 1000

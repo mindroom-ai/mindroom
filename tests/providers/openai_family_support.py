@@ -176,11 +176,6 @@ def video_metadata_call(ref: str, item_id: str, call_id: str) -> dict[str, Any]:
     return {"type": "video_metadata_call", "execution": "client", "id": item_id, "call_id": call_id, "video_id": ref}
 
 
-async def stub_video_metadata(*_args: object, **_kwargs: object) -> dict[str, float]:
-    """Make the expected native result independent of decoder availability in a wire-only test."""
-    return {"duration_seconds": 1.0}
-
-
 def golden_provider(
     golden: dict[str, Any],
     root: Path,

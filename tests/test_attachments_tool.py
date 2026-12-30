@@ -59,7 +59,7 @@ from tests.authorization_helpers import (
 )
 from tests.providers.family_support import FAMILIES, sends
 from tests.providers.golden_support import Wire, pipeline_provider, streamed_reply
-from tests.providers.openai_family_support import openai_family_adapter
+from tests.providers.openai_family_support import openai_family_adapter, video_adapter
 from tests.runtime_fixture_helpers import bind_runtime_paths, make_relation_lookup
 from tests.support.delivery import delivered_matrix_event, make_latest_thread_event_id_mock, patch_send_file_outcome
 from tests.support.video import clip_bytes
@@ -2367,34 +2367,24 @@ async def test_repeated_attachment_video_views_share_a_batch_without_losing_refe
         is not None
     )
     params = {"action": "get", "attachment_id": "att_repeat", "view": True}
-    sent = []
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        sent.append(json.loads(request.content))
-        output = (
-            [
-                {
-                    "type": "function_call",
-                    "id": f"fc_{index}",
-                    "call_id": f"call_{index}",
-                    "name": "attachment",
-                    "arguments": json.dumps(params),
-                    "status": "completed",
-                }
-                for index in range(2)
-            ]
-            if len(sent) == 1
-            else []
-        )
-        return streamed_reply(
-            {"object": "response", "id": f"resp_{len(sent)}", "status": "completed", "output": output},
-        )
-
-    model = openai_family_adapter(
-        {"provider": "openai", "id": "video-attachment-model", "api": "responses", "api_key": "test-key"},
-        tmp_path,
-        respond,
+    output = [
+        {
+            "type": "function_call",
+            "id": f"fc_{index}",
+            "call_id": f"call_{index}",
+            "name": "attachment",
+            "arguments": json.dumps(params),
+            "status": "completed",
+        }
+        for index in range(2)
+    ]
+    wire = Wire(
+        *(
+            streamed_reply({"object": "response", "id": f"resp_{index}", "status": "completed", "output": items})
+            for index, items in enumerate((output, []))
+        ),
     )
+    model = video_adapter(tmp_path, wire.respond, "video-attachment-model")
     tools = AttachmentTools()
     spec = AgentSpec(id="code", name="Code", model=model, system_messages=(), toolkits=(toolkit(tools.attachment),))
     with tool_runtime_context(scope):
@@ -2408,7 +2398,8 @@ async def test_repeated_attachment_video_views_share_a_batch_without_losing_refe
             ),
         )
 
-    _, follow_up = sent
+    assert len(wire.requests) == 2
+    follow_up = wire.body(1)
     assert [video.id for message in record.messages for video in message.videos or ()] == ["att_repeat"] * 2
     parts = follow_up["input"][-1]["content"]
     assert isinstance(parts, list)

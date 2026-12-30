@@ -13,7 +13,7 @@ import resource
 import sys
 import wave
 from fractions import Fraction
-from typing import TYPE_CHECKING, Any, NoReturn
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     import av
@@ -21,33 +21,10 @@ if TYPE_CHECKING:
 __all__ = []
 
 # The child has three inherited descriptors (stdin, stdout, stderr), no process creation, filesystem or network.
-_ALLOWED_SYSCALLS = [
-    "read",
-    "readv",
-    "write",
-    "writev",
-    "close",
-    "fstat",
-    "lseek",
-    "brk",
-    "mmap",
-    "mprotect",
-    "munmap",
-    "mremap",
-    "madvise",
-    "clock_gettime",
-    "getrandom",
-    "getpid",
-    "gettid",
-    "sched_getaffinity",
-    "futex",
-    "rt_sigaction",
-    "rt_sigprocmask",
-    "rt_sigreturn",
-    "sigaltstack",
-    "exit",
-    "exit_group",
-]
+_ALLOWED_SYSCALLS = (  # noqa: SIM905 - keep the complete allowlist reviewable together
+    "read readv write writev close fstat lseek brk mmap mprotect munmap mremap madvise clock_gettime getrandom "
+    "getpid gettid sched_getaffinity futex rt_sigaction rt_sigprocmask rt_sigreturn sigaltstack exit exit_group"
+).split()
 _CONTAINERS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,ogg"
 _MAX_INPUT = 20 * 1024 * 1024
 _MAX_DECODED_PIXELS = 16_000_000
@@ -57,11 +34,10 @@ _AUDIO_RATE = 24000
 
 
 class _ReadError(ValueError):
-    pass
+    """A fixed wire diagnostic, not a human-readable exception message."""
 
-
-def _refuse(code: str) -> NoReturn:
-    raise _ReadError(code)
+    def __init__(self, *, code: str) -> None:
+        super().__init__(code)
 
 
 def _isolate() -> None:
@@ -105,7 +81,7 @@ def _url(mime: str, data: bytes) -> str:
 
 def _bounded_pixels(width: int, height: int) -> None:
     if not 0 < width * height <= _MAX_DECODED_PIXELS:
-        _refuse("limits")
+        raise _ReadError(code="limits")
 
 
 def _no_external_io(*_args: object) -> None:
@@ -131,17 +107,16 @@ def _geometry(
     crop = options.get("crop") or {"x": 0, "y": 0, "width": width, "height": height}
     x, y, w, h = (crop[key] for key in ("x", "y", "width", "height"))
     if x + w > width or y + h > height:
-        _refuse("crop")
+        raise _ReadError(code="crop")
     requested = options.get("size") or {"width": w, "height": h}
     target = (requested["width"], requested["height"])
     if max(target) > _MAX_EDGE:
-        _refuse("limits")
+        raise _ReadError(code="limits")
     return (x, y, x + w, y + h), target
 
 
 def _frames(
     source: bytes,
-    *,
     size: tuple[int, int],
     rotation: int,
     interval: tuple[float, float],
@@ -154,12 +129,12 @@ def _frames(
     start, end = (Fraction(str(value)) for value in interval)
     step = 1 / Fraction(str(options["fps"]))
     if math.ceil((end - start) / step) > _MAX_FRAMES:
-        _refuse("limits")
+        raise _ReadError(code="limits")
     box, target = _geometry(size, options)
     frames = []
     sample_index = 0
     next_sample = start
-    last = -1.0
+    last = Fraction(-1)
     with _open(source) as container:
         stream = container.streams.video[0]
         stream.codec_context.thread_count = 1
@@ -167,7 +142,7 @@ def _frames(
             container.seek(math.floor((origin + start) / stream.time_base), stream=stream)
         for frame in container.decode(stream):
             stamp = _stamp(frame, origin)
-            if stamp >= end:
+            if stamp >= end or next_sample >= end:
                 break
             if stamp <= last or stamp + frame.time_base / 2 < next_sample or stamp < start:
                 continue
@@ -181,13 +156,13 @@ def _frames(
             data = _url("image/jpeg", jpeg.getvalue())
             limit -= len(data) + 96
             if limit < 0:
-                _refuse("limits")
+                raise _ReadError(code="limits")
             frames.append({"timestamp_seconds": float(stamp), "image_url": data})
-            last = float(stamp)
+            last = stamp
             sample_index = max(sample_index + 1, math.floor((stamp - start) / step) + 1)
             next_sample = start + sample_index * step
     if not frames:
-        _refuse("no_frames")
+        raise _ReadError(code="no_frames")
     return frames, limit
 
 
@@ -196,9 +171,9 @@ def _audio(source: bytes, origin: Fraction, start: float, end: float, limit: int
 
     count = round((end - start) * _AUDIO_RATE)
     if count < 300:
-        _refuse("short_audio")
+        raise _ReadError(code="short_audio")
     if 4 * math.ceil((44 + 2 * count) / 3) + 128 > limit:
-        _refuse("limits")
+        raise _ReadError(code="limits")
     # A fixed source interval: initial and internal gaps are silent, and decoded samples beyond either edge are dropped.
     samples = bytearray(2 * count)
     with _open(source) as container:
@@ -211,20 +186,19 @@ def _audio(source: bytes, origin: Fraction, start: float, end: float, limit: int
             )
         resampler = av.AudioResampler(format="s16", layout="mono", rate=_AUDIO_RATE)
 
-        def write(frame: av.AudioFrame) -> None:
-            offset = round((float(_stamp(frame, origin)) - start) * _AUDIO_RATE)
-            lo, hi = max(0, offset), min(count, offset + frame.samples)
-            if lo < hi:
-                pcm = memoryview(frame.planes[0])
-                samples[2 * lo : 2 * hi] = pcm[2 * (lo - offset) : 2 * (hi - offset)]
+        def write(frame: av.AudioFrame | None) -> None:
+            for converted in resampler.resample(frame):
+                offset = round((float(_stamp(converted, origin)) - start) * _AUDIO_RATE)
+                lo, hi = max(0, offset), min(count, offset + converted.samples)
+                if lo < hi:
+                    pcm = memoryview(converted.planes[0])
+                    samples[2 * lo : 2 * hi] = pcm[2 * (lo - offset) : 2 * (hi - offset)]
 
         for frame in container.decode(stream):
             if _stamp(frame, origin) >= end + 0.1:
                 break
-            for converted in resampler.resample(frame):
-                write(converted)
-        for converted in resampler.resample(None):
-            write(converted)
+            write(frame)
+        write(None)
     recording = io.BytesIO()
     with wave.open(recording, "wb") as wav:
         wav.setparams((1, 2, _AUDIO_RATE, count, "NONE", ""))
@@ -264,29 +238,20 @@ def _decode(source: bytes, request: dict[str, Any]) -> dict[str, Any]:
         }
     start, end = read["start_seconds"], min(read["end_seconds"], duration)
     if start >= end:
-        _refuse("interval")
+        raise _ReadError(code="interval")
     limit = request["limit"]
     result = {}
     if "frames" in read["modalities"]:
-        result["frames"], limit = _frames(
-            source,
-            size=size,
-            rotation=rotation,
-            interval=(start, end),
-            origin=origin,
-            options=read["frames"],
-            limit=limit,
-        )
+        result["frames"], limit = _frames(source, size, rotation, (start, end), origin, read["frames"], limit)
     if "audio" in read["modalities"] and has_audio:
         result["audio"] = {"start_seconds": start, "audio_url": _audio(source, origin, start, end, limit)}
     if not result:
-        _refuse("no_audio")
+        raise _ReadError(code="no_audio")
     return result
 
 
 def _main() -> int:
     try:
-        import av  # noqa: PLC0415
         import av.subtitles.stream  # noqa: PLC0415 - PyAV discovers this module during demuxing
         from PIL import JpegImagePlugin  # noqa: F401, PLC0415 - load the encoder before denying filesystem access
 
