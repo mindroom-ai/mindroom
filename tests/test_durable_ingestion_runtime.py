@@ -1756,12 +1756,17 @@ async def test_a_message_from_before_the_join_gets_no_decrypt_notice(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
 @pytest.mark.parametrize(
     "case",
     [
         "addressed",
         "other-agent",
         "departed-agent",
+        "unaddressed-partial",
+        "unaddressed-complete",
+        "unaddressed-configured",
+        "unaddressed-joined",
         "human",
         "departed-human",
         "silent-addressed",
@@ -1778,20 +1783,22 @@ async def test_a_message_from_before_the_join_gets_no_decrypt_notice(
     ],
 )
 async def test_admit_schedule_response_evidence(tmp_path: Path, case: str) -> None:
-    """Batch admission records only authentic, addressed work before any answer callback runs."""
+    """Batch admission records authentic work and addressing evidence before any answer callback runs."""
     bot = _agent_bot(tmp_path)
     me, human = bot.matrix_id.full_id, "@human:localhost"
     room = nio.MatrixRoom(ROOM, me)
-    room.add_member(me, None, None)
+    unaddressed = case.startswith("unaddressed-")
+    if not unaddressed or case == "unaddressed-joined":
+        room.add_member(me, None, None)
     if case != "departed-human":
         room.add_member(human, None, None)
     target = human if case in {"human", "silent-human", "departed-human"} else me
-    if case in {"other-agent", "departed-agent"}:
+    if case in {"other-agent", "departed-agent", "unaddressed-configured"}:
         bot.config.agents["other"] = AgentConfig(display_name="Other", rooms=[ROOM])
         target = entity_ids(bot.config, bot.runtime_paths)["other"].full_id
-        if case == "other-agent":
+        if case != "departed-agent":
             room.add_member(target, None, None)
-    assert not room.members_synced  # Sliding Sync can omit the mentioned account before the callback refreshes.
+    room.members_synced = case == "unaddressed-complete"
     bot.client = make_matrix_client_mock(user_id=me)
     bot.client.rooms[ROOM] = room
     event_type = "m.room.message"
@@ -1801,7 +1808,7 @@ async def test_admit_schedule_response_evidence(tmp_path: Path, case: str) -> No
         "msgtype": "m.text",
         SOURCE_KIND_KEY: SCHEDULED_SOURCE_KIND,
         SCHEDULED_TASK_ID_KEY: work_key,
-        "m.mentions": {"user_ids": [target]},
+        "m.mentions": {"user_ids": [] if unaddressed else [target]},
     }
     if case == "media":
         content |= {"msgtype": "m.image", "url": "mxc://localhost/example"}
@@ -1859,7 +1866,18 @@ async def test_admit_schedule_response_evidence(tmp_path: Path, case: str) -> No
         principal_ids=(principal.principal_id,),
         owner_sender=None if case.startswith("route") else (human if case == "spoofed" else me),
     ) is (
-        case in {"addressed", "departed-agent", "departed-human", "media", "route", "route-preview", "silent-addressed"}
+        case
+        in {
+            "addressed",
+            "departed-agent",
+            "departed-human",
+            "unaddressed-partial",
+            "unaddressed-joined",
+            "media",
+            "route",
+            "route-preview",
+            "silent-addressed",
+        }
     )
 
     if case in {"blank", "nul", "surrogate", "oversize"}:

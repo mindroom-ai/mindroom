@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import nio
 import pytest
@@ -28,6 +28,7 @@ from mindroom.conversation_resolver import MessageContext
 from mindroom.custom_tools.thread_move import _plan_thread_copy
 from mindroom.dispatch_source import ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry, persisted_owner_matrix_id
+from mindroom.event_journal import journal_rows
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.models import ResponseRole
 from mindroom.interactive_models import InteractivePrompt, interactive_prompt_content
@@ -45,8 +46,9 @@ from mindroom.thread_utils import (
 )
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_policy import DispatchPlan, PreparedDispatch, TurnPolicy
-from mindroom.turn_record import SourceDisposition
+from mindroom.turn_record import SourceDisposition, TurnRecord
 from mindroom.turn_restrictions import TurnRestrictions
+from mindroom.turn_store import TurnStore, TurnStoreDeps
 from tests.access_schema_support import membership_index, refresh_memberships, with_responder_access
 from tests.authorization_helpers import (
     make_test_turn_policy_deps,
@@ -61,6 +63,7 @@ from tests.runtime_fixture_helpers import (
 )
 from tests.support.turn_inputs import request_envelope
 from tests.support.turn_mocks import make_visible_message
+from tests.test_event_journal_store import message as journal_message
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -1643,30 +1646,78 @@ async def test_unmentioned_resume_addresses_goal_owner_not_thread_responder(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
 @pytest.mark.parametrize("member_available", [True, False])
 async def test_configured_team_rejection_does_not_cover_a_shared_request(
     config: Config,
+    journal_store: EventJournalStore,
     member_available: bool,
 ) -> None:
-    """The same named team is a shared candidate when healthy, but explicitly rejects independently when broken."""
-    config.teams["panel"] = TeamConfig(display_name="Panel", role="Review", agents=["general", "research"])
+    """A shared answer covers the healthy team, but not a separately selected rejection."""
+    config.agents["editor"] = AgentConfig(display_name="Editor")
+    config.teams["panel"] = TeamConfig(display_name="Panel", role="Review", agents=["general", "research", "editor"])
+    for name in ("general", "research", "panel"):
+        with_responder_access(config, name, users=[_SENDER])
     persist_entity_accounts(config, runtime_paths_for(config))
-    policy = _policy_for(config, "panel")
+    policy = _policy_for(config, "panel", journal_store=journal_store)
+    unavailable = cast("ReadyRuntime", policy.deps.runtime.orchestrator).unavailable
     if not member_available:
-        cast("ReadyRuntime", policy.deps.runtime.orchestrator).unavailable.add("research")
+        unavailable.add("editor")
     room = _room_with_members(_SENDER, *(_entity_id(config, name).full_id for name in ("general", "research", "panel")))
+    room.members_synced = True
     event = _text_event("@general @research @panel please review")
     context = _with_event_mentions(policy, room, event, _context())
-    assert policy.response_role_at_admission(room, event.source, _SENDER) is (
-        ResponseRole.CANDIDATE if member_available else ResponseRole.INDEPENDENT
+    dispatch = _dispatch(context, agent_name="panel")
+    role = policy.response_role_at_admission(room, event.source, _SENDER)
+    assert role is (ResponseRole.CANDIDATE if member_available else ResponseRole.INDEPENDENT)
+
+    lead_id = journal_principal_id("general", _entity_id(config, "general").full_id)
+    panel_id = journal_principal_id("panel", policy.deps.matrix_id.full_id)
+    panel = journal_store.principal(panel_id)
+    wake, _ = journal_message(event.event_id, room_id=room.room_id, sender=_SENDER)
+    wake = replace(wake, work_key="daily", response_role=role)
+    await panel.admit(wake)
+    await journal_store.principal(lead_id).admit(replace(wake, response_role=ResponseRole.SELECTED_SHARED))
+    await journal_store.backend.write(
+        lambda tx: journal_rows.settle_many(tx, lead_id, (event.event_id,), covered=frozenset({event.event_id})),
     )
-    plan = await _plan(policy, room, _dispatch(context, agent_name="panel"))
+
+    async def outstanding() -> bool:
+        return await journal_store.has_outstanding_response(
+            room_id=room.room_id,
+            work_key="daily",
+            principal_ids=(lead_id, panel_id),
+            owner_sender=_SENDER,
+        )
+
+    assert await panel.is_pending(event.event_id)
+    assert await outstanding() is (not member_available)
     if member_available:
-        assert plan.kind == "ignore"
-    else:
-        assert plan.response_action is not None
-        assert plan.response_action.kind == "reject"
-        assert plan.response_action.independent_response
+        assert (await _plan(policy, room, dispatch)).kind == "ignore"
+        unavailable.add("editor")
+        assert not await outstanding()
+    plan = await _plan(policy, room, dispatch)
+    assert plan.response_action is not None
+    assert plan.response_action.kind == "reject"
+    assert plan.response_action.independent_response
+    assert await outstanding() is (not member_available)
+    turn_store = TurnStore(
+        TurnStoreDeps(
+            turn_records=journal_store.turn_records("panel"),
+            principal_id=panel_id,
+            legacy_responses_file=None,
+            state_writer=MagicMock(),
+            tool_runtime=MagicMock(),
+            retry_dispatch_sources=MagicMock(),
+        ),
+    )
+    assert await turn_store.record_pending_turn(
+        TurnRecord.create((event.event_id,), completed=False, conversation_target=dispatch.target),
+        independent_schedule_response=plan.response_action.independent_response,
+    )
+    assert await outstanding()
+    await panel.settle(event.event_id)
+    assert not await outstanding()
 
 
 @pytest.mark.asyncio

@@ -15,6 +15,8 @@ An unclassified copy is not proof of an observer.
 The actual authorized response decision takes precedence over provisional addressing, including when a previously unlikely responder takes over.
 A shared answer discharges other candidates for that event, never another selected response or an independent rejection.
 The distinction belongs to the decision, not to the identity of the bot that happened to answer.
+A healthy configured team named alongside two ordinary agents forming an ad-hoc team is a coverable candidate.
+If a configured team member later becomes unavailable, the shared answer still covers the pending copy until authorized selection records a separately owed rejection.
 
 A durable shared outcome must remain discoverable for a late copy even when the replay payload and reply presentation have gone.
 Record it with the existing outcome transaction, without retaining bodies or settling another principal's source.

@@ -922,7 +922,15 @@ class TurnPolicy:
         candidates = self._classify_candidates(room, requester_id)
         if self.deps.matrix_id in candidates.allowed or (direct is None and self.is_room_steward(room.room_id)):
             return ResponseRole.CANDIDATE
-        return None if self.deps.matrix_id in candidates.pending else ResponseRole.OBSERVER
+        # A refresh can discover a missing ad-hoc responder without a membership change.
+        undiscovered = (
+            direct is None
+            and self.deps.agent_name != ROUTER_AGENT_NAME
+            and not room_membership_is_complete(room)
+            and self.deps.matrix_id.full_id not in cached_joined_member_ids(room)
+            and configured_responder_entities_for_room(room, self.deps.runtime.config, self.deps.runtime_paths) is None
+        )
+        return None if undiscovered or self.deps.matrix_id in candidates.pending else ResponseRole.OBSERVER
 
     def not_for_this_agent(
         self,
