@@ -288,7 +288,10 @@ class MatrixVoiceMessageTools(Toolkit):
             if speech_base_url is not None
             else context.runtime_paths.process_env.get("OPENAI_BASE_URL", OPENAI_BASE_URL_DEFAULT),
         )
-        response_format = self._response_format_for_target(base_url)
+        try:
+            response_format = self._response_format_for_target(base_url)
+        except ValueError:
+            return self._payload("error", message="The speech endpoint URL is invalid.")
         if not can_prepare_voice_audio(response_format):
             return self._payload(
                 "error",

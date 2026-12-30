@@ -739,6 +739,25 @@ async def test_matrix_voice_message_exported_openai_proxy_requires_its_own_key(
 
 
 @pytest.mark.asyncio
+async def test_matrix_voice_message_rejects_malformed_exported_base_url(
+    tmp_path: Path,
+    speech: _SpeechMocks,
+) -> None:
+    """A malformed exported speech endpoint is rejected without sending anything."""
+    context = _context(tmp_path, process_env={"OPENAI_BASE_URL": "http://[::1/v1"})
+    toolkit = MatrixVoiceMessageTools(api_key="synthetic-tool", model="tts-test")
+
+    with tool_runtime_context(context):
+        result = _payload(await toolkit.matrix_voice_message("hello", companion_message="companion"))
+
+    assert result["status"] == "error"
+    assert result["message"] == "The speech endpoint URL is invalid."
+    speech.openai.assert_not_called()
+    speech.send_audio.assert_not_awaited()
+    context.client.room_send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_matrix_voice_message_rejects_invalid_response_format_even_for_openrouter(tmp_path: Path) -> None:
     """Misconfigured response formats should fail preflight before OpenRouter mp3 coercion hides them."""
     context = _context(tmp_path, thread_id=None)
