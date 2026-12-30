@@ -37,6 +37,7 @@ __all__ = [
     "VIDEO_TOOL",
     "VideoSource",
     "answer_video_calls",
+    "awaits_local_result",
     "client_video_protocol_error",
     "is_client_video_item",
     "is_video_call",
@@ -53,6 +54,11 @@ _MAX_BATCH_CALLS = 2 * _MAX_CALLS
 def is_video_call(item: Mapping[str, Any]) -> bool:
     """Identify a video call, independently of whether its protocol fields are valid."""
     return isinstance(kind := item.get("type"), str) and kind in VIDEO_CALL_TYPES
+
+
+def awaits_local_result(item: Mapping[str, Any]) -> bool:
+    """Whether this output item owns a locally produced function or client video result."""
+    return item.get("type") == "function_call" or is_video_call(item)
 
 
 def is_client_video_item(item: Mapping[str, Any]) -> bool:
@@ -177,7 +183,9 @@ def _validated_calls(
             )
         ):
             raise client_video_protocol_error(provider)
-        for value, seen in ((item_id, ids), (call_id, call_ids)):
+        # Server call/output pairs share a call ID but retain distinct output item IDs.
+        local_call_id = call_id if awaits_local_result(item) else None
+        for value, seen in ((item_id, ids), (local_call_id, call_ids)):
             if isinstance(value, str):
                 if value in seen:
                     raise client_video_protocol_error(provider)

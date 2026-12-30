@@ -66,6 +66,7 @@ from mindroom.providers.openai.tool_search import request_params_with_deferred_t
 from mindroom.providers.openai.video_protocol import (
     VIDEO_CALL_TYPES,
     VIDEO_TOOL,
+    awaits_local_result,
     is_client_video_item,
 )
 from mindroom.providers.pipeline.media import with_media_omission
@@ -194,7 +195,11 @@ def _frame_results(
     if not frame.results:
         return []
     results = {result["call_id"]: result for result in frame.results}
-    order = [item["call_id"] for item in frame.output if isinstance(item.get("call_id"), str)]
+    order = [
+        call_id
+        for item in frame.output
+        if awaits_local_result(item) and isinstance(call_id := item.get("call_id"), str)
+    ]
     for index, message in enumerate(batch_suffix(history[start:]), start=start):
         if message.role == "tool" and (result := _function_result(message, call_ids)) and result["call_id"] in order:
             results[result["call_id"]] = result

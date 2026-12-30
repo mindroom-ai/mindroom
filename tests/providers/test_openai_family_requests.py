@@ -1036,6 +1036,74 @@ async def test_native_video_continues_through_an_ordinary_tool_and_keeps_usage(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("store", [False, True])
+async def test_native_video_and_hosted_tool_search_share_one_tool_batch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    store: bool,
+) -> None:
+    """The server's shared search call ID does not claim a local result or disturb replay order."""
+    monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", stub_video_metadata)
+    sent: list[dict[str, Any]] = []
+    mixed: list[dict[str, Any]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(body := json.loads(request.content))
+        if len(sent) == 1:
+            (ref,) = offered_video_ids(body)
+            assert {"type": "tool_search"} in body["tools"]
+            assert any(tool.get("name") == "lookup" and tool.get("defer_loading") is True for tool in body["tools"])
+            mixed.extend(
+                [
+                    {**_SEARCH_CALL, "call_id": "call_search"},
+                    {
+                        **_SEARCH_OUTPUT,
+                        "call_id": "call_search",
+                        "tools": [{**_SEARCH_OUTPUT["tools"][0], "name": "lookup"}],
+                    },
+                    _CALL,
+                    video_metadata_call(ref, "vmc_1", "call_meta"),
+                ],
+            )
+        reply = _response([]).model_dump(mode="json")
+        return streamed_reply({**reply, "output": mixed if len(sent) == 1 else [_ANSWER], "id": f"resp_{len(sent)}"})
+
+    def lookup() -> str:
+        """Find a test value."""
+        return "synthetic value"
+
+    model = video_adapter(tmp_path, respond, "gpt-6-astra", store=store)
+    _, record = await collect(
+        run_agent(
+            AgentSpec(id="code", name="Code", model=model, system_messages=(), toolkits=(toolkit(lookup),)),
+            [Message(role="user", content="Inspect", videos=[Video(content=b"clip")])],
+            ctx=context(),
+            persist=None,
+            request_template=ModelRequest(messages=(), deferred_tools=DeferredTools(names=frozenset({"lookup"}))),
+        ),
+    )
+
+    assert record.content == "Ready"
+    assert len(sent) == 2
+    results = [
+        {"type": "function_call_output", "call_id": "call_lookup", "output": "synthetic value"},
+        {
+            "type": "video_metadata_call_output",
+            "execution": "client",
+            "call_id": "call_meta",
+            "output": {"duration_seconds": 1.0},
+        },
+    ]
+    if store:
+        assert sent[1]["previous_response_id"] == "resp_1"
+        assert sent[1]["input"] == results
+    else:
+        assert "previous_response_id" not in sent[1]
+        assert sent[1]["input"] == [*sent[0]["input"], *mixed, *results]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("eligible", [False, True])
 async def test_native_video_admission_reports_individual_omissions_and_keeps_siblings(
     tmp_path: Path,
@@ -1848,7 +1916,10 @@ async def test_native_only_continuation_retires_the_one_shot_packet_and_obeys_th
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("invalid", ["unknown", "duplicate", "file_id", "server", "incomplete", "excess"])
+@pytest.mark.parametrize(
+    "invalid",
+    ["unknown", "duplicate", "function_collision", "file_id", "server", "incomplete", "excess"],
+)
 async def test_native_video_calls_fail_closed_without_reading(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1870,6 +1941,7 @@ async def test_native_video_calls_fail_closed_without_reading(
         cases = {
             "unknown": [{**call, "video_id": str(tmp_path / "not-offered.mp4")}],
             "duplicate": [call, {**call, "id": "vmc_two"}],
+            "function_collision": [call, {**_CALL, "call_id": call["call_id"]}],
             "file_id": [call, {**call, "file_id": "file_bad", "id": "vmc_two", "call_id": "call_two"}],
             "server": [{**call, "execution": "server"}],
             "incomplete": [call],
