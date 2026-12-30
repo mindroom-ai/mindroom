@@ -71,6 +71,9 @@ curl -N -H "Authorization: Bearer sk-my-secret-key-1" \
 The examples use `http://localhost:8765/v1` for a client on the same host as MindRoom's loopback listener.
 For a client on a separate network, such as a Docker container on a bridge network, require API keys and use a MindRoom address reachable from that client.
 Changing the URL or supplying a key does not make a loopback-only listener reachable from another network.
+
+The built-in listener serves plain HTTP; a bearer key authenticates requests but does not encrypt them.
+Across networks, use HTTPS, for example through a reverse proxy that terminates TLS.
 When using API keys, set the client's key to one of your `OPENAI_COMPAT_API_KEYS`.
 MindRoom implements `GET /v1/models` and `POST /v1/chat/completions`.
 

@@ -183,13 +183,14 @@ Install [uv](https://docs.astral.sh/uv/getting-started/installation/) if `mindro
 Start the OpenAI-compatible API on your computer without pairing, bot accounts, or rooms:
 
 ```bash
-uvx mindroom run --no-matrix --api-host 127.0.0.1
+uvx mindroom run --no-matrix --api-host 127.0.0.1 --storage-path ~/.mindroom-api-data
 ```
 
 If `mindroom` is already on your PATH, omit `uvx`.
 On first run, use an interactive terminal to choose a model provider.
 For unattended first runs, keep the options above and pass [`--provider`](getting-started.md#set-up-without-a-terminal).
-Give this mode a `--storage-path` of its own: it refuses a storage that holds Matrix accounts, and `mindroom run` with its default password accounts cannot start on a storage this mode used.
+The `--storage-path` option does not move `config.yaml` or its sibling `.env`, which go in `~/.mindroom/` on a fresh install.
+Do not share this storage with a Matrix-enabled instance: API-only mode refuses storage that holds Matrix accounts, and `mindroom run` with its default password accounts cannot start on storage used by API-only mode.
 This mode requires the API and cannot be installed with `--service`.
 See [OpenAI-compatible API setup](openai-api.md#setup) to configure authentication and send a request.
 
