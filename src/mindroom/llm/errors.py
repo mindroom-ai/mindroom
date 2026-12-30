@@ -111,21 +111,15 @@ class ProviderError(Exception):
 class CodexIncludedUsageExhausted(ProviderError):  # noqa: N818
     """A fresh pre-send guard check verified exhaustion of the selected Codex subscription."""
 
-    def __init__(
-        self,
-        message: str,
-        *,
-        provider: str,
-        retry_after_seconds: float | None = None,
-        allowance_recovered: Callable[[], bool] | None = None,
-    ) -> None:
+    allowance_recovered: Callable[[], bool] | None = None
+
+    def __init__(self, message: str, *, provider: str, retry_after_seconds: float | None = None) -> None:
         super().__init__(
             message,
             provider=provider,
             code=CODEX_INCLUDED_USAGE_EXHAUSTED,
             retry_after_seconds=retry_after_seconds,
         )
-        self.allowance_recovered = allowance_recovered
 
 
 class AuthenticationFailed(ProviderError):  # noqa: N818

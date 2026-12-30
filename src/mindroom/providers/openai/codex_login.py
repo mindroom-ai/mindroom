@@ -31,7 +31,7 @@ from mindroom.providers.openai.codex_auth import (
     user_codex_home,
     write_codex_auth,
 )
-from mindroom.providers.openai.codex_usage import invalidate_allowance_observations
+from mindroom.providers.openai.codex_usage import retire_allowance_checks
 from mindroom.providers.pipeline.fallback import clear_cooldowns_for_scope
 from mindroom.runtime_shutdown import close_at_process_shutdown
 from mindroom.tls_trust import verifying_ssl_context
@@ -119,12 +119,13 @@ class _Login:
         return self.can_publish is None or self.can_publish()
 
 
-def _credentials_changed(owner: _LoginOwner) -> None:
-    invalidate_allowance_observations(owner.codex_home)
+def _credentials_changed(owner: _LoginOwner, current_owner: str | None = None) -> None:
+    retire_allowance_checks(owner.codex_home, current_owner)
     clear_cooldowns_for_scope(
         SHARED_CODEX_COOLDOWN_SCOPE
         if owner.user_id is None
         else user_codex_cooldown_scope(owner.user_id, owner.connection),
+        keep_active_exhaustion=current_owner is not None,
     )
     if owner.user_id is not None:
         reset_disconnected_notice(owner.storage_root, owner.user_id, "codex", owner.connection)
@@ -185,16 +186,16 @@ async def _run_login(owner: _LoginOwner, login: _Login, paths: RuntimePaths) -> 
         login.saving = True
         if owner.user_id is None:
             payload["mindroom_shared_login"] = True
-        written = await asyncio.to_thread(
+        current_owner = await asyncio.to_thread(
             write_codex_auth,
             owner.codex_home,
             payload,
             credentials_manager=get_runtime_credentials_manager(paths),
             before_write=login.can_publish,
         )
-        if not written:
+        if current_owner is None:
             return "failed"
-        _credentials_changed(owner)
+        _credentials_changed(owner, current_owner)
     except (httpx.HTTPError, CodexAuthError, OSError, ValueError, RecursionError):
         return "failed"
     return "completed"

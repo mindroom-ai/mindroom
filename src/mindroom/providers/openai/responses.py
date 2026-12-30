@@ -555,6 +555,7 @@ class ResponsesAdapter:
             return None, 0
         if auth is None or auth.manager is None:
             raise login_required_error()
+        fresh = force_fresh or request.force_fresh_allowance or request.overrides.transient_retries == "caller"
         try:
             generation = await require_included_usage(
                 client.api_key,
@@ -562,12 +563,12 @@ class ResponsesAdapter:
                 provider=self.identity.provider,
                 deadline_error=request.deadline_error,
                 scope_key=scope,
-                force_fresh=force_fresh
-                or request.force_fresh_allowance
-                or request.overrides.transient_retries == "caller",
+                force_fresh=fresh,
             )
         except CodexIncludedUsageExhausted as failure:
             # The borrowed snapshot can outlive a reconnect; do not install its cooldown on the replacement.
+            if failure.allowance_recovered is None or failure.allowance_recovered():
+                raise
             current_owner = await asyncio.to_thread(
                 codex_login_owner,
                 codex_home=auth.home,

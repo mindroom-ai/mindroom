@@ -38,15 +38,15 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import AttemptDeadlineError
 
 __all__ = [
-    "AllowanceRefresh",
     "CodexUsageUnauthorized",
+    "begin_allowance_check",
     "codex_allowance_scope_key",
     "fetch_codex_usage",
     "fetch_usage_json",
-    "invalidate_allowance_observations",
     "invalidate_included_usage",
     "observe_codex_response_headers",
     "require_included_usage",
+    "retire_allowance_checks",
 ]
 
 _CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
@@ -72,7 +72,7 @@ type _ProbeKey = tuple[str, str | None, str, int]
 type _UsageDecision = (
     tuple[Literal["allowed", "unauthorized"], None, None] | tuple[Literal["blocked", "exhausted"], str, float | None]
 )
-type _ProbeResult = tuple[_UsageDecision, _AllowanceObservation | None]
+type _ProbeResult = tuple[_UsageDecision, _AllowanceCheck | None]
 _SLOTS: tuple[_Slot, ...] = ("primary", "secondary")
 
 
@@ -111,96 +111,65 @@ class _InFlightProbe:
 
 
 @dataclass(slots=True, weakref_slot=True)
-class _AllowanceLineage:
+class _AllowanceOrder:
     latest: int = 0
-    recovered_through: int = 0
+    recovered: int = 0
     retired: bool = False
 
 
 @dataclass(frozen=True, slots=True)
-class _AllowanceObservation:
-    lineage: _AllowanceLineage
-    generation: int
+class _AllowanceCheck:
+    order: _AllowanceOrder
+    started: int
 
-    def activate(self) -> None:
-        # The caller holds _LOCK. A late join must not move the check ahead of newer observations.
-        self.lineage.latest = max(self.lineage.latest, self.generation)
+    def recover(self) -> None:
+        with _LOCK:
+            if not self.order.retired and self.started >= self.order.latest:
+                self.order.latest = self.order.recovered = self.started
 
     def recovered(self) -> bool:
         with _LOCK:
-            return self.lineage.retired or self.generation < self.lineage.recovered_through
+            return self.order.retired or self.started < self.order.recovered
 
-    def publish(self, *, allowed: bool) -> None:
-        # The caller holds _LOCK. Do not let a superseded check alter route ordering.
-        if allowed and not self.lineage.retired and self.generation == self.lineage.latest:
-            self.lineage.recovered_through = self.generation
+    def verified_recovery(self, payload: object, account_id: str | None) -> Callable[[], None] | None:
+        if _included_usage_decision(payload, account_id)[0] == "allowed":
+            return self.recover
+        return None
 
 
 _LOCK = threading.Lock()
 _SCOPES: OrderedDict[str, _ScopeEntry] = OrderedDict()
 _NEXT_GENERATION = count(1)
-# In-flight checks and recoverable cooldowns own the lineage; no history is kept for inactive logins.
-_ALLOWANCE_LINEAGES: WeakValueDictionary[tuple[str, str | None], _AllowanceLineage] = WeakValueDictionary()
+# Checks and exhaustion cooldowns keep their order alive independently of reusable grants.
+_ORDERS: WeakValueDictionary[tuple[str, str | None], _AllowanceOrder] = WeakValueDictionary()
 _IN_FLIGHT: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[_ProbeKey, _InFlightProbe]] = WeakKeyDictionary()
 
 
-def _begin_allowance_observation(
-    scope: str,
+def begin_allowance_check(
+    scope: str | None,
     account_id: str | None,
     *,
-    active: bool = True,
-) -> _AllowanceObservation:
+    guarded: bool = False,
+) -> _AllowanceCheck | None:
+    """Record WHAM start order; only guarded checks and verified recovery can fence earlier approvals."""
+    if scope is None:
+        return None
     with _LOCK:
-        lineage = _ALLOWANCE_LINEAGES.setdefault((scope, account_id), _AllowanceLineage())
-        observation = _AllowanceObservation(lineage, next(_NEXT_GENERATION))
-        if active:
-            observation.activate()
-        return observation
+        order = _ORDERS.setdefault((scope, account_id), _AllowanceOrder())
+        started = next(_NEXT_GENERATION)
+        if guarded:
+            order.latest = started
+        return _AllowanceCheck(order, started)
 
 
-def invalidate_allowance_observations(home: Path) -> None:
-    """Retire cooldowns and already-running checks when the managed login is replaced or removed."""
+def retire_allowance_checks(home: Path, current_owner: str | None) -> None:
+    """Retire checks from a replaced or removed login, not checks already using the replacement."""
     prefix = normalize_codex_scope_key(home) + "\0"
+    current = prefix + current_owner if current_owner is not None else None
     with _LOCK:
-        for key, lineage in list(_ALLOWANCE_LINEAGES.items()):
-            if key[0].startswith(prefix):
-                lineage.retired = True
-                _ALLOWANCE_LINEAGES.pop(key, None)
-
-
-class AllowanceRefresh:
-    """Track manual recovery intent for one in-flight Connections check, never for a cached result."""
-
-    def __init__(self, can_recover: Callable[[], bool] | None) -> None:
-        self._can_recover = can_recover
-        self._observation: _AllowanceObservation | None = None
-        self._approved = False
-
-    def request(self, can_recover: Callable[[], bool]) -> None:
-        """Register a current manual caller, even if the check has already started."""
-        if can_recover():
-            with _LOCK:
-                self._can_recover = can_recover
-                if self._observation is not None:
-                    self._observation.activate()
-
-    def start(self, scope: str, account_id: str | None) -> None:
-        """Reserve the actual fetch order without letting an automatic-only check supersede a guard."""
-        self._observation = _begin_allowance_observation(scope, account_id, active=self._can_recover is not None)
-
-    def record_result(self, payload: object, account_id: str | None) -> None:
-        """Record strict raw approval without closing the flight to manual callers."""
-        self._approved = _included_usage_decision(payload, account_id)[0] == "allowed"
-
-    def publish(self) -> None:
-        """Close registration and publish recovery after the managed login has been rechecked."""
-        # Publication runs in a worker; joining callers can register on the event loop until this point.
-        with _LOCK:
-            observation, self._observation = self._observation, None
-            can_recover = self._can_recover
-        if self._approved and observation is not None and can_recover is not None and can_recover():
-            with _LOCK:
-                observation.publish(allowed=True)
+        for (scope, _), order in list(_ORDERS.items()):
+            if scope.startswith(prefix) and scope != current:
+                order.retired = True
 
 
 async def _read_usage(url: str, headers: dict[str, str], *, overall_timeout: float | None = None) -> _UsageAttempt:
@@ -410,13 +379,7 @@ def _grant_or_probe_key(
         return key
 
 
-def _publish_probe(
-    payload: _UsageAttempt,
-    key: _ProbeKey,
-    observation: _AllowanceObservation,
-    *,
-    allowed: bool,
-) -> None:
+def _publish_probe(payload: _UsageAttempt, key: _ProbeKey, *, allowed: bool) -> None:
     scope, account_id, _, _ = key
     readings = {}
     windows: dict[_Slot, _WindowSnapshot] = {}
@@ -440,8 +403,6 @@ def _publish_probe(
                 reusable &= used < _SAFE_REUSE_PERCENT and window["reset_after_seconds"] > 0 and reset > now
                 windows[slot] = _WindowSnapshot(duration, reset)
     with _LOCK:
-        # Grant invalidation or eviction must not discard verified evidence for route priority.
-        observation.publish(allowed=allowed)
         if (entry := _SCOPES.get(scope)) is None or entry.probe_key != key:
             return
         if readings:
@@ -462,7 +423,7 @@ def _publish_probe(
 
 
 async def _probe_allowance(token: str, account_id: str | None, key: _ProbeKey | None) -> _ProbeResult:
-    observation = _begin_allowance_observation(key[0], account_id) if key is not None else None
+    check = begin_allowance_check(key[0], account_id, guarded=True) if key is not None else None
     headers = _codex_headers(token, account_id)
     payload = await _read_usage(_CODEX_USAGE_URL, headers, overall_timeout=_USAGE_TIMEOUT_SECONDS)
     if payload == "transient":
@@ -473,9 +434,12 @@ async def _probe_allowance(token: str, account_id: str | None, key: _ProbeKey | 
         decision = ("blocked", _SIGNED_OUT, None)
     else:
         decision = _included_usage_decision(payload, account_id)
-    if key is not None and observation is not None:
-        _publish_probe(payload, key, observation, allowed=decision[0] == "allowed")
-    return decision, observation
+    allowed = decision[0] == "allowed"
+    if allowed and check is not None:
+        check.recover()
+    if key is not None:
+        _publish_probe(payload, key, allowed=allowed)
+    return decision, check
 
 
 async def _shared_probe(token: str, key: _ProbeKey) -> _ProbeResult:
@@ -522,9 +486,8 @@ async def require_included_usage(
     if deadline_error is not None:
         deadline_error.error = ProviderError(_UNVERIFIED, provider=provider, code=CODEX_INCLUDED_USAGE_BLOCKED)
     try:
-        decision, observation = await (
-            _probe_allowance(token, account_id, None) if key is None else _shared_probe(token, key)
-        )
+        probe = _probe_allowance(token, account_id, None) if key is None else _shared_probe(token, key)
+        decision, check = await probe
     except asyncio.CancelledError:
         deadline_error = None  # Leave the slot armed for the deadline owner without swallowing cancellation.
         raise
@@ -534,12 +497,9 @@ async def require_included_usage(
     if decision[0] == "unauthorized":
         raise CodexUsageUnauthorized(_SIGNED_OUT, provider=provider, status_code=401)
     if decision[0] == "exhausted":
-        raise CodexIncludedUsageExhausted(
-            decision[1],
-            provider=provider,
-            retry_after_seconds=decision[2],
-            allowance_recovered=observation.recovered if observation is not None else None,
-        )
+        failure = CodexIncludedUsageExhausted(decision[1], provider=provider, retry_after_seconds=decision[2])
+        failure.allowance_recovered = check.recovered if check is not None else None
+        raise failure
     if decision[0] == "blocked":
         raise ProviderError(decision[1], provider=provider, code=CODEX_INCLUDED_USAGE_BLOCKED)
     return key[3] if key is not None else 0

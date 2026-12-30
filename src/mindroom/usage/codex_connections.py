@@ -17,7 +17,6 @@ from mindroom.logging_config import get_logger
 from mindroom.model_defaults import CODEX_BASE_URL
 from mindroom.providers.key_checks import model_uses_probe_endpoint
 from mindroom.providers.openai.codex_auth import is_user_scoped_codex_model, user_codex_usage_scope
-from mindroom.providers.openai.codex_usage import AllowanceRefresh
 from mindroom.requester_identity import equivalent_requester_ids
 from mindroom.usage.codex_quota import CodexQuota, codex_quota_scope, probe_codex_quota, read_codex_quota
 from mindroom.usage.codex_spend import CodexSlotSpend
@@ -31,7 +30,7 @@ from mindroom.usage.provider_usage_scan import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Coroutine
+    from collections.abc import Callable, Collection
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -52,6 +51,7 @@ _PROBE_BACKOFF = 25.0
 _FORCE_COOLDOWN = 10.0
 
 type _ScanKey = tuple[int, int, str, frozenset[str]]
+type _Recovery = Callable[[], None] | None
 
 
 @dataclass(slots=True)
@@ -68,36 +68,6 @@ class _CompletedScan:
 class _ProbeTiming:
     last_success_at: float = -inf
     last_attempt_at: float = -inf
-
-
-@dataclass(frozen=True, slots=True)
-class _QuotaProbe:
-    task: asyncio.Task[None]
-    refresh: AllowanceRefresh
-
-    @classmethod
-    def start(
-        cls,
-        probes: dict[str, _QuotaProbe],
-        scope: str,
-        run: Coroutine[object, object, None],
-        refresh: AllowanceRefresh,
-    ) -> _QuotaProbe:
-        def finished(task: asyncio.Task[None]) -> None:
-            if (current := probes.get(scope)) is not None and current.task is task:
-                probes.pop(scope)
-            if not task.cancelled():
-                task.exception()
-
-        flight = probes[scope] = cls(asyncio.create_task(run), refresh)
-        flight.task.add_done_callback(finished)
-        return flight
-
-    async def wait(self) -> None:
-        # Bound the request wait even if an accepted credential worker still needs to drain.
-        await asyncio.wait((self.task,), timeout=_PROBE_TIMEOUT)
-        if self.task.done() and not self.task.cancelled():
-            self.task.result()
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,7 +133,9 @@ class CodexUsageReader:
         )
         self._cache: OrderedDict[_ScanKey, _CompletedScan] = OrderedDict()
         self._quota_reads: set[asyncio.Task[object]] = set()
-        self._probes: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, _QuotaProbe]] = WeakKeyDictionary()
+        self._probes: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Task[_Recovery]]] = (
+            WeakKeyDictionary()
+        )
         self._probe_timing: OrderedDict[str, _ProbeTiming] = OrderedDict()
         self._probe_slots = asyncio.Semaphore(4)
         self._closed = False
@@ -172,7 +144,7 @@ class CodexUsageReader:
         """Fence new work and drain scans, probes, and quota reads before storage shuts down."""
         self._closed = True
         scans = tuple(self._in_flight.get(asyncio.get_running_loop(), {}).values())
-        probes = tuple(probe.task for probe in self._probes.get(asyncio.get_running_loop(), {}).values())
+        probes = tuple(self._probes.get(asyncio.get_running_loop(), {}).values())
         for task in (*scans, *probes):
             task.cancel()
         await asyncio.gather(*scans, *probes, *self._quota_reads, return_exceptions=True)
@@ -225,32 +197,30 @@ class CodexUsageReader:
         scope = await self._read_quota_storage(partial(codex_quota_scope, paths, user_id, connection))
         if self._closed or scope is None:
             return
-        probes = self._probes.setdefault(asyncio.get_running_loop(), {})
-        flight = probes.get(scope)
-        if flight is None or flight.task.done():
+        flight = self._probes.get(asyncio.get_running_loop(), {}).get(scope)
+        if flight is None or flight.done():
             timing = self._probe_timing.get(scope, _ProbeTiming())
             if scope in self._probe_timing:
                 self._probe_timing.move_to_end(scope)
             if not _probe_due(scope, timing, force=force):
                 return
-            refresh = AllowanceRefresh(can_probe if force else None)
 
-            async def run() -> None:
+            async def run() -> _Recovery:
                 try:
                     async with asyncio.timeout(_PROBE_TIMEOUT), self._probe_slots:
                         # A reload can invalidate the owner or model while this flight is queued.
                         if not can_probe():
-                            return
-                        ok = await probe_codex_quota(
+                            return None
+                        result = await probe_codex_quota(
                             paths,
                             user_id,
                             connection,
                             datetime.now(UTC),
                             expected_scope=scope,
-                            allowance_refresh=refresh,
                         )
                 except TimeoutError:
-                    ok = False
+                    result = None
+                ok = result is not None and result.succeeded
                 finished = monotonic()
                 put_bounded(
                     self._probe_timing,
@@ -259,10 +229,14 @@ class CodexUsageReader:
                     max_entries=64,
                 )
 
-            flight = _QuotaProbe.start(probes, scope, run(), refresh)
-        elif force:
-            flight.refresh.request(can_probe)
-        await flight.wait()
+                return result.allowance_recovery if result is not None else None
+
+            flight = single_flight(self._probes, scope, run)
+        # Bound the request wait even if an accepted credential worker still needs to drain.
+        await asyncio.wait((flight,), timeout=_PROBE_TIMEOUT)
+        recover = flight.result() if flight.done() and not flight.cancelled() else None
+        if force and recover is not None and not self._closed and can_probe():
+            recover()
 
     async def _resolve_scan(
         self,
