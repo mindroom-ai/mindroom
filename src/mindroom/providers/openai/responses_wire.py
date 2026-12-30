@@ -16,7 +16,7 @@ import copy
 import hashlib
 import json
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from itertools import takewhile
@@ -37,6 +37,7 @@ from mindroom.llm.provider import (
 from mindroom.llm.request_identity import is_v2_stamp
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.native_compaction import checkpoint_items, native_checkpoint_state, native_replay
+from mindroom.prompts import INLINE_MEDIA_FALLBACK_PROMPT
 from mindroom.providers.errors import classify_provider_error
 from mindroom.providers.openai.adapter_common import stream_int
 from mindroom.providers.openai.chat_wire import function_definition, sdk_call_kwargs
@@ -66,6 +67,7 @@ from mindroom.providers.openai.video_protocol import (
     is_client_video_item,
     video_sources,
 )
+from mindroom.providers.pipeline.media import with_media_omission
 from mindroom.providers.tool_policy import disable_tool_selection
 from mindroom.providers.wire_options import merge_headers
 
@@ -73,8 +75,9 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
     from mindroom.llm.errors import ProviderError
+    from mindroom.llm.media import Video
     from mindroom.llm.messages import Message
-    from mindroom.llm.provider import ModelRequest, NativeCompactionReplay, StreamEvent, ToolSpec
+    from mindroom.llm.provider import MediaKind, ModelRequest, NativeCompactionReplay, StreamEvent, ToolSpec
     from mindroom.providers.openai.settings import ResponsesSettings
 
 __all__ = [
@@ -117,6 +120,7 @@ class ResponsesWire:
     # Route scope for persisted sticky-replay reset boundaries (OpenRouter Responses only).
     reset_scope: str | None = None
     client_video: bool = False
+    media_fallback_prompt: str = INLINE_MEDIA_FALLBACK_PROMPT
 
 
 def request_store(wire: ResponsesWire, request: ModelRequest) -> bool | None:
@@ -279,9 +283,10 @@ def request_replay(
     encrypted_owner: str | None = None,
 ) -> ResponsesReplay:
     """Return how ``request`` continues its history on ``wire`` (``_responses_replay``)."""
+    store = request_store(wire, request)
     replay = _responses_replay(
         request.messages,
-        store=request_store(wire, request),
+        store=store,
         portable_replay=request.portable_replay,
         native_compaction=request.native_compaction,
         reset_scope=wire.reset_scope,
@@ -311,7 +316,7 @@ def request_replay(
     if frames:
         index = next(reversed(frames))
         response_id = frames[index].response_id
-        if response_id and request_store(wire, request) is not False and not request.portable_replay:
+        if response_id and store is not False and not request.portable_replay:
             sent_from, previous_id = index + 1, response_id
         else:
             frames = _explicit_video_frames(replay.history, frames)
@@ -374,11 +379,18 @@ def _prompt_item(
     provider: str,
     inline_file_ids: dict[int, str] | None,
     *,
-    video_refs: list[str] | None = None,
+    video_refs: Mapping[int, str] | None = None,
+    fallback_prompt: str = INLINE_MEDIA_FALLBACK_PROMPT,
 ) -> dict[str, Any]:
     """Return a system or user message as a Responses input message with its inline media."""
     item: dict[str, Any] = {"role": "developer" if message.role == "system" else "user"}
     content = message.content
+    if video_refs is not None and message.videos:
+        lost: list[tuple[MediaKind, Video]] = [
+            ("video", video) for slot, video in enumerate(message.videos) if slot not in video_refs
+        ]
+        if lost:
+            content = with_media_omission(content, lost, fallback_prompt)
     # The media pipeline has already omitted the kinds the route does not support.
     media = [
         *(
@@ -388,7 +400,7 @@ def _prompt_item(
         ),
         *(part for clip in message.audio or () if (part := responses_audio_part(clip, provider=provider)) is not None),
         *(
-            [{"type": "input_video_reference", "execution": "client", "video_id": ref} for ref in video_refs]
+            [{"type": "input_video_reference", "execution": "client", "video_id": ref} for ref in video_refs.values()]
             if video_refs is not None
             else [part for video in message.videos or () if (part := responses_video_part(video, provider=provider))]
         ),
@@ -465,7 +477,7 @@ def _frame_results(
     return [results.pop(call_id) for call_id in order if call_id in results]
 
 
-def _input_items(replay: ResponsesReplay, provider: str) -> list[Any]:
+def _input_items(replay: ResponsesReplay, provider: str, fallback_prompt: str) -> list[Any]:
     """Convert the messages a request sends to Responses input items, under the tool-call ids the request sends.
 
     Another provider's calls carry ids outside the Responses rule, so every message converts after the ids are
@@ -475,17 +487,20 @@ def _input_items(replay: ResponsesReplay, provider: str) -> list[Any]:
     call_ids = _call_ids(canonical)
     items: list[Any] = []
     moved: set[int] = set()
+    refs: defaultdict[int, dict[int, str]] = defaultdict(dict)
+    for ref, source in replay.videos.items():
+        refs[source.message_index][source.slot] = ref
     if previous := replay.video_frames.get(replay.sent_from - 1):
         items.extend(_frame_results(previous, canonical, replay.sent_from, call_ids, moved))
     for index, message in enumerate(canonical[replay.sent_from :], start=replay.sent_from):
         if message.role in {"user", "system"}:
-            refs = [ref for ref, source in replay.videos.items() if source.message_index == index]
             items.append(
                 _prompt_item(
                     message,
                     provider,
                     replay.inline_file_ids,
-                    video_refs=refs if replay.client_video else None,
+                    video_refs=refs[index] if replay.client_video else None,
+                    fallback_prompt=fallback_prompt,
                 ),
             )
         elif message.role == "tool":
@@ -531,12 +546,13 @@ def _responses_input(
     cache_system_prompt: bool,
     explicit_breakpoint: bool,
     provider: str,
+    fallback_prompt: str = INLINE_MEDIA_FALLBACK_PROMPT,
 ) -> list[Any]:
     """Return the ``input`` items for one request.
 
     ``provider`` names the adapter in the error for an attachment file that cannot be read.
     """
-    formatted = _input_items(replay, provider)
+    formatted = _input_items(replay, provider, fallback_prompt)
     if cache_system_prompt and explicit_breakpoint:
         formatted = _with_system_prefix_breakpoint(formatted)
     return formatted
@@ -576,11 +592,17 @@ def _tool_dicts(tools: Sequence[ToolSpec]) -> list[dict[str, Any]]:
     return sorted(functions, key=lambda tool: tool["name"])
 
 
-def _with_encrypted_reasoning(params: dict[str, Any]) -> None:
-    include = list(params.get("include") or [])
+def _with_encrypted_reasoning(params: dict[str, Any], *, effective: bool = False) -> None:
+    # The SDK's extra body wins over its named arguments. For client video, own the effective include.
+    body = params.get("extra_body")
+    if effective and isinstance(body, Mapping) and "include" in body:
+        params["extra_body"] = updated = dict(body)
+    else:
+        updated = params
+    include = list(updated.get("include") or [])
     if _ENCRYPTED_REASONING not in include:
         include.append(_ENCRYPTED_REASONING)
-    params["include"] = include
+    updated["include"] = include
 
 
 def _codex_params(
@@ -703,7 +725,7 @@ def responses_request_kwargs(
     if replay.videos:
         # Never create a durable encrypted checkpoint of an active native exchange.
         params.pop("context_management", None)
-        _with_encrypted_reasoning(params)
+        _with_encrypted_reasoning(params, effective=True)
     params = disable_tool_selection(
         request_params_with_deferred_tool_search(params, request.deferred_tools.names),
         request.tool_choice,
@@ -719,6 +741,7 @@ def responses_request_kwargs(
         cache_system_prompt=settings.cache_system_prompt and request.overrides.prompt_cache,
         explicit_breakpoint=wire.explicit_breakpoint,
         provider=provider,
+        fallback_prompt=wire.media_fallback_prompt,
     )
     if request.compact_on_demand:
         formatted_input.append({"type": "compaction_trigger"})

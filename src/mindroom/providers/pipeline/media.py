@@ -61,7 +61,7 @@ if TYPE_CHECKING:
 
     type _Media = Image | Audio | Video | File
 
-__all__ = ["media_fallback_projection", "media_fallback_stream"]
+__all__ = ["media_fallback_projection", "media_fallback_stream", "with_media_omission"]
 
 logger = get_logger(__name__)
 
@@ -228,6 +228,15 @@ def _with_note(content: str | list[Any] | None, note: str) -> str | list[Any]:
     return f"{content}\n\n{note}" if content else note
 
 
+def with_media_omission(
+    content: str | list[Any] | None,
+    items: Sequence[tuple[MediaKind, _Media]],
+    fallback_prompt: str,
+) -> str | list[Any]:
+    """Append the media fallback's note, naming selectively omitted items when known."""
+    return _with_note(content, _note(items, fallback_prompt))
+
+
 def _without_media(
     messages: Sequence[Message],
     removed: frozenset[MediaKind],
@@ -257,7 +266,7 @@ def _without_media(
                 images=_kept(message.images, "image", removed, ids),
                 files=_kept(message.files, "file", removed, ids),
                 videos=_kept(message.videos, "video", removed, ids),
-                content=_with_note(content, _note(named, fallback_prompt)) if lost else content,
+                content=with_media_omission(content, named, fallback_prompt) if lost else content,
             ),
         )
     return stripped

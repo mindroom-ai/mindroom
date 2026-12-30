@@ -18,6 +18,7 @@ __all__ = [
     "has_in_turn_fallback",
     "media_payload_snapshot",
     "message_media_entries",
+    "pending_provider_continuation",
     "project_history_media_for_replay",
     "prune_in_turn_tool_images",
     "render_message_content",
@@ -205,6 +206,12 @@ def _prune_follow_up_message(message: Message, message_index: int, dropped: set[
     if dropped_viewed:
         content = f"{content}\n\n{_in_turn_viewed_omission_notice(dropped_viewed)}"
     return replace(message, images=kept or None, content=content)
+
+
+def pending_provider_continuation(messages: Sequence[Message]) -> bool:
+    """Protect the sent prefix only until the next assistant turn supersedes its pending results."""
+    latest = next((message for message in reversed(messages) if message.role == "assistant"), None)
+    return latest is not None and latest.provider_continuation_pending
 
 
 def prune_in_turn_tool_images(messages: list[Message]) -> bool:

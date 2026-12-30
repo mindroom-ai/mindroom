@@ -8003,6 +8003,7 @@ depends_on = []
 visibility = [
     "mindroom.config.main",
     "mindroom.prompt_templates",
+    "mindroom.providers.openai",
 ]
 
 [[interfaces]]
@@ -12595,6 +12596,7 @@ depends_on = [
     "mindroom.providers.pipeline",
     "mindroom.runtime_shutdown",
     "mindroom.providers.prompt_cache_policy",
+    "mindroom.prompts",
     "mindroom.constants",
     "mindroom.llm",
     "mindroom.native_compaction",
@@ -12661,6 +12663,7 @@ depends_on = [
     "mindroom.llm",
     "mindroom.tool_system.context_bound_streams",
     "mindroom.tool_system.invocation",
+    "mindroom.tool_system.media_attachments",
     "mindroom.tool_system.tool_function",
     "mindroom.failure_text",
     "mindroom.background_tasks",

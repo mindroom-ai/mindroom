@@ -59,6 +59,7 @@ class VideoSource:
     """A reference minted for a user media slot, not for a locator the provider can supply."""
 
     message_index: int
+    slot: int
     video: Video
     stamp: bytes | tuple[int, ...]
 
@@ -101,10 +102,10 @@ def video_sources(history: Sequence[Message]) -> dict[str, VideoSource]:
             continue
         for slot, video in enumerate(message.videos or ()):
             if (stamp := _source_stamp(video)) is not None:
-                ref = "vid_" + hashlib.sha256(f"{message.id}:{slot}".encode()).hexdigest()[:32]
+                ref = "vid_" + hashlib.sha256(f"{message.id}:{video.id}".encode()).hexdigest()[:32]
                 if ref in sources:
                     ambiguous.add(ref)
-                sources[ref] = VideoSource(index, video, stamp)
+                sources[ref] = VideoSource(index, slot, video, stamp)
     return {ref: source for ref, source in sources.items() if ref not in ambiguous}
 
 

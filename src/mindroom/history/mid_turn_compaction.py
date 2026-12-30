@@ -32,7 +32,7 @@ from mindroom.history.compaction import (
 from mindroom.history.compaction_status import reconcile_orphaned_compaction_results, report_compaction_status
 from mindroom.history.context_gauge import ContextMeterTelemetry, context_gauge, should_size_meter
 from mindroom.history.conversation_text import is_own_thread_message
-from mindroom.history.message_content import has_in_turn_fallback
+from mindroom.history.message_content import has_in_turn_fallback, pending_provider_continuation
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.replay import HistorySummaryBudgetError, holds_fold_basis, scope_visible_runs
 from mindroom.history.request_size import request_sizer
@@ -382,9 +382,8 @@ def mid_turn_compaction_hook(
     )
 
     async def hook(state: LoopState) -> RequestDecision:
-        latest = next((message for message in reversed(state.messages) if message.role == "assistant"), None)
         # Deliver native results before a fold can change their authorized prefix.
-        if latest is None or not latest.provider_continuation_pending:
+        if not pending_provider_continuation(state.messages):
             await _prepare_request(compaction, state)
         return SendRequest()
 

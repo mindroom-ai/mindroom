@@ -167,6 +167,7 @@ def _build_adapter(  # noqa: PLR0911 - one dispatch branch per provider family
             runtime_paths=runtime_paths,
             execution_identity=execution_identity,
             codex_default_instructions=config.get_prompt("CODEX_DEFAULT_INSTRUCTIONS"),
+            media_fallback_prompt=config.get_prompt("INLINE_MEDIA_FALLBACK_PROMPT"),
             codex_requester_id=codex_requester_id,
         )
         return build_openai_provider(model_config, runtime)

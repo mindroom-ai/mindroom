@@ -1521,9 +1521,12 @@ class ApprovalContinuationRunner:
                 record = load_attachment(storage_path, attachment_id)
                 if record is None:
                     continue
+                # A same-room parent video still needs the exact in-cut grant to be replayed.
                 if (
                     record.room_id == target.room_id
-                    and (not require_thread or record.thread_id == target.resolved_thread_id)
+                    and (
+                        record.thread_id == target.resolved_thread_id or (not require_thread and record.kind != "video")
+                    )
                 ) or (record.room_id, record.thread_id, record.attachment_id) in authorized_parent_refs:
                     allowed.append(record.attachment_id)
             return tuple(allowed)

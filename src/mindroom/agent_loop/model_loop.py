@@ -466,6 +466,10 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
     completed = False
     try:
         if resumed is not None:
+            if any(message.videos for message in messages):
+                from mindroom.tool_system.media_attachments import reauthorize_resumed_videos  # noqa: PLC0415
+
+                await asyncio.to_thread(reauthorize_resumed_videos, messages)
             restore_provider_exchange(record.run_id, messages)
             async for event in _answer_resumed(resumed, state, progress, hooks, nested_host):
                 yield event
