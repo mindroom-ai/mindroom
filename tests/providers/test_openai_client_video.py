@@ -5,6 +5,7 @@ import base64
 import io
 import sys
 import wave
+from types import SimpleNamespace
 
 import pytest
 from PIL import Image
@@ -13,7 +14,7 @@ from pydantic import ValidationError
 from mindroom.providers.openai.client_video import VideoRead, read_video
 from tests.support.video import clip_bytes
 
-pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="The decoder requires the Linux process sandbox")
+_linux_decoder = pytest.mark.skipif(sys.platform != "linux", reason="The decoder requires the Linux process sandbox")
 
 
 def _read(**options: object) -> VideoRead:
@@ -26,12 +27,26 @@ def _frame(url: str) -> Image.Image:
 
 
 @pytest.mark.asyncio
+async def test_non_linux_video_decoder_returns_unavailable_without_launching(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only the Linux sandbox may launch the decoder, even for a readable source."""
+    monkeypatch.setattr("mindroom.providers.openai.client_video.sys", SimpleNamespace(platform="darwin"))
+
+    async def launch(*_args: object) -> None:
+        pytest.fail("The non-Linux diagnostic must not start a decoder")
+
+    monkeypatch.setattr("mindroom.providers.openai.client_video._run", launch)
+    assert await read_video(clip_bytes(), None) == "The isolated video decoder is unavailable."
+
+
+@_linux_decoder
+@pytest.mark.asyncio
 async def test_video_metadata_reports_display_rotation_and_audio() -> None:
     """Metadata uses displayed dimensions, not coded dimensions."""
     result = await read_video(clip_bytes(audio=True, rotation=90, start=3), None)
     assert result == {"duration_seconds": 2, "width": 32, "height": 64, "source_fps": 4, "has_audio": True}
 
 
+@_linux_decoder
 @pytest.mark.asyncio
 async def test_video_frames_are_cropped_then_scaled_at_requested_source_times() -> None:
     """The source's nonzero container clock is not exposed as the timestamp, and the end is exclusive."""
@@ -57,6 +72,7 @@ async def test_video_frames_are_cropped_then_scaled_at_requested_source_times() 
     assert green.getpixel((0, 0))[1] > 240
 
 
+@_linux_decoder
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("modalities", "audio"),
@@ -84,6 +100,7 @@ async def test_video_audio_only_combined_and_silent(modalities: list[str], audio
             assert wav.readframes(10) != bytes(20)
 
 
+@_linux_decoder
 @pytest.mark.asyncio
 @pytest.mark.parametrize("bad_source", [b"broken", b"#EXTM3U\n#EXTINF:1\nfile:///private/not-a-video.mp4\n"])
 async def test_video_decoder_rejects_unknown_container_without_host_details(bad_source: bytes) -> None:
@@ -92,6 +109,7 @@ async def test_video_decoder_rejects_unknown_container_without_host_details(bad_
     assert result == "The video could not be decoded safely."
 
 
+@_linux_decoder
 @pytest.mark.asyncio
 async def test_video_decoder_never_returns_partial_over_budget_output() -> None:
     """The decoder stops before carrying even one image over the caller's remaining budget."""
@@ -104,6 +122,7 @@ async def test_video_decoder_never_returns_partial_over_budget_output() -> None:
     assert "shorter" in result
 
 
+@_linux_decoder
 @pytest.mark.asyncio
 async def test_cancelled_read_stops_the_process(monkeypatch: pytest.MonkeyPatch) -> None:
     """Cancellation kills and reaps the child instead of leaving a native decode running."""

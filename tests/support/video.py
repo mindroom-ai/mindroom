@@ -7,10 +7,10 @@ import av
 from PIL import Image
 
 
-def clip_bytes(*, audio: bool = False, rotation: int = 0, start: int = 0) -> bytes:
+def clip_bytes(*, audio: bool = False, rotation: int = 0, start: int = 0, container_format: str = "mp4") -> bytes:
     """Make a two-second clip with a red left half and a blue then green right half."""
     output = io.BytesIO()
-    with av.open(output, "w", format="mp4") as container:
+    with av.open(output, "w", format=container_format) as container:
         video = container.add_stream("mpeg4", rate=4)
         video.width, video.height = 64, 32
         video.set_display_rotation(rotation)

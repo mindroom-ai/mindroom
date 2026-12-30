@@ -7,13 +7,16 @@ import base64
 import hashlib
 import json
 import re
+import sys
 from dataclasses import replace
+from io import BytesIO
 from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 import pytest
 from openai.types.responses import Response, ResponseUsage
 from openai.types.responses.response_input_item_param import ResponseInputItemParam
+from PIL import Image as PILImage
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 from mindroom.agent_loop.model_loop import LoopHooks, ModelCallBudget
@@ -76,6 +79,7 @@ if TYPE_CHECKING:
 
     from mindroom.llm.provider import NativeCompactionReplay
     from mindroom.llm.usage import MessageMetrics
+    from mindroom.providers.openai import client_video
     from mindroom.providers.openai.responses_wire import ResponsesTurnParts
 
 _CHECKPOINT = {"type": "compaction", "id": "cmp_latest", "encrypted_content": "opaque-checkpoint"}
@@ -912,6 +916,25 @@ async def _reply(adapter: ResponsesAdapter, messages: list[Message]) -> Message:
     return next(event.message for event in events if isinstance(event, TurnCompleted))
 
 
+@pytest.fixture
+def portable_video_decode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run the wire and approval assertions on any host; retain the sandboxed decode on Linux."""
+    if sys.platform == "linux":
+        return
+    with BytesIO() as buffer:
+        PILImage.new("RGB", (16, 16), "red").save(buffer, format="JPEG")
+        jpeg = "data:image/jpeg;base64," + base64.b64encode(buffer.getvalue()).decode()
+
+    async def decode(_source: bytes, read: client_video.VideoRead | None, *, limit: int) -> client_video.VideoResult:
+        assert limit > len(jpeg)
+        if read is None:
+            return {"duration_seconds": 2.0, "width": 64, "height": 32, "source_fps": 4.0, "has_audio": False}
+        return {"frames": [{"timestamp_seconds": read.start_seconds, "image_url": jpeg}]}
+
+    monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", decode)
+
+
+@pytest.mark.usefixtures("portable_video_decode")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("store", [False, True])
 @pytest.mark.parametrize("encrypted", [False, True])
@@ -921,7 +944,7 @@ async def test_native_video_continues_through_an_ordinary_tool_and_keeps_usage(
     store: bool,
     encrypted: bool,
 ) -> None:
-    """The real decoder and ordinary tool share one accounted loop in both replay modes."""
+    """Native metadata and an ordinary tool share one accounted loop in both replay modes."""
     sent: list[dict[str, Any]] = []
     called = []
     metadata = {"type": "video_metadata_call", "id": "vmc_1", "call_id": "call_meta", "execution": "client"}
@@ -2029,6 +2052,7 @@ def _stored(tmp_path: Path, run: RunRecord) -> RunRecord:
     "variant",
     ["native-search", "portable", "portable-reasoning", "edited-arguments", "edited-namespace"],
 )
+@pytest.mark.usefixtures("portable_video_decode")
 async def test_native_view_file_read_survives_a_mixed_approval_round_trip(  # noqa: C901, PLR0915
     tmp_path: Path,
     *,

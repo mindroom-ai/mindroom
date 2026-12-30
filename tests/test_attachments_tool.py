@@ -28,12 +28,14 @@ from mindroom.config.main import Config
 from mindroom.constants import SKIP_MENTIONS_KEY, resolve_runtime_paths
 from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
+from mindroom.llm.media import named_mime_type
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, complete
 from mindroom.matrix.client_delivery import MatrixDeliveryFailure, MatrixDeliveryFailureKind
 from mindroom.matrix.message_builder import markdown_to_html
 from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
+from mindroom.media_delivery import view_agent_media
 from mindroom.message_target import MessageTarget
 from mindroom.session_ids import create_session_id
 from mindroom.tool_system.agent_tools import resolve_agent_tools
@@ -60,6 +62,7 @@ from tests.providers.golden_support import Wire, pipeline_provider, streamed_rep
 from tests.providers.openai_family_support import openai_family_adapter
 from tests.runtime_fixture_helpers import bind_runtime_paths, make_relation_lookup
 from tests.support.delivery import delivered_matrix_event, make_latest_thread_event_id_mock, patch_send_file_outcome
+from tests.support.video import clip_bytes
 from tests.test_media_delivery import image_bytes
 
 if TYPE_CHECKING:
@@ -382,6 +385,43 @@ async def test_get_attachment_view_returns_other_media(
         assert result.audios[0].format == "mp3"
     if result.files:
         assert result.files[0].filename == filename
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("filename", "container", "mime"),
+    [("clip.MKV", "matroska", "video/x-matroska"), ("clip.m4v", "ipod", "video/x-m4v")],
+)
+async def test_view_and_register_video_without_host_mime_data(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    filename: str,
+    container: str,
+    mime: str,
+) -> None:
+    """The original container works by path and attachment ID even on a host that knows neither suffix."""
+    monkeypatch.setattr("mindroom.llm.media.mimetypes.guess_type", lambda _: (None, None))
+    original = clip_bytes(container_format=container)
+    (tmp_path / filename).write_bytes(original)
+    assert named_mime_type(filename) == mime
+    by_path = view_agent_media(filename, workspace=tmp_path, file_access="workspace")
+    tool = AttachmentTools(tool_output_workspace_root=tmp_path)
+    with tool_runtime_context(_tool_context(tmp_path)):
+        registered = json.loads(await tool.attachment("register", path=filename))
+        by_id = await toolkit_offers(tool, "attachment").entrypoint(
+            action="get",
+            attachment_id=registered["attachment_id"],
+            view=True,
+        )
+    assert isinstance(by_id, ToolValue)
+    for viewed in (by_path, by_id):
+        [video] = viewed.videos
+        assert (video.mime_type, video.content) == (mime, original)
+
+    (tmp_path / filename).write_bytes(image_bytes())
+    disguised = view_agent_media(filename, workspace=tmp_path, file_access="workspace")
+    assert disguised.images
+    assert not disguised.videos
 
 
 @pytest.mark.asyncio

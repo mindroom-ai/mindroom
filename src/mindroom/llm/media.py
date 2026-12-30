@@ -471,6 +471,8 @@ MEDIA_MIME_FAMILIES: dict[type, str] = {Image: "image/", Audio: "audio/", Video:
 # Responses API reads a shell script typed ``text/x-sh``, not Python's ``application/x-sh``.
 _SUFFIX_MIME_TYPES = {
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".m4v": "video/x-m4v",
+    ".mkv": "video/x-matroska",
     ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
     ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     ".sh": "text/x-sh",
