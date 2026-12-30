@@ -22,6 +22,9 @@ Users can change that per thread or per room, and the most specific choice wins:
 Thread and room overrides name models from the `models:` section and survive restarts.
 A Matrix client's model picker changes the thread override like `!model`.
 The picker and `!model` only offer and accept models that every joined agent or team you may address can use under the [AI policy for chat](https://docs.mindroom.chat/ai-policy/).
+Selection checks joined agents individually and configured teams as teams.
+An ad hoc team formed for a reply, even from mentions in the opening message, can refuse a model that each member may use separately.
+Choose a model with a tag all participating members allow.
 The picker works in encrypted and unencrypted rooms when at least one agent you may address is joined; teams alone do not qualify.
 It shows each model's key, display name, provider, model ID, icon, and [reasoning levels](#reasoning-levels), never API keys, hosts, local paths, or `extra_kwargs`.
 Catalogs with more than 256 models or over 64 KiB are not offered to the picker; `!model` still works.

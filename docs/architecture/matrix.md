@@ -133,14 +133,16 @@ The resolved thread root must be among that turn's source events and no more tha
 A root timestamp more than five minutes in the future is ignored.
 An opening pick uses the same sender rule as `!model`, including reply-authorized bridge accounts.
 At opening, the pick must be allowed for chat by every joined responder the sender may address.
-It applies to each responder the sender may address that is allowed to use the model and does not already have an explicit choice, even if that responder is not joined.
+This check does not predict ad hoc teams: a team formed for the opening reply still checks the model against the tags all its members allow.
+The pick applies to each responder the sender may address that is allowed to use the model and does not already have an explicit choice, even if that responder is not joined.
 For those responders, the pick takes precedence over fork inheritance.
 The opening pick is stored before `message:received` hooks, so a hook can suppress the reply without discarding the pick.
 A handled `!model` set or reset consumes the opening pick for the entire thread, even if the reset found no override to remove.
 While the thread's bounded record is retained, later handling does not reapply the pick, even after a reset or expanded access.
 Known limit: more than 1,000 thread model records within the seven-day window can evict a consumed marker and let a still-eligible pick apply again on replay.
 A `!model reset` handled before a fork's first turn does not stop that turn from inheriting the parent's models.
-The pick applies when the opening turn is prepared, not when the opening event arrives: a reply in the new thread that an agent handles before that (for example while a voice opener is still being transcribed, or while all root-preparation slots are busy) uses the inherited model; the opener and later replies use the pick once it is applied.
+The pick applies when the opening turn is prepared, not when the opening event arrives: a reply in the new thread that an agent handles before that (for example while a voice opener is still being transcribed, or while all root-preparation slots are busy) uses the inherited model.
+The opening reply and later replies can use the stored pick when their responder policy permits it.
 If the runtime cannot save an opening pick, it logs a warning and the reply uses the inherited model without a separate acknowledgement.
 Invalid, unauthorized, or policy-disallowed picks are ignored without an acknowledgement, and the reply uses the inherited model.
 The key has the same visibility as the message it travels in.
