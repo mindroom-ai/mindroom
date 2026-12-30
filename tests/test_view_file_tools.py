@@ -287,12 +287,10 @@ async def test_view_video_retains_original_and_reopens_without_registering_again
     # Resume from persisted input under a fresh context; possession of a handle is not a grant.
     [original] = result.videos
     tampered = replace(original, content=b"not the retained original")
-    ungranted = [follow_up]
-    granted = [replace(follow_up, videos=[original, tampered])]
     with tool_runtime_context(_tool_context(tmp_path)):
-        media_attachments.reauthorize_resumed_videos(ungranted)
+        ungranted = await media_attachments.reauthorize_resumed_videos([follow_up])
     with tool_runtime_context(_tool_context(tmp_path, attachment_ids=(handle,))):
-        media_attachments.reauthorize_resumed_videos(granted)
+        granted = await media_attachments.reauthorize_resumed_videos([replace(follow_up, videos=[original, tampered])])
     assert ungranted[0].videos is None
     assert granted[0].videos == [original]
 

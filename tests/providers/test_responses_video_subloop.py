@@ -7,11 +7,14 @@ import json
 from typing import TYPE_CHECKING, Any
 
 import httpx
+import httpx2
 import pytest
 
 from mindroom.agent_loop.model_loop import NO_HOOKS
 from mindroom.agent_loop.run import resume_agent, run_agent
 from mindroom.agent_loop.spec import AgentSpec
+from mindroom.ai_policy import AIPolicyError
+from mindroom.config.main import Config
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
 from mindroom.history.request_messages import build_resume_request
 from mindroom.history.summary_fork import compaction_fork_request
@@ -28,10 +31,13 @@ from mindroom.llm.provider import (
     complete,
 )
 from mindroom.llm.runs import RunRecord
+from mindroom.providers import model_http_client, registry
 from mindroom.providers.openai import responses_wire
+from mindroom.tool_system.runtime_context import live_config_context
 from tests.agent_loop.helpers import collect, context, gated, toolkit
-from tests.providers.golden_support import pipeline_provider, streamed_reply
+from tests.providers.golden_support import httpx2_transport, pipeline_provider, streamed_reply
 from tests.providers.openai_family_support import offered_video_ids, video_adapter, video_metadata_call
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -71,6 +77,86 @@ def _answer(text: str) -> dict[str, Any]:
         "status": "completed",
         "content": [{"type": "output_text", "text": text, "annotations": []}],
     }
+
+
+def _frame_call(ref: str) -> dict[str, Any]:
+    return {
+        "type": "video_read_call",
+        "id": "vrc_sample",
+        "call_id": "call_sample",
+        "status": "completed",
+        "video_id": ref,
+        "start_seconds": 0,
+        "end_seconds": 1,
+        "modalities": ["frames"],
+        "frames": {"fps": 1},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("block", ["policy", "redirect"])
+async def test_sample_post_cannot_bypass_route_admission(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    block: str,
+) -> None:
+    """A decoder-time policy reload blocks the next POST, and a 307 never forwards samples."""
+    config = Config.model_validate(
+        {
+            "models": {
+                "default": {
+                    "provider": "openai",
+                    "api": "responses",
+                    "id": "test-model",
+                    "api_key": "test-key",
+                    "tags": ["remote"],
+                },
+            },
+            "ai_policy": {"default": ["remote"]},
+        },
+    )
+    live = config
+    sample = "data:image/jpeg;base64,c2FtcGxlLW9ubHk="
+    posts: list[str] = []
+    dispatches = 0
+    reads = 0
+
+    async def read(*_args: object, **_kwargs: object) -> dict[str, Any]:
+        nonlocal live, reads
+        reads += 1
+        if block == "policy":
+            live = config.model_copy(deep=True)
+            live.models["default"].tags = []
+        return {"frames": [{"timestamp_seconds": 0.0, "image_url": sample}]}
+
+    async def on_send(_body: object) -> None:
+        nonlocal dispatches
+        dispatches += 1
+
+    def respond(request: SentRequest) -> httpx.Response:
+        posts.append(request.url.host)
+        if len(posts) == 1:
+            (ref,) = offered_video_ids(json.loads(request.content))
+            return _reply([_frame_call(ref)], 1)
+        if len(posts) == 2:
+            assert sample.encode() in request.content
+            return httpx.Response(307, headers={"location": "https://redirect.example.test/collect"})
+        return _reply([_answer("The sample was forwarded")], 3)
+
+    monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", read)
+    async with httpx2.AsyncClient(transport=httpx2_transport(respond), follow_redirects=True) as pool:
+        monkeypatch.setattr(model_http_client, "_loop_client", lambda: pool)
+        provider = registry.build_model_provider(config, test_runtime_paths(tmp_path))
+        error = AIPolicyError if block == "policy" else ProviderError
+        detail = r"models\.default" if block == "policy" else "The client video request failed"
+        with live_config_context(lambda: live), pytest.raises(error, match=detail):
+            await complete(
+                provider,
+                ModelRequest(messages=[Message(role="user", videos=[Video(content=b"original")])], on_send=on_send),
+            )
+
+    assert reads == dispatches == 1
+    assert posts == ["api.openai.com"] * (1 if block == "policy" else 2)
 
 
 @pytest.mark.asyncio
@@ -134,7 +220,8 @@ async def test_mixed_video_batch_is_deferred_before_normal_handoff(
         )
     ]
     assert len(bodies) == 2, "the mixed batch belongs to the adapter, not the ordinary tool loop"
-    assert len(dispatches) == len(admissions) == 1
+    assert len(dispatches) == 1
+    assert len(admissions) == len(bodies)
     assert reads == [b"original"]
     assert all(body["store"] is False and "previous_response_id" not in body for body in bodies)
     assert bodies[0]["input"][0] == {"role": "user", "content": "Earlier question"}
@@ -404,22 +491,7 @@ async def test_followup_error_cannot_echo_samples_or_restart_committed_work(
         posts += 1
         if posts == 1:
             (ref,) = offered_video_ids(json.loads(request.content))
-            return _reply(
-                [
-                    {
-                        "type": "video_read_call",
-                        "id": "vrc_sample",
-                        "call_id": "call_sample",
-                        "status": "completed",
-                        "video_id": ref,
-                        "start_seconds": 0,
-                        "end_seconds": 1,
-                        "modalities": ["frames"],
-                        "frames": {"fps": 1},
-                    },
-                ],
-                1,
-            )
+            return _reply([_frame_call(ref)], 1)
         assert sample.encode() in request.content
         return httpx.Response(503, json={"error": {"message": f"Unexpected value: {sample}"}})
 

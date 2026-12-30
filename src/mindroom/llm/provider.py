@@ -294,6 +294,7 @@ class ModelRequest:
     # The retry stage's internal budget, typed ``object`` to keep ``providers.pipeline`` out of this module.
     retry_budget: object | None = None
     live_vision: LiveVision | None = field(default=None, compare=False, repr=False)
+    # Recheck live dispatch admission without recording a new logical send.
     check_dispatch: Callable[[], None] | None = field(default=None, compare=False, repr=False)
     on_send: Callable[[Mapping[str, Any]], Awaitable[None]] = field(default=_unobserved, compare=False, repr=False)
     provider_call_sink: ProviderCallSink | None = field(default=None, compare=False, repr=False)

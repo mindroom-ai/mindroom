@@ -7391,6 +7391,7 @@ depends_on = [
     "mindroom.teams.spec",
     "mindroom.tool_system.context_bound_streams",
     "mindroom.tool_system.events",
+    "mindroom.tool_system.media_attachments",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.worker_routing",
     "mindroom.config.resolution",

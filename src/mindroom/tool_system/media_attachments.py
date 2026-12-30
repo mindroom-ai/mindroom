@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import replace
 from hashlib import sha256
@@ -114,23 +115,30 @@ def reusable_inline_video_attachment(
         return None
 
 
-def reauthorize_resumed_videos(messages: list[Message]) -> None:
+async def reauthorize_resumed_videos(messages: list[Message]) -> list[Message]:
     """Drop saved Matrix video inputs that no longer have an attachment grant before provider replay."""
     context = get_tool_runtime_context()
-    if context is None or context.execution_identity.channel != "matrix":
-        return
+    if context is None or context.execution_identity.channel != "matrix" or not any(m.videos for m in messages):
+        return messages
 
-    def allowed(video: Video) -> bool:
-        record = _scoped_video_record(context, video.id)
-        return (
-            record is not None
-            and record.local_path.is_file()
-            and (
-                video.filepath == str(record.local_path)
-                or (video.content is not None and record.content_sha256 == sha256(video.content).hexdigest())
+    def authorized_messages() -> list[Message]:
+        def allowed(video: Video) -> bool:
+            record = _scoped_video_record(context, video.id)
+            return (
+                record is not None
+                and record.local_path.is_file()
+                and (
+                    video.filepath == str(record.local_path)
+                    or (video.content is not None and record.content_sha256 == sha256(video.content).hexdigest())
+                )
             )
-        )
 
-    for index, message in enumerate(messages):
-        if message.videos and len(kept := [video for video in message.videos if allowed(video)]) != len(message.videos):
-            messages[index] = replace(message, videos=kept or None)
+        return [
+            replace(message, videos=kept or None)
+            if message.videos
+            and len(kept := [video for video in message.videos if allowed(video)]) != len(message.videos)
+            else message
+            for message in messages
+        ]
+
+    return await asyncio.to_thread(authorized_messages)

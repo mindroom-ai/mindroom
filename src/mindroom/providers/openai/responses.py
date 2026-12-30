@@ -9,7 +9,9 @@ from dataclasses import dataclass, replace
 from functools import partial
 from json import JSONDecodeError, dumps
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, cast, override
+
+import httpx2
 
 from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.llm.errors import (
@@ -165,6 +167,22 @@ def _contains_video_sample(exposed: str, replay: list[Any]) -> bool:
 
 class _RetryCodexLoginError(Exception):
     """Codex refused the access token before streaming, but there is a replacement to try."""
+
+
+class _VideoHttpClient(httpx2.AsyncClient):
+    """Admit each private video POST at send time and never follow redirects."""
+
+    def __init__(self, inner: httpx2.AsyncClient, check_dispatch: Callable[[], None] | None) -> None:
+        super().__init__(transport=httpx2.AsyncBaseTransport(), trust_env=False)
+        self._inner = inner
+        self._check_dispatch = check_dispatch
+
+    @override
+    async def send(self, request: httpx2.Request, **kwargs: Any) -> httpx2.Response:
+        if self._check_dispatch is not None:
+            self._check_dispatch()
+        kwargs["follow_redirects"] = False
+        return await self._inner.send(request, **kwargs)
 
 
 async def _handle_codex_rejection(
@@ -740,8 +758,6 @@ class ResponsesAdapter:
         provider = self.identity.provider
         post = 0
         while True:  # Each native batch spends a read or uses the single exhaustion grace batch.
-            if post and request.check_dispatch is not None:
-                request.check_dispatch()
             post += 1
             body = {**kwargs, "input": replay}
             accumulator = ResponsesStream(
@@ -920,11 +936,14 @@ class ResponsesAdapter:
                 )
             allowance_scope, generation = await self._before_send(request, client, auth, force_fresh=not refresh_login)
             await request.on_send(sdk_request_body(kwargs, SDK_OPTION_KEYS))
+            http_client = _VideoHttpClient(client._client, request.check_dispatch) if private_video else client._client
             if current is not None and self.capabilities.live_screen:
-                live_client = LiveImageClient(client._client, current, self.identity.provider)
+                live_client = LiveImageClient(http_client, current, self.identity.provider)
+                http_client = live_client
+            if http_client is not client._client:
                 # with_options rereads OPENAI_CUSTOM_HEADERS, including a foreign Codex account ID.
                 admitted_headers = client._custom_headers
-                client = client.with_options(http_client=live_client, max_retries=0)
+                client = client.with_options(http_client=http_client, max_retries=0)
                 client._custom_headers = admitted_headers
             if replay.videos:
                 events = self._stream_video(client, kwargs, request, replay.videos, timer)
