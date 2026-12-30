@@ -32218,7 +32218,8 @@ Its tool records still show timing and outcome but omit arguments, results, and 
 Tool successes are still recorded only when global request logging is enabled, and a team request omits payloads if any participating agent opts out.
 This setting does not change conversation history or remove existing records, and it does not control ordinary provider retry and fallback warnings or third-party diagnostics.
 The `executing_team_response`, `team_response_completed`, and `team_mode_decided` events normally show only text shapes: character, line, and triple-backtick counts and whether the text is ASCII.
-With `debug.log_llm_requests: true`, those events can show the credential-redacted team prompt, successful reply, or ad hoc mode reasoning instead, only when the current configuration identifies the full team and no member opts out.
+With `debug.log_llm_requests: true`, those events can show the credential-redacted team prompt, successful terminal reply, or ad hoc mode reasoning instead, only when the current configuration identifies the full team and no member opts out.
+The reply event describes the model turn, not whether its reply was delivered.
 A reply does not qualify for text logging if the leader or any member run fails or stops early.
 Ordinary search-input and interactive parser diagnostics remain shape-only regardless of this setting.
 Credential redaction does not make the text safe to share, and these ordinary log events do not use the provider request log's retention settings.

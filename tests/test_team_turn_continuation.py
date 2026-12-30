@@ -25,7 +25,7 @@ from mindroom.final_delivery import Failed, FailureCause
 from mindroom.hooks.types import EnrichmentItem
 from mindroom.llm.errors import InvalidRequest
 from mindroom.llm.provider import TextDelta
-from mindroom.llm.request_context import current_llm_request_log_context
+from mindroom.llm.request_context import bind_logging_config, current_llm_request_log_context
 from mindroom.llm.runs import RunRecord, TeamRunRecord
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.response_turn import CompletedApprovalRun, PausedAnswer, ResponsePausedForApproval
@@ -258,7 +258,7 @@ async def test_an_after_call_switch_rebuilds_the_leader_and_members_on_the_new_m
     team = _team(
         tmp_path,
         monkeypatch,
-        default=[delegate("call-team", "general", "Switch"), answer("Switching.")],
+        default=[delegate("call-team", "general", "Switch"), answer("Discarded violet switch draft.")],
         general=[calls(tool_call("model", "call-model")), calls(_switch("after-toolcall"))],
         large=[
             delegate("call-again", "general", "Finish"),
@@ -268,9 +268,14 @@ async def test_an_after_call_switch_rebuilds_the_leader_and_members_on_the_new_m
         ],
     )
 
-    text = await team.respond(message=PROMPT)
+    team.config.debug.log_llm_requests = True
+    with bind_logging_config(lambda: team.config), capture_logs() as logs:
+        text = await team.respond(message=PROMPT)
 
     assert text.endswith("Finished with the new model.")
+    [completed] = [log for log in logs if log["event"] == "team_response_completed"]
+    assert completed["response_text"].endswith("Finished with the new model.")
+    assert "Discarded violet switch draft." not in completed["response_text"]
     # A member's tools run under the member's own model: its configured one first, the switched one after the rebuild.
     assert probe.active_models == ["general-model", "large"]
     assert len(team.models["large"].requests) == 4
@@ -543,18 +548,21 @@ async def test_a_stop_during_the_continuation_records_only_its_text_and_the_firs
     team = _team(
         tmp_path,
         monkeypatch,
-        default=[delegate("call-team", "general", "Switch"), answer("Switching.")],
+        default=[delegate("call-team", "general", "Switch"), answer("Discarded violet switch draft.")],
         general=[calls(_switch("after-toolcall"))],
         large=[[TextDelta("Half"), Await(wait_to_be_stopped)]],
     )
-    task = asyncio.create_task(team.stream(message=PROMPT))
-    await asyncio.wait_for(streaming.wait(), timeout=5)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
+    team.config.debug.log_llm_requests = True
+    with bind_logging_config(lambda: team.config), capture_logs() as logs:
+        task = asyncio.create_task(team.stream(message=PROMPT))
+        await asyncio.wait_for(streaming.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert not any(log["event"] == "team_response_completed" for log in logs)
 
     snapshot = team.recorder.interrupted_snapshot()
-    assert "Switching." not in snapshot.partial_text
+    assert "Discarded violet switch draft." not in snapshot.partial_text
     assert snapshot.partial_text.endswith("Half")
     assert [tool.tool_name for tool in snapshot.completed_tools] == ["thread_model", "delegate_task_to_member"]
 

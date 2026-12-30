@@ -93,6 +93,7 @@ from mindroom.tool_system.context_bound_streams import closing_async_stream, con
 from mindroom.tool_system.events import FailedReply, StructuredStreamChunk
 from mindroom.tool_system.runtime_context import detached_tool_scope, live_config_context
 from mindroom.tool_system.worker_routing import execution_channel
+from mindroom.turn_continuation import stopped_calls
 from mindroom.turn_model import ModelScope, TurnModel, resolve_team_turn_models, resolve_turn_model
 from mindroom.usage.turn import project_turn_usage, turn_members, with_prior_usage
 
@@ -881,16 +882,6 @@ class _TeamTurn:
             replayable_text = silent_answer
         elif self.ctx.owner_run is not None:
             replayable_text = attempt.presentation.without_no_report_labels(replayable_text)
-        # Completed runs can still render a loop-stop diagnostic in the reply document.
-        has_failure = any(
-            run.status is not RunStatus.completed or run.error is not None or run.loop_stop_reason is not None
-            for run in (record, *record.ended_member_runs)
-        )
-        logger.info(
-            "team_response_completed",
-            agents=attempt.members.display_names,
-            **self._text_fields("response", rendered, shape_only=has_failure or is_empty or budget_stopped),
-        )
         return CompletedAttempt(
             response_text=terminal if terminal and terminal != shown else ("" if shown is not None else rendered),
             replayable_text=replayable_text,
@@ -907,6 +898,30 @@ class _TeamTurn:
                 record.status,
             ),
             login_fallback=attempt.login_fallback.notice,
+        )
+
+    def log_completed(self, resolution: CompletedAttempt, sinks: TurnSinks) -> None:
+        """Log the terminal model turn, not a spent attempt or a delivery receipt."""
+        record = resolution.record
+        text = resolution.replayable_text
+        shape_only = (
+            not isinstance(record, TeamRunRecord)
+            or resolution.is_empty
+            or not text.strip()
+            or (sinks.model_call_budget is not None and sinks.model_call_budget.stops_response)
+            or (sinks.stopped_by_user is not None and sinks.stopped_by_user())
+            or reply_ended_for_follow_up()
+            or bool(stopped_calls(resolution.tool_executions))
+            # Completed runs can still render a loop-stop diagnostic, including from a member.
+            or any(
+                run.status is not RunStatus.completed or run.error is not None or run.loop_stop_reason is not None
+                for run in (record, *record.ended_member_runs)
+            )
+        )
+        logger.info(
+            "team_response_completed",
+            agents=self.members.display_names,
+            **self._text_fields("response", text, shape_only=shape_only),
         )
 
     def _text_fields(
@@ -1093,9 +1108,11 @@ async def _team_response_stream(
         return turn.failure_reply(error, active_model=active)[0]
 
     def terminal_chunk(text: str) -> TeamStreamChunk:
-        if spec.allow_standalone_no_report or turn.ctx.allow_no_report_response:
-            return StructuredStreamChunk(text, terminal_only=True)
-        return text
+        return (
+            StructuredStreamChunk(text, terminal_only=True)
+            if spec.allow_standalone_no_report or turn.ctx.allow_no_report_response
+            else text
+        )
 
     adapter = TurnAdapter[TeamStreamChunk](
         load_scope=turn.load_scope,
@@ -1104,17 +1121,29 @@ async def _team_response_stream(
         user_message=ctx.prompt,
         unexpected_error_text=unexpected_error_text,
     )
+    completed: CompletedAttempt | None = None
+
+    def capture_completed(resolution: CompletedAttempt) -> None:
+        nonlocal completed
+        if sinks.on_completed is not None:
+            sinks.on_completed(resolution)
+        completed = resolution
+
     response_stream = stream_response_turn(
         turn.ctx,
         adapter,
-        sinks,
+        replace(sinks, on_completed=capture_completed),
         runtime_paths=turn.runtime_paths,
     )
     # Close the driver generator deterministically when this wrapper unwinds so
     # its cleanup does not wait for event-loop async-generator finalization.
     async with aclosing(response_stream) as closing_stream:
         async for chunk in closing_stream:
+            if isinstance(chunk, FailedReply):
+                completed = None
             yield chunk
+    if completed is not None:
+        turn.log_completed(completed, sinks)
 
 
 __all__ = [

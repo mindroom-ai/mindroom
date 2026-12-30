@@ -196,8 +196,6 @@ def _scrub_httpcore_trace(record: logging.LogRecord) -> bool:
 def _keep_anthropic_diagnostic(record: logging.LogRecord) -> bool:
     """Omit the DEBUG dump of FinalRequestOptions, not scalar transport or retry arguments."""
     options = record.args
-    if isinstance(options, tuple) and len(options) == 1:
-        options = options[0]  # LogRecord normally unwraps a sole nonempty mapping.
     return not (
         record.levelno == logging.DEBUG and isinstance(options, Mapping) and "method" in options and "url" in options
     )

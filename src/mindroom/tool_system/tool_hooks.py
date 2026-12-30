@@ -782,7 +782,7 @@ def _record_failure(
         "tool_call_failed",
         tool_name=tool_name,
         agent_name=resolved_context.agent_name,
-        error_type=type(error).__name__ if summary else failure_record.error_type,
+        error_type=type(error).__name__,
         error_message=summary or exception_log_label(error) or type(error).__name__,
         duration_ms=failure_record.duration_ms,
         correlation_id=resolved_context.correlation_id,
