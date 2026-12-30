@@ -11,18 +11,10 @@ See [Steer, Queue and Auto](../configuration/threads.md#steer-queue-and-auto) fo
 
 ## 2026-12-28 update
 
-Bas wants one mode rule for every message, including files, images and voice.
-Auto can judge ordinary typed text or a voice transcript, not a caption on media.
+See [Steer, Queue and Auto](../configuration/threads.md#steer-queue-and-auto) for the mode rules for text, media and voice, and [Files sent with text](../attachments.md#files-sent-with-text) for the submission hold and expiry rules.
 The 2026-12-24 backend had sent an unaddressed upload and untranscribed audio down the Auto path, because a later caption might address another agent; MindRoom Chat showed the Steer the person chose but the reply got a wrap-up notice instead.
-The composer's `io.mindroom.submission` marker keeps open parts silent until the send closes.
-A completed send uses the latest explicitly addressed part to choose the addressee and the last part to choose the live mode.
-See [Files sent with text](../attachments.md#files-sent-with-text) for the hold and expiry rules.
-An unmarked upload can interrupt at once rather than holding a Steer for a caption that may never come; an adjacent unmarked caption for someone else can take the upload with it if the turn still waits.
 A completed send can share a turn with compatible neighboring messages, so the newer text cannot supersede a separate turn for its media.
 Rejected: a timer or a per-send state machine that arms the earlier events later, because the receipt lane can signal a completed send using its final event.
-An open submission whose last event is lost cannot interrupt the running reply.
-For a completed Auto send, the judge reads only the last part if it is ordinary text or a prepared voice transcript.
-Dispatch combines one mode per send, using Queue for an incomplete submission that reaches its wait limit.
 
 ## Goal
 

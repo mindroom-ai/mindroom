@@ -52,6 +52,7 @@ from mindroom.interactive_models import InteractivePrompt, interactive_prompt_co
 from mindroom.llm.provider import Capabilities, ModelSelected, ReasoningDelta, StreamProgress, TextDelta, UsageReported
 from mindroom.llm.runs import RunStatus, run_tool_executions
 from mindroom.matrix.conversation_reads import projected_visible_messages
+from mindroom.matrix.thread_diagnostics import THREAD_HISTORY_DEGRADED_DIAGNOSTIC
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix.visible_body import visible_content_from_content
@@ -125,6 +126,7 @@ if TYPE_CHECKING:
     from mindroom.response_lifecycle import QueuedHumanNoticeReservation
     from mindroom.response_sources import SourceFate
     from mindroom.turn_store import SourcePreparation
+    from mindroom.turns.dispatch import _PreparedTextDispatch
     from mindroom.turns.facts import IngressFacts
     from tests.fakes.scripted_model import ScriptStep
 
@@ -1238,9 +1240,12 @@ async def test_off_room_marked_caption_cannot_supersede_the_neighboring_photo(
     ) is (following != "joined")
 
 
+@pytest.mark.parametrize("degraded", [False, True], ids=["full-history", "journal-fallback"])
 async def test_newer_bare_media_submission_does_not_supersede_an_image_loading_history(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    degraded: bool,
 ) -> None:
     """An unaddressed media close cannot replace an earlier turn whose image is absent from text history."""
     turn = await _turn(
@@ -1262,7 +1267,11 @@ async def test_newer_bare_media_submission_does_not_supersede_an_image_loading_h
     entered, release = asyncio.Event(), asyncio.Event()
 
     async def read_history(*_args: object, **_kwargs: object) -> ThreadHistoryResult:
-        return thread_history_result(visible, is_full_history=True)
+        return thread_history_result(
+            visible,
+            is_full_history=not degraded,
+            diagnostics={THREAD_HISTORY_DEGRADED_DIAGNOSTIC: True} if degraded else None,
+        )
 
     async def read_dispatch_history(*args: object, **kwargs: object) -> ThreadHistoryResult:
         entered.set()
@@ -1318,6 +1327,87 @@ async def test_newer_bare_media_submission_does_not_supersede_an_image_loading_h
         [photos["open"], photos["close"]],
     ]
     await _assert_settled(turn, "$earlier:localhost")
+
+
+async def test_expired_interleaved_upload_survives_another_sends_later_caption(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A caption already owned by a running turn cannot replace the intervening image whose close never arrived."""
+    finish, checked = asyncio.Event(), asyncio.Event()
+
+    async def hold_reply() -> None:
+        await finish.wait()
+
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        seed_source=False,
+        scripts={"default": [[Await(hold_reply), *answer("First photo.")], answer("Second photo.")]},
+    )
+    turn.bot.config.agents["general"].thread_mode = "thread"
+    room = _room()
+    room.members_synced = True
+    turn.bot.client.rooms[_ROOM] = room
+    _serve_photo(turn)
+    thread, first, second, closer = "$thread:localhost", "$first:localhost", "$second:localhost", "$close:localhost"
+    visible = [
+        make_visible_message(event_id=thread, sender=_REQUESTER, body="Thread root", timestamp=1),
+        make_visible_message(sender=_AGENT_ID, body="Earlier reply", timestamp=2, thread_id=thread),
+    ]
+    original_check = TurnDispatcher._blocked_before_plan
+
+    async def read_history(*_args: object, **_kwargs: object) -> ThreadHistoryResult:
+        return thread_history_result(visible, is_full_history=True)
+
+    async def check(dispatcher: TurnDispatcher, prepared: _PreparedTextDispatch) -> bool:
+        blocked = await original_check(dispatcher, prepared)
+        if prepared.handled_turn.source_event_ids == (second,):
+            checked.set()
+        return blocked
+
+    monkeypatch.setattr(ConversationResolver, "fetch_thread_history", read_history)
+    monkeypatch.setattr(ConversationResolver, "_dispatch_thread_snapshot", read_history)
+    monkeypatch.setattr(TurnDispatcher, "_blocked_before_plan", check)
+    monkeypatch.setattr(gate_module, "_SUBMISSION_WAIT_SECONDS", 1.0)
+    photo = {"msgtype": "m.image", "body": "photo.png", "url": "mxc://localhost/photo"}
+    caption = {"msgtype": "m.text", "body": "Describe the first photo", "m.mentions": {"user_ids": [_AGENT_ID]}}
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        try:
+            for timestamp, (source, submission, more, body, kind) in enumerate(
+                [
+                    (first, "first", True, photo, EventKind.MEDIA),
+                    (second, "second", True, photo, EventKind.MEDIA),
+                    (closer, "first", False, caption, EventKind.MESSAGE),
+                ],
+                start=10,
+            ):
+                content = body | {
+                    "m.relates_to": {"rel_type": "m.thread", "event_id": thread},
+                    MID_TURN_MODE_KEY: "queue",
+                    SUBMISSION_CONTENT_KEY: {"id": submission, "more": more},
+                }
+                visible.append(
+                    make_visible_message(
+                        event_id=source,
+                        sender=_REQUESTER,
+                        content=content,
+                        timestamp=timestamp,
+                        thread_id=thread,
+                    ),
+                )
+                await _dispatch_room_message(turn, source, timestamp, content, kind=kind)
+            await checked.wait()
+        finally:
+            finish.set()
+        await drain_coalescing(turn.bot)
+
+    record = await turn.bot._turn_store.get_turn_record(closer)
+    assert record is not None
+    assert record.source_event_ids == (first, closer)
+    assert [_current_images(request) for request in turn.models["default"].requests] == [[image_bytes()]] * 2
+    await _assert_settled(turn, second)
 
 
 @pytest.mark.usefixtures("tools")

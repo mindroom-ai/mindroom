@@ -927,7 +927,6 @@ def _build_harness(
     )
     dispatcher = TurnDispatcher(
         TurnDispatchDeps(
-            queued_submission_for_another=lambda _room, _source: None,
             runtime=runtime,
             logger=logger,
             runtime_paths=runtime_paths,

@@ -590,10 +590,12 @@ class TurnIngress:
             facts=facts,
         )
         key = requester_coalescing_key(room.room_id, coalescing_thread_id, facts.lane_requester_id)
+        gate = self.deps.coalescing_gate
         turn = build_prepared_turn(
             key,
             [pending_event],
-            queues_other_run=partial(self.deps.coalescing_gate.queues_other_run, key),
+            queues_other_run=partial(gate.queues_other_run, key),
+            queued_submission_for_another=partial(gate.queued_submission_for_another, room.room_id),
         )
         if await self.deps.dispatcher.dispatch_turn(replace(turn, claims=(ticket.take_claim(),))):
             return TurnDispatchOutcome.INTENTIONALLY_IGNORED

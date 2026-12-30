@@ -355,9 +355,12 @@ class CoalescingGate:
         follows_open_send: bool = False,
     ) -> bool:
         """Protect an earlier turn from supersession across a queued run, address, or unfinished send."""
+        # The journal's newer caption may already belong to a different send this gate dispatched.
+        if follows_open_send:
+            return True
         if (gate := self._gates.get(key)) is None:
             return False
-        return (follows_open_send and bool(gate.queue)) or any(
+        return any(
             group[0].pending_event.facts.run_identity != run_identity
             or self._submission_for_another(group)
             or ((marker := submission_marker(group[-1].pending_event)) is not None and marker.more)
@@ -875,6 +878,7 @@ class CoalescingGate:
                 key,
                 follows_open_send=marker is not None and marker.more,
             ),
+            queued_submission_for_another=partial(self.queued_submission_for_another, key.room_id),
             # Follow-ups held back by a requester split waited on the response that just
             # finished; left pending, their notices would cut this turn short and hand its
             # unfinished work to the next requester's turn.

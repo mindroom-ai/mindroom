@@ -2801,21 +2801,27 @@ async def test_active_follow_up_backlog_ignores_debounce_gaps_after_idle() -> No
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ending", ["caption", "bound", "in-flight-voice", "barrier"])
-async def test_active_follow_up_backlog_holds_an_open_submission_after_idle(
+async def test_active_follow_up_backlog_holds_an_open_submission_after_idle(  # noqa: PLR0915 - drive four real queue paths
     monkeypatch: pytest.MonkeyPatch,
     *,
     ending: str,
 ) -> None:
     """Bob cannot split Alice's send or extend its hold; a voice received in time can finish preparing."""
-    monkeypatch.setattr(gate_module, "_SUBMISSION_WAIT_SECONDS", 0.1)
-    idle = asyncio.Event()
+    waits_for_voice = ending in {"in-flight-voice", "barrier"}
+    hold = 0.1 if ending == "bound" else 10.0
+    monkeypatch.setattr(gate_module, "_SUBMISSION_WAIT_SECONDS", hold)
+    idle, busy_wait = asyncio.Event(), asyncio.Event()
     idle.set()
 
     async def wait_for_idle(_room: str, _thread: str | None) -> None:
+        if not idle.is_set():
+            busy_wait.set()
         await idle.wait()
 
     gate, batches = _recording_gate(0.0, wait_for_thread_response_idle=wait_for_idle)
     key = active_follow_up_coalescing_key("!room:localhost", "$thread:localhost")
+    lane_wait = AsyncMock(wraps=gate._wait_for_lane_slots)
+    monkeypatch.setattr(gate, "_wait_for_lane_slots", lane_wait)
     alice_key = requester_coalescing_key(key.room_id, key.thread_id, "@user:localhost")
     upload, caption, bob = "$upload:localhost", "$caption:localhost", "$bob:localhost"
     release = asyncio.Event()
@@ -2825,7 +2831,8 @@ async def test_active_follow_up_backlog_holds_an_open_submission_after_idle(
     with capture_logs() as logs:
         opening = _image_pending(upload, 1_000_000, submission=_open())
         opening.event = replace(opening.event, active_follow_up=True)
-        await _admit_ready(gate, key, opening)
+        receipt = time.monotonic() - (hold + 1 if waits_for_voice else 0)
+        await _admit_ready(gate, key, opening, receipt_time=receipt)
         await _admit_ready(
             gate,
             key,
@@ -2836,9 +2843,9 @@ async def test_active_follow_up_backlog_holds_an_open_submission_after_idle(
                 active_follow_up=True,
             ),
         )
-        if ending in {"in-flight-voice", "barrier"}:
+        if waits_for_voice:
             lane = ReceiptLaneKey(key.room_id, "@user:localhost")
-            slot = gate.enter_lane(lane, submission_id="upload-1")
+            slot = gate.enter_lane(lane, receipt_time=receipt + 0.01, submission_id="upload-1")
             voice = _voice_pending(caption, "look", 1_000_020, submission=_final())
             gate.submit_lane_slot(
                 slot,
@@ -2849,22 +2856,24 @@ async def test_active_follow_up_backlog_holds_an_open_submission_after_idle(
         if ending == "barrier":
             await _admit_ready(gate, key, _pending(_text_event("$goal:localhost", "/goal status", 1_000_030)))
         try:
-            await asyncio.sleep(0.15 if ending in {"in-flight-voice", "barrier"} else 0.03)
-            assert batches == []
+            if waits_for_voice:
+                await _wait_for(lambda: lane_wait.called)
+            else:
+                await _wait_for(lambda: gate._gates[key].deadline == receipt + hold)
+            assert not batches
             if ending == "caption":
                 await _admit_ready(
                     gate,
                     bob_key,
                     _pending(_text_event(next_bob, "More from Bob", 1_000_015, sender="@bob:localhost")),
                 )
-                await asyncio.sleep(0)
                 idle.clear()  # Another reply began while Alice's close was missing (it may be held on approval).
                 await _admit_ready(
                     gate,
                     alice_key,
                     _pending(_text_event(caption, "look", 1_000_020, submission=_final())),
                 )
-                await asyncio.sleep(0.01)
+                await asyncio.wait_for(busy_wait.wait(), timeout=0.5)
                 assert not batches
         finally:
             release.set()
@@ -2889,7 +2898,8 @@ async def test_open_submission_tail_arriving_during_post_timeout_idle_wait_gets_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """After an idle wait, the original timeout may not expire a newly arrived part of the same send."""
-    monkeypatch.setattr(gate_module, "_SUBMISSION_WAIT_SECONDS", 0.3)
+    hold = 10.0
+    monkeypatch.setattr(gate_module, "_SUBMISSION_WAIT_SECONDS", hold)
     waiting, idle = asyncio.Event(), asyncio.Event()
     calls = 0
 
@@ -2907,14 +2917,15 @@ async def test_open_submission_tail_arriving_during_post_timeout_idle_wait_gets_
         gate,
         key,
         _image_pending(first, 1_000_000, submission=_open()),
-        receipt_time=time.monotonic() - 1,
+        receipt_time=time.monotonic() - hold - 1,
     )
     try:
         await asyncio.wait_for(waiting.wait(), timeout=2)
-        await _admit_ready(gate, key, _image_pending(extra, 1_000_010, submission=_open()))
+        receipt = time.monotonic()
+        await _admit_ready(gate, key, _image_pending(extra, 1_000_010, submission=_open()), receipt_time=receipt)
     finally:
         idle.set()
-    await asyncio.sleep(0.03)
+    await _wait_for(lambda: gate._gates[key].deadline == receipt + hold)
     assert not batches
     await _admit_ready(gate, key, _pending(_text_event(close, "Describe them", 1_000_020, submission=_final())))
     await gate.drain_all()

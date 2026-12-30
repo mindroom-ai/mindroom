@@ -180,6 +180,8 @@ class PreparedTurn:
     # agent. A live read, not a snapshot: dispatch asks after awaiting its context, and a message admitted
     # meanwhile counts.
     queues_other_run: Callable[[RunIdentity], bool]
+    # A live lookup of a newer queued close's effective address, when the queue knows it.
+    queued_submission_for_another: Callable[[str], bool | None] | None = None
     # Detaches this batch's notices from its PendingEvents once a detached response task owns them,
     # so gate cancellation closing the segment cannot release notices still waiting on the lock.
     detach_notices: Callable[[], None] = field(default=lambda: None, compare=False)
@@ -516,6 +518,7 @@ def build_prepared_turn(
     pending_events: list[PendingEvent],
     *,
     queues_other_run: Callable[[RunIdentity], bool],
+    queued_submission_for_another: Callable[[str], bool | None] | None = None,
     queued_follow_up_notices: tuple[QueuedHumanNoticeReservation, ...] = (),
     timestamp_formatter: TimestampFormatter | None = None,
 ) -> PreparedTurn:
@@ -606,6 +609,7 @@ def build_prepared_turn(
         selection=next((event.selection for event in ordered_pending_events if event.selection is not None), None),
         queued_follow_up_notices=queued_follow_up_notices,
         queues_other_run=queues_other_run,
+        queued_submission_for_another=queued_submission_for_another,
         detach_notices=detach_notices,
         mid_turn_mode=coalesced_mid_turn_mode(
             MidTurnMode.QUEUE

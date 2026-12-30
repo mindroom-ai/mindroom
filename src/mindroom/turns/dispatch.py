@@ -493,7 +493,6 @@ class TurnDispatchDeps:
     retry_dispatch_sources: Callable[[str, tuple[str, ...]], None]
     selections: InteractiveSelections
     visible_voice_echo: VisibleVoiceEchoLifecycle
-    queued_submission_for_another: Callable[[str, str], bool | None]
 
 
 @dataclass
@@ -897,6 +896,11 @@ class TurnDispatcher:
         )
         thread_history = prepared.dispatch.context.thread_history
         thread_id = prepared.dispatch.target.resolved_thread_id
+        for_another_participant = partial(
+            self._for_another_participant,
+            room,
+            queued_submission_for_another=prepared.turn.queued_submission_for_another,
+        )
         if is_thread_history_degraded(thread_history):
             # Thread history degraded, so only pending journal events can prove a newer message.
             newer_turn_found = await has_newer_unresponded_journal_thread_event(
@@ -908,7 +912,7 @@ class TurnDispatcher:
                 pending_turns=self.deps.pending_turns,
                 classify=partial(self.deps.ingress.classify_source, room_id=room.room_id),
                 is_handled=partial(self.deps.turn_store.handled_among, room.room_id),
-                for_another_participant=partial(self._for_another_participant, room),
+                for_another_participant=for_another_participant,
                 has_command_claim=partial(self.deps.turn_policy.has_command_claim, room.room_id),
                 logger=self.deps.logger,
             )
@@ -927,6 +931,7 @@ class TurnDispatcher:
                 prepared.turn.facts.run_identity,
                 thread_history,
                 may_be_superseded_by_newer_requester_turn=may_be_superseded,
+                for_another_participant=for_another_participant,
             )
         if newer_turn_found and await visible_responses.settle_superseded_turn(prepared.handled_turn):
             self.deps.logger.info(
@@ -1173,6 +1178,7 @@ class TurnDispatcher:
         thread_history: Sequence[ResolvedVisibleMessage],
         *,
         may_be_superseded_by_newer_requester_turn: bool,
+        for_another_participant: Callable[[str, Mapping[str, object], IngressFacts], Awaitable[bool]],
     ) -> bool:
         """Return True when a newer unresponded message of the same run identity exists."""
         return await has_newer_unresponded_in_thread(
@@ -1183,7 +1189,7 @@ class TurnDispatcher:
             pending_turns=self.deps.pending_turns,
             classify=partial(self.deps.ingress.classify_source, room_id=room.room_id),
             is_handled=partial(self.deps.turn_store.handled_among, room.room_id),
-            for_another_participant=partial(self._for_another_participant, room),
+            for_another_participant=for_another_participant,
             has_command_claim=partial(self.deps.turn_policy.has_command_claim, room.room_id),
             logger=self.deps.logger,
         )
@@ -1194,6 +1200,8 @@ class TurnDispatcher:
         event_id: str,
         source: Mapping[str, object],
         facts: IngressFacts,
+        *,
+        queued_submission_for_another: Callable[[str], bool | None] | None = None,
     ) -> bool:
         """Return whether a message may be for other agents or people only, so this agent may never answer it.
 
@@ -1206,7 +1214,10 @@ class TurnDispatcher:
         if marker is not None:
             if marker.more:
                 return True  # An open part is not the newer send, even when it mentions this agent.
-            if (other := self.deps.queued_submission_for_another(room.room_id, event_id)) is not None:
+            if (
+                queued_submission_for_another is not None
+                and (other := queued_submission_for_another(event_id)) is not None
+            ):
                 return other
         voice = await self.deps.turn_store.prepared_voice_for_source(event_id)
         content = voice.to_content() if voice is not None else source.get("content")
