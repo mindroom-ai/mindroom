@@ -1333,7 +1333,10 @@ async def _prepare_agent_run_context(
     if proposal and is_goal_start(build.spec.model_functions.get("start_goal")):
         metadata[GOAL_START_INVOCATION_METADATA_KEY] = ctx.goal_start_invocation
 
-    template = with_native_history(build.request_template, prepared_history.native_history)
+    template = with_native_history(
+        replace(build.request_template, video_budget=run.video_budget),
+        prepared_history.native_history,
+    )
     return _AgentRunContext(
         turn=ctx,
         session_id=session_id,

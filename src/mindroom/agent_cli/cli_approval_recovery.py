@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from contextlib import AsyncExitStack
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -43,7 +42,6 @@ from mindroom.tool_system.agent_tool_calls import AgentToolCallMedia, AgentToolC
 from mindroom.tool_system.cli_events import stream_cli_events
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation
-from mindroom.tool_system.media_attachments import reauthorize_resumed_videos
 from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.tool_environment import worker_env_scope
 from mindroom.turn_continuation import continuation_decision_from_tools
@@ -325,8 +323,6 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
             tool_trace=tuple(presentation.tool_trace),
         )
     switch = decision.continuation
-    if any(message.videos for message in completed_messages):
-        await asyncio.to_thread(reauthorize_resumed_videos, completed_messages)
     sources = (turn.media or MediaInputs(), *completed_messages)
     # Denied, outer-Bash and delegated outcomes changed the presentation without a live event.
     await presentation.publish(progress)

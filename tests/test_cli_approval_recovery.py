@@ -41,7 +41,6 @@ from mindroom.attachments.storage import register_bytes_attachment
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.models import CompactionConfig, ModelConfig, ModelPricing, ModelPricingTier
-from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.delegation.cost import SubagentCost
 from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, CallKey, approval_arguments_digest
@@ -58,9 +57,10 @@ from mindroom.llm.events import ToolCallOrigin
 from mindroom.llm.media import Audio, Image, Video
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message, is_continuation_notice, render_transient_context, system_text
-from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, ToolExecution
+from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, ToolExecution, VideoBudget
 from mindroom.llm.usage import ProviderCall, RunMetrics
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.media_inputs import MediaInputs
 from mindroom.message_target import MessageTarget
 from mindroom.owner_run_options import (
     OwnerRun,
@@ -72,6 +72,7 @@ from mindroom.owner_run_options import (
 )
 from mindroom.prompts import BACKGROUND_JOBS_FOLLOW_UP_PROMPT
 from mindroom.providers.identity import model_identity
+from mindroom.providers.openai.client_video import MAX_VIDEO_RESULT_BYTES
 from mindroom.reply_scope import current_span
 from mindroom.response_sources import ResponseSources
 from mindroom.response_turn import (
@@ -134,7 +135,8 @@ from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a py
     settled_receipt,
     shell_cli_owner,
 )
-from tests.providers.golden_support import pipeline_provider
+from tests.providers.golden_support import pipeline_provider, streamed_reply
+from tests.providers.openai_family_support import offered_video_ids, video_adapter, video_metadata_call
 from tests.reply_span_helpers import reply_span, response_span
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import _bot
@@ -152,6 +154,9 @@ from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from typing import Any
+
+    import httpx
 
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.config.main import Config
@@ -1524,6 +1529,8 @@ async def _checkpointed_batch(
     *,
     goal: Literal["active", "completed"] | None = None,
     sibling_video: Video | None = None,
+    prompt_videos: list[Video] | None = None,
+    video_budget: VideoBudget | None = None,
 ) -> tuple[RunRecord, ConversationSession]:
     """Checkpoint the waiting Bash with a finished Bash sibling and optionally a native goal receipt."""
     owner = None
@@ -1537,6 +1544,7 @@ async def _checkpointed_batch(
         agent_id="helper",
         status=RunStatus.running,
         metadata=owner_run_metadata({"agent_mode": "minimal"}, owner),
+        video_budget=video_budget or VideoBudget(),
     )
     catalog = PreparedAgentToolCatalog(
         run=RunContext(
@@ -1578,6 +1586,7 @@ async def _checkpointed_batch(
         role="user",
         content="recover actual request",
         images=[Image(url="https://example.test/request.png")],
+        videos=prompt_videos,
     )
     date = Message(role="user", content=_SAVED_SESSION_DATE_WITH_ENRICHMENT, is_turn_context=True)
     state = checkpoint_loop_state([prompt, date, assistant], catalog.run, record)
@@ -1658,54 +1667,69 @@ async def test_bash_approval_checkpoint_keeps_finished_direct_sibling_and_its_re
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("parent_granted", [False, True])
-async def test_cli_recovery_reuses_new_view_and_rechecks_completed_parent_video(
+@pytest.mark.usefixtures("agent_cli_api")
+@pytest.mark.parametrize(("parent_granted", "budget_limit"), [(False, "calls"), (True, "bytes")])
+async def test_cli_recovery_rechecks_saved_videos_and_keeps_the_checkpoint_budget(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     parent_granted: bool,
+    budget_limit: Literal["calls", "bytes"],
 ) -> None:
-    """A finished Bash sibling can have persisted a video whose grant did not survive approval."""
+    """Only vetted prompt and sibling videos reach the reporting attempt, with the reply's remaining budget."""
     parent = ("!parent:test", "$parent")
     clip = Video(id="att_parent", content=b"parent video", mime_type="video/mp4")
+    sibling = replace(clip, id="att_sibling")
+    local = replace(clip, id="att_local", content=b"local video")
     storage = tmp_path / "attachments"
     runtime = replace(
-        _helper_runtime(tmp_path, tools=["shell"]),
+        _helper_runtime(tmp_path, cli_registry=TurnToolRegistry(), tools=["shell", "attachments"]),
         storage_path=storage,
-        attachment_ids=(clip.id,) if parent_granted else (),
+        attachment_ids=(local.id, *((clip.id, sibling.id) if parent_granted else ())),
         fork_parent_scopes=frozenset({parent}),
     )
-    assert (
-        register_bytes_attachment(
-            storage,
-            b"parent video",
-            kind="video",
-            attachment_id=clip.id,
-            filename="parent.mp4",
-            mime_type=clip.mime_type,
-            room_id=parent[0],
-            thread_id=parent[1],
-            sender=runtime.requester_id,
+    persist_entity_accounts(runtime.config, runtime.runtime_paths)
+    for video, (room, thread) in (
+        (clip, parent),
+        (sibling, parent),
+        (local, (runtime.room_id, runtime.resolved_thread_id)),
+    ):
+        assert isinstance(video.content, bytes)
+        assert (
+            register_bytes_attachment(
+                storage,
+                video.content,
+                kind="video",
+                attachment_id=video.id,
+                filename=f"{video.id}.mp4",
+                mime_type=video.mime_type,
+                room_id=room,
+                thread_id=thread,
+                sender=runtime.requester_id,
+            )
+            is not None
         )
-        is not None
+    store = create_session_storage("helper", runtime.config, runtime.runtime_paths, runtime.execution_identity)
+    budget = (
+        VideoBudget(calls=8) if budget_limit == "calls" else VideoBudget(calls=1, result_bytes=MAX_VIDEO_RESULT_BYTES)
     )
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    (workspace / "clip.mp4").write_bytes(b"local video")
-    tools = AttachmentTools(tool_output_workspace_root=workspace)
-    build = _with_toolkit(_minimal_build(runtime), _actions("view_file", tools.view_file, requires_confirmation=True))
-    store = create_agent_state_storage("helper", tmp_path)
-    persisted, session = await _checkpointed_batch(runtime, store, Image(content=b"sibling image"), sibling_video=clip)
+    inline = Video(content=b"inline video")
+    persisted, session = await _checkpointed_batch(
+        runtime,
+        store,
+        Image(content=b"sibling image"),
+        sibling_video=sibling,
+        prompt_videos=[clip, inline],
+        video_budget=budget,
+    )
+    assert persisted.video_budget == budget
+    arguments = {"action": "get", "attachment_id": local.id, "view": True}
     requirement = RunRequirement(
-        ToolExecution(
-            tool_call_id="hidden",
-            tool_name="view_file",
-            tool_args={"path": "clip.mp4"},
-            requires_confirmation=True,
-        ),
+        ToolExecution(tool_call_id="hidden", tool_name="attachment", tool_args=arguments, requires_confirmation=True),
     )
     payload = CliApprovalCall(
-        toolkit="actions",
-        function="view_file",
-        arguments={"path": "clip.mp4"},
+        toolkit="attachments",
+        function="attachment",
+        arguments=arguments,
         call_id="hidden",
         parent_bash_call_id="old-bash",
         requirements=(requirement,),
@@ -1723,34 +1747,78 @@ async def test_cli_recovery_reuses_new_view_and_rechecks_completed_parent_video(
         calls=(
             ApprovalCall(
                 "hidden",
-                "view_file",
+                "attachment",
                 "helper",
                 100,
                 decision=ApprovalDecision.APPROVED,
-                toolkit_name="actions",
-                arguments_digest=approval_arguments_digest(payload.arguments),
+                toolkit_name="attachments",
+                arguments_digest=approval_arguments_digest(arguments),
             ),
         ),
         cli_call=payload.to_dict(),
     )
-    with tool_runtime_context(runtime):
-        follow_up = await cli_approval_recovery.continue_cli_approval(
-            build,
+    sent: list[dict[str, Any]] = []
+    decoder = AsyncMock(return_value={"duration_seconds": 1.0})
+    monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", decoder)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(body := json.loads(request.content))
+        index = len(sent)
+        if index in {1, 4}:
+            output = [video_metadata_call(offered_video_ids(body)[-1], f"vmc_{index}", f"call_meta_{index}")]
+        elif index == 2:
+            output = []  # The resumed reply must retry its empty answer without resetting the budget.
+        else:
+            output = [
+                {
+                    "type": "message",
+                    "id": f"msg_{index}",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "Done", "annotations": []}],
+                },
+            ]
+        return streamed_reply({"object": "response", "status": "completed", "id": f"resp_{index}", "output": output})
+
+    model = video_adapter(tmp_path, respond, "video-recovery", store=False)
+    install_model_providers(monkeypatch, {"default": model})
+    execution = _approval_execution(tmp_path, runtime, monkeypatch, None)
+    with approval_receipt_context(RECEIPT_CALLS, run_id=continuation.run_id):
+        result = await execution.continue_run(
             continuation,
-            payload,
-            persisted,
-            RunStorage(store, session, None),
-            paused_answer=PausedAnswer(text="", tool_trace=()),
-            runtime_context=runtime,
-            authorize=AsyncMock(),
+            paused_answer=PausedAnswer(),
+            tool_context=runtime,
+            quiet=False,
             progress=None,
+            system_enrichment_items=(),
         )
-    assert isinstance(follow_up, cli_approval_recovery.ApprovalTurn)
-    assert follow_up.ctx.media is not None
-    *saved, viewed = follow_up.ctx.media.videos
-    assert saved == ([clip] if parent_granted else [])
-    assert (viewed.content, viewed.filepath) == (b"local video", None)
-    assert runtime.runtime_attachment_ids == [viewed.id]
+    assert isinstance(result, CompletedApprovalRun)
+    assert result.response_text.endswith("Done")
+    assert len(sent) == 3
+    assert len(offered_video_ids(sent[0])) == (4 if parent_granted else 2)
+    [receipt] = [item for item in sent[1]["input"] if item.get("type") == "video_metadata_call_output"]
+    assert "exhausted" in receipt["output"]
+    decoder.assert_not_awaited()
+    saved = store.get_run(persisted.run_id)
+    assert saved is not None
+    assert saved.video_budget == budget
+    completed = store.list_runs(runtime.session_id)[-1]
+    expected = replace(budget, overflowed=True) if budget_limit == "calls" else replace(budget, calls=2)
+    assert completed.video_budget == expected
+
+    with tool_runtime_context(runtime):
+        result = await ai.ai_response(
+            replace(
+                _turn_context(),
+                run_id="next-reply",
+                prompt="Inspect another clip",
+                media=MediaInputs(videos=[inline]),
+            ),
+            runtime.runtime_paths,
+            runtime.config,
+        )
+    assert result.text == "Done"
+    decoder.assert_awaited_once()
 
 
 @pytest.mark.asyncio

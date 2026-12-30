@@ -294,7 +294,7 @@ class FailingTool:
 
 @dataclass(slots=True)
 class VideoBudget:
-    """Client video work charged to one run, independent of replayable exchanges."""
+    """Cumulative client video work in the reply as of this run, independent of replayable exchanges."""
 
     calls: int = 0
     result_bytes: int = 0

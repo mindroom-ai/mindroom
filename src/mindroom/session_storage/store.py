@@ -1685,9 +1685,11 @@ def _prepare_run(
         # A top-level run saved visible over its paused, cancelled, or errored row finished after the turns it awaited.
         moved = parent_run_id is None and stored.status in _NON_VISIBLE and data["status"] not in _NON_VISIBLE
         created_at = stored.created_at
-        # An interrupted replay replaces the presentation, not the same run's provider attempts.
-        calls = (decoded_mapping(stored.interrupted_record) or {}).get("provider_calls")
-        data = {"provider_calls": calls, **data} if calls else data
+        # An interrupted replay replaces the presentation, not the same run's provider attempts or video spend.
+        previous = decoded_mapping(stored.interrupted_record) or {}
+        for key in ("provider_calls", "video_budget"):
+            if key not in data and (value := previous.get(key)):
+                data[key] = value
     # Every save of a run stores what its turn's subagents cost so far: the record's, its stored row's, the context's.
     kept = decoded_mapping(stored.metadata) if stored is not None else None
     if cost := subagent_cost_metadata(data.get("metadata"), kept):

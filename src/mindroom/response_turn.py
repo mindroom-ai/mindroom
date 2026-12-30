@@ -96,7 +96,7 @@ if TYPE_CHECKING:
     from mindroom.llm.live_vision import LiveVision
     from mindroom.llm.messages import Message
     from mindroom.llm.request_context import RequestAttribution
-    from mindroom.llm.runs import AnyRunRecord, ProviderCalls, RunRecord
+    from mindroom.llm.runs import AnyRunRecord, ProviderCalls, RunRecord, VideoBudget
     from mindroom.llm.usage import Decoded, RunMetrics
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.memory.contracts import MemoryExposure
@@ -614,6 +614,7 @@ class TurnRunState:
     prior_usage: dict[str, RunMetrics] = field(default_factory=dict)
     prior_provider_calls: Decoded[ProviderCalls] = EMPTY_PROVIDER_CALLS
     model_call_budget: ModelCallBudget | None = None
+    video_budget: VideoBudget | None = None
     continuation_count: int = 0
     empty_response_retried: bool = False
     # Input already seen by a request whose empty attempt is discarded. It belongs to the retry, not the mailbox.
@@ -1058,6 +1059,7 @@ def _drop_spent_attempt(ctx: ResponseTurnContext, run: TurnRunState, resolution:
         run.turn_input = TurnInput(prompt_runtime_event=event)
     if (record := resolution.record) is not None:
         run.prior_provider_calls = carry_provider_calls(record)
+        run.video_budget = record.video_budget
         run.prior_usage = merge_usage(run.prior_usage, carry_usage(record))
     run.attempt = None
 
@@ -1377,6 +1379,7 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
         prior_usage=prior_usage,
         prior_provider_calls=prior_calls,
         model_call_budget=sinks.model_call_budget,
+        video_budget=retained.video_budget if retained is not None else None,
         turn_input=TurnInput(prompt_runtime_event=wake_prompt_event(ctx.prompt_meta)),
         paused=resume.paused,
     )
