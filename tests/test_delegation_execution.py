@@ -802,6 +802,7 @@ async def test_a_child_record_reports_the_usage_of_every_attempt_its_turn_ran(
         runtime_paths=paths,
         identity=_leader_identity(),
         run_id="parent-run",
+        joined_room=attempts != "empty_retry",
     )
 
     per_attempt = [(100, 5), (40, 2), (120, 9)] if attempts == "switch_then_retry" else [(100, 5), (120, 9)]
@@ -975,6 +976,7 @@ async def test_switched_child_keeps_its_requested_model_on_budget_fallback(
                         runtime_paths=paths,
                         identity=identity,
                         run_id="parent-run",
+                        joined_room=True,
                     ),
                 )
                 models = [("default", "fallback")] if switch_after_approval else []
@@ -1182,7 +1184,10 @@ async def test_child_job_approval_records_all_attempt_usage(
     agents = ScriptedAgents({"code": code})
     agents.install(monkeypatch)
     with registered_report_tool() as report:
-        async with _job_stack(config, paths, monkeypatch, owner=identity) as jobs, asyncio.TaskGroup() as tasks:
+        async with (
+            _job_stack(config, paths, monkeypatch, owner=identity, joined_room=path != "answered") as jobs,
+            asyncio.TaskGroup() as tasks,
+        ):
             leader = DelegatingLeader(config, paths, identity, agents)
             parent = tasks.create_task(
                 leader.reply(
@@ -1293,7 +1298,10 @@ async def test_child_job_rechecks_its_switched_model_at_approval(
     agents = ScriptedAgents({"code": code, "alternate": alternate})
     agents.install(monkeypatch)
     with registered_report_tool() as report:
-        async with _job_stack(config, paths, monkeypatch, owner=identity) as jobs, asyncio.TaskGroup() as tasks:
+        async with (
+            _job_stack(config, paths, monkeypatch, owner=identity, joined_room=True) as jobs,
+            asyncio.TaskGroup() as tasks,
+        ):
             leader = DelegatingLeader(config, paths, identity, agents)
             parent = tasks.create_task(
                 leader.reply(
@@ -1353,7 +1361,10 @@ async def test_child_job_keeps_its_model_budget_and_fold_across_approval_and_swi
     agents = ScriptedAgents({"code": code, "alternate": alternate})
     agents.install(monkeypatch)
     with registered_report_tool() as report:
-        async with _job_stack(config, paths, monkeypatch, owner=identity) as jobs, asyncio.TaskGroup() as tasks:
+        async with (
+            _job_stack(config, paths, monkeypatch, owner=identity, joined_room=True) as jobs,
+            asyncio.TaskGroup() as tasks,
+        ):
             leader = DelegatingLeader(config, paths, identity, agents)
             parent = tasks.create_task(
                 leader.reply(
