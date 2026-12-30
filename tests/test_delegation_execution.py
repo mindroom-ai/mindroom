@@ -31,6 +31,7 @@ from mindroom.delegation.state import DelegationChild, child_execution_identity
 from mindroom.delegation.storage import open_child_storage
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.history.storage import append_compaction_chunk, new_scope_session, read_chunk_basis
+from mindroom.history.summary_message import compaction_summary_text, is_compaction_summary
 from mindroom.history.types import HistoryScope
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.events import ToolProgress
@@ -66,7 +67,7 @@ from tests.delegation_helpers import (
     subagent_id_from_result,
 )
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
-from tests.fakes.summary_model import summary_model
+from tests.fakes.summary_model import formatted_summary, summary_model
 from tests.identity_helpers import entity_ids
 from tests.providers.golden_support import pipeline_provider
 from tests.support.turn_mocks import make_turn_context
@@ -880,7 +881,8 @@ async def test_an_approval_resume_can_recall_its_live_fold_across_delegation(
     identity = replace(_leader_identity(), agent_name="code")
     store = create_session_storage("code", config, paths, identity)
     _seed_folded_lookup(store, "parent")
-    summary = summary_model("Recent work summarized.")
+    expected_summary = formatted_summary("Recent work summarized.")
+    summary = summary_model(expected_summary)
     code = ScriptedModel(
         [
             calls(tool_call("write_report", "write-call")),
@@ -918,6 +920,10 @@ async def test_an_approval_resume_can_recall_its_live_fold_across_delegation(
     assert isinstance(result, CompletedApprovalRun)
     assert result.response_text.endswith("Done.")
     assert len(summary.requests) == 1
+    after_fold = code.requests[3].messages
+    summaries = [compaction_summary_text(message) for message in after_fold if is_compaction_summary(message)]
+    assert expected_summary in summaries
+    assert not any(message.role == "tool" and message.tool_call_id == "local" for message in after_fold)
     for request, phase in ((code.requests[4], "before"), (code.requests[-1], "after")):
         local = _lookup_result(request, f"local-{phase}")
         assert local.startswith("[tool_output tool_call_id=local")

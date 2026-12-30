@@ -2502,6 +2502,26 @@ Set an agent's `model: orcarouter`, or select it for a thread with `!model orcar
 To keep the key out of YAML, omit `extra_kwargs.api_key` and save the key in this model's **API Key** field in the dashboard's **Models** editor, so OrcaRouter and direct OpenAI models use separate keys.
 `ORCAROUTER_API_KEY` is not read automatically.
 
+## Nodecode via the OpenAI-Compatible Endpoint
+
+[Nodecode](https://nodecode.ai/docs/cyber) works through the `openai` provider with its endpoint and a Nodecode API key (`sk-nc-...` from [API Keys](https://nodecode.ai/account/keys)):
+
+```yaml
+models:
+  nodecode:
+    provider: openai
+    id: nodecode-cyber-v1
+    api: chat_completions
+    stream_idle_timeout_seconds: 300  # hosted service behind a custom endpoint; see Stalled Streams
+    extra_kwargs:
+      base_url: https://api.nodecode.ai/v1
+      api_key: ${NODECODE_API_KEY}
+```
+
+`nodecode-cyber-v1` also works with `api: responses`.
+Set an agent's `model: nodecode`, or select it for a thread with `!model nodecode`.
+Save `NODECODE_API_KEY` in the environment or `.env`, or omit `extra_kwargs.api_key` and save the key in this model's **API Key** field in the dashboard's **Models** editor, so Nodecode and direct OpenAI models use separate keys.
+
 ## Codex Models with ChatGPT Login
 
 Use `provider: codex` to call models through a ChatGPT sign-in instead of the billed OpenAI API.
@@ -2622,6 +2642,9 @@ The check does not change billing or reserve usage: a single large request or si
 If MindRoom verifies that the primary included allowance is exhausted, it can try the next alias in `fallbacks` without sending to that Codex login.
 MindRoom tries cooling routes after non-cooling routes, in configured order except for routes demoted by a safeguard refusal earlier in the turn.
 An exhausted route stays in cooldown until the earliest relevant reported reset, or for two minutes if there is no reset hint.
+If another guarded request or a manual refresh in Connections verifies new allowance on the same login, the route can return to its usual priority sooner.
+A manual refresh deduplicated without a live check does not restore priority.
+Refreshing in Connections does not authorize a send: the usual allowance guard still applies.
 If the allowance check returns `401 Unauthorized`, MindRoom tries to refresh the managed Codex login once and checks the allowance again before sending.
 If the login needs to be reconnected or the fresh check still returns `401`, MindRoom raises `AuthenticationFailed`, which can trigger a configured fallback.
 A temporary refresh outage is handled as provider unavailability and can also trigger a configured fallback.
@@ -4144,7 +4167,9 @@ On direct Anthropic, once the current turn has an assistant exchange to fold, th
 After that compaction the model sees its system prompt, the user's current message, the current turn's context, and a summary that records the progress made so far; earlier conversation and the reply's own earlier tool calls and results are replaced by that summary.
 The tool calls still appear in the reply.
 A reply that restarts after such a compaction, for example after a crash, continues from the summary, so it knows which tool calls already ran.
-If the summary model fails, or its summary would not fit beside the system prompt, tools, current message, and current turn's context in the replay window minus `reserve_tokens`, nothing is saved and the reply continues without compacting; it may then fail with a provider error.
+If the summary model fails, or its summary would not fit beside the system prompt, tools, current message, and current turn's context in the replay window minus `reserve_tokens`, the live request stays unchanged and may then fail with a provider error.
+Earlier stored history may already have been compacted for later requests that reload it.
+When a later request rebuilds history, such as after a tool approval, a replay limit can trim raw history without removing a saved summary.
 For team members, workflow participants, and scheduled tasks with a `history_limit` of `0`, a summary that does not fit beside the system prompt, tools, current message, and current turn's context in the model's `context_window` minus `reserve_tokens` fails the reply with `Saved conversation summary exceeds the available history budget` (see [Compacted history and redaction](#compacted-history-and-redaction)).
 With compaction disabled, or with a summary model too small to compact, nothing bounds the requests of a reply, and one that outgrows the model's window fails with a provider error.
 
@@ -25599,8 +25624,8 @@ async def stop_when_checked(ctx: AfterAnswerContext) -> None:
 | `bot:ready` | Observer | `AgentLifecycleContext` | After the bot finishes room joins and initial sync | None | 5000 |
 | `agent:stopped` | Observer | `AgentLifecycleContext` | During orderly shutdown | None | 5000 |
 | `session:started` | Observer | `SessionHookContext` | Once per new persisted session, when the reply that created it ends, even a failed or stopped one, and before that reply's `message:after_response` or `message:cancelled` | None | 5000 |
-| `compaction:before` | Observer | `CompactionHookContext` | After the messages to compact are chosen; before the compacted session is saved or a run-local rewrite is applied (not emitted for checkpoints returned during an ordinary provider reply) | None | 15000 |
-| `compaction:after` | Observer | `CompactionHookContext` | After compaction is saved, applied run-locally, or checkpointed natively by the provider, with token counts and the summary (`None` for encrypted native checkpoints); the counts size the conversation history for `pre_reply` compactions and the whole compacted request for `mid_turn`, `run_local`, and native compactions | None | 5000 |
+| `compaction:before` | Observer | `CompactionHookContext` | After the messages to compact are chosen; before the compacted session is saved, including each scoped mid-turn historical checkpoint, or a run-local rewrite is applied (not emitted for checkpoints returned during an ordinary provider reply) | None | 15000 |
+| `compaction:after` | Observer | `CompactionHookContext` | After compaction is saved, applied run-locally, or checkpointed natively by the provider, with token counts and the summary (`None` for encrypted native checkpoints); the counts size the conversation history for `pre_reply` compactions and the whole compacted request for `mid_turn`, `run_local`, and native compactions; a scoped `mid_turn` event fires only after the live fold commits, not for historical checkpoints alone | None | 5000 |
 | `schedule:fired` | Observer | `ScheduleFiredContext` | Before a scheduled task posts its message | `message_text`, `suppress` | 1000 |
 | `reaction:received` | Observer | `ReactionReceivedContext` | For reactions not consumed by a built-in handler (tool approval, stop, config confirmation, interactive question) | None | 500 |
 | `room:member_joined` | Observer | `RoomMemberJoinedContext` | Once per join, after a human joins a room | None | 3000 |

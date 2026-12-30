@@ -56,7 +56,7 @@ def published_metadata(
     storage = registry.published_index_storage_path(key)
     seed_collection(KnowledgeCollection(path=storage, name="published"), [{"content": "one document"}])
     publish(key, collection="published", source_signature="one-document")
-    monkeypatch.setattr(registry, "create_configured_embedder", lambda *_args: _Embedder())
+    monkeypatch.setattr(registry, "create_configured_embedder", lambda *_args, **_kwargs: _Embedder())
     return config, runtime_paths, storage
 
 

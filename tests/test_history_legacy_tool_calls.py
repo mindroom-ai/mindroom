@@ -182,7 +182,7 @@ def test_compaction_reads_stored_calls_as_a_request_replays_them(tmp_path: Path)
 def test_the_summary_input_leaves_out_placeholders_and_their_results(tmp_path: Path) -> None:
     settings = replay_settings()
 
-    text, included = build_summary_input(
+    text, included, _ = build_summary_input(
         previous_summary=None,
         compacted_runs=[_compacted_run(tmp_path)],
         max_input_tokens=100_000,

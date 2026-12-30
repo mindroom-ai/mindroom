@@ -93,7 +93,7 @@ def test_saas_default_config_works_with_only_an_openrouter_key() -> None:
         tool for tool in config.personal_agents["mind"].agent.tools if tool.name == "matrix_voice_message"
     )
     assert voice_tool.defer is True
-    assert voice_tool.overrides == {"model": "hexgrad/kokoro-82m", "voice": "af_heart"}
+    assert voice_tool.overrides == {"model": "elevenlabs/eleven-v4-turbo", "voice": "sarah"}
     embedder = config.memory.embedder
     assert embedder.provider == "openai"
     assert embedder.config.host == model_defaults.OPENROUTER_BASE_URL_DEFAULT

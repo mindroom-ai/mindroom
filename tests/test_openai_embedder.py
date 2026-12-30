@@ -24,18 +24,10 @@ from mindroom.embeddings.openai_embedder import OpenAIEmbedder
 from tests.test_helpers import make_test_ca_pem
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
     from pathlib import Path
 
 SECRET = "sk-rotted-litellm-key"  # noqa: S105
 EMBEDDER_AUTH_FAILED_DETAIL = "embedder authentication failed (HTTP 401)"
-
-
-@pytest.fixture(autouse=True)
-def _reset_embedder_health() -> Iterator[None]:
-    capture_embedder_health_recorder().record(None)
-    yield
-    capture_embedder_health_recorder().record(None)
 
 
 def _auth_error() -> AuthenticationError:

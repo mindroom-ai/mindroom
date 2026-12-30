@@ -259,7 +259,7 @@ def with_media(turn: TurnMessages, media: MediaInputs) -> TurnMessages:
 
 def request_layout(
     *,
-    summary: ScopeSummary | None,
+    summary: ScopeSummary | str | None,
     history: Sequence[Message],
     turn: TurnMessages | None = None,
 ) -> list[Message]:
@@ -304,13 +304,14 @@ def build_resume_request(
     return _with_scope_summary(messages, summary)
 
 
-def _with_scope_summary(messages: list[Message], summary: ScopeSummary | None) -> list[Message]:
+def _with_scope_summary(messages: list[Message], summary: ScopeSummary | str | None) -> list[Message]:
     """Insert the scope summary after the leading marked turn-start stem, or before history when none is marked.
 
     A mid-turn scope fold marks its kept prompt and standing context so replay puts the summary before any later
     runtime events. Older rows with only their prompt marked still replay the summary right after that prompt.
     """
-    text = summary.text.strip() if summary is not None else ""
+    text = summary if isinstance(summary, str) else summary.text if summary is not None else ""
+    text = text.strip()
     if not text or any(is_scope_summary(message) for message in messages):
         return messages
     index = next((i for i, message in enumerate(messages) if message.role != "system"), len(messages))

@@ -407,19 +407,22 @@ def append_compaction_chunk(
     included_run_ids: Collection[str],
     summary: str,
     require_unmodified_tail: bool = False,
-) -> bool:
-    """Durably append one compaction chunk's summary row to the scope owning ``session``, validating ``basis``."""
+    checkpoint_for: tuple[str, str | None] | None = None,
+    checkpoint_allowed: Callable[[], bool] | None = None,
+) -> int | None:
+    """Append a chunk if its proof and fence hold; raise if a pause or reload blocks a mid-turn checkpoint."""
     if require_unmodified_tail and basis.tail is None:
-        return False
-    row_id = summary_rows.append_summary(
+        return None
+    return summary_rows.append_summary(
         storage,
         session_id=session.session_id,
         scope_key=owner_scope(session).key,
         proof=basis.subset(included_run_ids, keep_tail_guard=require_unmodified_tail),
         summary=summary,
         session=session,
+        checkpoint_for=checkpoint_for,
+        checkpoint_allowed=checkpoint_allowed,
     )
-    return row_id is not None
 
 
 def persist_native_after_checkpoint(
