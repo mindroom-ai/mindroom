@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 from textwrap import dedent
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import Mock
 from weakref import ref
@@ -1223,6 +1224,52 @@ def test_load_reads_one_snapshot(store: ConversationStore, traced: list[Callable
     assert errors == ["database is locked"]
     assert [run.run_id for run in session.runs] == ["r0", "r1"]
     assert session.summary is None
+
+
+@pytest.mark.parametrize("reload", [False, True], ids=["load", "reload"])
+def test_standalone_load_releases_snapshot_before_decoding(
+    store: ConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    reload: bool,
+) -> None:
+    """Another connection can commit during decoding without changing the view already read."""
+    _save(store, _run("r0", tools=[_waiting("call")]), _run("r1"))
+    loads = json.loads
+    attempted = False
+    errors: list[str] = []
+
+    def decode(data: str | bytes | bytearray) -> object:
+        nonlocal attempted
+        if not attempted:
+            attempted = True
+            _write_now(
+                store,
+                "INSERT INTO code_sessions_log_summaries (session_id, scope_key, through, summary, created_at) "
+                "VALUES ('s1', 'agent:code', 1, 'new summary', 1700000000)",
+                errors,
+            )
+        return loads(data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store_module, "json", SimpleNamespace(loads=decode, dumps=json.dumps))
+        if reload:
+            session = _session()
+            store.reload_log(session)
+        else:
+            session = _loaded(store)
+
+    assert attempted
+    assert not errors
+    assert [run.run_id for run in session.runs] == ["r0", "r1"]
+    assert [message.id for message in session.runs[0].messages] == ["r0-user"]
+    assert [tool.tool_call_id for tool in session.runs[0].tools or []] == ["call"]
+    assert session.summary is None
+
+    latest = _loaded(store)
+    assert [run.run_id for run in latest.runs] == ["r1"]
+    assert latest.summary is not None
+    assert latest.summary.text == "new summary"
 
 
 @pytest.mark.parametrize("table", ["code_sessions_log_messages", "code_sessions_log_tools"])
