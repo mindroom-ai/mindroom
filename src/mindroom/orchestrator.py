@@ -1288,7 +1288,6 @@ class _MultiAgentOrchestrator:
         staged = await self._prepare_startup_plugins(config)
         async with self._plugin_publication(staged):
             self._commit_plugins(staged, config)
-            publish_embedder_health_config(config)
         await self._plugin_lifespans.apply_published()
 
     async def initialize(self, *, sync_mcp: bool = True) -> None:
@@ -1314,7 +1313,6 @@ class _MultiAgentOrchestrator:
                 await self._bind_event_journal()
             await self._tool_job_runtime.initialize()
             self._commit_plugins(staged, config)
-            publish_embedder_health_config(config)
         await self._plugin_lifespans.apply_published()
         warn_about_config_risks(config, self.runtime_paths)
         if sync_mcp:
@@ -2060,6 +2058,7 @@ class _MultiAgentOrchestrator:
             agent_call_room=self._call_transcripts_runtime.agent_call_room,
             reactive_triggers=self.reactive_triggers,
             reminders=self._reminders,
+            active_config=lambda: self.config,
             owner_client=lambda: self.running_entity_client(ROUTER_AGENT_NAME),
             activity_store=None if self._activity is None else self._activity.store,
             redacted_event_ids=self._audit_redactions,
@@ -2840,6 +2839,8 @@ async def _run_runtime(  # noqa: C901, PLR0915
             )
         # Before the config watcher starts, so it covers every included file while startup waits.
         orchestrator.config_reload.record_load_sources(startup_config.source_files, loaded=True)
+        # Bind the startup embedder before auxiliary tasks or API requests can use it.
+        publish_embedder_health_config(startup_config)
         config_reload = orchestrator.config_reload
         # Bound before the API and the bots start, and kept until the worker manager has shut down; a reload that
         # is still applying, or failed partway, never reaches a worker launch. Until startup records its config as

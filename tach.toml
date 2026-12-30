@@ -4053,6 +4053,7 @@ depends_on = ["mindroom.path_confinement", "mindroom.workspace_files.operations"
 [[modules]]
 path = "mindroom.api.credentials"
 depends_on = [
+    "mindroom.api.app_state",
     "mindroom.api.config_lifecycle",
     "mindroom.api.credential_responses",
     "mindroom.api.credentials_oauth_policy",

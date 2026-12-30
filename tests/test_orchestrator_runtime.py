@@ -61,6 +61,7 @@ from mindroom.constants import (
     RuntimePaths,
     resolve_runtime_paths,
 )
+from mindroom.embeddings.health_state import capture_embedder_health_recorder, get_embedder_failure
 from mindroom.event_journal.opening import _record_opened_event_journal
 from mindroom.file_locks import file_lock_is_held, release_file_lock, try_exclusive_file_lock
 from mindroom.heap_probe import start_heap_tasks
@@ -635,7 +636,15 @@ async def test_mindroom_run_publishes_its_first_config_load_before_the_api_serve
         # The first thing a real server does is serve, so the snapshot it sees now is what requests see.
         assert get_execution_authorizer(runtime_paths) is not None
         assert get_background_runtime(runtime_paths) is None
-        served_with.append(api_config_lifecycle.require_api_state(api_main.app).snapshot.runtime_config)
+        config = api_config_lifecycle.require_api_state(api_main.app).snapshot.runtime_config
+        assert config is not None
+        served_with.append(config)
+        failure = "embedder endpoint unreachable"
+        assert capture_embedder_health_recorder(config).record(failure)
+        stale = config.model_copy(deep=True)
+        stale.memory.embedder.config.model = "not-the-startup-model"
+        assert not capture_embedder_health_recorder(stale).record(None)
+        assert get_embedder_failure() == failure
         await homeserver_waiting.wait()
         assert api_config_lifecycle.require_api_state(api_main.app).snapshot.runtime_config is served_with[0]
         shutdown_requested = args[4]

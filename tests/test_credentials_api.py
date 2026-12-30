@@ -8,13 +8,19 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from mindroom.api.main import initialize_api_app
+from mindroom.api.config_lifecycle import require_api_state
+from mindroom.api.main import bind_embedded_runtime, initialize_api_app
 from mindroom.config.main import Config
 from mindroom.config.models import RouterConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import CredentialsManager
-from mindroom.embeddings.health_state import capture_embedder_health_recorder, get_embedder_failure
+from mindroom.embeddings.health_state import (
+    capture_embedder_health_recorder,
+    get_embedder_failure,
+    publish_embedder_health_config,
+)
 from tests.api.conftest import publish_api_config
+from tests.runtime_fakes import ready_runtime
 
 
 @pytest.fixture
@@ -149,6 +155,57 @@ class TestCredentialsAPI:
         assert response.status_code == 200
         assert get_embedder_failure() is None
         assert not old_recorder.record("embedder authentication failed (HTTP 401)")
+
+    @pytest.mark.parametrize(
+        ("reloaded", "shared_binding"),
+        [(False, True), (False, False), (True, True)],
+        ids=["api-ahead-same-key", "api-ahead-other-key", "stale-request"],
+    )
+    def test_embedded_key_save_tracks_the_serving_config_not_the_request_snapshot(
+        self,
+        test_client: TestClient,
+        mock_credentials_manager: CredentialsManager,
+        reloaded: bool,
+        shared_binding: bool,
+    ) -> None:
+        """A mismatched API snapshot must neither hide nor invent a serving client rotation."""
+        mock_credentials_manager.save_credentials("embedder", {"api_key": "old-key"})
+        active = _embedder_config(credentials_service=None if shared_binding else "other-embedder")
+        snapshot = _embedder_config()
+        snapshot.memory.embedder.config.model = "replacement"
+        publish_api_config(test_client.app, snapshot)
+        paths = require_api_state(test_client.app).snapshot.runtime_paths
+        runtime = ready_runtime(snapshot if reloaded else active, paths)
+        bind_embedded_runtime(test_client.app, runtime.embedded_runtime())
+        # If the runtime published again since binding, a retained snapshot still names its old config.
+        runtime.config = active
+        publish_embedder_health_config(active)
+        recorder = capture_embedder_health_recorder(active)
+        detail = "embedder authentication failed (HTTP 401)"
+        assert recorder.record(detail)
+
+        with (
+            patch("mindroom.embeddings.embedder_health.check_embedder_health") as probe,
+            patch(
+                "mindroom.embeddings.embedder_health.create_background_task",
+                side_effect=lambda coroutine, **_kwargs: coroutine.close(),
+            ),
+        ):
+            response = test_client.post(
+                "/api/credentials/embedder/api-key",
+                json={"service": "embedder", "api_key": "new-key", "key_name": "api_key"},
+            )
+
+        assert response.status_code == 200
+        if shared_binding:
+            assert get_embedder_failure() is None
+            assert not recorder.record(detail)
+            probe.assert_called_once()
+            assert probe.call_args.args[0] is active
+        else:
+            assert get_embedder_failure() == detail
+            assert recorder.record(None)
+            probe.assert_not_called()
 
     def test_unchanged_effective_embedder_key_keeps_health_generation(
         self,

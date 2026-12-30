@@ -107,11 +107,12 @@ def publish_embedder_health_config(
     global _active_config
     embedder, in_use, tags = _health_config(config)
     identity = embedder.model_copy(deep=True), in_use, tags
-    prior = _health_config(previous) if previous is not None else None
     with _failure_lock:
-        changed = (prior if _active_config is None else _active_config) != identity
+        prior = _active_config
+        if prior is None and previous is not None:
+            prior = _health_config(previous)
         _active_config = identity
-        return _reset_generation() if changed else None
+        return _reset_generation() if prior != identity else None
 
 
 def embedder_in_use(config: Config) -> bool:
