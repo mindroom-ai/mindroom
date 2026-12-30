@@ -237,6 +237,42 @@ async def test_a_wait_whose_access_is_still_resolving_is_released_not_refused(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("grant", ["pending", "membership_pending"])
+async def test_final_pending_admission_refusal_warns_without_arguments(
+    tmp_path: Path,
+    grant: runtime_module.JobAdmissionGrant,
+) -> None:
+    """An unresolved grant without a wait path refuses the start and logs only the tool identity and decision."""
+    runtime = await tool_job_runtime(tmp_path, grant=lambda _job: grant)
+    operation = AsyncMock(return_value=BackgroundOutcome("completed", "paid"))
+    owner = job_owner()
+    try:
+        with capture_logs() as logs, pytest.raises(JobAccessError, match="not available"):
+            await runtime.start(
+                "job-1",
+                tool_name="pay",
+                toolkit_name="billing",
+                depth=0,
+                adapter={"arguments": {"note": "synthetic payload"}},
+                owner=owner,
+                operation=operation,
+            )
+        assert [entry for entry in logs if entry.get("event") == "Refused tool-job admission"] == [
+            {
+                "event": "Refused tool-job admission",
+                "log_level": "warning",
+                "agent_name": owner.agent_name,
+                "tool_name": "pay",
+                "toolkit_name": "billing",
+                "grant": "pending",
+            },
+        ]
+        operation.assert_not_awaited()
+    finally:
+        await runtime.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_reattach_with_pending_access_withholds_the_saved_result(tmp_path: Path) -> None:
     """Reattaching neither waits for membership nor reads the saved output while its grant is unresolved."""
     grant: runtime_module.JobAdmissionGrant = "allowed"
@@ -3937,13 +3973,15 @@ async def test_cold_reattach_handles_pending_grant_wrong_owner_and_operation_mis
             await restored.start(cold_id, adapter={"k": 2}, owner=owner, **base_kw)  # type: ignore[arg-type]
 
         grant["access"] = "membership_pending"
-        reattached, claim = await restored.start(cold_id, adapter={"k": 1}, owner=owner, **base_kw)  # type: ignore[arg-type]
+        with capture_logs() as logs:
+            reattached, claim = await restored.start(cold_id, adapter={"k": 1}, owner=owner, **base_kw)  # type: ignore[arg-type]
         assert (reattached.job_id, claim, reattached.result, cold_id in restored._entries) == (
             cold_id,
             None,
             None,
             False,
         )
+        assert not any(entry.get("event") == "Refused tool-job admission" for entry in logs)
         with pytest.raises(JobAccessError, match="not available"):
             await restored.start(
                 cold_id,

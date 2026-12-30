@@ -681,6 +681,8 @@ async def test_router_limited_sync_invalidates_then_rebuilds_room_backed_grants(
         bot.config,
         bot.matrix_id.full_id,
         reason="uncertain_sync_response",
+        room_id="!project:localhost",
+        loss_reason="unknown",
     )
     await asyncio.sleep(0)  # the frame asked for the refresh, which runs in a task of its own
     orchestrator.refresh_agent_reply_memberships.assert_awaited_once_with()
@@ -698,6 +700,8 @@ def test_router_limited_sync_invalidates_before_timeline_admission(tmp_path: Pat
         bot.config,
         bot.matrix_id.full_id,
         reason="uncertain_sync_response",
+        room_id="!project:localhost",
+        loss_reason="unknown",
     )
 
 

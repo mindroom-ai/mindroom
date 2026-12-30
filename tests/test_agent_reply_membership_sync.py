@@ -124,7 +124,13 @@ def test_history_loss_invalidates_grants_and_revokes_every_bots_calls_before_adm
 
     uncertainty.assert_called_once_with(None)
 
-    memberships.invalidate_observer.assert_called_once_with(config, _OBSERVER, reason="uncertain_sync_response")
+    memberships.invalidate_observer.assert_called_once_with(
+        config,
+        _OBSERVER,
+        reason="uncertain_sync_response",
+        room_id="!uncertain:localhost",
+        loss_reason="unknown",
+    )
     memberships.invalidate.assert_not_called()
     memberships.mark_room_unready.assert_not_called()
     assert calls.log == [("router", "scheduled_revoke"), ("voice", "scheduled_revoke")]
@@ -616,7 +622,13 @@ async def test_a_stopping_observer_does_not_cancel_the_refresh() -> None:
     await asyncio.wait_for(frame, 5)
 
     assert finished
-    memberships.invalidate_observer.assert_called_once_with(config, _OBSERVER, reason="observer_stopping")
+    memberships.invalidate_observer.assert_called_once_with(
+        config,
+        _OBSERVER,
+        reason="observer_stopping",
+        room_id=None,
+        loss_reason=None,
+    )
 
 
 @pytest.mark.asyncio

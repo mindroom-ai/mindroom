@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Never
 from unittest.mock import AsyncMock
 
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom.ai_runtime import queued_message_signal_context, queued_notice_after_tool_batch
 from mindroom.config.access import ResponderAccessConfig
@@ -1811,22 +1812,29 @@ async def test_fresh_tool_call_waits_for_requester_membership(
         try:
             await coordinator.initialize()
             register_background_runtime(paths, coordinator.runtime)
-            async with asyncio.TaskGroup() as group:
-                record_task = group.create_task(reply())
-                wait_task = group.create_task(waiting.wait())
-                done, _ = await asyncio.wait({record_task, wait_task}, return_when=asyncio.FIRST_COMPLETED)
-                if wait_task not in done:
-                    pytest.fail(
-                        f"Reply finished without waiting for membership: {record_task.result().tools[0].result}",
-                    )
-                if resolution == "tool_revoked":
-                    config.agents["leader"].tools = []
-                if resolution != "member_without_publication":
-                    membership.resolve()
+            with capture_logs() as logs:
+                async with asyncio.TaskGroup() as group:
+                    record_task = group.create_task(reply())
+                    wait_task = group.create_task(waiting.wait())
+                    done, _ = await asyncio.wait({record_task, wait_task}, return_when=asyncio.FIRST_COMPLETED)
+                    if wait_task not in done:
+                        pytest.fail(
+                            f"Reply finished without waiting for membership: {record_task.result().tools[0].result}",
+                        )
+                    if resolution == "tool_revoked":
+                        config.agents["leader"].tools = []
+                    if resolution != "member_without_publication":
+                        membership.resolve()
             record = record_task.result()
             assert (record.status, record.content) == (RunStatus.completed, "done")
             [tool] = record.tools
             assert (tool.is_error, tool.result) == (error is not None, error or "touched")
+            grant, level = ("pending", "warning") if resolution == "pending" else ("denied", "info")
+            assert [
+                (entry["tool_name"], entry["agent_name"], entry["grant"], entry["log_level"])
+                for entry in logs
+                if entry.get("event") == "Refused tool-job admission"
+            ] == ([] if error is None else [("touch", "leader", grant, level)])
             assert len(await saved_jobs(paths.storage_root)) == int(error is None)
             if resolution != "pending":
                 assert membership.waits == 1

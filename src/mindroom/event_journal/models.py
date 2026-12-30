@@ -33,6 +33,7 @@ __all__ = [
     "EventClass",
     "EventKind",
     "FinalAnswerEnqueue",
+    "HistoryLossReason",
     "HydrationCoverage",
     "HydrationPolicy",
     "InboundEvent",
@@ -168,6 +169,21 @@ class IngestionRecordDisposition(StrEnum):
     COMPATIBILITY_ONLY = "compatibility_only"
 
 
+class HistoryLossReason(StrEnum):
+    """Diagnostic allowlist for LOSS reasons emitted by nio/durable/recovery.py."""
+
+    UNKNOWN = "unknown"
+    UNKNOWN_AUTHORIZATION_BASELINE = "unknown authorization baseline"
+    JOINED_ROOM_ABSENT = "joined room absent from complete sync"
+    MISSING_HISTORY_BOUNDARY = "missing or oversized history boundary"
+    PAGE_LIMIT_EXHAUSTED = "history page limit exhausted"
+    OVERSIZED_HISTORY_EVENT = "oversized history event"
+    HISTORY_UNAVAILABLE = "history unavailable or malformed"
+    HISTORY_BOUNDARY_OR_CYCLE = "history boundary missing or token cycle"
+    CONTINUATION_BOUND_EXHAUSTED = "history continuation bound exhausted"
+    OVERSIZED_RECOVERED_EVENT = "oversized recovered event"
+
+
 @dataclass(frozen=True, slots=True)
 class AdmissionFacts:
     """Receipt novelty and fresh semantic-dispatch eligibility."""
@@ -248,6 +264,7 @@ class IngestionRecordAdmission:  # noqa: D101
     membership_epoch: int | None = None
     event: InboundEvent | None = None
     projected: ProjectedEvent | None = None
+    loss_reason: HistoryLossReason | None = None
 
 
 @dataclass(frozen=True, slots=True)

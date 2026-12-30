@@ -9,7 +9,12 @@ from typing import TYPE_CHECKING, Protocol
 import nio
 
 from mindroom.background_tasks import create_background_task, retry_delay_seconds
-from mindroom.event_journal.models import EventKind, IngestionRecordAdmission, IngestionRecordDisposition
+from mindroom.event_journal.models import (
+    EventKind,
+    HistoryLossReason,
+    IngestionRecordAdmission,
+    IngestionRecordDisposition,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable
@@ -73,9 +78,23 @@ class AgentReplyMembershipSync:
         self._memberships.invalidate(config, reason=reason)
         self._grants_lost()
 
-    def _invalidate_observer(self, config: Config, observer_user_id: str, *, reason: str) -> None:
+    def _invalidate_observer(
+        self,
+        config: Config,
+        observer_user_id: str,
+        *,
+        reason: str,
+        room_id: str | None = None,
+        loss_reason: str | None = None,
+    ) -> None:
         """Fail closed the rooms one account observes, request a refresh, and end the calls that lost reply access."""
-        self._memberships.invalidate_observer(config, observer_user_id, reason=reason)
+        self._memberships.invalidate_observer(
+            config,
+            observer_user_id,
+            reason=reason,
+            room_id=room_id,
+            loss_reason=loss_reason,
+        )
         self._grants_lost()
 
     def observer_loop_started(self, config: Config, observer_user_id: str) -> None:
@@ -124,7 +143,13 @@ class AgentReplyMembershipSync:
         if admission.disposition is IngestionRecordDisposition.HISTORY_LOSS:
             if observing:
                 on_observer_uncertainty(None)
-                self._invalidate_observer(config, observer_user_id, reason="uncertain_sync_response")
+                self._invalidate_observer(
+                    config,
+                    observer_user_id,
+                    reason="uncertain_sync_response",
+                    room_id=admission.room_id,
+                    loss_reason=(admission.loss_reason or HistoryLossReason.UNKNOWN).value,
+                )
             return
         if (
             observing

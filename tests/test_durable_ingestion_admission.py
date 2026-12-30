@@ -17,7 +17,11 @@ from nio.crypto import DeviceStore, OlmDevice
 from nio.durable import RecordKind, SyncBatch, SyncRecord
 from nio.durable.codec import restore_event
 from nio.durable.model import CryptoEvidence, OwnMembership
+from structlog.testing import capture_logs
 
+from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.agent_reply_membership_sync import AgentReplyMembershipSync
+from mindroom.config.main import Config
 from mindroom.constants import AGENT_AUTHORED_KEY
 from mindroom.event_journal import journal
 from mindroom.event_journal.models import (
@@ -45,6 +49,7 @@ from tests import test_event_journal_store as event_journal_store_tests
 from tests.journal_helpers import membership_position
 from tests.journal_membership_helpers import admit_room_membership
 from tests.reply_span_helpers import paused_for_approval
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -55,6 +60,55 @@ if TYPE_CHECKING:
 
 ACCOUNT = "@bot:example.org"
 ROOM = "!room:example.org"
+
+
+@pytest.mark.parametrize(
+    ("reason_fields", "expected_reason", "initialized"),
+    [
+        ({"reason": "history page limit exhausted"}, "history page limit exhausted", True),
+        ({"reason": "unknown authorization baseline"}, "unknown authorization baseline", False),
+        ({"reason": ["synthetic payload"]}, "unknown", True),
+        ({"reason": 42}, "unknown", True),
+        ({"reason": "synthetic payload"}, "unknown", True),
+        ({}, "unknown", True),
+    ],
+)
+def test_history_loss_invalidation_logs_only_the_classified_cause(
+    tmp_path: Path,
+    reason_fields: dict[str, object],
+    expected_reason: str,
+    initialized: bool,
+) -> None:
+    batch = SyncBatch(uuid4(), 1, (SyncRecord(RecordKind.LOSS, ROOM, {"pages": 3, **reason_fields}),))
+    [record] = _validate_ingestion_batch(batch, account_id=ACCOUNT).records
+    config = Config()
+    index = AgentReplyMembershipIndex()
+    if initialized:
+        index.invalidate(config, reason="initial_setup")
+    sync = AgentReplyMembershipSync(index, tuple)
+    sync.observer_loop_started(config, ACCOUNT)
+    sync.observer_frame_settled(ACCOUNT)
+
+    with capture_logs() as logs:
+        sync.pre_admit_ingestion(config, test_runtime_paths(tmp_path), record, None, observer_user_id=ACCOUNT)
+
+    [entry] = [entry for entry in logs if entry.get("reason") == "uncertain_sync_response"]
+    assert entry["event"] == (
+        "agent_reply_memberships_observer_invalidated" if initialized else "agent_reply_memberships_invalidated"
+    )
+    assert (entry["room_id"], entry["loss_reason"]) == (ROOM, expected_reason)
+    assert not {"pages", "source"} & entry.keys()
+    assert "synthetic payload" not in str(entry)
+
+
+def test_history_loss_diagnostic_cannot_be_attached_to_room_history() -> None:
+    batch = SyncBatch(uuid4(), 1, (SyncRecord(RecordKind.LOSS, ROOM, {"reason": "history page limit exhausted"}),))
+    admission = _validate_ingestion_batch(batch, account_id=ACCOUNT)
+    [record] = admission.records
+    with pytest.raises(IngestionBatchValidationError):
+        journal.validate_ingestion_batch_admission(
+            replace(admission, records=(replace(record, disposition=IngestionRecordDisposition.ROOM_HISTORY),)),
+        )
 
 
 def message(event_id: str) -> SyncRecord:
