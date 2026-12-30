@@ -130,8 +130,6 @@ class PendingEvent:
     claim: TurnClaim | None = None
     notice: QueuedHumanNoticeReservation | None = None
     selection: InteractiveSelectionDispatch | None = None
-    # This bot will not answer the direct scheduled wake locally, but may still route it at dispatch.
-    scheduled_observer: bool = False
 
     def close(self) -> None:
         """Release this event's claim and queued notice when it will not dispatch; idempotent."""

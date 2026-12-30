@@ -34,6 +34,7 @@ from mindroom.matrix_content_keys import (
     SILENT_SCHEDULE_RUN_CONTENT_KEY,
 )
 from mindroom.matrix_identifiers import storable_matrix_id
+from mindroom.reply_lifecycle import ReplyState
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.turn_restrictions import TurnRestrictions, from_legacy_hook_source, parse_turn_restrictions
 
@@ -77,7 +78,7 @@ from .projection import ProjectedEvent, project, scrub_redacted_projection
 from .schema import PENDING_STATE, SETTLED_STATE
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
     from .backend import Row, Transaction
 
@@ -1408,8 +1409,9 @@ def has_pending_scheduled_task(
     task_id: str,
     principal_ids: tuple[str, ...],
     owner_sender: str | None,
+    team_user_ids: frozenset[str] = frozenset(),
 ) -> bool:
-    """Check pending sources directly, including those held by approval continuations."""
+    """Check whether a previous wake of this task still owes work."""
     if not principal_ids:
         return False
     placeholders = ", ".join("?" for _ in principal_ids)
@@ -1427,35 +1429,117 @@ def has_pending_scheduled_task(
         """,  # noqa: S608 - only bound parameter markers are interpolated
         (room_id, *principal_ids, owner_sender),
     )
-    return any(_is_scheduled_task_wake(row, task_id) for row in rows)
+    pending: dict[str, set[str]] = {}
+    independent: set[tuple[str, str]] = set()
+    responders = (
+        {
+            matrix_user_of_principal(principal)
+            for principal in principal_ids
+            if agent_of_principal(principal) != ROUTER_AGENT_NAME
+        }
+        if team_user_ids
+        else set()
+    )
+    for row in rows:
+        content = _scheduled_task_wake_content(row, task_id)
+        if content is None:
+            continue
+        if row["kind"] == EventKind.ROUTE:
+            return True
+        event_id, principal = str(row["event_id"]), str(row["principal_id"])
+        pending.setdefault(event_id, set()).add(principal)
+        if team_user_ids and _independent_schedule_addressee(content, principal, responders, team_user_ids):
+            independent.add((event_id, principal))
+
+    finished: set[str] = set()
+    for witness in _scheduled_reply_witnesses(transaction, room_id, principal_ids, pending):
+        event_id, principal, state = witness["event_id"], witness["principal_id"], witness["state"]
+        if state in (ReplyState.ACTIVE, ReplyState.PAUSED) or (witness["held"] and principal in pending[event_id]):
+            return True
+        if state is not None:
+            finished.add(event_id)
+            independent.discard((event_id, principal))
+    # No witness means the wake might still be queued, even if a steward has already handed it off.
+    return bool(independent or pending.keys() - finished)
 
 
-def _is_scheduled_task_wake(row: Row, task_id: str) -> bool:
+def _scheduled_reply_witnesses(
+    transaction: Transaction,
+    room_id: str,
+    principal_ids: tuple[str, ...],
+    event_ids: Iterable[str],
+) -> list[Row]:
+    """Find direct and routed reply owners, and exact sources still held by approvals."""
+    placeholders = ", ".join("?" for _ in principal_ids)
+    return turn_rows.fetch_in(
+        transaction,
+        f"""
+        SELECT source.event_id, source.principal_id, reply.state, holder.approval_id IS NOT NULL AS held
+        FROM reply_span_sources AS source
+        LEFT JOIN reply_spans AS span
+          ON span.principal_id = source.principal_id AND span.span_id = source.span_id
+          AND source.role IN ('logical', 'discovery')
+        LEFT JOIN reply_messages AS reply
+          ON reply.principal_id = span.principal_id AND reply.reply_id = span.reply_id
+          AND reply.last_span_id = span.span_id AND reply.room_id = ?
+        LEFT JOIN approval_continuations AS holder
+          ON holder.principal_id = source.principal_id AND holder.span_id = source.span_id AND source.role = 'pending'
+        WHERE source.principal_id IN ({placeholders}) AND source.event_id IN ({{in}})
+          AND (reply.reply_id IS NOT NULL OR holder.approval_id IS NOT NULL)
+        """,  # noqa: S608 - only bound parameter markers are interpolated
+        (room_id, *principal_ids),
+        event_ids,
+    )
+
+
+def _independent_schedule_addressee(
+    content: dict[str, object],
+    principal_id: str,
+    responders: set[str],
+    team_user_ids: frozenset[str],
+) -> bool:
+    # Agent-only mentions ask for one ad hoc team. Configured teams can answer independently of other mentions.
+    mentions = content.get("m.mentions")
+    user_ids = mentions.get("user_ids") if isinstance(mentions, dict) else None
+    if not isinstance(user_ids, list):
+        return False
+    addressed = {user_id for user_id in user_ids if isinstance(user_id, str) and user_id in responders}
+    return (
+        len(addressed) > 1
+        and matrix_user_of_principal(principal_id) in addressed
+        and not addressed.isdisjoint(team_user_ids)
+    )
+
+
+def _scheduled_task_wake_content(row: Row, task_id: str) -> dict[str, object] | None:
     try:
         source = json.loads(row["source_json"])
     except (TypeError, ValueError):
         logger.exception("journal_event_row_unreadable", event_id=row["event_id"])
-        return False
+        return None
     content = source.get("content") if isinstance(source, dict) else None
     if not isinstance(content, dict):
-        return False
+        return None
     kind = row["kind"]
     if kind == EventKind.ROUTE:
         # Ingress authenticated the steward; only the addressed responder owns this route.
         route = content.get(ROUTE_EVENT_TYPE)
         if not isinstance(route, dict) or route.get("entity") != matrix_user_of_principal(row["principal_id"]):
-            return False
+            return None
     origin = source_kind_from_content(content)
     if origin == SILENT_SCHEDULE_SOURCE_KIND:
         run = content.get(SILENT_SCHEDULE_RUN_CONTENT_KEY)
-        return (
+        is_wake = (
             kind in (EventKind.SCHEDULE_TRIGGER, EventKind.ROUTE)
             and isinstance(run, dict)
             and run.get("task_id") == task_id
         )
-    return content.get(SCHEDULED_TASK_ID_KEY) == task_id and (
-        kind == EventKind.ROUTE or (kind in (EventKind.MESSAGE, EventKind.MEDIA) and origin == SCHEDULED_SOURCE_KIND)
-    )
+    else:
+        is_wake = content.get(SCHEDULED_TASK_ID_KEY) == task_id and (
+            kind == EventKind.ROUTE
+            or (kind in (EventKind.MESSAGE, EventKind.MEDIA) and origin == SCHEDULED_SOURCE_KIND)
+        )
+    return content if is_wake else None
 
 
 def pending_thread_events_after(

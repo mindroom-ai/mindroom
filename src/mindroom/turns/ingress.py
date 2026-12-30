@@ -35,8 +35,6 @@ from mindroom.dispatch_source import (
     IMAGE_SOURCE_KIND,
     MEDIA_SOURCE_KIND,
     MESSAGE_SOURCE_KIND,
-    SCHEDULED_SOURCE_KIND,
-    SILENT_SCHEDULE_SOURCE_KIND,
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
     VOICE_SOURCE_KIND,
 )
@@ -300,13 +298,6 @@ class TurnIngress:
             facts=facts,
             ticket=ticket,
             coalescing_key=requester_coalescing_key(room.room_id, coalescing_thread_id, facts.lane_requester_id),
-            # A steward that cannot answer may still route a direct wake when it dispatches.
-            scheduled_observer=(
-                not may_be_for_me
-                and facts.sender_is_managed
-                and facts.source_kind in (SCHEDULED_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND)
-                and not facts.routed_event_ids
-            ),
         )
         if may_be_for_me:
             mark_waiting_for_approval(self.deps, target, envelope)
@@ -721,7 +712,6 @@ class TurnIngress:
         facts: IngressFacts,
         ticket: IngressTicket,
         coalescing_key: CoalescingKey,
-        scheduled_observer: bool = False,
     ) -> None:
         """Route one prepared inbound event through the live coalescing gate."""
         dispatch_timing = get_dispatch_pipeline_timing(event.source)
@@ -744,7 +734,6 @@ class TurnIngress:
             ),
             room=room,
             facts=facts,
-            scheduled_observer=scheduled_observer,
         )
         ticket.admit(coalescing_key, pending_event)
         emit_elapsed_timing(
