@@ -148,6 +148,7 @@ from mindroom.router.judgment import ResponderSelection
 from mindroom.router.relay import execute_router_relay
 from mindroom.runtime_shutdown import ORDERLY_SHUTDOWN
 from mindroom.scheduling.executor import _prepare_scheduled_trigger
+from mindroom.scheduling.runtime import _TaskRunner
 from mindroom.scheduling.tasks import ScheduledWorkflow
 from mindroom.steward_duties import runs_room_hooks
 from mindroom.thread_models import resolve_thread_model_override
@@ -207,6 +208,7 @@ from tests.runtime_fixture_helpers import (
     runtime_paths_for,
     test_runtime_paths,
 )
+from tests.scheduling_helpers import persist_schedule_writer, scheduled_task_runtime, scheduling_bot
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.delivery import parsed_route
 from tests.support.turn_deps import unwrap_extracted_collaborator
@@ -6063,6 +6065,96 @@ async def test_router_relay_keeps_original_alias_unsettled_through_gate_handoff(
         release_normalization.set()
         await delivery
     assert not harness.turn_store.has_live_turn_claim(original_event_id)
+
+
+@pytest.mark.asyncio
+async def test_same_thread_schedule_counts_its_queued_copy_before_dispatch(  # noqa: PLR0915
+    config: Config,
+    tmp_path: Path,
+) -> None:
+    """The posting agent's wake counts behind a human reply even with another agent in the room."""
+    harness = _build_harness(config, tmp_path)
+    room = _room_with_members(config, "general", "research", ROUTER_AGENT_NAME)
+    owner = _entity_user_id(config, "general")
+    lifecycle = ResponseLifecycleCoordinator()
+    harness.runner.lifecycle_coordinator = lifecycle  # type: ignore[assignment]
+    waiting = asyncio.Event()
+
+    async def wait_until_idle(room_id: str, thread_id: str | None) -> None:
+        waiting.set()
+        await lifecycle.wait_for_thread_idle(room_id, thread_id)
+
+    harness.gate = CoalescingGate(
+        dispatch_turn=harness.dispatcher.handle_prepared_turn,
+        debounce_seconds=lambda: 0.0,
+        is_shutting_down=lambda: False,
+        wait_for_thread_response_idle=wait_until_idle,
+        active_thread_ids_for_room=lifecycle.active_thread_ids_for_room,
+    )
+    _replace_harness_deps(harness, coalescing_gate=harness.gate)
+    journal_dispatcher = _obligation_runner(
+        harness,
+        tracking_path=tmp_path / "tracking",
+        matrix_user_id=owner,
+        entity_name="general",
+        room=room,
+    )
+    client = make_matrix_client_mock(user_id=owner)
+    client.rooms = {room.room_id: room}
+    bot = scheduling_bot(client, agent_name="general")
+    bot.ingress_validator = harness.ingress.deps.ingress
+    scheduling = scheduled_task_runtime(runtime_paths_for(config), bot, config=config)
+    runner = _TaskRunner(scheduling, "general", room.room_id, "slot", legacy_id="daily")
+    wake = _scheduled_fire_event(
+        config,
+        extra_content={
+            "m.relates_to": {"rel_type": "m.thread", "event_id": _THREAD_ROOT},
+            content_keys.SCHEDULED_TASK_ID_KEY: "daily",
+        },
+    )
+    reader = harness.ingress.deps.resolver.deps.conversation_reader
+    reader.read.side_effect = harness.journal_principal.read_conversation
+    await admit_dispatch_event(
+        journal_dispatcher,
+        room,
+        _text_event("Check the queue", event_id=_THREAD_ROOT),
+        EventKind.MESSAGE,
+        EventClass.CONTEXT_ONLY,
+    )
+    try:
+        async with asyncio.timeout(5), _hold_thread_response(lifecycle, sender=_SENDER):
+            assert not await runner._has_pending_wake(harness.journal_store, sender=bot)
+            await admit_dispatch_event(journal_dispatcher, room, wake, EventKind.MESSAGE, EventClass.ACTIONABLE)
+            await journal_dispatcher.drain_once()
+            await waiting.wait()
+            assert await runner._has_pending_wake(harness.journal_store, sender=bot)
+            bot.running = False
+            assert not await runner._has_pending_wake(harness.journal_store, sender=bot)
+            bot.running = True
+            scheduling._fenced.add(bot)
+            assert not await runner._has_pending_wake(harness.journal_store, sender=bot)
+            replacement = scheduling_bot(client, agent_name="general")
+            replacement.ingress_validator = harness.ingress.deps.ingress
+            scheduling.bots = lambda: {"general": replacement}
+            assert await runner._has_pending_wake(harness.journal_store, sender=replacement)
+            new_login = make_matrix_client_mock(user_id="@replacement:localhost")
+            new_login.rooms = client.rooms
+            replacement.client = new_login
+            persist_schedule_writer(runtime_paths_for(config), new_login.user_id, entity_name="general")
+            assert not await runner._has_pending_wake(harness.journal_store, sender=replacement)
+            persist_schedule_writer(runtime_paths_for(config), owner, entity_name="general")
+            assert await harness.turn_store.get_turn_record(wake.event_id) is None
+            reader.read.assert_not_awaited()
+            assert harness.policy.plan_turn_calls == 0
+            assert harness.runner.requests == []
+        assert (await harness.gate.drain_all()).completed
+        await harness.runner.settle_inbox_responses()
+        [request] = harness.runner.requests
+        assert request.response_envelope.target.resolved_thread_id == _THREAD_ROOT
+        assert request.response_envelope.origin.intent is TurnIntent.SCHEDULED_FIRE
+    finally:
+        await journal_dispatcher.store._backend.close()
+        await harness.journal_store.close()
 
 
 @pytest.mark.asyncio

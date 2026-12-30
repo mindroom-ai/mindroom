@@ -691,6 +691,7 @@ visibility = [
     "mindroom.workflow_runs.agent_nodes",
     "mindroom.tool_jobs.detached",
     "mindroom.workers.named",
+    "mindroom.scheduling.runtime",
 ]
 
 [[modules]]
@@ -10750,6 +10751,11 @@ depends_on = [
     "mindroom.scheduling.legacy_schedules",
     "mindroom.scheduling.slots",
     "mindroom.approval.manager",
+    "mindroom.authorization",
+    "mindroom.constants",
+    "mindroom.event_journal",
+    "mindroom.matrix.room_membership",
+    "mindroom.thread_utils",
     "mindroom.matrix_content_keys",
     "mindroom.entity_resolution",
     "mindroom.failure_text",
