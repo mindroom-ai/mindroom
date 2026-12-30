@@ -490,25 +490,23 @@ class TestFileWatcherReload:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """A reload that loses the race to a concurrent commit is discarded entirely."""
-        before = api_snapshot(loaded_app)
-        runtime_paths = before.runtime_paths
+        state = config_lifecycle.require_api_state(loaded_app)
+        runtime_paths = state.snapshot.runtime_paths
         real_load = load_config_attempt
-        winning_edit = copy.deepcopy(VALID_CONFIG)
-        winning_edit["agents"]["test_agent"]["role"] = "Saved while loading"
 
-        def load_then_lose_race(paths: constants.RuntimePaths) -> ConfigLoad:
+        def load_then_lose_race(paths: constants.RuntimePaths, **_kwargs: object) -> ConfigLoad:
             attempt = real_load(paths)
-            commit_tool_change(winning_edit, paths, loaded=attempt.loaded_config())
+            with state.config_lock:
+                state.snapshot = config_lifecycle._published_snapshot(state.snapshot)
             return attempt
 
         monkeypatch.setattr(config_lifecycle, "load_config_attempt", load_then_lose_race)
+        racing_generation = state.snapshot.generation + 1
         published = config_lifecycle.load_config_into_app(runtime_paths, loaded_app)
         assert published.superseded
         assert published.config is not None
         # The concurrent commit's snapshot is left untouched by the stale load.
-        after = api_snapshot(loaded_app)
-        assert after.generation == before.generation + 1
-        assert after.runtime_config.agents["test_agent"].role == "Saved while loading"
+        assert api_snapshot(loaded_app).generation == racing_generation
 
 
 class TestExternalWriterPublishing:

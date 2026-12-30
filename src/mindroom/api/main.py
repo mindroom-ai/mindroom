@@ -534,8 +534,10 @@ def bind_external_trigger_runtime(
 ) -> None:
     """Attach Matrix delivery through each trigger's target to one API app while it serves the config the bots run.
 
-    The trigger endpoint authorizes against the live API snapshot and the receiving
-    bot enforces its own config, so both must agree before delivery binds.
+    The trigger endpoint authorizes against the API snapshot and the receiving
+    bot enforces its own config, so while a dashboard save the runtime has not
+    applied yet is published, delivery stays unavailable; the reload that
+    applies the save binds again.
     """
     snapshot = config_lifecycle.require_api_state(api_app).snapshot
     app_state = get_app_state(api_app)
@@ -619,7 +621,7 @@ async def _commit_dashboard_save(
         build,
         expected_generation=expected_generation,
     )
-    _set_config_generation_header(response, published.editor_generation)
+    _set_config_generation_header(response, published.generation)
     return {"success": True}
 
 
@@ -725,8 +727,8 @@ async def load_config(
     _user: Annotated[AuthUser, Depends(verify_user)],
 ) -> dict[str, Any]:
     """Return the committed configuration as authored, with its generation and state headers."""
-    generation = config_lifecycle.config_editor_generation(request)
-    config = config_lifecycle.read_authored_config(request)
+    generation = config_lifecycle.committed_generation(request)
+    config, _ = config_lifecycle.read_committed_runtime_config(request, editor=True)
     _set_config_generation_header(response, generation)
     # Keep config state metadata in headers so the payload is the config itself.
     response.headers[config_lifecycle.CONFIG_USES_INCLUDES_HEADER] = (
@@ -761,7 +763,7 @@ async def get_raw_config_source(
     _user: Annotated[AuthUser, Depends(verify_user)],
 ) -> dict[str, Any]:
     """Return the raw config source text for recovery editing."""
-    generation = config_lifecycle.config_editor_generation(request)
+    generation = config_lifecycle.committed_generation(request)
     payload: dict[str, Any] = {
         "source": config_lifecycle.read_raw_config_source(request),
         "uses_includes": config_lifecycle.config_uses_includes(request),

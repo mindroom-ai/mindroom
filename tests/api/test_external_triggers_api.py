@@ -32,7 +32,7 @@ from mindroom.api import main as api_main
 from mindroom.api.app_state import app_state as get_app_state
 from mindroom.api.auth import verify_user
 from mindroom.api.auth_user import AuthSource, AuthUser
-from mindroom.config.main import Config
+from mindroom.config.main import Config, ConfigRuntimeValidationError
 from mindroom.delivery_replay import DeliveryEventClaim, DeliveryReplayStore
 from mindroom.external_triggers import executor as trigger_executor
 from mindroom.external_triggers import heartbeat as trigger_heartbeat
@@ -53,7 +53,6 @@ from mindroom.external_triggers.store import (
 )
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.state import MatrixState, resolve_room_id
-from mindroom.orchestration.config_lifecycle import load_startup_config
 from mindroom.response_admission import ResponseAdmissionGate, admitted_response_decision
 from mindroom.thread_tags import ThreadTagsError, ThreadTagsPermissionError
 from tests.access_schema_support import refresh_memberships
@@ -70,6 +69,7 @@ if TYPE_CHECKING:
     from httpx import Response
 
     from mindroom.bot import AgentBot
+    from mindroom.orchestrator import _MultiAgentOrchestrator
 
 _OWNER = "@owner:example.org"
 # The trigger room by its Matrix ID, and by its config key, which it resolves to while a test records no Matrix ID.
@@ -410,7 +410,6 @@ def _trigger_api_context(
     monkeypatch: pytest.MonkeyPatch,
     *,
     private_research: bool = False,
-    reload_owned: bool = False,
 ) -> Iterator[TriggerApiContext]:
     private_key = Ed25519PrivateKey.generate()
     config_path = tmp_path / "config.yaml"
@@ -420,11 +419,8 @@ def _trigger_api_context(
         storage_path=tmp_path / "mindroom_data",
         process_env={"MATRIX_HOMESERVER": "http://localhost:8008"},
     )
-    if reload_owned:
-        asyncio.run(load_startup_config(runtime_paths, api_enabled=True))
-    else:
-        api_main.initialize_api_app(api_main.app, runtime_paths)
-        assert config_lifecycle.load_config_into_app(runtime_paths, api_main.app).loaded
+    api_main.initialize_api_app(api_main.app, runtime_paths)
+    assert config_lifecycle.load_config_into_app(runtime_paths, api_main.app).loaded
     _create_record(runtime_paths, config, _public_key_b64(private_key))
     api_main.unbind_external_trigger_runtime(api_main.app)
     _bind_runtime()
@@ -445,12 +441,6 @@ def _trigger_api_context(
 def trigger_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TriggerApiContext]:
     """Return one initialized API app with a tool-managed trigger record."""
     yield from _trigger_api_context(tmp_path, monkeypatch)
-
-
-@pytest.fixture
-def reload_owned_trigger_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TriggerApiContext]:
-    """Start with the same config publication as the embedded orchestrator."""
-    yield from _trigger_api_context(tmp_path, monkeypatch, reload_owned=True)
 
 
 @pytest.fixture
@@ -828,183 +818,155 @@ def test_delivery_uses_single_snapshot_for_auth_readiness_and_execute(
     assert execute_snapshots[0].owner_user_id == _OWNER
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("writer", ["file", "dashboard", "tool"])
-async def test_trigger_keeps_delivering_after_rejected_sync_mode_edit(
-    reload_owned_trigger_api: TriggerApiContext,
-    monkeypatch: pytest.MonkeyPatch,
-    writer: str,
-) -> None:
-    """The editor sees and can repair the saved YAML without replacing the live trigger config or binding."""
-    trigger_api = reload_owned_trigger_api
-    paths = trigger_api.runtime_paths
-    app = api_main.app
-    client = trigger_api.client
-    before = config_lifecycle.require_api_state(app).snapshot
-    assert before.runtime_config is not None
-    runtime = ready_runtime(before.runtime_config, paths)
-    binding = get_app_state(app).external_trigger_runtime
-    assert binding is not None
-    bot = binding.target_bot("research")
-    assert bot is not None
-    bot.stored_sync_mode = "classic"
-    install_bots(runtime, {"research": bot})
-    api_main.bind_embedded_runtime(app, runtime.embedded_runtime())
-    execute = AsyncMock(return_value="$matrix-event")
-    monkeypatch.setattr(external_triggers_api, "execute_external_trigger", execute)
-    monkeypatch.setitem(app.dependency_overrides, verify_user, lambda: AuthUser(_OWNER, None, AuthSource.STANDALONE))
-    assert _post_signed(trigger_api, nonce="before-rejection").status_code == 202
-
-    generation_header = config_lifecycle.CONFIG_GENERATION_HEADER
-    original_editor_generation = client.post("/api/config/load").headers[generation_header]
-    edit = {**before.runtime_config.authored_model_dump(), "matrix_sync": {"mode": "sliding"}}
-    if writer == "dashboard":
-        client.put(
-            "/api/config/save",
-            json=edit,
-            headers={generation_header: original_editor_generation},
-        ).raise_for_status()
-    elif writer == "tool":
-        commit_tool_change(edit, paths, loaded=before.runtime_config)
-    else:
-        paths.config_path.write_text(yaml.safe_dump(edit), encoding="utf-8")
-    if writer != "file":
-        assert _post_signed(trigger_api, body=_body(event_id="pre-reload"), nonce="pre-reload").status_code == 202
-
-    await runtime.config_reload._apply_queued_config_reload()
-
-    assert runtime.config_reload.status.status == "failed"
-    assert _post_signed(trigger_api, body=_body(event_id="after-rejection"), nonce="after-rejection").status_code == 202
-    assert execute.call_args.kwargs["config"] is before.runtime_config
-    authored = client.post("/api/config/load")
-    assert authored.json()["matrix_sync"]["mode"] == "sliding"
-    assert authored.headers[generation_header] != original_editor_generation
-    restored = before.runtime_config.authored_model_dump()
-    stale = client.put("/api/config/save", json=restored, headers={generation_header: original_editor_generation})
-    assert stale.status_code == 409
-    raw = client.get("/api/config/raw")
-    assert yaml.safe_load(raw.json()["source"])["matrix_sync"]["mode"] == "sliding"
-    assert raw.headers[generation_header] == authored.headers[generation_header]
-    saved = client.put(
-        "/api/config/raw",
-        json={"source": yaml.safe_dump(restored)},
-        headers={generation_header: raw.headers[generation_header]},
-    )
-    assert saved.status_code == 200
-    assert config_lifecycle.require_api_state(app).snapshot.runtime_config is before.runtime_config
-
-    await runtime.config_reload._apply_queued_config_reload()
-
-    assert runtime.config_reload.status.status == "applied"
-    assert client.post("/api/config/load").headers[generation_header] == saved.headers[generation_header]
-    assert _post_signed(trigger_api, body=_body(event_id="after-restore"), nonce="after-restore").status_code == 202
-
-
-@pytest.mark.asyncio
-async def test_trigger_starts_when_mode_edit_saved_before_matrix_startup(
-    reload_owned_trigger_api: TriggerApiContext,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A save while Matrix is unavailable must not prevent the startup config from binding delivery."""
-    trigger_api = reload_owned_trigger_api
-    app = api_main.app
-    client = trigger_api.client
-    startup = config_lifecycle.require_api_state(app).snapshot.runtime_config
+@pytest.fixture
+def guarded_trigger_runtime(trigger_api: TriggerApiContext, monkeypatch: pytest.MonkeyPatch) -> _MultiAgentOrchestrator:
+    """Lend the dashboard a fleet with a running trigger target using classic sync."""
+    startup = config_lifecycle.require_api_state(api_main.app).snapshot.runtime_config
     assert startup is not None
     runtime = ready_runtime(startup, trigger_api.runtime_paths)
-    runtime.running = False
-    binding = get_app_state(app).external_trigger_runtime
+    binding = get_app_state(api_main.app).external_trigger_runtime
     assert binding is not None
-    api_main.unbind_external_trigger_runtime(app)
-    api_main.bind_embedded_runtime(app, runtime.embedded_runtime())
-    monkeypatch.setitem(app.dependency_overrides, verify_user, lambda: AuthUser(_OWNER, None, AuthSource.STANDALONE))
-    monkeypatch.setattr(external_triggers_api, "execute_external_trigger", AsyncMock(return_value="$matrix-event"))
-    monkeypatch.setattr("mindroom.orchestration.config_lifecycle._CONFIG_RELOAD_DEBOUNCE_SECONDS", 0)
-
-    edit = {**startup.authored_model_dump(), "matrix_sync": {"mode": "sliding"}}
-    assert client.put("/api/config/save", json=edit).status_code == 200
-    lifecycle = runtime.config_reload
-    lifecycle.request_reload()
-    assert lifecycle._reload_task is not None
-    await asyncio.wait_for(lifecycle._reload_task, timeout=2)
-    assert client.post("/api/config/load").json()["matrix_sync"]["mode"] == "sliding"
-
     bot = binding.target_bot("research")
     assert bot is not None
     bot.stored_sync_mode = "classic"
     install_bots(runtime, {"research": bot})
-    runtime.running = True
-    api_main.bind_external_trigger_runtime(app, runtime_config=startup, target_bot=binding.target_bot)
-    lifecycle.startup_published(startup)
-    assert lifecycle._reload_task is not None
-    await asyncio.wait_for(lifecycle._reload_task, timeout=2)
+    _bind_config_runtime(runtime, monkeypatch)
+    return runtime
 
-    assert lifecycle.status.status == "failed"
-    assert _post_signed(trigger_api).status_code == 202
+
+def test_sync_mode_writers_refuse_before_publish(
+    trigger_api: TriggerApiContext,
+    guarded_trigger_runtime: _MultiAgentOrchestrator,
+) -> None:
+    """Dashboard and tool writes reject incompatible modes without changing bytes or generation."""
+    paths, client = trigger_api.runtime_paths, trigger_api.client
+    startup = guarded_trigger_runtime.config
+    header = config_lifecycle.CONFIG_GENERATION_HEADER
+    generation = client.post("/api/config/load").headers[header]
+    original = paths.config_path.read_bytes()
+    rejected = {**startup.authored_model_dump(), "matrix_sync": {"mode": "sliding"}}
+    for endpoint, payload in [("save", rejected), ("raw", {"source": yaml.safe_dump(rejected)})]:
+        response = client.put(f"/api/config/{endpoint}", json=payload, headers={header: generation})
+        assert response.status_code == 422
+        assert "research" in response.text
+        assert "matrix_sync.mode: classic" in response.text
+    with pytest.raises(ConfigRuntimeValidationError, match=r"research.*matrix_sync\.mode: classic"):
+        commit_tool_change(rejected, paths, loaded=startup)
+    assert paths.config_path.read_bytes() == original
+    assert client.post("/api/config/load").headers[header] == generation
+    assert not guarded_trigger_runtime.response_admission_gate.closed
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("incompatible_last", [True, False], ids=["same-then-mode", "mode-then-same"])
-async def test_consecutive_saves_leave_trigger_on_applied_config(
-    reload_owned_trigger_api: TriggerApiContext,
+async def test_rejected_sync_mode_edit_preserves_trigger_delivery_and_recovery(
+    trigger_api: TriggerApiContext,
+    guarded_trigger_runtime: _MultiAgentOrchestrator,
     monkeypatch: pytest.MonkeyPatch,
-    incompatible_last: bool,
 ) -> None:
-    """Neither save may publish live; a rejected or unchanged reload leaves delivery available."""
-    trigger_api = reload_owned_trigger_api
-    app, client = api_main.app, trigger_api.client
-    before = config_lifecycle.require_api_state(app).snapshot
-    assert before.runtime_config is not None
-    runtime = ready_runtime(before.runtime_config, trigger_api.runtime_paths)
-    binding = get_app_state(app).external_trigger_runtime
-    assert binding is not None
-    bot = binding.target_bot("research")
-    assert bot is not None
-    bot.stored_sync_mode = "classic"
-    install_bots(runtime, {"research": bot})
-    api_main.bind_embedded_runtime(app, runtime.embedded_runtime())
-    monkeypatch.setattr(external_triggers_api, "execute_external_trigger", AsyncMock(return_value="$matrix-event"))
-    monkeypatch.setitem(app.dependency_overrides, verify_user, lambda: AuthUser(_OWNER, None, AuthSource.STANDALONE))
-
-    authored = before.runtime_config.authored_model_dump()
-    incompatible = {**authored, "matrix_sync": {"mode": "sliding"}}
-    same_mode = {**authored, "defaults": {"enable_streaming": False}}
-    first, second = (same_mode, incompatible) if incompatible_last else (incompatible, authored)
+    """Refuse a direct edit without rewriting it, and keep delivering triggers while the operator repairs it."""
+    paths, client = trigger_api.runtime_paths, trigger_api.client
+    runtime = guarded_trigger_runtime
+    startup = runtime.config
+    execute = AsyncMock(return_value="$matrix-event")
+    monkeypatch.setattr(external_triggers_api, "execute_external_trigger", execute)
+    assert _post_signed(trigger_api).status_code == 202
     header = config_lifecycle.CONFIG_GENERATION_HEADER
-    first_save = client.put("/api/config/save", json=first, headers={header: str(before.editor_generation)})
-    first_save.raise_for_status()
-    second_save = client.put("/api/config/save", json=second, headers={header: first_save.headers[header]})
-    second_save.raise_for_status()
-
+    generation = client.post("/api/config/load").headers[header]
+    repair = {"source": paths.config_path.read_text(encoding="utf-8")}
+    accepted = startup.authored_model_dump()
+    source = yaml.safe_dump(accepted) + "matrix_sync: !include sync.yaml\n"
+    sync = paths.config_path.with_name("sync.yaml")
+    sync.write_text("mode: sliding\n")
+    paths.config_path.write_text(source, encoding="utf-8")
     await runtime.config_reload._apply_queued_config_reload()
+    assert runtime.config_reload.status.status == "failed"
+    assert paths.config_path.read_text(encoding="utf-8") == source
+    assert _post_signed(trigger_api, body=_body(event_id="after-veto"), nonce="after-veto").status_code == 202
+    assert execute.call_args.kwargs["config"] is startup
+    authored = client.post("/api/config/load")
+    assert authored.status_code == 422
+    assert "matrix_sync.mode: classic" in authored.text
+    assert client.put("/api/config/save", json=accepted, headers={header: generation}).status_code == 409
+    raw = client.get("/api/config/raw")
+    assert raw.json()["source"] == source
+    assert raw.json()["uses_includes"] is True
+    assert raw.headers[header] != generation
 
-    assert runtime.config_reload.status.status == ("failed" if incompatible_last else "applied")
-    assert _post_signed(trigger_api).status_code == 202
-    assert config_lifecycle.require_api_state(app).snapshot.generation == before.generation
-    loaded = client.post("/api/config/load")
-    assert loaded.json().get("matrix_sync") == second.get("matrix_sync")
-    assert loaded.headers[header] == second_save.headers[header]
+    newer = "mode: sliding\n# Newer operator edit\n"
+    sync.write_text(newer)
+    assert client.put("/api/config/raw", json=repair, headers={header: raw.headers[header]}).status_code == 409
+    assert paths.config_path.read_text(encoding="utf-8") == source
+    assert sync.read_text() == newer
+    await runtime.config_reload._apply_queued_config_reload()
+    raw = client.get("/api/config/raw")
+    saved = client.put("/api/config/raw", json=repair, headers={header: raw.headers[header]})
+    assert saved.status_code == 200
+    await runtime.config_reload._apply_queued_config_reload()
+    assert runtime.config_reload.status.status == "applied"
+    assert client.post("/api/config/load").headers[header] == saved.headers[header]
+    assert _post_signed(trigger_api, body=_body(event_id="after-repair"), nonce="after-repair").status_code == 202
 
 
-def test_invalid_saved_config_does_not_interrupt_trigger_delivery(
-    reload_owned_trigger_api: TriggerApiContext,
+@pytest.mark.asyncio
+async def test_refused_mode_edit_does_not_run_access_migration(
+    trigger_api: TriggerApiContext,
+    guarded_trigger_runtime: _MultiAgentOrchestrator,
+) -> None:
+    """Runtime validation precedes any migration write to the operator's file."""
+    path = trigger_api.runtime_paths.config_path
+    original = path.read_text(encoding="utf-8")
+    source = original + "access_model: room_membership\nmatrix_sync: {mode: sliding}\n"
+    path.write_text(source, encoding="utf-8")
+    await guarded_trigger_runtime.config_reload._apply_queued_config_reload()
+    assert guarded_trigger_runtime.config_reload.status.status == "failed"
+    assert path.read_text(encoding="utf-8") == source
+    assert not path.with_suffix(".yaml.pre-membership-access").exists()
+
+
+def _bind_config_runtime(runtime: _MultiAgentOrchestrator, monkeypatch: pytest.MonkeyPatch) -> None:
+    app = api_main.app
+    monkeypatch.setattr(get_app_state(app), "embedded", runtime.embedded_runtime())
+    monkeypatch.setitem(app.dependency_overrides, verify_user, lambda: AuthUser(_OWNER, None, AuthSource.STANDALONE))
+
+
+@pytest.mark.asyncio
+async def test_mode_edit_before_fleet_exists_cannot_preempt_startup(
+    trigger_api: TriggerApiContext,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The editor surfaces a failed disk load without invalidating the applied config."""
-    trigger_api = reload_owned_trigger_api
-    app, paths = api_main.app, trigger_api.runtime_paths
-    before = config_lifecycle.require_api_state(app).snapshot
-    monkeypatch.setattr(external_triggers_api, "execute_external_trigger", AsyncMock(return_value="$matrix-event"))
-    monkeypatch.setitem(app.dependency_overrides, verify_user, lambda: AuthUser(_OWNER, None, AuthSource.STANDALONE))
-    paths.config_path.write_text("agents: not-a-mapping\n", encoding="utf-8")
+    """An API save cannot switch a retained bot's mode while startup still waits for Matrix."""
+    paths, client = trigger_api.runtime_paths, trigger_api.client
+    startup = config_lifecycle.require_api_state(api_main.app).snapshot.runtime_config
+    assert startup is not None
+    runtime = ready_runtime(startup, paths)
+    runtime.running = False
+    _bind_config_runtime(runtime, monkeypatch)
+    original = paths.config_path.read_bytes()
+    edit = {**startup.authored_model_dump(), "matrix_sync": {"mode": "sliding"}}
+    response = client.put("/api/config/save", json=edit)
+    assert response.status_code == 422
+    assert "research" in response.text
+    assert "matrix_sync.mode: classic" in response.text
+    assert paths.config_path.read_bytes() == original
 
-    assert not config_lifecycle.load_config_into_app(paths, app).loaded
 
-    assert trigger_api.client.post("/api/config/load").status_code == 422
-    assert _post_signed(trigger_api).status_code == 202
-    after = config_lifecycle.require_api_state(app).snapshot
-    assert after.generation == before.generation
-    assert after.editor_generation == before.editor_generation + 1
+def test_saved_knowledge_base_is_readable_before_reload(
+    trigger_api: TriggerApiContext,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The Knowledge page can list files immediately after an ordinary save."""
+    paths, client = trigger_api.runtime_paths, trigger_api.client
+    startup = config_lifecycle.require_api_state(api_main.app).snapshot.runtime_config
+    assert startup is not None
+    runtime = ready_runtime(startup, paths)
+    _bind_config_runtime(runtime, monkeypatch)
+    (tmp_path / "notes").mkdir()
+    (tmp_path / "notes" / "first.md").write_text("# Synthetic knowledge\n")
+    edit = {**startup.authored_model_dump(), "knowledge_bases": {"notes": {"path": str(tmp_path / "notes")}}}
+    assert client.put("/api/config/save", json=edit).status_code == 200
+    assert client.get("/api/knowledge/bases/notes/files").status_code == 200
+    assert "notes" not in runtime.config.knowledge_bases
 
 
 def test_post_external_trigger_accepts_private_agent_target(

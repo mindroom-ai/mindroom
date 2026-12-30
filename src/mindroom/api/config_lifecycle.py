@@ -6,6 +6,7 @@ import threading
 import weakref
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
+from enum import Enum, auto
 from typing import TYPE_CHECKING
 
 from fastapi import FastAPI, HTTPException, Request
@@ -14,12 +15,14 @@ from mindroom.api.app_state import app_state
 from mindroom.config.commit import ConfigCommit, ConfigComposedFromIncludesError, write_config_commit
 from mindroom.config.load_attempt import (
     ConfigLoad,
+    SyncModeChangeError,
     config_error_detail,
     load_config_attempt,
 )
 from mindroom.config.main import (
     CONFIG_LOAD_USER_ERROR_TYPES,
     Config,
+    ConfigFileChangedError,
     ConfigRuntimeValidationError,
 )
 from mindroom.event_journal.opening import pending_event_journal_restart
@@ -34,6 +37,7 @@ if TYPE_CHECKING:
     from fastapi.requests import HTTPConnection
 
     from mindroom import constants
+    from mindroom.api.app_state import EmbeddedRuntime
     from mindroom.oauth.providers import OAuthProvider
 
 __all__ = [
@@ -48,17 +52,14 @@ __all__ = [
     "commit_config",
     "commit_dashboard_config",
     "committed_generation",
-    "config_editor_generation",
     "config_journal_pending_restart",
     "config_pending_restart",
     "config_uses_includes",
     "embedded_room_api_app",
     "last_good_runtime_config",
     "load_config_into_app",
-    "publish_runtime_config",
     "publish_runtime_paths",
     "read_app_committed_runtime_config",
-    "read_authored_config",
     "read_committed_runtime_config",
     "read_raw_config_source",
     "rebind_current_request_snapshot",
@@ -79,10 +80,15 @@ _REGISTERED_API_APPS_LOCK = threading.Lock()
 
 @dataclass
 class ApiSnapshot:
-    """The API's live config and the last observed config source.
+    """One published API runtime snapshot.
 
-    Runtime consumers bind to ``generation``; editors compare ``editor_generation``.
-    Writers also compare-and-swap on ``revision``, which advances on every publication.
+    ``generation`` is what consumers bind to, so it only advances when the
+    config they see actually changes. ``revision`` advances on every
+    publication without exception, including ones that deliberately leave the
+    generation alone -- a refused or failed load. Writers compare-and-swap on
+    ``revision``: a request that pinned a snapshot before such a publication
+    would otherwise still pass a generation check and commit its stale copy of
+    the payload over whatever the operator had just edited on disk.
     """
 
     generation: int
@@ -92,14 +98,6 @@ class ApiSnapshot:
     load_error: Exception | None = None
     source_fingerprint: str | None = None
     uses_includes: bool = False
-    editor_generation: int = 0
-    saved_config: Config | None = None
-    runtime_owned: bool = False
-
-    @property
-    def authored_config(self) -> Config | None:
-        """Return the last validated editor config."""
-        return self.saved_config or self.runtime_config
 
 
 def snapshot_oauth_providers(snapshot: ApiSnapshot) -> Mapping[str, OAuthProvider]:
@@ -155,15 +153,16 @@ def embedded_room_api_app(runtime_paths: constants.RuntimePaths) -> FastAPI | No
         return matches[0] if len(matches) == 1 else None
 
 
-def _registered_api_states() -> dict[int, ApiState]:
-    """Return live config states; the caller holds the registry lock."""
-    states = {}
+def _registered_api_states() -> list[tuple[ApiState, EmbeddedRuntime | None]]:
+    """Return live API states and their embedded runtimes; the caller holds the registry lock."""
+    states: list[tuple[ApiState, EmbeddedRuntime | None]] = []
     for api_app in list(_REGISTERED_API_APPS):
         try:
-            state = require_api_state(api_app)
+            state = app_state(api_app)
         except TypeError:
             continue
-        states[id(state)] = state
+        if state.api_state is not None:
+            states.append((state.api_state, state.embedded))
     return states
 
 
@@ -211,49 +210,33 @@ def _request_or_current_snapshot(request: Request) -> ApiSnapshot:
     return require_api_state(request.app).snapshot
 
 
-def _publish_config_source(
-    current: ApiSnapshot,
-    config: Config | None,
+class _Keep(Enum):
+    """Default for a ``_published_snapshot`` field the caller leaves unchanged."""
+
+    FIELD = auto()
+
+
+def _published_snapshot(
+    snapshot: ApiSnapshot,
     *,
-    source_fingerprint: str | None,
-    uses_includes: bool,
-    load_error: Exception | None = None,
     increment_generation: bool = True,
-    bootstrap_runtime: bool = False,
+    runtime_paths: constants.RuntimePaths | _Keep = _Keep.FIELD,
+    runtime_config: Config | None | _Keep = _Keep.FIELD,
+    load_error: Exception | None | _Keep = _Keep.FIELD,
+    source_fingerprint: str | None | _Keep = _Keep.FIELD,
+    uses_includes: bool | _Keep = _Keep.FIELD,
 ) -> ApiSnapshot:
-    """Publish saved source, seeding live config only at bootstrap or for an app with no reload owner."""
-    publish_live = bootstrap_runtime or not current.runtime_owned
+    """Return ``snapshot`` with the given fields as one new publication, always with a fresh commit revision."""
     return replace(
-        current,
-        generation=current.generation + (publish_live and (increment_generation or bootstrap_runtime)),
-        editor_generation=current.editor_generation + increment_generation,
-        revision=current.revision + 1,
-        runtime_config=(config or current.runtime_config) if publish_live else current.runtime_config,
-        saved_config=config or current.authored_config,
-        load_error=load_error,
-        source_fingerprint=source_fingerprint,
-        uses_includes=uses_includes,
-        runtime_owned=current.runtime_owned or bootstrap_runtime,
+        snapshot,
+        generation=snapshot.generation + 1 if increment_generation else snapshot.generation,
+        revision=snapshot.revision + 1,
+        runtime_paths=snapshot.runtime_paths if runtime_paths is _Keep.FIELD else runtime_paths,
+        runtime_config=snapshot.runtime_config if runtime_config is _Keep.FIELD else runtime_config,
+        load_error=snapshot.load_error if load_error is _Keep.FIELD else load_error,
+        source_fingerprint=snapshot.source_fingerprint if source_fingerprint is _Keep.FIELD else source_fingerprint,
+        uses_includes=snapshot.uses_includes if uses_includes is _Keep.FIELD else uses_includes,
     )
-
-
-def publish_runtime_config(
-    api_app: FastAPI,
-    runtime_paths: constants.RuntimePaths,
-    config: Config,
-) -> None:
-    """Mirror what the reload owner put in service, leaving the editor's source alone."""
-    state = require_api_state(api_app)
-    with state.config_lock:
-        current = state.snapshot
-        if current.runtime_paths != runtime_paths or not current.runtime_owned or current.runtime_config is config:
-            return
-        state.snapshot = replace(
-            current,
-            generation=current.generation + 1,
-            revision=current.revision + 1,
-            runtime_config=config,
-        )
 
 
 def publish_runtime_paths(state: ApiState, runtime_paths: constants.RuntimePaths) -> bool:
@@ -262,11 +245,17 @@ def publish_runtime_paths(state: ApiState, runtime_paths: constants.RuntimePaths
     with _REGISTERED_API_APPS_LOCK, state.config_lock:
         current = state.snapshot
         changed = current.runtime_paths != runtime_paths
-        state.snapshot = replace(
-            ApiSnapshot(generation=current.generation, runtime_paths=runtime_paths) if changed else current,
-            generation=current.generation + 1,
-            editor_generation=current.editor_generation + 1,
-            revision=current.revision + 1,
+        state.snapshot = (
+            _published_snapshot(
+                current,
+                runtime_paths=runtime_paths,
+                runtime_config=None,
+                load_error=None,
+                source_fingerprint=None,
+                uses_includes=False,
+            )
+            if changed
+            else _published_snapshot(current)
         )
     return changed
 
@@ -289,11 +278,6 @@ def committed_generation(request: Request) -> int:
     return _request_or_current_snapshot(request).generation
 
 
-def config_editor_generation(request: Request) -> int:
-    """Return the generation against which the dashboard can save the authored config."""
-    return _request_or_current_snapshot(request).editor_generation
-
-
 def commit_config(runtime_paths: constants.RuntimePaths, commit: ConfigCommit, *, loaded: Config) -> None:
     """Commit a change derived from `loaded`, refusing it when the file changed since, and publish it."""
     _commit(runtime_paths, commit, loaded=loaded, writer=None)
@@ -308,12 +292,12 @@ def commit_dashboard_config(
     """Commit one dashboard save built against the request's snapshot, and return the published snapshot.
 
     Blocking: `build` validates the new config, which loads plugins, so callers run this in a worker thread.
-    A save replaces the whole config, so it is exempt from the file check and can repair a broken file no load
-    has read.
+    A save usually replaces the whole config, including a broken file no load has read. After a sync mode veto,
+    raw repair must still be based on the refused source.
     """
     state = require_api_state(request.app)
     pinned = bind_current_request_snapshot(request)
-    if expected_generation is not None and pinned.editor_generation != expected_generation:
+    if expected_generation is not None and pinned.generation != expected_generation:
         raise _stale_snapshot_error()
     try:
         commit = build(pinned.runtime_paths)
@@ -330,6 +314,8 @@ def commit_dashboard_config(
         )
     except HTTPException:
         raise
+    except ConfigFileChangedError as exc:
+        raise _stale_snapshot_error() from exc
     except ConfigComposedFromIncludesError as exc:
         # The code tells this permanent rejection apart from the retryable stale-write 409's plain string detail.
         raise HTTPException(
@@ -342,8 +328,7 @@ def commit_dashboard_config(
         raise HTTPException(status_code=500, detail=f"Failed to save configuration: {exc!s}") from exc
     assert published is not None
     # The save replaced exactly the pinned config: the writer's revision check proved nothing was published between.
-    if not published.runtime_owned:
-        _reconcile_knowledge_mode(pinned.runtime_config, commit.config, pinned.runtime_paths)
+    _reconcile_knowledge_mode(pinned.runtime_config, commit.config, pinned.runtime_paths)
     return published
 
 
@@ -370,26 +355,37 @@ def _commit(
     come before the config file lock.
     """
     with _REGISTERED_API_APPS_LOCK, ExitStack() as stack:
-        states = _registered_api_states()
+        registered = _registered_api_states()
+        states = {id(state): state for state, _ in registered}
         if writer is not None:
             states[id(writer.state)] = writer.state
         for state in sorted(states.values(), key=id):
             stack.enter_context(state.config_lock)
+        refused_source = None
         if writer is not None:
             current = writer.state.snapshot
             if current.revision != writer.pinned.revision or current.runtime_paths != writer.pinned.runtime_paths:
                 raise _stale_snapshot_error()
+            if isinstance(current.load_error, SyncModeChangeError):
+                if commit.structured:
+                    raise current.load_error
+                refused_source = current.source_fingerprint
         targets = [state for state in states.values() if state.snapshot.runtime_paths == runtime_paths]
+        for state, embedded in registered:
+            if state.snapshot.runtime_paths == runtime_paths and embedded and embedded.validate_config_change:
+                embedded.validate_config_change(commit.config)
         write_config_commit(
             runtime_paths,
             commit,
             loaded=loaded,
             committed_uses_includes=any(state.snapshot.uses_includes for state in targets),
+            expected_source_fingerprint=refused_source,
         )
         for state in targets:
-            state.snapshot = _publish_config_source(
+            state.snapshot = _published_snapshot(
                 state.snapshot,
-                commit.config,
+                runtime_config=commit.config,
+                load_error=None,
                 source_fingerprint=commit.config.source_fingerprint,
                 uses_includes=commit.config.uses_includes,
             )
@@ -415,12 +411,12 @@ def load_config_into_app(
     api_app: FastAPI,
     *,
     shutdown_pending: Callable[[], bool] | None = None,
-    bootstrap_runtime: bool = False,
+    validate: Callable[[Config], None] | None = None,
 ) -> ConfigLoad:
     """Load config from disk unless shutdown began or a newer commit won."""
     state = require_api_state(api_app)
     snapshot = state.snapshot
-    attempt = load_config_attempt(runtime_paths)
+    attempt = load_config_attempt(runtime_paths, validate=validate)
     with state.config_lock:
         if shutdown_pending is not None and shutdown_pending():
             return replace(attempt, superseded=True)
@@ -435,30 +431,31 @@ def load_config_into_app(
         same_source = (
             attempt.source_fingerprint is not None and attempt.source_fingerprint == current.source_fingerprint
         )
-        state.snapshot = _publish_config_source(
+        config = attempt.config or current.runtime_config
+        if isinstance(attempt.error, SyncModeChangeError) and (embedded := app_state(api_app).embedded):
+            config = embedded.active_config() if embedded.active_config is not None else config
+        state.snapshot = _published_snapshot(
             current,
-            attempt.config,
             increment_generation=not same_source,
+            runtime_config=config,
             load_error=attempt.error,
             source_fingerprint=attempt.source_fingerprint,
             uses_includes=attempt.uses_includes is True or (attempt.error is not None and current.uses_includes),
-            bootstrap_runtime=bootstrap_runtime,
         )
     return attempt
 
 
-def _loaded_config(config: Config | None, error: Exception | None) -> Config:
-    """Return a validated config or raise its load failure or the missing-config error."""
+def _loaded_runtime_config(snapshot: ApiSnapshot, *, editor: bool = False) -> tuple[Config, constants.RuntimePaths]:
+    """Return the snapshot's validated runtime config and runtime, or raise its load failure or the missing-config error."""
+    error = snapshot.load_error
+    if not editor and isinstance(error, SyncModeChangeError):
+        # The rejected source is visible to the editor, not to API runtime consumers.
+        error = None
     if isinstance(error, CONFIG_LOAD_USER_ERROR_TYPES):
         raise HTTPException(status_code=422, detail=config_error_detail(error))
-    if error is not None or config is None:
+    if error is not None or snapshot.runtime_config is None:
         raise HTTPException(status_code=500, detail="Failed to load configuration")
-    return config
-
-
-def _loaded_runtime_config(snapshot: ApiSnapshot) -> tuple[Config, constants.RuntimePaths]:
-    error = None if snapshot.runtime_owned else snapshot.load_error
-    return _loaded_config(snapshot.runtime_config, error), snapshot.runtime_paths
+    return snapshot.runtime_config, snapshot.runtime_paths
 
 
 def read_app_committed_runtime_config(
@@ -470,17 +467,9 @@ def read_app_committed_runtime_config(
         return _loaded_runtime_config(state.snapshot)
 
 
-def read_committed_runtime_config(
-    request: Request,
-) -> tuple[Config, constants.RuntimePaths]:
-    """Read the request's live config; only apps without a reload owner surface source-load errors here."""
-    return _loaded_runtime_config(_request_or_current_snapshot(request))
-
-
-def read_authored_config(request: Request) -> Config:
-    """Read the validated saved config for editing, even if the running bots declined it."""
-    snapshot = _request_or_current_snapshot(request)
-    return _loaded_config(snapshot.authored_config, snapshot.load_error)
+def read_committed_runtime_config(request: Request, *, editor: bool = False) -> tuple[Config, constants.RuntimePaths]:
+    """Read the request's config; the editor also needs to see a refused transport change."""
+    return _loaded_runtime_config(_request_or_current_snapshot(request), editor=editor)
 
 
 def last_good_runtime_config(request: Request) -> Config | None:
@@ -494,15 +483,18 @@ def last_good_runtime_config(request: Request) -> Config | None:
 def config_pending_restart(request: Request) -> bool:
     """Report authored startup-only settings that differ from the running instance."""
     snapshot = _request_or_current_snapshot(request)
-    config = snapshot.authored_config
-    return config is not None and has_pending_restart(config, snapshot.runtime_paths)
+    if snapshot.runtime_config is None:
+        return False
+    return has_pending_restart(snapshot.runtime_config, snapshot.runtime_paths)
 
 
 def config_journal_pending_restart(request: Request) -> bool:
     """Report whether the saved config points to a different event journal."""
     snapshot = _request_or_current_snapshot(request)
-    config = snapshot.authored_config
-    return config is not None and pending_event_journal_restart(config, snapshot.runtime_paths)
+    return snapshot.runtime_config is not None and pending_event_journal_restart(
+        snapshot.runtime_config,
+        snapshot.runtime_paths,
+    )
 
 
 def config_uses_includes(request: Request) -> bool:

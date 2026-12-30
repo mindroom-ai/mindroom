@@ -98,6 +98,7 @@ class EmbeddedRuntime:
     reminders: ReminderRuntimeService
     # The orchestrator's published config can differ from the API's last parsed file.
     active_config: Callable[[], Config] | None = None
+    validate_config_change: Callable[[Config], None] | None = None
     owner_client: Callable[[], nio.AsyncClient | None] | None = None
     activity_store: ActivityStore | None = None
     redacted_event_ids: RedactionReader | None = None

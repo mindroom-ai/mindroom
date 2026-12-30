@@ -9,7 +9,7 @@ from contextvars import Context
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from mindroom.config.load_attempt import ConfigLoad, load_config_attempt
+from mindroom.config.load_attempt import ConfigLoad, SyncModeChangeError, load_config_attempt
 from mindroom.config.reload_status import ConfigReloadStatus
 from mindroom.config.yaml_includes import source_files_fingerprint
 from mindroom.database_runtime import pending_database_restart
@@ -25,7 +25,6 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
-    from mindroom.config.matrix import MatrixSyncMode
     from mindroom.constants import RuntimePaths
     from mindroom.orchestration.config_updates import ConfigUpdatePlan
     from mindroom.response_admission import ResponseAdmissionGate
@@ -95,22 +94,21 @@ def load_published_config(
     *,
     api_enabled: bool,
     shutdown_pending: Callable[[], bool] | None = None,
-    bootstrap_runtime: bool = False,
+    validate: Callable[[Config], None] | None = None,
 ) -> ConfigLoad:
-    """Load once for the runtime and dashboard, seeding live config only at startup."""
+    """Load the config once, publishing it to the embedded dashboard API when one runs.
+
+    With the API embedded, this load is the dashboard's only one, so the runtime
+    and the dashboard always see the same validated config.
+    """
     if shutdown_pending is not None and shutdown_pending():
         return ConfigLoad(config=None, source_fingerprint=None, source_files=None, uses_includes=None, superseded=True)
     if not api_enabled:
-        return load_config_attempt(runtime_paths)
+        return load_config_attempt(runtime_paths, validate=validate)
     from mindroom.api import main as api_main  # noqa: PLC0415
     from mindroom.api.config_lifecycle import load_config_into_app  # noqa: PLC0415
 
-    return load_config_into_app(
-        runtime_paths,
-        api_main.app,
-        shutdown_pending=shutdown_pending,
-        bootstrap_runtime=bootstrap_runtime,
-    )
+    return load_config_into_app(runtime_paths, api_main.app, shutdown_pending=shutdown_pending, validate=validate)
 
 
 async def load_startup_config(runtime_paths: RuntimePaths, *, api_enabled: bool) -> Config:
@@ -126,12 +124,7 @@ async def load_startup_config(runtime_paths: RuntimePaths, *, api_enabled: bool)
         api_main.initialize_api_app(api_main.app, runtime_paths)
     # Config validation executes plugin modules and walks the filesystem;
     # keep it off the event loop (#1260).
-    published = await asyncio.to_thread(
-        load_published_config,
-        runtime_paths,
-        api_enabled=api_enabled,
-        bootstrap_runtime=True,
-    )
+    published = await asyncio.to_thread(load_published_config, runtime_paths, api_enabled=api_enabled)
     return published.loaded_config()
 
 
@@ -153,6 +146,9 @@ class ConfigReloadLifecycle:
     apply_update_plan: Callable[[Config, ConfigUpdatePlan], Awaitable[bool]]
     response_admission_gate: ResponseAdmissionGate
     before_runtime_replacement: Callable[[], Awaitable[None]]
+    # Rebinds runtime consumers of the published API config: a load that changes no effective
+    # config, such as a comment edit, still advances the API generation they are bound to.
+    rebind_published_config_consumers: Callable[[], None]
     # Releases the background script launch fence a reload took; launches read the applied config this publishes.
     finish_reload: Callable[[], Awaitable[None]]
     # Presentation writes run after reply admission reopens.
@@ -161,6 +157,7 @@ class ConfigReloadLifecycle:
     # two publication flows can interleave their read-plan-apply sequences.
     config_update_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     shutdown_pending: Callable[[], bool] = lambda: False
+    matrix_enabled: bool = True
     _response_admission_apply_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
     _reload_task: asyncio.Task | None = field(default=None, init=False)
     _requested_at: float | None = field(default=None, init=False)
@@ -289,22 +286,31 @@ class ConfigReloadLifecycle:
         if self.shutting_down or published.superseded:
             return None
         self.record_load_sources(published.source_files, loaded=published.config is not None)
+        if isinstance(published.error, SyncModeChangeError):
+            self.rebind_published_config_consumers()
         return published
 
-    def _matrix_sync_mode_conflict(self, config: Config) -> tuple[str, MatrixSyncMode | None] | None:
-        """Require positive storage evidence for a mode change to a retained bot."""
-        requested_mode = config.matrix_sync.mode
-        if requested_mode == self.current_config().matrix_sync.mode:
-            return None
+    def validate_matrix_sync_mode(self, config: Config) -> None:
+        """Require storage evidence before switching the transport of any retained Matrix bot."""
+        current = self.current_config()
+        if not self.matrix_enabled or config.matrix_sync.mode == current.matrix_sync.mode:
+            return
         bots = self.agent_bots()
-        for name in configured_entity_names(config):
+        # The configured roster also covers startup before the fleet is built.
+        retained = bots.keys() | set(configured_entity_names(current))
+        for name in sorted(retained.intersection(configured_entity_names(config))):
             bot = bots.get(name)
-            if bot is not None and bot.stored_sync_mode != requested_mode:
-                return name, bot.stored_sync_mode
-        return None
+            mode = bot.stored_sync_mode if bot is not None else None
+            if mode != config.matrix_sync.mode:
+                reason = f"storage is bound to {mode}" if mode is not None else "storage mode is not yet known"
+                msg = (
+                    f"Cannot switch Matrix sync mode for {name}: {reason}. "
+                    f"Restore matrix_sync.mode: {mode or current.matrix_sync.mode}."
+                )
+                raise SyncModeChangeError(msg)
 
     async def _update_config(self) -> bool | None:
-        """Reload config, returning whether agents changed or ``None`` when rejected or superseded."""
+        """Reload config, returning whether agents changed or ``None`` when superseded."""
         published = await self._load_reload_snapshot()
         if published is None:
             return None
@@ -316,26 +322,10 @@ class ConfigReloadLifecycle:
             if self.shutting_down:
                 return None
             runtime_config = self.current_config()
-            current_config = self._fully_applied_config or runtime_config
-            self._fully_applied_config = current_config
-
-            if (conflict := self._matrix_sync_mode_conflict(new_config)) is not None:
-                name, bound_mode = conflict
-                self.status = ConfigReloadStatus(status="failed", fingerprint=new_config.source_fingerprint)
-                logger.warning(
-                    "config_reload_matrix_sync_mode_rejected",
-                    agent_name=name,
-                    reason="Retained Matrix sync storage has not confirmed the requested mode",
-                    current_mode=runtime_config.matrix_sync.mode,
-                    stored_mode=bound_mode,
-                    requested_mode=new_config.matrix_sync.mode,
-                    action=(
-                        "Keep the current mode or wait for the retained bot's storage mode to be known"
-                        if bound_mode is None
-                        else f"Restore matrix_sync.mode: {bound_mode} to apply other config edits"
-                    ),
-                )
-                return None
+            if self._fully_applied_config is None:
+                self._fully_applied_config = runtime_config
+            current_config = self._fully_applied_config
+            self.validate_matrix_sync_mode(new_config)
 
             self._warn_pending_store_restarts(new_config)
 
@@ -346,8 +336,9 @@ class ConfigReloadLifecycle:
                 self._incomplete_config is None
                 and current_effective_config == new_effective_config == runtime_effective_config
             ):
-                logger.info("Configuration content unchanged; skipping replacement")
+                logger.info("Configuration content unchanged; skipping publication")
                 self._record_applied(new_config)
+                self.rebind_published_config_consumers()
                 return False
             repair_config = self._incomplete_config
             if repair_config is None and runtime_effective_config != current_effective_config:
@@ -418,8 +409,8 @@ class ConfigReloadLifecycle:
                 # published or the reload failed, and still under the lock, so a plugin reload waiting for it never
                 # shares a fence this reload then ends.
                 await self.finish_reload()
-            if not self.shutting_down:
-                self._record_applied(requested_config)
+        if not self.shutting_down:
+            self._record_applied(requested_config)
         return updated
 
     def _plan_config_transition(self, current_config: Config, new_config: Config) -> ConfigUpdatePlan:
@@ -614,12 +605,13 @@ class ConfigReloadLifecycle:
         logger.info("Configuration file changed, checking for updates...")
         try:
             updated = await self._update_config()
-        except Exception:
+        except Exception as exc:
             if self.status.status != "failed":
                 self.status = ConfigReloadStatus(status="failed", fingerprint=self.status.fingerprint)
-            logger.exception("Configuration update failed; will retry if a new change is queued")
-            return
-        if self.status.status == "failed":
+            if isinstance(exc, SyncModeChangeError):
+                logger.warning("config_reload_matrix_sync_mode_rejected", action=str(exc))
+            else:
+                logger.exception("Configuration update failed; will retry if a new change is queued")
             return
         if updated is None:
             logger.info("Configuration reload superseded before publication; skipping")

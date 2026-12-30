@@ -28,7 +28,7 @@ from mindroom.matrix._owned_session import MatrixCredentials, open_owned_matrix_
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.orchestration.config_lifecycle import load_startup_config
 from mindroom.orchestrator import _MultiAgentOrchestrator
-from tests.api.conftest import api_snapshot, commit_tool_change, make_api_app
+from tests.api.conftest import api_snapshot, make_api_app, request_for, save_config, save_raw_config
 from tests.runtime_fakes import ready_runtime
 from tests.support.config_reload import make_config_reload_lifecycle
 
@@ -84,7 +84,7 @@ async def test_config_load_in_a_thread_cannot_publish_after_shutdown(
     entered = asyncio.Event()
     loop = asyncio.get_running_loop()
 
-    def load_then_pause(runtime_paths: RuntimePaths) -> ConfigLoad:
+    def load_then_pause(runtime_paths: RuntimePaths, **_kwargs: object) -> ConfigLoad:
         attempt = load_config_attempt(runtime_paths)
         loop.call_soon_threadsafe(entered.set)
         assert release.wait(timeout=5)
@@ -233,7 +233,10 @@ async def test_sync_mode_reload_allows_recovery_after_startup_mismatch(
         assert runtime.fleet.is_disabled("helper")
         lifecycle = make_config_reload_lifecycle(paths, current_config=startup_config, agent_bots=runtime.agent_bots)
         lifecycle._record_applied(startup_config)
-        paths.config_path.write_text(f"{source}matrix_sync: {{mode: classic}}\n")
+        app = make_api_app(paths)
+        assert load_config_into_app(paths, app).loaded
+        api_main.bind_embedded_runtime(app, runtime.embedded_runtime())
+        save_raw_config(request_for(app), f"{source}matrix_sync: {{mode: classic}}\n")
 
         async def reopen_store(_previous: Config, plan: ConfigUpdatePlan) -> bool:
             assert plan.restart == {"helper"}
@@ -319,110 +322,39 @@ async def test_mode_reload_preserves_retry_when_credentials_failed_before_store_
 
 
 @pytest.mark.asyncio
-async def test_startup_publishes_cold_config_for_an_already_initialized_app(tmp_path: Path) -> None:
-    """Cold startup must seed live config, rather than stage its input for a future reload."""
+async def test_runtime_apply_does_not_stale_a_save(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A second save pinned after the first reload's file read survives the first reload's runtime apply."""
     paths = _paths(tmp_path)
-    app = api_main.app
-    paths.config_path.write_text("matrix_sync: {mode: classic}\n")
-    first = await load_startup_config(paths, api_enabled=True)
-    api_main.bind_embedded_runtime(app, ready_runtime(first, paths).embedded_runtime())
-
-    paths.config_path.write_text("matrix_sync: {mode: sliding}\n")
-    startup = await load_startup_config(paths, api_enabled=True)
-
-    assert startup.matrix_sync.mode == "sliding"
-    assert api_config_lifecycle.read_app_committed_runtime_config(app) == (startup, paths)
-
-
-@pytest.mark.asyncio
-async def test_api_only_reload_publishes_an_accepted_sync_mode_edit(tmp_path: Path) -> None:
-    """A mode edit stays editor-only until the runtime publishes it and keeps its editor generation on promotion."""
-    paths = _paths(tmp_path)
-    paths.config_path.write_text("matrix_sync: {mode: classic}\n")
+    source = "models: {default: {provider: openai, id: synthetic-model}}\nagents: {helper: {display_name: Helper}}\n"
+    paths.config_path.write_text(f"{source}matrix_sync: {{mode: classic}}\n")
     app = api_main.app
     startup = await load_startup_config(paths, api_enabled=True)
     runtime = _MultiAgentOrchestrator(runtime_paths=paths, config=startup, no_matrix=True)
     runtime.running = True
-    api_main.bind_embedded_runtime(app, runtime.embedded_runtime())
-    before = api_snapshot(app)
-    paths.config_path.write_text("matrix_sync: {mode: sliding}\n")
-    assert load_config_into_app(paths, app).loaded
-    staged = api_snapshot(app)
-    assert staged.runtime_config is startup
-    assert staged.editor_generation == before.editor_generation + 1
-    assert staged.generation == before.generation
+    entered, release = asyncio.Event(), asyncio.Event()
+    apply = runtime.config_reload.apply_update_plan
 
-    await runtime.config_reload._apply_queued_config_reload()
+    async def pause_before_apply(previous: Config, plan: ConfigUpdatePlan) -> bool:
+        entered.set()
+        await release.wait()
+        return await apply(previous, plan)
 
-    live = api_snapshot(app)
-    assert runtime.config_reload.status.status == "applied"
-    assert live.generation > staged.generation
-    assert live.editor_generation == staged.editor_generation
-    assert live.runtime_config is runtime.config
+    monkeypatch.setattr(runtime.config_reload, "apply_update_plan", pause_before_apply)
+    paths.config_path.write_text(f"{source}matrix_sync: {{mode: sliding}}\n")
+    pending = asyncio.create_task(runtime.config_reload._update_config())
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        request = request_for(app)
+        pinned = api_config_lifecycle.bind_current_request_snapshot(request)
+        assert pinned.runtime_config is not None
+        assert pinned.runtime_config.matrix_sync.mode == "sliding"
+    finally:
+        release.set()
+        await pending
     assert runtime.config.matrix_sync.mode == "sliding"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("during_repair", ["none", "newer_save", "failure"])
-async def test_api_only_mode_rollback_republishes_live_config(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    during_repair: str,
-) -> None:
-    """Repair publishes what actually runs, even if the saved source is different."""
-    paths = _paths(tmp_path)
-    paths.config_path.write_text("matrix_sync: {mode: classic}\n")
-    app = api_main.app
-    startup = await load_startup_config(paths, api_enabled=True)
-    runtime = _MultiAgentOrchestrator(runtime_paths=paths, config=startup, no_matrix=True)
-    runtime.running = True
-    api_main.bind_embedded_runtime(app, runtime.embedded_runtime())
-    lifecycle = runtime.config_reload
-
-    async def fail_after_publication(*_args: object) -> None:
-        assert runtime.config.matrix_sync.mode == "sliding"
-        msg = "failure after mode publication"
-        raise RuntimeError(msg)
-
-    monkeypatch.setattr(runtime, "_emit_config_reloaded", fail_after_publication)
-    paths.config_path.write_text("matrix_sync: {mode: sliding}\n")
-    await lifecycle._apply_queued_config_reload()
-    assert lifecycle.status.status == "failed"
-    failed = api_snapshot(app)
-    assert failed.runtime_config is runtime.config
-    assert lifecycle.fully_applied_config is startup
-
-    paths.config_path.write_text("# Restore the original settings\nmatrix_sync:\n  mode: classic\n")
-    restored = load_config(paths)
-    assert restored.source_fingerprint != startup.source_fingerprint
-
-    async def during_rollback(*_args: object) -> None:
-        assert runtime.config is startup
-        if during_repair == "newer_save":
-            commit_tool_change(
-                {"matrix_sync": {"mode": "classic"}, "defaults": {"enable_streaming": False}},
-                paths,
-                loaded=restored,
-            )
-        if during_repair == "failure":
-            msg = "failure after repair publication"
-            raise RuntimeError(msg)
-
-    monkeypatch.setattr(runtime, "_emit_config_reloaded", during_rollback)
-    await lifecycle._apply_queued_config_reload()
-
-    live = api_snapshot(app)
-    assert live.runtime_config is not None
-    assert live.runtime_config.effective_reload_state() == runtime.config.effective_reload_state()
-    assert live.generation > failed.generation
-    assert lifecycle.status == ConfigReloadStatus(
-        status="failed" if during_repair == "failure" else "applied",
-        fingerprint=restored.source_fingerprint,
-    )
-    saved = load_config(paths)
-    assert live.source_fingerprint == saved.source_fingerprint
-    assert live.authored_config is not None
-    assert live.authored_config.effective_reload_state() == saved.effective_reload_state()
+    assert api_snapshot(app).revision == pinned.revision
+    save_config(request, {**pinned.runtime_config.authored_model_dump(), "defaults": {"enable_streaming": False}})
+    assert load_config(paths).defaults.enable_streaming is False
 
 
 @pytest.mark.asyncio

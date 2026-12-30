@@ -22,7 +22,11 @@ from mindroom.config.personal_agents import (
     personal_agent_roster_lock_path,
     read_personal_agent_roster_file,
 )
-from mindroom.config.yaml_includes import load_yaml_config_source_with_digests, partial_source_uses_includes
+from mindroom.config.yaml_includes import (
+    load_yaml_config_source_with_digests,
+    partial_source_uses_includes,
+    source_files_fingerprint,
+)
 from mindroom.file_locks import advisory_file_lock
 
 if TYPE_CHECKING:
@@ -83,16 +87,25 @@ def write_config_commit(
     *,
     loaded: Config | None,
     committed_uses_includes: bool,
+    expected_source_fingerprint: str | None = None,
 ) -> None:
     """Replace the config file with `commit`, refusing a write that would lose another one.
 
     `loaded` is the config a derived change (a tool or `!config set`) was built from: the file must still be the one
     it was loaded from.
     `committed_uses_includes` is whether the config the API last published used include files.
+    `expected_source_fingerprint` pins the refused source tree a raw recovery save is replacing.
     Provisioning reserves personal-agent names under the same lock, so a commit validated before a reservation
     cannot take a name it reserved.
     """
     with advisory_file_lock(personal_agent_roster_lock_path(runtime_paths)):
+        if expected_source_fingerprint is not None:
+            try:
+                _, digests, _ = load_yaml_config_source_with_digests(runtime_paths.config_path)
+            except CONFIG_LOAD_USER_ERROR_TYPES as exc:
+                raise ConfigFileChangedError from exc
+            if source_files_fingerprint(runtime_paths.config_path, digests) != expected_source_fingerprint:
+                raise ConfigFileChangedError
         if commit.structured:
             _raise_when_composed_from_includes(runtime_paths, committed_uses_includes)
         _raise_when_roster_names_collide(runtime_paths, commit.config.authored_model_dump())
