@@ -660,6 +660,7 @@ def _install_checkpoint_summary_model(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 _SIGNED_APPROVAL_BINDINGS = {"primary", "fallback", "possible primary", "configured fallback"}
+_STAGED_STORED_BINDINGS = {"staged stored history", "staged stored history with portable request"}
 _SIGNED_APPROVAL_THINKING = {
     "claude_blocks": [{"type": "thinking", "thinking": "Check the measurement.", "signature": "synthetic"}],
 }
@@ -671,26 +672,28 @@ def _checkpoint_approval_model(tmp_path: Path, binding: str) -> ScriptedModel:
     gate = calls(tool_call("approve_me", "gate"))
     assert isinstance(fold[-1], TurnCompleted)
     assert isinstance(gate[-1], TurnCompleted)
-    strict_tool_continuation = binding == "strict tool continuation"
-    nonportable_history = binding == "provider-managed history"
-    portable_replay = binding == "portable provider history"
-    provider_history = nonportable_history or portable_replay
+    staged = binding in _STAGED_STORED_BINDINGS
+    if staged or binding in {"provider-managed history", "portable provider history"}:
+        responses = responses_adapter(tmp_path, store=True)
+        gate[-1].message.meta = replace(gate[-1].message.meta, portable_replay=binding == "portable provider history")
+        return ScriptedModel(
+            [fold, gate, answer("Done")],
+            capabilities=responses.capabilities,
+            native_history_route=None if staged else responses.native_history_route,
+        )
     if binding in _SIGNED_APPROVAL_BINDINGS:
         gate[-1].message.provider_data = _SIGNED_APPROVAL_THINKING
-    if provider_history:
-        gate[-1].message.meta = replace(gate[-1].message.meta, portable_replay=portable_replay)
     if binding == "fallback":
         for turn in (fold[-1], gate[-1]):
             turn.message.meta = replace(turn.message.meta, fallback_model="strict-backup")
     return ScriptedModel(
         [fold, gate, answer("Done")],
         capabilities=Capabilities(
-            strict_tool_continuation=strict_tool_continuation,
+            strict_tool_continuation=binding == "strict tool continuation",
             strict_thinking_prefix=(
                 (lambda _: binding == "primary") if binding in {"primary", "possible primary"} else None
             ),
         ),
-        native_history_route=responses_adapter(tmp_path, store=True).native_history_route if provider_history else None,
     )
 
 
@@ -706,6 +709,8 @@ def _checkpoint_approval_model(tmp_path: Path, binding: str) -> ScriptedModel:
         "strict tool continuation",
         "provider-managed history",
         "portable provider history",
+        "staged stored history",
+        "staged stored history with portable request",
         "expanding recap",
     ],
 )
@@ -718,6 +723,7 @@ async def test_failed_mid_turn_compaction_checkpoints_only_safe_approval_replay(
     model = _checkpoint_approval_model(tmp_path, binding)
     nonportable_history = binding == "provider-managed history"
     portable_replay = binding == "portable provider history"
+    portable_request = portable_replay or binding == "staged stored history with portable request"
     expanding = binding == "expanding recap"
     agent = _resumable(
         tmp_path,
@@ -729,7 +735,7 @@ async def test_failed_mid_turn_compaction_checkpoints_only_safe_approval_replay(
         with_compaction_tool=True,
         with_fallback=binding == "configured fallback",
     )
-    if portable_replay:
+    if portable_request:
         agent.build = replace(agent.build, request_template=replace(agent.build.request_template, portable_replay=True))
     # In the expansion case the recap is smaller than all history, but larger than the run it replaces.
     _pad_checkpoint_history(agent, start=int(expanding))
@@ -758,8 +764,8 @@ async def test_failed_mid_turn_compaction_checkpoints_only_safe_approval_replay(
     assert [m.content for m in paused_request.messages if m.from_history] == original
     if binding in _SIGNED_APPROVAL_BINDINGS:
         assert any(m.provider_data == _SIGNED_APPROVAL_THINKING for m in resumed.messages)
-    if nonportable_history or portable_replay:
-        assert paused_request.portable_replay is portable_replay
+    if nonportable_history or portable_replay or binding in _STAGED_STORED_BINDINGS:
+        assert paused_request.portable_replay is portable_request
         assert resumed.portable_replay is portable_replay
         assert paused_request.native_compaction is None
         assert resumed.native_compaction is None

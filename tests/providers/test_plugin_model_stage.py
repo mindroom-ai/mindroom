@@ -307,7 +307,10 @@ def create_model_stage(settings, state_root):
             metadata = turn.message.provider_data or {}
             assert metadata["mindroom_response_stored"] is stored
             assert ("mindroom_conversation_sha256" in metadata) is stored
-            followup = ModelRequest(messages=[*first.messages, turn.message, Message(role="user", content="Next")])
+            followup = ModelRequest(
+                messages=[*first.messages, turn.message, Message(role="user", content="Next")],
+                portable_replay=provider is bound and store is True,
+            )
             await complete(provider, followup)
             body = wire.body()
             assert body["store"] is stored
