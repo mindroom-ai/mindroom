@@ -74,6 +74,7 @@ type _UsageDecision = (
     tuple[Literal["allowed", "unauthorized"], None, None] | tuple[Literal["blocked", "exhausted"], str, float | None]
 )
 type _ProbeResult = tuple[_UsageDecision, _AllowanceCheck | None]
+_VERIFIED_DECISIONS = ("allowed", "exhausted")
 _SLOTS: tuple[_Slot, ...] = ("primary", "secondary")
 
 
@@ -134,9 +135,10 @@ class _AllowanceCheck:
         with _LOCK:
             return self.order.retired or self.started < self.order.recovered
 
-    def verified_recovery(self, payload: object, account_id: str | None) -> Callable[[], None] | None:
-        if _included_usage_decision(payload, account_id)[0] == "allowed":
-            return partial(self.publish, allowed=True)
+    def verified_publication(self, payload: object, account_id: str | None) -> Callable[[], None] | None:
+        decision = _included_usage_decision(payload, account_id)[0]
+        if decision in _VERIFIED_DECISIONS:
+            return partial(self.publish, allowed=decision == "allowed")
         return None
 
 
@@ -432,7 +434,7 @@ async def _probe_allowance(token: str, account_id: str | None, key: _ProbeKey | 
     allowed = decision[0] == "allowed"
     if key is not None:
         _publish_probe(payload, key, allowed=allowed)
-    if check is not None and (allowed or decision[0] == "exhausted"):
+    if check is not None and decision[0] in _VERIFIED_DECISIONS:
         check.publish(allowed=allowed)
     return decision, check
 

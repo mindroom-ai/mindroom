@@ -98,7 +98,7 @@ class ProbeResult:
     succeeded: bool = False
     passive: bool = False
     codex_windows: Mapping[str, PassiveWindow] | None = None
-    allowance_recovery: Callable[[], None] | None = None
+    publish_allowance: Callable[[], None] | None = None
 
 
 def _as_mapping(value: object) -> Mapping[str, Any] | None:
@@ -171,8 +171,8 @@ async def probe_codex(
     if account_id and (reported_id := fetched.get("account_id")) and reported_id != account_id:
         return ProbeResult(unavailable_reason="probe_failed")
     result = _parse_codex_payload(fetched, now)
-    if check is not None and (recover := check.verified_recovery(fetched, account_id)) is not None:
-        result = replace(result, allowance_recovery=recover)
+    if check is not None and (publish := check.verified_publication(fetched, account_id)) is not None:
+        result = replace(result, publish_allowance=publish)
     return result
 
 

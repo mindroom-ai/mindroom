@@ -106,7 +106,7 @@ async def test_live_probe_only_updates_current_display_windows(
     if result in {"ok", "newer", "not_signed_in"}:
         assert probe is not None
         assert probe.succeeded == (result != "not_signed_in")
-        assert (probe.allowance_recovery is not None) == probe.succeeded
+        assert (probe.publish_allowance is not None) == probe.succeeded
     else:
         assert probe is None  # Includes strict approval for a login replaced before publication.
     reading = limit_store.get_passive_windows("codex", scope)

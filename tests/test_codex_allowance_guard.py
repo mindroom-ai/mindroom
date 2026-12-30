@@ -871,7 +871,7 @@ async def test_transient_guard_retry_orders_denial_from_its_own_get(
         await asyncio.wait_for(retried.wait(), timeout=5)
         if not manual_before_retry:
             manual = codex_usage.begin_allowance_check("work", "acct-work")
-        approve = manual.verified_recovery(_SAFE_PAYLOAD, "acct-work")
+        approve = manual.verified_publication(_SAFE_PAYLOAD, "acct-work")
         assert approve is not None
         approve()
     finally:
@@ -1581,17 +1581,22 @@ async def test_only_the_same_login_inherits_an_active_exhaustion_reset(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("later", ["denial", "sibling-denial", "sibling-403", "approval", "reconnect"])
+@pytest.mark.parametrize(
+    "later",
+    ["denial", "sibling-denial", "sibling-403", "manual-denial", "automatic-denial", "approval", "reconnect"],
+)
 async def test_late_guard_results_do_not_override_newer_priority(
     tmp_path: Path,
     traffic: _Traffic,
+    reader: CodexUsageReader,
     later: str,
 ) -> None:
     paths = _signed_in_paths(tmp_path)
     primary = _provider_with_fallbacks(paths)
     traffic.allow_api = True
-    newer_denial = later in {"denial", "sibling-denial"}
-    last_resort = later in {"sibling-denial", "sibling-403"}
+    newer_denial = later in {"denial", "sibling-denial", "manual-denial"}
+    display = later in {"manual-denial", "automatic-denial"}
+    last_resort = display or later in {"sibling-denial", "sibling-403"}
     earlier_approval = newer_denial or last_resort
     if last_resort:
         traffic.usage.append(httpx.Response(200, json=_WEEKLY_DENIAL))
@@ -1608,6 +1613,20 @@ async def test_late_guard_results_do_not_override_newer_priority(
         elif later == "denial":
             traffic.usage.append(httpx.Response(200, json=_WEEKLY_DENIAL))
             assert (await complete(primary, request)).message.meta.fallback_model == "api"
+        elif display:
+            limit_store._clear()  # Make the automatic display check due as well.
+            cooldowns = fallback_stage._EXHAUSTION_UNTIL.copy()
+            traffic.usage.append(httpx.Response(200, json=_WEEKLY_DENIAL))
+            await reader.probe_quota(
+                Config(models={"default": _model(_EXTRA)}),
+                paths,
+                _ALICE,
+                "work",
+                can_probe=lambda: True,
+                force=later == "manual-denial",
+            )
+            assert len(traffic.checks) == 3
+            assert cooldowns == fallback_stage._EXHAUSTION_UNTIL
         elif last_resort:
             denied = later == "sibling-denial"
             traffic.usage.append(httpx.Response(200, json=_WEEKLY_DENIAL) if denied else httpx.Response(403))
