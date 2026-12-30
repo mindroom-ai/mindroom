@@ -274,7 +274,12 @@ def _first_request(*, thread_id: str | None = None) -> ResponseRequest:
     return replace(_plain_request(_target(thread_id=thread_id)), thread_history=history)
 
 
-async def _respond_person_approved(turn: _Turn, request: ResponseRequest) -> None:
+async def _respond_person_approved(
+    turn: _Turn,
+    request: ResponseRequest,
+    *,
+    during_pause: Callable[[], Awaitable[None]] | None = None,
+) -> None:
     """Answer ``request``, whose ``echo`` call waits for a person: the requester approves its card and the reply resumes.
 
     The pause shows its waiting text, unlike one a policy grants at once. The approved source then runs again, as its
@@ -286,6 +291,8 @@ async def _respond_person_approved(turn: _Turn, request: ResponseRequest) -> Non
         assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=turn.bot._runtime_view)
         assert (await _reply(turn, _SOURCE)).state is rl.ReplyState.PAUSED
         assert (turn.homeserver.bodies[-1], turn.homeserver.statuses[-1]) == (_APPROVAL_WAIT, "approval_pending")
+        if during_pause is not None:
+            await during_pause()
         approved = await handle_card_response_for_test(
             approval_manager.get_approval_store(),
             room_id=_ROOM,
@@ -3329,6 +3336,96 @@ async def test_hidden_tool_only_steer_of_a_person_approved_resume_ends_with_its_
     assert "error" not in turn.homeserver.statuses
     assert len(turn.agent_runs()) == 2
     await _assert_settled(turn, _STEER)
+
+
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("case", ["away", "local", "other", "edit-away", "edit-local"])
+async def test_marked_media_off_room_address_survives_approval_binding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tools: type[_Tools],
+    case: str,
+) -> None:
+    """Bind the approved reply without promoting a send addressed away to a direct Steer."""
+    turn = await _flow(
+        tmp_path,
+        monkeypatch,
+        scripts={
+            "default": [calls(tool_call("echo", "call-1", text="hi")), answer("Finished."), answer("Photo.")],
+            "judge": [answer(_WAIT)],
+        },
+        judge=True,
+        show_tool_calls=False,
+    )
+    sender = "@other:localhost" if case == "other" else _REQUESTER
+    room = _research_room(turn, joined=False)
+    if sender != _REQUESTER:
+        room.add_member(sender, "Other", None)
+    for name in ("general", "research"):
+        turn.bot.config.agents[name].access = ResponderAccessConfig(
+            users=sorted({_REQUESTER, sender}),
+            current_room_members=False,
+        )
+    turn.bot.config.rooms[_ROOM] = RoomConfig(reply_mode="auto")
+    turn.bot.client.rooms[_ROOM] = room
+    _serve_photo(turn)
+    await turn.bot._take_over_replies()
+    coordinator = turn.runner.lifecycle_coordinator
+    conversation = coordinator._conversation_for(_target())
+    snapshots: list[tuple[str, ...]] = []
+    tools.during = lambda: snapshots.append(tuple(m.event_id for m in conversation.interrupting_snapshot()))
+    mark = {"id": "photos", "more": True}
+    photo = {"msgtype": "m.image", "body": "photo.png", "url": "mxc://localhost/photo"}
+    here = photo | {SUBMISSION_CONTENT_KEY: mark, MID_TURN_MODE_KEY: "queue"}
+    away = here | {"m.mentions": {"user_ids": [_RESEARCH_ID]}}
+    close_mark = {SUBMISSION_CONTENT_KEY: mark | {"more": False}, MID_TURN_MODE_KEY: "steer"}
+    edits = case.startswith("edit-")
+    caption = {"msgtype": "m.text", "body": "Look at the photo"} | close_mark
+
+    async def arrive() -> None:
+        assert coordinator.approval_holds(_ROOM, None)
+        assert conversation.active_requester_id is None
+        opener = here if edits or case == "local" else away
+        close = caption if edits else photo | close_mark
+        if case == "edit-local":
+            close = close | {"m.mentions": {"user_ids": [_RESEARCH_ID]}}
+        await _dispatch_room_message(turn, "$first", 2, opener, sender=sender, kind=EventKind.MEDIA)
+        await _dispatch_room_message(
+            turn,
+            "$last",
+            3,
+            close,
+            sender=sender,
+            kind=EventKind.MESSAGE if edits else EventKind.MEDIA,
+        )
+        gate = turn.bot._coalescing_gate
+        while gate.lanes.has_pending_source_event("$last"):  # noqa: ASYNC110 - wait for the real notice publication
+            await asyncio.sleep(0.001)
+        assert [message.event_id for message in conversation.interrupting_snapshot()] == ["$last"]
+        if edits:
+            edited = caption | {"m.mentions": {"user_ids": [_RESEARCH_ID if case == "edit-away" else _AGENT_ID]}}
+            await _dispatch_room_message(
+                turn,
+                "$edit",
+                4,
+                edited
+                | {
+                    "m.new_content": edited,
+                    "m.relates_to": {"rel_type": "m.replace", "event_id": "$last"},
+                },
+            )
+
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await _respond_person_approved(turn, _first_request(), during_pause=arrive)
+        await drain_coalescing(turn.bot)
+    final = _last_edit(turn, (await _reply(turn, _SOURCE)).event_id)
+    steers = case in {"local", "edit-local"}
+    assert _completed_run_metadata(final).get("ended_for") == ("steer" if steers else None)
+    assert snapshots == [("$last",) if steers or case == "other" else ()]
+    assert [_current_images(request) for request in turn.models["default"].requests] == [
+        *([[]] if steers else [[], []]),
+        [image_bytes()] * (1 if edits else 2),
+    ]
 
 
 @pytest.mark.usefixtures("tools")

@@ -182,9 +182,15 @@ def refresh_waiting_notice(
             transcript=transcript,
             mode=mode,
             visible_event_ids=facts.routed_event_ids or None,
+            off_room_address=address.off_room_address,
         )
     else:
-        notice.update(envelope, mentions_nobody=mentions_nobody, transcript=transcript)
+        notice.update(
+            envelope,
+            mentions_nobody=mentions_nobody,
+            transcript=transcript,
+            off_room_address=address.off_room_address,
+        )
     _mark_waiting_for_approval(support, envelope)
     return True
 

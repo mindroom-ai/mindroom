@@ -259,6 +259,7 @@ class _WaitingEntry:
     admitted_for_active_requester: bool = False
     hidden: bool = False
     captioned_for_other_agent: bool = False
+    off_room_address: bool = False
 
     @property
     def visible(self) -> bool:
@@ -302,8 +303,12 @@ class _Conversation:
             self._notify_changed()
 
     def _visible_to_reply(self, entry: _WaitingEntry) -> bool:
-        """A handoff is news only if visible and not already answered by this reply."""
-        return entry.visible and not self.active_source_ids.issuperset(entry.source_ids)
+        """Exclude answered sources and keep off-room addresses out of direct Steer, including on resume."""
+        return (
+            entry.visible
+            and not self.active_source_ids.issuperset(entry.source_ids)
+            and not (entry.off_room_address and self._steers_directly(entry.message))
+        )
 
     def _signaling_messages(self) -> Iterator[QueuedMessage]:
         return (entry.message for entry in self._waiting_entries.values() if self._signals(entry))
@@ -426,6 +431,7 @@ class _Conversation:
         is_route: bool = False,
         rearm_held: bool = False,
         requester_reply_candidate: bool = False,
+        off_room_address: bool = False,
     ) -> bool:
         entry = self._waiting_entries.get(source_event_id)
         if entry is not None and (entry.signaling or entry.hidden or not rearm_held):
@@ -447,6 +453,7 @@ class _Conversation:
             (visible_event_ids if is_route else None) or (source_event_id,),
             followed_response=entry is not None and entry.followed_response,
             previously_stopped_reply=entry is not None and entry.has_stopped_reply,
+            off_room_address=off_room_address,
         )
         self._remember_requester_message(entry)
         self._notify_changed()
@@ -458,6 +465,7 @@ class _Conversation:
         *,
         text: str | None,
         mentions_nobody: bool,
+        off_room_address: bool | None = None,
     ) -> None:
         """Give a waiting message its edited text and mentions, keeping its place and the progress it arrived to."""
         if (entry := self._waiting_entries.get(source_event_id)) is None:
@@ -466,6 +474,8 @@ class _Conversation:
             # A verdict covered the text the judge read, not the edit; the mode chosen for the message still stands.
             entry.stopped_reply = False
         entry.message = replace(entry.message, text=text, mentions_nobody=mentions_nobody)
+        if off_room_address is not None:
+            entry.off_room_address = off_room_address
         entry.hidden = False
         if entry.signaling:
             self._remember_requester_message(entry)
@@ -599,6 +609,7 @@ class QueuedHumanNoticeReservation:
         response_envelope: MessageEnvelope,
         *,
         mentions_nobody: bool,
+        off_room_address: bool | None = None,
         transcript: str | None = None,
     ) -> None:
         """Update the waiting entry and show its badge again without re-arming a held notice."""
@@ -607,6 +618,7 @@ class QueuedHumanNoticeReservation:
                 self._source_event_id,
                 text=message_text_for_judgment(response_envelope, transcript=transcript),
                 mentions_nobody=mentions_nobody,
+                off_room_address=off_room_address,
             )
 
     def disarm(self) -> None:
@@ -893,6 +905,7 @@ class ResponseLifecycleCoordinator:
         transcript: str | None = None,
         mode: MidTurnMode = MidTurnMode.AUTO,
         visible_event_ids: tuple[str, ...] | None = None,
+        off_room_address: bool = False,
     ) -> QueuedHumanNoticeReservation | None:
         """Reserve an active-turn notice before queued dispatch owns the follow-up; a voice transcript is judged as text."""
         self._assert_target_matches_envelope(target, response_envelope)
@@ -910,6 +923,7 @@ class ResponseLifecycleCoordinator:
             visible_event_ids=visible_event_ids,
             is_route=response_envelope.origin.intent is TurnIntent.ROUTER_HANDOFF,
             requester_reply_candidate=_requester_reply_candidate(response_envelope, visible_event_ids),
+            off_room_address=off_room_address,
         ):
             return None
         return QueuedHumanNoticeReservation(conversation, response_envelope.source_event_id)

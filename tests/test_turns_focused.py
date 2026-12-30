@@ -292,6 +292,7 @@ class _RecordingConversations:
         transcript: str | None = None,  # noqa: ARG002
         mode: MidTurnMode = MidTurnMode.AUTO,  # noqa: ARG002
         visible_event_ids: tuple[str, ...] | None = None,  # noqa: ARG002
+        off_room_address: bool = False,  # noqa: ARG002
     ) -> QueuedHumanNoticeReservation | None:
         """Reserve nothing, as a conversation with no running reply does, for a call the coordinator would accept."""
         assert target.lifecycle_key == response_envelope.target.lifecycle_key
