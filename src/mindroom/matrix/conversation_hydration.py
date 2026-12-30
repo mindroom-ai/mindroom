@@ -53,6 +53,7 @@ import asyncio
 import contextlib
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
+from enum import Enum, auto
 from typing import TYPE_CHECKING
 
 import nio
@@ -491,6 +492,13 @@ def _reduce_current_revision(
 def _edited_by_sender(original: ProjectedEvent, relations: Sequence[ProjectedEvent]) -> bool:
     """Return whether the relations hold an eligible edit of one message by its sender."""
     return any(_is_replacement_of(relation, original) for relation in relations)
+
+
+class _OriginalFetchFailure(Enum):
+    """Why an original could not be read, distinct from a refused store update."""
+
+    TRANSIENT = auto()
+    BLOCKED = auto()
 
 
 @dataclass
@@ -1473,11 +1481,11 @@ class ConversationHydrator:
         token durable, so the next strict read tries again rather than serving
         anything stale.
         """
-        stored_bytes, _ = await self._refresh(request)
-        return stored_bytes
+        result = await self._refresh(request)
+        return result if isinstance(result, int) else None
 
-    async def _refresh(self, request: RefreshRequest) -> tuple[int | None, bool]:
-        """Refetch once, returning stored bytes and whether the original's fetch failed transiently."""
+    async def _refresh(self, request: RefreshRequest) -> int | _OriginalFetchFailure | None:
+        """Return stored bytes, a failure to read the original, or None if the store refused the update."""
         original = await self._client().room_get_event(request.room_id, request.logical_event_id)
         if not isinstance(original, nio.RoomGetEventResponse):
             status = response_http_status(original)
@@ -1487,7 +1495,9 @@ class ConversationHydrator:
                 logical_event_id=request.logical_event_id,
                 http_status=status,
             )
-            return None, is_transient_homeserver_status(status)
+            if is_transient_homeserver_status(status):
+                return _OriginalFetchFailure.TRANSIENT
+            return _OriginalFetchFailure.BLOCKED
         readable_original = readable_event(self._client(), original.event)
         if readable_original is None:
             # Unreadable is not deleted, and the branch below would treat it as
@@ -1502,7 +1512,7 @@ class ConversationHydrator:
                 room_id=request.room_id,
                 logical_event_id=request.logical_event_id,
             )
-            return None, False
+            return _OriginalFetchFailure.BLOCKED
         projected = _projected_from_event(request.room_id, readable_original, self_sender=self.self_sender)
         if projected is None or projected.redacts_event_id is not None:
             # The whole logical message is gone, not just the revision that was
@@ -1510,7 +1520,7 @@ class ConversationHydrator:
             # row is the conditional form of that -- it holds the refresh token
             # and membership epoch this request was issued under, which
             # projecting the redaction would bypass.
-            return (0 if await self.store.drop_refetched_message(request) else None), False
+            return 0 if await self.store.drop_refetched_message(request) else None
         unreadable = _UnreadableHistory(revision_of=(request.logical_event_id, projected.sender))
         # Its direct edits, not its relation tree: they are all the reduction
         # reads, and a recursive walk can drop them.
@@ -1550,7 +1560,7 @@ class ConversationHydrator:
             # own. The original gets the same notice rather than passing as
             # unedited, and the debt still settles: another walk stops there too.
             content = _with_notice(content, UNREADABLE_EDIT_NOTICE)
-        stored_bytes = await self.store.install_refetched_revision(
+        return await self.store.install_refetched_revision(
             request,
             revision_event_id=revision.event_id,
             revision_event_type=revision.event_type,
@@ -1559,7 +1569,6 @@ class ConversationHydrator:
             revision_transaction_id=revision.transaction_id,
             content=content,
         )
-        return stored_bytes, False
 
     async def _resolved_content(
         self,
@@ -1607,8 +1616,11 @@ class ConversationHydrator:
         )
         return _with_notice(without_sidecar_reference(content), UNREADABLE_SIDECAR_NOTICE)
 
-    async def resolve_refreshes(self, requests: Sequence[RefreshRequest]) -> set[RefreshRequest]:
-        """Repair exactly the messages one read found missing and report which failed transiently.
+    async def resolve_refreshes(
+        self,
+        requests: Sequence[RefreshRequest],
+    ) -> tuple[set[RefreshRequest], set[RefreshRequest]]:
+        """Repair one page's debts and return (transient failures, blocked originals).
 
         The caller passes the debts from its own page rather than naming a
         conversation, because those are not the same set. Re-selecting from the
@@ -1618,7 +1630,8 @@ class ConversationHydrator:
         read and never once attempt the message it was actually asked for.
 
         Each attempted debt is refetched once here. The strict reader decides
-        whether to retry; there is no background refresh worker.
+        whether to retry; there is no background refresh worker. A rejected
+        install or budget cutoff does not tell the reader an original is blocked.
 
         A page lists its debts newest first, and refetching stops once what it
         stored passes the page's content budget. Debts cost that budget nothing
@@ -1628,12 +1641,16 @@ class ConversationHydrator:
         refetched here, leaving the rest as history behind its cursor.
         """
         retryable: set[RefreshRequest] = set()
+        blocked: set[RefreshRequest] = set()
         stored_bytes = 0
         for request in requests:
             if stored_bytes > PAGE_CONTENT_BUDGET_BYTES:
                 break
-            size, failed_transiently = await self._refresh(request)
-            stored_bytes += size or 0
-            if failed_transiently:
-                retryable.add(request)
-        return retryable
+            match await self._refresh(request):
+                case _OriginalFetchFailure.TRANSIENT:
+                    retryable.add(request)
+                case _OriginalFetchFailure.BLOCKED:
+                    blocked.add(request)
+                case int(size):
+                    stored_bytes += size
+        return retryable, blocked

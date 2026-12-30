@@ -2577,6 +2577,40 @@ class TestSidecarResolution:
         assert [message.logical_event_id for message in older.messages] == ["$long6", "$long7"]
         assert len(client.downloads) == first_download_count + 3
 
+    async def test_a_strict_read_refetches_a_skipped_debt_if_an_edit_makes_room(
+        self,
+        alice: PrincipalStore,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A budget cutoff is not a fetch failure when the next page still includes that debt."""
+        monkeypatch.setattr("mindroom.event_journal.reads.PAGE_CONTENT_BUDGET_BYTES", 2_500)
+        monkeypatch.setattr("mindroom.matrix.conversation_hydration.PAGE_CONTENT_BUDGET_BYTES", 2_500)
+        sources = [
+            self._sidecar_source(f"$m{index}", "preview", f"mxc://s/{index}", ts=1_000 + index) for index in range(4)
+        ]
+        await admit_all(alice, sources)
+
+        class _ShorteningEditClient(FakeClient):
+            async def download(self, mxc: str) -> nio.DownloadResponse | nio.DownloadError:
+                if mxc == "mxc://s/1":
+                    await admit_all(alice, [raw("$short", "short edit", ts=2_000, replaces="$m3")])
+                return await super().download(mxc)
+
+        client = _ShorteningEditClient(
+            events={source["event_id"]: source for source in sources},
+            sidecars={f"mxc://s/{index}": self._payload(str(index) * 1_000) for index in range(4)},
+        )
+        reader = await self._reader(alice, client)
+
+        page = await reader.read_strict(room_id=ROOM, thread_id=None, limit=10)
+
+        assert [message.content["body"] for message in page.messages] == ["1" * 1_000, "2" * 1_000, "short edit"]
+        assert not page.refresh_pending
+        assert page.next_cursor is not None
+        assert client.downloads == ["mxc://s/3", "mxc://s/2", "mxc://s/1", "mxc://s/0"]
+        older = await reader.read_strict(room_id=ROOM, thread_id=None, limit=10, before=page.next_cursor)
+        assert [message.content["body"] for message in older.messages] == ["0" * 1_000]
+
     async def test_an_unedited_message_whose_relations_fill_the_walk_reads_whole(
         self,
         alice: PrincipalStore,
@@ -2690,6 +2724,52 @@ class TestSidecarResolution:
         assert page.refresh_pending == ()
         assert client.event_calls == (3 if first_pass_fails else 2)
         assert client.downloads == ["mxc://s/v1", "mxc://s/v2"]
+
+    @pytest.mark.parametrize("other_debt", [False, True], ids=["no-page-progress", "other-debt-repaired"])
+    async def test_a_strict_read_retries_a_rejected_fallback_only_after_page_progress(
+        self,
+        alice: PrincipalStore,
+        other_debt: bool,
+    ) -> None:
+        """A fallback redacted during download is rejected without moving the original refresh token."""
+        await redact_current_edit(alice)
+        fallback = self._sidecar_source("$fallback", "preview", "mxc://s/fallback", ts=1_500)
+        fallback["content"]["m.relates_to"] = {"rel_type": "m.replace", "event_id": "$m"}
+        events = {"$m": raw("$m", "first")}
+        if other_debt:
+            events["$other"] = self._sidecar_source("$other", "preview", "mxc://s/other", ts=4_000)
+            await admit_all(alice, [events["$other"]])
+        debts = await refreshes(alice)
+
+        class _RedactingClient(FakeClient):
+            async def download(self, mxc: str) -> nio.DownloadResponse | nio.DownloadError:
+                if mxc == "mxc://s/fallback":
+                    deletion = parse(redaction("$remove_fallback", "$fallback", ts=5_000))
+                    await alice.admit(
+                        _inbound_event(ROOM, deletion, EventKind.REDACTION, EventClass.ACTIONABLE),
+                        projected_event(ROOM, deletion),
+                    )
+                    self.relations["$m"].clear()
+                return await super().download(mxc)
+
+        client = _RedactingClient(
+            events=events,
+            relations={"$m": [fallback]},
+            sidecars={"mxc://s/fallback": self._payload("deleted fallback"), "mxc://s/other": self._payload("other")},
+        )
+        reader = await self._reader(alice, client)
+
+        if other_debt:
+            page = await reader.read_strict(room_id=ROOM, thread_id=None, limit=10)
+            assert [message.content["body"] for message in page.messages] == ["first", "other"]
+            assert not page.refresh_pending
+            assert client.event_calls == 3
+        else:
+            with pytest.raises(ConversationReadError, match="awaiting a server refetch"):
+                await reader.read_strict(room_id=ROOM, thread_id=None, limit=10)
+            assert await refreshes(alice) == debts
+            assert await bodies(alice) == []
+            assert client.event_calls == 1
 
     @pytest.mark.parametrize(
         "sidecar",

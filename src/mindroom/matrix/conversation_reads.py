@@ -64,7 +64,7 @@ logger = get_logger(__name__)
 # "nothing recent" rather than a page-by-page search.
 _LATEST_SENDER_MESSAGE_WINDOW_MESSAGES = 50
 
-# Bounded refetch passes for transient original fetch failures and moving revisions.
+# Bounded refetch passes for transient original fetch failures and changing debts.
 _MAX_STRICT_READ_REFRESH_PASSES = 3
 
 
@@ -370,9 +370,9 @@ class ConversationReader:
     ) -> ConversationPage:
         """Return a complete bounded page, hydrating and refetching as needed.
 
-        Retries resolving up to a small bound when an original's fetch fails
-        transiently or a newer revision moves the debt during the refetch.
-        Stops if any unchanged debt on the reread did not fail transiently.
+        Retries within a small bound if the outstanding debts change or a
+        fetch fails transiently. Stops early if a nontransient original read
+        failure still blocks the page.
 
         Raises ``ConversationReadError`` rather than returning a page with
         content missing. A caller building a prompt cannot tell an omitted
@@ -392,15 +392,14 @@ class ConversationReader:
                 return page
             pending = page.refresh_pending
             with _homeserver_failure_fails_the_read(room_id, thread_id):
-                retryable = await self.hydrator.resolve_refreshes(pending)
+                retryable, blocked = await self.hydrator.resolve_refreshes(pending)
             page = await self.store.read_conversation(
                 room_id=room_id,
                 thread_id=thread_id,
                 limit=limit,
                 before=before,
             )
-            unchanged = set(page.refresh_pending).intersection(pending)
-            if unchanged - retryable:
+            if blocked.intersection(page.refresh_pending) or (page.refresh_pending == pending and not retryable):
                 break
         if page.refresh_pending:
             msg = (
