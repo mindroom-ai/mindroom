@@ -261,14 +261,14 @@ def test_bound_stage_uses_only_portable_history(raw: tuple[dict[str, Any], Runti
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("route", "store"),
-    [("openai", None), ("openai", True), ("openai", False), ("codex", None), ("openrouter", None)],
+    [("openai", None), ("openai", True), ("openai", "true"), ("openai", False), ("codex", None), ("openrouter", None)],
 )
 async def test_bound_responses_stage_defaults_to_unstored_replay(
     raw: tuple[dict[str, Any], RuntimePaths],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     route: str,
-    store: bool | None,
+    store: bool | str | None,
 ) -> None:
     """Binding changes only the open storage default, even when the stage builds a new request."""
     data, paths = raw
@@ -301,8 +301,9 @@ def create_model_stage(settings, state_root):
         first = ModelRequest(messages=[Message(role="user", content="First")])
         bound = build_model_provider(config, paths)
         excluded = build_model_provider(config, paths, "unstaged")
-        for provider, stored in [(bound, store is True), (excluded, route == "openai" and store is not False)]:
-            assert provider.capabilities.explicitly_stored_continuation is (store is True)
+        explicit_store = store is True or store == "true"
+        defaults_changed = route == "openai" and store is None
+        for provider, stored in [(bound, explicit_store), (excluded, explicit_store or defaults_changed)]:
             turn = await complete(provider, first)
             assert wire.body()["store"] is stored
             metadata = turn.message.provider_data or {}
@@ -310,7 +311,7 @@ def create_model_stage(settings, state_root):
             assert ("mindroom_conversation_sha256" in metadata) is stored
             followup = ModelRequest(
                 messages=[*first.messages, turn.message, Message(role="user", content="Next")],
-                portable_replay=provider is bound and store is True,
+                portable_replay=provider is bound and explicit_store,
             )
             await complete(provider, followup)
             body = wire.body()
@@ -322,7 +323,8 @@ def create_model_stage(settings, state_root):
                 assert "previous_response_id" not in body
                 assert "reasoning.encrypted_content" in body["include"]
                 assert len(body["input"]) == 3
-        defaults_changed = route == "openai" and store is None
+        assert bound.capabilities.explicitly_stored_continuation is explicit_store
+        assert excluded.capabilities.explicitly_stored_continuation is explicit_store
         assert (bound.context_key(first) != excluded.context_key(first)) is defaults_changed
         if defaults_changed:
             # Only the excluded model's continuation counts reasoning held on the server.
