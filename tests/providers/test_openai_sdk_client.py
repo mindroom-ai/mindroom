@@ -124,15 +124,22 @@ async def test_requests_with_files_a_form_or_no_body_send_what_the_sdk_builds() 
     assert b'name="purpose"\r\n\r\nassistants' in configured_form.content
 
 
-@pytest.mark.parametrize("api", ["chat", "responses"])
+@pytest.mark.parametrize("api", ["chat-grouped", "chat-split", "responses"])
 @pytest.mark.asyncio
 async def test_a_request_is_the_one_the_sdks_own_client_sends(api: str) -> None:
     """The method, URL, headers (the User-Agent included) and body bytes are the SDK's own client's for the same call."""
     history = [{"role": "user", "content": f"Message {index}: Café ☕"} for index in range(3)]
     function = {"name": "lookup", "description": "Look it up.", "parameters": {"type": "object"}}
-    if api == "chat":
+    messages = history
+    if api.startswith("chat-"):
+        image_parts = [
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image}"}}
+            for image in ("aW1hZ2UtMQ==", "aW1hZ2UtMg==")
+        ]
+        contents = [image_parts] if api == "chat-grouped" else [[part] for part in image_parts]
+        messages = [*history, *({"role": "user", "content": content} for content in contents)]
         large = ("messages", "tools")
-        kwargs = {"model": "gpt-test", "messages": history, "tools": [{"type": "function", "function": function}]}
+        kwargs = {"model": "gpt-test", "messages": messages, "tools": [{"type": "function", "function": function}]}
     else:
         large = ("input", "tools")
         kwargs = {"model": "gpt-test", "input": history, "tools": [{"type": "function", **function}]}
@@ -141,7 +148,7 @@ async def test_a_request_is_the_one_the_sdks_own_client_sends(api: str) -> None:
 
     for client_class in (openai.AsyncOpenAI, AsyncOpenAI):
         client = _client(sent, client_class)
-        resource = client.chat.completions if api == "chat" else client.responses
+        resource = client.responses if api == "responses" else client.chat.completions
         await resource.create(**kwargs)
 
     sdk, ours = sent
@@ -152,6 +159,8 @@ async def test_a_request_is_the_one_the_sdks_own_client_sends(api: str) -> None:
         sdk.content,
     )
     assert b"Message 2" in ours.content
+    if api.startswith("chat-"):
+        assert json.loads(ours.content)["messages"] == messages
 
 
 _CHAT_CHUNK = {
