@@ -2100,7 +2100,12 @@ class CallManager:
             return "retry"
         # A started session awaited its agent's preparation.
         assert prepared is not None
-        self._replay_pending_keys(room_call, session)
+        try:
+            self._replay_pending_keys(room_call, session)
+        except BaseException:
+            # The session is not published yet; give teardown ownership before propagating the error.
+            session.begin_stop()
+            raise
         if session.stopped:
             return "retry"
         room_call.session = session

@@ -376,7 +376,7 @@ class CallSession:
             self.deps.bridge.vacate_roster()
 
     def on_key_received(self, received: ReceivedFrameKey, *, sender: nio.AuthenticatedDevice | None = None) -> bool:
-        """Install a current participant's frame key and report roster admission."""
+        """Handle an inbound frame key; return false when the manager should buffer it."""
         if self._stopped:
             return True
         member = next(
@@ -416,7 +416,7 @@ class CallSession:
                     self._caller_frame_key = admitted
         self.deps.bridge.set_frame_key(inbound.participant_identity, inbound.key, inbound.key_index)
         if self._stopped:
-            return True  # The media bridge can fail synchronously while restoring our own key.
+            return False  # A synchronous fatal callback needs this event on the replacement.
         logger.info(
             "call_frame_key_installed",
             room_id=self.room_id,
