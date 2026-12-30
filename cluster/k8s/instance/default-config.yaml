@@ -179,8 +179,8 @@ personal_agents:
       - name: matrix_voice_message
         defer: true
         overrides:
-          model: hexgrad/kokoro-82m
-          voice: af_heart
+          model: elevenlabs/eleven-v4-turbo
+          voice: sarah
       - name: matrix_api
         defer: true
       - name: thread_model

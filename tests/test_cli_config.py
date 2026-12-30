@@ -2030,7 +2030,7 @@ class TestConfigInit:
         assert {
             "name": "matrix_voice_message",
             "defer": True,
-            "overrides": {"model": "hexgrad/kokoro-82m", "voice": "af_heart"},
+            "overrides": {"model": "elevenlabs/eleven-v4-turbo", "voice": "sarah"},
         } in config["agents"]["mind"]["tools"]
 
     def test_init_azure_preset_uses_azure_openai_models(self, tmp_path: Path) -> None:
