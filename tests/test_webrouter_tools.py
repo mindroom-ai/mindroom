@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from typing import TYPE_CHECKING, Any
@@ -34,14 +35,14 @@ def answer(
     def install(handler: Callable[[httpx.Request], httpx.Response]) -> list[httpx.Request]:
         requests: list[httpx.Request] = []
 
-        def handle(_transport: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
-            request.read()
+        async def handle(_transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+            await request.aread()
             requests.append(request)
             response = handler(request)
             response.request = request
             return response
 
-        monkeypatch.setattr(httpx.HTTPTransport, "handle_request", handle)
+        monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
         return requests
 
     return install
@@ -52,6 +53,11 @@ def _only(host: str, body: object) -> Callable[[httpx.Request], httpx.Response]:
     return lambda request: (
         httpx.Response(200, json=body) if request.url.host == host else httpx.Response(429, json={"error": "limited"})
     )
+
+
+def _raise_timeout(request: httpx.Request) -> httpx.Response:
+    msg = "slow"
+    raise httpx.ReadTimeout(msg, request=request)
 
 
 def _sent_key(requests: list[httpx.Request]) -> bool:
@@ -70,11 +76,12 @@ def test_registered_without_setup_and_governed_by_ai_policy() -> None:
     assert keys.default is False
 
 
-def test_search_moves_past_rate_limited_providers(answer: Any) -> None:  # noqa: ANN401
+@pytest.mark.asyncio
+async def test_search_moves_past_rate_limited_providers(answer: Any) -> None:  # noqa: ANN401
     """A search returns the first provider's answer that has results, with known fields only."""
     requests = answer(_only("api.tavily.com", {"results": [{**_HIT, "extra": 1}]}))
 
-    out = json.loads(_toolkit().webrouter_search("q"))
+    out = json.loads(await _toolkit().webrouter_search("q"))
 
     assert out == {
         "provider": "tavily",
@@ -84,8 +91,9 @@ def test_search_moves_past_rate_limited_providers(answer: Any) -> None:  # noqa:
     assert requests[-1].url.host == "api.tavily.com"
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("opted_in", [False, True])
-def test_environment_keys_are_used_only_when_enabled(
+async def test_environment_keys_are_used_only_when_enabled(
     answer: Any,  # noqa: ANN401
     monkeypatch: pytest.MonkeyPatch,
     opted_in: bool,
@@ -94,46 +102,51 @@ def test_environment_keys_are_used_only_when_enabled(
     monkeypatch.setenv("TAVILY_API_KEY", _DUMMY_KEY)
     requests = answer(_only("api.tavily.com", {"results": [_HIT]}))
 
-    _toolkit(use_environment_keys=opted_in).webrouter_search("q")
+    await _toolkit(use_environment_keys=opted_in).webrouter_search("q")
 
     assert _sent_key(requests) is opted_in
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("options", "argument", "sent"),
     [({}, None, 5), ({}, 3, 3), ({}, 0, 1), ({}, 500, 20), ({"fixed_max_results": 8}, 3, 8)],
 )
-def test_max_results(answer: Any, options: dict[str, int], argument: int | None, sent: int) -> None:  # noqa: ANN401
+async def test_max_results(answer: Any, options: dict[str, int], argument: int | None, sent: int) -> None:  # noqa: ANN401
     """The per-call count is clamped, and the configured one replaces it."""
     requests = answer(_only("api.tavily.com", {"results": [_HIT]}))
-    _toolkit(**options).webrouter_search("q", argument)
+    await _toolkit(**options).webrouter_search("q", argument)
     assert json.loads(requests[-1].content)["max_results"] == sent
 
 
-def test_empty_query_sends_nothing(answer: Any) -> None:  # noqa: ANN401
+@pytest.mark.asyncio
+async def test_empty_query_sends_nothing(answer: Any) -> None:  # noqa: ANN401
     """A blank query fails before any request."""
     requests = answer(lambda _request: httpx.Response(200, json={}))
-    assert _toolkit().webrouter_search("  ").startswith("Error: ")
+    assert (await _toolkit().webrouter_search("  ")).startswith("Error: ")
     assert requests == []
 
 
-def test_no_results_anywhere_is_not_an_error(answer: Any) -> None:  # noqa: ANN401
+@pytest.mark.asyncio
+async def test_no_results_anywhere_is_not_an_error(answer: Any) -> None:  # noqa: ANN401
     """When every provider answers without results, the result list is empty."""
     answer(lambda _request: httpx.Response(200, json={"results": []}))
-    assert json.loads(_toolkit().webrouter_search("q"))["results"] == []
+    assert json.loads(await _toolkit().webrouter_search("q"))["results"] == []
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "body",
     [b"<html>", b"[]", b'{"results": "x"}', b'{"results": {"a": 1}}', b'{"results": [{"title": "no url"}]}'],
 )
-def test_malformed_responses_are_errors(answer: Any, body: bytes) -> None:  # noqa: ANN401
+async def test_malformed_responses_are_errors(answer: Any, body: bytes) -> None:  # noqa: ANN401
     """A response of the wrong shape never looks like an empty result list."""
     answer(lambda _request: httpx.Response(200, content=body))
-    assert _toolkit().webrouter_search("q").startswith("Error: WebRouter ")
+    assert (await _toolkit().webrouter_search("q")).startswith("Error: WebRouter ")
 
 
-def test_total_failure_names_providers_but_never_their_text(
+@pytest.mark.asyncio
+async def test_total_failure_names_providers_but_never_their_text(
     answer: Any,  # noqa: ANN401
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -144,7 +157,7 @@ def test_total_failure_names_providers_but_never_their_text(
     monkeypatch.setenv("TAVILY_API_KEY", _DUMMY_KEY)
     requests = answer(lambda request: httpx.Response(401, json={"error": f"bad key: {dict(request.headers)}"}))
 
-    out = _toolkit(use_environment_keys=True).webrouter_search("q")
+    out = await _toolkit(use_environment_keys=True).webrouter_search("q")
 
     assert _sent_key(requests)
     assert out.startswith("Error: WebRouter search failed: ")
@@ -153,14 +166,39 @@ def test_total_failure_names_providers_but_never_their_text(
     assert _DUMMY_KEY not in out + caplog.text + captured.out + captured.err
 
 
-def test_timeout_is_an_error(answer: Any) -> None:  # noqa: ANN401
+@pytest.mark.asyncio
+@pytest.mark.parametrize("results", ["x", {}, 0, False, ""])
+async def test_one_malformed_answer_is_not_an_empty_result(answer: Any, results: object) -> None:  # noqa: ANN401
+    """A malformed ``results`` field is an error even when every other provider is rate-limited."""
+    answer(_only("api.tavily.com", {"results": results}))
+    assert await _toolkit().webrouter_search("q") == "Error: WebRouter returned an unexpected response"
+
+
+@pytest.mark.asyncio
+async def test_timeout_is_an_error(answer: Any) -> None:  # noqa: ANN401
     """Providers that do not answer are reported by kind."""
-
-    def time_out(request: httpx.Request) -> httpx.Response:
-        msg = "slow"
-        raise httpx.ReadTimeout(msg, request=request)
-
-    answer(time_out)
-    out = _toolkit().webrouter_search("q")
+    answer(_raise_timeout)
+    out = await _toolkit().webrouter_search("q")
     assert out.startswith("Error: WebRouter search failed: ")
-    assert "timeout" in out
+    assert "nimble: timeout" in out
+
+
+@pytest.mark.asyncio
+async def test_cancelled_search_contacts_no_further_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cancelling the call stops WebRouter from sending the query to the remaining providers."""
+    hosts: list[str] = []
+    started = asyncio.Event()
+
+    async def hang(_transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        started.set()
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", hang)
+    search = asyncio.create_task(_toolkit().webrouter_search("q"))
+    await started.wait()
+    search.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await search
+    assert len(hosts) == 1
