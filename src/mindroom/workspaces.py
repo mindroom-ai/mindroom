@@ -8,7 +8,7 @@ import stat
 import sys
 import threading
 from dataclasses import dataclass
-from errno import EACCES, EINVAL, ELOOP, ENODATA, ENOTDIR, ENOTSUP, EPERM
+from errno import EACCES, EBADF, EINVAL, ELOOP, ENODATA, ENOENT, ENOTDIR, ENOTSUP, EPERM
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -114,19 +114,32 @@ def validate_local_copy_source_path(
     return resolved_source_path
 
 
-def iter_local_copy_source_entries(source_dir: Path) -> list[tuple[Path, Path]]:
-    """Return copy-source entries in deterministic order without following symlinks."""
-    entries: list[tuple[Path, Path]] = []
+def _local_copy_entry_mode(source_path: str) -> int | None:
+    try:
+        return os.stat(source_path, follow_symlinks=False).st_mode  # noqa: PTH116 - source names are strings
+    except OSError as exc:
+        # Match POSIX Path type predicates: 3.13 propagates unexpected stat errors, 3.14 suppresses them.
+        if sys.version_info < (3, 14) and exc.errno not in {ENOENT, ENOTDIR, EBADF, ELOOP}:
+            raise
+    except ValueError:
+        pass  # As with Path.is_symlink, an unencodable name cannot be classified.
+    return None
 
-    def _walk(current_dir: Path, relative_dir: Path) -> None:
-        for name in sorted(os.listdir(current_dir)):  # noqa: PTH208 - sort basenames, not full paths
-            source_path = current_dir / name
-            relative_path = relative_dir / name
+
+def iter_local_copy_source_entries(source_dir: Path) -> list[tuple[str, str]]:
+    """List (source, relative) names in lexical preorder without following symlinks."""
+    entries: list[tuple[str, str]] = []
+
+    def _walk(current_dir: str, relative_prefix: str) -> None:
+        for name in sorted(os.listdir(current_dir)):  # noqa: PTH208 - keep basenames as strings
+            source_path = os.path.join(current_dir, name)  # noqa: PTH118 - avoid a Path per source entry
+            relative_path = relative_prefix + name
             entries.append((source_path, relative_path))
-            if source_path.is_dir(follow_symlinks=False):
-                _walk(source_path, relative_path)
+            mode = _local_copy_entry_mode(source_path)
+            if mode is not None and stat.S_ISDIR(mode):
+                _walk(source_path, relative_path + "/")
 
-    _walk(source_dir, Path())
+    _walk(str(source_dir), "")
     return entries
 
 
@@ -144,10 +157,17 @@ def validate_local_copy_source_dir(
         msg = f"{field_name} is not a directory: {resolved_source_dir}"
         raise ValueError(msg)
     for source_path, _ in iter_local_copy_source_entries(resolved_source_dir):
-        if source_path.is_symlink():
-            msg = f"{field_name} must not contain symlinks: {source_path}"
-            raise ValueError(msg)
-        if not source_path.is_dir() and not source_path.is_file():
+        mode = _local_copy_entry_mode(source_path)
+        if mode is None:
+            # A suppressed symlink probe used to fall through to these type predicates.
+            path = Path(source_path)
+            is_copyable = path.is_dir() or path.is_file()
+        else:
+            if stat.S_ISLNK(mode):
+                msg = f"{field_name} must not contain symlinks: {source_path}"
+                raise ValueError(msg)
+            is_copyable = stat.S_ISDIR(mode) or stat.S_ISREG(mode)
+        if not is_copyable:
             msg = f"{field_name} must contain only regular files and directories: {source_path}"
             raise ValueError(msg)
     return resolved_source_dir
@@ -190,13 +210,14 @@ def _copy_workspace_template(
         open_directory_within_root(workspace_path) as workspace_fd,
         open_directory_within_root(resolved_template_dir) as template_fd,
     ):
-        for source_path, relative_path in iter_local_copy_source_entries(resolved_template_dir):
+        for source_path, relative_name in iter_local_copy_source_entries(resolved_template_dir):
+            relative_path = Path(relative_name)
             resolve_workspace_relative_path(
                 workspace_path,
                 relative_path,
                 field_name="workspace template destination",
             )
-            if source_path.is_dir():
+            if Path(source_path).is_dir():
                 with open_directory_within_root(workspace_fd, relative_path, create=True):
                     pass
                 continue
