@@ -249,6 +249,8 @@ Container `env_file`/`--env-file` injection sets process variables and therefore
 | `MINDROOM_LOG_FORMAT` | `text` for readable logs or `json` for structured logs | `text` |
 | `NO_COLOR` | Any nonempty value disables console colors and styled tracebacks; installed background services set this to `1` | _(unset)_ |
 
+`mindroom config init` and first-run `mindroom run` generate a credential encryption key only when writing a new or replacement `.env`, the storage root is missing or empty, and no key is set.
+
 ### Matrix
 
 | Variable | Description | Default |
