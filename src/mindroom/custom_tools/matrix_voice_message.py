@@ -164,9 +164,9 @@ class MatrixVoiceMessageTools(Toolkit):
         if self._api_key:
             return self._api_key
         if base_url == OPENROUTER_BASE_URL_DEFAULT:
-            return get_api_key_for_provider("openrouter", context.runtime_paths)
+            return get_api_key_for_provider("openrouter", context.runtime_paths, refresh_env=True)
         if base_url == OPENAI_BASE_URL_DEFAULT:
-            return get_api_key_for_provider("openai", context.runtime_paths)
+            return get_api_key_for_provider("openai", context.runtime_paths, refresh_env=True)
         if implicit:
             return get_secret_from_env("OPENAI_API_KEY", context.runtime_paths)
         return LOCAL_OPENAI_API_KEY_DEFAULT

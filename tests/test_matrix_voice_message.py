@@ -619,6 +619,47 @@ async def test_matrix_voice_message_uses_shared_keys_only_at_official_endpoints(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["openai", "openrouter"])
+async def test_matrix_voice_message_tracks_provider_key_file_rotation(
+    tmp_path: Path,
+    speech: _SpeechMocks,
+    provider: str,
+) -> None:
+    """Read mounted keys live without losing canonical dashboard or legacy fallback precedence."""
+    env_key = f"{provider.upper()}_API_KEY"
+    key_file = tmp_path / "mounted-key"
+    key_file.write_text("synthetic-first\n", encoding="utf-8")
+    context = _context(tmp_path, thread_id=None, process_env={f"{env_key}_FILE": str(key_file)})
+    store = get_runtime_shared_credentials_manager(context.runtime_paths)
+    toolkit = MatrixVoiceMessageTools(model="tts-test" if provider == "openai" else "hexgrad/kokoro-82m")
+
+    async def assert_used_key(expected: str | None) -> None:
+        speech.openai.reset_mock()
+        with tool_runtime_context(context):
+            result = _payload(await toolkit.matrix_voice_message("hello"))
+        if expected is None:
+            assert result["status"] == "error"
+            speech.openai.assert_not_called()
+        else:
+            assert result["status"] == "ok"
+            assert speech.openai.call_args.kwargs["api_key"] == expected
+
+    store.save_credentials(env_key, {"api_key": "synthetic-legacy"})
+    await assert_used_key("synthetic-first")
+    key_file.write_text("synthetic-rotated\n", encoding="utf-8")
+    await assert_used_key("synthetic-rotated")
+    store.save_credentials(provider, {"api_key": "synthetic-dashboard"})
+    key_file.write_text("synthetic-newest\n", encoding="utf-8")
+    await assert_used_key("synthetic-dashboard")
+    store.delete_credentials(provider)
+    await assert_used_key("synthetic-newest")
+    key_file.unlink()
+    await assert_used_key("synthetic-legacy")
+    store.delete_credentials(env_key)
+    await assert_used_key(None)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("setting", "base_url"),
     [
