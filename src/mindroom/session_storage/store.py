@@ -794,14 +794,17 @@ class ConversationStore:
         """Return one stored run, in whatever session, in its replay view; a paused team run comes with its members."""
         with self._read_connection() as connection:
             if isinstance(connection, PostgresSession):
-                runs = _read_runs(
+                entries = _decoded_runs(
                     connection,
                     self.names,
-                    "run.run_id = ? OR (run.parent_run_id = ? AND run.status = ?)",
+                    "run.run_id = ? OR (run.parent_run_id = ? AND run.status = ?) ORDER BY run.seq",
                     (run_id, run_id, RunStatus.paused.value),
-                    members_in_result=True,
                 )
-                return next((run for run in runs if run.run_id == run_id), None)
+                selected, extra = [], []
+                for decoded in entries:
+                    entry = decoded.value
+                    (selected if entry.run.run_id == run_id else extra).append(entry)
+                return _with_members(selected, extra)[0].run if selected else None
             return next(iter(_read_runs(connection, self.names, "run.run_id = ?", (run_id,))), None)
 
     def get_run_checkpoint(self, run_id: str) -> Decoded[AnyRunRecord | None]:
@@ -2203,8 +2206,9 @@ def _with_members(entries: list[LoggedRun], extra: list[LoggedRun]) -> list[Logg
             members[member.parent_run_id].append(member)
     for _, run in entries:
         if isinstance(run, TeamRunRecord) and run.status is RunStatus.paused:
-            # The team's continuation and the top-level replay view must not share mutable member data.
-            run.member_responses = copy.deepcopy(members[run.run_id])
+            # Extra rows belong only to this continuation. Rows also returned in entries need an independent copy.
+            paused = members[run.run_id]
+            run.member_responses = paused if extra else copy.deepcopy(paused)
     return entries
 
 
