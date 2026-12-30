@@ -26,8 +26,8 @@ from mindroom import constants
 from mindroom.cli.owner import parse_owner_matrix_user_id, replace_owner_placeholders_in_text
 from mindroom.config.yaml_includes import load_yaml_config_source
 from mindroom.constants import OWNER_MATRIX_USER_ID_ENV
-from mindroom.http_error_detail import error_detail_from_response
 from mindroom.matrix.provisioning_env import provisioning_url_from_env
+from mindroom.outbound_http.error_detail import error_detail_from_response
 
 from .config import print_literal
 from .env_file import env_path_for_config, upsert_env_values

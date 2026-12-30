@@ -36,15 +36,15 @@ import mindroom.tool_system.plugins as plugins_module
 # Import tools to trigger tool registration
 import mindroom.tools  # noqa: F401
 import mindroom.tools.custom_api as custom_api_module
-from mindroom import public_fetch
 from mindroom.browser.destination_proxy import BrowserDestinationProxy, BrowserEgress, _UpstreamProxy
 from mindroom.config.authored_overrides import AUTHORED_OVERRIDE_INHERIT
 from mindroom.config.main import Config, ConfigRuntimeValidationError
 from mindroom.config.runtime import load_config, validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
-from mindroom.public_fetch import PublicFetchError
+from mindroom.outbound_http import public_fetch
+from mindroom.outbound_http.public_fetch import PublicFetchError
+from mindroom.outbound_http.server_fetch import ServerFetchUrlError
 from mindroom.redaction import REDACTED
-from mindroom.server_fetch_url import ServerFetchUrlError
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.declarations import (
     ConfigField,

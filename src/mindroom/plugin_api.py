@@ -168,6 +168,12 @@ from mindroom.oauth.providers import (
     OAuthProviderError,
 )
 from mindroom.oauth.service import build_oauth_connect_instruction, oauth_connect_url
+from mindroom.outbound_http.public_fetch import (
+    PublicFetchError,
+    PublicFetchResult,
+    fetch_public_url,
+    fetch_public_url_sync,
+)
 from mindroom.path_confinement import open_directory_within_root, read_regular_file_within_root, write_file_within_root
 from mindroom.plugin_context import PluginContext, current_plugin_context
 from mindroom.plugin_lifecycle import PluginLifecycle
@@ -180,7 +186,6 @@ from mindroom.plugin_worker_services import (
 )
 from mindroom.providers.pipeline.wrapped import ModelStage, RequestProjection
 from mindroom.providers.registry import build_model_provider
-from mindroom.public_fetch import PublicFetchError, PublicFetchResult, fetch_public_url, fetch_public_url_sync
 from mindroom.reactive_triggers.event_sources import (
     EventSource,
     EventSourceAccessDenial,

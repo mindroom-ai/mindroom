@@ -1,6 +1,6 @@
 """Server-fetch transport for httpx2 clients, such as the ones handed to the MCP SDK.
 
-It lives apart from `mindroom.server_fetch_url` so modules that only validate URLs do not import httpx2,
+It lives apart from `mindroom.outbound_http.server_fetch` so modules that only validate URLs do not import httpx2,
 and it applies that module's validation and dial-time address pinning unchanged.
 """
 
@@ -17,7 +17,11 @@ from httpcore2._backends.anyio import AnyIOBackend
 from httpx2._config import DEFAULT_LIMITS
 from httpx2._types import CertTypes  # noqa: TC002
 
-from mindroom.server_fetch_url import connect_validated_async, validate_server_fetch_url, validated_connect_addresses
+from mindroom.outbound_http.server_fetch import (
+    connect_validated_async,
+    validate_server_fetch_url,
+    validated_connect_addresses,
+)
 
 __all__ = ["ServerFetchAsyncHTTPX2Transport"]
 

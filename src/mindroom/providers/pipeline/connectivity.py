@@ -19,8 +19,8 @@ from mindroom.llm.errors import CONNECTION_ERROR, STREAM_STALLED, TRANSPORT_TIME
 from mindroom.llm.provider import ModelSelected, ReportedUsage, commits_attempt
 from mindroom.llm.usage import add_usage
 from mindroom.logging_config import get_logger
+from mindroom.outbound_http.tls_trust import verifying_ssl_context
 from mindroom.providers.pipeline.wrapped import with_carried_usage
-from mindroom.tls_trust import verifying_ssl_context
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 
 if TYPE_CHECKING:

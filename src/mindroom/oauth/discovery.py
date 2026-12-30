@@ -35,7 +35,7 @@ from mindroom.oauth.providers import (
     token_endpoint_origin,
 )
 from mindroom.origins import configured_public_url
-from mindroom.server_fetch_url import (
+from mindroom.outbound_http.server_fetch import (
     ServerFetchAsyncHTTPTransport,
     ServerFetchUrlError,
     validate_server_fetch_url,

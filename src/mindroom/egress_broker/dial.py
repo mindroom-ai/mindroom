@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.browser.destination_proxy import UpstreamTunnelRefusedError, is_loopback, open_upstream_tunnel
 from mindroom.logging_config import get_logger
-from mindroom.server_fetch_url import ServerFetchUrlError, validated_connect_addresses
+from mindroom.outbound_http.server_fetch import ServerFetchUrlError, validated_connect_addresses
 
 if TYPE_CHECKING:
     import ipaddress

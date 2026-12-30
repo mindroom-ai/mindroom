@@ -11,8 +11,8 @@ import httpx
 import pytest
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from mindroom.http_error_detail import validation_error_detail
-from mindroom.http_pool import runtime_http_pool
+from mindroom.outbound_http.error_detail import validation_error_detail
+from mindroom.outbound_http.pool import runtime_http_pool
 from mindroom.script_runs.wire import (
     SCRIPT_PROTOCOL_VERSION,
     SandboxScriptCancelResponse,

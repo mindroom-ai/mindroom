@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING, Literal, NoReturn
 
 import httpx
 
-from mindroom.http_error_detail import error_detail_from_response
 from mindroom.matrix.client_session import matrix_startup_error
 from mindroom.matrix.identity import parse_current_matrix_user_id
 from mindroom.matrix.provisioning_env import (
@@ -15,6 +14,7 @@ from mindroom.matrix.provisioning_env import (
     local_pairing_required,
     local_provisioning_client_credentials_from_env,
 )
+from mindroom.outbound_http.error_detail import error_detail_from_response
 
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths

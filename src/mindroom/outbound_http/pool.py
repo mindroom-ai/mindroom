@@ -13,7 +13,7 @@ import httpx
 from httpx._utils import get_environment_proxies
 
 from mindroom.background_tasks import run_coroutine_until_complete
-from mindroom.tls_trust import httpx_ssl_context, httpx_trust_stamp
+from mindroom.outbound_http.tls_trust import httpx_ssl_context, httpx_trust_stamp
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable

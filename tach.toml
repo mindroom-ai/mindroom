@@ -149,7 +149,7 @@ path = "mindroom.path_globs"
 depends_on = []
 
 [[modules]]
-path = "mindroom.http_error_detail"
+path = "mindroom.outbound_http.error_detail"
 depends_on = []
 visibility = [
     "mindroom.cli.connect",
@@ -2548,7 +2548,7 @@ depends_on = [
     "mindroom.origins",
     "mindroom.background_tasks",
     "mindroom.logging_config",
-    "mindroom.server_fetch_url",
+    "mindroom.outbound_http.server_fetch",
 ]
 visibility = ["mindroom.api.oauth", "mindroom.mcp.oauth", "mindroom.plugin_api"]
 
@@ -2675,8 +2675,8 @@ depends_on = [
     "mindroom.credentials.policy",
     "mindroom.origins",
     "mindroom.logging_config",
-    "mindroom.server_fetch_httpx2",
-    "mindroom.server_fetch_url",
+    "mindroom.outbound_http.httpx2_transport",
+    "mindroom.outbound_http.server_fetch",
     "mindroom.credentials.service_names",
     "mindroom.tool_system.tool_function",
 ]
@@ -3344,7 +3344,7 @@ depends_on = [
     "mindroom.api.credentials_target",
     "mindroom.homeassistant_requests",
     "mindroom.homeassistant_url_validation",
-    "mindroom.server_fetch_url",
+    "mindroom.outbound_http.server_fetch",
 ]
 
 [[modules]]
@@ -3714,7 +3714,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.api.github_requests"
 depends_on = [
-    "mindroom.http_pool",
+    "mindroom.outbound_http.pool",
     "mindroom.api.client_sessions",
     "mindroom.api.config_lifecycle",
     "mindroom.credentials.manager",
@@ -4458,7 +4458,7 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.script_runs.worker_client"
-depends_on = ["mindroom.http_pool", "mindroom.http_error_detail", "mindroom.script_runs.wire", "mindroom.workers.models"]
+depends_on = ["mindroom.outbound_http.pool", "mindroom.outbound_http.error_detail", "mindroom.script_runs.wire", "mindroom.workers.models"]
 
 [[modules]]
 path = "mindroom.script_runs.wire"
@@ -6572,7 +6572,7 @@ visibility = ["mindroom.api.connections_matrix_device", "mindroom.custom_tools.m
 [[modules]]
 path = "mindroom.matrix.provisioning"
 depends_on = [
-    "mindroom.http_error_detail",
+    "mindroom.outbound_http.error_detail",
     "mindroom.matrix.client_session",
     "mindroom.matrix.identity",
     "mindroom.matrix.provisioning_env",
@@ -6874,7 +6874,7 @@ depends_on = [
     "mindroom.matrix.client_delivery",
     "mindroom.matrix.http_receiver",
     "mindroom.matrix.provenance",
-    "mindroom.http_pool",
+    "mindroom.outbound_http.pool",
     "mindroom.storage_format",
     "mindroom.event_journal.legacy_ledger",
     "mindroom.memory.auto_flush",
@@ -8552,7 +8552,7 @@ depends_on = [
     "mindroom.matrix.history_visibility",
     "mindroom.matrix.http_protocol",
     "mindroom.matrix.server_features",
-    "mindroom.tls_trust",
+    "mindroom.outbound_http.tls_trust",
     "mindroom.logging_config",
     "mindroom.startup_errors",
     "mindroom.matrix_filtered_state",
@@ -9066,7 +9066,7 @@ depends_on = [
     "mindroom.desktop.native_config",
     "mindroom.desktop.browser_contract",
     "mindroom.path_confinement",
-    "mindroom.server_fetch_url",
+    "mindroom.outbound_http.server_fetch",
 ]
 visibility = [
     "mindroom.desktop.local_browser",
@@ -9874,7 +9874,7 @@ depends_on = ["mindroom.matrix.event_types"]
 
 [[modules]]
 path = "mindroom.matrix_rtc.focus"
-depends_on = ["mindroom.logging_config", "mindroom.server_fetch_url"]
+depends_on = ["mindroom.logging_config", "mindroom.outbound_http.server_fetch"]
 
 [[modules]]
 path = "mindroom.matrix_rtc.frame_keys"
@@ -9891,11 +9891,11 @@ depends_on = [
 ]
 
 [[modules]]
-path = "mindroom.http_pool"
-depends_on = ["mindroom.background_tasks", "mindroom.tls_trust"]
+path = "mindroom.outbound_http.pool"
+depends_on = ["mindroom.background_tasks", "mindroom.outbound_http.tls_trust"]
 
 [[modules]]
-path = "mindroom.tls_trust"
+path = "mindroom.outbound_http.tls_trust"
 depends_on = []
 
 [[modules]]
@@ -10156,7 +10156,7 @@ depends_on = [
     "mindroom.cli.owner",
     "mindroom.config.yaml_includes",
     "mindroom.constants",
-    "mindroom.http_error_detail",
+    "mindroom.outbound_http.error_detail",
     "mindroom.matrix.provisioning_env",
 ]
 
@@ -11099,7 +11099,7 @@ depends_on = [
     "mindroom.oauth.service",
     "mindroom.logging_config",
     "mindroom.message_target",
-    "mindroom.public_fetch",
+    "mindroom.outbound_http.public_fetch",
     "mindroom.redaction",
     "mindroom.requester_identity",
     "mindroom.approval.plugin_decisions",
@@ -11243,7 +11243,7 @@ depends_on = [
     "mindroom.tool_system.media_transport",
     "mindroom.tool_system.tool_function",
     "mindroom.tool_system.worker_proxy_client",
-    "mindroom.public_fetch",
+    "mindroom.outbound_http.public_fetch",
 ]
 
 [[modules]]
@@ -11279,7 +11279,7 @@ depends_on = [
     "mindroom.tool_system.plugins",
     "mindroom.tool_system.tool_environment",
     "mindroom.config.worker_backend",
-    "mindroom.tls_trust",
+    "mindroom.outbound_http.tls_trust",
     "mindroom.credentials.manager",
     "mindroom.oauth.providers",
     "mindroom.oauth.service",
@@ -11288,7 +11288,7 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.requester_identity",
     "mindroom.runtime_env_policy",
-    "mindroom.server_fetch_url",
+    "mindroom.outbound_http.server_fetch",
     "mindroom.browser.destination_proxy",
     "mindroom.oauth.credential_store",
 ]
@@ -11791,7 +11791,7 @@ depends_on = [
     "mindroom.workers.protocol",
     "mindroom.logging_config",
     "mindroom.runtime_env_policy",
-    "mindroom.tls_trust",
+    "mindroom.outbound_http.tls_trust",
 ]
 visibility = [
     "mindroom.agent_cli.turn",
@@ -12642,7 +12642,7 @@ depends_on = [
     "mindroom.runtime_env_policy",
     "mindroom.providers.openai.settings",
     "mindroom.providers.wire_options",
-    "mindroom.tls_trust",
+    "mindroom.outbound_http.tls_trust",
 ]
 
 [[modules]]
@@ -12660,11 +12660,11 @@ depends_on = [
     "mindroom.native_compaction",
     "mindroom.providers.extra_kwargs",
     "mindroom.providers.names",
-    "mindroom.tls_trust",
+    "mindroom.outbound_http.tls_trust",
     "mindroom.tool_system.context_bound_streams",
     "mindroom.file_locks",
     "mindroom.logging_config",
-    "mindroom.public_fetch",
+    "mindroom.outbound_http.public_fetch",
     "mindroom.redaction",
     "mindroom.yaml_io",
 ]
@@ -14386,7 +14386,7 @@ visibility = ["mindroom.api.main"]
 
 [[modules]]
 path = "mindroom.cli.thread_export"
-depends_on = ["mindroom.cli.api", "mindroom.http_error_detail", "mindroom.thread_export.models"]
+depends_on = ["mindroom.cli.api", "mindroom.outbound_http.error_detail", "mindroom.thread_export.models"]
 visibility = ["mindroom.cli.main"]
 
 
@@ -14524,7 +14524,7 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.redaction",
     "mindroom.runtime_env_policy",
-    "mindroom.tls_trust",
+    "mindroom.outbound_http.tls_trust",
 ]
 
 [[modules]]
@@ -15849,7 +15849,7 @@ depends_on = ["mindroom.worker_computer.protocol", "mindroom.background_tasks", 
 
 [[modules]]
 path = "mindroom.worker_computer.agent_browser"
-depends_on = ["mindroom.worker_computer.runtime", "mindroom.server_fetch_url"]
+depends_on = ["mindroom.worker_computer.runtime", "mindroom.outbound_http.server_fetch"]
 
 [[modules]]
 path = "mindroom.api.worker_preview"
@@ -15926,7 +15926,7 @@ path = "mindroom.terminal.client"
 depends_on = [
     "mindroom.agent_cli.shell_contract",
     "mindroom.bounded_bytes",
-    "mindroom.http_error_detail",
+    "mindroom.outbound_http.error_detail",
     "mindroom.terminal.session",
     "mindroom.tool_system.sandbox_proxy",
     "mindroom.logging_config",
@@ -16200,7 +16200,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.plugin_worker_services"
 depends_on = [
-    "mindroom.http_error_detail",
+    "mindroom.outbound_http.error_detail",
     "mindroom.tool_system.placement",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.sandbox_proxy",
@@ -16518,7 +16518,7 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.worker_computer.browser_guard"
-depends_on = ["mindroom.browser.fetch_guard", "mindroom.server_fetch_url"]
+depends_on = ["mindroom.browser.fetch_guard", "mindroom.outbound_http.server_fetch"]
 
 [[modules]]
 path = "mindroom.worker_computer.mcp_provider"
@@ -16632,7 +16632,7 @@ depends_on = [
     "mindroom.tool_system.registration",
     "mindroom.logging_config",
     "mindroom.runtime_env_policy",
-    "mindroom.server_fetch_url",
+    "mindroom.outbound_http.server_fetch",
     "mindroom.browser.destination_proxy",
 ]
 
@@ -17848,7 +17848,7 @@ depends_on = ["mindroom.redaction"]
 
 [[modules]]
 path = "mindroom.judgment.client"
-depends_on = ["mindroom.http_pool", "mindroom.json_utils", "mindroom.judgment.answers", "mindroom.judgment.execution", "mindroom.judgment.state", "mindroom.llm", "mindroom.judgment._provider_calls"]
+depends_on = ["mindroom.outbound_http.pool", "mindroom.json_utils", "mindroom.judgment.answers", "mindroom.judgment.execution", "mindroom.judgment.state", "mindroom.llm", "mindroom.judgment._provider_calls"]
 
 [[modules]]
 path = "mindroom.judgment.typesafe"
@@ -19275,7 +19275,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.reactive_triggers.github_pr"
 depends_on = [
-    "mindroom.http_pool",
+    "mindroom.outbound_http.pool",
     "mindroom.credentials.manager",
     "mindroom.config.triggers",
     "mindroom.github_client",
@@ -19876,7 +19876,7 @@ depends_on = [
     "mindroom.browser.fetch_guard",
     "mindroom.logging_config",
     "mindroom.runtime_env_policy",
-    "mindroom.server_fetch_url",
+    "mindroom.outbound_http.server_fetch",
     "mindroom.browser.destination_proxy",
 ]
 
@@ -19898,9 +19898,9 @@ depends_on = [
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
     "mindroom.tools.string_mapping",
-    "mindroom.public_fetch",
+    "mindroom.outbound_http.public_fetch",
     "mindroom.redaction",
-    "mindroom.server_fetch_url",
+    "mindroom.outbound_http.server_fetch",
 ]
 
 [[modules]]
@@ -20399,7 +20399,7 @@ depends_on = [
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
     "mindroom.logging_config",
-    "mindroom.public_fetch",
+    "mindroom.outbound_http.public_fetch",
 ]
 
 [[modules]]
@@ -20749,7 +20749,7 @@ depends_on = [
     "mindroom.tool_system.registration",
     "mindroom.tool_system.native_helpers",
     "mindroom.logging_config",
-    "mindroom.public_fetch",
+    "mindroom.outbound_http.public_fetch",
     "mindroom.trafilatura_call_limit",
 ]
 
@@ -20978,7 +20978,7 @@ depends_on = [
     "mindroom.browser.page_controller",
     "mindroom.logging_config",
     "mindroom.runtime_env_policy",
-    "mindroom.server_fetch_url",
+    "mindroom.outbound_http.server_fetch",
     "mindroom.matrix.device_identity",
     "mindroom.browser.page_act",
     "mindroom.browser.page_snapshot",
@@ -21296,7 +21296,7 @@ depends_on = [
     "mindroom.credentials.manager",
     "mindroom.homeassistant_requests",
     "mindroom.homeassistant_url_validation",
-    "mindroom.server_fetch_url",
+    "mindroom.outbound_http.server_fetch",
 ]
 
 [[modules]]
@@ -21733,7 +21733,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.custom_tools.website"
-depends_on = ["mindroom.tool_system.authoring", "mindroom.logging_config", "mindroom.public_fetch"]
+depends_on = ["mindroom.tool_system.authoring", "mindroom.logging_config", "mindroom.outbound_http.public_fetch"]
 
 [[modules]]
 path = "mindroom.custom_tools.wikipedia"
@@ -22117,7 +22117,7 @@ visibility = ["mindroom.mcp.transports"]
 
 [[modules]]
 path = "mindroom.mcp.transports"
-depends_on = ["mindroom.mcp.stdio", "mindroom.server_fetch_httpx2", "mindroom.server_fetch_url"]
+depends_on = ["mindroom.mcp.stdio", "mindroom.outbound_http.httpx2_transport", "mindroom.outbound_http.server_fetch"]
 
 [[modules]]
 path = "mindroom.mcp.types"
@@ -22322,7 +22322,7 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.browser.fetch_guard"
-depends_on = ["mindroom.server_fetch_url"]
+depends_on = ["mindroom.outbound_http.server_fetch"]
 
 [[interfaces]]
 from = ["mindroom.browser.fetch_guard"]
@@ -22339,7 +22339,7 @@ expose = [
 
 [[modules]]
 path = "mindroom.browser.destination_proxy"
-depends_on = ["mindroom.browser.fetch_guard", "mindroom.logging_config", "mindroom.server_fetch_url"]
+depends_on = ["mindroom.browser.fetch_guard", "mindroom.logging_config", "mindroom.outbound_http.server_fetch"]
 visibility = [
     "mindroom.custom_tools.browser",
     "mindroom.desktop.local_browser",
@@ -22653,7 +22653,7 @@ depends_on = [
     "mindroom.history.types",
     "mindroom.hooks.context",
     "mindroom.hooks.registry",
-    "mindroom.http_pool",
+    "mindroom.outbound_http.pool",
     "mindroom.legacy_state_root_records",
     "mindroom.llm",
     "mindroom.logging_config",
@@ -22786,7 +22786,7 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.homeassistant_url_validation"
-depends_on = ["mindroom.logging_config", "mindroom.server_fetch_url"]
+depends_on = ["mindroom.logging_config", "mindroom.outbound_http.server_fetch"]
 
 [[modules]]
 path = "mindroom.judgment.rerank"
@@ -22891,8 +22891,8 @@ path = "mindroom.providers.reasoning"
 depends_on = ["mindroom.providers.claude_code", "mindroom.providers.names"]
 
 [[modules]]
-path = "mindroom.public_fetch"
-depends_on = ["mindroom.bounded_bytes", "mindroom.server_fetch_url"]
+path = "mindroom.outbound_http.public_fetch"
+depends_on = ["mindroom.bounded_bytes", "mindroom.outbound_http.server_fetch"]
 
 [[modules]]
 path = "mindroom.redaction"
@@ -23068,11 +23068,11 @@ path = "mindroom.secret_requests"
 depends_on = ["mindroom.atomic_file", "mindroom.logging_config"]
 
 [[modules]]
-path = "mindroom.server_fetch_httpx2"
-depends_on = ["mindroom.server_fetch_url"]
+path = "mindroom.outbound_http.httpx2_transport"
+depends_on = ["mindroom.outbound_http.server_fetch"]
 
 [[modules]]
-path = "mindroom.server_fetch_url"
+path = "mindroom.outbound_http.server_fetch"
 depends_on = []
 
 [[modules]]
@@ -23271,7 +23271,7 @@ depends_on = ["mindroom.runtime_env_policy"]
 
 [[modules]]
 path = "mindroom.voice.openai_realtime_speech"
-depends_on = ["mindroom.tls_trust"]
+depends_on = ["mindroom.outbound_http.tls_trust"]
 
 [[modules]]
 path = "mindroom.workers.named"
@@ -23707,7 +23707,7 @@ depends_on = [
     "mindroom.matrix.marked_client",
     "mindroom.runtime_env_policy",
     "mindroom.runtime_shutdown",
-    "mindroom.tls_trust",
+    "mindroom.outbound_http.tls_trust",
 ]
 visibility = ["mindroom.api.connections_matrix_account", "mindroom.custom_tools.matrix_user"]
 
@@ -23716,6 +23716,6 @@ path = "mindroom.matrix.account_oauth"
 depends_on = [
     "mindroom.constants",
     "mindroom.origins",
-    "mindroom.tls_trust",
+    "mindroom.outbound_http.tls_trust",
 ]
 visibility = ["mindroom.matrix.account_login"]

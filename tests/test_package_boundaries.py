@@ -18,6 +18,7 @@ PACKAGES_BY_LAYER = {
         agent_activity attachments budgets callbacks config contacts credentials embeddings event_journal llm matrix
         mcp oauth previews private_storage providers session_storage shared_directories token_counting
         usage workspace_files
+        outbound_http
         prompt_rendering
     """,
     "execution_runtime": """
@@ -51,7 +52,7 @@ dispatch_callback_outcome dispatch_handoff dispatch_recovery_context dispatch_so
 durable_write edit_regenerator entity_directory entity_resolution entity_rooms error_handling event_loop_stall
 execution_preparation failure_text file_access file_locks file_watcher final_delivery frontend_assets
 git_invocation git_urls github_app_auth github_client goal_admission goal_mode goal_rules headless heap_probe
-helper_usage homeassistant_requests homeassistant_url_validation http_error_detail http_pool http_validation
+helper_usage homeassistant_requests homeassistant_url_validation http_validation
 inbound_turn_normalizer ingress_validation inline_byte_limits integrations interactive interactive_models
 journal_dispatch json_utils legacy_delivery_replay legacy_room_settings legacy_state_root_records legacy_streaming
 legacy_thread_tags logging_config loop_hooks managed_room_notice matrix_content_keys
@@ -61,15 +62,15 @@ model_selection_scope model_usage monty_runtime native_compaction nested_callabi
 owner_run_options path_confinement path_globs path_safety pending_event_worker personal_agents
 personal_room_lifecycle plugin_api plugin_context plugin_http plugin_lifecycle
 plugin_loop_hooks plugin_testing plugin_worker_relay plugin_worker_services post_response_effects postgres_utils
-pre_model_preparation prompts public_fetch reaction_dispatch
+pre_model_preparation prompts reaction_dispatch
 redaction reply_ai_run_progress reply_lifecycle reply_presentation reply_scope requester_identity
 responder_availability response_activity response_admission response_lifecycle response_payload_preparation
 response_runner response_shutdown_diagnostics response_sources response_turn room_agent_access room_settings
 room_steward run_metadata_keys run_storage run_telemetry runtime_env_policy runtime_protocols runtime_resolution
-runtime_shutdown runtime_state script_sdk secret_request_cards secret_requests server_fetch_httpx2 server_fetch_url
+runtime_shutdown runtime_state script_sdk secret_request_cards secret_requests
 session_ids sqlite_utils startup_errors startup_pinned_settings steward_duties stop
 storage_format streaming streaming_warmup thread_auto_reopen thread_models thread_snooze thread_tags
-thread_utils thread_workflow timestamp_formatting timing tls_trust tool_approval_grants topic_generator
+thread_utils thread_workflow timestamp_formatting timing tool_approval_grants topic_generator
 trafilatura_call_limit turn_continuation turn_model turn_origin turn_plan turn_policy turn_record turn_rerun
 turn_restrictions turn_store user_stop_reconciliation user_turn_time vendor_telemetry
 visible_response_reconciliation voice_calls workflow workflow_constants workspaces yaml_io

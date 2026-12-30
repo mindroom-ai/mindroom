@@ -19,8 +19,8 @@ from mcp.client.stdio import StdioServerParameters, get_default_environment
 from mcp.client.streamable_http import streamable_http_client
 
 from mindroom.mcp.stdio import open_stdio
-from mindroom.server_fetch_httpx2 import ServerFetchAsyncHTTPX2Transport
-from mindroom.server_fetch_url import validate_server_fetch_url
+from mindroom.outbound_http.httpx2_transport import ServerFetchAsyncHTTPX2Transport
+from mindroom.outbound_http.server_fetch import validate_server_fetch_url
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator, Mapping

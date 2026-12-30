@@ -533,11 +533,11 @@ def _withdraw_embedded_runtime_from_the_shared_api_app() -> Generator[None]:
 @pytest.fixture(autouse=True)
 def _clear_shared_tls_context() -> Generator[None]:
     """Build the shared TLS context anew in each test, so a test that patches CA loading sees its patch."""
-    if (tls_trust := _loaded_module_for_isolation("mindroom.tls_trust")) is not None:
+    if (tls_trust := _loaded_module_for_isolation("mindroom.outbound_http.tls_trust")) is not None:
         tls_trust._shared_context.cache_clear()
         tls_trust._cached_httpx_context.cache_clear()
     yield
-    if (tls_trust := _loaded_module_for_isolation("mindroom.tls_trust")) is not None:
+    if (tls_trust := _loaded_module_for_isolation("mindroom.outbound_http.tls_trust")) is not None:
         tls_trust._shared_context.cache_clear()
         tls_trust._cached_httpx_context.cache_clear()
 

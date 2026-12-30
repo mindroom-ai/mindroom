@@ -10,7 +10,11 @@ import httpx
 import idna
 
 from mindroom.bounded_bytes import ByteLimitExceededError, collect_bounded_bytes
-from mindroom.server_fetch_url import ServerFetchAsyncHTTPTransport, ServerFetchUrlError, validate_server_fetch_url
+from mindroom.outbound_http.server_fetch import (
+    ServerFetchAsyncHTTPTransport,
+    ServerFetchUrlError,
+    validate_server_fetch_url,
+)
 
 if TYPE_CHECKING:
     import ssl
