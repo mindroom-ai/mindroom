@@ -181,7 +181,7 @@ def escape_sql_literal(value: str) -> str:
 
 def first_sql_statement(query: str, parse: Callable[[str], list[Statement]]) -> str:
     """Keep the first DuckDB statement and unwrap backticks only around the whole query."""
-    from duckdb import token_type, tokenize  # noqa: PLC0415 - keep DuckDB optional for non-SQL toolkits
+    from duckdb import ParserException, token_type, tokenize  # noqa: PLC0415
 
     sql = query.strip()
     for wrapper in ("```", "`"):
@@ -189,18 +189,28 @@ def first_sql_statement(query: str, parse: Callable[[str], list[Statement]]) -> 
             sql = sql.removeprefix(wrapper).removesuffix(wrapper).strip()
             break
 
-    # The tokenizer provides UTF-8 byte offsets and can find a boundary before a malformed suffix.
-    sql_bytes = sql.encode("utf-8")
-    for offset, token in tokenize(sql):
-        if token == token_type.operator and sql_bytes.startswith(b";", offset):
-            sql = sql_bytes[:offset].decode("utf-8").strip()
-            break
+    if ";" not in sql:
+        return sql
 
-    # Parsing normalizes Unicode spaces, so it can see separators the tokenizer missed.
-    if ";" in sql:
+    # The parser skips empty statements; the tokenizer marks the leading separator in UTF-8 bytes.
+    sql_bytes = sql.encode("utf-8")
+    tokens = tokenize(sql)
+    first = next((offset for offset, token in tokens if token != token_type.comment), None)
+    if first is not None and sql_bytes.startswith(b";", first):
+        return ""
+
+    try:
         statements = parse(sql)
-        return statements[0].query.strip() if statements else ""
-    return sql
+    except ParserException:
+        # If the suffix is malformed, retry just the prefix identified by the tokenizer.
+        separator = next(
+            (offset for offset, token in tokens if token == token_type.operator and sql_bytes.startswith(b";", offset)),
+            None,
+        )
+        if separator is None:
+            raise
+        statements = parse(sql_bytes[:separator].decode("utf-8"))
+    return statements[0].query.strip() if statements else ""
 
 
 def require_non_empty(value: str | None, field_name: str) -> str:

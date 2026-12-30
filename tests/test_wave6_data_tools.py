@@ -170,12 +170,14 @@ def test_duckdb_inspect_query_and_manage_lifecycle(tmp_path: Path) -> None:
     ("query", "expected"),
     [
         ("SELECT\u00a0$$it's ready$$ AS value; INSERT INTO seed VALUES (8); SELECT 2 AS ignored", "value\nit's ready"),
+        ("SELECT\u00a0$$a;b$$ AS label; SELECT 2", "label\na;b"),
+        ("-- café\n; INSERT INTO seed VALUES (8)", "Error: SQL query is empty"),
         ("SELECT 1 -- note; ready\n + 1 AS value; /* unfinished", "value\n2"),
         ("SELECT '`ready`' AS `a;b`; SELECT 2", "a;b\n`ready`"),
         ("  ```\nSELECT /* note; ready */ 1 AS value;\n```  ", "value\n1"),
         ("`SELECT 1 AS `a;b``", "a;b\n1"),
     ],
-    ids=["normalized-space", "malformed-suffix", "backticks", "fence", "wrapper"],
+    ids=["normalized-space", "dollar-quote", "leading-empty", "malformed-suffix", "backticks", "fence", "wrapper"],
 )
 def test_duckdb_run_query_preserves_first_statement(query: str, expected: str) -> None:
     """Run only the first real statement without rewriting its identifiers or values."""
