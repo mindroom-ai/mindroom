@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import Future
+from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
-from mindroom.background_tasks import wait_for_future_until_complete
+from mindroom.background_tasks import run_coroutine_until_complete, wait_for_future_until_complete
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Coroutine
+    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Coroutine
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -34,6 +35,47 @@ class GraphCall:
 
 
 SCOPED_GRAPH_CALL: ContextVar[GraphCall] = ContextVar("scoped_graph_call")
+
+
+class _GraphBorrow:
+    def __init__(self) -> None:
+        self.owner = asyncio.current_task()
+        self.tasks: set[asyncio.Task[Any]] = set()
+        self.sealed = False
+
+
+_GRAPH_BORROW: ContextVar[_GraphBorrow | None] = ContextVar("graph_borrow", default=None)
+
+
+def enroll_graph_task() -> None:
+    """Keep scoped Graphiti siblings on the lease through retries and follow-up work."""
+    if (borrow := _GRAPH_BORROW.get()) is None:
+        return
+    if borrow.sealed:
+        raise asyncio.CancelledError
+    task = asyncio.current_task()
+    assert task is not None
+    if task is not borrow.owner and task not in borrow.tasks:
+        borrow.tasks.add(task)
+        task.add_done_callback(borrow.tasks.discard)
+
+
+@asynccontextmanager
+async def scoped_graph_borrow(close: Callable[[], Awaitable[None]]) -> AsyncIterator[None]:
+    """Join siblings left by Graphiti's gathers before closing the scoped adapter."""
+    borrow = _GraphBorrow()
+    token = _GRAPH_BORROW.set(borrow)
+
+    async def finish() -> None:
+        await cancel_tasks(tuple(borrow.tasks))
+        await close()
+
+    try:
+        yield
+    finally:
+        borrow.sealed = True
+        _GRAPH_BORROW.reset(token)
+        await run_coroutine_until_complete(finish())
 
 
 class UnusableExtractionError(ValueError):
@@ -94,4 +136,12 @@ async def cancel_tasks(tasks: Collection[asyncio.Task[Any]]) -> None:
     await asyncio.gather(*tasks, return_exceptions=True)
 
 
-__all__ = ["SCOPED_GRAPH_CALL", "GraphCall", "UnusableExtractionError", "cancel_tasks", "run_on_loop"]
+__all__ = [
+    "SCOPED_GRAPH_CALL",
+    "GraphCall",
+    "UnusableExtractionError",
+    "cancel_tasks",
+    "enroll_graph_task",
+    "run_on_loop",
+    "scoped_graph_borrow",
+]

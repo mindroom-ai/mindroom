@@ -1158,6 +1158,78 @@ async def test_retiring_binding_keeps_graph_write_alive(
             resume.set()
 
 
+@pytest.mark.asyncio
+async def test_parallel_edge_failure_drains_sibling_before_retiring_provider(
+    tmp_path: Path,
+    atlas_prompt: AsyncMock,
+) -> None:
+    """A real Graphiti edge-resolution failure joins the other extraction on the old provider's lease."""
+    config, paths = _config(), test_runtime_paths(tmp_path)
+    args = ("alpha", config, paths)
+    started, failed, progress, cleaning, release, settled = (asyncio.Event() for _ in range(6))
+    fixture_extract = graph_clients.MindRoomLLMClient._extract
+
+    async def extract(
+        client: graph_clients.MindRoomLLMClient,
+        messages: list[Message],
+        response_model: type[BaseModel] | None,
+    ) -> dict[str, object]:
+        if response_model is EdgeDuplicate:
+            if started.is_set():
+                failed.set()
+                raise MemoryBackendUnavailableError
+            started.set()
+            try:
+                await release.wait()
+            finally:
+                cleaning.set()
+                progress.set()
+                await release.wait()
+                settled.set()
+        result = await fixture_extract(client, messages, response_model)
+        if response_model is ExtractedEdges:
+            edges = result["edges"]
+            assert isinstance(edges, list)
+            for edge in edges:
+                edge["fact"] += " alongside Robin"
+        return result
+
+    async with _turn(config, paths) as first:
+        await memory.store_conversation_memory(_ATLAS_FACT, "alpha", "session", config, paths)
+        atlas_prompt.assert_awaited_once()
+        async with _turn(config, paths):
+            assert (await memory.search_agent_memories("Atlas", *args)).results == [{"memory": _ATLAS_FACT}]
+            with (
+                patch.object(graph_clients.MindRoomLLMClient, "_extract", new=extract),
+                patch.object(ScopedGraph, "aclose", autospec=True, side_effect=ScopedGraph.aclose) as close,
+            ):
+                save = asyncio.create_task(
+                    memory.store_conversation_memory(
+                        "Mira works with Robin",
+                        "alpha",
+                        "session",
+                        config,
+                        paths,
+                        source=memory.MemorySource(first.plugins, None),
+                    ),
+                )
+                save.add_done_callback(lambda _: progress.set())
+                try:
+                    await asyncio.wait_for(failed.wait(), 5)
+                    await retire_memory(first.plugins.generation)
+                    # Exactly one path must start before release: fixed cleanup or premature provider close.
+                    await asyncio.wait_for(progress.wait(), 5)
+                    assert cleaning.is_set()
+                    assert not settled.is_set()
+                    close.assert_not_awaited()
+                finally:
+                    release.set()
+                    (result,) = await asyncio.gather(save, return_exceptions=True)
+                assert isinstance(result, MemoryBackendUnavailableError)
+                assert settled.is_set()
+                close.assert_awaited_once()
+
+
 async def _assert_generation_reuse(config: Config, paths: RuntimePaths, agent: str, fact: str) -> None:
     async def search() -> list[MemoryResult]:
         async with _turn(config, paths, agent):

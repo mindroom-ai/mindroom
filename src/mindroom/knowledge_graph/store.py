@@ -25,7 +25,7 @@ from mindroom.embeddings.factory import create_configured_embedder, embedder_cli
 from mindroom.embeddings.health_state import INERT_EMBEDDER_HEALTH_RECORDER, capture_embedder_health_recorder
 from mindroom.entity_resolution import prepared_entity_names_by_user_id
 from mindroom.event_loop_stall import event_loop_stall_stack_threshold_seconds
-from mindroom.knowledge_graph.async_support import SCOPED_GRAPH_CALL, cancel_tasks, run_on_loop
+from mindroom.knowledge_graph.async_support import SCOPED_GRAPH_CALL, cancel_tasks, run_on_loop, scoped_graph_borrow
 from mindroom.knowledge_graph.extraction import ENTITY_TYPES, EXCLUDED_ENTITY_TYPES, extraction_instructions
 from mindroom.knowledge_graph.names import entity_names
 from mindroom.knowledge_graph.scope import graph_embedder_signature
@@ -415,10 +415,8 @@ class GraphitiStore:
                     call = self._call()
                     call.check_scope()
                     embedder = self._new_embedder(call.config(), INERT_EMBEDDER_HEALTH_RECORDER)
-                    try:
+                    async with scoped_graph_borrow(embedder.aclose):
                         yield self._new_graphiti(entry.driver, embedder)
-                    finally:
-                        await run_coroutine_until_complete(embedder.aclose())
                 else:
                     yield entry.graphiti
         finally:
@@ -531,7 +529,7 @@ class GraphitiStore:
                 return await asyncio.to_thread(create, check_attempt=check_embedder)
             return await asyncio.to_thread(create)
 
-        return MindRoomEmbedder(load_embedder, check_policy=check_embedder, scoped=self._scoped)
+        return MindRoomEmbedder(load_embedder, check_policy=check_embedder)
 
     def _new_graphiti(self, driver: MindRoomRelateDriver, embedder: MindRoomEmbedder) -> Graphiti:
         from mindroom.knowledge_graph.clients import (  # noqa: PLC0415

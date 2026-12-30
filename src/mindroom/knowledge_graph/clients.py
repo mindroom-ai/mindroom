@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from contextlib import contextmanager, suppress
+from contextlib import suppress
 from contextvars import ContextVar
 from functools import partial
 from pathlib import Path
@@ -43,7 +43,12 @@ from relate.exceptions import ProgrammingError
 from mindroom.agent_loop.helper import complete_prompt
 from mindroom.embeddings.errors import EmbedderRequestError, embedder_batch_cardinality_mismatch
 from mindroom.helper_usage import HelperUsageOwner, record_helper_usage
-from mindroom.knowledge_graph.async_support import SCOPED_GRAPH_CALL, UnusableExtractionError, cancel_tasks, run_on_loop
+from mindroom.knowledge_graph.async_support import (
+    SCOPED_GRAPH_CALL,
+    UnusableExtractionError,
+    enroll_graph_task,
+    run_on_loop,
+)
 from mindroom.knowledge_graph.usage import current_usage_target
 from mindroom.llm.provider import RequestOverrides
 from mindroom.logging_config import get_logger
@@ -53,7 +58,7 @@ from mindroom.timing import elapsed_ms_between
 from mindroom.tool_system.runtime_context import live_config_context
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
+    from collections.abc import Awaitable, Callable, Iterable, Mapping
     from contextlib import AbstractAsyncContextManager
     from datetime import datetime
     from os import PathLike
@@ -156,6 +161,7 @@ class MindRoomLLMClient(LLMClient):
     ) -> dict[str, Any]:
         # The configured model entry decides its output limit, and one model serves every prompt.
         del max_tokens, model_size, model
+        enroll_graph_task()
         # Graphiti calls from the knowledge graph loop, but the runtime loop owns the model providers' pooled HTTP
         # connections, so the extraction itself runs there.
         return await run_on_loop(self._call.loop, self._extract(messages, response_model))
@@ -233,37 +239,15 @@ class MindRoomEmbedder(EmbedderClient):
         embedder: Embedder | Callable[[], Awaitable[Embedder]],
         *,
         check_policy: Callable[[], None] | None = None,
-        scoped: bool = False,
     ) -> None:
         self._embedder = embedder
         self._check_policy = check_policy
-        self._requests: set[asyncio.Task[Any]] | None = set() if scoped else None
-        self._closed = False
         self._lock = asyncio.Lock()
         # Cleared once the server answers a batch with the wrong number of vectors.
         self._batches = True
 
-    @contextmanager
-    def _request(self) -> Iterator[None]:
-        # Graphiti's own gathers can return on one failure while another embedding batch is still running.
-        if self._requests is None:
-            yield
-            return
-        if self._closed:
-            raise asyncio.CancelledError
-        task = asyncio.current_task()
-        assert task is not None
-        self._requests.add(task)
-        try:
-            yield
-        finally:
-            self._requests.remove(task)
-
     async def aclose(self) -> None:
-        """Drain scoped requests and close an initialized adapter, without loading one."""
-        assert self._requests is not None
-        self._closed = True
-        await cancel_tasks(tuple(self._requests))
+        """Close an initialized adapter, without loading one."""
         if (close := getattr(self._embedder, "aclose", None)) is not None:
             try:
                 await close()
@@ -272,6 +256,7 @@ class MindRoomEmbedder(EmbedderClient):
                 logger.warning("Scoped graph embedder close failed", error_type=type(exc).__name__)
 
     async def _configured_embedder(self) -> Embedder:
+        enroll_graph_task()
         async with self._lock:
             if self._check_policy is not None:
                 self._check_policy()
@@ -288,9 +273,8 @@ class MindRoomEmbedder(EmbedderClient):
     async def create(self, input_data: str | list[str] | Iterable[int] | Iterable[Iterable[int]]) -> list[float]:
         """Embed one text, which Graphiti passes as a one-element list."""
         if isinstance(input_data, list) and input_data and isinstance(input_data[0], str):
-            with self._request():
-                embedder = await self._configured_embedder()
-                return (await embedder.aembed([input_data[0]], purpose="query"))[0]
+            embedder = await self._configured_embedder()
+            return (await embedder.aembed([input_data[0]], purpose="query"))[0]
         msg = "The knowledge graph embeds text only"
         raise TypeError(msg)
 
@@ -300,10 +284,6 @@ class MindRoomEmbedder(EmbedderClient):
         Graphiti passes every node name or fact of an episode at once, and one request per text then opened so many
         connections at the same moment that they timed out connecting.
         """
-        with self._request():
-            return await self._create_batch(input_data_list)
-
-    async def _create_batch(self, input_data_list: list[str]) -> list[list[float]]:
         embedder = await self._configured_embedder()
         if self._batches and embedder.sends_batches:
             try:
@@ -318,11 +298,11 @@ class MindRoomEmbedder(EmbedderClient):
         slots = asyncio.Semaphore(_EMBED_CONCURRENCY)
 
         async def embed_one(text: str) -> list[float]:
-            with self._request():
-                async with slots:
-                    if self._check_policy is not None:
-                        self._check_policy()
-                    return (await embedder.aembed([text], purpose="query"))[0]
+            enroll_graph_task()
+            async with slots:
+                if self._check_policy is not None:
+                    self._check_policy()
+                return (await embedder.aembed([text], purpose="query"))[0]
 
         return list(await asyncio.gather(*(embed_one(text) for text in input_data_list)))
 
@@ -535,6 +515,7 @@ class MindRoomRelateDriver(RelateDriver):
         **kwargs: object,
     ) -> tuple[list[dict[str, Any]], list[str], None]:
         """Run Graphiti's query without reading entity and fact embeddings back."""
+        enroll_graph_task()
         if isinstance(cypher_query_, str):
             for selected, projected in _WITHOUT_EMBEDDINGS:
                 cypher_query_ = cypher_query_.replace(selected, projected)
