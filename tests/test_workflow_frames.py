@@ -10,9 +10,9 @@ import pytest
 import pytest_asyncio
 
 from mindroom.live_frames import subagents as subagents_module
-from mindroom.live_frames import workflow as frames_module
-from mindroom.live_frames.workflow import publish_run
+from mindroom.workflow_runs import live_publisher as frames_module
 from mindroom.workflow_runs.graph import graph_meta, graph_rows
+from mindroom.workflow_runs.live_publisher import publish_run
 from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
 from tests.subagent_activity_helpers import FRAME_ACCOUNT, FRAME_HOMESERVER, FRAME_ROOM_ID, FrameRoom, make_snapshot
 from tests.test_workflow_graph import _RUN, _USAGE, _node, _nodes

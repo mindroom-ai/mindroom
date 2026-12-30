@@ -15,7 +15,13 @@ from mindroom.config.agent import AgentConfig, AgentPrivateConfig, AgentPrivateK
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.delegation import records
-from mindroom.delegation.audit import finish_child_record, record_child_response, start_child_record
+from mindroom.delegation.audit import (
+    finish_child_record,
+    open_child_audit,
+    record_child_event,
+    record_child_response,
+    start_child_record,
+)
 from mindroom.delegation.lifecycle import (
     child_run_context,
     observe_child_event,
@@ -37,6 +43,7 @@ from mindroom.llm.messages import Message
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import CHILD_BUDGET_STOP, CHILD_CONTEXT_PEAK, RunRecord, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import MessageMetrics, RunMetrics, TokenCounts
+from mindroom.redaction import REDACTED
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -522,7 +529,11 @@ async def test_record_child_response_orders_tools_approval_output_usage_and_fini
     )
 
     await settle_child_response(child, paused, config=config, runtime_paths=runtime_paths)
+    record_dir = await _record_dir(child, config, runtime_paths)
+    run_view = record_dir / "run.json"
+    run_view.write_text('{"status":"running"}', encoding="utf-8")
     await settle_child_response(child, paused, config=config, runtime_paths=runtime_paths)
+    assert json.loads(run_view.read_text(encoding="utf-8"))["status"] == "paused"
 
     resumed_tool = ToolExecution(
         tool_call_id="pending-tool",
@@ -549,7 +560,6 @@ async def test_record_child_response_orders_tools_approval_output_usage_and_fini
         approval_calls=answered_calls(["pending-tool"], approved=True),
     )
 
-    record_dir = await _record_dir(child, config, runtime_paths)
     events = _events(record_dir)
     kinds = [event["kind"] for event in events]
     assert kinds == [
@@ -784,6 +794,89 @@ async def test_live_observer_records_matching_child_events_once(tmp_path: Path) 
     assert events[1]["data"]["arguments"] == {"query": "live query"}
     assert events[2]["data"]["content"] == "visible chunk"
     assert events[3]["data"]["result"] == "live result"
+
+
+@pytest.mark.asyncio
+async def test_finished_snapshot_retries_export_repair_before_backfilling_a_missing_result(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Successful replay coalesces the remaining duplicates; a failed repair must not suppress the next check."""
+    config = _config()
+    runtime_paths = test_runtime_paths(tmp_path)
+    child = _child()
+    await _start(child, config, runtime_paths)
+    audit = await open_child_audit(child, config=config, runtime_paths=runtime_paths)
+    tools = [ToolExecution(tool_call_id=f"tool-{i}", tool_name="lookup", result="found") for i in range(3)]
+    tools[-1].result = "Authorization: Bearer synthetic-result-secret"
+    for tool in tools[:-1]:
+        await record_child_event(audit, ToolStarted(tool.call))
+        await record_child_event(audit, ToolCompleted(tool.call))
+    await record_child_event(audit, ToolStarted(tools[-1].call))
+
+    path = (await _record_dir(child, config, runtime_paths)) / "events.jsonl"
+    committed = path.read_bytes()
+    path.write_bytes(committed[:-11])
+    duplicate_checks = 0
+    append_export = records._append_export
+
+    def transient_export_failure(record_fd: int, line: bytes, *, size_before: int) -> bool:
+        nonlocal duplicate_checks
+        if line:
+            assert path.read_bytes() == committed  # A duplicate repaired the short export before this backfill.
+        else:
+            duplicate_checks += 1
+            if duplicate_checks == 1:
+                msg = "Transient export failure"
+                raise OSError(msg)
+        return append_export(record_fd, line, size_before=size_before)
+
+    monkeypatch.setattr(records, "_append_export", transient_export_failure)
+    response = RunRecord(run_id=child.run_id, session_id=child.session_id, status=RunStatus.completed, tools=tools)
+    await record_child_event(audit, RunFinished(response))
+
+    events = _events(path.parent)
+    assert path.read_bytes().startswith(committed)
+    assert len(events) == 7  # Start, three live calls, two live results, and one backfill.
+    assert events[-1]["event_id"] == "run:child-run:tool:tool-2:result"
+    assert events[-1]["data"]["result"] == f"Authorization: Bearer {REDACTED}"
+    assert duplicate_checks == 2
+
+
+@pytest.mark.asyncio
+async def test_cancelling_snapshot_repair_does_not_begin_a_later_backfill(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancellation drains an in-flight durable replay and repair, but not a new event later in the snapshot."""
+    config = _config()
+    runtime_paths = test_runtime_paths(tmp_path)
+    child = _child()
+    await _start(child, config, runtime_paths)
+    audit = await open_child_audit(child, config=config, runtime_paths=runtime_paths)
+    tool = ToolExecution(tool_call_id="interrupted", tool_name="lookup", result="found")
+    await record_child_event(audit, ToolStarted(tool.call))
+    path = (await _record_dir(child, config, runtime_paths)) / "events.jsonl"
+    committed = path.read_bytes()
+    path.write_bytes(committed[:-11])
+
+    loop = asyncio.get_running_loop()
+    sync_log = records._sync_log
+
+    def cancel_on_sync(handle: records.DelegationRecordHandle) -> None:
+        loop.call_soon_threadsafe(replay.cancel)
+        sync_log(handle)
+
+    response = RunRecord(run_id=child.run_id, session_id=child.session_id, status=RunStatus.completed, tools=[tool])
+    with monkeypatch.context() as fault:
+        fault.setattr(records, "_sync_log", cancel_on_sync)
+        replay = asyncio.create_task(record_child_event(audit, RunFinished(response)))
+        with pytest.raises(asyncio.CancelledError):
+            await replay
+    assert path.read_bytes() == committed
+
+    await record_child_response(child, response, config=config, runtime_paths=runtime_paths, approval_calls=())
+    assert _events(path.parent)[-1]["event_id"] == "run:child-run:tool:interrupted:result"
 
 
 @pytest.mark.asyncio

@@ -39,7 +39,7 @@ from mindroom.judgment.state import (
 )
 from mindroom.judgment.typesafe import _ENDPOINT, _PINNED_MODEL, SYSTEM_ONE
 from mindroom.model_defaults import OPENAI_DECISIONS_MODEL
-from mindroom.participation import PARTICIPATION_QUESTION
+from mindroom.participation.gate import PARTICIPATION_QUESTION
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable

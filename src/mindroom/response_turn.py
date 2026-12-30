@@ -101,7 +101,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.memory.contracts import MemoryExposure
     from mindroom.owner_run_options import OwnerRun
-    from mindroom.participation import ParticipationGate
+    from mindroom.participation.gate import ParticipationGate
     from mindroom.providers.login_notices import FallbackLoginNotice
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
     from mindroom.timing import DispatchPipelineTiming

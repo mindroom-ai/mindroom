@@ -66,7 +66,7 @@ from mindroom.llm.provider import (
     answering_identity,
     commits_attempt,
 )
-from mindroom.llm.request_identity import request_prefixes
+from mindroom.llm.request_identity import RequestDigestMemo, request_prefixes
 from mindroom.llm.runs import RUN_LOOP_STOP_DETAIL, RUN_LOOP_STOP_REASON, RunRecord, RunRequirement, joined_texts
 from mindroom.logging_config import get_logger
 from mindroom.native_compaction import native_replay
@@ -433,6 +433,7 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
     no_tools = turn_disallows_tools()
     if no_tools:
         tools = PreparedTools(functions={})
+    digest_memo = RequestDigestMemo()
     state = LoopState(
         messages=messages,
         offered=tools,
@@ -443,6 +444,7 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
         no_tools=no_tools,
         request_template=replace(
             request_template,
+            _request_digest_memo=digest_memo,
             rejected_inline_files={},
             _video_budget=VideoReadBudget(),
             provider_call_sink=ProviderCallSink(
@@ -607,6 +609,7 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
             state.model_call_budget.stop_reason = stop_reason
         completed = True
     finally:
+        digest_memo.close()
         # Settle before the caller persists the record, even when the stream is cancelled or closed.
         # A dispatched request can end without appending an assistant message (for example after Steer).
         results_unsent = record.model_calls == calls_at_last_answer

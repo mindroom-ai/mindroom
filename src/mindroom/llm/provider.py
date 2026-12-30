@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from mindroom.llm.errors import ProviderError
     from mindroom.llm.live_vision import LiveVision
     from mindroom.llm.messages import Message
+    from mindroom.llm.request_identity import RequestDigestMemo
     from mindroom.llm.usage import MessageMetrics, ProviderCall, RunMetrics, TokenCounts
 
 type MediaKind = Literal["audio", "image", "file", "video"]
@@ -299,6 +300,8 @@ class ModelRequest:
     deadline_error: AttemptDeadlineError | None = field(default=None, compare=False, repr=False)
     force_fresh_allowance: bool = field(default=False, compare=False, repr=False)
     refused_routes: set[str] | None = field(default=None, compare=False, repr=False)
+    # Sizing and answering share message digest pieces only while one model loop owns the request.
+    _request_digest_memo: RequestDigestMemo | None = field(default=None, compare=False, repr=False)
     # Model-loop-local inline file omissions, keyed by dispatch route and fallback alias (None for the primary).
     rejected_inline_files: dict[tuple[str, str | None], frozenset[str]] | None = field(
         default=None,

@@ -28,6 +28,7 @@ from mindroom.llm.provider import (
     complete,
 )
 from mindroom.llm.runs import RunRecord
+from mindroom.providers.openai import responses_wire
 from tests.agent_loop.helpers import collect, context, gated, toolkit
 from tests.providers.golden_support import pipeline_provider, streamed_reply
 from tests.providers.openai_family_support import offered_video_ids, video_adapter, video_metadata_call
@@ -110,11 +111,22 @@ async def test_mixed_video_batch_is_deferred_before_normal_handoff(
 
     monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", read)
     adapter = video_adapter(tmp_path, respond, "video-subloop", store=True)
+    prompt = Message(role="user", content="Earlier question")
+    stored = Message(
+        role="assistant",
+        content="Earlier answer",
+        provider_data={
+            "response_id": "resp_stored",
+            "mindroom_conversation_sha256": responses_wire.ConversationDigest().through([prompt]),
+        },
+    )
+    monkeypatch.setattr(responses_wire, "media_items", lambda _: pytest.fail("video must not hash a stored prefix"))
+    video = Message(role="user", content="Read and look up", videos=[Video(content=b"original")])
     events = [
         event
         async for event in adapter.stream(
             ModelRequest(
-                messages=[Message(role="user", content="Read and look up", videos=[Video(content=b"original")])],
+                messages=[prompt, stored, video],
                 tools=(ToolSpec(name="lookup", description="Look up", strict=False, parameters={"type": "object"}),),
                 on_send=on_send,
                 check_dispatch=lambda: admissions.append(True),
@@ -125,13 +137,14 @@ async def test_mixed_video_batch_is_deferred_before_normal_handoff(
     assert len(dispatches) == len(admissions) == 1
     assert reads == [b"original"]
     assert all(body["store"] is False and "previous_response_id" not in body for body in bodies)
+    assert bodies[0]["input"][0] == {"role": "user", "content": "Earlier question"}
     assert bodies[1]["tools"] == bodies[0]["tools"]
     replay = bodies[1]["input"]
     assert replay[len(bodies[0]["input"]) :][:5] == [
         reasoning,
         _answer("private intermediate"),
         compression,
-        video_metadata_call("vid_0_0", "vmc_one", "call_video"),
+        video_metadata_call("vid_2_0", "vmc_one", "call_video"),
         _function(),
     ]
     assert [(item["call_id"], item["output"]) for item in replay if item.get("type", "").endswith("_output")] == [
@@ -141,6 +154,7 @@ async def test_mixed_video_batch_is_deferred_before_normal_handoff(
     assert not any(isinstance(event, TextDelta) for event in events)
     [ready] = [event for event in events if isinstance(event, ToolCallReady)]
     [turn] = [event for event in events if isinstance(event, TurnCompleted)]
+    assert turn.message.provider_data is None
     [call] = turn.message.tool_calls or []
     assert ready.call == call
     assert (call["id"], call["call_id"], call["namespace"]) == ("fc_reissued", "call_reissued", "orders")

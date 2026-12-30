@@ -56,7 +56,7 @@ from mindroom.providers.openai.codex_auth import shared_codex_home, write_codex_
 from mindroom.providers.openai.errors import provider_error as openai_provider_error
 from mindroom.providers.openai.errors import rejected_media as openai_rejected_media
 from mindroom.providers.openai.kimi_auth import KIMI_BASE_URL
-from mindroom.providers.openai.responses_wire import conversation_digest
+from mindroom.providers.openai.responses_wire import ConversationDigest
 from mindroom.providers.pipeline import retry as retry_stage
 from mindroom.providers.pipeline import webp as webp_stage
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
@@ -2409,7 +2409,7 @@ async def test_responses_rejecting_an_extension_leaves_the_continued_response_ch
             'Call attachment(action="get", attachment_id=..., view=True) to inspect the audio if needed.'
         ),
     )
-    stored = {"response_id": "resp_1", "mindroom_conversation_sha256": conversation_digest([sent_earlier])}
+    stored = {"response_id": "resp_1", "mindroom_conversation_sha256": ConversationDigest().through([sent_earlier])}
     reply = Message(role="assistant", content="Read.", provider_data=stored)
     notes = File(id="att_notes", content=b"# notes two", filename="notes.md", mime_type="text/markdown")
     message = Message(role="user", content=_PROMPT, images=[_PHOTO], files=[notes])

@@ -26,6 +26,7 @@ from contextvars import ContextVar
 from dataclasses import astuple, dataclass, field, fields, replace
 from datetime import UTC, datetime
 from itertools import islice
+from sys import getsizeof
 from time import time
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 from urllib.parse import quote
@@ -216,11 +217,21 @@ class ConversationStore:
     postgres: PostgresBackend | None = field(default=None, kw_only=True, repr=False)
     store_key: StoreKey | None = field(default=None, kw_only=True, repr=False)
     _resolved_path: Path | None = field(default=None, init=False, compare=False, repr=False)
+    _payload_digests: _PayloadDigests | None = field(default=None, kw_only=True, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         """Resolve the SQLite identity once at handle creation, assuming the path is not retargeted live."""
         if self.postgres is None:
             object.__setattr__(self, "_resolved_path", self.path.resolve())
+
+    def for_checkpoints(self) -> ConversationStore:
+        """Return a handle for one turn's checkpoints, with bounded, private SQLite payload digest reuse."""
+        if self.is_postgres:
+            return self
+        # Hook construction runs on the event loop; preserve the identity resolved when the store was opened.
+        store = copy.copy(self)
+        object.__setattr__(store, "_payload_digests", _PayloadDigests())
+        return store
 
     @classmethod
     def open_postgres(cls, path: Path, settings: ResolvedStoreDatabase, key: StoreKey) -> ConversationStore:
@@ -578,7 +589,16 @@ class ConversationStore:
             written: dict[str, _Rows],
         ) -> tuple[dict[str, Any] | None, _Saved, dict[str, Any] | None]:
             created = ensure_session_row(connection, self.names, session)
-            saved = _write_run(connection, self.names, session.session_id, data, kind, interrupted, written)
+            saved = _write_run(
+                connection,
+                self.names,
+                session.session_id,
+                data,
+                kind,
+                interrupted,
+                written,
+                payload_digests=self._payload_digests,
+            )
             snapshot, updated_at = saved.session_updates(usage, data["status"])
             if snapshot is not None:
                 _upsert_usage(connection, self.names, session.session_id, saved.run_id, snapshot)
@@ -1163,6 +1183,34 @@ def _digest(text: str) -> bytes:
     return hashlib.blake2b(text.encode(), digest_size=16).digest()
 
 
+_PAYLOAD_DIGEST_BUDGET = 16 * 1024**2
+
+
+class _PayloadDigests:
+    """Exact large strings and their digests, accessed under SQLite's save lock.
+
+    No entries depend on a previous row or transaction outcome, and none are stored in global row hints.
+    """
+
+    __slots__ = ("_digests", "_remaining")
+
+    def __init__(self) -> None:
+        self._digests: dict[str, bytes] = {}
+        self._remaining = _PAYLOAD_DIGEST_BUDGET
+
+    def digest(self, text: str) -> bytes:
+        if len(text) > _PAYLOAD_DIGEST_BUDGET:
+            return _digest(text)
+        if (digest := self._digests.get(text)) is not None:
+            return digest
+        digest = _digest(text)
+        cost = getsizeof(text) + 256  # Include the digest and conservative dictionary overhead.
+        if cost <= self._remaining:
+            self._digests[text] = digest
+            self._remaining -= cost
+        return digest
+
+
 type _RowValue = str | dict[str, Any]
 type _EncodedRow = tuple[_RowValue, bytes]
 
@@ -1171,13 +1219,14 @@ def _encode_row(
     data: Mapping[str, Any],
     split_key: str | None,
     known: bytes | None,
+    payload_digests: _PayloadDigests | None = None,
 ) -> _EncodedRow:
     """Return SQL JSON, or a private decoded row when a split SQLite hint matches."""
     if split_key is not None and type(data) is dict:
         payload = data.get(split_key)
         if type(payload) is str and len(payload) >= 4096 and all(type(key) is str for key in data):
             try:
-                payload_digest = _digest(payload)
+                payload_digest = _digest(payload) if payload_digests is None else payload_digests.digest(payload)
             except UnicodeEncodeError:
                 pass  # JSON accepts unpaired surrogates and can combine pairs on decoding.
             else:
@@ -1607,6 +1656,8 @@ def _write_run(
     kind: SessionKind,
     interrupted: bool,
     written: dict[str, _Rows],
+    *,
+    payload_digests: _PayloadDigests | None = None,
 ) -> _Saved:
     """Write one run from its stored dict by ``ConversationStore.save_run``'s rules; an interrupted one is not final.
 
@@ -1645,8 +1696,17 @@ def _write_run(
         created_at=saved.created_at,
         updated_at=now,
         known=known,
+        payload_digests=payload_digests,
     )
-    messages = set_visible_messages(connection, names, run_id, data["messages"], data["status"], known=known)
+    messages = set_visible_messages(
+        connection,
+        names,
+        run_id,
+        data["messages"],
+        data["status"],
+        known=known,
+        payload_digests=payload_digests,
+    )
     _adopt_requester(connection, names, session_id, data.get("user_id"))
     if stored is None or (kind == "team" and data["status"] == RunStatus.paused.value):
         # A new row can be another session's that holds the id, and a paused team run's copy holds its paused member
@@ -1863,6 +1923,7 @@ def upsert_run(
     created_at: int,
     updated_at: int,
     known: _Rows | None = None,
+    payload_digests: _PayloadDigests | None = None,
 ) -> tuple[RunColumns, list[_EncodedRow]]:
     """Upsert the row and the tool rows of the run whose stored dict is ``data``; return its columns and tool rows.
 
@@ -1890,7 +1951,7 @@ def upsert_run(
         raise ValueError(_RUN_ID_CONFLICT)
     raw_tools = data.get("tools") or []
     split = not pg and (known is not None or columns.status in _NON_VISIBLE)
-    tools, changed, trim = _encode_tools(raw_tools, known, split=split)
+    tools, changed, trim = _encode_tools(raw_tools, known, split=split, payload_digests=payload_digests)
     _write_tools(connection, names, run_id, raw_tools, changed, trim=trim)
     return columns, tools
 
@@ -1900,6 +1961,7 @@ def _encode_tools(
     known: _Rows | None,
     *,
     split: bool = False,
+    payload_digests: _PayloadDigests | None = None,
 ) -> tuple[list[_EncodedRow], list[tuple[int, str, bytes]], bool]:
     stored = known.tools if known is not None else []
     key = "result" if split else None
@@ -1907,7 +1969,7 @@ def _encode_tools(
     changed = []
     for i, tool in enumerate(raw_tools):
         prior = stored[i] if i < len(stored) else None
-        value, digest = _encode_row(tool, key, prior)
+        value, digest = _encode_row(tool, key, prior, payload_digests)
         tools.append((value, digest))
         if prior != digest:
             assert isinstance(value, str)
@@ -1995,6 +2057,8 @@ def set_visible_messages(
     messages: Sequence[Mapping[str, Any]],
     status: str,
     known: _Rows | None = None,
+    *,
+    payload_digests: _PayloadDigests | None = None,
 ) -> _MessageRows:
     """Make the replay view of run ``run_id``, saved with ``status``, its message dicts, rewriting changed rows only.
 
@@ -2004,7 +2068,14 @@ def set_visible_messages(
     what the run's previous save left, holds is not sent. Returns each row's place, JSON or decoded value, and digest.
     """
     split = not isinstance(connection, PostgresSession) and (known is not None or status in _NON_VISIBLE)
-    rows, changed, trim = _encode_messages(run_id, messages, status, known, split=split)
+    rows, changed, trim = _encode_messages(
+        run_id,
+        messages,
+        status,
+        known,
+        split=split,
+        payload_digests=payload_digests,
+    )
     _write_messages(connection, names, run_id, rows, changed, trim=trim)
     return rows
 
@@ -2020,6 +2091,7 @@ def _encode_messages(
     known: _Rows | None,
     *,
     split: bool = False,
+    payload_digests: _PayloadDigests | None = None,
 ) -> tuple[_MessageRows, list[_MessageChange], bool]:
     paused = status == RunStatus.paused.value
     kept = [
@@ -2037,7 +2109,7 @@ def _encode_messages(
         message_id = message["id"]
         old = stored.get(message_id)
         prior = old[1] if old is not None and old[0] == position else None
-        value, digest = _encode_row(message, key, prior)
+        value, digest = _encode_row(message, key, prior, payload_digests)
         rows[message_id] = (position, value, digest)
         if prior != digest:
             assert isinstance(value, str)

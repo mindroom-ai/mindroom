@@ -63,7 +63,7 @@ class ChildAudit:
 
     child: DelegationChild
     owner: DelegationRecordOwner
-    locator: DelegationRecordLocator
+    handle: DelegationRecordHandle
     observed: int
     pending_content: list[tuple[int, str]] = field(default_factory=list)
 
@@ -114,7 +114,7 @@ async def open_child_audit(
     return ChildAudit(
         child=child,
         owner=owner,
-        locator=handle.locator,
+        handle=handle,
         observed=await owner.highest_event_index(handle, _stream_prefix(child.run_id)),
     )
 
@@ -130,20 +130,21 @@ async def record_child_event(audit: ChildAudit, event: TextDelta | ToolStarted |
             audit.pending_content.append((audit.observed, event.text))
         return
 
-    handle = await flush_child_audit(audit)
+    # Without buffered output, the live append itself validates the handle and loads the record under its lock.
+    handle = await flush_child_audit(audit) if audit.pending_content or isinstance(event, RunFinished) else audit.handle
     run_id = audit.child.run_id
     if isinstance(event, RunFinished):
         assert isinstance(event.record, RunRecord)
         await _append_response_events(audit.owner, handle, event.record)
     elif isinstance(event, ToolStarted):
-        await _append_tool_call(audit.owner, handle, event.call, run_id=run_id)
+        await audit.owner.append_event(handle, _tool_call_event(event.call, run_id=run_id))
     else:
-        await _append_tool_result(audit.owner, handle, event.call, run_id=run_id)
+        await audit.owner.append_event(handle, _tool_result_event(event.call, run_id=run_id))
 
 
 async def flush_child_audit(audit: ChildAudit) -> DelegationRecordHandle:
     """Record the visible content the stream buffered since its last recorded event; return the reopened record."""
-    handle = await audit.owner.reopen(audit.locator)
+    handle = await audit.owner.reopen(audit.handle.locator)
     if audit.pending_content:
         chunks = audit.pending_content.copy()
         audit.pending_content.clear()
@@ -259,14 +260,15 @@ async def _append_response_events(
         )
 
     pending_approval = False
+    tool_events: list[DelegationEvent] = []
     for tool in response.tools or ():
-        await _append_tool_call(owner, handle, tool.call, run_id=run_id)
+        call = tool.call
+        tool_events.append(_tool_call_event(call, run_id=run_id))
         if tool.result is not None or tool.is_error:
-            await _append_tool_result(owner, handle, tool.call, run_id=run_id)
+            tool_events.append(_tool_result_event(call, run_id=run_id))
         if response.status == RunStatus.paused and tool.requires_confirmation:
             pending_approval = True
-            await owner.append_event(
-                handle,
+            tool_events.append(
                 DelegationEvent(
                     kind="approval_requested",
                     event_id=_tool_event_id(run_id, tool.tool_call_id, "approval"),
@@ -279,6 +281,8 @@ async def _append_response_events(
                     },
                 ),
             )
+    if tool_events:
+        await owner.reconcile_snapshot(handle, tool_events)
 
     # What the attempt hands over, as its parent reads it: a failed child's reason, not the text it wrote first.
     content = response.handover_content
@@ -383,46 +387,28 @@ def _stream_prefix(run_id: str) -> str:
     return f"run:{run_id}:stream:"
 
 
-async def _append_tool_call(
-    owner: DelegationRecordOwner,
-    handle: DelegationRecordHandle,
-    call: ReportedCall,
-    *,
-    run_id: str,
-) -> None:
-    await owner.append_event(
-        handle,
-        DelegationEvent(
-            kind="tool_call",
-            event_id=_tool_event_id(run_id, call.tool_call_id, "call"),
-            data={
-                "tool_call_id": call.tool_call_id,
-                "tool_name": call.tool_name,
-                "arguments": call.tool_args or {},
-            },
-        ),
+def _tool_call_event(call: ReportedCall, *, run_id: str) -> DelegationEvent:
+    return DelegationEvent(
+        kind="tool_call",
+        event_id=_tool_event_id(run_id, call.tool_call_id, "call"),
+        data={
+            "tool_call_id": call.tool_call_id,
+            "tool_name": call.tool_name,
+            "arguments": call.tool_args or {},
+        },
     )
 
 
-async def _append_tool_result(
-    owner: DelegationRecordOwner,
-    handle: DelegationRecordHandle,
-    call: ReportedCall,
-    *,
-    run_id: str,
-) -> None:
-    await owner.append_event(
-        handle,
-        DelegationEvent(
-            kind="tool_result",
-            event_id=_tool_event_id(run_id, call.tool_call_id, "result"),
-            data={
-                "tool_call_id": call.tool_call_id,
-                "tool_name": call.tool_name,
-                "result": call.result,
-                "tool_call_error": call.is_error,
-            },
-        ),
+def _tool_result_event(call: ReportedCall, *, run_id: str) -> DelegationEvent:
+    return DelegationEvent(
+        kind="tool_result",
+        event_id=_tool_event_id(run_id, call.tool_call_id, "result"),
+        data={
+            "tool_call_id": call.tool_call_id,
+            "tool_name": call.tool_name,
+            "result": call.result,
+            "tool_call_error": call.is_error,
+        },
     )
 
 

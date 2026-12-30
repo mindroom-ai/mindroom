@@ -55,8 +55,10 @@ class BatchCheckpoint:
         record = state.record
         assert isinstance(record, RunRecord)
         self.catalog.record = record
+        # The checkpoint and store already omit ephemeral context and replayed history.
+        messages = [message for message in state.history_messages if not message.ephemeral and not message.from_history]
         self._batch = _Batch(
-            messages=deepcopy(state.messages),
+            messages=deepcopy(messages),
             calls={call.execution.tool_call_id: call for call in planned},
         )
 

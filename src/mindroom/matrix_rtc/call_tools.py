@@ -29,7 +29,6 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, NoReturn
 from uuid import uuid4
 
 from mindroom.agent_loop.build import prompt_for_turn
-from mindroom.agent_run_context import append_knowledge_availability_enrichment
 from mindroom.agents import create_agent, non_resumable_alias_refusal_message
 from mindroom.ai_policy import (
     agent_ai_policy_scope,
@@ -58,6 +57,7 @@ from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import HistoryScope
 from mindroom.hooks.enrichment import render_system_enrichment_block
 from mindroom.hooks.types import EnrichmentItem
+from mindroom.knowledge.enrichment import append_knowledge_availability_enrichment
 from mindroom.knowledge.utils import knowledge_runtime_identity, resolve_agent_knowledge_access_async
 from mindroom.llm.live_vision import LiveVision, live_image_seen
 from mindroom.llm.message_meta import ModelProvenance

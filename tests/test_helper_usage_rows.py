@@ -25,7 +25,7 @@ import pytest
 from claude_agent_sdk import AssistantMessage, ResultMessage, TextBlock
 from openai.types import CompletionUsage
 
-from mindroom import routing, topic_generator
+from mindroom import topic_generator
 from mindroom.call_transcripts.notes import ModelNotesWriter
 from mindroom.call_transcripts.service import CallTranscript, _Turn
 from mindroom.call_transcripts.transcriber import SpeechTranscriber
@@ -56,6 +56,7 @@ from mindroom.matrix_rtc.voice_agent import LiveVoiceUsage, RealtimeCallUsage, _
 from mindroom.memory._mem0_backend import _record_extraction_usage
 from mindroom.memory._mem0_usage import counted_mem0_usage, install_mem0_usage_capture
 from mindroom.memory.auto_flush import _extract_memory_summary
+from mindroom.router import selection as routing
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.skill_learning.reviewer import review_conversation
 from mindroom.skill_learning.tools import ReviewProgress

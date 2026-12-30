@@ -60,13 +60,7 @@ from mindroom.providers.login_notices import (
     mark_disconnected_notice_sent,
 )
 from mindroom.reply_scope import current_span, release_decision, suppress_decision
-from mindroom.reply_turn.request import (
-    correlation_id_for_request,
-    reply_authorization_entity_names,
-    requester_remains_authorized,
-)
-from mindroom.requester_identity import canonical_human_requester_id
-from mindroom.response_attempt import (
+from mindroom.reply_turn.attempt import (
     ResponseAttemptDeps,
     ResponseAttemptRequest,
     ResponseAttemptRunner,
@@ -74,6 +68,12 @@ from mindroom.response_attempt import (
     add_stop_button_if_wanted,
     run_cancellable_span_work,
 )
+from mindroom.reply_turn.request import (
+    correlation_id_for_request,
+    reply_authorization_entity_names,
+    requester_remains_authorized,
+)
+from mindroom.requester_identity import canonical_human_requester_id
 from mindroom.response_lifecycle import ResponseLifecycle, ResponseLifecycleDeps
 from mindroom.response_turn import ResponsePausedForApproval
 from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY
@@ -105,7 +105,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.memory.contracts import MemoryExposure
     from mindroom.message_target import MessageTarget
-    from mindroom.participation import ParticipationGate
+    from mindroom.participation.gate import ParticipationGate
     from mindroom.post_response_effects import PostResponseEffectsDeps, PostResponseEffectsSupport, ResponseOutcome
     from mindroom.reply_scope import ReplyRuntime, SpanHandle
     from mindroom.reply_turn.request import ResponseRequest

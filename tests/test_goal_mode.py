@@ -40,7 +40,7 @@ from mindroom.owner_run_options import (
     resolve_owner_run,
     restore_owner_run,
 )
-from mindroom.participation_hook import _external_decision_messages
+from mindroom.participation.hook import _external_decision_messages
 from mindroom.providers.identity import model_identity
 from mindroom.response_lifecycle import QueuedHumanNoticeReservation, _Conversation
 from mindroom.run_metadata_keys import OWNER_RUN_METADATA_KEY

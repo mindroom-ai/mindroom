@@ -78,12 +78,12 @@ if TYPE_CHECKING:
     from mindroom.providers.openai.video_protocol import VideoSource
 
 __all__ = [
+    "ConversationDigest",
     "ResponsesEvent",
     "ResponsesReplay",
     "ResponsesStream",
     "ResponsesTurnParts",
     "ResponsesWire",
-    "conversation_digest",
     "is_heartbeat_event",
     "replays_encrypted_state",
     "request_replay",
@@ -164,33 +164,52 @@ def _latest_response(messages: Sequence[Message]) -> tuple[int, Message, str] | 
     return None
 
 
-def conversation_digest(messages: Sequence[Message]) -> str:
-    """Return the digest of the conversation ``messages`` hold, which each stored response records for its request.
+class ConversationDigest:
+    """Hash successive prefixes of one request's canonical messages, without closing the live hash.
 
-    It covers what a request sends of each message, the system text and the turn context (``is_turn_context=True``)
-    included, and leaves out what only storage reads: ids, replay flags, usage, a reply's provider data and reasoning,
-    and inline media bytes, which a media item's id and source stand for. Each message is encoded alone, which gives
-    the digest of the list encoded in one call, so a worker thread computing it lets the event loop take the GIL
-    between messages.
+    The digest covers what a request sends of each message, including system text and turn context
+    (``is_turn_context=True``). It excludes ids, replay flags, usage, provider data, reasoning, and inline media bytes
+    (represented by the media item's id and source). Encoding each message separately gives the same digest as
+    encoding the whole list and lets the event loop take the GIL between messages while the worker computes it.
     """
-    digest = hashlib.sha256(b"[")
-    for index, message in enumerate(messages):
-        sent = {
-            "role": message.role,
-            "content": message.content,
-            "tool_call_id": message.tool_call_id,
-            "tool_call_error": message.tool_call_error,
-            "tool_calls": message.tool_calls,
-            "media": [item.to_dict(include_content=False) for _, item in media_items(message)],
-        }
-        encoded = json.dumps(sent, ensure_ascii=False, sort_keys=True, default=str)
-        digest.update(f"{', ' if index else ''}{encoded}".encode())
-    digest.update(b"]")
-    return digest.hexdigest()
+
+    __slots__ = ("_count", "_digest")
+
+    def __init__(self) -> None:
+        self._digest = hashlib.sha256(b"[")
+        self._count = 0
+
+    def through(self, messages: Sequence[Message], *, stop: int | None = None) -> str:
+        """Extend to the given boundary (or the end) and return that prefix's closed digest."""
+        end = len(messages) if stop is None else stop
+        encode = json.JSONEncoder(ensure_ascii=False, sort_keys=True, default=str).encode
+        update = self._digest.update
+        for index in range(self._count, end):
+            message = messages[index]
+            sent = {
+                "role": message.role,
+                "content": message.content,
+                "tool_call_id": message.tool_call_id,
+                "tool_call_error": message.tool_call_error,
+                "tool_calls": message.tool_calls,
+                "media": [item.to_dict(include_content=False) for _, item in media_items(message)],
+            }
+            if index:
+                update(b", ")
+            update(encode(sent).encode())
+        self._count = end
+        closed = self._digest.copy()
+        closed.update(b"]")
+        return closed.hexdigest()
 
 
-def _continuable(message: Message, before: Sequence[Message], cache_route_key: str | None) -> bool:
-    """Return whether a request can continue the response ``message`` recorded, after the messages ``before``.
+def _continuable(
+    history: Sequence[Message],
+    index: int,
+    cache_route_key: str | None,
+    digest: ConversationDigest | None,
+) -> bool:
+    """Return whether a request can continue the response at ``index`` in its history.
 
     The provider keeps a stored response's context, the conversation its request sent or continued, and a continuing
     request never resends it, so the response continues only when that conversation is what the request replays
@@ -212,12 +231,16 @@ def _continuable(message: Message, before: Sequence[Message], cache_route_key: s
     # Handling: the missing digest never equals the request's, so the next request replays the history explicitly
     # once and continues the response it stores from then on; ``mindroom_system_sha256`` is ignored.
     # Coverage: tests/providers/test_openai_family_requests.py::test_a_reply_stored_without_a_conversation_digest_replays_once
+    message = history[index]
     if message.meta.fallback_model is not None:
         return False
     stamped_route = message.meta.cache_routing
     if cache_route_key is not None and is_v2_stamp(stamped_route) and stamped_route != cache_route_key:
         return False
-    return (message.provider_data or {}).get(_CONVERSATION_DIGEST_KEY) == conversation_digest(before)
+    return (message.provider_data or {}).get(_CONVERSATION_DIGEST_KEY) == (digest or ConversationDigest()).through(
+        history,
+        stop=index,
+    )
 
 
 def _matches_encrypted_owner(message: Message, encrypted_owner: str | None) -> bool:
@@ -225,40 +248,44 @@ def _matches_encrypted_owner(message: Message, encrypted_owner: str | None) -> b
     return (stored if isinstance(stored, str) else None) == encrypted_owner
 
 
-def _responses_replay(
-    messages: Sequence[Message],
+def request_replay(
+    wire: ResponsesWire,
+    request: ModelRequest,
     *,
-    store: bool | None,
-    portable_replay: bool,
-    native_compaction: NativeCompactionReplay | None,
-    reset_scope: str | None = None,
-    strip_encrypted: bool = False,
     cache_route_key: str | None = None,
     encrypted_owner: str | None = None,
+    digest: ConversationDigest | None = None,
 ) -> ResponsesReplay:
-    """Decide whether a request with storage setting ``store`` continues the latest stored response in ``messages``.
+    """Plan explicit replay or check the stored prefix, extending the dispatch digest if needed.
 
-    Portable replay, an unstored request, a history without a stored response, and one whose latest response was not
-    stored or holds another conversation send the history explicitly. A mismatch with the encrypted owner or a
-    known mismatch with the stored cache route also rules out chaining. The history is ``native_replay``'s projection,
-    which a reset on ``reset_scope`` or a request that sends no encrypted state (``strip_encrypted``) starts over.
+    Client video, portable replay, and unstored requests send the projected history explicitly.
+    A stored continuation must match the projected prefix, cache route, and encrypted owner.
     """
+    messages, native_compaction = request.messages, request.native_compaction
     route = native_compaction.route if native_compaction is not None else None
-    if route is not None and not strip_encrypted:
+    if route is not None and not request.strip_encrypted_replay:
         latest_checkpoint = next((message for message in reversed(messages) if checkpoint_items(message, route)), None)
         if latest_checkpoint is not None and not _matches_encrypted_owner(latest_checkpoint, encrypted_owner):
             # Rebuilding the checkpoint's message cannot recover the prefix it replaced.
             route = None
-    projected = native_replay(messages, route, reset_scope=reset_scope, stripped=strip_encrypted)
+    projected = native_replay(messages, route, reset_scope=wire.reset_scope, stripped=request.strip_encrypted_replay)
     history, encrypted_from = projected.messages, projected.encrypted_from
-    latest = _latest_response(history)
+    sources = None
+    if wire.client_video:
+        eligible = (
+            not (request._reject_client_video_calls or request.overrides.warm_cache_only or request.compact_on_demand)
+            and not request.tool_free_text
+            and request.tool_choice in (None, "auto")
+        )
+        sources = video_sources(history) if eligible else {}
+    latest = None if sources else _latest_response(history)
     continues = (
         latest is not None
         and latest[0] >= encrypted_from
         and _matches_encrypted_owner(latest[1], encrypted_owner)
-        and not portable_replay
-        and store is not False
-        and _continuable(latest[1], history[: latest[0]], cache_route_key)
+        and not request.portable_replay
+        and request_store(wire, request) is not False
+        and _continuable(history, latest[0], cache_route_key, digest)
     )
     chained = latest if continues else None
     return ResponsesReplay(
@@ -268,38 +295,9 @@ def _responses_replay(
         native_route=projected.route,
         encrypted_from=encrypted_from,
         encrypted_owner=encrypted_owner,
+        videos=sources,
+        media_fallback_prompt=wire.media_fallback_prompt,
     )
-
-
-def request_replay(
-    wire: ResponsesWire,
-    request: ModelRequest,
-    *,
-    cache_route_key: str | None = None,
-    encrypted_owner: str | None = None,
-) -> ResponsesReplay:
-    """Return how ``request`` continues its history on ``wire`` (``_responses_replay``)."""
-    replay = _responses_replay(
-        request.messages,
-        store=request_store(wire, request),
-        portable_replay=request.portable_replay,
-        native_compaction=request.native_compaction,
-        reset_scope=wire.reset_scope,
-        strip_encrypted=request.strip_encrypted_replay,
-        cache_route_key=cache_route_key,
-        encrypted_owner=encrypted_owner,
-    )
-    if not wire.client_video:
-        return replay
-    eligible = (
-        not (request._reject_client_video_calls or request.overrides.warm_cache_only or request.compact_on_demand)
-        and not request.tool_free_text
-        and request.tool_choice in (None, "auto")
-    )
-    sources = video_sources(replay.history) if eligible else {}
-    if sources:
-        replay = replace(replay, sent_from=0, previous_response_id=None)
-    return replace(replay, videos=sources, media_fallback_prompt=wire.media_fallback_prompt)
 
 
 def _prompt_item(
@@ -857,7 +855,7 @@ class ResponsesStream:
 
         A completed and an incomplete response both end the turn, and ``responses_stop_reason`` reads its stop from the
         status and the incomplete reason. Both record the response id, its storage provenance, the
-        ``conversation_digest`` of its request when stored, and its ordered output for replay, which is the ended
+        conversation digest of its request when stored, and its ordered output for replay, which is the ended
         response's or, when that lists none, the streamed items'. Only a completed response records its replay policy
         and native-compaction state.
         """

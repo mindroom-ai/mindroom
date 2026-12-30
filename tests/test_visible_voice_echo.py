@@ -21,7 +21,7 @@ from mindroom.constants import (
 )
 from mindroom.inbound_turn_normalizer import InboundTurnNormalizer, _VoiceNormalizationResult
 from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE
-from mindroom.routing_judgment import ResponderSelection
+from mindroom.router.judgment import ResponderSelection
 from mindroom.turn_policy import DispatchPlan, ResponseAction
 from mindroom.voice import visible_voice_echo
 from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths

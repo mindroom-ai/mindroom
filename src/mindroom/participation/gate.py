@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
 __all__ = ["PARTICIPATION_QUESTION", "ParticipationDecider", "ParticipationDecision", "ParticipationGate"]
 
-logger = get_logger(__name__)
+logger = get_logger("mindroom.participation")
 
 
 PARTICIPATION_QUESTION = JudgmentQuestion(

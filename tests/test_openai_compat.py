@@ -109,7 +109,7 @@ from mindroom.memory.functions import MemoryPromptParts
 from mindroom.plugin_api import RequestMessage
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.response_turn import CompletedAttempt, detached_turn_context
-from mindroom.routing_judgment import ResponderSelection
+from mindroom.router.judgment import ResponderSelection
 from mindroom.teams import envelope as team_envelope
 from mindroom.teams.runtime import MemberEvent, run_team
 from mindroom.teams.spec import TeamMode, TeamSpec

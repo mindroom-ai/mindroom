@@ -41,8 +41,9 @@ from tests.test_agent_tool_calls import _catalog, _function, _toolkit
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.llm.runs import RunRequirement
+    from mindroom.llm.runs import AnyRunRecord, RunRequirement
     from mindroom.response_turn import PausedAttempt
+    from mindroom.session_storage.store import SaveOutcome
     from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
 
 
@@ -58,7 +59,13 @@ def _assistant(*call_ids: str, content: str | None = None) -> Message:
     )
 
 
-async def _capture(checkpoint: BatchCheckpoint, record: RunRecord, messages: list[Message]) -> None:
+async def _capture(
+    checkpoint: BatchCheckpoint,
+    record: RunRecord,
+    messages: list[Message],
+    *,
+    staged: Message | None = None,
+) -> None:
     """Capture the batch the last assistant message requests, as the loop does before it runs any call."""
     bash = minimal_bash_toolkit().functions[0]
     planned = [
@@ -69,6 +76,8 @@ async def _capture(checkpoint: BatchCheckpoint, record: RunRecord, messages: lis
         for call in messages[-1].tool_calls or ()
     ]
     state = checkpoint_loop_state(messages, checkpoint.catalog.run, record)
+    if staged is not None:
+        state.staged_message_ids.add(staged.id)
     await checkpoint.capture(state, planned)
 
 
@@ -91,11 +100,36 @@ async def test_checkpoint_captures_exact_batch_and_propagates_storage_failure(
     checkpoint = BatchCheckpoint(catalog)
     record = _record()
     assistant = _assistant("bash-1", "bash-2", content="working")
-    messages = [Message(role="user", content="do work"), assistant]
+    assert assistant.tool_calls is not None
+    provider_tags = ["original"]
+    image_metadata = {"tags": ["original"]}
+    text_block = {"type": "text", "text": "attached input"}
+    assistant.provider_data = {"opaque": provider_tags}
+    assistant.metrics.duration = 1.0
+    media = Message(
+        role="user",
+        content=[text_block],
+        images=[Image(content=b"input image", mime_type="image/png", metadata=image_metadata)],
+    )
+    prompt = Message(role="user", content="do work with enrichment", history_content="do work")
+    unsent = Message(role="user", content="staged input")
+    messages = [
+        Message(role="user", content="already stored", from_history=True),
+        Message(role="user", content="standing instructions", ephemeral=True),
+        prompt,
+        media,
+        unsent,
+        assistant,
+    ]
     with pytest.raises(ValueError, match="captured"):
         await checkpoint.persist("bash-1")
-    await _capture(checkpoint, record, messages)
-    original = deepcopy(messages)
+    await _capture(checkpoint, record, messages, staged=unsent)
+    original = deepcopy([prompt.for_history(), media, assistant])
+    provider_tags.append("mutated")
+    image_metadata["tags"].append("mutated")
+    text_block["text"] = "mutated"
+    assistant.metrics.duration = 2.0
+    assistant.tool_calls[0]["function"]["arguments"] = "{}"
     assistant.content = "mutated after capture"
     await checkpoint.persist("bash-1")
     assert catalog.store is not None
@@ -342,6 +376,85 @@ async def test_a_call_id_an_earlier_batch_answered_is_pending_until_this_batch_f
         ("c1", "", False),
         ("c1", None, None),
     ]
+
+
+def _hold_first_approval_save(
+    monkeypatch: pytest.MonkeyPatch,
+    sibling_finished: threading.Event,
+) -> asyncio.Event:
+    """Hold the offloaded approval write until the sibling has completed but cannot yet refresh it."""
+    approval_writing = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    save_run = ConversationStore.save_run
+    writes = 0
+
+    def block_approval(
+        store: ConversationStore,
+        session: ConversationSession,
+        run: AnyRunRecord,
+        *,
+        record_usage: bool,
+        state: dict[str, Any] | None = None,
+    ) -> SaveOutcome:
+        nonlocal writes
+        writes += 1
+        # The first save is the pre-effect fence. Hold the next save, which starts the approval wait.
+        first_approval = writes == 2
+        if first_approval:
+            loop.call_soon_threadsafe(approval_writing.set)
+            assert sibling_finished.wait(timeout=5)
+        outcome = save_run(store, session, run, record_usage=record_usage, state=state)
+        if first_approval:
+            first = store.get_run("run")
+            assert first is not None
+            assert [message.role for message in first.messages] == ["user", "assistant"]
+            assert stored_session_state(store, "session") == {}
+        return outcome
+
+    monkeypatch.setattr(ConversationStore, "save_run", block_approval)
+    return approval_writing
+
+
+@pytest.mark.asyncio
+async def test_a_sibling_finished_during_an_approval_save_refreshes_the_stored_batch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    catalog = await _stored_catalog(tmp_path)
+    store = catalog.store
+    assert store is not None
+    checkpoint = BatchCheckpoint(catalog)
+    await _capture(checkpoint, _record(), [Message(role="user", content="do work"), _assistant("done", "waiting")])
+    sibling_finished = threading.Event()
+    approval_writing = _hold_first_approval_save(monkeypatch, sibling_finished)
+    image = Image(content=b"sibling image", mime_type="image/png")
+
+    await checkpoint.persist("done")
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        tasks.create_task(checkpoint.persist_approval("waiting"))
+        await approval_writing.wait()
+        catalog.session.session_state["sibling"] = "finished"
+        checkpoint.complete("done", ToolOutcome(content="failed sibling result", images=(image,), is_error=True))
+        sibling_finished.set()
+        assert checkpoint.needs_approval_refresh("done")
+        await checkpoint.persist("done", refresh=True)
+
+    saved = store.get_run("run")
+    assert saved is not None
+    sibling = saved.messages[-1]
+    assert (sibling.tool_call_id, sibling.content, sibling.tool_call_error) == ("done", "failed sibling result", True)
+    assert list(sibling.images or ()) == [image]
+    assert stored_session_state(store, "session") == {"sibling": "finished"}
+
+    assert recover_interrupted_run(store, catalog.session, saved)
+    recovered = store.get_run("run")
+    assert recovered is not None
+    assert is_model_history_visible_run(recovered)
+    assert [(m.tool_call_id, m.content) for m in recovered.messages if m.role == "tool"] == [
+        ("done", "failed sibling result"),
+        ("waiting", INTERRUPTED_CALL_RESULT),
+    ]
+    assert list(recovered.messages[-1].images or ()) == [image]
 
 
 @pytest.mark.asyncio

@@ -363,7 +363,7 @@ async def test_a_lock_worker_code_holds_in_the_record_directory_never_stalls_rec
 
     def append() -> None:
         try:
-            owner._append_event(handle, DelegationEvent(kind="output", data={"content": "More"}))
+            asyncio.run(owner.append_event(handle, DelegationEvent(kind="output", data={"content": "More"})))
         except BaseException as exc:
             failures.append(exc)
 

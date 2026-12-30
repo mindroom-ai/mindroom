@@ -98,7 +98,7 @@ from mindroom.thread_summary.schedule import (
     thread_summary_message_count_hint,
 )
 from mindroom.thread_summary.state import THREAD_SUMMARY_MAX_LENGTH, SummaryState
-from mindroom.thread_tag_vocabulary import (
+from mindroom.thread_summary.tag_vocabulary import (
     _load_tag_vocabulary_snapshot,
     claim_vocabulary_check,
     maybe_rebuild_tag_vocabulary,

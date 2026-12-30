@@ -23,7 +23,7 @@ from mindroom.workflow_runs.saved import list_saved
 from mindroom.workflow_runs.start import require_workflow_placement, workflow_jobs_enabled
 
 if TYPE_CHECKING:
-    from mindroom.participation import ParticipationGate
+    from mindroom.participation.gate import ParticipationGate
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.tool_system.runtime_context import ToolRuntimeSupport
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
