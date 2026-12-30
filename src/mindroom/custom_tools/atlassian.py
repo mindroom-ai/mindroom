@@ -67,9 +67,9 @@ from mindroom.oauth.service import (
 )
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.native_helpers import unexpected_action_args_error
 from mindroom.tool_system.runtime_context import append_tool_runtime_attachment_id
 from mindroom.tool_system.sandbox_proxy import INLINE_ATTACHMENT_BYTES_ENV, inline_attachment_byte_limit
-from mindroom.tools.native_helpers import unexpected_action_args_error
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence

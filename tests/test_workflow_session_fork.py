@@ -634,7 +634,9 @@ async def test_cut_survives_restart_and_changed_branch_turn_with_corrections(sta
     branch_turn = ask("@2", 1, "branch question")
     for key, kind, args in prefix:
         assert (await stack.submit(key, kind, args)).cached
-    source = delegation_child(stack.node_job("@1"))
+    source_job = await stack.jobs.read_saved_job(_node(stack, "@1").links["job_id"])
+    assert source_job is not None
+    source = delegation_child(source_job)
     await stack.result("@3", "turn", branch_turn)
     first = delegation_child(stack.node_job("@3"))
     await stack.result("@4", "turn", ask("@2", 2, "discarded question"))

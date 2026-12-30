@@ -13,12 +13,12 @@ from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from mindroom._headless_workflow import workflow_problems
 from mindroom.agent_cli.minimal_mode_preflight import minimal_mode_problems
 from mindroom.config.resolution import agent_knowledge_base_ids, memory_backend, memory_search, uses_knowledge_graph
 from mindroom.config.runtime import validate_config_with_runtime_tools
 from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.constants import resolve_runtime_paths
+from mindroom.headless_runtime.workflow import workflow_problems
 from mindroom.hooks.decorators import get_hook_metadata
 from mindroom.logging_config import use_library_logging
 from mindroom.matrix.state import has_real_matrix_accounts
@@ -331,6 +331,7 @@ def load_and_check_plugins(
     minimal: bool = False,
     workflow: bool = False,
 ) -> ConfigPlugins:
+    """Load plugins and validate the selected headless agent and execution mode."""
     try:
         plugins = load_headless_plugins(config, paths)
         # An additive generation can contain providers outside this invocation's configured roots.

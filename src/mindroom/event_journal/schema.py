@@ -17,6 +17,8 @@ __all__ = [
     "POSTGRES_DIALECT",
     "SETTLED_STATE",
     "SQLITE_DIALECT",
+    "TOOL_JOB_COLD",
+    "TOOL_JOB_HOT",
     "TOOL_JOB_METADATA_COLUMNS",
     "UNRESOLVED_EDITS_TABLE",
     "SchemaDialect",
@@ -30,6 +32,9 @@ _BYTE_ORDER_MARKER = "/*bytes*/"
 PENDING_STATE = "pending"
 SETTLED_STATE = "settled"
 
+# A separate flag keeps workflow nodes hot and unlisted when an older binary opens this journal.
+TOOL_JOB_COLD = "(cold OR cold_node)"
+TOOL_JOB_HOT = "NOT cold AND NOT cold_node"
 TOOL_JOB_METADATA_COLUMNS: tuple[tuple[str, str], ...] = (
     ("cold", "BOOLEAN NOT NULL DEFAULT FALSE"),
     ("returned_inline", "BOOLEAN NOT NULL DEFAULT FALSE"),
@@ -38,6 +43,7 @@ TOOL_JOB_METADATA_COLUMNS: tuple[tuple[str, str], ...] = (
     ("room_id", "TEXT"),
     ("delegation_id", "TEXT"),
     ("session_id", "TEXT"),
+    ("cold_node", "BOOLEAN NOT NULL DEFAULT FALSE"),
 )
 
 UNRESOLVED_EDITS_TABLE = """
@@ -1016,12 +1022,12 @@ _INDEXES = (
     """
     CREATE INDEX IF NOT EXISTS turn_aliases_event ON turn_aliases (agent_name, event_id)
     """,
-    # Startup loads only hot jobs (active, unconsumed, workflow, workflow-node, or corrupt), not cold terminal rows.
-    "CREATE INDEX IF NOT EXISTS tool_jobs_startup ON tool_jobs (job_id/*bytes*/) WHERE NOT cold",
+    # Startup skips all consumed terminal jobs except workflow owners and unsafe snapshots.
+    f"CREATE INDEX IF NOT EXISTS tool_jobs_hot ON tool_jobs (job_id/*bytes*/) WHERE {TOOL_JOB_HOT}",
     # Room-state clearing reads distinct cold terminal (recipient, room_id) pairs without touching job_json.
     (
-        "CREATE INDEX IF NOT EXISTS tool_jobs_ended_rooms ON tool_jobs (recipient, room_id) "
-        "WHERE cold AND recipient IS NOT NULL AND room_id IS NOT NULL"
+        "CREATE INDEX IF NOT EXISTS tool_jobs_lazy_ended_rooms ON tool_jobs (recipient, room_id) "
+        f"WHERE {TOOL_JOB_COLD} AND recipient IS NOT NULL AND room_id IS NOT NULL"
     ),
     # List cold non-inline jobs for one session, newest first.
     (
@@ -1031,13 +1037,13 @@ _INDEXES = (
     ),
     # Expiry sweeps cold inline and non-inline jobs past their respective retention cutoffs.
     (
-        "CREATE INDEX IF NOT EXISTS tool_jobs_expiry "
-        "ON tool_jobs (returned_inline, updated_at_us, job_id/*bytes*/) WHERE cold"
+        "CREATE INDEX IF NOT EXISTS tool_jobs_lazy_expiry "
+        f"ON tool_jobs (returned_inline, updated_at_us, job_id/*bytes*/) WHERE {TOOL_JOB_COLD}"
     ),
     # Interrupted-turn cost recovery resolves only the delegation IDs referenced by run receipts.
     "CREATE INDEX IF NOT EXISTS tool_jobs_delegation ON tool_jobs (delegation_id) WHERE delegation_id IS NOT NULL",
     # Prefix lookups seek cold non-inline jobs in byte order on both SQLite and PostgreSQL.
-    ("CREATE INDEX IF NOT EXISTS tool_jobs_prefix ON tool_jobs (job_id/*bytes*/) WHERE cold AND NOT returned_inline"),
+    f"CREATE INDEX IF NOT EXISTS tool_jobs_lazy_prefix ON tool_jobs (job_id/*bytes*/) WHERE {TOOL_JOB_COLD} AND NOT returned_inline",
 )
 
 

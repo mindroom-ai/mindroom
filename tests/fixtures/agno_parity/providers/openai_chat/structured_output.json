@@ -40,7 +40,7 @@
         "title": "_RoutingSuggestion",
         "type": "object"
       },
-      "model": "mindroom.routing:_RoutingSuggestion"
+      "model": "mindroom.router.selection:_RoutingSuggestion"
     },
     "portable_replay": null,
     "tool_choice": null,

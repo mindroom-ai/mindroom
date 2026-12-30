@@ -7,6 +7,7 @@ import json
 import sqlite3
 from contextlib import closing
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -337,22 +338,6 @@ async def test_schema_that_cannot_be_applied_to_an_answer_ends_the_call_and_save
     assert run_usage(stack.store, stack.run_id)["cost_usd"] == pytest.approx(0.1)
 
 
-class _Forgetful:
-    """A job runtime that no longer keeps any job, as after the retention of the first turn's."""
-
-    def __init__(self, jobs: object) -> None:
-        self._jobs = jobs
-
-    def retained_jobs(self) -> tuple[()]:
-        return ()
-
-    def retained_job(self, _job_id: str) -> None:
-        return None
-
-    def __getattr__(self, name: str) -> object:
-        return getattr(self._jobs, name)
-
-
 @pytest.mark.asyncio
 async def test_further_turn_whose_first_child_is_gone_is_told_the_task_again(
     stack: WorkflowStack,
@@ -360,17 +345,11 @@ async def test_further_turn_whose_first_child_is_gone_is_told_the_task_again(
 ) -> None:
     """A further turn continues the first turn's child. Without it the agent starts anew, and needs the task too."""
     model = stack.child_script(answer("no json here"), answer(_GOOD))
-    launch = agent_nodes.launch_child
-
-    async def forgetful(engine: object, *args: object, **options: object) -> object:
-        if options.get("turn", 1) > 1:  # type: ignore[operator]
-            runtime = engine.agents()  # type: ignore[attr-defined]
-            options["jobs"] = _Forgetful(runtime.jobs)
-        return await launch(engine, *args, **options)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(agent_nodes, "launch_child", forgetful)
+    forgetful = AsyncMock(return_value=None)
+    monkeypatch.setattr(stack.jobs, "read_saved_job", forgetful)
 
     assert await stack.result("@0", "agent", _ASK) == {"ok": True}
+    forgetful.assert_awaited()
 
     said = _last_said(model)
     assert schema_prompt("Does it hold?", _OK) in said

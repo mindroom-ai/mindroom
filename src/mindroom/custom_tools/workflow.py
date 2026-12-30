@@ -45,6 +45,7 @@ from mindroom.tool_system.context_scope import (
     get_tool_runtime_context,
 )
 from mindroom.tool_system.invocation import DETACHED_SESSION_ID
+from mindroom.tool_system.native_helpers import validate_action_params
 from mindroom.tool_system.output_files import active_tool_output_file_request, current_tool_output_file_request
 from mindroom.tool_system.runtime_context import (
     DetachedToolRuntime,
@@ -55,7 +56,6 @@ from mindroom.tool_system.runtime_context import (
 )
 from mindroom.tool_system.tool_schema import closed_parameters, validated_entrypoint
 from mindroom.tool_system.worker_routing import durable_conversation_scope, parse_tool_execution_identity_payload
-from mindroom.tools.native_helpers import validate_action_params
 from mindroom.turn_origin import TurnIntent
 from mindroom.workers.models import ScriptResourceProfileName  # noqa: TC001 - the tool schema reads it at runtime.
 from mindroom.workflow_constants import WORKFLOW_SCOPE_RECEIPT_PREFIX

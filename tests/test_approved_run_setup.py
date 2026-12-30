@@ -639,7 +639,7 @@ async def test_a_stop_while_the_agent_is_built_again_leaves_the_run_stored_as_pa
 
     def held_build(self: _DeskTools) -> None:
         loop.call_soon_threadsafe(building.set)
-        release.wait(_SETTLE_SECONDS)
+        assert release.wait(_SETTLE_SECONDS), "Timed out waiting to release the agent build"
         build(self)
 
     async with _chat(tmp_path, monkeypatch, _publish(), answer("Never sent.")) as chat:
@@ -649,10 +649,9 @@ async def test_a_stop_while_the_agent_is_built_again_leaves_the_run_stored_as_pa
         approval = asyncio.create_task(chat.decide(one=True))
         try:
             await asyncio.wait_for(building.wait(), _SETTLE_SECONDS)
-            stopping = await _stop(chat.bot, "$sent1", 5)
+            await chat.stop()
         finally:
             release.set()
-        await asyncio.wait_for(stopping, _SETTLE_SECONDS)
         await approval
 
         assert _DeskTools.ran == []

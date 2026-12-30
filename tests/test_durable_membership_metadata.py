@@ -107,9 +107,15 @@ async def test_real_member_state_and_timeline_preserve_tenure_and_hooks(  # noqa
     blocked_leaves = 0
     apply_record = journal_ops._apply_ingestion_disposition
 
-    def fail_after_leave(transaction: Transaction, principal_id: str, record: IngestionRecordAdmission) -> bool:
+    def fail_after_leave(
+        transaction: Transaction,
+        principal_id: str,
+        record: IngestionRecordAdmission,
+        *,
+        projected_redactions: list[str],
+    ) -> bool:
         nonlocal blocked_leaves
-        semantic_new = apply_record(transaction, principal_id, record)
+        semantic_new = apply_record(transaction, principal_id, record, projected_redactions=projected_redactions)
         if block_leave_once and record.event is not None and record.event.event_id == "$leave" and blocked_leaves == 0:
             blocked_leaves += 1
             message = "own leave transaction interrupted"

@@ -14,14 +14,18 @@ from __future__ import annotations
 
 import ast
 import tomllib
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 
 from tests.reexport_ratchet_helpers import (
+    import_source,
     literal_exports,
     mindroom_sources,
     module_definitions,
     module_scope,
+    owning_module,
     source_package,
+    statement_nodes,
 )
 
 TACH_CONFIG = Path(__file__).resolve().parents[1] / "tach.toml"
@@ -148,50 +152,52 @@ def test_literal_interfaces_name_definitions_or_exports() -> None:
     assert not stale, f"Bare Tach interface entries must name definitions or exports: {sorted(stale)}"
 
 
-def _strongly_connected_components(graph: dict[str, list[str]]) -> list[list[str]]:
-    """Find the strongly connected components using Tarjan's algorithm."""
-    indices: dict[str, int] = {}
-    low_links: dict[str, int] = {}
-    stack: list[str] = []
-    on_stack: set[str] = set()
-    components: list[list[str]] = []
-
-    def visit(module: str) -> None:
-        # Only dependencies still on the stack can link back to this component.
-        indices[module] = low_links[module] = len(indices)
-        stack.append(module)
-        on_stack.add(module)
-        for dependency in graph[module]:
-            if dependency not in indices:
-                visit(dependency)
-                low_links[module] = min(low_links[module], low_links[dependency])
-            elif dependency in on_stack:
-                low_links[module] = min(low_links[module], indices[dependency])
-
-        if low_links[module] != indices[module]:
-            return
-        component = []
-        while True:
-            member = stack.pop()
-            on_stack.remove(member)
-            component.append(member)
-            if member == module:
-                break
-        components.append(component)
-
-    for module in graph:
-        if module not in indices:
-            visit(module)
-    return components
+def _assert_acyclic(graph: dict[str, list[str]], description: str) -> None:
+    """Reject cycles and report one path in module-to-dependency order."""
+    try:
+        TopologicalSorter(graph).prepare()
+    except CycleError as error:
+        cycle = " -> ".join(reversed(error.args[1]))
+        msg = f"{description} contains a dependency cycle: {cycle}"
+        raise AssertionError(msg) from None
 
 
 def test_tach_module_graph_is_acyclic() -> None:
-    """No strongly connected component may contain a dependency cycle, including self-dependencies."""
+    """Reject cycles among declared Tach modules, including self-dependencies."""
     config = tomllib.loads(TACH_CONFIG.read_text(encoding="utf-8"))
     graph = {module["path"]: module.get("depends_on", []) for module in config["modules"]}
-    cycles = [
-        sorted(component)
-        for component in _strongly_connected_components(graph)
-        if len(component) > 1 or component[0] in graph[component[0]]
-    ]
-    assert cycles == [], "Tach modules must form a directed acyclic graph"
+    _assert_acyclic(graph, "The declared Tach module graph")
+
+
+def _runtime_dependencies(source: Path, sources: dict[str, Path]) -> set[str]:
+    """Find source modules named by imports, including imports in function bodies."""
+    package = source_package(source, MINDROOM_SOURCE)
+    tree = ast.parse(source.read_bytes(), filename=str(source))
+    dependencies = set()
+    for node in statement_nodes(tree.body, descend_scopes=True, runtime_only=True):
+        if isinstance(node, ast.Import):
+            dependencies.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            origin = import_source(node, package)
+            for alias in node.names:
+                target = f"{origin}.{alias.name}"
+                dependencies.add(target if target in sources else origin)
+    return dependencies
+
+
+def test_bundled_runtime_imports_are_acyclic() -> None:
+    """Check intra-package edges hidden by Tach's intentional bundles."""
+    config = tomllib.loads(TACH_CONFIG.read_text(encoding="utf-8"))
+    declared = {module["path"] for module in config["modules"]}
+    sources = mindroom_sources(MINDROOM_SOURCE)
+    members_by_package: dict[str, set[str]] = {package: set() for package in INTENTIONALLY_BUNDLED_PACKAGES}
+    for module in sources:
+        owner = owning_module(module, declared)
+        if owner is not None and owner in members_by_package:
+            members_by_package[owner].add(module)
+
+    for package, members in sorted(members_by_package.items()):
+        graph = {
+            module: sorted(_runtime_dependencies(sources[module], sources) & members) for module in sorted(members)
+        }
+        _assert_acyclic(graph, f"Runtime imports within Tach bundle {package}")

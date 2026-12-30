@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import json
 import re
+import tokenize
 from dataclasses import replace
 from enum import Enum
+from io import StringIO
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
 import httpx
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+
+    from duckdb import Statement
 
     from mindroom.tool_system.tool_function import ToolFunction
 
@@ -52,11 +56,7 @@ class UnsetType(Enum):
 # Typed as ``Any`` so both ``bool | None = UNSET`` and ``bool | None | UnsetType = UNSET`` typecheck cleanly.
 UNSET: Any = UnsetType.UNSET
 _HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
-_PYTHON_LITERAL_FIXES = (
-    (re.compile(r"\btrue\b"), "True"),
-    (re.compile(r"\bfalse\b"), "False"),
-    (re.compile(r"\bnone\b"), "None"),
-)
+_PYTHON_LITERAL_NAMES = {"true", "false", "none"}
 
 
 def resolve_bool_toggle(value: bool | None | UnsetType, *, default: bool) -> bool:
@@ -177,9 +177,39 @@ def escape_sql_literal(value: str) -> str:
     return value.replace("'", "''")
 
 
-def first_sql_statement(query: str) -> str:
-    """Strip backticks and keep only the first semicolon-delimited SQL statement."""
-    return query.replace("`", "").split(";")[0].strip()
+def first_sql_statement(query: str, parse: Callable[[str], list[Statement]]) -> str:
+    """Keep the first DuckDB statement and unwrap backticks only around the whole query."""
+    import duckdb  # noqa: PLC0415 - keep DuckDB optional for non-SQL toolkits
+
+    sql = query.strip()
+    for wrapper in ("```", "`"):
+        if sql.startswith(wrapper) and sql.endswith(wrapper):
+            sql = sql.removeprefix(wrapper).removesuffix(wrapper).strip()
+            break
+
+    if sql.startswith(";"):
+        return ""
+    if ";" not in sql:
+        return sql
+
+    # Keep the separator so DuckDB can normalize Unicode spaces immediately before it.
+    sql_bytes = sql.encode("utf-8")
+    end = next(
+        (
+            offset + 1
+            for offset, token in duckdb.tokenize(sql)
+            if token == duckdb.token_type.operator and sql_bytes.startswith(b";", offset)
+        ),
+        len(sql_bytes),
+    )
+    try:
+        statements = parse(sql_bytes[:end].decode("utf-8"))
+    except duckdb.ParserException:
+        # The parser may recognize quoted text that the tokenizer split at an internal semicolon.
+        if end == len(sql_bytes):
+            raise
+        statements = parse(sql)
+    return statements[0].query.strip() if statements else ""
 
 
 def require_non_empty(value: str | None, field_name: str) -> str:
@@ -359,7 +389,17 @@ def format_http_error(
 
 
 def prepare_python_code(code: str) -> str:
-    """Fix lowercase JSON-style boolean/null literals common in model-generated Python."""
-    for pattern, replacement in _PYTHON_LITERAL_FIXES:
-        code = pattern.sub(replacement, code)
-    return code
+    """Normalize lowercase Python literal names without changing other source text."""
+    with StringIO(code, newline="") as source:
+        lines = source.readlines()
+        source.seek(0)
+        try:
+            for token in tokenize.generate_tokens(source.readline):
+                if token.type == tokenize.NAME and token.string in _PYTHON_LITERAL_NAMES:
+                    row, col = token.start
+                    line = lines[row - 1]
+                    # Replacing one character leaves later token positions unchanged.
+                    lines[row - 1] = line[:col] + line[col].upper() + line[col + 1 :]
+        except (tokenize.TokenError, SyntaxError, UnicodeError):
+            return code
+    return "".join(lines)

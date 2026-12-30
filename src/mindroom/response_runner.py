@@ -13,7 +13,6 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from mindroom import reply_lifecycle as rl
 from mindroom.agent_modes import resolve_agent_mode
-from mindroom.agent_run_context import append_knowledge_availability_enrichment
 from mindroom.ai import stream_agent_response
 from mindroom.ai_policy import entity_ai_policy_scope
 from mindroom.ai_run_metadata import (
@@ -59,7 +58,9 @@ from mindroom.history.storage import has_queued_force_compaction, read_scope_sta
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.hooks.execution import bot_judgment_observation
 from mindroom.judgment.cold_cache import idle_seconds_before_turn, select_cold_cache_model
+from mindroom.knowledge.enrichment import append_knowledge_availability_enrichment
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
+from mindroom.llm.request_context import bind_logging_config
 from mindroom.matrix.conversation_hydration import ConversationReadError
 from mindroom.matrix.guarded_rooms import allowed_send, guarded_room
 from mindroom.matrix.presence import should_use_streaming
@@ -76,8 +77,8 @@ from mindroom.message_target import MessageTarget
 from mindroom.mid_turn_judgment import create_mid_turn_gate
 from mindroom.orchestration.runtime import log_cancelled_response
 from mindroom.owner_run_options import can_offer_goal_start
-from mindroom.participation import ParticipationGate
-from mindroom.participation_judgment import create_participation_decider, live_participation_settings
+from mindroom.participation.gate import ParticipationGate
+from mindroom.participation.judgment import create_participation_decider, live_participation_settings
 from mindroom.post_response_effects import ResponseOutcome
 from mindroom.providers import registry as provider_registry
 from mindroom.reply_presentation import AGENT_PLACEHOLDER, TEAM_PLACEHOLDER, Presentation
@@ -706,6 +707,7 @@ class ResponseRunner:
                 # A contact turn reaches its contact room only through sends its message policy approved.
                 with (
                     entity_ai_policy_scope(self.deps.runtime.config, self.deps.agent_name, member_names),
+                    bind_logging_config(lambda: self.deps.runtime.config),
                     bot_judgment_observation(
                         self.deps.tool_runtime.hook_context,
                         correlation_id=correlation_id_for_request(request),

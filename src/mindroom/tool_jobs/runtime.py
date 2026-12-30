@@ -43,11 +43,14 @@ from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal.approval_calls import JOB_ENDED_REASON, REPLY_STOPPED_REASON
 from mindroom.event_journal.models import FOLLOW_UP_ID_PREFIX, WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX
 from mindroom.event_journal.tool_jobs import (
+    SOURCE_TURN_KEY,
     TERMINAL_STATUSES,
     ToolJobExistsError,
+    ToolJobSnapshot,
     ToolJobSnapshotUpdate,
     is_workflow_node_payload,
     job_delegation_id_from_payload,
+    parse_tool_job_snapshot,
     tool_job_updated_at_us,
 )
 from mindroom.failure_text import failure_text
@@ -68,7 +71,6 @@ from mindroom.tool_jobs.wait_note import work_job_wait_note
 from mindroom.tool_system.call_record import recording_tool_calls
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.progress import LatestProgress, shown_progress, tool_progress_reporter
-from mindroom.tool_system.worker_routing import ToolExecutionIdentity, parse_tool_execution_identity_payload
 from mindroom.turn_restrictions import TurnRestrictions, from_legacy_hook_source, parse_turn_restrictions
 from mindroom.workflow_constants import (
     JOB_ACKNOWLEDGED_BY_KEY,
@@ -85,8 +87,9 @@ if TYPE_CHECKING:
     from mindroom.delegation.parent_updates import ParentChannelState, ParentUpdate
     from mindroom.delegation.steering import SteeringChannel
     from mindroom.event_journal.store import EventJournalStore, ToolJobStore
-    from mindroom.event_journal.tool_jobs import SavedToolJob
+    from mindroom.event_journal.tool_jobs import SavedToolJob, ToolJobOutcomeStatus
     from mindroom.tool_jobs.execution_authority import JobTool
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = [
     "CLOSED_DETACHED_ADMISSION",
@@ -95,8 +98,6 @@ __all__ = [
     "JOB_ID_LENGTH",
     "JOB_TURN_RESTRICTIONS_KEY",
     "PRE_EXECUTION_APPROVAL_KEY",
-    "SOURCE_TURN_FIELDS",
-    "SOURCE_TURN_KEY",
     "AcknowledgeWait",
     "BackgroundJob",
     "BackgroundOutcome",
@@ -124,7 +125,6 @@ __all__ = [
     "saved_jobs",
     "undelivered_workflow_jobs",
     "validate_job_list_bounds",
-    "validate_source_turn",
     "waited_for_approval",
     "waited_for_user",
     "workflow_job_admission",
@@ -138,9 +138,6 @@ CLOSED_DETACHED_ADMISSION = "This headless send no longer accepts background job
 
 type _HumanWaitKind = Literal["secret", "desktop", "user"]
 type JobWaitingOn = Literal["approval", "secret", "desktop", "user"]
-type _OutcomeStatus = Literal["completed", "failed", "cancelled", "denied", "interrupted"]
-# A running job that waits for a human decision is `awaiting_approval`.
-type _BackgroundStatus = Literal["running", "awaiting_approval", "cancel_requested"] | _OutcomeStatus
 
 
 JOB_ID_LENGTH = 16
@@ -172,13 +169,10 @@ _JOB_PREFIX_PATTERN = re.compile(r"[a-f0-9]{8,63}")
 _JOB_SUMMARY_MAX_CHARS = 500
 PRE_EXECUTION_APPROVAL_KEY = "pre_execution_approval"
 DESKTOP_PAIRING_REF_KEY = "desktop_pairing_ref"
-SOURCE_TURN_KEY = "source_turn"
 # A distinct key makes the hook_source in a normalized source_turn provenance only.
 JOB_TURN_RESTRICTIONS_KEY = "job_turn_restrictions"
 _LEGACY_WATCH_HOOK_SOURCE_KEY = "watch_hook_source"
 _JOB_POLICY_KEYS = {JOB_TURN_RESTRICTIONS_KEY, _LEGACY_WATCH_HOOK_SOURCE_KEY}
-_SOURCE_TURN_TEXT = ("automation_origin", "hook_source", "correlation_id", "turn_id")
-SOURCE_TURN_FIELDS = (*_SOURCE_TURN_TEXT, "message_received_depth")
 # Ended jobs, read or not, are deleted this long after their last change, once their originating turn has finished.
 _ENDED_JOB_RETENTION = timedelta(days=30)
 # A job whose own call returned its result inline is never listed or reported once it ended, so after its turn only a
@@ -194,33 +188,6 @@ type _Cleanup = Callable[[BackgroundJob], Awaitable[BackgroundOutcome | None]]
 type _Continues = Callable[[BackgroundJob], bool]
 # A job's current access: proven allowed, proven denied, or still resolving, such as while room membership loads.
 type JobGrant = Literal["allowed", "denied", "pending"]
-
-
-def validate_source_turn(payload: object, *, allow_missing: bool = False) -> dict[str, Any]:
-    """Validate a saved or legacy source-turn provenance payload."""
-    if not isinstance(payload, Mapping):
-        msg = "Saved source turn must be an object"
-        raise ValueError(msg)  # noqa: TRY004 - malformed saved fields share one error contract.
-    if not allow_missing:
-        missing = [name for name in SOURCE_TURN_FIELDS if name not in payload]
-        if missing:
-            msg = f"Saved source turn is missing {', '.join(missing)}"
-            raise ValueError(msg)
-
-    fields: dict[str, Any] = {}
-    for name in _SOURCE_TURN_TEXT:
-        value = payload.get(name) if allow_missing else payload[name]
-        if not isinstance(value, str | None):
-            msg = f"Saved source turn {name} must be a string or null"
-            raise ValueError(msg)  # noqa: TRY004 - malformed saved fields share one error contract.
-        fields[name] = value
-
-    depth = payload.get("message_received_depth", 0) if allow_missing else payload["message_received_depth"]
-    if isinstance(depth, bool) or not isinstance(depth, int) or depth < 0:
-        msg = "Saved source turn message_received_depth must be a non-negative integer"
-        raise ValueError(msg)
-    fields["message_received_depth"] = depth
-    return fields
 
 
 class JobAccessError(ValueError):
@@ -239,7 +206,7 @@ class JobRecoveryBlockedError(RuntimeError):
 class BackgroundOutcome:
     """Serializable terminal outcome of one operation."""
 
-    status: _OutcomeStatus
+    status: ToolJobOutcomeStatus
     result: str | None = None
     # The adapter's full result, saved beside the job; the job keeps only a summary of `result`.
     result_payload: EncodedResultPayload | None = None
@@ -294,40 +261,8 @@ class ManagedJobToolkit:
 
 
 @dataclass(frozen=True)
-class BackgroundJob:
+class BackgroundJob(ToolJobSnapshot):
     """Durable execution and result, scoped to one conversation and requester."""
-
-    job_id: str
-    owner: ToolExecutionIdentity
-    tool_name: str
-    depth: int
-    kind: str = "tool"
-    toolkit_name: str | None = None
-    # The admitted turn whose run started this job, and that turn's ingress source kind; None outside a turn.
-    source_event_id: str | None = None
-    source_kind: str | None = None
-    silent: bool = False
-    adapter: dict[str, Any] = field(default_factory=dict)
-    created_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
-    updated_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
-    status: _BackgroundStatus = "running"
-    # At most _JOB_SUMMARY_MAX_CHARS of the outcome text; an adapter's payload keeps its full result.
-    result: str | None = None
-    summary_truncated: bool = False
-    # Whether the outcome saved a payload; an outcome the runtime authored has only its summary.
-    has_result_payload: bool = False
-    # Whether a parent run saved the outcome as its tool result.
-    consumed: bool = False
-    # Whether the call that started it saved the outcome as its own result, so it never became a job to list.
-    returned_inline: bool = False
-    # The reply whose call started it, whose Stop refuses the job every later approval, and the Stop that reply had
-    # recorded by then (its receipt order), so a later one is told apart; None outside a reply.
-    reply_id: str | None = None
-    reply_stop_order: int | None = None
-    # The latest progress its running tool reported, as of this snapshot; live state that is never saved.
-    progress: str | None = None
-    # Workflow settlement cursor; persisted so recovery continues from the last issued revision.
-    progress_revision: int | None = None
 
     @property
     def is_terminal(self) -> bool:
@@ -479,29 +414,7 @@ def _redacted_job(job: BackgroundJob) -> BackgroundJob:
 
 def _parse_saved_job(saved: SavedToolJob) -> BackgroundJob:
     """Validate one saved snapshot without claiming or changing its execution."""
-    msg = f"Invalid tool job snapshot {saved.job_id!r}."
-    try:
-        payload = json.loads(saved.job_json)
-        payload["owner"] = parse_tool_execution_identity_payload(payload["owner"])
-        job = BackgroundJob(**payload)
-    except (KeyError, TypeError, ValueError) as error:
-        raise ValueError(msg) from error
-    sources = (job.source_event_id, job.source_kind)
-    if (
-        job.job_id != saved.job_id
-        or "adapter" not in payload
-        or not isinstance(job.adapter, dict)
-        or not all(isinstance(value, str | None) for value in sources)
-        or not isinstance(payload.get("silent", False), bool)
-        or (job.progress_revision is not None and (type(job.progress_revision) is not int or job.progress_revision < 0))
-    ):
-        raise ValueError(msg)
-    if SOURCE_TURN_KEY in job.adapter:
-        try:
-            validate_source_turn(job.adapter[SOURCE_TURN_KEY])
-        except ValueError as error:
-            raise ValueError(msg) from error
-    return job
+    return parse_tool_job_snapshot(saved, BackgroundJob)
 
 
 def _parse_saved_jobs(saved_jobs: Sequence[SavedToolJob], *, skip_invalid: bool = False) -> tuple[BackgroundJob, ...]:
@@ -1064,7 +977,7 @@ class ToolJobRuntime:
         return tuple(entry.job for entry in self._entries.values())
 
     def retained_job(self, job_id: str) -> BackgroundJob | None:
-        """Return the retained job with *job_id*, or None if not retained."""
+        """Return the exact in-memory job, or None; consumed history may be on disk."""
         entry = self._entries.get(job_id)
         return None if entry is None else entry.job
 
@@ -1105,17 +1018,23 @@ class ToolJobRuntime:
                     results[saved.job_id] = entry.job
         return tuple(results.values())
 
+    async def read_saved_job(self, job_id: str) -> BackgroundJob | None:
+        """Read an exact job for internal bookkeeping without claiming it or hydrating cold history."""
+        if (job := self.retained_job(job_id)) is not None:
+            return job
+        row = await self._store.load_by_id(job_id)
+        parsed = () if row is None else await self._parse_cold_rows((row,))
+        return self.retained_job(job_id) or next(iter(parsed), None)
+
     async def receipt_jobs(self, receipt_ids: Sequence[str]) -> tuple[BackgroundJob, ...]:
         """Return jobs named by a reply's delegation or workflow receipts without hydrating cold rows."""
         delegations, workflows = _partition_receipt_ids(receipt_ids)
         jobs = list(await self.delegation_jobs(delegations))
         for job_id in workflows:
-            job = self.retained_job(job_id)
-            if job is None and (row := await self._store.load_by_id(job_id)) is not None:
-                parsed = await self._parse_cold_rows((row,))
-                job = self.retained_job(job_id) or next(iter(parsed), None)
-            if job is not None and job.kind == "workflow":
-                jobs.append(job)
+            job = await self.read_saved_job(job_id)
+            if job is None or job.kind != "workflow":
+                continue
+            jobs.append(job)
         return tuple(jobs)
 
     def follow_up_candidate_revisions(self) -> dict[ConversationKey, int]:

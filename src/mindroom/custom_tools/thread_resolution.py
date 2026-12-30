@@ -17,7 +17,7 @@ from mindroom.thread_tags import (
     set_thread_tag,
 )
 from mindroom.tool_system.authoring import Toolkit
-from mindroom.tools.native_helpers import validate_action_params
+from mindroom.tool_system.native_helpers import validate_action_params
 
 if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext

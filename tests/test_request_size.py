@@ -7,6 +7,7 @@ records it (``llm.request_identity``).
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING
@@ -16,7 +17,9 @@ import pytest
 
 from mindroom.config.main import Config
 from mindroom.history.request_size import RequestSize, request_sizer
-from mindroom.history.summary_fork import SummaryFork, prepare_fork_request
+from mindroom.history.summary_fork import SummaryFork, compaction_fork_request, prepare_fork_request
+from mindroom.history.types import HistoryScope
+from mindroom.history.warm_frames import lookup_fork_frame, remember_fork_frame, warm_frame_key
 from mindroom.llm.media import Audio, File, Image
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
@@ -28,7 +31,7 @@ from mindroom.llm.provider import (
     NativeCompactionReplay,
     ToolSpec,
 )
-from mindroom.llm.request_identity import request_prefixes, v2_digest
+from mindroom.llm.request_identity import RequestDigestMemo, request_prefixes, v2_digest
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.model_usage import ContextTokens
 from mindroom.providers.pipeline.media import media_fallback_projection, media_fallback_stream
@@ -219,12 +222,54 @@ def test_a_rewritten_attachment_ends_anchoring(tmp_path: Path) -> None:
     prompt = Message(role="user", content="Read this", files=[File(filepath=str(path))])
     first = _first(prompt)
     answer = _answered(model, first, "Read")
-    later = replace(first, messages=(*first.messages, answer, Message(role="user", content="And now?")))
+    later = replace(
+        first,
+        messages=(*first.messages, answer, Message(role="user", content="And now?")),
+        _request_digest_memo=RequestDigestMemo(),
+    )
     assert sizer.size(later).reported
 
     path.write_text("a much longer file than before")
 
     assert not sizer.size(later).reported
+
+
+def test_reused_digests_follow_same_object_edits_and_do_not_enter_forks(tmp_path: Path) -> None:
+    model = ScriptedModel([])
+    tool_metadata: dict[str, dict[str, str | bool | int]] = {"arguments": {"priority": "normal"}}
+    prompt = Message(role="user", content="Original", provider_data=tool_metadata)
+    first = _first(prompt)
+    answer = _answered(model, first, "Answer")
+    notice = Message(role="user", content="Queued", meta=MessageMeta(queued_message_notice=True))
+    sizer = request_sizer(model, _config(tmp_path), "default")
+    request = replace(first, messages=(*first.messages, notice, answer), _request_digest_memo=RequestDigestMemo())
+    assert (before := sizer.size_from_anchor(request)) is not None
+    assert before.anchor_index == 3
+
+    moved = replace(request, messages=(*first.messages, answer, notice))
+    assert (after := sizer.size_from_anchor(moved)) is not None
+    assert after.anchor_index == 2
+    assert request_prefixes(model, moved, count_queued_notices=True) == request_prefixes(
+        model,
+        replace(moved, _request_digest_memo=None),
+        count_queued_notices=True,
+    )
+    tool_metadata["arguments"]["priority"] = True
+    assert sizer.size_from_anchor(moved) is None
+    tool_metadata["arguments"]["priority"] = 1
+    assert sizer.size_from_anchor(moved) is None
+    tool_metadata["arguments"]["priority"] = "normal"
+    assert sizer.size_from_anchor(moved) is not None
+    prompt.content = "Edited"
+    assert sizer.size_from_anchor(moved) is None
+
+    key = warm_frame_key(tmp_path, HistoryScope(kind="agent", scope_id="sizer"), "session")
+    assert deepcopy(moved)._request_digest_memo is moved._request_digest_memo
+    remember_fork_frame(key, moved)
+    assert (frame := lookup_fork_frame(key)) is not None
+    assert frame[0].messages == ()
+    assert frame[0]._request_digest_memo is None
+    assert compaction_fork_request(moved, warm_only=True)._request_digest_memo is None
 
 
 def test_a_rewritten_inline_attachment_ends_anchoring(tmp_path: Path) -> None:
@@ -358,7 +403,7 @@ def test_answered_audio_does_not_anchor_follow_up_sizing_on_audio_capable_routes
         media_fallback_projection("Fallback"),
     )
     voice = Message(role="user", content="Voice transcript", audio=[Audio(id="att_v1", content=b"RIFF", format="wav")])
-    req_1 = _first(voice)
+    req_1 = replace(_first(voice), _request_digest_memo=RequestDigestMemo())
     asst_1 = _answered(model, req_1, "Calling tool", reported=5_022)
     tool_1 = Message(role="tool", tool_call_id="call_1", content="ok")
     req_2 = replace(req_1, messages=(*req_1.messages, asst_1, tool_1))

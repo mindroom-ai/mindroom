@@ -83,7 +83,7 @@ Read and understand the MindRoom project structure:
 5. **Key Files and Modules**
    - `src/mindroom/bot.py` - Main bot orchestration
    - `src/mindroom/agents.py` - Agent creation and management
-   - `src/mindroom/routing.py` - Agent routing logic
+   - `src/mindroom/router/selection.py` - Agent routing logic
    - `src/mindroom/conversation_resolver.py` - Conversation and delivery-target resolution
    - `src/mindroom/turn_policy.py` - Participation and response decisions
    - `src/mindroom/scheduling/tasks.py` - Task scheduling

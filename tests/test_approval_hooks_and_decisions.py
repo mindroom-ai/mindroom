@@ -24,7 +24,7 @@ from mindroom.approval.hook_events import ApprovalHookEvents
 from mindroom.approval.plugin_decisions import bind_tool_approval_decisions
 from mindroom.approval.transport import _offload_oversized_full_arguments
 from mindroom.config.main import Config
-from mindroom.event_journal import approval_calls
+from mindroom.event_journal import approval_decisions
 from mindroom.event_journal.approval_calls import ApprovalDecision
 from mindroom.event_journal.approval_signals import ApprovalSignals, ShownCard
 from mindroom.hooks.registry import HookRegistry, HookRegistryState
@@ -557,7 +557,7 @@ async def test_a_concurrent_decision_or_expiry_is_not_reported_as_decided_by_the
             assert (await _approve(manager, card_id, seconds=None)).consumed
         else:
             # Only the journal transaction sees the deadline pass.
-            monkeypatch.setattr(approval_calls, "time", SimpleNamespace(time_ns=lambda: _CARD_DEADLINE_NS))
+            monkeypatch.setattr(approval_decisions, "time", SimpleNamespace(time_ns=lambda: _CARD_DEADLINE_NS))
         return await handle_action(action, authorize_responder=authorize_responder, before_consume=before_consume)
 
     monkeypatch.setattr(approval_inbound, "handle_matrix_approval_action", race_with_action)

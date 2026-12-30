@@ -67,10 +67,9 @@ def test_generated_vertex_environment_reaches_runtime_endpoint(
         hosted_matrix_selection() if matrix_server == "mindroom.chat" else unconfigured_self_hosted_matrix_selection()
     )
     _write_env_file(
-        env_path,
+        resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "state", process_env={}),
         matrix_selection,
         "vertexai_claude",
-        storage_root=tmp_path / "state",
         replace_existing=replace_existing,
     )
     runtime_paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={})
@@ -102,10 +101,9 @@ def test_vertex_generated_environment_keeps_override_precedence(
     """Process and model choices must still override the generated global endpoint; a blank export is unset."""
     matrix_selection = hosted_matrix_selection()
     _write_env_file(
-        tmp_path / ".env",
+        resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "state", process_env={}),
         matrix_selection,
         "vertexai_claude",
-        storage_root=tmp_path / "state",
         replace_existing=False,
     )
     process_env = {"CLOUD_ML_REGION": process_region} if process_region is not None else {}

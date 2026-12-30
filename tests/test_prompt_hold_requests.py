@@ -29,7 +29,7 @@ from mindroom.llm.provider import Capabilities, ModelRequest, ToolSpec, TurnComp
 from mindroom.llm.request_identity import request_prefixes
 from mindroom.media_inputs import MediaInputs
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY, after_checkpoint_state
-from mindroom.participation import ParticipationGate
+from mindroom.participation.gate import ParticipationGate
 from mindroom.prompts import INLINE_MEDIA_FALLBACK_PROMPT
 from mindroom.providers import registry as provider_registry
 from mindroom.providers.pipeline import compose, prompt_hold

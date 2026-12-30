@@ -255,6 +255,38 @@ def test_shopify_store_and_analytics(monkeypatch: pytest.MonkeyPatch) -> None:
     assert aov["overall_average_order_value"] == 50.0
 
 
+def test_shopify_top_selling_counts_each_product_once_per_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Repeated product lines contribute to totals but count as one order."""
+    widget = {"id": "gid://shopify/Product/1", "title": "Widget"}
+    gadget = {"id": "gid://shopify/Product/2", "title": "Gadget"}
+
+    def line(product: dict[str, str], quantity: int, price: str) -> dict[str, object]:
+        return {
+            "node": {
+                "quantity": quantity,
+                "variant": {"product": product},
+                "originalUnitPriceSet": {"shopMoney": {"amount": price}},
+            },
+        }
+
+    first_order_lines = [line(widget, 2, "20.00"), line(gadget, 1, "5.00"), line(widget, 3, "3.00")]
+    orders = [
+        {"node": {"lineItems": {"edges": first_order_lines}}},
+        {"node": {"lineItems": {"edges": [line(widget, 1, "10.00")]}}},
+    ]
+
+    def fake_post(url: str, **_kwargs: object) -> httpx.Response:
+        return httpx.Response(200, request=httpx.Request("POST", url), json={"data": {"orders": {"edges": orders}}})
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    toolkit = shopify_tools()(shop_name="acme", access_token="shpat_123")  # noqa: S106
+
+    top = json.loads(toolkit.shopify_analytics(action="top_selling"))
+    assert top[0]["total_quantity"] == 6
+    assert top[0]["total_revenue"] == 59.0
+    assert [product["order_count"] for product in top] == [2, 1]
+
+
 def test_zendesk_validation_toggles_and_search(monkeypatch: pytest.MonkeyPatch) -> None:
     """Zendesk validates subdomain labels, respects explicit None toggles, and strips HTML."""
     with pytest.raises(ValueError, match="Invalid company_name"):

@@ -10,7 +10,7 @@ from mindroom.config.judgment_resolution import participation_judgment
 from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.judgment.evaluator import create_judgment_evaluator
 from mindroom.judgment.state import JudgmentMessage, fit_judgment_request
-from mindroom.participation import PARTICIPATION_QUESTION, ParticipationDecider, ParticipationDecision
+from mindroom.participation.gate import PARTICIPATION_QUESTION, ParticipationDecider, ParticipationDecision
 from mindroom.requester_identity import mindroom_user_id
 
 if TYPE_CHECKING:

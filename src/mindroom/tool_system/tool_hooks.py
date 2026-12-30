@@ -31,6 +31,7 @@ from mindroom.agent_activity.recorder import (
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION, is_shell_command
 from mindroom.ai_policy import (
     agent_ai_policy_scope,
+    payload_logging_opted_out,
     refresh_active_ai_policy_scope,
     require_tags_allowed,
     restricted_ai_policy_scope,
@@ -73,6 +74,7 @@ from mindroom.tool_system.runtime_context import (
     current_plugins,
     custom_event_scope,
     live_runtime_config,
+    logging_runtime_config,
 )
 from mindroom.tool_system.sync_entrypoint import (
     SyncToolCompletionTracker,
@@ -703,6 +705,15 @@ def _record_activity_answer(
     )
 
 
+def _record_summary(context: _ResolvedToolContext, live: Config, *, failed: bool) -> str | None:
+    """Return the text that replaces a call's payload in operator records, or None to record the payload."""
+    if tool_call_summary_only():
+        return tool_call_summary(failed=failed)
+    if payload_logging_opted_out(context.config, live, context.agent_name):
+        return tool_call_summary(failed=failed, label="Summary-only")
+    return None
+
+
 def _record_answer(
     tool_name: str,
     args: dict[str, Any],
@@ -711,24 +722,28 @@ def _record_answer(
     resolved_context: _ResolvedToolContext,
 ) -> None:
     """Record a call that answered: a failed outcome always, as a failure; a success when LLM requests are logged."""
-    summary_only = tool_call_summary_only()
-    arguments = {} if summary_only else args
-    if _answered_failure(result):
+    live = logging_runtime_config() or resolved_context.config
+    failed = _answered_failure(result)
+    summary = _record_summary(resolved_context, live, failed=failed)
+    arguments = {} if summary else args
+    if failed:
         record_tool_failure(
             tool_name=tool_name,
             arguments=arguments,
-            error=tool_call_summary(failed=True) if summary_only else result.content,
+            error=summary or result.content,
             timing=timing,
+            include_exception=summary is None,
             **resolved_context.record_kwargs(),
         )
         return
-    if not resolved_context.current_config.debug.log_llm_requests:
+    if not live.debug.log_llm_requests:
         return
     record_tool_success(
         tool_name=tool_name,
         arguments=arguments,
-        result=tool_call_summary(failed=False) if summary_only else result,
+        result=summary or result,
         timing=timing,
+        include_exception=summary is None,
         **resolved_context.record_kwargs(),
     )
 
@@ -743,19 +758,22 @@ def _record_failure(
     text_mask: Callable[[str], str],
 ) -> None:
     """Record and log a failed call; a record that cannot be written never masks the tool's own error."""
-    summary_only = tool_call_summary_only()
+    live = logging_runtime_config() or resolved_context.config
+    summary = _record_summary(resolved_context, live, failed=True)
     try:
         failure_record = record_tool_failure(
             tool_name=tool_name,
-            arguments={} if summary_only else args,
-            error=tool_call_summary(failed=True) if summary_only else error,
+            arguments={} if summary else args,
+            error=summary or error,
             timing=timing,
             text_mask=text_mask,
+            include_exception=summary is None,
             **resolved_context.record_kwargs(),
         )
     except Exception:
         logger.exception(
             "Failed to record tool failure",
+            exc_info=summary is None,
             tool_name=tool_name,
             correlation_id=resolved_context.correlation_id,
         )
@@ -764,7 +782,7 @@ def _record_failure(
         "tool_call_failed",
         tool_name=tool_name,
         agent_name=resolved_context.agent_name,
-        error_type=type(error).__name__ if summary_only else failure_record.error_type,
+        error_type=type(error).__name__ if summary else failure_record.error_type,
         error_message=failure_record.error_message,
         duration_ms=failure_record.duration_ms,
         correlation_id=resolved_context.correlation_id,

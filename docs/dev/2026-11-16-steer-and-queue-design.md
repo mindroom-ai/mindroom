@@ -7,7 +7,8 @@ It spans the backend (`mindroom`) and MindRoom Chat (`mindroom-chat`).
 
 Defaulting to Steer for people's messages makes clients such as Element behave like MindRoom Chat without a client change.
 Contact rooms keep Auto as the default for everyone because their turns run as the agent's owner even when they answer someone else.
-An unaddressed upload may belong to a caption for another agent, and untranscribed audio has unknown addressing, so both take the Auto path instead of cutting the reply short directly.
+An upload with neither a caption nor a mention and untranscribed audio default to Auto when the sender did not choose a mode.
+An explicit Steer on a part of a still-open submission uses Auto because a later caption may name the recipient.
 See [Steer, Queue and Auto](../configuration/threads.md#steer-queue-and-auto) for the full rules.
 
 ## Goal
@@ -33,7 +34,7 @@ Codex keeps one turn; MindRoom starts a new one at that point (decision 3), beca
 ## Decisions
 
 1. **The mode travels on the message.**
-   MindRoom Chat adds `io.mindroom.mid_turn` to the content of an outgoing text message: `"steer"`, `"queue"` or `"auto"`.
+   MindRoom Chat adds `io.mindroom.mid_turn` to outgoing message content: `"steer"`, `"queue"` or `"auto"`.
    A missing or unknown mode defaults to Steer for a person's message outside contact rooms.
    It defaults to Auto for messages in contact rooms and for messages from agents or automations.
 2. **Queue** lets the message wait without asking the judge, adds the agent's `defer_reaction` if it has one, and runs it as its own turn once the reply ends, as a message the judge let wait does today.

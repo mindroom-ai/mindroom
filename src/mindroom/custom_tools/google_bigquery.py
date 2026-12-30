@@ -12,7 +12,7 @@ from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contr
 from mindroom.credentials.manager import CredentialsManager  # noqa: TC001  # resolved by tool contract introspection
 from mindroom.custom_tools.google_service import GoogleCloudToolkit, matches_google_function
 from mindroom.oauth.google import google_cloud_oauth_provider
-from mindroom.tools.native_helpers import reject_unexpected_args, require_enabled_action, restrict_actions
+from mindroom.tool_system.native_helpers import reject_unexpected_args, require_enabled_action, restrict_actions
 
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths

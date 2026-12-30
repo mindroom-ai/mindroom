@@ -36,6 +36,7 @@ The session volume cannot be the main storage root, contain a worker-writable tr
 ### Backups
 
 Back up the whole storage directory, and keep `tracking/` on persistent storage.
+If `MINDROOM_CREDENTIALS_ENCRYPTION_KEY` is set, for example in the `.env` that `mindroom config init` writes, back it up too: saved credentials cannot be read without it.
 When `MINDROOM_SESSION_STORAGE_PATH` is set in a container, mount that path on persistent storage and back it up too.
 The [conversation storage v2 upgrade notes](upgrades.md#upgrading-to-conversation-storage-v2) cover the `<name>.db.pre-storage-v2` backups it leaves beside each conversation database and what a database restored from a backup taken before that upgrade needs when it converts again.
 The [one-owner upgrade notes](upgrades.md#upgrading-to-one-owner-per-conversation-database) cover the `<name>.db.pre-storage-v4` backups that upgrade leaves.

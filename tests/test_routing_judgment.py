@@ -11,7 +11,6 @@ import pytest
 from pydantic import ValidationError
 from structlog.testing import capture_logs
 
-from mindroom import routing, routing_judgment
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.judgment_resolution import router_judgment
@@ -24,7 +23,9 @@ from mindroom.entity_resolution import entity_identity_registry
 from mindroom.judgment.typesafe import _PINNED_MODEL
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix_content_keys import THREAD_SUMMARY_CONTENT_KEY
-from mindroom.routing_judgment import ResponderSelection, judge_thread_responder
+from mindroom.router import judgment as routing_judgment
+from mindroom.router import selection as routing
+from mindroom.router.judgment import ResponderSelection, judge_thread_responder
 from mindroom.thread_models import set_thread_model_override
 from mindroom.thread_utils import get_last_thread_responder
 from mindroom.tool_system.events import ToolTraceEntry, build_tool_trace_content
