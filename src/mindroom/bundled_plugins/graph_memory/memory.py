@@ -22,7 +22,7 @@ from mindroom.plugin_api import (
     MemorySearchOutcome,  # privata: ignore
     RuntimePaths,  # privata: ignore
 )
-from mindroom.plugin_graph import ScopedGraph, memory_state_root
+from mindroom.plugin_graph import GraphEmbeddingDeniedError, ScopedGraph, memory_state_root
 
 __all__ = ["create_memory_backend"]
 
@@ -124,6 +124,13 @@ class _GraphMemory:
             # Keep the notes only on a graph outage, never on a policy refusal.
             try:
                 facts = await self._graph.search(ctx, query, limit=limit)
+            except GraphEmbeddingDeniedError:
+                if not recall:
+                    raise
+                return MemorySearchOutcome(
+                    [],
+                    "Graph memory recall was denied by embedding policy; do not assume stored memories were checked.",
+                )
             except MemoryBackendUnavailableError:
                 reason = (
                     "Learned graph facts could not be searched; do not assume they were checked."

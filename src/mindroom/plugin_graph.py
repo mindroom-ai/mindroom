@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 from concurrent.futures import Future
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import partial
+from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -23,10 +26,10 @@ from mindroom.memory.contracts import MemoryBackendUnavailableError, MemoryPolic
 from mindroom.providers.registry import require_model_policy
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.tool_system.runtime_context import live_runtime_config
+from mindroom.workspaces import confined_directory_path
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-    from pathlib import Path
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -34,34 +37,46 @@ if TYPE_CHECKING:
     from mindroom.memory.contracts import MemoryCallContext
     from mindroom.runtime_resolution import ResolvedAgentStorage
 
-__all__ = ["ScopedGraph", "memory_state_root"]
+__all__ = ["GraphEmbeddingDeniedError", "ScopedGraph", "memory_state_root"]
+
+
+class GraphEmbeddingDeniedError(MemoryPolicyError):
+    """The scoped graph's embedding destination was denied, not its storage scope."""
 
 
 def _resolve_storage(ctx: MemoryCallContext, config: Config) -> ResolvedAgentStorage:
     if ctx.agent_name is None:
         raise MemoryPolicyError
     try:
-        return resolve_agent_storage(ctx.agent_name, config, ctx.runtime_paths, ctx.identity)
+        storage = resolve_agent_storage(ctx.agent_name, config, ctx.runtime_paths, ctx.identity)
+        execution = storage.execution
+        owner = (execution.agent_name, execution.worker_key if execution.is_private else None)
+        key = hashlib.sha256(json.dumps(owner, separators=(",", ":")).encode()).hexdigest()
+        scope = Path("graph_memory") / key
+        root = confined_directory_path(storage.state_root, scope, field_name="Graph memory state root")
+        return replace(storage, scope_path=scope, state_root=root)
     except ValueError:
         raise MemoryPolicyError from None
     except OSError:
         raise MemoryBackendUnavailableError from None
 
 
-def _check_scope(ctx: MemoryCallContext, root: Path) -> None:
+def _check_scope(ctx: MemoryCallContext, storage: ResolvedAgentStorage) -> None:
     live = live_runtime_config()
-    if live is not None and live is not ctx.config and _resolve_storage(ctx, live).state_root != root:
-        raise MemoryPolicyError
+    if live is not None and live is not ctx.config:
+        current = _resolve_storage(ctx, live)
+        if (current.scope_path, current.state_root) != (storage.scope_path, storage.state_root):
+            raise MemoryPolicyError
 
 
 def memory_state_root(ctx: MemoryCallContext) -> Path:
-    """Resolve primary state for the individual caller, failing closed on missing private authority or a team."""
+    """Resolve the exact caller's graph-memory records directory within primary state."""
     return _memory_storage(ctx).state_root
 
 
 def _memory_storage(ctx: MemoryCallContext) -> ResolvedAgentStorage:
     storage = _resolve_storage(ctx, ctx.config)
-    _check_scope(ctx, storage.state_root)
+    _check_scope(ctx, storage)
     return storage
 
 
@@ -124,13 +139,16 @@ class ScopedGraph:
             lambda: config,
             ctx.runtime_paths,
             asyncio.get_running_loop(),
-            scope_check=partial(_check_scope, ctx, storage.state_root),
+            scope_check=partial(_check_scope, ctx, storage),
         )
         token = SCOPED_GRAPH_CALL.set(call)
         try:
             with agent_ai_policy_scope(config, scope.agent_name):
                 yield scope
-        except AIPolicyError:
+        except AIPolicyError as exc:
+            if exc.purpose == "embedding":
+                call.check_scope()
+                raise GraphEmbeddingDeniedError from None
             raise MemoryPolicyError from None
         except (MemoryPolicyError, MemoryBackendUnavailableError):
             raise

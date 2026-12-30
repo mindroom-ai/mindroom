@@ -11119,7 +11119,6 @@ expose = ["embed_texts"]
 [[interfaces]]
 from = ["mindroom.plugin_api"]
 expose = [
-    "VOICE_PREFIX",
     "MemoryAddResult",
     "MemoryBackendUnavailableError",
     "MemoryCallContext",
@@ -11209,11 +11208,12 @@ depends_on = [
     "mindroom.providers.registry",
     "mindroom.runtime_resolution",
     "mindroom.tool_system.runtime_context",
+    "mindroom.workspaces",
 ]
 
 [[interfaces]]
 from = ["mindroom.plugin_graph"]
-expose = ["ScopedGraph", "memory_state_root"]
+expose = ["GraphEmbeddingDeniedError", "ScopedGraph", "memory_state_root"]
 
 [[modules]]
 path = "mindroom.plugin_check"

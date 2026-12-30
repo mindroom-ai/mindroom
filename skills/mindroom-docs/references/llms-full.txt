@@ -4371,10 +4371,14 @@ It does not backfill history, guarantee learning, or undo earlier learning after
 
 Learned facts are read-only through the `memory` tool; search and recall return current matches, not superseded facts.
 When both notes and learned facts match, search and recall make room for both, giving the note priority when there is only one slot.
+If embedding policy denies automatic recall, the reply can continue with a notice that memory was not checked, without any notes or facts from that search.
+Explicit graph search and learning still refuse the operation when policy denies them.
 Use `memory` add, list, get, update, or delete for exact editable notes; identical text can exist independently as a note and a fact.
 Saving or editing a note does not submit it for extraction, and deleting it does not delete an independent fact.
 
 A shared agent shares its facts and notes across requesters and conversations; private instances keep their own, and the plugin does not save team turns or share team memory.
+Each exact agent name owns separate records even when two names normalize to the same primary state path, and a private owner is further scoped by its worker key.
+Explicit notes live in a `graph_memory/<opaque owner key>` subdirectory of the owner's primary state directory.
 The learned graphs live separately from historical knowledge graphs under `graph_memory/relate/` in the storage directory.
 Changing settings that affect the stored vectors, such as the embedding model, or changing `knowledge_graph.generation` selects a different learned graph without backfilling; returning to an earlier combination reopens its graph.
 Vector-compatible changes such as credential rotation keep using the same graph.
@@ -24285,7 +24289,8 @@ Use non-secret strings and see [Reply memory exposures](https://docs.mindroom.ch
 ### Scoped graph operations
 
 Use `ScopedGraph` and `memory_state_root` from `mindroom.plugin_graph` in a memory provider that needs a scoped graph and its own explicit records.
-`memory_state_root(ctx)` returns the primary state directory of the resolved individual caller and denies access if a private requester cannot be resolved or the call is for a team.
+`memory_state_root(ctx)` returns the resolved caller's `graph_memory/<opaque owner key>` subdirectory within primary state and denies access if a private requester cannot be resolved or the call is for a team.
+The owner key distinguishes exact agent names even if their primary paths normalize to the same directory, and includes the resolved worker key only for a private agent.
 Use a unique filename for your own records within that directory.
 
 Create `ScopedGraph(runtime_paths)` in the memory factory and await `graph.aclose()` when the provider closes, after all graph operations finish.
@@ -24295,8 +24300,9 @@ Graph ingestion treats the text as unattributed and does not infer an author fro
 It extracts relationships between identifiable entities rather than storing the supplied text for exact recall.
 `await graph.search(ctx, query, limit=...)` returns current `(opaque_reference, text)` matches, using the configured embedder.
 The operations check live AI policy and scope, refuse with `MemoryPolicyError`, and report outages with `MemoryBackendUnavailableError`.
+An embedding-policy denial specifically raises `GraphEmbeddingDeniedError`, a `MemoryPolicyError` subclass from `mindroom.plugin_graph`, so automatic recall can report that it did not check stored memories without returning or exposing any memory results.
 Scoped graph embedders are not probed at startup, and their failures are local to the operation rather than reported through runtime embedder health.
-Propagate a policy refusal without returning partial results or recording exposures.
+Propagate scope refusals and refusals from explicit operations without returning partial results or recording exposures.
 Learning is not an exact write receipt: extraction may yield no facts, and later evidence may supersede facts.
 The shipped [`graph_memory` provider](https://docs.mindroom.chat/memory/#backend-plugingraph_memory) uses this API; other providers using it access the same learned graph for a given physical scope and embedding generation.
 

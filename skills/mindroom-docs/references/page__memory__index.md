@@ -92,10 +92,14 @@ It does not backfill history, guarantee learning, or undo earlier learning after
 
 Learned facts are read-only through the `memory` tool; search and recall return current matches, not superseded facts.
 When both notes and learned facts match, search and recall make room for both, giving the note priority when there is only one slot.
+If embedding policy denies automatic recall, the reply can continue with a notice that memory was not checked, without any notes or facts from that search.
+Explicit graph search and learning still refuse the operation when policy denies them.
 Use `memory` add, list, get, update, or delete for exact editable notes; identical text can exist independently as a note and a fact.
 Saving or editing a note does not submit it for extraction, and deleting it does not delete an independent fact.
 
 A shared agent shares its facts and notes across requesters and conversations; private instances keep their own, and the plugin does not save team turns or share team memory.
+Each exact agent name owns separate records even when two names normalize to the same primary state path, and a private owner is further scoped by its worker key.
+Explicit notes live in a `graph_memory/<opaque owner key>` subdirectory of the owner's primary state directory.
 The learned graphs live separately from historical knowledge graphs under `graph_memory/relate/` in the storage directory.
 Changing settings that affect the stored vectors, such as the embedding model, or changing `knowledge_graph.generation` selects a different learned graph without backfilling; returning to an earlier combination reopens its graph.
 Vector-compatible changes such as credential rotation keep using the same graph.

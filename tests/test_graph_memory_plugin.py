@@ -39,7 +39,7 @@ from mindroom.history.storage import new_scope_session
 from mindroom.history.types import HistoryScope
 from mindroom.knowledge_graph import clients as graph_clients
 from mindroom.knowledge_graph import store as graph_store
-from mindroom.knowledge_graph.scope import graph_scope
+from mindroom.knowledge_graph.scope import graph_scope_for_storage
 from mindroom.llm.usage import HelperUsage, RunMetrics
 from mindroom.memory import functions as memory
 from mindroom.memory.contracts import (
@@ -116,7 +116,8 @@ def _read_context(config: Config, paths: RuntimePaths) -> MemoryCallContext:
 
 
 def _empty_graph(config: Config, paths: RuntimePaths) -> None:
-    scope = graph_scope("alpha", config, paths, None)
+    ctx = _read_context(config, paths)
+    scope = graph_scope_for_storage(config, plugin_graph._memory_storage(ctx), ctx.identity)
     (paths.storage_root / "graph_memory" / "relate" / scope.graph_name).mkdir(parents=True)
 
 
@@ -238,6 +239,31 @@ async def test_exact_notes_survive_restart_and_generation_change(tmp_path: Path)
 
 
 @pytest.mark.asyncio
+async def test_shared_notes_use_exact_agent_name_and_not_requester(tmp_path: Path) -> None:
+    """Names with the same host state path own separate notebooks, while one shared agent serves both requesters."""
+    config, paths = _config(), test_runtime_paths(tmp_path)
+    config.agents["alpha_"] = config.agents["alpha"].model_copy()
+    args, other = ("alpha", config, paths), ("alpha_", config, paths)
+    bob = build_requester_execution_identity(agent_name="alpha", runtime_paths=paths, requester_id=_BOB)
+    async with _turn(config, paths):
+        await memory.add_agent_memory("Project Atlas note", *args)
+        [note] = await memory.list_all_agent_memories(*args, execution_identity=bob)
+        assert await memory.get_agent_memory(note["id"], *other) is None
+        result = await memory.add_agent_memory("Project Atlas note", *other)
+        assert result is not None
+        assert result.status == "created"
+        await memory.update_agent_memory(note["id"], "Project Atlas edited", *args, execution_identity=bob)
+        [changed] = await memory.list_all_agent_memories(*args)
+        assert changed == {"id": note["id"], "memory": "Project Atlas edited"}
+        with pytest.raises(MemoryNotFoundError):
+            await memory.delete_agent_memory(note["id"], *other)
+        await memory.delete_agent_memory(note["id"], *args, execution_identity=bob)
+        assert await memory.list_all_agent_memories(*args) == []
+        [unaffected] = await memory.list_all_agent_memories(*other)
+        assert unaffected["memory"] == note["memory"]
+
+
+@pytest.mark.asyncio
 async def test_private_notes_require_requester_and_never_fall_back(tmp_path: Path) -> None:
     """One requester's IDs cannot read or mutate the other requester's notes."""
     config, paths = _config(), test_runtime_paths(tmp_path)
@@ -278,6 +304,29 @@ def test_memory_state_root_reports_filesystem_outages(tmp_path: Path) -> None:
         patch.object(plugin_graph, "resolve_agent_storage", side_effect=PermissionError),
         pytest.raises(MemoryBackendUnavailableError),
     ):
+        memory_state_root(ctx)
+
+
+def test_memory_owner_directory_cannot_link_to_a_sibling(tmp_path: Path) -> None:
+    """A notebook cannot resolve through a link even when the target stays inside primary state."""
+    ctx = _read_context(_config(), test_runtime_paths(tmp_path))
+    root = memory_state_root(ctx)
+    sibling = root.with_name("another-owner")
+    sibling.mkdir(parents=True)
+    root.symlink_to(sibling, target_is_directory=True)
+    with pytest.raises(MemoryPolicyError):
+        memory_state_root(ctx)
+
+
+def test_memory_owner_rechecks_live_private_scope(tmp_path: Path) -> None:
+    """An existing identity cannot continue using shared storage after the agent becomes private."""
+    config, paths = _config(), test_runtime_paths(tmp_path)
+    identity = build_requester_execution_identity(agent_name="alpha", runtime_paths=paths, requester_id=_ALICE)
+    ctx = replace(_read_context(config, paths), identity=identity)
+    live = config.model_copy(deep=True)
+    live.agents["alpha"].private = live.agents["private"].private
+    assert memory_state_root(ctx) != memory_state_root(replace(ctx, config=live))
+    with live_config_context(lambda: live), pytest.raises(MemoryPolicyError):
         memory_state_root(ctx)
 
 
@@ -334,25 +383,36 @@ async def test_search_balances_notes_and_facts_before_exposing(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("atlas_prompt")
 @pytest.mark.parametrize("deny", ["notes", "graph"])
 @pytest.mark.parametrize("recall", [False, True])
 async def test_search_denial_is_not_partial_success(tmp_path: Path, deny: str, recall: bool) -> None:
-    """Neither search path may return notes or record exposures after a policy denial."""
+    """Only automatic embedding-policy denial returns a notice, without exposing either source."""
     config, paths = _config(), test_runtime_paths(tmp_path)
     args = ("alpha", config, paths)
     live = config.model_copy(deep=True)
     exposures: list[MemoryExposure] = []
     async with _turn(config, paths) as turn:
         await _matching_notes(config, paths)
-        _empty_graph(config, paths)
         if deny == "notes":
             del live.agents["alpha"]
         else:
+            await memory.store_conversation_memory(_ATLAS_FACT, "alpha", "session", config, paths)
+            assert (await memory.search_agent_memories("Project Atlas", *args)).results[-1] == {"memory": _ATLAS_FACT}
             live.ai_policy = AIPolicyConfig(default="any", purposes={"embedding": []})
         with tool_runtime_context(replace(turn, config_provider=lambda: live, _memory_exposures=exposures)):
             search = memory.build_memory_prompt_parts if recall else memory.search_agent_memories
-            with pytest.raises(MemoryPolicyError):
-                await search("Project Atlas", *args)
+            if deny == "graph" and recall:
+                parts = await memory.build_memory_prompt_parts("Project Atlas", *args)
+                assert parts.transient_turn_context == (
+                    "Graph memory recall was denied by embedding policy; do not assume stored memories were checked."
+                )
+                outcome = await memory.search_agent_memories("Project Atlas", *args, recall=True)
+                assert outcome.results == []
+                assert outcome.degraded_reason == parts.transient_turn_context
+            else:
+                with pytest.raises(MemoryPolicyError):
+                    await search("Project Atlas", *args)
             if not recall:
                 assert await MemoryTools(*args).memory("search", query="Project Atlas", limit=1) == (
                     "Failed to search memories: Memory access denied."
@@ -458,7 +518,8 @@ async def test_completed_handoff_keeps_raw_prompt_without_attribution(tmp_path: 
         _, scope, episode, usage = add.await_args.args
         assert episode.body == prompt
         assert all(entity.kind != "person" for entity in episode.known_entities)
-        assert scope == graph_scope("private", config, paths, turn.execution_identity)
+        assert scope.agent_name == "private"
+        assert scope.execution_identity == turn.execution_identity
         assert (usage.requester_id, usage.execution_identity, usage.session_id) == (
             _ALICE,
             turn.execution_identity,
@@ -622,6 +683,7 @@ async def test_recall_uses_learned_facts_from_the_completed_prompt(
 ) -> None:
     """Recall a current native edge without an explicit note that could mask a graph miss."""
     config, paths = _config(), test_runtime_paths(tmp_path)
+    config.agents[f"{agent}_"] = config.agents[agent].model_copy()
     args = (agent, config, paths)
     prompt = f"{_ATLAS_FACT}\npassword: unlogged-synthetic-value"
     history = [
@@ -652,12 +714,11 @@ async def test_recall_uses_learned_facts_from_the_completed_prompt(
         with patch.object(ScopedGraph, "search", side_effect=AssertionError("editable search called the graph")):
             assert not (await memory.search_agent_memories("Project Atlas", *args, editable=True)).results
         assert "[id=?] " + _ATLAS_FACT in await MemoryTools(*args).memory("search", query="Project Atlas", limit=1)
-        assert (await memory.search_agent_memories("Project Atlas", "beta", config, paths)).results == []
-        if agent == "private":
-            bob = build_requester_execution_identity(agent_name=agent, runtime_paths=paths, requester_id=_BOB)
-            outcome = await memory.search_agent_memories("Project Atlas", *args, execution_identity=bob)
-            assert outcome.results == []
-            assert outcome.degraded_reason is None
+        assert (await memory.search_agent_memories("Project Atlas", f"{agent}_", config, paths)).results == []
+        bob = build_requester_execution_identity(agent_name=agent, runtime_paths=paths, requester_id=_BOB)
+        outcome = await memory.search_agent_memories("Project Atlas", *args, execution_identity=bob)
+        assert outcome.results == ([] if agent == "private" else [{"memory": _ATLAS_FACT}])
+        assert outcome.degraded_reason is None
     await _assert_generation_reuse(config, paths, agent, _ATLAS_FACT)
     assert not (paths.storage_root / "knowledge_graph").exists()
 

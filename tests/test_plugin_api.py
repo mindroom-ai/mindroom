@@ -951,7 +951,7 @@ _MANIFEST = {
 
 # What docs/plugins.md has plugins and their tests import from other modules, which `mindroom.plugin_api` cannot re-export without
 # loading FastAPI or heavier runtime dependencies, with each one's parameters written as `_SIGNATURES` writes them.
-_GRAPH_EXPORTS = ["ScopedGraph", "memory_state_root"]
+_GRAPH_EXPORTS = ["GraphEmbeddingDeniedError", "ScopedGraph", "memory_state_root"]
 _HTTP_EXPORTS = [
     "AgentWorkspace",
     "ClientUser",
@@ -983,6 +983,7 @@ _HTTP_EXPORTS = [
 ]
 _TESTING_EXPORTS = ["LoadedPlugin", "Room", "SentMessage", "TurnRefused", "load_plugin"]
 _ELSEWHERE_SIGNATURES = {
+    "mindroom.plugin_graph.GraphEmbeddingDeniedError": "()",
     "mindroom.plugin_graph.ScopedGraph": "(runtime_paths)",
     "mindroom.plugin_graph.memory_state_root": "(ctx)",
     "mindroom.custom_tools.google_service.GoogleCloudToolkit": (
@@ -1026,7 +1027,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 77), "5b8e669cea87dfd9eeddeb20ab895555d36e8c7c51038effe10cc7bd9f7994e2")
+_PINNED_VERSION = ((1, 77), "db8ecb99ecc13f7888d704d287529bf7c5dfed4cf484298e639d110fadcd553b")
 
 
 def _is_enum(obj: object) -> bool:

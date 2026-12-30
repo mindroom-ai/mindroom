@@ -228,7 +228,8 @@ Use non-secret strings and see [Reply memory exposures](https://docs.mindroom.ch
 ### Scoped graph operations
 
 Use `ScopedGraph` and `memory_state_root` from `mindroom.plugin_graph` in a memory provider that needs a scoped graph and its own explicit records.
-`memory_state_root(ctx)` returns the primary state directory of the resolved individual caller and denies access if a private requester cannot be resolved or the call is for a team.
+`memory_state_root(ctx)` returns the resolved caller's `graph_memory/<opaque owner key>` subdirectory within primary state and denies access if a private requester cannot be resolved or the call is for a team.
+The owner key distinguishes exact agent names even if their primary paths normalize to the same directory, and includes the resolved worker key only for a private agent.
 Use a unique filename for your own records within that directory.
 
 Create `ScopedGraph(runtime_paths)` in the memory factory and await `graph.aclose()` when the provider closes, after all graph operations finish.
@@ -238,7 +239,8 @@ Graph ingestion treats the text as unattributed and does not infer an author fro
 It extracts relationships between identifiable entities rather than storing the supplied text for exact recall.
 `await graph.search(ctx, query, limit=...)` returns current `(opaque_reference, text)` matches, using the configured embedder.
 The operations check live AI policy and scope, refuse with `MemoryPolicyError`, and report outages with `MemoryBackendUnavailableError`.
+An embedding-policy denial specifically raises `GraphEmbeddingDeniedError`, a `MemoryPolicyError` subclass from `mindroom.plugin_graph`, so automatic recall can report that it did not check stored memories without returning or exposing any memory results.
 Scoped graph embedders are not probed at startup, and their failures are local to the operation rather than reported through runtime embedder health.
-Propagate a policy refusal without returning partial results or recording exposures.
+Propagate scope refusals and refusals from explicit operations without returning partial results or recording exposures.
 Learning is not an exact write receipt: extraction may yield no facts, and later evidence may supersede facts.
 The shipped [`graph_memory` provider](https://docs.mindroom.chat/memory/#backend-plugingraph_memory) uses this API; other providers using it access the same learned graph for a given physical scope and embedding generation.
