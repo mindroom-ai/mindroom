@@ -23,6 +23,7 @@ All commands below are run from `local/instances/deploy/`.
 ### 1. Create an Instance
 
 Choose one of these `create` commands for a new instance.
+For Synapse, follow the [fresh upstream Synapse setup](#fresh-upstream-synapse-setup) instead.
 
 ```bash
 cd local/instances/deploy
@@ -36,16 +37,60 @@ cd local/instances/deploy
 # Instance with lightweight Tuwunel Matrix server
 ./deploy.py create myapp --matrix tuwunel
 
-# Fresh instance with upstream Synapse (PostgreSQL + Redis)
-./deploy.py create myapp --matrix synapse &&
-  printf '%s\n' 'SYNAPSE_IMAGE=matrixdotorg/synapse:v1.167.1' >> envs/myapp.env
-
 # Instance with custom domain and authentication
 ./deploy.py create myapp --domain myapp.example.com --auth authelia
 
 # Full setup: Matrix + Authentication
 ./deploy.py create myapp --domain myapp.example.com --matrix tuwunel --auth authelia
 ```
+
+#### Fresh upstream Synapse setup
+
+Before running `create`, choose an unused instance name and confirm that its env files, data directory, Docker project containers, and [named volumes](#data-storage) do not already exist.
+A missing or empty registry does not make retained data safe to reuse.
+Do not switch an existing instance to upstream without checking compatibility, backing up its data and volumes, and planning the migration.
+
+Run the Bash recipe from `local/instances/deploy/` to create, configure, and start Synapse with PostgreSQL and Redis.
+The recipe uses `instance_data` in this directory; if you use a custom data base, set `data_base` to that absolute path before running it.
+The upstream tag is an example; use an appropriate versioned upstream image when adding `SYNAPSE_IMAGE` to the generated `envs/<instance>.env` before first start.
+
+```bash
+(
+  instance=myapp
+  data_base="$PWD/instance_data"
+  unset SYNAPSE_IMAGE INSTANCE_NAME DATA_DIR INSTANCE_ENV_FILE || exit 1
+
+  for path in "envs/$instance.env" "envs/$instance.matrix-hosts.yml" "$data_base/$instance"; do
+    if [[ -e "$path" || -L "$path" ]]; then
+      printf 'Already exists: %s\n' "$path" >&2
+      exit 1
+    fi
+  done
+
+  containers=$(docker ps -aq --filter "label=com.docker.compose.project=$instance") || exit 1
+  if [[ -n "$containers" ]]; then
+    printf 'Docker project already exists: %s\n' "$instance" >&2
+    exit 1
+  fi
+  volumes=$(docker volume ls --format '{{.Name}}') || exit 1
+  for volume in "$instance-postgres-data" "$instance-redis-data" "${instance}_sandbox-workspace"; do
+    if [[ $'\n'$volumes$'\n' == *$'\n'"$volume"$'\n'* ]]; then
+      printf 'Volume already exists: %s\n' "$volume" >&2
+      exit 1
+    fi
+  done
+
+  MINDROOM_DATA_BASE="$data_base" ./deploy.py create "$instance" --matrix synapse &&
+    printf '%s\n' 'SYNAPSE_IMAGE=matrixdotorg/synapse:v1.167.1' >> "envs/$instance.env" &&
+    nano "envs/$instance.env" &&  # Add API keys
+    ./deploy.py start "$instance"
+)
+```
+
+The subshell clears shell overrides without changing your interactive shell.
+An exported `SYNAPSE_IMAGE` takes precedence over `--env-file`, and even an empty export masks the value in the file.
+Run `unset SYNAPSE_IMAGE` before starting or restarting this instance outside the recipe so Compose uses the env file.
+If the effective value is unset or empty, the multi-instance overlay still falls back to the older fork image `ghcr.io/mindroom-ai/mindroom-synapse:develop`.
 
 ### 2. Configure Your Instance
 
@@ -61,20 +106,6 @@ ANTHROPIC_API_KEY=sk-ant-...
 GOOGLE_API_KEY=...
 # etc.
 ```
-
-#### Upstream Synapse image
-
-For a fresh `--matrix synapse` instance that does not reuse existing [Synapse data or named volumes](#data-storage), set `SYNAPSE_IMAGE` in the generated `envs/<instance>.env` after `create` and before the first `start`.
-Use a versioned upstream image, for example:
-
-```env
-SYNAPSE_IMAGE=matrixdotorg/synapse:v1.167.1
-```
-
-Run `unset SYNAPSE_IMAGE` in the shell that launches the instance so Compose uses the env file.
-An exported value takes precedence over `--env-file`, and even an empty export masks the value in the file.
-If the effective value is unset or empty, the multi-instance overlay still falls back to the older fork image `ghcr.io/mindroom-ai/mindroom-synapse:develop`.
-Do not use these fresh-setup steps to switch an existing instance to upstream without checking compatibility, backing up its data and volumes, and planning the migration.
 
 #### Authelia accounts (required with `--auth authelia`)
 
@@ -186,13 +217,10 @@ Output:
 ```
 
 ### Running Multiple Instances Simultaneously
-```bash
-# Create and start a fresh production instance with upstream Synapse
-./deploy.py create prod --domain prod.mindroom.com --matrix synapse &&
-  printf '%s\n' 'SYNAPSE_IMAGE=matrixdotorg/synapse:v1.167.1' >> envs/prod.env &&
-  nano envs/prod.env &&  # Add API keys
-  ./deploy.py start prod
 
+For the production instance, follow the [fresh upstream Synapse setup](#fresh-upstream-synapse-setup) with `instance=prod` and add `--domain prod.mindroom.com` to `create`.
+
+```bash
 # Create and start development instance with Tuwunel
 ./deploy.py create dev --domain dev.mindroom.com --matrix tuwunel
 nano envs/dev.env  # Add API keys
@@ -218,7 +246,7 @@ nano envs/test.env  # Add API keys
 ### Synapse (Full-featured)
 - **When to use**: Production, large deployments, when you need all Matrix features
 - **Resources**: ~500MB+ RAM, PostgreSQL, Redis
-- **Command**: `--matrix synapse`
+- **Setup**: [Fresh upstream Synapse](#fresh-upstream-synapse-setup)
 - **Features**: Complete Matrix spec implementation, battle-tested
 
 ### No Matrix
@@ -355,21 +383,25 @@ docker logs {instance_name}-tuwunel
 The system uses parameterized Docker Compose files:
 - `docker-compose.yml` - Base MindRoom services (runtime + bundled dashboard/API)
 - `docker-compose.tuwunel.yml` - Adds the MindRoom Tuwunel fork (`ghcr.io/mindroom-ai/mindroom-tuwunel:latest`)
-- `docker-compose.synapse.yml` - Adds Synapse with PostgreSQL and Redis (see [Upstream Synapse image](#upstream-synapse-image))
+- `docker-compose.synapse.yml` - Adds Synapse with PostgreSQL and Redis (see [fresh upstream Synapse setup](#fresh-upstream-synapse-setup))
 
 Container names use `${INSTANCE_NAME}` prefix to avoid conflicts.
 
-### Direct Docker Compose Usage
-You can also use Docker Compose directly with the generated instance env file passed to `--env-file`.
-For Synapse, follow [Upstream Synapse image](#upstream-synapse-image), then replace `docker-compose.tuwunel.yml` below with `docker-compose.synapse.yml`.
+### Check the Synapse Compose Image
+
+After setting the image in the generated instance env file, you can render the image list without starting any services.
+For first startup, use `deploy.py start` as in the [fresh upstream Synapse setup](#fresh-upstream-synapse-setup); it prepares the runtime config and data directories and creates the external Docker network `mynetwork` if needed.
 
 ```bash
-# From project root
-docker compose --env-file local/instances/deploy/envs/myapp.env \
-  -f local/instances/deploy/docker-compose.yml \
-  -f local/instances/deploy/docker-compose.tuwunel.yml \
-  -f local/instances/deploy/docker-compose.wellknown.yml \
-  -p myapp up -d
+# From the repository root; replace myapp with your instance name
+(
+  unset SYNAPSE_IMAGE INSTANCE_NAME DATA_DIR INSTANCE_ENV_FILE || exit 1
+  docker compose --env-file local/instances/deploy/envs/myapp.env \
+    -f local/instances/deploy/docker-compose.yml \
+    -f local/instances/deploy/docker-compose.synapse.yml \
+    -f local/instances/deploy/docker-compose.wellknown.yml \
+    -p myapp config --images
+)
 ```
 
 ## Environment Variables
@@ -445,20 +477,11 @@ echo "ANTHROPIC_API_KEY=sk-ant-..." >> envs/dev.env
 ```
 
 ### Production Setup
-```bash
-# Create a fresh production instance with upstream Synapse
-./deploy.py create prod \
-  --domain mindroom.example.com \
-  --matrix synapse &&
-  printf '%s\n' 'SYNAPSE_IMAGE=matrixdotorg/synapse:v1.167.1' >> envs/prod.env &&
-  nano envs/prod.env &&  # Add production API keys
-  ./deploy.py start prod
 
-# Attach Traefik to mynetwork before relying on the HTTPS/domain routes above.
-# Match its entrypoint and certresolver names to the instance's TRAEFIK_* settings.
-# The provided compose files use Traefik labels, not nginx configuration.
-./deploy.py list
-```
+Follow the [fresh upstream Synapse setup](#fresh-upstream-synapse-setup) with `instance=prod`, add `--domain mindroom.example.com` to `create`, and enter your production API keys when editing the env file.
+Attach Traefik to `mynetwork` before relying on the HTTPS/domain routes, and match its entrypoint and certresolver names to the instance's `TRAEFIK_*` settings.
+The provided Compose files use Traefik labels, not nginx configuration.
+Run `./deploy.py list` to see the instance's ports.
 
 The homeserver refuses anonymous self-registration; create your own account as described in [Matrix Registration](#matrix-registration).
 
