@@ -1277,6 +1277,7 @@ def _load_attachment_payload(  # noqa: PLR0911
     *,
     incoming_media: Path | None = None,
     allow_unsaved_relocation: bool = False,
+    retained_only: bool = False,
 ) -> tuple[str, dict[str, Any]] | None:
     """Validate and recover metadata for both lookup and retention."""
     normalized_attachment_id = normalize_attachment_id(attachment_id)
@@ -1301,6 +1302,8 @@ def _load_attachment_payload(  # noqa: PLR0911
     if incoming_media is None:
         incoming_media = _incoming_media_dir(storage_path.resolve())
     if not _is_retained_attachment_path(local_path, incoming_media=incoming_media):
+        if retained_only:
+            return None
         raw_payload = _recover_attachment_record(
             storage_path,
             normalized_attachment_id,
@@ -1313,9 +1316,9 @@ def _load_attachment_payload(  # noqa: PLR0911
     return normalized_attachment_id, raw_payload
 
 
-def load_attachment(storage_path: Path, attachment_id: str) -> AttachmentRecord | None:
-    """Load attachment metadata by ID."""
-    loaded = _load_attachment_payload(storage_path, attachment_id)
+def load_attachment(storage_path: Path, attachment_id: str, *, retained_only: bool = False) -> AttachmentRecord | None:
+    """Load attachment metadata by ID, skipping relocation and legacy adoption in retained-only mode."""
+    loaded = _load_attachment_payload(storage_path, attachment_id, retained_only=retained_only)
     if loaded is None:
         return None
     normalized_attachment_id, raw_payload = loaded

@@ -12,7 +12,8 @@ from uuid import uuid4
 from mindroom.agent_cli.json_io import canonical_json
 from mindroom.agent_cli.shell_contract import is_shell_command
 from mindroom.attachments.storage import register_local_attachment
-from mindroom.llm.media import File
+from mindroom.llm.media import File, Video
+from mindroom.tool_system.media_attachments import reusable_inline_video_attachment
 from mindroom.tool_system.output_files import (
     ToolOutputFileRequest,
     finalize_tool_output_file,
@@ -137,6 +138,13 @@ def register_cli_media(
         reference = media_reference(kind, item)
         if item.url:
             references.append(reference)
+            continue
+        if (
+            isinstance(item, Video)
+            and context is not None
+            and (attachment_id := reusable_inline_video_attachment(context, item)) is not None
+        ):
+            references.append({**reference, "attachment_id": attachment_id})
             continue
         filepath = item.filepath
         content = item.content

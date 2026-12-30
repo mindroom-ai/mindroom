@@ -366,6 +366,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.agent_cli.projection"
 depends_on = [
+    "mindroom.tool_system.media_attachments",
     "mindroom.agent_cli.json_io",
     "mindroom.agent_cli.shell_contract",
     "mindroom.tool_system.output_files",
@@ -11960,6 +11961,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.tool_system.media_attachments"
 depends_on = [
+    "mindroom.path_confinement",
     "mindroom.tool_system.runtime_context",
     "mindroom.attachments.storage",
     "mindroom.tool_system.context_scope",
@@ -17188,6 +17190,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.agent_cli.cli_approval_recovery"
 depends_on = [
+    "mindroom.tool_system.media_attachments",
     "mindroom.owner_run_options",
     "mindroom.turn_origin",
     "mindroom.turn_restrictions",

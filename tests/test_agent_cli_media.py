@@ -23,9 +23,11 @@ from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import AgentSpec
 from mindroom.ai import _process_stream_events, _StreamingAttemptState
 from mindroom.attachments.media import resolve_scoped_attachments
+from mindroom.attachments.storage import register_bytes_attachment
+from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.history.types import HistoryScope
 from mindroom.llm.events import ToolCompleted, ToolStarted
-from mindroom.llm.media import Audio, File, Image
+from mindroom.llm.media import Audio, File, Image, Video
 from mindroom.llm.messages import Message
 from mindroom.response_turn import collect_streamed_response_content
 from mindroom.session_storage.agent_storage import create_state_storage
@@ -42,12 +44,12 @@ from tests.support.turn_inputs import live_turn_tools_for_test
 from tests.test_agent_tool_calls import _catalog, _toolkit
 
 
-async def _run(tmp_path, result, *, policy=None):  # noqa: C901
+async def _run(tmp_path, result, *, policy=None, context_updates=None):  # noqa: C901
 
     hooks = []
 
     async def produce() -> ToolValue:
-        return result
+        return await result() if callable(result) else result
 
     async def hook(call, call_next):
         hooks.append((call.function.name, "before"))
@@ -78,7 +80,7 @@ async def _run(tmp_path, result, *, policy=None):  # noqa: C901
         [_toolkit("shell", run_shell_command), _toolkit("media", produce)],
         middleware=(hook,),
     )
-    catalog.authority = replace(catalog.runtime_context, storage_path=tmp_path / "storage")
+    catalog.authority = replace(catalog.runtime_context, storage_path=tmp_path / "storage", **(context_updates or {}))
     catalog.store = create_state_storage("helper", tmp_path, HistoryScope(kind="agent", scope_id="helper"))
     receipts = []
 
@@ -200,6 +202,76 @@ async def test_real_bash_carries_media_and_scoped_attachment_references(tmp_path
         ]
         assert [message.tool_call_id for message in messages if message.role == "tool"] == ["outer"]
         assert all(tool["function"]["name"] == "bash" for message in messages for tool in message.tool_calls or [])
+    finally:
+        await owner.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["path", "fork", "wrong-bytes", "ungranted", "unvetted", "missing"])
+async def test_bash_video_receipt_only_reuses_the_current_scoped_original(tmp_path, case) -> None:
+    """A real CLI call keeps an authorized video handle, but an ID or receipt alone proves nothing."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    storage = tmp_path / "storage"
+    original = b"synthetic video"
+    (workspace / "clip.mp4").write_bytes(original)
+    tools = AttachmentTools(tool_output_workspace_root=workspace)
+    parent = ("!parent:test", "$parent")
+    room, thread = ("!room:test", "$thread") if case == "ungranted" else parent
+    grants = []
+
+    async def produce() -> ToolValue:
+        if case == "path":
+            return await tools.view_file("clip.mp4")
+        if case == "fork":
+            viewed = await tools.attachment("get", attachment_id="att_original", view=True)
+            assert isinstance(viewed, ToolValue)
+            return viewed
+        return ToolValue(
+            content=json.dumps({"view_status": "ready", "attachment_id": "att_original"}),
+            videos=(Video(id="att_original", content=original, mime_type="video/mp4"),),
+        )
+
+    if case != "path":
+        record = register_bytes_attachment(
+            storage,
+            b"different bytes" if case == "wrong-bytes" else original,
+            kind="video",
+            attachment_id="att_original",
+            filename="original.mp4",
+            mime_type="video/mp4",
+            room_id=room,
+            thread_id=thread,
+            sender="@alice:test",
+        )
+        assert record is not None
+        if case == "missing":
+            record.local_path.unlink()
+
+    owner, messages, receipt = await _run(
+        tmp_path,
+        produce,
+        context_updates={
+            "attachment_ids": () if case in {"path", "ungranted"} else ("att_original",),
+            "runtime_attachment_ids": grants,
+            "fork_parent_scopes": frozenset() if case == "unvetted" else frozenset({parent}),
+        },
+    )
+    try:
+        assert receipt["status"] == "completed"
+        [video] = [video for message in messages for video in message.videos or ()]
+        assert (video.content, video.filepath) == (original, None)
+        [reference] = receipt["attachments"]
+        if case in {"path", "fork"}:
+            assert reference == {"kind": "video", "mime_type": "video/mp4", "attachment_id": video.id}
+            assert (video.id == "att_original") == (case == "fork")
+            assert grants == ([video.id] if case == "path" else [])
+            [retained] = resolve_scoped_attachments(storage, [video.id])
+            assert retained.local_path.read_bytes() == original
+            assert not (workspace / "mindroom_tool_outputs").exists()
+        else:
+            assert reference["attachment_id"] != video.id == "att_original"
+            assert (workspace / reference["path"]).read_bytes() == original
     finally:
         await owner.close()
 

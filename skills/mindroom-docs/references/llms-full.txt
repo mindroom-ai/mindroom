@@ -7261,6 +7261,7 @@ On direct OpenAI Responses with an API key, the model can request metadata, fram
 This works for Matrix videos, `view_file(path)`, and `attachment(action="get", attachment_id=..., view=True)` when tools are available and the model accepts OpenAI's client video tool.
 Codex Responses does not use this client tool.
 The local decoder requires Linux and `libseccomp.so.2`, which the MindRoom container images include.
+On NixOS, use the repository's `shell.nix` or `run-nix.sh` to make `libseccomp` available to the decoder.
 On a host without decoder isolation, reads return a diagnostic and the original stays available to save or reopen.
 If OpenAI rejects the client tool, MindRoom retries without video while preserving other media and ordinary tools.
 Chat Completions endpoints such as OpenRouter, llama.cpp, Z.ai, and Kimi can be tried with video, but official OpenAI, Azure OpenAI, and DeepSeek Chat omit it.

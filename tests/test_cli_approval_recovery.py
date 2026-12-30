@@ -37,9 +37,11 @@ from mindroom.approval import tool_owners as approval_tools
 from mindroom.approval.placement import approval_card_arguments
 from mindroom.approval.receipt_readers import add_approval_receipt_reader, approval_receipt_context
 from mindroom.approval.response import identify_approval_tools, plan_approval_calls
+from mindroom.attachments.storage import register_bytes_attachment
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.models import CompactionConfig, ModelConfig, ModelPricing, ModelPricingTier
+from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.delegation.cost import SubagentCost
 from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, CallKey, approval_arguments_digest
@@ -53,7 +55,7 @@ from mindroom.hooks.types import EnrichmentItem
 from mindroom.knowledge.read_protocol import SearchHit
 from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
 from mindroom.llm.events import ToolCallOrigin
-from mindroom.llm.media import Audio, Image
+from mindroom.llm.media import Audio, Image, Video
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message, is_continuation_notice, render_transient_context, system_text
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, ToolExecution
@@ -1521,6 +1523,7 @@ async def _checkpointed_batch(
     sibling_image: Image,
     *,
     goal: Literal["active", "completed"] | None = None,
+    sibling_video: Video | None = None,
 ) -> tuple[RunRecord, ConversationSession]:
     """Checkpoint the waiting Bash with a finished Bash sibling and optionally a native goal receipt."""
     owner = None
@@ -1579,7 +1582,14 @@ async def _checkpointed_batch(
     date = Message(role="user", content=_SAVED_SESSION_DATE_WITH_ENRICHMENT, is_turn_context=True)
     state = checkpoint_loop_state([prompt, date, assistant], catalog.run, record)
     await checkpoint.capture(state, planned)
-    checkpoint.complete("call_completed", ToolOutcome(content="completed sibling result", images=(sibling_image,)))
+    checkpoint.complete(
+        "call_completed",
+        ToolOutcome(
+            content="completed sibling result",
+            images=(sibling_image,),
+            videos=(sibling_video,) if sibling_video else (),
+        ),
+    )
     completed_receipt = None
     if completion is not None:
         [(_, result)] = [item async for item in dispatch_tool_calls([completion], run=catalog.run, middleware=())]
@@ -1645,6 +1655,102 @@ async def test_bash_approval_checkpoint_keeps_finished_direct_sibling_and_its_re
     assert isinstance(result, Message)
     assert saved.messages[-1].to_dict() == result.to_dict()
     assert saved.messages[-1].images == [image]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parent_granted", [False, True])
+async def test_cli_recovery_reuses_new_view_and_rechecks_completed_parent_video(
+    tmp_path: Path,
+    parent_granted: bool,
+) -> None:
+    """A finished Bash sibling can have persisted a video whose grant did not survive approval."""
+    parent = ("!parent:test", "$parent")
+    clip = Video(id="att_parent", content=b"parent video", mime_type="video/mp4")
+    storage = tmp_path / "attachments"
+    runtime = replace(
+        _helper_runtime(tmp_path, tools=["shell"]),
+        storage_path=storage,
+        attachment_ids=(clip.id,) if parent_granted else (),
+        fork_parent_scopes=frozenset({parent}),
+    )
+    assert (
+        register_bytes_attachment(
+            storage,
+            b"parent video",
+            kind="video",
+            attachment_id=clip.id,
+            filename="parent.mp4",
+            mime_type=clip.mime_type,
+            room_id=parent[0],
+            thread_id=parent[1],
+            sender=runtime.requester_id,
+        )
+        is not None
+    )
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "clip.mp4").write_bytes(b"local video")
+    tools = AttachmentTools(tool_output_workspace_root=workspace)
+    build = _with_toolkit(_minimal_build(runtime), _actions("view_file", tools.view_file, requires_confirmation=True))
+    store = create_agent_state_storage("helper", tmp_path)
+    persisted, session = await _checkpointed_batch(runtime, store, Image(content=b"sibling image"), sibling_video=clip)
+    requirement = RunRequirement(
+        ToolExecution(
+            tool_call_id="hidden",
+            tool_name="view_file",
+            tool_args={"path": "clip.mp4"},
+            requires_confirmation=True,
+        ),
+    )
+    payload = CliApprovalCall(
+        toolkit="actions",
+        function="view_file",
+        arguments={"path": "clip.mp4"},
+        call_id="hidden",
+        parent_bash_call_id="old-bash",
+        requirements=(requirement,),
+        delegation_depth=0,
+    )
+    continuation = approval_continuation(
+        run_id=persisted.run_id,
+        session_id=session.session_id,
+        entity_name="helper",
+        room_id=runtime.room_id,
+        thread_id=runtime.resolved_thread_id,
+        requester_id=runtime.requester_id,
+        response_event_id="$response",
+        state="claimed",
+        calls=(
+            ApprovalCall(
+                "hidden",
+                "view_file",
+                "helper",
+                100,
+                decision=ApprovalDecision.APPROVED,
+                toolkit_name="actions",
+                arguments_digest=approval_arguments_digest(payload.arguments),
+            ),
+        ),
+        cli_call=payload.to_dict(),
+    )
+    with tool_runtime_context(runtime):
+        follow_up = await cli_approval_recovery.continue_cli_approval(
+            build,
+            continuation,
+            payload,
+            persisted,
+            RunStorage(store, session, None),
+            paused_answer=PausedAnswer(text="", tool_trace=()),
+            runtime_context=runtime,
+            authorize=AsyncMock(),
+            progress=None,
+        )
+    assert isinstance(follow_up, cli_approval_recovery.ApprovalTurn)
+    assert follow_up.ctx.media is not None
+    *saved, viewed = follow_up.ctx.media.videos
+    assert saved == ([clip] if parent_granted else [])
+    assert (viewed.content, viewed.filepath) == (b"local video", None)
+    assert runtime.runtime_attachment_ids == [viewed.id]
 
 
 @pytest.mark.asyncio
