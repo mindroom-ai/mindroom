@@ -180,7 +180,7 @@ async def test_fresh_room_only_workflow_child_can_dispatch_from_cached_join(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("target_membership", ["joined late", "departed", "cached", "invited"])
+@pytest.mark.parametrize("target_membership", ["joined late", "departed", "cached", "invited", "disabled"])
 async def test_stopped_room_only_workflow_child_requires_its_targets_membership(  # noqa: PLR0915 - one workflow restart.
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -223,6 +223,9 @@ async def test_stopped_room_only_workflow_child_requires_its_targets_membership(
         recipient.is_room_retained = AsyncMock(return_value=True)
         target.observed_sliding_join.return_value = False
         coordinator.bot_provider = {"watcher": recipient, "roommate": target}.get
+        if target_membership == "disabled":
+            target.running = False
+            coordinator.entity_unavailable = lambda name: name == "roommate"
         assert stack.context.orchestrator is not None
         stack.context.orchestrator.agent_bots["roommate"] = target
         monkeypatch.setattr(stack.jobs, "_grant", coordinator._grant)
@@ -231,6 +234,18 @@ async def test_stopped_room_only_workflow_child_requires_its_targets_membership(
         await coordinator._continue_stopped_jobs(stack.jobs)
         assert [job.job_id for job in stack.jobs.awaiting_continuation()] == [before.job_id]
         assert not model.requests
+
+        if target_membership == "disabled":
+            # The first pass starts the recipient's retention probe; the next can decide the job.
+            try:
+                await asyncio.gather(*coordinator._room_retention_probes.values())
+                await coordinator._continue_stopped_jobs(stack.jobs)
+                job = stack.jobs.retained_job(before.job_id)
+                assert job is not None
+                assert (job.status, model.requests) == ("interrupted", [])
+            finally:
+                await stack.close()
+            return
 
         if target_membership in {"joined late", "invited"}:
             # Roster evidence can prompt observation, but cannot authorize a target that still looks invited or absent.

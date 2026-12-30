@@ -833,6 +833,16 @@ class ToolJobRuntimeCoordinator:
             return None
         grant, target_joined = self._grants(job, stopped=True)
         if target_joined is not True:
+            if target_joined is None and self.entity_unavailable(target := delegation_child(job).child_agent_name):
+
+                async def still_unavailable() -> bool:
+                    return (
+                        await still_ready()
+                        and self.entity_unavailable(target)
+                        and self._grants(job, stopped=True)[1] is None
+                    )
+
+                return f"the bot of {target!r} could not start", still_unavailable
             return None
 
         async def access_still(expected: JobGrant) -> bool:
