@@ -64,7 +64,7 @@ from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunStatus, TeamRunRecord
-from mindroom.logging_config import get_logger
+from mindroom.logging_config import exception_log_fields, get_logger
 from mindroom.model_usage import context_input_tokens_from_counts
 from mindroom.redaction import redact_sensitive_text
 from mindroom.requester_identity import is_human_requester_id, resolve_human_requester_alias
@@ -942,8 +942,8 @@ async def _non_stream_team_completion(
         async with closing_async_stream(events):
             async for event in events:
                 records.collect(event)
-    except Exception:
-        logger.exception("Team execution failed", team=team_name)
+    except Exception as exc:
+        logger.error("Team execution failed", team=team_name, **exception_log_fields(exc))  # noqa: TRY400
         return error_response(500, "Team execution failed", error_type="server_error")
     finally:
         cost.usd = detached_team_cost_usd(records.record, config)
@@ -987,8 +987,8 @@ async def _stream_team_completion(  # noqa: C901
         if isinstance(first_event, RunFinished) and first_event.record.status is RunStatus.error:
             # A run that failed before it streamed anything ends with its record; the next read raises why.
             first_event = await anext(stream, None)
-    except Exception:
-        logger.exception("Team execution failed", team=team_name)
+    except Exception as exc:
+        logger.error("Team execution failed", team=team_name, **exception_log_fields(exc))  # noqa: TRY400
         await stream.aclose()
         return error_response(500, "Team execution failed", error_type="server_error")
 
@@ -1019,8 +1019,12 @@ async def _stream_team_completion(  # noqa: C901
                             saw_leader_text_delta = True
                         yield sse_chunk(state, {"content": text})
                     event = await anext(stream, None)
-            except Exception:
-                logger.exception("Team stream failed during iteration", team=team_name)
+            except Exception as exc:
+                logger.error(  # noqa: TRY400
+                    "Team stream failed during iteration",
+                    team=team_name,
+                    **exception_log_fields(exc),
+                )
                 failed = True
             # Tool calls that started but never completed, such as those a pause left waiting.
             if pending := finalize_pending_tools(tool_state):

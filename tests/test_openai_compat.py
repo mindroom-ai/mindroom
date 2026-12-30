@@ -4629,16 +4629,17 @@ class TestTeamCompletion:
         team_app_client: TestClient,
     ) -> None:
         """A run that fails after streaming started keeps its text, closes its started call, and ends with a failure."""
+        marker = "synthetic-private-team-error-after-content"
 
         async def run(*_args: object, **_kwargs: object) -> AsyncIterator[object]:
             yield TextDelta("Team started. ")
             yield ToolStarted(
                 ToolExecution(tool_name="run_shell", tool_args={"cmd": "ls"}, tool_call_id="tc-pending").call,
             )
-            msg = "Internal Server Error"
-            raise RuntimeError(msg)
+            raise RuntimeError(marker)
 
         with (
+            capture_logs() as logs,
             patch("mindroom.teams.envelope._build_detached_team", return_value=_scripted_team()),
             patch("mindroom.teams.leader.run_team", new=run),
         ):
@@ -4659,6 +4660,15 @@ class TestTeamCompletion:
             "Team execution failed.",
         ]
         assert response.text.strip().split("\n\n")[-1] == "data: [DONE]"
+        assert marker not in response.text
+        [failure] = [log for log in logs if log["event"] == "Team stream failed during iteration"]
+        assert failure["log_level"] == "error"
+        assert failure["team"] == "super_team"
+        assert "exc_info" not in failure
+        assert marker not in repr(failure)
+        assert failure["error_type"] == "RuntimeError"
+        assert failure["error_shape"]["chars"] == len(marker)
+        assert failure["error_frames"]
 
     @pytest.mark.parametrize(
         "build_error",
@@ -4732,12 +4742,15 @@ class TestTeamCompletion:
     @pytest.mark.parametrize("stream", [False, True])
     def test_team_execution_failure_500(self, team_app_client: TestClient, stream: bool) -> None:
         """A provider failure before the first chunk returns 500."""
+        marker = "synthetic-private-team-error-before-content"
 
         async def boom() -> None:
-            msg = "Model error"
-            raise RuntimeError(msg)
+            raise RuntimeError(marker)
 
-        with patch("mindroom.teams.envelope._build_detached_team", return_value=_scripted_team([Await(boom)])):
+        with (
+            capture_logs() as logs,
+            patch("mindroom.teams.envelope._build_detached_team", return_value=_scripted_team([Await(boom)])),
+        ):
             response = team_app_client.post(
                 "/v1/chat/completions",
                 json={
@@ -4748,7 +4761,17 @@ class TestTeamCompletion:
             )
 
         assert response.status_code == 500
+        assert response.json()["error"]["message"] == "Team execution failed"
         assert response.json()["error"]["type"] == "server_error"
+        assert marker not in response.text
+        [failure] = [log for log in logs if log["event"] == "Team execution failed"]
+        assert failure["log_level"] == "error"
+        assert failure["team"] == "super_team"
+        assert "exc_info" not in failure
+        assert marker not in repr(failure)
+        assert failure["error_type"] == "RuntimeError"
+        assert failure["error_shape"]["chars"] == len(marker)
+        assert failure["error_frames"]
 
     @pytest.mark.parametrize(
         "answer_text",
