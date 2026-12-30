@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, fields, replace
 from functools import partial
@@ -30,6 +31,7 @@ from structlog.testing import capture_logs
 
 from mindroom import constants, interactive, run_metadata_keys
 from mindroom import matrix_content_keys as content_keys
+from mindroom import timing as timing_module
 from mindroom.ai_policy import AIPolicyError
 from mindroom.ai_runtime import queued_message_signal_context, queued_notice_after_tool_batch
 from mindroom.authorization import ReplyMembershipPendingError
@@ -149,6 +151,7 @@ from mindroom.scheduling.tasks import ScheduledWorkflow
 from mindroom.steward_duties import runs_room_hooks
 from mindroom.thread_models import resolve_thread_model_override
 from mindroom.thread_utils import analyze_message_mentions
+from mindroom.timing import get_dispatch_pipeline_timing
 from mindroom.tool_system.runtime_context import ToolRuntimeSupport
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_policy import PreparedDispatch, ResponseAction, TurnPolicy
@@ -161,6 +164,7 @@ from mindroom.turn_store import (
     TurnStore,
     TurnStoreDeps,
 )
+from mindroom.turns import ingress as ingress_module
 from mindroom.turns.dispatch import TurnDispatchDeps, TurnDispatcher
 from mindroom.turns.facts import command_for
 from mindroom.turns.ingress import TurnIngress, TurnIngressDeps
@@ -2326,6 +2330,58 @@ async def test_a_refused_gate_exit_merge_returns_its_sources_to_the_journal_at_o
     if outsider is not None:
         assert harness.turn_store.has_live_turn_claim(original_event_id), "the outside owner keeps its claim"
         outsider.release()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_text_callback_and_gate_timing_belongs_to_each_waiting_event(
+    config: Config,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    enabled: bool,
+) -> None:
+    """A lane held ahead of two submitted texts must not give the tail the head's timings."""
+    monkeypatch.setenv("MINDROOM_TIMING", str(int(enabled)))
+    clock = Mock(return_value=10.0)
+    monkeypatch.setattr(ingress_module, "time", Mock(wraps=time, monotonic=clock))
+    monkeypatch.setattr(timing_module, "time", Mock(wraps=time, perf_counter=clock))
+    harness = _build_harness(config, tmp_path)
+    room = _room_with_members(config, "general")
+    events = [_text_event("hello", event_id=f"$timed-{index}:localhost") for index in range(2)]
+
+    async def personal_room_command(*_args: object) -> bool:
+        clock.return_value += 2.0
+        return False
+
+    _replace_harness_deps(harness, personal_room_command=personal_room_command)
+    blocker = harness.ingress.reserve_prompt_ingress_order(room, _SENDER)
+    try:
+        for event in events:
+            assert await harness.ingress.handle_text_event(room, event) is TurnDispatchOutcome.DEFERRED
+        trackers = [get_dispatch_pipeline_timing(event.source) for event in events]
+        if enabled:
+            for index, timing in enumerate(trackers):
+                assert timing is not None
+                assert timing.metadata["diag_callback_to_tracker_ms"] == 2000.0
+                assert timing.marks["message_received"] == timing.marks["gate_submitted"] == 12.0 + 2 * index
+                assert "gate_admitted" not in timing.marks
+        else:
+            assert trackers == [None, None]
+    finally:
+        clock.return_value = 20.0
+        blocker.close()
+        await harness.gate.drain_all()
+        await harness.runner.settle_inbox_responses()
+
+    for index, timing in enumerate(trackers):
+        if timing is not None:
+            assert timing.marks["gate_admitted"] == 20.0
+            logger = Mock()
+            timing.emit_summary(logger, outcome="test")
+            fields = logger.info.call_args.kwargs
+            assert fields["diag_callback_to_tracker_ms"] == 2000.0
+            assert fields["diag_gate_lane_wait_ms"] == 8000.0 - 2000.0 * index
 
 
 @pytest.mark.asyncio

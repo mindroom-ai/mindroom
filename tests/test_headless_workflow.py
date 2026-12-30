@@ -84,6 +84,7 @@ from mindroom.workflow_runs.start import reserve_workflow
 from mindroom.workflow_runs.store import WorkflowRunStore, WorkflowRunStoreError, open_workflow_run_store
 from tests.budget_helpers import COUNT_SCHEMA, budget_monitor_with_spend, priced_model
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
+from tests.fakes.summary_model import formatted_summary
 from tests.listener_helpers import record_listener_sockets
 from tests.providers.golden_support import Wire
 from tests.support.plugins import publish_hook_plugin
@@ -1621,7 +1622,7 @@ async def test_minimal_subagent_workflow_preserves_lineage_and_send_headers(
             "node report",
             "helper done",
             ("compact_context", {}),
-            "summary",
+            formatted_summary("summary"),
             "done",
         ],
     )

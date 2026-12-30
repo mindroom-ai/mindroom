@@ -8297,7 +8297,7 @@ def test_cached_handle_rebuilds_after_dashboard_embedder_credential_rotation(
     manager.save_credentials("embedder", {"api_key": "old-key"})
     constructed_keys: list[str] = []
 
-    def capture_embedder(_config: Config, _runtime_paths: RuntimePaths) -> object:
+    def capture_embedder(_config: Config, _runtime_paths: RuntimePaths, **_kwargs: object) -> object:
         constructed_keys.append(get_embedder_api_key(_runtime_paths))
         return object()
 
@@ -8349,7 +8349,7 @@ def test_cached_handle_rebuilds_after_explicit_embedder_key_reload(
     _write_queryable_index_state(key, collection="explicit_key_rotation")
     constructed_keys: list[str] = []
 
-    def capture_embedder(config: Config, _runtime_paths: RuntimePaths) -> object:
+    def capture_embedder(config: Config, _runtime_paths: RuntimePaths, **_kwargs: object) -> object:
         constructed_keys.append(
             get_embedder_api_key(
                 _runtime_paths,

@@ -20,6 +20,7 @@ from . import (
     approval_signals,
     interactive_questions,
     journal,
+    journal_rows,
     reads,
     replies,
     room_claims,
@@ -145,7 +146,7 @@ class PrincipalStore(
         restrictions: TurnRestrictions,
     ) -> TurnRestrictions:
         """Persist and return the combined restrictions for a pending job follow-up."""
-        return await self._write(journal.record_follow_up_turn_restrictions, event_id, restrictions)
+        return await self._write(journal_rows.record_follow_up_turn_restrictions, event_id, restrictions)
 
     async def ingestion_membership_position(self, room_id: str) -> RoomMembershipPosition | None:
         """Return the producer position, or None until its first membership admission."""

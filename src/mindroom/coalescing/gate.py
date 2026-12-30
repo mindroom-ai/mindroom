@@ -24,7 +24,13 @@ from mindroom.runtime_shutdown import (
     RuntimeShutdownIntent,
     ShutdownBudget,
 )
-from mindroom.timing import elapsed_ms_since, emit_elapsed_timing, event_timing_scope
+from mindroom.timing import (
+    elapsed_ms_since,
+    emit_elapsed_timing,
+    event_timing_scope,
+    get_dispatch_pipeline_timing,
+    mark_pipeline_timing,
+)
 
 from .batch import (
     CoalescingKey,
@@ -422,6 +428,9 @@ class CoalescingGate:
             busy_at_submit=self._conversation_is_busy(key),
             submission_id=submission_id,
         )
+        if ready_result is not None:
+            timing = get_dispatch_pipeline_timing(ready_result.pending_event.event.source)
+            mark_pipeline_timing(timing, "gate_submitted")
 
     def release_lane_slot(self, slot: LaneSlot) -> None:
         """Release one lane slot that will not be admitted."""
@@ -1155,6 +1164,7 @@ class CoalescingGate:
         key = self._busy_conversation_key(key, admission)
         gate = self._gate_for_admission(key)
         self._insert_queued_event(gate, admission)
+        mark_pipeline_timing(get_dispatch_pipeline_timing(pending_event.event.source), "gate_admitted")
         self._schedule_drain(key, gate)
         kind = self._queued_kind(admission)
         self.refresh_queued_notices(key, pending_event.event.event_id)

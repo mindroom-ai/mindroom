@@ -21,6 +21,7 @@ from mindroom.config.resolution import agent_automations
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.config.worker_projection import worker_config_data
 from mindroom.embeddings import embedder_health
+from mindroom.embeddings.health_state import semantic_embedder_configured
 from mindroom.headless import HeadlessConfigError, run_turn
 from mindroom.headless import validate_config as validate_headless_config
 from mindroom.knowledge.file_memory_knowledge import resolve_agent_file_memory_knowledge
@@ -214,7 +215,7 @@ async def test_plugin_memory_keeps_the_tool_without_enabling_file_or_embedder_fe
     assert _check(config, paths, chain, AutomationDefinition(entry.name, check, requires_file_memory=True)) is None
     check.assert_not_called()
 
-    assert not embedder_health.semantic_embedder_configured(config)
+    assert not semantic_embedder_configured(config)
     with patch.object(embedder_health, "probe_embedder", side_effect=AssertionError("unexpected core probe")) as probe:
         await embedder_health.check_embedder_health(config, paths, reason="startup")
     probe.assert_not_called()

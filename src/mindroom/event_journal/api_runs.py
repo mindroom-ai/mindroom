@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
-from . import approval_calls
+from . import approval_calls, approval_decisions
 from .approval_cards import ApprovalDecisionMetadata
 
 if TYPE_CHECKING:
@@ -241,7 +241,13 @@ class ApiRunStore:
                 )
                 assert inserted, "an API pause ID must be new"
                 if (decision := call.decision) is not None:
-                    approval_calls.resolve_call(tx, key, requested=decision.value, reason=call.reason, metadata=None)
+                    approval_decisions.resolve_call(
+                        tx,
+                        key,
+                        requested=decision.value,
+                        reason=call.reason,
+                        metadata=None,
+                    )
                     continue
                 number += 1
                 data = {
@@ -295,7 +301,7 @@ class ApiRunStore:
             if fenced is None:
                 return "unowned", None
             key = approval_calls.CallKey.detached(run_id, approval_id)
-            approval_calls.resolve_call(
+            approval_decisions.resolve_call(
                 tx,
                 key,
                 requested=status,
@@ -371,7 +377,7 @@ class ApiRunStore:
             )
             if row is None:
                 return None
-            approval_calls.deny_pending(tx, owner_id=run_id, reason="The run ended before an approval decision.")
+            approval_decisions.deny_pending(tx, owner_id=run_id, reason="The run ended before an approval decision.")
             _insert_event(
                 tx,
                 run_id,

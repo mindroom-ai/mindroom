@@ -19,7 +19,16 @@ from __future__ import annotations
 from itertools import batched
 from typing import TYPE_CHECKING
 
-from . import interactive_questions, journal, matrix_delivery_rows, membership_hooks, outbox, projection, reads
+from . import (
+    interactive_questions,
+    journal,
+    journal_rows,
+    matrix_delivery_rows,
+    membership_hooks,
+    outbox,
+    projection,
+    reads,
+)
 from .approval_store import ApprovalStore
 from .matrix_delivery_rows import ReplyRowRefusedError
 from .membership_state import current_active_membership_epoch, current_membership_epoch, projection_generation
@@ -100,7 +109,7 @@ class ReplayView(PrincipalRows):
     ) -> PendingPage:
         """Return actionable events awaiting semantic work, in receipt order."""
         return await self._read(
-            journal.pending,
+            journal_rows.pending,
             limit=limit,
             room_id=room_id,
             after_receipt_order=after_receipt_order,
@@ -109,19 +118,19 @@ class ReplayView(PrincipalRows):
 
     async def is_pending(self, event_id: str) -> bool:
         """Return whether one event still owes semantic work."""
-        return await self._read(journal.is_pending, event_id)
+        return await self._read(journal_rows.is_pending, event_id)
 
     async def has_pending_for_conversation(self, *, room_id: str, thread_id: str | None) -> bool:
         """Return whether a room or thread still owes journal work; None means the whole room."""
-        return await self._read(journal.has_pending_for_conversation, room_id=room_id, thread_id=thread_id)
+        return await self._read(journal_rows.has_pending_for_conversation, room_id=room_id, thread_id=thread_id)
 
     async def is_settled(self, event_id: str) -> bool:
         """Return whether one event has already settled."""
-        return await self._read(journal.is_settled, event_id)
+        return await self._read(journal_rows.is_settled, event_id)
 
     async def revise_pending(self, event_id: str, content: Mapping[str, object]) -> None:
         """Store the content its sender edited a pending message to, which a replay of the message then reads."""
-        await self._write(journal.revise_pending, event_id, content)
+        await self._write(journal_rows.revise_pending, event_id, content)
 
     async def settle(self, event_id: str) -> tuple[str, ...]:
         """Mark one event's semantic work terminal; return the replies that ends, as ``settle_many`` does."""
@@ -154,15 +163,15 @@ class DispatchView(ReplayView):
 
     async def unsettled_event_ids(self) -> frozenset[str]:
         """Return every event that still owes semantic work."""
-        return await self._read(journal.unsettled_event_ids)
+        return await self._read(journal_rows.unsettled_event_ids)
 
     async def load_event(self, event_id: str) -> JournalEvent | None:
         """Return one admitted event."""
-        return await self._read(journal.load, event_id)
+        return await self._read(journal_rows.load, event_id)
 
     async def admitted_membership_owner(self, event_id: str) -> tuple[str, int] | None:
         """Return the room and membership epoch that admitted this event."""
-        return await self._read(journal.admitted_membership_owner, event_id)
+        return await self._read(journal_rows.admitted_membership_owner, event_id)
 
     async def claim_semantic_consumer(
         self,
@@ -170,7 +179,7 @@ class DispatchView(ReplayView):
         consumer: SemanticConsumer,
     ) -> SemanticConsumer | None:
         """Record the sole consumer, or retire a stale interactive reaction."""
-        return await self._write(journal.claim_semantic_consumer, event_id, consumer)
+        return await self._write(journal_rows.claim_semantic_consumer, event_id, consumer)
 
     async def claim_interactive_reaction(
         self,
@@ -202,7 +211,7 @@ class PendingTurnView(PrincipalRows):
     ) -> tuple[JournalEvent, ...]:
         """Return unsettled events in one thread newer than a timestamp."""
         return await self._read(
-            journal.pending_thread_events_after,
+            journal_rows.pending_thread_events_after,
             room_id=room_id,
             thread_id=thread_id,
             after_origin_server_ts=after_origin_server_ts,
@@ -214,7 +223,7 @@ class PendingTurnView(PrincipalRows):
         """Return which of these events still owe semantic work."""
         if not event_ids:
             return frozenset()
-        return await self._read(journal.pending_among, tuple(event_ids))
+        return await self._read(journal_rows.pending_among, tuple(event_ids))
 
 
 class RelationView(PrincipalRows):
@@ -224,7 +233,7 @@ class RelationView(PrincipalRows):
 
     async def admitted_thread_id(self, *, room_id: str, event_id: str) -> tuple[bool, str | None]:
         """Return whether one event was admitted, and which thread it belongs to."""
-        return await self._read(journal.admitted_thread_id, room_id=room_id, event_id=event_id)
+        return await self._read(journal_rows.admitted_thread_id, room_id=room_id, event_id=event_id)
 
 
 class _MembershipEpochView(PrincipalRows):

@@ -65,7 +65,7 @@ from tests.access_schema_support import with_responder_access
 from tests.approval_card_helpers import wait_for_pending_card
 from tests.approval_continuation_helpers import decided_calls, receipt_call_ids
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
-from tests.fakes.summary_model import summary_model
+from tests.fakes.summary_model import formatted_summary, summary_model
 from tests.identity_helpers import persist_entity_accounts
 from tests.minimal_agent_fixtures import (  # noqa: F401
     agent_cli_api,
@@ -851,7 +851,7 @@ async def test_a_switch_after_approval_does_not_repeat_a_folded_request(
     prompt = "Describe the field notes."
     photo = Image(url="https://example.test/field.png")
     compact = calls(tool_call("compact_context", "compact"))
-    summarize = AsyncMock(return_value="The field notes were reviewed.")
+    summarize = AsyncMock(return_value=formatted_summary("The field notes were reviewed."))
     monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", summarize)
     async with _chat(tmp_path, monkeypatch, compact, _publish(), calls(_SWITCH), answer("Done.")) as chat:
         config = chat.bot.config

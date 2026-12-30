@@ -41,7 +41,7 @@ from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
 from tests.approval_continuation_helpers import RECEIPT_CALLS
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, usage
-from tests.fakes.summary_model import summary_model
+from tests.fakes.summary_model import formatted_summary, summary_model
 from tests.history_helpers import _make_config, compact_runs
 from tests.providers.anthropic_family_support import (
     claude_message,
@@ -1207,7 +1207,7 @@ async def test_a_tool_loop_keeps_its_held_prompt_unless_a_fold_rewrites_what_pre
     turns = [answer("First."), over_window, answer("Done."), answer("Later.")]
     reply = _held_reply(tmp_path, monkeypatch, turns, context_window=4000)
     if folds:
-        install_model_providers(monkeypatch, {"summary": summary_model("SUMMARY")})
+        install_model_providers(monkeypatch, {"summary": summary_model(formatted_summary("SUMMARY"))})
     reply.config.agents["assistant"].instructions = ["Answer in English."]
     await _respond(reply)
     reply.config.agents["assistant"].instructions = ["Answer in Dutch."]

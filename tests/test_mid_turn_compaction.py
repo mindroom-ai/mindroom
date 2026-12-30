@@ -10,6 +10,7 @@ import sqlite3
 import threading
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from html import escape
 from typing import TYPE_CHECKING, Any, Never
 from uuid import uuid4
 
@@ -26,32 +27,31 @@ from mindroom.approval.receipt_readers import approval_receipt_context
 from mindroom.automations.steps import AUTOMATION_HOOK_PREFIX
 from mindroom.config.models import CompactionConfig, ModelConfig, ToolConfigEntry
 from mindroom.custom_tools.compact_context import CompactContextTools
+from mindroom.custom_tools.dynamic_tools import DynamicToolsToolkit
 from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.event_journal.approval_calls import approval_arguments_digest
+from mindroom.execution_preparation import _prepared_history_with_scheduled_limit
 from mindroom.helper_usage import HelperUsageOwner, helper_usage_owner_context
 from mindroom.history import compaction, mid_turn_compaction
 from mindroom.history.compaction import compact_running_turn
 from mindroom.history.compaction_status import settle_compaction_at_loop_end
 from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
-from mindroom.history.replay import (
-    HistorySummaryBudgetError,
-    configured_replay_plan,
-    estimate_summary_text_tokens,
-    prompt_visible_history,
-)
+from mindroom.history.replay import HistorySummaryBudgetError, configured_replay_plan, estimate_summary_text_tokens
 from mindroom.history.reply_compactions import ReplyCompactionLifecycle, ReplyCompactions
-from mindroom.history.request_messages import TurnMessages, build_request, build_resume_request
+from mindroom.history.request_messages import TurnMessages, build_request, build_resume_request, replayed_history
 from mindroom.history.request_size import RequestSize, RequestSizer
 from mindroom.history.run_checkpoint import checkpoint_hooks
-from mindroom.history.storage import append_fold as storage_append_fold
 from mindroom.history.storage import (
+    append_compaction_chunk,
     has_queued_force_compaction,
     new_scope_session,
+    read_chunk_basis,
     read_fold_basis,
     read_scope_state,
     update_pruned_tool_outputs,
 )
+from mindroom.history.storage import append_fold as storage_append_fold
 from mindroom.history.summary_message import is_compaction_summary, is_scope_summary, summary_follows
 from mindroom.history.tool_output_lookup import ToolOutputReader, bind_tool_output_reader
 from mindroom.history.turn_recorder import TurnRecorder
@@ -62,6 +62,7 @@ from mindroom.history.types import (
     CompactionOutcome,
     HistoryScope,
     MidTurnCompactionRequest,
+    PreparedHistoryState,
     with_force_compaction,
 )
 from mindroom.history.unread_tool_results import unread_tool_result_hooks
@@ -88,6 +89,7 @@ from mindroom.llm.prompt_cache import (
 )
 from mindroom.llm.provider import (
     Capabilities,
+    DeferredTools,
     ModelIdentity,
     ModelRequest,
     NativeCompactionReplay,
@@ -96,6 +98,7 @@ from mindroom.llm.provider import (
 )
 from mindroom.llm.request_identity import request_prefixes
 from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.llm.tool_search import portable_tool_search_request
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.media_inputs import MediaInputs
 from mindroom.model_usage import message_context_tokens
@@ -110,6 +113,7 @@ from mindroom.providers.session_prompt import answer_of, plan_continuation
 from mindroom.response_turn import TurnSinks
 from mindroom.run_metadata_keys import (
     HOOK_SOURCE_RUN_METADATA_KEY,
+    MATRIX_SOURCE_EVENT_IDS_METADATA_KEY,
     MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY,
     TURN_INTENT_RUN_METADATA_KEY,
 )
@@ -117,11 +121,14 @@ from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_session_storage, create_state_storage
 from mindroom.session_storage.schema import quote_identifier
 from mindroom.session_storage.store import persist_to, watch_session_row
+from mindroom.session_storage.summary_rows import cut_at_event
 from mindroom.token_counting.counts import count, utf8_byte_bound
+from mindroom.token_counting.families import counter_for_model
 from mindroom.tool_jobs import notices as job_notices
 from mindroom.tool_jobs.notices import JobNotices, job_notice_context, job_notice_hook
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.context_scope import detached_requester_context
+from mindroom.tool_system.dynamic_toolkits import DeferredToolkit, defer_toolkit
 from mindroom.tool_system.events import CollectedStreamPresentation
 from mindroom.tool_system.owner_tools import tool_output_offer
 from mindroom.tool_system.runtime_context import DetachedRequesterContext, live_config_context, tool_runtime_context
@@ -143,7 +150,7 @@ from tests.fakes.scripted_model import (
     tool_call,
     usage,
 )
-from tests.fakes.summary_model import summary_model
+from tests.fakes.summary_model import formatted_summary, summary_model
 from tests.history_helpers import (
     TEST_AGENT_SCOPE,
     TOOL_RESULT,
@@ -163,6 +170,7 @@ from tests.history_helpers import (
     record_native_checkpoint,
     seed_summary,
     seeded_storage,
+    stored_run_ids,
     summary_rows_of,
 )
 from tests.support.sessions import seed_session
@@ -178,7 +186,7 @@ if TYPE_CHECKING:
     from mindroom.agent_modes import AgentMode
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.history.types import CompactionLifecycle
+    from mindroom.history.types import CompactionLifecycle, ResolvedReplayPlan
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import AdaptedToolkit
@@ -244,9 +252,11 @@ class _Agent:
     store: ConversationStore | None = None
     replays_history: bool = False
     folds_into_scope: bool = False
+    scheduled_history_limit: int | None = None
     lifecycle: CompactionLifecycle | None = None
     turn_recorder: TurnRecorder | None = None
     native_compaction: NativeCompactionReplay | None = None
+    deferred_tools: DeferredTools = field(default_factory=DeferredTools)
     max_tool_calls_per_turn: int | None = None
     before_request: tuple[BeforeRequestHook, ...] = ()
     system_messages: tuple[Message, ...] = ()
@@ -299,7 +309,18 @@ async def _run(
         scope=TEST_AGENT_SCOPE,
     )
     settings = agent.config.resolve_scope("test_agent").history_settings
-    history = prompt_visible_history(session, settings) if agent.replays_history else []
+    replay_plan: ResolvedReplayPlan | None = configured_replay_plan(history_settings=settings, estimated_tokens=0)
+    if agent.scheduled_history_limit is not None:
+        replay_plan = _prepared_history_with_scheduled_limit(
+            PreparedHistoryState(replay_plan=replay_plan, replays_persisted_history=True, native_history=None),
+            agent.scheduled_history_limit,
+        ).replay_plan
+    history, summary = replayed_history(
+        session,
+        TEST_AGENT_SCOPE,
+        settings,
+        replay_plan if agent.replays_history else None,
+    )
     offer, optional_input, consume = unread_tool_result_hooks()
     run_storage = RunStorage(store=store, session=session, scope=TEST_AGENT_SCOPE)
     checkpoint = checkpoint_hooks(run_storage) if agent.checkpoints else None
@@ -311,9 +332,7 @@ async def _run(
         model=agent.model,
         history_settings=settings,
         storage=run_storage,
-        replay_plan=configured_replay_plan(history_settings=settings, estimated_tokens=0)
-        if agent.folds_into_scope
-        else None,
+        replay_plan=replay_plan if agent.folds_into_scope else None,
         prompt_id=turn.prompt.id,
         lifecycle=agent.lifecycle,
         turn_recorder=agent.turn_recorder,
@@ -329,7 +348,7 @@ async def _run(
     events = run_agent(
         agent.spec(),
         build_request(
-            summary=session.summary if agent.replays_history else None,
+            summary=summary,
             history=history,
             turn=turn,
             media=media or MediaInputs(),
@@ -354,7 +373,11 @@ async def _run(
             on_loop_end=settle_compaction_at_loop_end,
         ),
         persist=persist,
-        request_template=ModelRequest(messages=(), native_compaction=agent.native_compaction),
+        request_template=ModelRequest(
+            messages=(),
+            native_compaction=agent.native_compaction,
+            deferred_tools=agent.deferred_tools,
+        ),
         metadata=metadata,
     )
     finished = [event async for event in events][-1]
@@ -376,6 +399,8 @@ def _before_each_request(prepare: Callable[[LoopState], None]) -> BeforeRequestH
 def _observed_compaction_hooks(
     config: Config,
     paths: RuntimePaths,
+    *,
+    after_only: bool = False,
 ) -> tuple[ToolRuntimeContext, list[CompactionHookContext]]:
     """Return a runtime context whose compaction hooks record every context they see, and that record."""
     observed: list[CompactionHookContext] = []
@@ -388,7 +413,7 @@ def _observed_compaction_hooks(
     async def after(ctx: CompactionHookContext) -> None:
         observed.append(ctx)
 
-    registry = HookRegistry.from_plugins([_plugin("compaction-hooks", [before, after])])
+    registry = HookRegistry.from_plugins([_plugin("compaction-hooks", [after] if after_only else [before, after])])
     context = _hook_runtime_context(config=config, runtime_paths=paths, registry=registry, session_id="session-1")
     return context, observed
 
@@ -452,6 +477,76 @@ async def test_run_local_tool_loop_compacts_and_finishes(
     assert all(message.role != "assistant" for message in compacted.messages)
     stored_roles = [message.role for message in output.messages]
     assert stored_roles.count("tool") < 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fold_fails", [False, True], ids=["committed", "failed"])
+async def test_portable_search_reoffers_definitions_and_instructions_only_after_a_committed_fold(
+    tmp_path: Path,
+    summary_calls: SummaryCalls,
+    *,
+    fold_fails: bool,
+) -> None:
+    config, paths = _config(tmp_path, enabled=False, context_window=48_000)
+    summary_calls.fail = fold_fails
+
+    def catalog_read(item_code: str) -> str:
+        """Find an item by its code."""
+        return item_code
+
+    instructions = "Use the synthetic inventory code."
+    deferral, catalog = defer_toolkit(
+        "catalog",
+        "Inventory lookup",
+        adapt_toolkit(Toolkit(name="catalog", tools=[catalog_read], instructions=instructions)),
+        portable_search=True,
+    )
+    deferred = DeferredToolkit(deferral, catalog.functions)
+    search = adapt_toolkit(DynamicToolsToolkit(deferred_toolkits=lambda: (deferred,)))
+    model = ScriptedModel(
+        [
+            calls(tool_call("tool_search", "initial", query="catalog")),
+            calls(tool_call("tool_search", "duplicate", query="catalog")),
+            calls(tool_call("compact_context", "fold")),
+            calls(tool_call("tool_search", "rediscover", query="catalog")),
+            answer("Done"),
+        ],
+    )
+    agent = _Agent(
+        model,
+        config,
+        paths,
+        extra_toolkits=(catalog, search, _compact_context_toolkit(config, paths)),
+        deferred_tools=DeferredTools(names=frozenset(deferred.wire_function_names), portable=True),
+    )
+    runtime, _ = _observed_compaction_hooks(config, paths)
+    with tool_runtime_context(runtime):
+        await _run(agent, "Find the inventory tool")
+
+    assert summary_calls.inputs
+    _, first_seen, duplicate_seen, rediscovery, final = model.requests
+    first = json.loads(first_seen.messages[-1].get_content_string())
+    assert first["matches"][0]["parameters"]["properties"]["item_code"]["type"] == "string"
+    assert first["instructions"] == {"catalog": instructions}
+    duplicate = json.loads(duplicate_seen.messages[-1].get_content_string())
+    assert duplicate["matches"] == [{"name": "catalog_read", "toolkit": "catalog", "already_returned": True}]
+    assert "instructions" not in duplicate
+
+    rediscovery = portable_tool_search_request(rediscovery)
+    assert "catalog_read" not in {tool.name for tool in rediscovery.tools}
+    rediscovered = json.loads(final.messages[-1].get_content_string())
+    if fold_fails:
+        assert "the live request was not compacted" in rediscovery.messages[-1].get_content_string()
+        assert not any(is_compaction_summary(message) for message in rediscovery.messages)
+        assert first_seen.messages[-1] in rediscovery.messages
+        assert rediscovered == duplicate
+    else:
+        assert any(is_compaction_summary(message) for message in rediscovery.messages)
+        assert all(
+            "item_code" not in message.get_content_string() and instructions not in message.get_content_string()
+            for message in rediscovery.messages
+        )
+        assert rediscovered == first
 
 
 @pytest.mark.asyncio
@@ -2310,6 +2405,523 @@ async def test_failure_in_a_later_chunk_of_the_turn_commits_nothing(
     assert stored.summary is None
 
 
+@pytest.fixture
+def chunked_scope(
+    tmp_path: Path,
+    summary_calls: SummaryCalls,  # noqa: ARG001 - install the scripted summary call first
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Config, RuntimePaths, ConversationStore]:
+    """Create two stored runs that each fit an XML input whole but fit neither together nor beside a turn snapshot."""
+
+    def estimate(text: str) -> int:
+        return utf8_byte_bound(text) + 1_200 * text.count("<run ")
+
+    install_model_providers(monkeypatch, {"summary": summary_model(token_counter=TokenCounter(estimate=estimate))})
+    config, paths = _config(tmp_path, summary_context_window=6_000)
+    storage = create_session_storage("test_agent", config, paths, execution_identity=None)
+    history = [
+        _completed_run(name, messages=[Message(role="user", content=f"{name} " + "note " * 250)])
+        for name in ("FIRST-HISTORY", "SECOND-HISTORY")
+    ]
+    for run in history:
+        run.metadata = {MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [f"${run.run_id}"]}
+    seed_session(storage, _session("session-1", runs=history))
+    return config, paths, storage
+
+
+@pytest.mark.asyncio
+async def test_failed_mid_turn_fold_resumes_from_a_durable_historical_prefix(
+    chunked_scope: tuple[Config, RuntimePaths, ConversationStore],
+    summary_calls: SummaryCalls,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, paths, storage = chunked_scope
+
+    async def fail_after_first_chunk(**kwargs: Any) -> str:  # noqa: ANN401
+        if summary_calls.inputs:
+            # A concurrent tail is still raw on restart, and may be summarized by the *next* attempt.
+            session = storage.load_session("session-1")
+            assert session is not None
+            storage.save_run(session, _completed_run("TAIL-HISTORY"), record_usage=False)
+            summary_calls.fail = True
+        return await summary_calls(**kwargs)
+
+    monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", fail_after_first_chunk)
+    model = ToolLoopModel(tool_rounds=5)
+    lifecycle = RecordingCompactionLifecycle()
+    runtime, hooks = _observed_compaction_hooks(config, paths)
+    with tool_runtime_context(runtime):
+        await _run(_scoped_agent(model, config, paths, storage, lifecycle=lifecycle), "Do the task")
+
+    assert "FIRST-HISTORY" in summary_calls.inputs[0]
+    assert "SECOND-HISTORY" not in summary_calls.inputs[0]
+    assert len(summary_calls.inputs) == 2
+    assert "TAIL-HISTORY" not in summary_calls.inputs[1]
+    assert [row.summary for row in summary_rows_of(storage, TEST_AGENT_SCOPE.key)] == [formatted_summary("SUMMARY-1")]
+    assert folded_run_ids(storage) == ["FIRST-HISTORY"]
+    assert folds_of(storage, TEST_AGENT_SCOPE.key) == []
+    assert not any(is_compaction_summary(message) for request in model.requests for message in request.messages)
+    assert [ctx.event_name for ctx in hooks] == [EVENT_COMPACTION_BEFORE]
+    assert [type(event) for event in lifecycle.events] == [CompactionLifecycleStart, CompactionLifecycleFailure]
+
+    # A newly opened store sees the prefix and any later raw turns, not the failed current-turn fold.
+    reopened = create_session_storage("test_agent", config, paths, execution_identity=None)
+    monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", summary_calls)
+    summary_calls.fail = False
+    summary_calls.inputs.clear()
+
+    retried = await _run(_scoped_agent(ToolLoopModel(tool_rounds=5), config, paths, reopened), "Retry the task")
+
+    assert formatted_summary("SUMMARY-1") in summary_calls.inputs[0]
+    assert "SECOND-HISTORY" in summary_calls.inputs[0]
+    assert "FIRST-HISTORY" not in "\n".join(summary_calls.inputs)
+    assert "TAIL-HISTORY" in "\n".join(summary_calls.inputs)
+    assert {row.run_id for row in folds_of(reopened, TEST_AGENT_SCOPE.key)} == {retried.run_id}
+
+
+@pytest.mark.asyncio
+async def test_mid_turn_checkpoint_must_leave_room_for_more_xml_history(
+    chunked_scope: tuple[Config, RuntimePaths, ConversationStore],
+    summary_calls: SummaryCalls,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, paths, storage = chunked_scope
+    # This summary shrinks reply history, but XML escaping makes it too expensive on the summary route.
+    summary_calls.summary = formatted_summary("&" * 400)
+
+    def estimate(text: str) -> int:
+        return utf8_byte_bound(text) + 1_200 * text.count("<run ") + 10 * text.count("&amp;")
+
+    install_model_providers(monkeypatch, {"summary": summary_model(token_counter=TokenCounter(estimate=estimate))})
+
+    async def fail_if_a_fallback_can_continue(**kwargs: Any) -> str:  # noqa: ANN401
+        summary_calls.fail = bool(summary_calls.inputs)
+        return await summary_calls(**kwargs)
+
+    monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", fail_if_a_fallback_can_continue)
+    await _run(_scoped_agent(ToolLoopModel(tool_rounds=5), config, paths, storage), "Do the task")
+
+    assert "FIRST-HISTORY" in summary_calls.inputs[0]
+    assert "SECOND-HISTORY" not in summary_calls.inputs[0]
+    reopened = create_session_storage("test_agent", config, paths, execution_identity=None)
+    assert summary_rows_of(reopened, TEST_AGENT_SCOPE.key) == []
+    assert folds_of(reopened, TEST_AGENT_SCOPE.key) == []
+
+    monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", summary_calls)
+    summary_calls.fail = False
+    summary_calls.summary = None
+    summary_calls.inputs.clear()
+    retried = await _run(_scoped_agent(ToolLoopModel(tool_rounds=5), config, paths, reopened), "Retry the task")
+
+    assert "FIRST-HISTORY" in summary_calls.inputs[0]
+    assert "SECOND-HISTORY" in "\n".join(summary_calls.inputs)
+    assert {fold.run_id for fold in folds_of(reopened, TEST_AGENT_SCOPE.key)} == {retried.run_id}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("small_primary", "kind", "cold"),
+    [
+        pytest.param(True, "escaped", False, id="smaller-primary-recovers"),
+        pytest.param(False, "escaped", False, id="smaller-backup-recovers"),
+        pytest.param(False, "dense", False, id="warm-dense"),
+        pytest.param(False, "dense", True, id="cold-dense"),
+        pytest.param(False, "ordinary", True, id="cold-ordinary"),
+    ],
+)
+async def test_mid_turn_checkpoint_must_fit_after_summary_route_changes(
+    chunked_scope: tuple[Config, RuntimePaths, ConversationStore],
+    summary_calls: SummaryCalls,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    small_primary: bool,
+    kind: str,
+    cold: bool,
+) -> None:
+    config, paths, storage = chunked_scope
+    session = storage.load_session("session-1")
+    assert session is not None
+    session.runs[0].messages[0].content = "FIRST-HISTORY " + "note " * 625
+    assert storage.save_interrupted_record(session, session.runs[0]) == "written"
+
+    config.models["summary"].fallbacks = ["backup"]
+    config.models["backup"] = ModelConfig(provider="openai", id="summary-backup")
+    small, large = ("summary", "backup") if small_primary else ("backup", "summary")
+    config.models[small].context_window = 5_500
+    config.models[large].context_window = 7_500
+    bytes_counter = TokenCounter(estimate=utf8_byte_bound)
+    claude_counter = counter_for_model(ModelIdentity(id="claude-opus-5-6", provider="anthropic"))
+    small_model = summary_model(model_id=small, token_counter=bytes_counter if kind == "escaped" else claude_counter)
+    large_model = summary_model(model_id=large, token_counter=bytes_counter)
+    available = {large: large_model}
+
+    def o200k_tokens(_name: str, text: str) -> int | None:
+        # The dense letters/digits each take a token, unlike ordinary history prose.
+        dense = 2 * text.count("a1")
+        return None if cold and large in available else dense + (utf8_byte_bound(text) - dense + 3) // 4
+
+    monkeypatch.setattr("mindroom.token_counting.families._encoding_tokens", o200k_tokens)
+    monkeypatch.setattr(
+        "mindroom.providers.registry.build_single_model_provider",
+        lambda _config, _paths, name, **_kwargs: available[name],
+    )
+    monkeypatch.setattr(
+        "mindroom.providers.registry.fallback_eligibility",
+        lambda *_args, **_kwargs: available.__contains__,
+    )
+
+    # The unsafe drafts shrink replay but overflow the smaller route after escaping or family scaling.
+    recap = formatted_summary({"escaped": "&" * 600, "dense": "a1" * 725, "ordinary": "Measured notes."}[kind])
+    summary_calls.summary = recap
+
+    async def summarize(**kwargs: Any) -> str:  # noqa: ANN401
+        assert kwargs["model"] is (large_model if large in available else small_model)
+        summary_calls.fail = large in available and bool(summary_calls.inputs)
+        return await summary_calls(**kwargs)
+
+    monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", summarize)
+    await _run(_scoped_agent(ToolLoopModel(tool_rounds=5), config, paths, storage), "Do the task")
+
+    first, second = summary_calls.inputs
+    assert "FIRST-HISTORY" in first
+    assert "SECOND-HISTORY" not in first
+    assert "Run truncated to fit compaction budget." not in first
+    assert escape(recap) in second
+    assert "SECOND-HISTORY" in second
+
+    reopened = create_session_storage("test_agent", config, paths, execution_identity=None)
+    checkpoint_rows = summary_rows_of(reopened, TEST_AGENT_SCOPE.key)
+    available.clear()
+    available[small] = small_model
+    summary_calls.summary = None
+    summary_calls.inputs.clear()
+    retried = await _run(_scoped_agent(ToolLoopModel(tool_rounds=5), config, paths, reopened), "Retry the task")
+
+    assert summary_calls.inputs, "the smaller route must be able to resume from disk"
+    assert "SECOND-HISTORY" in "\n".join(summary_calls.inputs)
+    if kind == "ordinary":
+        assert [row.summary for row in checkpoint_rows] == [recap]
+        assert recap in summary_calls.inputs[0]
+        assert "FIRST-HISTORY" not in summary_calls.inputs[0]
+    else:
+        assert checkpoint_rows == []
+        assert "FIRST-HISTORY" in summary_calls.inputs[0]
+    assert {fold.run_id for fold in folds_of(reopened, TEST_AGENT_SCOPE.key)} == {retried.run_id}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reload_at", ["before-fold", "xml", "before-hook"])
+async def test_mid_turn_checkpoint_is_not_published_after_reload(
+    chunked_scope: tuple[Config, RuntimePaths, ConversationStore],
+    summary_calls: SummaryCalls,
+    monkeypatch: pytest.MonkeyPatch,
+    reload_at: str,
+) -> None:
+    config, paths, storage = chunked_scope
+    reloaded = config.model_copy(deep=True)
+    model = ToolLoopModel(tool_rounds=5)
+    # A reloaded but unbounded config is also unsafe: the reply route is still pinned to the old config.
+    if reload_at == "before-fold":
+        reloaded.models["default"].fallbacks = ["summary"]
+    else:
+        reloaded.agents["test_agent"].num_history_runs = 1
+    current = reloaded if reload_at == "before-fold" else config
+    hooks: list[str] = []
+
+    @hook(EVENT_COMPACTION_BEFORE)
+    async def reload_before_write(ctx: CompactionHookContext) -> None:
+        nonlocal current
+        hooks.append(ctx.transcript[0].text.split()[0])
+        if reload_at == "before-hook":
+            current = reloaded
+
+    async def summarize(**kwargs: Any) -> str:  # noqa: ANN401
+        nonlocal current
+        summary_calls.fail = bool(summary_calls.inputs)
+        if reload_at == "xml" and not summary_calls.fail:
+            current = reloaded
+        model.tool_rounds = len(model.requests)
+        return await summary_calls(**kwargs)
+
+    monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", summarize)
+    registry = HookRegistry.from_plugins([_plugin("reload-hook", [reload_before_write])])
+    runtime = _hook_runtime_context(config=config, runtime_paths=paths, registry=registry, session_id="session-1")
+    with tool_runtime_context(replace(runtime, config_provider=lambda: current)):
+        await _run(_scoped_agent(model, config, paths, storage), "Do the task")
+
+    first, second = summary_calls.inputs
+    assert "FIRST-HISTORY" in first
+    assert "SECOND-HISTORY" not in first
+    assert formatted_summary("SUMMARY-1") in second
+    assert "SECOND-HISTORY" in second
+    assert hooks == (["FIRST-HISTORY"] if reload_at == "before-hook" else [])
+    assert summary_rows_of(storage, TEST_AGENT_SCOPE.key) == []
+    assert folds_of(storage, TEST_AGENT_SCOPE.key) == []
+    assert stored_run_ids(storage)[:2] == ["FIRST-HISTORY", "SECOND-HISTORY"]
+
+
+@pytest.mark.asyncio
+async def test_failed_mid_turn_fold_leaves_excerpted_history_replayable(
+    chunked_scope: tuple[Config, RuntimePaths, ConversationStore],
+    summary_calls: SummaryCalls,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, paths, storage = chunked_scope
+
+    def estimate(text: str) -> int:
+        whole_first_run = "FIRST-HISTORY " + "note " * 250
+        return utf8_byte_bound(text) + 1_200 * text.count("<run ") + 6_000 * text.count(whole_first_run)
+
+    install_model_providers(monkeypatch, {"summary": summary_model(token_counter=TokenCounter(estimate=estimate))})
+    model = ToolLoopModel(tool_rounds=5)
+
+    async def fail_after_historical_chunks(**kwargs: Any) -> str:  # noqa: ANN401
+        if len(summary_calls.inputs) == 2:
+            model.tool_rounds = len(model.requests)
+            summary_calls.fail = True
+        return await summary_calls(**kwargs)
+
+    monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", fail_after_historical_chunks)
+    await _run(_scoped_agent(model, config, paths, storage), "Do the task")
+
+    assert len(summary_calls.inputs) == 3
+    assert "Run truncated to fit compaction budget." in summary_calls.inputs[0]
+    assert "SECOND-HISTORY" in summary_calls.inputs[1]
+    assert "Run truncated to fit compaction budget." not in summary_calls.inputs[1]
+    reopened = create_session_storage("test_agent", config, paths, execution_identity=None)
+    assert summary_rows_of(reopened, TEST_AGENT_SCOPE.key) == []
+    assert folds_of(reopened, TEST_AGENT_SCOPE.key) == []
+    session = reopened.load_session("session-1")
+    assert session is not None
+    assert [run.run_id for run in session.runs][:2] == ["FIRST-HISTORY", "SECOND-HISTORY"]
+    assert session.runs[0].messages[0].content == "FIRST-HISTORY " + "note " * 250
+
+
+def _paused_checkpoint_neighbor() -> RunRecord:
+    return replace(_completed_run("PAUSED-HISTORY"), status=RunStatus.paused)
+
+
+def _apply_prefix_rebase_race(storage: ConversationStore, race: str) -> None:
+    """Change the stored session after the first historical checkpoint, before the suffix is rebased."""
+    session = storage.load_session("session-1")
+    assert session is not None
+    assert session.summary is not None
+    if race == "tail":
+        storage.save_run(session, _completed_run("TAIL-HISTORY"), record_usage=False)
+    elif race == "paused":
+        storage.save_run(session, _paused_checkpoint_neighbor(), record_usage=False)
+    elif race == "rewrite":
+        [run] = session.runs
+        run.messages[0].content = "Rewritten history"
+        assert storage.save_interrupted_record(session, run) == "written"
+        # A pause must not mask a stale proof in the same transaction.
+        storage.save_run(session, _paused_checkpoint_neighbor(), record_usage=False)
+    elif race == "redaction":
+        assert cut_at_event(
+            storage,
+            session_id=session.session_id,
+            scope_key=TEST_AGENT_SCOPE.key,
+            event_id="$FIRST-HISTORY",
+            match="any",
+        )
+    else:
+        proof = read_chunk_basis(storage, session, (), previous_summary=session.summary.text)
+        assert proof is not None
+        assert (
+            append_compaction_chunk(
+                storage,
+                session=session,
+                basis=proof,
+                included_run_ids=(),
+                summary=session.summary.text,
+            )
+            is not None
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("race", ["tail", "same-text summary", "rewrite", "redaction", "paused"])
+async def test_mid_turn_prefix_rebase_keeps_only_the_original_basis(
+    chunked_scope: tuple[Config, RuntimePaths, ConversationStore],
+    summary_calls: SummaryCalls,
+    monkeypatch: pytest.MonkeyPatch,
+    race: str,
+) -> None:
+    config, paths, storage = chunked_scope
+    lifecycle = RecordingCompactionLifecycle()
+    model = ToolLoopModel(tool_rounds=5)
+
+    raced = False
+
+    def race_after_commit(*args: Any, **kwargs: Any) -> int | None:  # noqa: ANN401
+        nonlocal raced
+        row_id = append_compaction_chunk(*args, **kwargs)
+        if row_id is None or raced:
+            return row_id
+        raced = True
+        # End on the next model request so a transient conflict cannot start another compaction in this test.
+        model.tool_rounds = len(model.requests)
+        _apply_prefix_rebase_race(storage, race)
+        return row_id
+
+    monkeypatch.setattr(compaction, "append_compaction_chunk", race_after_commit)
+    runtime, hooks = _observed_compaction_hooks(config, paths, after_only=race == "redaction")
+    with tool_runtime_context(runtime):
+        record = await _run(
+            _scoped_agent(model, config, paths, storage, lifecycle=lifecycle),
+            "Do the task",
+        )
+
+    if race in {"tail", "paused"}:
+        rows = summary_rows_of(storage, TEST_AGENT_SCOPE.key)
+        assert len(rows) == (3 if race == "tail" else 2)
+        assert rows[0].summary == formatted_summary("SUMMARY-1")
+        assert [fold.run_id for fold in folds_of(storage, TEST_AGENT_SCOPE.key)] == [record.run_id]
+        assert folded_run_ids(storage) == ["FIRST-HISTORY", "SECOND-HISTORY"]
+        neighbor = "TAIL-HISTORY" if race == "tail" else "PAUSED-HISTORY"
+        assert neighbor not in "\n".join(summary_calls.inputs)
+        assert neighbor in stored_run_ids(storage)
+        assert [type(event) for event in lifecycle.events] == [CompactionLifecycleStart, CompactionOutcome]
+        assert [ctx.event_name for ctx in hooks] == [
+            EVENT_COMPACTION_BEFORE,
+            EVENT_COMPACTION_BEFORE,
+            EVENT_COMPACTION_BEFORE,
+            EVENT_COMPACTION_AFTER,
+        ]
+        first, second, final_before, final_after = hooks
+        assert first.transcript[0].text.startswith("FIRST-HISTORY ")
+        assert second.transcript[0].text.startswith("SECOND-HISTORY ")
+        committed_second = second.transcript if race == "tail" else ()
+        assert final_after.transcript == (*first.transcript, *committed_second, *final_before.transcript)
+        assert hooks[-1].compacted_run_count == 3
+    else:
+        assert folds_of(storage, TEST_AGENT_SCOPE.key) == []
+        assert isinstance(lifecycle.events[-1], CompactionLifecycleFailure)
+        assert lifecycle.events[-1].failure_reason == "The conversation changed during compaction."
+        if race == "redaction":
+            assert summary_rows_of(storage, TEST_AGENT_SCOPE.key) == []
+        if race == "rewrite":
+            # The stale proof aborts the next write despite the pending approval.
+            assert len(summary_calls.inputs) == 2
+            assert "SECOND-HISTORY" in summary_calls.inputs[1]
+            assert folded_run_ids(storage) == ["FIRST-HISTORY"]
+        else:
+            assert len(summary_calls.inputs) == 1  # The reread catches the changed summary row before another call.
+        assert not any(ctx.event_name == EVENT_COMPACTION_AFTER for ctx in hooks)
+
+
+@pytest.mark.asyncio
+async def test_cancelling_during_the_historical_write_keeps_the_prefix_without_reporting_a_fold(
+    chunked_scope: tuple[Config, RuntimePaths, ConversationStore],
+    summary_calls: SummaryCalls,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, paths, storage = chunked_scope
+    lifecycle = RecordingCompactionLifecycle()
+    loop = asyncio.get_running_loop()
+    appending = asyncio.Event()
+    release = threading.Event()
+
+    def held_append(*args: Any, **kwargs: Any) -> int | None:  # noqa: ANN401
+        loop.call_soon_threadsafe(appending.set)
+        assert release.wait(timeout=5)
+        return append_compaction_chunk(*args, **kwargs)
+
+    monkeypatch.setattr(compaction, "append_compaction_chunk", held_append)
+    agent = _scoped_agent(ToolLoopModel(tool_rounds=5), config, paths, storage, lifecycle=lifecycle)
+    runtime, hooks = _observed_compaction_hooks(config, paths)
+    with tool_runtime_context(runtime):
+        task = asyncio.create_task(_run(agent, "Do the task"))
+    await asyncio.wait_for(appending.wait(), timeout=5)
+    task.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert len(summary_calls.inputs) == 1
+    assert folded_run_ids(storage) == ["FIRST-HISTORY"]
+    assert folds_of(storage, TEST_AGENT_SCOPE.key) == []
+    assert [type(event) for event in lifecycle.events] == [CompactionLifecycleStart]
+    assert [ctx.event_name for ctx in hooks] == [EVENT_COMPACTION_BEFORE]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ineligible",
+    [
+        "limited replay",
+        "run limit",
+        "message limit",
+        "scheduled limit",
+        "tool limit",
+        "paused",
+        "focus",
+        "oversize",
+        "native replay",
+    ],
+)
+async def test_ineligible_historical_chunks_stay_in_memory_until_the_final_fold(
+    chunked_scope: tuple[Config, RuntimePaths, ConversationStore],
+    summary_calls: SummaryCalls,
+    monkeypatch: pytest.MonkeyPatch,
+    ineligible: str,
+) -> None:
+    config, paths, storage = chunked_scope
+    if ineligible in {"limited replay", "run limit"}:
+        config.agents["test_agent"].num_history_runs = 1 if ineligible == "limited replay" else 2
+    elif ineligible == "message limit":
+        config.agents["test_agent"].num_history_messages = 2
+    elif ineligible == "tool limit":
+        config.agents["test_agent"].max_tool_calls_from_history = 1
+    elif ineligible == "paused":
+        session = storage.load_session("session-1")
+        assert session is not None
+        storage.save_run(session, _paused_checkpoint_neighbor(), record_usage=False)
+    model = ToolLoopModel(tool_rounds=5)
+    oversized = formatted_summary("NOT-REPLAYABLE")
+    if ineligible == "oversize":
+        counter = model.token_counter
+        model.token_counter = TokenCounter(
+            estimate=lambda text: 4_000 if "NOT-REPLAYABLE" in text else count(counter, text),
+        )
+
+    def request_focused_fold(state: LoopState) -> None:
+        if ineligible == "focus" and len(model.requests) == 1:
+            assert state.run.compaction_requests is not None
+            state.run.compaction_requests[TEST_AGENT_SCOPE] = MidTurnCompactionRequest(focus="Keep the figures")
+
+    async def summarize(**kwargs: Any) -> str:  # noqa: ANN401
+        assert summary_rows_of(storage, TEST_AGENT_SCOPE.key) == []
+        model.tool_rounds = len(model.requests)
+        summary = await summary_calls(**kwargs)
+        return oversized if ineligible == "oversize" and len(summary_calls.inputs) == 1 else summary
+
+    monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", summarize)
+    lifecycle = RecordingCompactionLifecycle()
+    agent = _scoped_agent(
+        model,
+        config,
+        paths,
+        storage,
+        before_request=(_before_each_request(request_focused_fold),),
+        lifecycle=lifecycle,
+        native_compaction=_native(2000) if ineligible == "native replay" else None,
+        scheduled_history_limit=2 if ineligible == "scheduled limit" else None,
+    )
+    record = await _run(agent, "Do the task")
+
+    assert len(summary_calls.inputs) > 1
+    assert (oversized in summary_calls.inputs[1]) == (ineligible == "oversize")
+    if ineligible == "scheduled limit":
+        assert [str(message.content).split()[0] for message in model.requests[0].messages if message.from_history] == [
+            "FIRST-HISTORY",
+            "SECOND-HISTORY",
+        ]
+    assert [type(event) for event in lifecycle.events] == [CompactionLifecycleStart, CompactionOutcome]
+    assert len(summary_rows_of(storage, TEST_AGENT_SCOPE.key)) == 1
+    assert [fold.run_id for fold in folds_of(storage, TEST_AGENT_SCOPE.key)] == [record.run_id]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stop", [RuntimeError, asyncio.CancelledError])
 async def test_rolling_back_a_partial_compaction_keeps_an_earlier_one(
@@ -2870,7 +3482,9 @@ async def test_failed_manual_compact_context_does_not_disable_automatic_mid_turn
     assert continued.messages[: len(original.messages)] == original.messages
     results = {message.tool_call_id: message for message in continued.messages if message.role == "tool"}
     executions = {execution.tool_call_id: execution for execution in output.tools or []}
-    failure = "Error: Mid-turn compaction failed (transient summary provider outage); context was NOT compacted."
+    failure = (
+        "Error: Mid-turn compaction failed (transient summary provider outage); the live request was not compacted."
+    )
     for call_id in ("call-compact", "call-compact-again"):
         result = results[call_id]
         expected = f"{failure}\n\n{job_note}" if call_id == "call-compact-again" else failure
@@ -2941,7 +3555,7 @@ async def test_manual_compaction_settles_after_summary_failure_or_cancellation(
             resumed = model.requests[-1]
             assert resumed.messages[:-1] == fork.messages[:-1]
             assert resumed.messages[-1].id == notice.id
-            assert "context was NOT compacted" in notice.get_content_string()
+            assert "the live request was not compacted" in notice.get_content_string()
         else:
             assert "interrupted" in notice.get_content_string()
     else:
@@ -2986,7 +3600,7 @@ async def test_indirect_compaction_failure_reaches_the_continuing_model(
     )
 
     assert len(failing.requests) == 1
-    failure = "Error: Mid-turn compaction failed (summary unavailable); context was NOT compacted."
+    failure = "Error: Mid-turn compaction failed (summary unavailable); the live request was not compacted."
     messages = model.requests[1].messages
     if strict:
         tail = messages[len(model.requests[0].messages) :]

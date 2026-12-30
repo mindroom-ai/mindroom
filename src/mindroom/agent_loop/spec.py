@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from mindroom.tool_system.invocation import ToolCallContext
+from mindroom.tool_system.invocation import ToolCallContext, ToolSearchState
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -84,7 +84,8 @@ class RunContext:
     ``model_name`` is the configured model the run resolved, which its tool calls carry; a team's member runs carry
     the leader's. ``compaction_requests`` maps scopes to their queued mid-turn compaction requests.
     Team members share the leader's requests. None means the caller executes tools without a following model loop.
-    ``tool_output_reader`` lets the run's tools recall eligible tool results.
+    ``tool_output_reader`` lets the run's tools recall eligible tool results. ``tool_search_state`` deduplicates
+    portable search results; a member run gets fresh state when copied from the leader.
     """
 
     run_id: str
@@ -96,6 +97,7 @@ class RunContext:
     model_name: str | None = None
     compaction_requests: dict[HistoryScope, MidTurnCompactionRequest] | None = field(default_factory=dict)
     tool_output_reader: ToolOutputReader | None = None
+    tool_search_state: ToolSearchState = field(default_factory=ToolSearchState, init=False, repr=False, compare=False)
 
     @property
     def session_id(self) -> str:
@@ -125,6 +127,7 @@ class RunContext:
             model_name=self.model_name,
             compaction_requests=self.compaction_requests,
             tool_output_reader=self.tool_output_reader,
+            tool_search_state=self.tool_search_state,
             human_approved=execution is not None and execution.human_approved,
             approved_worker_digest=execution.approved_worker_digest if execution is not None else None,
             worker_approval_options=execution.worker_approval_options if execution is not None else None,

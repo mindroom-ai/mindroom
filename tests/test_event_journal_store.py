@@ -44,6 +44,7 @@ from mindroom.dispatch_source import (
 from mindroom.event_journal import (
     approval_calls,
     journal,
+    journal_rows,
     outbox,
     reads,
     reply_messages,
@@ -10463,7 +10464,7 @@ class TestHotQueriesAreIndexCovered:
             recorder = PlanRecorder(database)
             for room_id in (None, ROOM):
                 for after_receipt_order in (None, 1):
-                    journal.pending(
+                    journal_rows.pending(
                         cast("Transaction", recorder),
                         "principal",
                         limit=50,

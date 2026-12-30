@@ -30,7 +30,7 @@ from mindroom.config.runtime import (
     validate_tool_registry,
 )
 from mindroom.credentials.manager import get_runtime_credentials_manager, get_runtime_shared_credentials_manager
-from mindroom.event_journal import approval_calls, approval_grants
+from mindroom.event_journal import approval_decisions, approval_grants
 from mindroom.event_journal.approval_calls import ApprovalCall, BackgroundApprovalDecision, CallKey
 from mindroom.event_journal.approval_cards import ApprovalCardView, ApprovalDecisionMetadata
 from mindroom.event_journal.approval_continuations import ApprovalFailure
@@ -4019,7 +4019,7 @@ async def test_a_grant_receipt_and_its_decision_judge_the_deadline_at_one_instan
         assert (await _approve(manager, await _card(journal, manager, "granted"))).consumed
         deadline = time.time_ns() + 60 * 1_000_000_000
         monkeypatch.setattr(approval_grants, "time", SimpleNamespace(time_ns=lambda: deadline - 1))
-        monkeypatch.setattr(approval_calls, "time", SimpleNamespace(time_ns=lambda: deadline + 1))
+        monkeypatch.setattr(approval_decisions, "time", SimpleNamespace(time_ns=lambda: deadline + 1))
         await _card(journal, manager, "at-deadline", expires_at_ns=deadline)
         assert await _call_row(journal, "at-deadline") == ("approved", "@human:test")
     finally:

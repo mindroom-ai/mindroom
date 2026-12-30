@@ -1529,7 +1529,7 @@ async def test_the_embedder_is_built_off_the_event_loop(store: GraphitiStore) ->
     """A local embedder installs packages and loads a model when built, which must not stall every agent's replies."""
     built_on: list[threading.Thread] = []
 
-    def embedder(*_args: object) -> _HashEmbedder:
+    def embedder(*_args: object, **_kwargs: object) -> _HashEmbedder:
         built_on.append(threading.current_thread())
         return _HashEmbedder()
 
