@@ -10,7 +10,7 @@ from ddgs import DDGS
 from mindroom.logging_config import get_logger
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.logging_text import text_log_field
-from mindroom.tools.native_helpers import require_enabled_action, restrict_actions
+from mindroom.tool_system.native_helpers import require_enabled_action, restrict_actions
 
 if TYPE_CHECKING:
     from collections.abc import Callable

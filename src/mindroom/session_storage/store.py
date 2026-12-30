@@ -20,7 +20,7 @@ import math
 import sqlite3
 import stat
 import threading
-from collections import defaultdict
+from collections import defaultdict, deque
 from contextlib import closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import astuple, dataclass, field, fields, replace
@@ -447,7 +447,11 @@ class ConversationStore:
                     header, entries = _select_pg_log(connection, self.names, session_id)
                 return _decode_pg_log(header, entries)
         with self.transaction(write=False) as connection:
-            return self.read_log(connection, session_id)
+            if isinstance(connection, PostgresSession):
+                return self.read_log(connection, session_id)
+            rows = _select_sqlite_log(connection, self.names, session_id)
+        # A rollback-journal reader blocks commits until its transaction ends, not just until its queries finish.
+        return _decode_log(rows)
 
     def read_log(self, connection: Connection, session_id: str) -> _Load | None:
         """Read what a load of session ``session_id`` returns, in the caller's transaction."""
@@ -456,26 +460,7 @@ class ConversationStore:
             with connection.raw.pipeline() if PostgresBackend.pipeline_supported() else nullcontext():
                 header, entries = _select_pg_log(connection, names, session_id)
             return _decode_pg_log(header, entries)
-        row = connection.execute(
-            "SELECT session_state, metadata, created_at, COALESCE(updated_at, created_at) "  # noqa: S608
-            f"FROM {relation(connection, names.sessions)} WHERE session_id = ?",
-            (session_id,),
-        ).fetchone()
-        if row is None:
-            return None
-        owner = database_owner(connection, names)
-        return _Load(
-            owner=owner,
-            row=row,
-            runs=_read_runs(
-                connection,
-                names,
-                _load_condition(connection, names),
-                (session_id, session_id),
-                members_in_result=True,
-            ),
-            summary=_replay_summary(connection, relation(connection, names.log_summaries), session_id, owner.key),
-        )
+        return _decode_log(_select_sqlite_log(connection, names, session_id))
 
     def write_transaction[T](
         self,
@@ -1083,6 +1068,15 @@ class _Load:
     summary: ScopeSummary | None
 
 
+class _LogRows(NamedTuple):
+    """One session's replay rows, before JSON decoding and paused member copies."""
+
+    owner: HistoryScope
+    row: tuple[Any, ...]
+    entries: Iterable[tuple[Any, ...]]
+    latest: tuple[Any, ...] | None
+
+
 type _PgRows = Cursor[tuple[Any, ...]]
 
 
@@ -1092,6 +1086,25 @@ def _load_condition(connection: Connection, names: TableNames) -> str:
         f"run.session_id = ? AND ({_loads_sql('run', summaries)} OR run.parent_run_id IN "  # noqa: S608
         f"(SELECT top.run_id FROM {runs} AS top WHERE top.session_id = ? AND {_loads_sql('top', summaries)}))"
     )
+
+
+def _select_sqlite_log(connection: sqlite3.Connection, names: TableNames, session_id: str) -> _LogRows | None:
+    row = connection.execute(
+        "SELECT session_state, metadata, created_at, COALESCE(updated_at, created_at) "  # noqa: S608
+        f"FROM {relation(connection, names.sessions)} WHERE session_id = ?",
+        (session_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    owner = database_owner(connection, names)
+    condition = _load_condition(connection, names)
+    entries = _select_sqlite_runs(connection, names, f"{condition} ORDER BY run.seq", (session_id, session_id))
+    latest = connection.execute(
+        f"SELECT summary, created_at, id FROM {relation(connection, names.log_summaries)} "  # noqa: S608
+        "WHERE session_id = ? AND scope_key = ? ORDER BY id DESC LIMIT 1",
+        (session_id, owner.key),
+    ).fetchone()
+    return _LogRows(owner, row, entries, latest)
 
 
 def _select_pg_log(
@@ -1117,12 +1130,20 @@ def _decode_pg_log(header: _PgRows, entries: _PgRows) -> _Load | None:
     row = header.fetchone()
     if row is None:
         return None
-    kind, owner_id, text, at, row_id = row[4:]
-    summary = (
-        None if text is None else ScopeSummary(text=text, updated_at=datetime.fromtimestamp(at, UTC), row_id=row_id)
-    )
-    records = _with_members([entry.value for entry in _decode_pg_runs(entries)], [])
-    return _Load(HistoryScope(kind=kind, scope_id=owner_id), row[:4], [entry.run for entry in records], summary)
+    kind, owner_id = row[4:6]
+    return _decode_log(_LogRows(HistoryScope(kind=kind, scope_id=owner_id), row[:4], entries, row[6:]))
+
+
+def _decode_log(rows: _LogRows | None) -> _Load | None:
+    if rows is None:
+        return None
+    summary = None
+    if rows.latest is not None:
+        text, at, row_id = rows.latest
+        if text is not None:
+            summary = ScopeSummary(text=text, updated_at=datetime.fromtimestamp(at, UTC), row_id=row_id)
+    records = _with_members([entry.value for entry in _decode_runs(rows.entries)], [])
+    return _Load(rows.owner, rows.row, [entry.run for entry in records], summary)
 
 
 def _adopt_log(session: ConversationSession, loaded: _Load | None) -> None:
@@ -1819,7 +1840,7 @@ def _commit_pg_save(
     tools, changed_tools, trim_tools = _encode_tools(raw_tools, known)
     messages, changed_messages, trim_messages = _encode_messages(run_id, data["messages"], data["status"], known)
     copied = _run_copy(session_id, data, columns, messages, tools, {row[0] for row in folded})
-    _with_members([LoggedRun(0, copied)], [entry.value for entry in _decode_pg_runs(members)])
+    _with_members([LoggedRun(0, copied)], [entry.value for entry in _decode_runs(members)])
     run_args = (data.get("parent_run_id"), *astuple(columns), saved.updated_at, _digest(columns.record))
 
     with db.commit_pipeline():
@@ -2307,7 +2328,7 @@ def _logged_run(seq: int, decoded: Decoded[AnyRunRecord]) -> Decoded[LoggedRun]:
     return Decoded(LoggedRun(seq, decoded.value), decoded.complete)
 
 
-def _decode_pg_runs(rows: Iterable[tuple[Any, ...]]) -> list[Decoded[LoggedRun]]:
+def _decode_runs(rows: Iterable[tuple[Any, ...]]) -> list[Decoded[LoggedRun]]:
     return [
         _logged_run(
             seq,
@@ -2331,38 +2352,66 @@ def _decoded_runs(
     parameters: tuple[object, ...],
 ) -> list[Decoded[LoggedRun]]:
     """Decode runs in their replay view; each call parses its own copy of the JSON."""
-    if isinstance(connection, PostgresSession):
-        return _decode_pg_runs(_select_pg_runs(connection, names, condition, parameters))
-    rows = connection.execute(
-        f"SELECT seq, run_id, session_id, parent_run_id, {', '.join(_RECORD_COLUMNS)} "  # noqa: S608
-        f"FROM {relation(connection, names.log_runs)} AS run WHERE {condition}",
-        parameters,
-    ).fetchall()
-    run_ids = [run_id for _, run_id, *_ in rows]
-    messages = _rows_by_run(connection, names.log_messages, run_ids, "folded_by IS NULL")
-    tools = _rows_by_run(connection, names.log_tools, run_ids)
-    return [
-        _logged_run(seq, run_record(run_id, session_id, parent, RunColumns(*columns), messages[run_id], tools[run_id]))
-        for seq, run_id, session_id, parent, *columns in rows
-    ]
+    rows = (
+        _select_pg_runs(connection, names, condition, parameters)
+        if isinstance(connection, PostgresSession)
+        else _select_sqlite_runs(connection, names, condition, parameters)
+    )
+    return _decode_runs(rows)
 
 
-def _rows_by_run(
+def _select_sqlite_runs(
+    connection: sqlite3.Connection,
+    names: TableNames,
+    condition: str,
+    parameters: tuple[object, ...],
+) -> Iterator[tuple[Any, ...]]:
+    rows = deque(
+        connection.execute(
+            f"SELECT seq, run_id, session_id, parent_run_id, {', '.join(_RECORD_COLUMNS)} "  # noqa: S608
+            f"FROM {relation(connection, names.log_runs)} AS run WHERE {condition}",
+            parameters,
+        ),
+    )
+    run_ids = [row[1] for row in rows]
+    messages = _collect_rows_by_run(connection, names.log_messages, run_ids, "folded_by IS NULL")
+    tools = _collect_rows_by_run(connection, names.log_tools, run_ids)
+
+    def consume() -> Iterator[tuple[Any, ...]]:
+        # All SQL has completed; drop each run's raw payloads as decoding advances.
+        while rows:
+            row = rows.popleft()
+            run_id = row[1]
+            yield (*row, messages.pop(run_id, ()), tools.pop(run_id, ()))
+
+    return consume()
+
+
+def _collect_rows_by_run(
     connection: Connection,
     table: str,
     run_ids: list[str],
     condition: str = "TRUE",
-) -> dict[str, list[dict[str, Any]]]:
-    """Decode the ``data`` of ``table``'s rows of the runs ``run_ids`` that meet ``condition``, by run, in ``ord`` order."""
-    decoded: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
+) -> dict[str, list[str]]:
+    rows: defaultdict[str, list[str]] = defaultdict(list)
+    for run_id, data in _select_rows_by_run(connection, table, run_ids, condition):
+        rows[run_id].append(data)
+    return rows
+
+
+def _select_rows_by_run(
+    connection: Connection,
+    table: str,
+    run_ids: Sequence[str],
+    condition: str,
+) -> Iterable[tuple[Any, ...]]:
+    """Select raw JSON rows grouped by run and ordered by ``ord``."""
     predicate = matching(connection, "run_id")
-    for run_id, data in connection.execute(
+    return connection.execute(
         f"SELECT run_id, data FROM {relation(connection, table)} WHERE {condition} "  # noqa: S608
         f"AND {predicate} ORDER BY run_id, ord",
         (array(connection, run_ids),),
-    ):
-        decoded[run_id].append(json.loads(data))
-    return decoded
+    )
 
 
 def read_run_messages(
@@ -2373,8 +2422,10 @@ def read_run_messages(
     """Decode the unfolded stored messages of ``run_ids`` in ``ord`` order using the store's message codec."""
     if not run_ids:
         return {}
-    raw = _rows_by_run(connection, names.log_messages, list(run_ids), "folded_by IS NULL")
-    return {run_id: [Message.from_dict(item) for item in items] for run_id, items in raw.items()}
+    messages: dict[str, list[Message]] = {}
+    for run_id, data in _select_rows_by_run(connection, names.log_messages, run_ids, "folded_by IS NULL"):
+        messages.setdefault(run_id, []).append(Message.from_dict(json.loads(data)))
+    return messages
 
 
 def _loads_sql(alias: str, summaries: str) -> str:
@@ -2397,23 +2448,6 @@ def _after_latest_summary_sql(alias: str, summaries: str, *, barrier_only: bool 
         f"(SELECT row.through FROM {summaries} AS row WHERE row.session_id = {alias}.session_id "
         f"AND row.scope_key = {alias}.scope_key{barrier} ORDER BY row.id DESC LIMIT 1), 0)"
     )
-
-
-def _replay_summary(
-    connection: Connection,
-    summaries: str,
-    session_id: str,
-    owner_scope: str,
-) -> ScopeSummary | None:
-    """Return the text of the owner scope's latest summary row, which the session replays; a barrier has none."""
-    latest = connection.execute(
-        f"SELECT summary, created_at, id FROM {summaries} WHERE session_id = ? AND scope_key = ? "  # noqa: S608
-        "ORDER BY id DESC LIMIT 1",
-        (session_id, owner_scope),
-    ).fetchone()
-    if latest is None or latest[0] is None:
-        return None
-    return ScopeSummary(text=latest[0], updated_at=datetime.fromtimestamp(latest[1], UTC), row_id=latest[2])
 
 
 def store_fold(
