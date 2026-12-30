@@ -22811,6 +22811,7 @@ depends_on = ["mindroom.redaction"]
 path = "mindroom.logging_text"
 depends_on = [
     "mindroom.ai_policy",
+    "mindroom.constants",
     "mindroom.logging_config",
     "mindroom.redaction",
     "mindroom.tool_system.call_record",

@@ -1,6 +1,7 @@
 """Check the application log text decision independently of log formatting."""
 
 from contextlib import nullcontext
+from pathlib import Path
 
 import pytest
 
@@ -11,14 +12,21 @@ from mindroom.ai_policy import (
     subagent_ai_policy_scope,
     team_ai_policy_scope,
 )
+from mindroom.api.openai_compat import api_execution_identity
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
+from mindroom.constants import TEAM_MODEL_PREFIX
 from mindroom.llm.request_context import bind_logging_config
 from mindroom.logging_config import text_shape
 from mindroom.logging_text import text_log_field
 from mindroom.tool_system.call_record import recording_tool_call_summaries
 from mindroom.tool_system.runtime_context import member_tool_scope
-from mindroom.tool_system.worker_routing import ToolExecutionIdentity, bind_detached_execution_identity
+from mindroom.tool_system.worker_routing import (
+    ExecutionChannel,
+    ToolExecutionIdentity,
+    bind_detached_execution_identity,
+)
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 _PAYLOAD = "Synthetic single-agent test query"
 _SHAPE = {"query_shape": text_shape(_PAYLOAD)}
@@ -75,27 +83,48 @@ def test_configured_team_roster_cannot_become_less_restrictive_through_rebind(te
         assert text_log_field("query", _PAYLOAD) == _SHAPE
 
 
-@pytest.mark.parametrize("recipient", ["crew", "other"])
+@pytest.mark.parametrize(
+    ("channel", "recipient", "configured_team", "attributed"),
+    [
+        ("matrix", "other", None, True),
+        ("matrix", "crew", "crew", True),
+        ("openai_compat", f"{TEAM_MODEL_PREFIX}crew", "crew", True),
+        ("matrix", f"{TEAM_MODEL_PREFIX}crew", "crew", False),
+    ],
+)
 @pytest.mark.parametrize("removed", [False, True])
 def test_member_logging_requires_attribution_for_its_transport(
     text_config: Config,
+    tmp_path: Path,
+    channel: ExecutionChannel,
     recipient: str,
+    configured_team: str | None,
     *,
+    attributed: bool,
     removed: bool,
 ) -> None:
     """A fresh member or child scope does not stand in for the team or parent that answers for it."""
-    configured_team = "crew" if recipient == "crew" else None
     live = text_config.model_copy(deep=True)
     if removed:
-        del (live.teams if configured_team else live.agents)[recipient]
-    identity = ToolExecutionIdentity("matrix", recipient, None, None, None, None, None)
+        if configured_team:
+            del live.teams[configured_team]
+        else:
+            del live.agents[recipient]
+    identity = (
+        api_execution_identity(recipient, None, "synthetic-session", test_runtime_paths(tmp_path))
+        if channel == "openai_compat"
+        else ToolExecutionIdentity(channel, recipient, None, None, None, None, None)
+    )
     with (
         bind_detached_execution_identity(identity),
         member_tool_scope("first", "default"),
         bind_logging_config(lambda: live),
     ):
         with team_ai_policy_scope(text_config, ("first", "other"), team_name=configured_team):
-            assert text_log_field("query", _PAYLOAD) == (_SHAPE if removed else _TEXT)
+            assert text_log_field("query", _PAYLOAD) == (_TEXT if attributed and not removed else _SHAPE)
+            if attributed and not removed:
+                live.agents["other"].log_llm_requests = False
+                assert text_log_field("query", _PAYLOAD) == _SHAPE
         scope = (
             agent_ai_policy_scope(text_config, "first")
             if configured_team

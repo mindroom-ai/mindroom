@@ -1,6 +1,7 @@
 """Opt-in text fields for ordinary application logs, separate from request and tool records."""
 
 from mindroom.ai_policy import current_ai_policy_scope, payload_logging_opted_out
+from mindroom.constants import TEAM_MODEL_PREFIX
 from mindroom.logging_config import text_shape
 from mindroom.redaction import redact_sensitive_text
 
@@ -33,6 +34,7 @@ def _ordinary_text_allowed(*, allow_team: bool) -> bool:
         return False
     if live is None or not live.debug.log_llm_requests or any(name not in live.agents for name in scope.principals):
         return False
+    identity = current_execution_identity()
     attributed = set(scope.principals)
     for name, roster in scope.team_rosters:
         team = live.teams.get(name) if name is not None else None
@@ -40,7 +42,8 @@ def _ordinary_text_allowed(*, allow_team: bool) -> bool:
             return False
         if name is not None:
             attributed.add(name)
-    identity = current_execution_identity()
+            if identity is not None and identity.channel == "openai_compat":
+                attributed.add(f"{TEAM_MODEL_PREFIX}{name}")
     return (
         identity is None or {identity.agent_name, identity.recipient} <= attributed
     ) and not payload_logging_opted_out(live, live, None)
