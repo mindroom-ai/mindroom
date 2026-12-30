@@ -1247,6 +1247,102 @@ async def test_off_room_marked_caption_cannot_supersede_the_neighboring_photo(
     ) is (following != "joined")
 
 
+@pytest.mark.parametrize("earlier", ["legacy", "marked", "superseded-by-text"])
+@pytest.mark.parametrize("degraded", [False, True], ids=["full-history", "journal-fallback"])
+async def test_queued_media_caption_cannot_supersede_an_in_flight_photo(  # noqa: C901, PLR0915 - real dispatch and journal
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    earlier: str,
+    *,
+    degraded: bool,
+) -> None:
+    """A caption closes its own upload; only an independent request can supersede this earlier photo."""
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        seed_source=False,
+        scripts={"default": [answer("First."), answer("Second.")]},
+    )
+    turn.bot.config.agents["general"].thread_mode = "thread"
+    room = _room()
+    room.members_synced = True
+    turn.bot.client.rooms[_ROOM] = room
+    thread = "$thread:localhost"
+    visible = [
+        make_visible_message(event_id=thread, sender=_REQUESTER, body="Question"),
+        make_visible_message(sender=_AGENT_ID, body="Earlier reply", thread_id=thread),
+    ]
+    photos = {"first": image_bytes(), "second": image_bytes((80, 61))}
+
+    async def download(mxc: str, **_kwargs: object) -> nio.DownloadResponse:
+        return nio.DownloadResponse(body=photos[mxc.rsplit("/", 1)[-1]], content_type="image/png", filename="photo.png")
+
+    turn.bot.client.download = AsyncMock(side_effect=download)
+    gate = turn.bot._coalescing_gate
+    queued, reading_history, release_history = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    wait_for_debounce = gate._wait_for_debounce
+
+    async def debounce(key: CoalescingKey, entry: gate_module._GateEntry) -> gate_module._DebounceWaitResult:
+        await queued.wait()  # Let the first photo and the next opener enter within the same debounce window.
+        return await wait_for_debounce(key, entry)
+
+    async def full_history(*_args: object, **_kwargs: object) -> ThreadHistoryResult:
+        return thread_history_result(visible, is_full_history=True)
+
+    async def dispatch_history(*_args: object, **_kwargs: object) -> ThreadHistoryResult:
+        reading_history.set()
+        await release_history.wait()
+        if degraded:
+            return thread_history_result(
+                visible[:2],
+                is_full_history=False,
+                diagnostics={THREAD_HISTORY_DEGRADED_DIAGNOSTIC: True},
+            )
+        return await full_history()
+
+    monkeypatch.setattr(gate, "_wait_for_debounce", debounce)
+    monkeypatch.setattr(ConversationResolver, "_dispatch_thread_snapshot", dispatch_history)
+    monkeypatch.setattr(ConversationResolver, "fetch_thread_history", full_history)
+    fresh_text = earlier == "superseded-by-text"
+    mark = {"id": "second-send", "more": True}
+
+    async def arrive(source: str, timestamp: int, content: dict[str, object], kind: EventKind) -> None:
+        content |= {"m.relates_to": {"rel_type": "m.thread", "event_id": thread}, MID_TURN_MODE_KEY: "queue"}
+        visible.append(make_visible_message(event_id=source, content=content, timestamp=timestamp, thread_id=thread))
+        await _dispatch_room_message(turn, source, timestamp, content, kind=kind)
+        while gate.lanes.has_pending_source_event(source):  # noqa: ASYNC110 - wait for the event to join its gate
+            await asyncio.sleep(0.001)
+
+    first: dict[str, object] = {"msgtype": "m.image", "body": "first.png", "url": "mxc://localhost/first"}
+    second = first | {"body": "second.png", "url": "mxc://localhost/second", SUBMISSION_CONTENT_KEY: mark}
+    caption: dict[str, object] = {"msgtype": "m.text", "body": "A new request" if fresh_text else "Caption for second"}
+    if earlier == "marked":
+        first[SUBMISSION_CONTENT_KEY] = {"id": "first-send", "more": False}
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await arrive("$first", 2, first, EventKind.MEDIA)
+        if not fresh_text:
+            await arrive("$second", 3, second, EventKind.MEDIA)
+            caption[SUBMISSION_CONTENT_KEY] = mark | {"more": False}
+        queued.set()
+        await reading_history.wait()
+        await arrive("$caption", 4, caption, EventKind.MESSAGE)
+        assert gate.has_pending_source_event("$caption")
+        release_history.set()
+        await drain_coalescing(turn.bot)
+
+    assert [_current_images(request) for request in turn.models["default"].requests] == (
+        [[]] if fresh_text else [[photos["first"]], [photos["second"]]]
+    )
+    first_turn = await turn.bot._turn_store.get_turn_record("$first")
+    last_turn = await turn.bot._turn_store.get_turn_record("$caption")
+    assert first_turn is None if fresh_text else first_turn is not None and first_turn.source_event_ids == ("$first",)
+    assert last_turn is not None
+    assert last_turn.source_event_ids == (("$caption",) if fresh_text else ("$second", "$caption"))
+    for source in ("$first", *last_turn.source_event_ids):
+        assert not await turn.bot.journal_principal().is_pending(source)
+
+
 @pytest.mark.usefixtures("tools", "enforce_turn_authorization")
 @pytest.mark.parametrize("steer_first", [True, False], ids=["steer-first", "queue-first"])
 @pytest.mark.parametrize("send_kind", ["photo", "inherited-caption", "thread-steer-text", "thread-queue-text"])

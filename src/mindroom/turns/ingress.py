@@ -595,7 +595,11 @@ class TurnIngress:
             key,
             [pending_event],
             queues_other_run=partial(gate.queues_other_run, key),
-            queued_submission_for_another=partial(gate.queued_submission_for_another, room.room_id),
+            queued_close_blocks_supersession=partial(
+                gate.queued_close_blocks_supersession,
+                room.room_id,
+                protect_media=dispatch_event.raw_event is not None,
+            ),
         )
         if await self.deps.dispatcher.dispatch_turn(replace(turn, claims=(ticket.take_claim(),))):
             return TurnDispatchOutcome.INTENTIONALLY_IGNORED

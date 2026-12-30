@@ -899,7 +899,7 @@ class TurnDispatcher:
         for_another_participant = partial(
             self._for_another_participant,
             room,
-            queued_submission_for_another=prepared.turn.queued_submission_for_another,
+            queued_close_blocks_supersession=prepared.turn.queued_close_blocks_supersession,
         )
         if is_thread_history_degraded(thread_history):
             # Thread history degraded, so only pending journal events can prove a newer message.
@@ -1200,7 +1200,7 @@ class TurnDispatcher:
         source: Mapping[str, object],
         facts: IngressFacts,
         *,
-        queued_submission_for_another: Callable[[str], bool | None] | None = None,
+        queued_close_blocks_supersession: Callable[[str], bool | None] | None = None,
     ) -> bool:
         """Return whether a message may be for other agents or people only, so this agent may never answer it.
 
@@ -1214,10 +1214,10 @@ class TurnDispatcher:
             if marker.more:
                 return True  # An open part is not the newer send, even when it mentions this agent.
             if (
-                queued_submission_for_another is not None
-                and (other := queued_submission_for_another(event_id)) is not None
+                queued_close_blocks_supersession is not None
+                and (blocked := queued_close_blocks_supersession(event_id)) is not None
             ):
-                return other
+                return blocked
         voice = await self.deps.turn_store.prepared_voice_for_source(event_id)
         content = voice.to_content() if voice is not None else source.get("content")
         _, mentions = message_mention_addressing(

@@ -878,7 +878,11 @@ class CoalescingGate:
                 key,
                 follows_open_send=marker is not None and marker.more,
             ),
-            queued_submission_for_another=partial(self.queued_submission_for_another, key.room_id),
+            queued_close_blocks_supersession=partial(
+                self.queued_close_blocks_supersession,
+                key.room_id,
+                protect_media=any(pending.event.raw_event is not None for pending in pending_events),
+            ),
             # Follow-ups held back by a requester split waited on the response that just
             # finished; left pending, their notices would cut this turn short and hand its
             # unfinished work to the next requester's turn.
@@ -1063,13 +1067,26 @@ class CoalescingGate:
                 ):
                     refresh(closer, address)
 
-    def queued_submission_for_another(self, room_id: str, source_event_id: str) -> bool | None:
-        """Give replay checking the effective address of a queued close, if known."""
+    def queued_close_blocks_supersession(
+        self,
+        room_id: str,
+        source_event_id: str,
+        *,
+        protect_media: bool,
+    ) -> bool | None:
+        """Return whether a queued close can be ruled out as a replacement for the current turn."""
         for key, gate in self._gates.items():
             if key.room_id == room_id:
                 for window in self._queued_windows(gate):
                     for group in window:
                         if group[-1].source_event_id == source_event_id:
+                            # A caption of another upload cannot stand in for this turn's attachments.
+                            if (
+                                protect_media
+                                and len(group) > 1
+                                and any(item.pending_event.event.raw_event is not None for item in group)
+                            ):
+                                return True
                             return pending_event_addressing(self._submission_address(group))
         return None
 
