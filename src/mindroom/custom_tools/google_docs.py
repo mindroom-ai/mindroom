@@ -19,7 +19,7 @@ from mindroom.custom_tools.google_service import (
 )
 from mindroom.logging_config import get_logger
 from mindroom.oauth.google import google_oauth_provider
-from mindroom.tools.native_helpers import restrict_actions
+from mindroom.tool_system.native_helpers import restrict_actions
 
 if TYPE_CHECKING:
     from collections.abc import Callable

@@ -10,7 +10,7 @@ from mindroom.entity_resolution import entity_identity_registry
 from mindroom.personal_status.store import DEFAULT_LENGTH, new_status, save_status
 from mindroom.requester_identity import canonical_human_requester_id
 from mindroom.tool_system.authoring import Toolkit, tool
-from mindroom.tools.native_helpers import validate_action_params
+from mindroom.tool_system.native_helpers import validate_action_params
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY
 
 __all__ = ["PersonalStatusTools"]

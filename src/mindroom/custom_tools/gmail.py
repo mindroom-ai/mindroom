@@ -31,8 +31,8 @@ from mindroom.custom_tools.google_service import (
 from mindroom.file_access import resolve_agent_file
 from mindroom.logging_config import get_logger
 from mindroom.oauth.google import GOOGLE_GMAIL_SETTINGS_SCOPE, google_oauth_provider
+from mindroom.tool_system.native_helpers import require_non_empty, restrict_actions
 from mindroom.tool_system.tool_function import ToolGate
-from mindroom.tools.native_helpers import require_non_empty, restrict_actions
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Sequence

@@ -19,8 +19,7 @@ from mindroom.tool_system.declarations import (
     ToolStatus,
     bool_config_field,
 )
-from mindroom.tool_system.registration import register_tool_with_metadata
-from mindroom.tools.native_helpers import (
+from mindroom.tool_system.native_helpers import (
     UNSET,
     first_sql_statement,
     format_tabular_rows,
@@ -28,6 +27,7 @@ from mindroom.tools.native_helpers import (
     resolve_bool_toggle,
     restrict_actions,
 )
+from mindroom.tool_system.registration import register_tool_with_metadata
 
 if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction

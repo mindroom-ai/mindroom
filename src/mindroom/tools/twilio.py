@@ -15,8 +15,8 @@ from mindroom.tool_system.declarations import (
     ToolStatus,
     bool_config_field,
 )
+from mindroom.tool_system.native_helpers import restrict_actions
 from mindroom.tool_system.registration import register_tool_with_metadata
-from mindroom.tools.native_helpers import restrict_actions
 
 if TYPE_CHECKING:
     from twilio.rest import Client
