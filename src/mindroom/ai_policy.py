@@ -449,11 +449,8 @@ def selectable_models(
 
 def immediate_switch_models(pinned: Config, live: Config, entity: str, candidates: Iterable[str]) -> frozenset[str]:
     """Filter retained routes by both configs and the running turn's scope, not live alias availability."""
-    with (
-        entity_ai_policy_scope(pinned, entity),
-        entity_ai_policy_scope(live, entity),
-        refresh_active_ai_policy_scope(live),
-    ):
+    # Refresh the caps of the turn's principals without adding newly configured team members.
+    with entity_ai_policy_scope(pinned, entity), refresh_active_ai_policy_scope(live):
         accepted = allowed_tags(live.ai_policy, "chat")
         return frozenset(
             name

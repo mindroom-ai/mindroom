@@ -103,14 +103,15 @@ async def handle_room_model_command(  # noqa: C901, PLR0911 - one answer per out
         assert error is not None
         return error
 
+    reset_read = (
+        await refresh_room_setting(MODEL, client, runtime_paths, room_id, force=True, put_state=None) if reset else None
+    )
     if await room_admin_power_user(client, room_id, (requester_user_id, sender_user_id)) is None:
         return "❌ Room admin only."
 
+    if reset_read is not None and reset_read.ok and reset_read.value is None:
+        return "This room has no model override."
     model_name = None if reset else requested
-    if model_name is None:
-        read = await refresh_room_setting(MODEL, client, runtime_paths, room_id, force=True, put_state=None)
-        if read.ok and read.value is None:
-            return "This room has no model override."
     refusal = None
 
     def write_allowed() -> bool:

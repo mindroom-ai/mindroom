@@ -707,6 +707,30 @@ async def test_room_model_command_reads_the_room_before_it_answers(tmp_path: Pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("has_override", [True, False])
+async def test_room_model_reset_checks_power_after_reading_state(tmp_path: Path, has_override: bool) -> None:
+    """A demotion during the model read must prevent a reset or its no-op acknowledgement."""
+    homeserver = _homeserver()
+    key = ROOM_SETTINGS_EVENT_TYPE, "model"
+    original = {"value": "large"} if has_override else {}
+    homeserver.events[key] = original
+    client = homeserver.client()
+    context = _room_model_context(tmp_path, client)
+    read_state = client.room_get_state_event.side_effect
+
+    async def read(room_id: str, event_type: str, state_key: str = "") -> object:
+        result = await read_state(room_id, event_type, state_key)
+        if (event_type, state_key) == key:
+            homeserver.events["m.room.power_levels", ""] = {"users_default": 0}
+        return result
+
+    client.room_get_state_event.side_effect = read
+    assert await _run_room_model_command(context, "@admin:localhost", "reset") == "❌ Room admin only."
+    assert homeserver.events[key] == original
+    client.room_put_state.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("scope", ["global-only", "configured", "joined"])
 async def test_room_model_filters_before_writing_even_outside_setters_scope(
     tmp_path: Path,
