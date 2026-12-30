@@ -158,7 +158,7 @@ A subagent job waits to continue while its bot has not completed its first sync,
 The 10 minutes a job waits for unresolved access count from the first pass of the current process that found it so, so each restart starts them again.
 Tool hooks see a continuation as a `continue_subagent` call whose message is the cut-short turn's task.
 What a cut-short turn was sent is cut at 8,000 characters in the continuation prompt, which for a continuation cut short after its own calls is the prompt it was sent, the earlier run's account included.
-A requester's access that turns unresolved while a continuation is being saved leaves the job waiting with that continuation counted, so restarts may end the job one continuation sooner; it never runs without access.
+If the requester's access becomes unresolved while a continuation is being saved, the job does not launch, and a successful rollback leaves it waiting without counting that continuation.
 A bot that left the job's room and rejoined it while MindRoom was down counts as joined.
 A saved job stays readable only while its tool's registered factory keeps the module and name the job was built from, so moving or renaming a factory makes that tool's saved jobs unavailable after the upgrade.
 Only functions of toolkits MindRoom assembles become jobs; the knowledge search, skill access, and team delegation functions MindRoom adds beside those toolkits execute inline.
