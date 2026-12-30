@@ -51,6 +51,13 @@ The archive is kept intact for inspection or manual recovery; back it up and del
 
 ## PostgreSQL for sessions and workflows
 
+SQLite is a good fit for a single local runtime with light traffic.
+If concurrent session writes drive up tail latency, test PostgreSQL for sessions under representative load at your actual database network latency.
+Network round trips can offset the gains, so evaluate workflows and the journal separately.
+Keep PostgreSQL `synchronous_commit` on and start with a modest [connection pool](#connection-pools).
+The [event journal](#event-journal) still has its own database settings and URL, and PostgreSQL does not replace [persistent local state](#data-persistence).
+Run one runtime per journal and keep any PostgreSQL [workflow schema](#workflow-runs) bound to its journal.
+
 Install the `postgres` extra and set a PostgreSQL connection URL in `MINDROOM_DATABASE_URL` in the runtime environment or in the `.env` next to `config.yaml`.
 Selecting `postgres` without a usable URL prevents MindRoom from starting.
 Set `database.database_url_env` (string, default `MINDROOM_DATABASE_URL`) to use a different variable for both stores, or set `session_storage.database_url_env` or `workflow_runs.database_url_env` to override it for one store (both default to `null`, which inherits the shared setting).
@@ -66,7 +73,6 @@ workflow_runs:
 
 This example reads the session URL from `MINDROOM_DATABASE_URL` and the workflow URL from `WORKFLOWS_DATABASE_URL`.
 Restart MindRoom to apply changes to either store's effective database settings, including settings inherited from `database`.
-The [event journal](#event-journal) has its own database settings and URL.
 
 ### Connection pools
 
