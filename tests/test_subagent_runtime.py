@@ -136,9 +136,9 @@ async def test_revocation_waits_for_resolving_room_membership(tmp_path: Path) ->
         membership.state = "member"
         await start_delegation_job(runtime, delegation_child(fixture), owner=fixture.owner, operation=operation)
         for state, grant, running in (
-            ("pending", "pending", True),
+            ("pending", "membership_pending", True),
             ("member", "allowed", True),
-            ("pending", "pending", True),
+            ("pending", "membership_pending", True),
             ("stranger", "denied", False),
         ):
             membership.state = state
