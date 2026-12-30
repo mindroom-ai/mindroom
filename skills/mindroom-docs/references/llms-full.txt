@@ -32249,18 +32249,12 @@ When moving TTS to Realtime, check the [OpenAI tool's supported formats and voic
 
 ### Transcription compatibility
 
-The [OpenAI transcription endpoint](https://developers.openai.com/api/reference/resources/audio/subresources/transcriptions/methods/create) documents `json` for `gpt-transcribe`, and `gpt-live-transcribe` does not support that endpoint.
+- **OpenAI toolkit:** The toolkit requests `response_format="text"`, but the [OpenAI transcription endpoint](https://developers.openai.com/api/reference/resources/audio/subresources/transcriptions/methods/create) documents `json` for `gpt-transcribe`, so verify compatibility before changing or clearing `transcription_model`.
+- **`voice.stt`:** MindRoom expects JSON and passes the `extra_kwargs` options below through as request fields.
+  When switching to `gpt-transcribe`, remove any `extra_kwargs.response_format` override or set it to `json`, and remove legacy fields such as `timestamp_granularities`, `known_speaker_names`, and `known_speaker_references`.
+- **Cascaded call STT:** Set only options supported by the LiveKit adapter in `stt.extra_kwargs`, not raw API fields such as `response_format` or `known_speaker_names`.
 
-- **OpenAI toolkit:** Changing `transcription_model` or clearing its pin is not enough on MindRoom versions where `openai_transcribe_audio()` always requests the `text` response format.
-  Use a MindRoom version whose toolkit requests and reads JSON for `gpt-transcribe`, or use another transcription tool.
-- **`voice.stt`:** When switching to `gpt-transcribe`, remove any `extra_kwargs.response_format` override (such as `diarized_json` or `verbose_json`) or set it to `json`.
-  Remove legacy options such as `timestamp_granularities`, `known_speaker_names`, and `known_speaker_references`, and omit the old `language` hint to let OpenAI detect the language.
-  Set [`calls.transcripts.languages`](https://docs.mindroom.chat/voice-calls/#call-transcripts) to `[]`: MindRoom sends the first entry as `language` even if `voice.stt.extra_kwargs` has no hint.
-  Omit any dictation client's `language` hint unless your MindRoom version sends it as `languages`.
-- **Cascaded call STT:** Use a MindRoom version with a LiveKit OpenAI adapter that requests JSON for `gpt-transcribe` (for example, `livekit-plugins-openai` 1.8.11).
-  Do not copy raw OpenAI request fields such as `response_format` or `known_speaker_names` into `stt.extra_kwargs`; the keys there must be supported by the LiveKit adapter.
-
-`gpt-transcribe` does not return diarized speaker labels or the legacy word and segment timestamps, so use a separate transcription workflow if you need them.
+`gpt-transcribe` does not return diarized speaker labels or word- or segment-level timestamps, so use a separate transcription workflow if you need them.
 
 ## Requester-only goal waits
 
