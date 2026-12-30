@@ -20,15 +20,37 @@ _LEAVES = {ast.Constant, str, type(None)}  # Global/nonlocal names and missing d
 type _ChildScope = tuple[ast.AST, Sequence[ast.AST], set[str]]
 
 
-def statement_nodes(body: Sequence[ast.stmt], *, descend_scopes: bool = False) -> Iterator[ast.stmt]:
-    """Walk statement suites without visiting expressions or, by default, nested scope bodies."""
+def owning_module(name: str, declared: set[str]) -> str | None:
+    """Return the nearest declared Tach module that contains a source module."""
+    while name:
+        if name in declared:
+            return name
+        name = name.rpartition(".")[0]
+    return None
+
+
+def is_type_checking_guard(test: ast.expr) -> bool:
+    """Recognize a bare or qualified TYPE_CHECKING guard."""
+    return (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
+        isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+    )
+
+
+def statement_nodes(
+    body: Sequence[ast.stmt],
+    *,
+    descend_scopes: bool = False,
+    runtime_only: bool = False,
+) -> Iterator[ast.stmt]:
+    """Walk statement suites without visiting expressions, optionally skipping type-only branches."""
     pending = list(body)
     while pending:
         node = pending.pop()
         yield node
         kind = type(node)
         if kind in (ast.If, ast.For, ast.AsyncFor, ast.While):
-            pending.extend(node.body)
+            if not (runtime_only and kind is ast.If and is_type_checking_guard(node.test)):
+                pending.extend(node.body)
             pending.extend(node.orelse)
         elif kind in (ast.Try, ast.TryStar):
             pending.extend(node.body)

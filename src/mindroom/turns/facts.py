@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
+from mindroom.coalescing.policy import submission_marker_from_source
 from mindroom.commands.parsing import CommandType, command_input, command_parser, parse_goal_text
 from mindroom.constants import ROUTER_AGENT_NAME, VOICE_RAW_AUDIO_FALLBACK_KEY
 from mindroom.dispatch_source import (
@@ -164,14 +165,25 @@ class IngressFacts:
         )
 
     def mid_turn_mode(self, event: PreparedIngress) -> MidTurnMode:
-        """Resolve the sent mode without letting a relay's address promote a textless upload to Steer."""
+        """Resolve the sent mode or its default, without steering before a submission's last part."""
         default = MidTurnMode.STEER if not self.in_contact_room and self.origin._human_authored else MidTurnMode.AUTO
         content = event.source.get("content")
+        if default is MidTurnMode.STEER:
+            raw_audio_fallback = (
+                event.payload_trusted
+                and isinstance(content, dict)
+                and content.get(VOICE_RAW_AUDIO_FALLBACK_KEY) is True
+            )
+            if raw_audio_fallback or (
+                (media := event.raw_event) is not None
+                and not self.mention_names
+                and not extract_media_caption(media, default="").strip()
+            ):
+                default = MidTurnMode.AUTO
         mode = mid_turn_mode(content, default)
-        if event.payload_trusted and isinstance(content, dict) and content.get(VOICE_RAW_AUDIO_FALLBACK_KEY) is True:
-            return MidTurnMode.AUTO if mode is MidTurnMode.STEER else mode
-        if mode is MidTurnMode.STEER and (media := event.raw_event) is not None and not self.mention_names:
-            return mode if extract_media_caption(media, default="").strip() else MidTurnMode.AUTO
+        # The recipient may be named only in a later caption.
+        if mode is MidTurnMode.STEER and (marker := submission_marker_from_source(event.source)) and marker.more:
+            return MidTurnMode.AUTO
         return mode
 
     @property

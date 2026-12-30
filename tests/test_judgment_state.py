@@ -16,7 +16,7 @@ from mindroom.judgment.state import (
     build_judgment_request,
     fit_judgment_request,
 )
-from mindroom.participation import PARTICIPATION_QUESTION
+from mindroom.participation.gate import PARTICIPATION_QUESTION
 
 
 def test_participation_request_has_stable_hashes_and_complete_context() -> None:

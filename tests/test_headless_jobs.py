@@ -16,11 +16,12 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from mindroom import _headless_workflow, agents, headless
+from mindroom import agents, headless
 from mindroom.delegation.cost import received_delegation_ids, stored_receipts
 from mindroom.event_journal.store import ToolJobStore
 from mindroom.event_journal.write_queue import CLOSED_MESSAGE
 from mindroom.headless import HeadlessSession
+from mindroom.headless_runtime import workflow as _headless_workflow
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
 from mindroom.history.session_context import create_scope_session_storage
 from mindroom.history.types import HistoryScope

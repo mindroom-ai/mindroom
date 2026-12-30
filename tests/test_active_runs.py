@@ -29,7 +29,7 @@ from mindroom.matrix.event_types import ACTIVE_RUNS_EVENT_TYPE
 from mindroom.matrix.identity import MatrixID
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
-from mindroom.participation import ParticipationGate
+from mindroom.participation.gate import ParticipationGate
 from mindroom.reply_turn.request import ResponseRequest, response_typing_indicator
 from mindroom.response_lifecycle import ResponseLifecycleCoordinator
 from mindroom.response_runner import ResponseRunner, _LockedTurn, _TeamResponseRequest

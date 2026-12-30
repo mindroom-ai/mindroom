@@ -31,7 +31,7 @@ from mindroom.matrix.identity import MatrixID
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE, ROUTE_PROMPT_STRUCTURED_KEY, ROUTE_VOICE_TRANSCRIPTS_KEY
 from mindroom.message_target import MessageTarget
-from mindroom.routing_judgment import ResponderSelection
+from mindroom.router.judgment import ResponderSelection
 from mindroom.turn_policy import DispatchPlan
 from mindroom.turn_record import TurnRecord
 from mindroom.voice.handler import prepare_voice_message

@@ -18,8 +18,8 @@ from mindroom.llm.events import ToolStarted
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import DeferredTools, ModelRequest, NativeCompactionReplay, RequestOverrides
-from mindroom.participation import ParticipationDecision, ParticipationGate
-from mindroom.participation_hook import _parse_decision, participation_hook
+from mindroom.participation.gate import ParticipationDecision, ParticipationGate
+from mindroom.participation.hook import _parse_decision, participation_hook
 from mindroom.providers.tool_policy import disables_tools
 from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.runtime_context import DetachedRequesterContext

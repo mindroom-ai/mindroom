@@ -29,7 +29,7 @@ from mindroom.memory.contracts import MemoryExposure
 from mindroom.message_target import MessageTarget
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import ResponseSources
-from mindroom.routing_judgment import ResponderSelection
+from mindroom.router.judgment import ResponderSelection
 from mindroom.tool_system.plugins import config_plugins, publish_plugins
 from mindroom.tool_system.runtime_context import member_tool_scope, tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity

@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 
 __all__ = ["ApprovalHandler", "HeadlessApprovalDecision", "HeadlessApprovalRequest", "InlineApprovals"]
 
-logger = get_logger(__name__)
+logger = get_logger("mindroom._headless_approvals")
 _DECLINED = "Tool approval declined."
 
 

@@ -1707,6 +1707,8 @@ Container `env_file`/`--env-file` injection sets process variables and therefore
 | `MINDROOM_LOG_FORMAT` | `text` for readable logs or `json` for structured logs | `text` |
 | `NO_COLOR` | Any nonempty value disables console colors and styled tracebacks; installed background services set this to `1` | _(unset)_ |
 
+`mindroom config init` and first-run `mindroom run` generate a credential encryption key only when writing a new or replacement `.env`, the storage root is missing or empty, and no key is set.
+
 ### Matrix
 
 | Variable | Description | Default |
@@ -1839,6 +1841,7 @@ agents:
 | `role` | string | `""` | System prompt describing the agent's purpose and expertise |
 | `model` | string | `"default"` | Key of an entry under `models:` |
 | `allow_ai_tags` | list of tags, `"any"`, or `null` | `null` | Restrict AI destinations for this agent; see [Agent Trust Zones](https://docs.mindroom.chat/ai-policy/#agent-trust-zones-allow_ai_tags) |
+| `log_llm_requests` | bool or `null` | `null` | Set `false` to omit this agent’s payloads from [debug logging](https://docs.mindroom.chat/deployment/operational-log-events/#debug-logging); `true` and `null` follow global settings |
 | `cheap_model` | string or null | `null` | Cheaper model key this agent may switch to; used by `cold_cache`. Inherits `defaults.cheap_model`. See [Cold-Cache Model](https://docs.mindroom.chat/configuration/models/#cold-cache-model) |
 | `default_subagent_model` | string or null | `null` | Alias under `models:` (optionally `name@level`) for new self-copies started by `run_subagent` (when the agent lists itself in `delegate_to`) or workflow `agent()` when neither the call nor its profile specifies a model. Delegations to other named agents are unaffected, `continue_subagent` keeps the child's saved model, and changes apply only to new self-copies |
 | `allowed_subagent_models` | list of strings or null | `null` | Nonempty list of distinct aliases under `models:` (without `@<level>`) that this agent may select for subagents and workflow `agent()` calls, including follow-ups; `null` allows all configured models. If this agent can run self-copies, include its own model alias or set `default_subagent_model` to an allowed model. To delegate to a named agent whose own model is outside the list, pass an allowed `model` explicitly |
@@ -3909,7 +3912,6 @@ A message addressing only other joined agents or people neither sends a wrap-up 
 Outside a thread in a `mentions` room, an unmentioned message gets neither notice nor ⏳ unless the person being answered uses it to Steer (see [Reply Mode](#reply-mode)).
 A person's edit of a text message still waiting in the coalescing queue decides it again, though a ⏳ already on it stays; an edited media caption, or a message not yet queued, is not decided again.
 A transcribed voice message for someone else sends no notice and gets no ⏳.
-A voice message without a transcript cannot directly Steer a reply.
 Set `defaults.mid_turn` or `agents.<name>.mid_turn` to let a judge decide whether messages sent as Auto and messages from other people can wait until the task finishes.
 Queue always bypasses the judge, whoever sends it.
 An omitted or `null` per-agent block inherits `defaults.mid_turn`, and per-agent fields override the corresponding default fields.
@@ -3979,8 +3981,10 @@ With `defer_reaction` set, each message that can wait gets that reaction once.
 ### Steer, Queue and Auto
 
 A client chooses what a message does when it arrives during a reply by adding `io.mindroom.mid_turn` to its content, with the value `steer`, `queue`, or `auto`.
+An explicit mode applies to attachments and voice messages too, even without a caption or transcript.
 If the mode is missing or unknown, a person's message defaults to Steer outside [contact rooms](https://docs.mindroom.chat/agent-contacts/).
 Messages in contact rooms and messages from agents or automations default to Auto.
+An upload with neither a caption nor a mention, or a voice message without a transcript, also defaults to Auto.
 When messages are combined into one turn, each uses its own explicit mode or default: any Steer makes the batch Steer, all Queue makes it Queue, and otherwise it is Auto.
 There is no config setting for this; the mode travels on each message.
 
@@ -3993,7 +3997,8 @@ The person being answered can steer without a mention, even when several agents 
 The current human requester of a scheduled task can steer its visible or silent run by sending a Steer message in the same conversation.
 A substantive edit through the `scheduler` tool can transfer steering to the human who requested the edit.
 In room mode, even a human reply sent in a thread joins the room conversation and cannot steer a scheduled run in its own thread.
-Other Steer messages are handled as Auto, including an upload without text or a mention, or a voice message without a transcript.
+Other Steer messages are handled as Auto.
+Each part before the last in a multi-part send uses Auto instead of Steer, because a later caption may name the recipient.
 If the model has not started producing output or doing work, Steer can stop the reply immediately; otherwise it lets the current tool batch finish.
 A reply cut short keeps its text and tool calls so far, with no wrap-up notice or summary.
 If you do not address anyone, the agent you stopped answers unless the room steward routes the message or the usual [reply rules](#reply-mode) give the thread to another agent or team.
@@ -5761,8 +5766,8 @@ agents:
 
 | Function | Notes |
 | --- | --- |
-| `scheduler(action="create", message, new_thread, execute_at=None, delay_seconds=None, cron=None, description=None, timezone=None, history_limit=None, silent=False, model=None)` | Provide `new_thread` and exactly one of `execute_at`, `delay_seconds`, or `cron` |
-| `scheduler(action="edit", task_id, message=None, description=None, execute_at=None, delay_seconds=None, cron=None, timezone=None, history_limit=None, clear_history_limit=False, silent=None, model=None)` | Patch semantics: omitted arguments keep current values; schedule type (`once` vs `cron`) cannot change |
+| `scheduler(action="create", message, new_thread, execute_at=None, delay_seconds=None, cron=None, description=None, timezone=None, history_limit=None, silent=False, model=None, skip_if_running=None)` | Provide `new_thread` and exactly one of `execute_at`, `delay_seconds`, or `cron` |
+| `scheduler(action="edit", task_id, message=None, description=None, execute_at=None, delay_seconds=None, cron=None, timezone=None, history_limit=None, clear_history_limit=False, silent=None, model=None, skip_if_running=None)` | Patch semantics: omitted arguments keep current values; schedule type (`once` vs `cron`) cannot change |
 | `scheduler(action="list")` | Lists pending tasks in the current room or thread |
 | `scheduler(action="cancel", task_id)` | Cancels one pending task by ID |
 | `schedule_tool_call(tool_name, arguments_json, execute_at, description)` | Offered when the agent has an approval-gated tool (or via `include_tools`); see [Pre-Approved Tool Calls](#pre-approved-tool-calls) |
@@ -5777,6 +5782,17 @@ agents:
 - `description` sets a short label for listings and defaults to the trimmed `message`.
 - `timezone` accepts an IANA timezone name and defaults to the scheduling agent's configured timezone.
 - `history_limit` caps how many recent messages each run sees: `0` for none, a positive integer for that many, unset for unlimited history; on edits, pass `clear_history_limit=True` to remove an existing limit.
+- `skip_if_running=True` skips a recurring wake when MindRoom can see still-pending work from an earlier wake of that same schedule.
+  A skipped occurrence advances the schedule without posting or being replayed.
+  New recurring schedules skip overlaps by default; pass `skip_if_running=False` on creation or edit to allow overlapping runs.
+  Stored recurring schedules without this setting allow overlaps.
+  This setting does not block unrelated schedules or a first wake behind other work.
+  Only work admitted for processing counts, not a wake or responder handoff still in transit through Matrix.
+  Selected or approval-paused work counts regardless of bot readiness.
+  A queued wake counts for a clear, ready responder or for an ordinary posting agent's own unmentioned wake when that agent is ready.
+  A queued handoff requires a ready, joined recipient and a sender that is still managed, even if the room's steward changed.
+  This is best effort: a wake with several possible responders and no selected turn may overlap.
+  Retries of an already-prepared Matrix transaction do not check for overlap again.
 - `silent=True` turns on [silent delivery](#silent-delivery); defaults to `False`.
 - `model` picks a model alias (or `name@level`) for each run; see [Model selection](#model-selection).
 
@@ -5960,7 +5976,9 @@ scheduler_catch_up_grace_seconds: 3600  # default; 0 disables catch-up
 ```
 
 Recurring progress is kept in `tracking/recurring_schedules/` under the storage directory, which must persist across restarts.
-Without it, or after a schedule edit, MindRoom resumes from the next future occurrence without replaying past ones.
+Without it, MindRoom resumes from the next future occurrence without replaying past ones.
+Schedule edits reset progress, including when a different editor takes over as creator.
+Changing only `skip_if_running` with the same creator preserves progress and any already-prepared delivery.
 Restarts do not post the same trigger twice.
 For `schedule:fired` hooks that run more than once for the same occurrence, see [Hooks](https://docs.mindroom.chat/hooks/#event-notes).
 
@@ -16172,7 +16190,7 @@ Without an owner device, encrypted messages cannot be read, and the homeserver s
 `matrix_user_write(action, room_id=None, user_id=None, message=None, event_id=None, thread_id=None, emoji=None, attachment=None, name=None)` acts as the requester in any turn that runs for them, such as a chat with the agent, one of their scheduled tasks, a hook or trigger, or a team run, but not through the MCP gateway.
 In a shared room, everyone in that room sees what the agent posts from the requester's account.
 Whether a call asks the requester first is decided by the [approval rules](https://docs.mindroom.chat/tool-approval/), as for any tool, so with no rule that requires approval and `tool_approval.default: auto_approve`, an unattended turn such as a scheduled task writes as the requester too.
-A deployment that wants a card for every write sets:
+A deployment that wants a card for every write sets this rule, which the `mindroom config init` starter config already includes:
 
 ```yaml
 tool_approval:
@@ -16197,7 +16215,7 @@ A rule with `arguments` (or a `script` rule) can decide per call from the argume
 What it sends shows as the requester's to everyone, but MindRoom never takes it as the requester speaking: it starts no reply, runs no command, and approves or denies nothing, so the agent talks to other agents as itself.
 Without an owner device, the tool refuses to send, react, or edit in an encrypted room.
 
-Add `matrix_user` to an agent's tools, then [connect your Matrix account](https://docs.mindroom.chat/connections-portal/#matrix-account).
+Add `matrix_user` to an agent's tools (the `mindroom config init` starter agent already has it; new hosted instances do not), then [connect your Matrix account](https://docs.mindroom.chat/connections-portal/#matrix-account).
 A generated personal agent uses its active Encrypted rooms device first, if it has one; otherwise it uses your personal login, then the operator's application service only if you have no saved login.
 A saved login that no longer works must be reconnected in Connections; it does not fall back to the application service.
 
@@ -21003,7 +21021,7 @@ The issuer and browser verification links must use HTTPS or loopback HTTP.
 An issuer on a separate origin receives its own OAuth requests directly.
 If the public origin changes, reconnect logins routed through the internal homeserver; logins that go directly to their issuer keep working as long as `MATRIX_HOMESERVER` is unchanged and still usable.
 On an existing deployment, plan a migration before enabling the key: setting it makes existing plaintext credentials and the egress broker's plaintext CA key unreadable.
-If the homeserver returns HTTP 403 for registration (as `mindroom.chat` currently does), ask its administrator to allow MindRoom's loopback redirect `http://127.0.0.1/mindroom-device-login`.
+If the homeserver returns HTTP 403 for registration, ask its administrator to allow MindRoom's loopback redirect `http://127.0.0.1/mindroom-device-login`.
 
 ## Model Accounts
 
@@ -31432,6 +31450,7 @@ The session volume cannot be the main storage root, contain a worker-writable tr
 ### Backups
 
 Back up the whole storage directory, and keep `tracking/` on persistent storage.
+If `MINDROOM_CREDENTIALS_ENCRYPTION_KEY` is set, for example in the `.env` that `mindroom config init` writes, back it up too: saved credentials cannot be read without it.
 When `MINDROOM_SESSION_STORAGE_PATH` is set in a container, mount that path on persistent storage and back it up too.
 The [conversation storage v2 upgrade notes](https://docs.mindroom.chat/deployment/upgrades/#upgrading-to-conversation-storage-v2) cover the `<name>.db.pre-storage-v2` backups it leaves beside each conversation database and what a database restored from a backup taken before that upgrade needs when it converts again.
 The [one-owner upgrade notes](https://docs.mindroom.chat/deployment/upgrades/#upgrading-to-one-owner-per-conversation-database) cover the `<name>.db.pre-storage-v4` backups that upgrade leaves.
@@ -32212,6 +32231,12 @@ A retention edit made while idle takes effect on the next logged request.
 
 Request logs hold each request as MindRoom hands it to the provider's client library, with its prompts, messages, tools, and attachments (on Gemini, in google-genai's field names and without the settings under `http_options`), beside the model parameters and requester and source Matrix event metadata.
 Credentials such as tokens, cookies, passwords, API keys, authorization headers, and PEM private keys are redacted, but these files can still contain sensitive prompt, argument, and result data, so leave the flag disabled unless you are actively debugging.
+
+Set [`agents.<name>.log_llm_requests: false`](https://docs.mindroom.chat/configuration/agents/#configuration-options) to omit that agent’s provider request and response records and the full prepared prompt in DEBUG output.
+Its tool records still show timing and outcome but omit arguments, results, and exception text, including from the `tool_call_failed` warning.
+Tool successes are still recorded only when global request logging is enabled, and a team request omits payloads if any participating agent opts out.
+This setting does not change conversation history or remove existing records, and it does not control ordinary provider retry and fallback warnings or third-party diagnostics.
+Team prompt and reply previews still appear in the `team_prompt_preview` and `team_response_preview` INFO events, and the full text of long team replies still appears in the `team_response_full` DEBUG event.
 
 Export `MINDROOM_TIMING=1` before startup to log timing for tool calls and one INFO-level `Dispatch pipeline timing` summary per turn, including `time_to_model_request_ms` and context, queue, payload, agent-build, and model spans.
 A reply whose tool call waited more than 1.5 seconds for a worker to start, or whose worker failed to start, also carries `worker_wait_ms`, the longest such wait, which matches `wait_ms` of that start's [`worker_cold_start`](#worker_cold_start) record; a streamed reply also shows a warmup notice during that wait.
@@ -33025,7 +33050,7 @@ Create a starter `config.yaml` and `.env` with the personal Mind agent, starter 
 | `--provider` | Default model provider: `anthropic`, `azure`, `bedrock_claude`, `claude_code`, `codex`, `github_copilot`, `kimi`, `llama.cpp`, `ollama`, `openai`, `openrouter`, or `vertexai_claude`. Omitting it in an interactive terminal (without `--no-input` or `--print`) runs the provider auto-detection wizard for both `mindroom.chat` and `self-hosted`; piped `self-hosted` still prompts for the preset, while non-interactive `mindroom.chat` defaults to `openai`. |
 | `--print` | Print the generated `config.yaml` with syntax highlighting without writing `config.yaml`, `.env`, or starter workspace files. |
 | `--no-input` | Never prompt: keep an existing `config.yaml` unchanged, create anything missing, and use `openai` unless `--provider` is given. |
-| `--force` | Overwrite without asking: replaces `config.yaml`, `.env` (including API keys and pairing credentials), the Mind starter workspace files such as `MEMORY.md` and `USER.md`, and the `AGENTS.md` beside the config; back up anything you want to keep first. |
+| `--force` | Overwrite without asking: replaces `config.yaml`, `.env` (keeps its credential encryption key but replaces API keys and pairing credentials), the Mind starter workspace files such as `MEMORY.md` and `USER.md`, and the `AGENTS.md` beside the config; back up anything you want to keep first. |
 
 Generated configs include commented model alternatives for providers with common variants, such as other OpenAI model tiers.
 

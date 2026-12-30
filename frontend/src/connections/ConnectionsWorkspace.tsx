@@ -393,7 +393,9 @@ export function WorkspaceLayout({
             <div
               className={cn(
                 "mx-auto space-y-4 px-4 py-5 connections-wide:space-y-5 connections-wide:px-8 connections-wide:py-8",
-                active === "agents" ? "max-w-[78rem]" : "max-w-[55rem]",
+                active === "agents" || active === "keys"
+                  ? "max-w-[78rem]"
+                  : "max-w-[55rem]",
               )}
             >
               <header className="space-y-1">

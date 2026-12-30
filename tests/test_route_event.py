@@ -29,9 +29,9 @@ from mindroom.matrix.message_content import MXC_TEXT_MAX_BYTES
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn import MidTurnMode
+from mindroom.router.judgment import ResponderSelection
 from mindroom.router.relay import execute_router_relay
 from mindroom.router.route_event import ParsedRoute, build_route_content, parse_route_payload
-from mindroom.routing_judgment import ResponderSelection
 from mindroom.tool_system.tool_function import check_turn_restrictions
 from mindroom.turn_policy import PreparedDispatch
 from mindroom.turn_record import PreparedVoiceSource, SourceDisposition
@@ -193,11 +193,13 @@ async def test_steward_writer_context_survives_journal_normalization(  # noqa: C
         event.source["content"] |= {
             constants.SOURCE_KIND_KEY: SCHEDULED_SOURCE_KIND,
             constants.PER_FIRE_THREAD_ROOT_KEY: True,
+            content_keys.SCHEDULED_TASK_ID_KEY: "task-a",
         }
         extra |= {content_keys.SCHEDULED_MODEL_KEY: "other", content_keys.SCHEDULED_HISTORY_LIMIT_KEY: 3}
         expected |= extra | {
             constants.SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
             constants.AUTOMATION_ORIGIN_KEY: SCHEDULED_SOURCE_KIND,
+            content_keys.SCHEDULED_TASK_ID_KEY: "task-a",
             constants.TURN_RESTRICTIONS_KEY: {"denied": [SCRIPT_CHECK_WRITE_CAPABILITY]},
             constants.PER_FIRE_THREAD_ROOT_KEY: True,
             constants.PER_FIRE_THREAD_ROOT_EVENT_ID_KEY: event.event_id,
@@ -207,6 +209,8 @@ async def test_steward_writer_context_survives_journal_normalization(  # noqa: C
         hook = "my_hook" if case == "non-watch" else "event_source:github:gh"
         event.source["content"][constants.HOOK_SOURCE_KEY] = hook
         extra[constants.HOOK_SOURCE_KEY] = "github_pr:spoofed"
+        event.source["content"][content_keys.SCHEDULED_TASK_ID_KEY] = "not-a-schedule"
+        extra[content_keys.SCHEDULED_TASK_ID_KEY] = "spoofed"
         if case == "watch":
             expected[constants.TURN_RESTRICTIONS_KEY] = {"denied": [AUTOMATION_WRITE_CAPABILITY]}
         elif case == "untrusted":
@@ -260,6 +264,7 @@ async def test_steward_writer_context_survives_journal_normalization(  # noqa: C
     normalized = message.source["content"]
     assert {key: normalized.get(key) for key in expected} == expected
     assert constants.HOOK_SOURCE_KEY not in wire
+    assert (content_keys.SCHEDULED_TASK_ID_KEY in wire) is (case == "schedule")
     assert constants.HOOK_SOURCE_KEY not in normalized
     assert (constants.TURN_RESTRICTIONS_KEY in wire) is (case in {"watch", "schedule"})
     assert normalized[content_keys.ROUTE_PROMPT_STRUCTURED_KEY] is (case == "edited-steer")

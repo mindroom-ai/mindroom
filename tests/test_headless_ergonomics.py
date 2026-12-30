@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, cast
 import pytest
 from pydantic import BaseModel, ConfigDict
 
-from mindroom import _headless_config, agents, headless
+from mindroom import agents, headless
 from mindroom.file_locks import advisory_file_lock
 from mindroom.goal_mode import GOAL_INSTRUCTIONS
 from mindroom.headless import (
@@ -37,6 +37,7 @@ from mindroom.headless import (
     run_turn,
     validate_config,
 )
+from mindroom.headless_runtime import config as _headless_config
 from mindroom.hooks.decorators import hook
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.messages import is_continuation_notice

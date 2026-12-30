@@ -57,7 +57,7 @@ from mindroom.hooks.types import EVENT_TOOL_BEFORE_BATCH
 from mindroom.llm.provider import DeferredTools
 from mindroom.llm.tool_search import resolve_call_tool_calls
 from mindroom.memory.entrypoint_snapshots import stamp_entrypoint_snapshot
-from mindroom.participation_hook import participation_hook
+from mindroom.participation.hook import participation_hook
 from mindroom.plugin_loop_hooks import answer_plugins, plugin_loop_context, request_rewriter
 from mindroom.providers import registry as provider_registry
 from mindroom.tool_jobs.consumption import acknowledge_saved_run
@@ -101,7 +101,7 @@ if TYPE_CHECKING:
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider, ModelRequest, ModelSelected, StopReason, TurnCompleted
     from mindroom.llm.runs import AnyRunRecord
-    from mindroom.participation import ParticipationGate
+    from mindroom.participation.gate import ParticipationGate
     from mindroom.run_storage import RunStorage
     from mindroom.teams.members import BuiltTeam
     from mindroom.tool_jobs.execution import JobActor

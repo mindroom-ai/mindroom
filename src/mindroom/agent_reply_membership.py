@@ -14,7 +14,7 @@ from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.logging_config import get_logger
 from mindroom.matrix.joined_members import read_joined_members
 from mindroom.matrix.state import matrix_state_for_runtime
-from mindroom.requester_identity import equivalent_requester_ids
+from mindroom.requester_identity import equivalent_requester_ids, resolve_human_requester_alias
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -214,6 +214,21 @@ class AgentReplyMembershipIndex:
             snapshot.policy_signature == _agent_reply_membership_policy_signature(config)
             and any(room.ready and room.room_id == room_id for room in snapshot.rooms)
             and not self.is_current_room_member(sender_id, room_id, config, runtime_paths)
+        )
+
+    def may_observe_join_lag(self, sender_id: str, room_id: str, config: Config, runtime_paths: RuntimePaths) -> bool:
+        """Return whether candidate authorization could start or clear this requester's join wait."""
+        # A stale row may conservatively require a scan; it cannot make us skip one.
+        return any(
+            room.ready
+            and room.room_id == room_id
+            and not _raw_membership_matches_sender(
+                room.raw_joined_user_ids,
+                resolve_human_requester_alias(sender_id, config, runtime_paths),
+                config,
+                runtime_paths,
+            )
+            for room in self._snapshot.rooms
         )
 
     async def refresh_until_member(

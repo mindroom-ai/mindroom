@@ -19,7 +19,7 @@ from mindroom.tool_approval_grants import (
     valid_auto_approve_seconds,
 )
 
-from . import approval_calls, approval_cards, outbox
+from . import approval_calls, approval_cards, approval_decisions, outbox
 from .identity import decode_thread_id
 from .membership_state import current_active_membership_epoch as _epoch
 
@@ -254,7 +254,7 @@ def apply_active(
             "expires_at": approval_timestamp(int(grant_row["expires_at_ns"])),
         },
     )
-    decided = approval_calls.resolve_call(
+    decided = approval_decisions.resolve_call(
         transaction,
         call,
         requested="approved",
@@ -360,7 +360,7 @@ def create(
         "duration_seconds": seconds,
         "expires_at": approval_timestamp(grant.expires_at_ns),
     }
-    first = approval_calls.resolve_call(
+    first = approval_decisions.resolve_call(
         transaction,
         approval_calls.CallKey.of_row(row),
         requested="approved",
@@ -394,7 +394,7 @@ def create(
     return (
         first,
         *(
-            approval_calls.resolve_call(
+            approval_decisions.resolve_call(
                 transaction,
                 approval_calls.CallKey.of_row(candidate),
                 requested="approved",

@@ -13,21 +13,22 @@ from __future__ import annotations
 import hashlib
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from threading import Lock
+from typing import TYPE_CHECKING, Self, cast
 
 from mindroom.llm.message_meta import EMPTY_META
-from mindroom.llm.messages import is_queued_notice_message, media_items, stable_serialize
-from mindroom.llm.prompt_cache import carried_answered_audio
+from mindroom.llm.messages import Message, is_queued_notice_message, media_items, stable_serialize
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
     from mindroom.llm.media import Audio, File, Image, Video
-    from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider, ModelRequest
 
 __all__ = [
+    "RequestDigestMemo",
     "audio_omission_boundary",
+    "carried_answered_audio",
     "is_v2_stamp",
     "matching_answer_indices",
     "message_digest",
@@ -38,6 +39,64 @@ __all__ = [
 ]
 
 _STAMP_VERSION = "v2:"
+
+type _DigestEntry = tuple[dict[str, object], bytes]
+type _DigestScan = tuple[_DigestEntry | None, ...]
+
+
+class RequestDigestMemo:
+    """One model loop's last scan of detached, value-verified message digests."""
+
+    def __init__(self) -> None:
+        """Start an empty memo, separate from every other loop and summary fork."""
+        self._lock = Lock()
+        self._scan: _DigestScan | None = ()
+
+    def __deepcopy__(self, _memo: dict[int, object]) -> Self:
+        """Keep copies of a request tied to the same loop's lifetime."""
+        return self
+
+    def _snapshot(self) -> _DigestScan | None:
+        """Read a complete scan, or None if the owning loop has ended."""
+        with self._lock:
+            return self._scan
+
+    def _publish(self, scan: _DigestScan) -> None:
+        """Replace the last scan unless the owning loop closed while the scan was running."""
+        with self._lock:
+            if self._scan is not None:
+                self._scan = scan
+
+    def close(self) -> None:
+        """Drop the retained values even if a derived request outlives the loop."""
+        with self._lock:
+            self._scan = None
+
+
+class _UnsupportedProjectionError(Exception):
+    """The message has a value whose equality cannot prove identical serialization."""
+
+
+def _detached_projection(values: dict[str, object]) -> dict[str, object]:
+    """Copy plain JSON objects with exact string keys without retaining mutable aliases."""
+    copied = values.copy()
+    for key, value in copied.items():
+        if type(key) is not str:
+            raise _UnsupportedProjectionError
+        if type(value) is not str:
+            copied[key] = _detach(value)
+    return copied
+
+
+def _detach(value: object) -> object:
+    """Snapshot values whose equality implies the same canonical JSON, leaving numbers and subclasses alone."""
+    if type(value) is str or type(value) is bool or value is None:
+        return value
+    if type(value) is dict:
+        return _detached_projection(cast("dict[str, object]", value))
+    if type(value) is list:
+        return [_detach(item) for item in value.copy()]
+    raise _UnsupportedProjectionError
 
 
 def v2_digest(payload: object) -> str:
@@ -86,6 +145,16 @@ def audio_omission_boundary(model: ModelProvider, messages: Sequence[Message]) -
     return max((index for index, message in enumerate(messages) if message.role == "assistant"), default=-1)
 
 
+def carried_answered_audio(messages: Sequence[Message], answer_index: int) -> bool:
+    """Return whether ``messages[:answer_index]`` sent inline audio that a request containing ``answer_index`` drops."""
+    for message in reversed(messages[:answer_index]):
+        if message.role == "assistant":
+            return False
+        if message.audio:
+            return True
+    return False
+
+
 def request_prefixes(
     model: ModelProvider,
     request: ModelRequest,
@@ -103,15 +172,28 @@ def request_prefixes(
     digest = hashlib.sha256(key.encode())
     identities: list[str | None] = [_STAMP_VERSION + digest.hexdigest()]
     boundary = audio_omission_boundary(model, request.messages)
+    memo = request._request_digest_memo
+    previous = memo._snapshot() if memo is not None else None
+    scan: list[_DigestEntry | None] | None = [] if previous is not None else None
     for index, message in enumerate(request.messages):
         piece = None
         if identities[-1] is not None:
-            piece = message_digest(message, count_queued_notices=count_queued_notices, omit_audio=index < boundary)
+            if scan is not None:
+                scan.append(None)
+            piece = _message_digest(
+                message,
+                count_queued_notices=count_queued_notices,
+                omit_audio=index < boundary,
+                previous=previous[index] if previous is not None and index < len(previous) else None,
+                scan=scan,
+            )
         if piece is None:
             identities.append(None)
             continue
         digest.update(piece)
         identities.append(_STAMP_VERSION + digest.hexdigest())
+    if scan is not None and memo is not None:
+        memo._publish(tuple(scan))
     return identities
 
 
@@ -145,6 +227,17 @@ def message_digest(message: Message, *, count_queued_notices: bool = False, omit
 
     None when media to be sent cannot be identified here: an item at a URL, or a local file that is gone.
     """
+    return _message_digest(message, count_queued_notices=count_queued_notices, omit_audio=omit_audio)
+
+
+def _message_digest(
+    message: Message,
+    *,
+    count_queued_notices: bool,
+    omit_audio: bool,
+    previous: _DigestEntry | None = None,
+    scan: list[_DigestEntry | None] | None = None,
+) -> bytes | None:
     if is_queued_notice_message(message):
         if not count_queued_notices:
             return b""
@@ -156,7 +249,22 @@ def message_digest(message: Message, *, count_queued_notices: bool = False, omit
         if identity is None:
             return None
         media.append([kind, identity])
-    return hashlib.sha256(stable_serialize([fields, media]).encode("utf-8", "surrogatepass")).digest()
+    if scan is not None and not media and type(message) is Message:
+        try:
+            fields = _detached_projection(fields)
+        except (_UnsupportedProjectionError, RecursionError):
+            # Respect the canonical encoder for custom values or deeper nesting than a snapshot can follow.
+            scan = None
+        else:
+            if previous is not None and fields == previous[0]:
+                scan[-1] = previous
+                return previous[1]
+    else:
+        scan = None
+    piece = hashlib.sha256(stable_serialize([fields, media]).encode("utf-8", "surrogatepass")).digest()
+    if scan is not None:
+        scan[-1] = (fields, piece)
+    return piece
 
 
 def _media_identity(item: Image | Audio | Video | File) -> object | None:
