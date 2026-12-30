@@ -59,7 +59,6 @@ from mindroom.tool_jobs.notices import job_notice_hook
 from mindroom.tool_jobs.runtime import (
     BackgroundJob,
     BackgroundOutcome,
-    JobAdmissionGrant,
     JobClaim,
     JobGrant,
     JobSpec,
@@ -250,7 +249,7 @@ async def tool_job_runtime(
     storage_root: Path,
     *,
     journal: EventJournalStore | None = None,
-    grant: Callable[[BackgroundJob], JobAdmissionGrant] = _grant_all,
+    grant: Callable[[BackgroundJob], JobGrant] = _grant_all,
     authorize_execution: Callable[[ToolExecutionIdentity, JobTool, Mapping[str, Any]], None] = _allow_execution,
     cancel: Callable[[BackgroundJob], Awaitable[BackgroundOutcome | None]] = _no_cleanup,
     wait_for_membership: Callable[[], Awaitable[None]] | None = None,

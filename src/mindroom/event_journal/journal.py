@@ -47,7 +47,6 @@ from .models import (
     DepartureSource,
     EventClass,
     EventKind,
-    HistoryLossReason,
     InboundEvent,
     IngestionBatchAdmission,
     IngestionBatchIntegrityError,
@@ -112,10 +111,6 @@ def _validate_ingestion_record(item: IngestionRecordAdmission) -> None:
     require(type(item.disposition) is IngestionRecordDisposition)
     _validate_membership_effect(item)
     effect = item.disposition
-    require(
-        item.loss_reason is None
-        or (effect is IngestionRecordDisposition.HISTORY_LOSS and type(item.loss_reason) is HistoryLossReason),
-    )
     room_id = item.room_id
     e = item.event
     p = item.projected

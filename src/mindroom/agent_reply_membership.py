@@ -304,14 +304,7 @@ class AgentReplyMembershipIndex:
             return False
         return not any(room.ready for room in snapshot.rooms if room.room_id == current_room_id)
 
-    def invalidate(
-        self,
-        config: Config,
-        *,
-        reason: str,
-        room_id: str | None = None,
-        loss_reason: str | None = None,
-    ) -> None:
+    def invalidate(self, config: Config, *, reason: str) -> None:
         """Revoke every room-backed grant until an authoritative refresh succeeds."""
         previous_rooms = {room.room_key: room for room in self._snapshot.rooms}
         signature = _agent_reply_membership_policy_signature(config)
@@ -348,23 +341,13 @@ class AgentReplyMembershipIndex:
             "agent_reply_memberships_invalidated",
             reason=reason,
             grant_room_count=len(room_keys),
-            room_id=room_id,
-            loss_reason=loss_reason,
         )
 
     def forget_joined_rooms(self) -> None:
         """Hold no room proven absent until a refresh: a running account that does not observe yet may be in it."""
         self._publish(replace(self._snapshot, refresh_required=True, possible_joined_room_ids=None))
 
-    def invalidate_observer(
-        self,
-        config: Config,
-        observer_user_id: str,
-        *,
-        reason: str,
-        room_id: str | None = None,
-        loss_reason: str | None = None,
-    ) -> None:
+    def invalidate_observer(self, config: Config, observer_user_id: str, *, reason: str) -> None:
         """Revoke the grants of the rooms one account observes, and its say in which rooms exist, until a refresh.
 
         Its sync lost history or restarted, or the account is stopping, so its view of those rooms may have missed
@@ -372,7 +355,7 @@ class AgentReplyMembershipIndex:
         """
         signature = _agent_reply_membership_policy_signature(config)
         if self._desired_signature != signature or self._snapshot.policy_signature != signature:
-            self.invalidate(config, reason=reason, room_id=room_id, loss_reason=loss_reason)
+            self.invalidate(config, reason=reason)
             return
         self._epoch += 1
         self._publish(
@@ -388,13 +371,7 @@ class AgentReplyMembershipIndex:
                 possible_joined_room_ids=None,
             ),
         )
-        logger.info(
-            "agent_reply_memberships_observer_invalidated",
-            reason=reason,
-            observer_user_id=observer_user_id,
-            room_id=room_id,
-            loss_reason=loss_reason,
-        )
+        logger.info("agent_reply_memberships_observer_invalidated", reason=reason, observer_user_id=observer_user_id)
 
     def mark_room_unready(
         self,

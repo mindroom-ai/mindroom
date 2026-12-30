@@ -69,16 +69,7 @@ def _record_disposition(
     if record.kind is RecordKind.ROOM_LIFECYCLE:
         return models.IngestionRecordAdmission(models.IngestionRecordDisposition.ROOM_LIFECYCLE)
     if record.kind is RecordKind.LOSS:
-        reason: object = record.source.get("reason")
-        return models.IngestionRecordAdmission(
-            models.IngestionRecordDisposition.HISTORY_LOSS,
-            room_id=record.room_id,
-            loss_reason=(
-                models.HistoryLossReason(reason)
-                if isinstance(reason, str) and reason in models.HistoryLossReason
-                else models.HistoryLossReason.UNKNOWN
-            ),
-        )
+        return models.IngestionRecordAdmission(models.IngestionRecordDisposition.HISTORY_LOSS, room_id=record.room_id)
     if record.kind is RecordKind.ROOM_HISTORY:
         return models.IngestionRecordAdmission(models.IngestionRecordDisposition.ROOM_HISTORY, room_id=record.room_id)
     member_snapshot = record.kind is RecordKind.STATE and record.source.get("type") == "m.room.member"

@@ -1830,11 +1830,20 @@ async def test_fresh_tool_call_waits_for_requester_membership(
             [tool] = record.tools
             assert (tool.is_error, tool.result) == (error is not None, error or "touched")
             grant, level = ("pending", "warning") if resolution == "pending" else ("denied", "info")
-            assert [
-                (entry["tool_name"], entry["agent_name"], entry["grant"], entry["log_level"])
-                for entry in logs
-                if entry.get("event") == "Refused tool-job admission"
-            ] == ([] if error is None else [("touch", "leader", grant, level)])
+            assert [entry for entry in logs if entry.get("event") == "Refused tool-job admission"] == (
+                []
+                if error is None
+                else [
+                    {
+                        "event": "Refused tool-job admission",
+                        "log_level": level,
+                        "agent_name": "leader",
+                        "tool_name": "touch",
+                        "toolkit_name": "owner_probe",
+                        "grant": grant,
+                    },
+                ]
+            )
             assert len(await saved_jobs(paths.storage_root)) == int(error is None)
             if resolution != "pending":
                 assert membership.waits == 1
@@ -2551,7 +2560,7 @@ async def test_refusal_cleanup_preserves_start_error_when_has_job_fails(
 
 
 @pytest.mark.asyncio
-async def test_cancelling_a_membership_pending_call_shields_its_refusal_cleanup(
+async def test_cancelling_a_call_waiting_for_membership_shields_its_refusal_cleanup(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2579,7 +2588,7 @@ async def test_cancelling_a_membership_pending_call_shields_its_refusal_cleanup(
     context = _delegate_runtime_context(Config(agents={"leader": AgentConfig(display_name="Leader")}), paths)
     runtime = await tool_job_runtime(
         tmp_path,
-        grant=lambda _job: "membership_pending",
+        grant=lambda _job: "pending",
         wait_for_membership=wait_for_membership,
     )
     pin_background_tool_jobs(context.config, paths)

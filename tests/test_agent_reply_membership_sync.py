@@ -104,36 +104,49 @@ def _fleet(*names: str, hold: asyncio.Event | None = None) -> tuple[list[_Bot], 
     return [_Bot(name, calls) for name in names], calls
 
 
-def test_history_loss_invalidates_grants_and_revokes_every_bots_calls_before_admission(tmp_path: Path) -> None:
+@pytest.mark.parametrize("observing", [True, False])
+def test_history_loss_invalidates_grants_and_revokes_every_bots_calls_before_admission(
+    tmp_path: Path,
+    observing: bool,
+) -> None:
     """A history-loss carrier fails its open account's rooms closed and schedules every bot's revocation synchronously."""
     memberships = MagicMock(spec=AgentReplyMembershipIndex)
     bots, calls = _fleet("router", "voice")
     membership_sync = AgentReplyMembershipSync(memberships, lambda: bots)
     uncertainty = MagicMock()
     config = Config()
-    _open(membership_sync, config)
+    if observing:
+        _open(membership_sync, config)
 
-    membership_sync.pre_admit_ingestion(
-        config,
-        test_runtime_paths(tmp_path),
-        _ingestion_admission(IngestionRecordDisposition.HISTORY_LOSS, room_id="!uncertain:localhost"),
-        None,
-        observer_user_id=_OBSERVER,
-        on_observer_uncertainty=uncertainty,
-    )
+    with capture_logs() as logs:
+        membership_sync.pre_admit_ingestion(
+            config,
+            test_runtime_paths(tmp_path),
+            _ingestion_admission(IngestionRecordDisposition.HISTORY_LOSS, room_id="!uncertain:localhost"),
+            None,
+            observer_user_id=_OBSERVER,
+            on_observer_uncertainty=uncertainty,
+        )
 
-    uncertainty.assert_called_once_with(None)
-
-    memberships.invalidate_observer.assert_called_once_with(
-        config,
-        _OBSERVER,
-        reason="uncertain_sync_response",
-        room_id="!uncertain:localhost",
-        loss_reason="unknown",
-    )
+    if observing:
+        uncertainty.assert_called_once_with(None)
+        memberships.invalidate_observer.assert_called_once_with(config, _OBSERVER, reason="uncertain_sync_response")
+        assert calls.log == [("router", "scheduled_revoke"), ("voice", "scheduled_revoke")]
+        assert logs == [
+            {
+                "event": "agent_reply_memberships_history_lost",
+                "log_level": "info",
+                "room_id": "!uncertain:localhost",
+                "observer_user_id": _OBSERVER,
+            },
+        ]
+    else:
+        uncertainty.assert_not_called()
+        memberships.invalidate_observer.assert_not_called()
+        assert not calls.log
+        assert not logs
     memberships.invalidate.assert_not_called()
     memberships.mark_room_unready.assert_not_called()
-    assert calls.log == [("router", "scheduled_revoke"), ("voice", "scheduled_revoke")]
 
 
 @pytest.mark.asyncio
@@ -622,13 +635,7 @@ async def test_a_stopping_observer_does_not_cancel_the_refresh() -> None:
     await asyncio.wait_for(frame, 5)
 
     assert finished
-    memberships.invalidate_observer.assert_called_once_with(
-        config,
-        _OBSERVER,
-        reason="observer_stopping",
-        room_id=None,
-        loss_reason=None,
-    )
+    memberships.invalidate_observer.assert_called_once_with(config, _OBSERVER, reason="observer_stopping")
 
 
 @pytest.mark.asyncio

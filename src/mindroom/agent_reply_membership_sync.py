@@ -9,12 +9,8 @@ from typing import TYPE_CHECKING, Protocol
 import nio
 
 from mindroom.background_tasks import create_background_task, retry_delay_seconds
-from mindroom.event_journal.models import (
-    EventKind,
-    HistoryLossReason,
-    IngestionRecordAdmission,
-    IngestionRecordDisposition,
-)
+from mindroom.event_journal.models import EventKind, IngestionRecordAdmission, IngestionRecordDisposition
+from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable
@@ -24,6 +20,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
 __all__ = ["AgentReplyMembershipSync"]
+
+logger = get_logger(__name__)
 
 _REFRESH_BACKOFF_INITIAL_SECONDS = 5.0
 _REFRESH_BACKOFF_MAX_SECONDS = 300.0
@@ -78,23 +76,9 @@ class AgentReplyMembershipSync:
         self._memberships.invalidate(config, reason=reason)
         self._grants_lost()
 
-    def _invalidate_observer(
-        self,
-        config: Config,
-        observer_user_id: str,
-        *,
-        reason: str,
-        room_id: str | None = None,
-        loss_reason: str | None = None,
-    ) -> None:
+    def _invalidate_observer(self, config: Config, observer_user_id: str, *, reason: str) -> None:
         """Fail closed the rooms one account observes, request a refresh, and end the calls that lost reply access."""
-        self._memberships.invalidate_observer(
-            config,
-            observer_user_id,
-            reason=reason,
-            room_id=room_id,
-            loss_reason=loss_reason,
-        )
+        self._memberships.invalidate_observer(config, observer_user_id, reason=reason)
         self._grants_lost()
 
     def observer_loop_started(self, config: Config, observer_user_id: str) -> None:
@@ -143,13 +127,12 @@ class AgentReplyMembershipSync:
         if admission.disposition is IngestionRecordDisposition.HISTORY_LOSS:
             if observing:
                 on_observer_uncertainty(None)
-                self._invalidate_observer(
-                    config,
-                    observer_user_id,
-                    reason="uncertain_sync_response",
+                logger.info(
+                    "agent_reply_memberships_history_lost",
                     room_id=admission.room_id,
-                    loss_reason=(admission.loss_reason or HistoryLossReason.UNKNOWN).value,
+                    observer_user_id=observer_user_id,
                 )
+                self._invalidate_observer(config, observer_user_id, reason="uncertain_sync_response")
             return
         if (
             observing

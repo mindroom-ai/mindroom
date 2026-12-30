@@ -20,6 +20,7 @@ from uuid import uuid4
 
 import pytest
 import pytest_asyncio
+from structlog.testing import capture_logs
 
 from mindroom import loop_hooks
 from mindroom.agent_cli.protocol import ToolCallOperation
@@ -85,7 +86,7 @@ if TYPE_CHECKING:
     from mindroom.delegation.state import DelegationChild
     from mindroom.llm.runs import RunRecord
     from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, JobGrant
-    from mindroom.workflow_runs.models import WorkflowNode
+    from mindroom.workflow_runs.models import WorkflowNode, WorkflowRun
 
 _PROMPT: dict[str, object] = {"prompt": "Say hi"}
 
@@ -1178,6 +1179,66 @@ async def test_a_run_that_ends_starts_no_agent_in_the_place_its_stopped_agent_le
         0,
         WorkflowRunState.FAILED,
     )
+
+
+@pytest.mark.asyncio
+async def test_stop_cannot_be_overtaken_by_access_resolving_for_a_queued_agent(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The engine holds the run condition during dispatch, so a pending start must refuse, not wait for access."""
+    await stack.start(max_concurrent=1)
+    gate = _hanging(stack)
+    await stack.submit("@0", "agent", _PROMPT)
+    assert (await stack.submit("@1", "agent", {"prompt": "Never"})).state == "queued"
+
+    checked, cancelling = asyncio.Event(), asyncio.Event()
+    published = False
+
+    def grant(job: BackgroundJob) -> JobGrant:
+        if not published and delegation_child(job).workflow_node_key == "@1":
+            assert stack.engine.condition(stack.run_id).locked()
+            checked.set()
+            return "pending"
+        return "allowed"
+
+    async def cancel() -> WorkflowRun:
+        await checked.wait()
+        cancelling.set()
+        return await stack.engine.cancel(stack.run_id, reason="Stopped.")
+
+    async def publish() -> None:
+        nonlocal published
+        await cancelling.wait()
+        published = True
+
+    wait = AsyncMock(side_effect=publish)
+    monkeypatch.setattr(stack.jobs, "_grant", grant)
+    monkeypatch.setattr(stack.jobs, "_wait_for_membership", wait)
+    with capture_logs() as logs:
+        stop = asyncio.create_task(cancel())
+        gate.set()
+        ended = await asyncio.wait_for(stop, SETTLE_TIMEOUT_SECONDS)
+
+    assert ended.state is WorkflowRunState.CANCELLED
+    assert [delegation_child(job).workflow_node_key for job in _node_jobs(stack)] == ["@0"]
+    node = stack.store.get_node(stack.run_id, "@1")
+    assert node is not None
+    assert (node.state, node.error) == (
+        WorkflowNodeState.FAILED,
+        {"kind": "refused", "message": "Tool job is not available in this conversation."},
+    )
+    wait.assert_not_awaited()
+    assert [entry for entry in logs if entry.get("event") == "Refused tool-job admission"] == [
+        {
+            "event": "Refused tool-job admission",
+            "log_level": "warning",
+            "agent_name": "watcher",
+            "tool_name": "watcher",
+            "toolkit_name": None,
+            "grant": "pending",
+        },
+    ]
 
 
 @pytest.mark.asyncio
