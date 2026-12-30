@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
     from mindroom.credentials.manager import CredentialsManager
+    from mindroom.usage.provider_probes import ProbeResult
 
 __all__ = ["CodexQuota", "codex_quota_scope", "probe_codex_quota", "read_codex_quota"]
 
@@ -172,16 +173,16 @@ async def probe_codex_quota(
     now: datetime,
     *,
     expected_scope: str | None = None,
-) -> bool:
-    """Fetch display windows only for the login that was admitted to the probe queue."""
+) -> ProbeResult | None:
+    """Return a live probe result only after verifying it still belongs to the admitted login."""
     home = user_codex_home(paths.storage_root, user_id, connection)
     login = await run_blocking_until_complete(_signed_in_login, paths, home)
     if login is None:
-        return False
+        return None
     manager, generation = login
     scope = normalize_codex_scope_key(home, generation)
     if expected_scope is not None and expected_scope != scope:
-        return False
+        return None
     result = await probe_codex(
         str(home),
         now,
@@ -191,11 +192,11 @@ async def probe_codex_quota(
         user_scoped=True,
     )
     if not result.succeeded and result.unavailable_reason != "not_signed_in":
-        return False
+        return None
 
-    def publish() -> bool:
+    def publish() -> ProbeResult | None:
         if generation != codex_login_owner(codex_home=home, credentials_manager=manager):
-            return False
+            return None
         # A WHAM refusal clears display windows, but isn't a reason to retry the credential borrow.
         record_codex_windows(
             scope,
@@ -204,6 +205,6 @@ async def probe_codex_quota(
             now=result.observed_at or now,
             preserve_newer=True,
         )
-        return result.succeeded
+        return result
 
     return await run_blocking_until_complete(publish)

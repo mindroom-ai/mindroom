@@ -25,6 +25,12 @@ from mindroom.agent_loop.helper import HelperResult
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.custom_tools.memory import MemoryTools
+from mindroom.embeddings.health_state import (
+    capture_embedder_health_recorder,
+    get_embedder_failure,
+    publish_embedder_health_config,
+    reset_embedder_health_generation,
+)
 from mindroom.history.storage import new_scope_session
 from mindroom.history.types import HistoryScope
 from mindroom.knowledge_graph import clients as graph_clients
@@ -63,6 +69,7 @@ if TYPE_CHECKING:
     from pydantic import BaseModel
 
     from mindroom.constants import RuntimePaths
+    from mindroom.embeddings.health_state import EmbedderHealthRecorder
     from mindroom.llm.provider import ModelProvider
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
@@ -321,6 +328,42 @@ async def test_search_reports_graph_outage_but_not_total_note_outage(tmp_path: P
             with pytest.raises(MemoryBackendUnavailableError):
                 await memory.build_memory_prompt_parts("Project Atlas", *args)
             assert len(exposures) == 2
+
+
+@pytest.mark.asyncio
+async def test_scoped_search_keeps_its_health_recorder_across_dependency_startup(tmp_path: Path) -> None:
+    """An admitted search cannot report into a replacement credential generation."""
+    config, paths = _config(), test_runtime_paths(tmp_path)
+    ctx = _read_context(config, paths)
+    scope = graph_scope("alpha", config, paths, None)
+    (paths.storage_root / "graph_memory" / "relate" / scope.graph_name).mkdir(parents=True)
+    graph = ScopedGraph(paths)
+    publish_embedder_health_config(config, new_lifetime=True)
+
+    def rotate(*_args: object) -> None:
+        assert reset_embedder_health_generation(config).record("replacement credentials rejected")
+
+    def build(
+        pinned: Config,
+        _paths: RuntimePaths,
+        *,
+        health_recorder: EmbedderHealthRecorder | None = None,
+    ) -> _HashEmbedder:
+        recorder = health_recorder or capture_embedder_health_recorder(pinned)
+        recorder.record(None)
+        return _HashEmbedder()
+
+    try:
+        with (
+            patch.object(graph_store, "ensure_tool_deps", side_effect=rotate),
+            patch.object(graph_store, "create_configured_embedder", side_effect=build),
+        ):
+            assert await graph.search(ctx, "Atlas", limit=1) == []
+            assert get_embedder_failure() == "replacement credentials rejected"
+            assert await graph.search(ctx, "Atlas", limit=1) == []
+            assert get_embedder_failure() is None
+    finally:
+        await graph.aclose()
 
 
 @pytest.mark.asyncio

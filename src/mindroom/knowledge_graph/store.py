@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 from mindroom.ai_policy import require_embedder_allowed
 from mindroom.background_tasks import retry_delay_seconds, run_coroutine_until_complete
 from mindroom.embeddings.factory import create_configured_embedder, embedder_client_signature
+from mindroom.embeddings.health_state import capture_embedder_health_recorder
 from mindroom.entity_resolution import prepared_entity_names_by_user_id
 from mindroom.event_loop_stall import event_loop_stall_stack_threshold_seconds
 from mindroom.knowledge_graph.async_support import SCOPED_GRAPH_CALL, run_on_loop
@@ -44,6 +45,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.embeddings.base import Embedder
+    from mindroom.embeddings.health_state import EmbedderHealthRecorder
     from mindroom.knowledge_graph.async_support import GraphCall
     from mindroom.knowledge_graph.clients import MindRoomEmbedder, MindRoomRelateDriver
     from mindroom.knowledge_graph.names import KnownEntity
@@ -366,7 +368,7 @@ class GraphitiStore:
         self._graphs: OrderedDict[str, _OpenGraph] = OrderedDict()
         self._ready = False
         self._embedder: MindRoomEmbedder | None = None
-        self._signature: str | None = None
+        self._signature: tuple[str, EmbedderHealthRecorder] | None = None
         self._startup_backoff_until: float
         self._startup_failures: int
         self._last_startup_error: str
@@ -412,7 +414,8 @@ class GraphitiStore:
                     # Only the driver is shared; each call constructs its own AI clients from its binding.
                     call = self._call()
                     call.check_scope()
-                    yield self._new_graphiti(entry.driver, self._new_embedder(call.config()))
+                    assert call.health_recorder is not None, "scoped calls bind health before entering the store"
+                    yield self._new_graphiti(entry.driver, self._new_embedder(call.config(), call.health_recorder))
                 else:
                     yield entry.graphiti
         finally:
@@ -452,8 +455,10 @@ class GraphitiStore:
         return entry
 
     async def _prepare_clients(self, call: GraphCall, config: Config) -> None:
+        health_recorder = None
         if not self._scoped:
-            signature = embedder_client_signature(config, call.paths)
+            health_recorder = capture_embedder_health_recorder(config)
+            signature = embedder_client_signature(config, call.paths), health_recorder
             if self._signature != signature:
                 self._signature = signature
                 self._embedder = None
@@ -463,8 +468,8 @@ class GraphitiStore:
                     await self._evict(key)
         if not self._ready:
             await self._prepare()
-            if not self._scoped:
-                self._embedder = self._new_embedder(config)
+            if health_recorder is not None:
+                self._embedder = self._new_embedder(config, health_recorder)
             self._ready = True
 
     async def _evict(self, name: str) -> None:
@@ -505,7 +510,7 @@ class GraphitiStore:
         self._startup_failures = 0
         self._last_startup_error = ""
 
-    def _new_embedder(self, config: Config) -> MindRoomEmbedder:
+    def _new_embedder(self, config: Config, health_recorder: EmbedderHealthRecorder) -> MindRoomEmbedder:
         from mindroom.knowledge_graph.clients import MindRoomEmbedder  # noqa: PLC0415
 
         call = self._call()
@@ -517,7 +522,12 @@ class GraphitiStore:
 
         # Loading an embedder is only needed for AI operations, not database edits or exact lookups.
         async def load_embedder() -> Embedder:
-            return await asyncio.to_thread(create_configured_embedder, config, call.paths)
+            return await asyncio.to_thread(
+                create_configured_embedder,
+                config,
+                call.paths,
+                health_recorder=health_recorder,
+            )
 
         return MindRoomEmbedder(load_embedder, check_policy=check_embedder)
 

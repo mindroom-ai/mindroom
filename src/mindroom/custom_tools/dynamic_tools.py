@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from collections import Counter
 from collections.abc import Mapping
-from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from mindroom.config.tool_aliases import canonical_tool_name
@@ -14,6 +13,7 @@ from mindroom.llm.tool_search import arguments_object
 from mindroom.tool_system.authoring import Toolkit, passthrough_tool, tool
 from mindroom.tool_system.context_scope import current_tool_call
 from mindroom.tool_system.dynamic_toolkits import search_definitions
+from mindroom.tool_system.invocation import ToolSearchState
 from mindroom.tool_system.tool_access import (
     bm25_corpus_stats,
     bm25_query_groups,
@@ -57,12 +57,6 @@ def _alias_terms(*candidates: str) -> set[str]:
     return terms
 
 
-@dataclass(slots=True)
-class _RunSearchState:
-    returned_functions: set[str] = field(default_factory=set)
-    returned_instructions: dict[str, str] = field(default_factory=dict)
-
-
 class _IndexedFunction(NamedTuple):
     deferred: DeferredToolkit
     definition: dict[str, Any]
@@ -97,17 +91,20 @@ class DynamicToolsToolkit(Toolkit):
     ) -> None:
         self._deferred_toolkits = deferred_toolkits
         self._code_mode_offered = code_mode_offered
-        # Keyed per run_id so reused toolkit builds (such as team member builds across delegations) stay isolated per run.
-        self._returned_by_run: dict[str | None, _RunSearchState] = {}
+        # Detached calls have no agent run to own deduplication state.
+        self._detached_search_states: dict[str | None, ToolSearchState] = {}
         super().__init__(name="dynamic_tools")
 
     @staticmethod
     def _payload(status: str, **kwargs: object) -> str:
         return custom_tool_payload("dynamic_tools", status, **kwargs)
 
-    def _run_state(self) -> _RunSearchState:
-        run_id = call.context.run_id if (call := current_tool_call()) is not None else None
-        return self._returned_by_run.setdefault(run_id, _RunSearchState())
+    def _run_state(self) -> ToolSearchState:
+        call = current_tool_call()
+        if call is not None and (state := call.context.tool_search_state) is not None:
+            return state
+        run_id = call.context.run_id if call is not None else None
+        return self._detached_search_states.setdefault(run_id, ToolSearchState())
 
     def _render_matches(self, matches: Sequence[_SearchMatch]) -> tuple[list[dict[str, Any]], dict[str, str], bool]:
         state = self._run_state()

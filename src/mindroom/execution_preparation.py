@@ -26,6 +26,7 @@ from mindroom.dispatch_source import hook_source_from_content
 from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.history.conversation_text import own_thread_message, thread_context_note
 from mindroom.history.policy import resolve_history_preparation_inputs
+from mindroom.history.replay import configured_replay_plan
 from mindroom.history.request_messages import TurnMessages, build_request, replayed_history, with_media
 from mindroom.history.request_size import RequestFrame, request_sizer
 from mindroom.history.runtime import (
@@ -34,7 +35,7 @@ from mindroom.history.runtime import (
     prepare_scope_history,
 )
 from mindroom.history.storage import read_scope_seen_event_ids
-from mindroom.history.types import NO_STORED_HISTORY
+from mindroom.history.types import NO_STORED_HISTORY, PreparedHistoryState
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.llm.messages import Message
 from mindroom.matrix.client_visible_messages import replace_visible_message
@@ -58,8 +59,9 @@ from mindroom.reply_presentation import (
     clean_partial_reply_text,
     is_interrupted_partial_reply,
 )
+from mindroom.run_metadata_keys import APPROVAL_REPLAY_BOUND_RUN_METADATA_KEY
 from mindroom.timestamp_formatting import format_timestamp_ms
-from mindroom.timing import timed
+from mindroom.timing import mark_pipeline_timing, start_first_model_preparation, timed
 from mindroom.token_counting.requests import file_tokens_within_budget
 from mindroom.tool_system.context_scope import turn_disallows_tools
 from mindroom.tool_system.events import has_tool_trace, strip_visible_tool_markers
@@ -70,9 +72,10 @@ if TYPE_CHECKING:
 
     from mindroom.attachments.storage import AttachmentRecord
     from mindroom.config.main import Config
+    from mindroom.dispatch_source import ScheduledHistoryBudget
+    from mindroom.history.interrupted_replay import TurnInput
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.history.types import (
-        PreparedHistoryState,
         ResolvedHistorySettings,
         ResolvedReplayPlan,
         ScopeSummary,
@@ -88,9 +91,9 @@ __all__ = [
     "PreparedExecutionContext",
     "ThreadHistoryRenderLimits",
     "prepare_execution_context",
-    "prepared_history_with_scheduled_limit",
     "render_current_prompt",
     "render_prepared_messages_text",
+    "restore_prepared_history",
     "transient_turn_messages",
 ]
 
@@ -723,7 +726,7 @@ def _replayed_scope_history(
     return replayed_history(scope_context.session, scope_context.scope, history_settings, replay_plan)
 
 
-def prepared_history_with_scheduled_limit(
+def _prepared_history_with_scheduled_limit(
     prepared_history: PreparedHistoryState,
     max_persisted_messages: int,
 ) -> PreparedHistoryState:
@@ -748,6 +751,33 @@ def prepared_history_with_scheduled_limit(
         replays_persisted_history=replays_history,
         allow_tool_output_pruning=False,
     )
+
+
+def restore_prepared_history(
+    history_settings: ResolvedHistorySettings,
+    metadata: Mapping[str, object] | None,
+    turn_input: TurnInput,
+    *,
+    replay_history: bool = True,
+    scheduled_history_budget: ScheduledHistoryBudget | None = None,
+) -> PreparedHistoryState:
+    """Restore the paused request's replay bound before any resume consumer can widen it."""
+    plan = configured_replay_plan(
+        history_settings=history_settings,
+        estimated_tokens=0,
+        add_history_to_context=replay_history,
+    )
+    plan = plan.with_bound_from_metadata((metadata or {}).get(APPROVAL_REPLAY_BOUND_RUN_METADATA_KEY))
+    history = PreparedHistoryState(
+        replay_plan=plan,
+        replays_persisted_history=plan.add_history_to_context,
+        native_history=None,
+    )
+    if scheduled_history_budget is not None:
+        # A stored summary is run-local: the fold replaced inline context that already spent the budget.
+        remaining = 0 if turn_input.summary else scheduled_history_budget.limit - len(turn_input.context)
+        history = _prepared_history_with_scheduled_limit(history, remaining)
+    return history
 
 
 @timed("system_prompt_assembly.history_prepare.finalize")
@@ -873,7 +903,7 @@ def _turn_tokens(model: ModelProvider, frame: Callable[[TurnMessages], RequestFr
 
 
 @timed("system_prompt_assembly.history_prepare")
-async def prepare_execution_context(
+async def prepare_execution_context(  # noqa: PLR0915 - time the actual await boundaries
     ctx: ResponseTurnContext,
     *,
     scope_context: ScopeSessionContext | None,
@@ -901,6 +931,8 @@ async def prepare_execution_context(
     trim (``_frame_holding_attachments``). A fallback thread replay stands in for persisted replay, so the history
     plan's request limit bounds it too.
     """
+    pipeline_timing = ctx.pipeline_timing
+    startup = start_first_model_preparation(pipeline_timing, "execution_prepare_start")
     request = request_template.without_tools() if turn_disallows_tools() else request_template
     frame = partial(RequestFrame, request, tuple(system_messages))
     sizer = request_sizer(model, config, runtime_model.model_name)
@@ -915,7 +947,6 @@ async def prepare_execution_context(
     current_sender_id = (
         None if ctx.outside_matrix or ctx.stored_turn_context is not None else ctx.current_sender_id or ctx.requester_id
     )
-    pipeline_timing = ctx.pipeline_timing
     thread_history = _without_untrusted_authorship_claims(ctx.thread_history, config, runtime_paths)
     current_event_id = ctx.reply_to_event_id
     history_boundary_event_id = ctx.history_boundary_event_id or current_event_id
@@ -990,6 +1021,7 @@ async def prepare_execution_context(
         scope_context if replays_scope_history else None,
     )
     provisional_messages = _with_prompt_note(raw_provisional_messages, omission_note)
+    mark_pipeline_timing(startup, "provisional_request_ready")
     prepared_scope_history = await prepare_scope_history(
         sizer=sizer,
         frame=replay_frame(provisional_messages),
@@ -1004,6 +1036,8 @@ async def prepare_execution_context(
         pruned_tool_output_version=pruned_tool_output_version,
         max_persisted_messages=scheduled_persisted_limit,
     )
+    refresh_timing = startup if replays_scope_history and history_boundary_event_id and thread_history else None
+    mark_pipeline_timing(refresh_timing, "unseen_context_refresh_start")
     raw_final_messages, unseen_event_ids = (
         turn_messages(
             await run_blocking_until_complete(_scope_seen_event_ids, scope_context)
@@ -1016,6 +1050,7 @@ async def prepare_execution_context(
     final_messages = (
         _with_prompt_note(raw_final_messages, omission_note) if replays_scope_history else provisional_messages
     )
+    mark_pipeline_timing(refresh_timing, "unseen_context_refresh_ready")
 
     prepared_history = await _finalize_prepared_history(
         prepared_scope_history=prepared_scope_history,
@@ -1023,7 +1058,7 @@ async def prepare_execution_context(
         pipeline_timing=pipeline_timing,
     )
     if scheduled_history_budget is not None:
-        prepared_history = prepared_history_with_scheduled_limit(
+        prepared_history = _prepared_history_with_scheduled_limit(
             prepared_history,
             max(0, scheduled_history_budget.limit - len(final_messages.context)),
         )
@@ -1080,6 +1115,7 @@ async def prepare_execution_context(
         pipeline_timing.mark("prompt_assembly_ready")
 
     history, summary = _replayed_scope_history(scope_context, history_settings, prepared_history.replay_plan)
+    mark_pipeline_timing(startup, "execution_prepare_ready")
     return PreparedExecutionContext(
         turn=final_messages.with_history_prompt(ctx.prompt if ctx.preserve_raw_prompt else None),
         unseen_event_ids=unseen_event_ids,

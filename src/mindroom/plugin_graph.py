@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from mindroom.ai_policy import AIPolicyError, agent_ai_policy_scope, require_embedder_allowed
 from mindroom.background_tasks import run_coroutine_until_complete
+from mindroom.embeddings.health_state import capture_embedder_health_recorder
 from mindroom.knowledge_graph.async_support import SCOPED_GRAPH_CALL, GraphCall
 from mindroom.knowledge_graph.names import entity_names
 from mindroom.knowledge_graph.scope import graph_scope_for_storage
@@ -116,19 +117,20 @@ class ScopedGraph:
             raise MemoryPolicyError
         config = ctx.config
         scope = graph_scope_for_storage(config, storage, ctx.identity)
+        # Pin the health writer before waiting for a closing owner, a handle, or dependency startup.
+        call = GraphCall(
+            lambda: config,
+            ctx.runtime_paths,
+            asyncio.get_running_loop(),
+            scope_check=partial(_check_scope, ctx, storage.state_root),
+            health_recorder=capture_embedder_health_recorder(config),
+        )
         done: Future[None] = Future()
         with _LOCK:
             if self._closing is not None:
                 raise MemoryBackendUnavailableError
             self._calls.add(done)
-        token = SCOPED_GRAPH_CALL.set(
-            GraphCall(
-                lambda: config,
-                ctx.runtime_paths,
-                asyncio.get_running_loop(),
-                partial(_check_scope, ctx, storage.state_root),
-            ),
-        )
+        token = SCOPED_GRAPH_CALL.set(call)
         try:
             with agent_ai_policy_scope(config, scope.agent_name):
                 yield scope

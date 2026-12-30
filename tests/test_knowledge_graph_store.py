@@ -41,6 +41,12 @@ from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
+from mindroom.embeddings.health_state import (
+    capture_embedder_health_recorder,
+    get_embedder_failure,
+    publish_embedder_health_config,
+    reset_embedder_health_generation,
+)
 from mindroom.knowledge_graph import clients as clients_module
 from mindroom.knowledge_graph import store as store_module
 from mindroom.knowledge_graph.async_support import GraphCall, run_on_loop
@@ -66,6 +72,9 @@ if TYPE_CHECKING:
     from graphiti_core.driver.relate import QueryResult, RelateTransaction
     from graphiti_core.prompts.models import Message
     from pydantic import BaseModel
+
+    from mindroom.constants import RuntimePaths
+    from mindroom.embeddings.health_state import EmbedderHealthRecorder
 
 ALPHA = GraphScope(agent_name="mind", execution_identity=None, graph_name="kg_" + "a" * 24)
 BETA = GraphScope(agent_name="mind", execution_identity=None, graph_name="kg_" + "b" * 24)
@@ -1626,11 +1635,36 @@ async def test_close_during_index_build_disposes_the_opening_handle(store: Graph
 
 
 @pytest.mark.asyncio
+async def test_legacy_graph_rebinds_embedding_health_after_rotation(store: GraphitiStore) -> None:
+    """The cached legacy client must refresh its health recorder even when the graph name stays the same."""
+    config = store._call().config()
+    publish_embedder_health_config(config, new_lifetime=True)
+
+    def build(
+        pinned: Config,
+        _paths: RuntimePaths,
+        *,
+        health_recorder: EmbedderHealthRecorder | None = None,
+    ) -> _HashEmbedder:
+        recorder = health_recorder or capture_embedder_health_recorder(pinned)
+        recorder.record(None)
+        return _HashEmbedder()
+
+    with patch.object(store_module, "create_configured_embedder", side_effect=build) as factory:
+        assert await store.search_facts(ALPHA, "Atlas", limit=1) == []
+        assert reset_embedder_health_generation(config).record("replacement credentials rejected")
+        assert await store.search_facts(ALPHA, "Atlas", limit=1) == []
+
+    assert factory.call_count == 2
+    assert get_embedder_failure() is None
+
+
+@pytest.mark.asyncio
 async def test_the_embedder_is_built_off_the_event_loop(store: GraphitiStore) -> None:
     """A local embedder installs packages and loads a model when built, which must not stall every agent's replies."""
     built_on: list[threading.Thread] = []
 
-    def embedder(*_args: object) -> _HashEmbedder:
+    def embedder(*_args: object, **_kwargs: object) -> _HashEmbedder:
         built_on.append(threading.current_thread())
         return _HashEmbedder()
 

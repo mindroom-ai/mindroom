@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.dispatch_source import ScheduledHistoryBudget
     from mindroom.event_journal.store import PrincipalStore
     from mindroom.llm.provider import ModelRequest
     from mindroom.message_target import MessageTarget
@@ -61,6 +62,7 @@ async def resume_agent_attempt(
     agent_name: str,
     calls: tuple[ApprovalCall, ...],
     identity: ToolExecutionIdentity | None = None,
+    scheduled_history_budget: ScheduledHistoryBudget | None = None,
 ) -> RunRecord:
     """Continue a saved request through the agent response turn and return its finished run."""
     required = tuple(sorted({call.toolkit_name for call in calls if call.approved and call.toolkit_name}))
@@ -77,6 +79,7 @@ async def resume_agent_attempt(
             matrix_run_metadata=paused.metadata,
             execution_identity=identity,
             active_model_name="default",
+            scheduled_history_budget=scheduled_history_budget,
             supports_native_tool_approval=True,
         ),
         paths,

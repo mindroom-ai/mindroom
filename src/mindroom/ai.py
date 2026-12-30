@@ -53,7 +53,7 @@ from mindroom.entity_resolution import entity_identity_registry
 from mindroom.error_handling import empty_response_error_info, log_reply_error, model_error_labels
 from mindroom.execution_preparation import (
     prepare_execution_context,
-    prepared_history_with_scheduled_limit,
+    restore_prepared_history,
     transient_turn_messages,
 )
 from mindroom.failure_text import failure_text
@@ -62,7 +62,7 @@ from mindroom.history.context_gauge import context_meter_instructions
 from mindroom.history.interrupted_replay import TurnInput, stored_turn_input
 from mindroom.history.mid_turn_compaction import without_run_usage
 from mindroom.history.native import restore_native_history, with_native_history
-from mindroom.history.replay import compaction_marker, configured_replay_plan
+from mindroom.history.replay import compaction_marker
 from mindroom.history.runtime import note_prepared_history_timing
 from mindroom.history.session_context import ScopeSessionContext, load_scope_session
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
@@ -133,7 +133,14 @@ from mindroom.run_storage import (
     persist_into,
     without_terminal_record,
 )
-from mindroom.timing import DispatchPipelineTiming, emit_timing_event, timed, timed_block, timing_scope
+from mindroom.timing import (
+    emit_timing_event,
+    mark_pipeline_timing,
+    start_first_model_preparation,
+    timed,
+    timed_block,
+    timing_scope,
+)
 from mindroom.tool_jobs.execution import offered_definitions
 from mindroom.tool_jobs.notices import turn_start_job_context_messages
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled
@@ -182,6 +189,7 @@ if TYPE_CHECKING:
     from mindroom.owner_run_options import OwnerRunEffects
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
     from mindroom.response_turn import TurnRunState
+    from mindroom.timing import DispatchPipelineTiming
     from mindroom.tool_system.events import ToolTraceEntry
     from mindroom.tool_system.owner_tools import OwnerToolOffer
     from mindroom.tool_system.tool_function import ToolFunction
@@ -634,6 +642,7 @@ async def _start_agent_run(
     storage: RunStorage,
     terminal: TerminalRecord[RunRecord],
     include_folded_tool_outputs: bool,
+    first_run_timing: DispatchPipelineTiming | None,
     on_usage_updated: TurnProgressHook | None = None,
     on_login_fallback: Callable[[ModelSelected], None] | None = None,
 ) -> AsyncIterator[RunEvent]:
@@ -698,6 +707,7 @@ async def _start_agent_run(
         persist=persist_into(terminal, storage),
         run=run,
     )
+    mark_pipeline_timing(first_run_timing, "first_model_run_start")
     events = await prepared.start(inputs, attempt)
     if cli:
         events = stream_cli_events(events)
@@ -767,12 +777,6 @@ def _agent_response_scope(ctx: ResponseTurnContext, config: Config) -> Iterator[
             yield
         finally:
             timing_scope.reset(token)
-
-
-def _mark_pipeline_timing(pipeline_timing: DispatchPipelineTiming | None, label: str) -> None:
-    """Record one dispatch timing mark when turn-level timing is available."""
-    if pipeline_timing is not None:
-        pipeline_timing.mark(label)
 
 
 def _turn_system_messages(
@@ -1047,7 +1051,7 @@ class _PreparedAgentPrompt:
 
 
 @timed("system_prompt_assembly")
-async def _prepare_agent_and_prompt(
+async def _prepare_agent_and_prompt(  # noqa: PLR0915 - timing marks border the actual preparation work
     ctx: ResponseTurnContext,
     *,
     runtime_paths: RuntimePaths,
@@ -1066,12 +1070,14 @@ async def _prepare_agent_and_prompt(
     pipeline_timing = ctx.pipeline_timing
     owns_scoped_replay = scope_context is not None and ctx.usage_kind is None
 
+    startup = start_first_model_preparation(pipeline_timing, "provider_setup_start")
     runtime_model, provider, reusable_build = await _turn_model_and_provider(
         ctx,
         config,
         runtime_paths,
         on_model_resolved,
     )
+    mark_pipeline_timing(startup, "provider_setup_ready")
 
     def _build_agent() -> tuple[TurnModel, AgentBuild]:
         """Build the agent off the event loop (#1260): it walks workspace scaffolding and reads context files."""
@@ -1111,8 +1117,9 @@ async def _prepare_agent_and_prompt(
     current_turn_prompt = _compose_current_turn_prompt(raw_prompt=ctx.prompt, model_prompt=ctx.model_prompt)
     if (child := running_child_run()) is not None and child.release_start_slot is not None:
         child.release_start_slot()  # Memory recall can wait on a network request.
+    mark_pipeline_timing(startup, "prompt_prepare_start")
     if parallel_branches:
-        _mark_pipeline_timing(pipeline_timing, "prompt_branches_start")
+        mark_pipeline_timing(pipeline_timing, "prompt_branches_start")
         with timed_block(
             "system_prompt_assembly.memory_agent_join",
             parallel=True,
@@ -1132,19 +1139,20 @@ async def _prepare_agent_and_prompt(
                     pipeline_timing=pipeline_timing,
                 )
             finally:
-                _mark_pipeline_timing(pipeline_timing, "prompt_branches_ready")
+                mark_pipeline_timing(pipeline_timing, "prompt_branches_ready")
     else:
-        _mark_pipeline_timing(pipeline_timing, "memory_prepare_start")
+        mark_pipeline_timing(pipeline_timing, "memory_prepare_start")
         prompt_parts = await _prepare_turn_memory(
             ctx,
             config,
             runtime_paths,
             memory_conversation,
         )
-        _mark_pipeline_timing(pipeline_timing, "memory_prepare_ready")
-        _mark_pipeline_timing(pipeline_timing, "agent_build_start")
+        mark_pipeline_timing(pipeline_timing, "memory_prepare_ready")
+        mark_pipeline_timing(pipeline_timing, "agent_build_start")
         runtime_model, build = await build_agent_off_loop(_build_agent, agent_name=agent_name)
-        _mark_pipeline_timing(pipeline_timing, "agent_build_ready")
+        mark_pipeline_timing(pipeline_timing, "agent_build_ready")
+    mark_pipeline_timing(startup, "prompt_prepare_ready")
 
     meter_instructions = context_meter_instructions(
         config,
@@ -1275,7 +1283,7 @@ async def _prepare_agent_run_context(
     ctx = continuation.attempt_context(ctx, folded=run.record.prompt_folded)
     pipeline_timing = ctx.pipeline_timing
     if pipeline_timing is not None:
-        pipeline_timing.mark("ai_prepare_start", overwrite=True)
+        pipeline_timing.mark_ai_prepare()
     if (
         (ctx.delegation_depth == 0 or running_child_job_turn() is not None)
         and ctx.agent_mode != "minimal"
@@ -1392,19 +1400,13 @@ async def _prepare_paused_agent_run(
         restamp_derived_turn_restrictions(metadata, tool_context.turn_restrictions)
         record = replace(record, metadata=metadata)
     turn_input = stored_turn_input(record.messages)
-    history = PreparedHistoryState(
-        replay_plan=configured_replay_plan(
-            history_settings=build.history_settings,
-            estimated_tokens=0,
-            add_history_to_context=paused.replay_history,
-        ),
-        replays_persisted_history=paused.replay_history,
-        native_history=None,
-        prepared_context_tokens=prepared_context_tokens_from_metadata(metadata),
-        pruned_tool_output_version=offered_tool_output_version(build.spec),
+    history = restore_prepared_history(
+        build.history_settings,
+        metadata,
+        turn_input,
+        replay_history=paused.replay_history,
+        scheduled_history_budget=ctx.scheduled_history_budget,
     )
-    if (budget := ctx.scheduled_history_budget) is not None:
-        history = prepared_history_with_scheduled_limit(history, budget.limit - len(turn_input.context))
     native = restore_native_history(
         build.spec.model,
         persisted_run=record,
@@ -1458,9 +1460,14 @@ async def _prepare_paused_agent_run(
             build=build,
             spec=build.spec,
             runtime_model_name=model_name,
-            prepared_history=replace(history, native_history=native),
+            prepared_history=replace(
+                history,
+                native_history=native,
+                prepared_context_tokens=prepared_context_tokens_from_metadata(metadata),
+                pruned_tool_output_version=offered_tool_output_version(build.spec),
+            ),
             turn_input=turn_input,
-            prompt_id=None,
+            prompt_id=turn_input.prompt.id if turn_input.prompt is not None else None,
             prompt_text=turn_input.prompt_text or "",
             cli_context=minimal_context_documents(
                 build,
@@ -1875,7 +1882,11 @@ async def _stream_agent_attempt_chunks(
             await sinks.on_attempt_start(attempt.run_id, run_context.prepared_run.runtime_model_name)
         request_context = _attempt_request_log_context(run_context)
         with bind_llm_request_log_context(**request_context):
+            first_run_timing = None
             if pipeline_timing is not None:
+                # Only the same attempt that owns the first request may finish this span, even if setup fails.
+                if "first_model_request_sent" not in pipeline_timing.marks:
+                    first_run_timing = pipeline_timing
                 pipeline_timing.mark_model_request()
             run_events = _start_agent_run(
                 run_context,
@@ -1883,6 +1894,7 @@ async def _stream_agent_attempt_chunks(
                 storage=storage,
                 terminal=state.terminal,
                 include_folded_tool_outputs=include_folded_tool_outputs,
+                first_run_timing=first_run_timing,
                 on_usage_updated=on_usage_updated,
                 on_login_fallback=state.login_fallback.note,
             )

@@ -22,7 +22,12 @@ import httpx2
 from openai import AsyncOpenAI, OpenAI
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from mindroom.embeddings.errors import EMBEDDER_EMPTY_VECTOR_DETAIL, EmbedderRequestError, openai_embedder_error
+from mindroom.embeddings.errors import (
+    EMBEDDER_EMPTY_VECTOR_DETAIL,
+    EMBEDDER_INVALID_INDICES_DETAIL,
+    EmbedderRequestError,
+    openai_embedder_error,
+)
 from mindroom.model_defaults import OPENAI_EMBEDDING_DIMENSIONS
 from mindroom.providers.errors import retry_after_seconds
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
@@ -30,7 +35,7 @@ from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
-    from openai.types.create_embedding_response import CreateEmbeddingResponse
+    from openai.types import CreateEmbeddingResponse, Embedding
 
     from mindroom.embeddings.base import EmbeddingPurpose
     from mindroom.embeddings.health_state import EmbedderHealthRecorder
@@ -56,6 +61,15 @@ class _PinnedResponse(BaseModel):
     data: list[_IndexedVector]
 
 
+def _ordered_embeddings(rows: Sequence[Embedding | _IndexedVector]) -> list[list[float]]:
+    # The SDK yields None for a missing index and retains non-integers, including booleans.
+    if all(type(row.index) is int for row in rows):
+        ordered = sorted(rows, key=lambda row: row.index)
+        if all(row.index == i for i, row in enumerate(ordered)):
+            return [row.embedding for row in ordered]
+    raise EmbedderRequestError(EMBEDDER_INVALID_INDICES_DETAIL)
+
+
 async def _read_pinned_response(response: httpx2.Response, count: int) -> list[list[float]]:
     if not response.is_success:
         detail = f"embedder request failed (HTTP {response.status_code})"
@@ -74,14 +88,13 @@ async def _read_pinned_response(response: httpx2.Response, count: int) -> list[l
             raise EmbedderRequestError(detail)
         body.extend(chunk)
     try:
-        rows = sorted(_PinnedResponse.model_validate_json(body).data, key=lambda row: row.index)
+        rows = _PinnedResponse.model_validate_json(body).data
     except ValidationError:
         detail = "embedder returned an invalid response"
         raise EmbedderRequestError(detail) from None
-    if len(rows) != count or any(row.index != i for i, row in enumerate(rows)):
-        detail = "embedder returned invalid input indices"
-        raise EmbedderRequestError(detail, kind="cardinality")
-    return [row.embedding for row in rows]
+    if len(rows) != count:
+        raise EmbedderRequestError(EMBEDDER_INVALID_INDICES_DETAIL, kind="cardinality")
+    return _ordered_embeddings(rows)
 
 
 def _classified_request_error(exc: Exception, health_recorder: EmbedderHealthRecorder) -> EmbedderRequestError:
@@ -102,14 +115,19 @@ def _validated_embeddings(
     vectors, or fewer items than inputs; accepting those silently recreates
     the fake-empty results this module exists to kill.
     """
-    embeddings = [data.embedding for data in response.data]
-    if len(embeddings) != expected_count:
-        detail = f"embedder returned {len(embeddings)} embeddings for {expected_count} inputs"
+    rows = response.data
+    if len(rows) != expected_count:
+        detail = f"embedder returned {len(rows)} embeddings for {expected_count} inputs"
         health_recorder.record(detail)
         raise EmbedderRequestError(detail, kind="cardinality")
-    if any(not embedding for embedding in embeddings):
+    if any(not row.embedding for row in rows):
         health_recorder.record(EMBEDDER_EMPTY_VECTOR_DETAIL)
         raise EmbedderRequestError(EMBEDDER_EMPTY_VECTOR_DETAIL)
+    try:
+        embeddings = _ordered_embeddings(rows)
+    except EmbedderRequestError as exc:
+        health_recorder.record(str(exc))
+        raise
     health_recorder.record(None)
     return embeddings
 
