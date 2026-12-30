@@ -7102,7 +7102,7 @@ depends_on = [
     "mindroom.reply_lifecycle",
     "mindroom.reply_scope",
     "mindroom.reply_turn.request",
-    "mindroom.response_attempt",
+    "mindroom.reply_turn.attempt",
     "mindroom.response_lifecycle",
     "mindroom.response_turn",
     "mindroom.streaming",
@@ -7296,7 +7296,7 @@ visibility = [
 ]
 
 [[modules]]
-path = "mindroom.response_attempt"
+path = "mindroom.reply_turn.attempt"
 depends_on = [
     "mindroom.cancellation",
     "mindroom.matrix.presence",

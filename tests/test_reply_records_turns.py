@@ -2064,7 +2064,7 @@ async def test_a_stop_after_a_restart_cancels_the_reply_the_old_instance_left(tm
             await asyncio.sleep(0.01)
         return reply
 
-    with patch("mindroom.response_attempt.is_user_online", new=AsyncMock(return_value=True)):
+    with patch("mindroom.reply_turn.attempt.is_user_online", new=AsyncMock(return_value=True)):
         response = await _blocked_stream(old, request=request)
         left = await asyncio.wait_for(shown_with_button(), timeout=5)
     assert left.event_id is not None
@@ -2715,7 +2715,7 @@ async def test_a_replay_ingress_will_not_answer_ends_the_reply_a_restart_left(tm
             await asyncio.sleep(0.01)
         return reply
 
-    with patch("mindroom.response_attempt.is_user_online", new=AsyncMock(return_value=True)):
+    with patch("mindroom.reply_turn.attempt.is_user_online", new=AsyncMock(return_value=True)):
         response = await _blocked_stream(old)
         left = await asyncio.wait_for(shown_with_button(), timeout=5)
 
@@ -2866,7 +2866,7 @@ async def test_deleting_the_prompt_mid_stream_removes_its_reply(tmp_path: Path) 
 async def test_the_stop_button_is_the_replys_and_leaves_with_its_active_state(tmp_path: Path) -> None:
     """The button is sent once on the reply's event, recorded on the reply, and redacted when the reply ends."""
     bot = await _streaming_bot(tmp_path)
-    with patch("mindroom.response_attempt.is_user_online", new=AsyncMock(return_value=True)):
+    with patch("mindroom.reply_turn.attempt.is_user_online", new=AsyncMock(return_value=True)):
         await _answer(bot, _plain_request(_target()), AsyncMock(return_value="An answer."))
     # A reply whose row resolves after the button was recorded redacts the button in a settlement task.
     assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=bot._runtime_view)
@@ -2897,7 +2897,7 @@ async def test_a_stop_button_decided_after_its_reply_ended_is_never_sent(tmp_pat
         await _wait_until_sent(bot, "An answer.")
         return True
 
-    with patch("mindroom.response_attempt.is_user_online", new=online_once_answered):
+    with patch("mindroom.reply_turn.attempt.is_user_online", new=online_once_answered):
         await _answer(bot, _plain_request(_target()), AsyncMock(return_value="An answer."))
     assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=bot._runtime_view)
 
@@ -2913,7 +2913,7 @@ async def test_a_stopped_regeneration_that_wrote_nothing_removes_its_button_as_i
     """A Stop that restores the old answer without a write still removes the regeneration's Stop button at once."""
     bot = await _streaming_bot(tmp_path)
     await _answer(bot, _plain_request(_target()), AsyncMock(return_value="First answer."))
-    with patch("mindroom.response_attempt.is_user_online", new=AsyncMock(return_value=True)):
+    with patch("mindroom.reply_turn.attempt.is_user_online", new=AsyncMock(return_value=True)):
         response = await _blocked_stream(
             bot,
             first_chunk=None,
@@ -3082,7 +3082,7 @@ async def test_stop_button_appears_during_post_placeholder_preparation_and_redac
 ) -> None:
     """An online requester sees the 🛑 Stop button on the placeholder during prep, and Stop cancels and redacts it."""
     bot = await _streaming_bot(tmp_path)
-    with patch("mindroom.response_attempt.is_user_online", new=AsyncMock(return_value=True)):
+    with patch("mindroom.reply_turn.attempt.is_user_online", new=AsyncMock(return_value=True)):
         async with _blocked_preparation(bot) as (response, model):
 
             async def recorded_button() -> tuple[str, str]:
@@ -3151,7 +3151,7 @@ async def test_stop_button_retries_during_generation_after_offline_preparation_c
         return "An answer."
 
     with (
-        patch("mindroom.response_attempt.is_user_online", new=online_after_preparation),
+        patch("mindroom.reply_turn.attempt.is_user_online", new=online_after_preparation),
         patch.object(ResponseRunner, "_prepare_claimed_request", new=prepare_after_first_check),
     ):
         assert await _answer(bot, _plain_request(_target()), AsyncMock(side_effect=answer_after_button)) == Owned()
@@ -3229,7 +3229,7 @@ async def test_terminal_driving_edit_redaction_during_preparation_settles_withou
         prepare_source_turn=edit_redacted_after_claim,
     )
     with (
-        patch("mindroom.response_attempt.is_user_online", new=AsyncMock(return_value=True)),
+        patch("mindroom.reply_turn.attempt.is_user_online", new=AsyncMock(return_value=True)),
         patch.object(ResponseLifecycle, "finalize", new=AsyncMock()) as lifecycle_finalize,
     ):
         assert await _answer(bot, request, model) == Owned()

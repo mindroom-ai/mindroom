@@ -1035,7 +1035,7 @@ class TestRoutingRegression:
         router_bot.client.room_send.assert_not_awaited()
 
     @pytest.mark.asyncio
-    @patch("mindroom.response_attempt.is_user_online")
+    @patch("mindroom.reply_turn.attempt.is_user_online")
     @patch("mindroom.response_runner.stream_agent_response")
     @patch("mindroom.router.relay.suggest_responder_for_message")
     async def test_router_does_not_respond_when_agent_mentioned(
@@ -2094,7 +2094,7 @@ class TestRoutingRegression:
         assert [request.output_schema is not None for request in team_model.requests] == [True, False]
 
     @pytest.mark.asyncio
-    @patch("mindroom.response_attempt.is_user_online")
+    @patch("mindroom.reply_turn.attempt.is_user_online")
     @patch("mindroom.response_runner.stream_agent_response")
     async def test_router_message_has_completion_marker(
         self,
