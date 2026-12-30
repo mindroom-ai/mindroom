@@ -59,9 +59,11 @@ from mindroom.history.types import (
     PreparedHistoryState,
     ResolvedReplayPlan,
 )
+from mindroom.llm.media import Image
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import DeferredTools, ModelRequest, TokenCounter, ToolSpec
 from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.media_inputs import MediaInputs
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.types import ConversationSession
@@ -449,6 +451,73 @@ async def test_bound_team_execution_context_caps_fallback_at_the_teams_replay_wi
 
     assert prepared.prepared_history.resolved_inputs is not None
     assert prepared.prepared_history.resolved_inputs.execution_plan.limit_tokens == 3_500
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_media", [False, True])
+@pytest.mark.parametrize("replay", [False, True])
+async def test_execution_only_prepares_media_when_present(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    with_media: bool,
+    replay: bool,
+) -> None:
+    """Both persisted replay and Matrix fallback should send the actual payload without queueing empty media work."""
+    media = MediaInputs(images=(Image(content=b"image"),)) if with_media else MediaInputs()
+    media_threads = []
+    loop_thread = threading.get_ident()
+    prepare_media = execution_preparation._prepare_turn_media
+
+    def record_media(*args: Any) -> Any:  # noqa: ANN401
+        media_threads.append(threading.get_ident())
+        return prepare_media(*args)
+
+    monkeypatch.setattr(execution_preparation, "_prepare_turn_media", record_media)
+    scope = _prepared_scope_with_persisted_replay()
+
+    async def prepare(_provisional: TurnMessages) -> PreparedScopeHistory:
+        return scope if replay else replace(scope, session=None)
+
+    prepared = await _prepare_common(
+        prepare,
+        replace(make_turn_context(reply_to_event_id="$current"), media=media),
+        scope_context=None,
+        prompt="Hello",
+        thread_history=[make_visible_message(sender="@alice:localhost", body="Earlier", event_id="$older")],
+        response_sender_id="@mindroom_code:localhost",
+        config=_config(),
+        timezone="UTC",
+    )
+
+    assert prepared.media == media
+    assert prepared.prepared_history.replays_persisted_history is replay
+    assert len(media_threads) == (1 if replay else 2) * with_media
+    assert loop_thread not in media_threads
+
+
+@pytest.mark.asyncio
+async def test_execution_without_matrix_history_does_not_read_seen_ids(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Persisted model history still replays when there are no Matrix messages to filter with the seen IDs."""
+    seen = MagicMock(return_value=set())
+    monkeypatch.setattr(execution_preparation, "_scope_seen_event_ids", seen)
+
+    async def prepare(_provisional: TurnMessages) -> PreparedScopeHistory:
+        return _prepared_scope_with_persisted_replay()
+
+    prepared = await _prepare_common(
+        prepare,
+        make_turn_context(reply_to_event_id="$current"),
+        scope_context=None,
+        prompt="Hello",
+        thread_history=None,
+        response_sender_id="@mindroom_code:localhost",
+        config=_config(),
+        timezone="UTC",
+    )
+
+    assert prepared.prepared_history.replays_persisted_history
+    assert not prepared.unseen_event_ids
+    seen.assert_not_called()
 
 
 @pytest.mark.asyncio

@@ -903,7 +903,7 @@ def _turn_tokens(model: ModelProvider, frame: Callable[[TurnMessages], RequestFr
 
 
 @timed("system_prompt_assembly.history_prepare")
-async def prepare_execution_context(  # noqa: PLR0915 - time the actual await boundaries
+async def prepare_execution_context(  # noqa: C901, PLR0915 - keep the ordered preparation and its timings together
     ctx: ResponseTurnContext,
     *,
     scope_context: ScopeSessionContext | None,
@@ -964,7 +964,8 @@ async def prepare_execution_context(  # noqa: PLR0915 - time the actual await bo
     # Compacted history's seen ids are read from the summary rows; keep that SQLite read off the loop.
     seen_event_ids = (
         set()
-        if scheduled_history_budget is not None and scheduled_history_budget.limit <= 0
+        if not (history_boundary_event_id and thread_history)
+        or (scheduled_history_budget is not None and scheduled_history_budget.limit <= 0)
         else await run_blocking_until_complete(_scope_seen_event_ids, scope_context)
     )
 
@@ -1011,15 +1012,17 @@ async def prepare_execution_context(  # noqa: PLR0915 - time the actual await bo
     replays_scope_history = scheduled_persisted_limit is None or scheduled_persisted_limit > 0
     raw_media = ctx.media or MediaInputs()
     limit = resolved_inputs.execution_plan.limit_tokens
-    media, omission_note, replay_frame = await asyncio.to_thread(
-        _prepare_turn_media,
-        sizer.model,
-        frame,
-        raw_media,
-        raw_provisional_messages,
-        limit,
-        scope_context if replays_scope_history else None,
-    )
+    media, omission_note, replay_frame = raw_media, None, frame
+    if raw_media.has_any():
+        media, omission_note, replay_frame = await asyncio.to_thread(
+            _prepare_turn_media,
+            sizer.model,
+            frame,
+            raw_media,
+            raw_provisional_messages,
+            limit,
+            scope_context if replays_scope_history else None,
+        )
     provisional_messages = _with_prompt_note(raw_provisional_messages, omission_note)
     mark_pipeline_timing(startup, "provisional_request_ready")
     prepared_scope_history = await prepare_scope_history(
@@ -1038,15 +1041,11 @@ async def prepare_execution_context(  # noqa: PLR0915 - time the actual await bo
     )
     refresh_timing = startup if replays_scope_history and history_boundary_event_id and thread_history else None
     mark_pipeline_timing(refresh_timing, "unseen_context_refresh_start")
-    raw_final_messages, unseen_event_ids = (
-        turn_messages(
-            await run_blocking_until_complete(_scope_seen_event_ids, scope_context)
-            if history_boundary_event_id and thread_history
-            else set(),
+    raw_final_messages, unseen_event_ids = raw_provisional_messages, provisional_unseen_event_ids
+    if replays_scope_history and history_boundary_event_id and thread_history:
+        raw_final_messages, unseen_event_ids = turn_messages(
+            await run_blocking_until_complete(_scope_seen_event_ids, scope_context),
         )
-        if replays_scope_history
-        else (raw_provisional_messages, provisional_unseen_event_ids)
-    )
     final_messages = (
         _with_prompt_note(raw_final_messages, omission_note) if replays_scope_history else provisional_messages
     )
@@ -1074,15 +1073,17 @@ async def prepare_execution_context(  # noqa: PLR0915 - time the actual await bo
             )
         render_limits = thread_history_render_limits or ThreadHistoryRenderLimits()
         # The thread is fitted beside what the reply cannot trim without it, and the reply replays no summary.
-        media, fallback_omission_note, fallback_frame = await asyncio.to_thread(
-            _prepare_turn_media,
-            sizer.model,
-            frame,
-            raw_media,
-            replace(raw_final_messages, context=()),
-            limit,
-            None,
-        )
+        fallback_omission_note, fallback_frame = None, frame
+        if raw_media.has_any():
+            media, fallback_omission_note, fallback_frame = await asyncio.to_thread(
+                _prepare_turn_media,
+                sizer.model,
+                frame,
+                raw_media,
+                replace(raw_final_messages, context=()),
+                limit,
+                None,
+            )
         turn_tokens = partial(_turn_tokens, sizer.model, fallback_frame)
         # Fitting the thread to the budget counts it repeatedly, so it runs in a worker thread.
         final_messages = await asyncio.to_thread(

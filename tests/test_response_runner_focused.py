@@ -13,6 +13,7 @@ import gc
 import html
 import inspect
 import json
+import threading
 import time
 from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
@@ -106,6 +107,7 @@ from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, TeamRunRecor
 from mindroom.logging_config import get_logger
 from mindroom.matrix import typing as typing_module
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
+from mindroom.matrix.mentions import room_message_formatter
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.matrix_content_keys import (
@@ -128,7 +130,9 @@ from mindroom.providers.pipeline import retry
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import (
     _RESTART_INTERRUPTED_RESPONSE_NOTE,
+    AGENT_PLACEHOLDER,
     INTERRUPTED_RESPONSE_NOTE,
+    TEAM_PLACEHOLDER,
     Presentation,
     Segment,
     encode_presentation,
@@ -2133,6 +2137,47 @@ async def test_final_recovery_error_fences_current_claim(tmp_path: Path, *, canc
     retained = await store.approvals.approval_continuation(continuation.approval_id)
     assert retained is not None
     assert retained.state == "failing"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [AGENT_PLACEHOLDER, TEAM_PLACEHOLDER, "Waiting for **review**..."])
+async def test_placeholder_send_only_formats_known_plain_bodies_inline(tmp_path: Path, body: str) -> None:
+    """A standard Thinking create doesn't queue behind unrelated executor work; custom rich text still does."""
+    runner = unwrap_extracted_collaborator(_bot(tmp_path)._response_runner)
+    target = _target(thread_id="$thread")
+    request = _plain_request(target, source_event_id="$source")
+    loop_thread = threading.get_ident()
+    formatting_threads = []
+
+    def bind_formatter(*args: Any) -> Any:  # noqa: ANN401
+        formatter = room_message_formatter(*args)
+
+        def format_text(*args: Any, **kwargs: Any) -> dict[str, Any]:  # noqa: ANN401
+            formatting_threads.append(threading.get_ident())
+            return formatter(*args, **kwargs)
+
+        return format_text
+
+    with (
+        _through_the_gateway(runner),
+        patch("mindroom.delivery_gateway.room_message_formatter", bind_formatter),
+    ):
+        async with response_span(runner, request) as handle:
+            event_id = await runner._send_placeholder(
+                request,
+                history_scope=runner.deps.state_writer.history_scope(),
+                execution_identity=runner.deps.tool_runtime.build_execution_identity(
+                    target=target,
+                    user_id=request.user_id,
+                ),
+                placeholder_message=body,
+            )
+            assert event_id == handle.reply.event_id == "$thread"
+            assert handle.reply.confirmed
+            assert handle.reply.placeholder_only
+
+    assert len(formatting_threads) == 1
+    assert (formatting_threads[0] == loop_thread) is (body in {AGENT_PLACEHOLDER, TEAM_PLACEHOLDER})
 
 
 @pytest.mark.asyncio

@@ -92,6 +92,8 @@ from mindroom.reply_lifecycle import Outcome as ReplyOutcome
 from mindroom.reply_lifecycle import ProgressConfirmation as ReplyProgressConfirmation
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import (
+    AGENT_PLACEHOLDER,
+    TEAM_PLACEHOLDER,
     Presentation,
     ProgressPermission,
     RenderedReply,
@@ -1884,7 +1886,7 @@ class DeliveryGateway:
             config,
             self.deps.runtime_paths,
         )
-        content = await asyncio.to_thread(
+        format_content = partial(
             formatter,
             request.response_text,
             thread_event_id=effective_thread_id,
@@ -1892,6 +1894,15 @@ class DeliveryGateway:
             latest_thread_event_id=latest_thread_event_id,
             tool_trace=request.tool_trace,
             extra_content=request.extra_content,
+        )
+        # These fixed bodies have bounded formatting work and needn't wait behind the shared executor.
+        content = (
+            format_content()
+            if request.reply_write is not None
+            and request.reply_write.placeholder_only
+            and request.response_text in (AGENT_PLACEHOLDER, TEAM_PLACEHOLDER)
+            and request.tool_trace is None
+            else await asyncio.to_thread(format_content)
         )
         if request.skip_mentions:
             content[SKIP_MENTIONS_KEY] = True
