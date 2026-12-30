@@ -8636,7 +8636,7 @@ Live cost displays can mark such spend as partial if the combined prompt tokens 
 Reasoning and thinking tokens are charged at the output price.
 Audio tokens count at the model's text prices.
 Internal work with no requester (`system:internal`) and usage without a date or requester are not charged.
-A completed agent or team reply with a known cost usually counts as soon as it finishes, in chat and on the [OpenAI-compatible API](https://docs.mindroom.chat/openai-api/).
+A completed agent or team reply with a known cost usually counts as soon as it finishes, on the [OpenAI-compatible API](https://docs.mindroom.chat/openai-api/) and in chat even when an answer is withheld.
 A reply that stops, fails, resumes after approval or restart, overlaps a recount, or has incomplete cost details counts once spend is recounted from recorded usage soon after it ends.
 The same rules apply to composer edits (`composer_edit`), which count reported usage even on model refusals.
 Other usage, such as delegated agents, voice calls, and other helper work, counts at the next recount: at startup, about every six hours, when the month starts, when budgets are turned on, and after a config change that adds or removes agents or teams, makes an agent private or shared, or changes model prices, bot accounts, the internal user, or bridge aliases.
