@@ -449,8 +449,7 @@ class _TrafilaturaTools(Toolkit):
 
                 trafilatura.reset_caches()
                 batch_results = {
-                    "successful_extractions": len(results)
-                    - len([value for value in results.values() if str(value).startswith("Error:")]),
+                    "successful_extractions": len(urls) - len(failed_urls),
                     "failed_extractions": len(failed_urls),
                     "total_urls": len(urls),
                     "results": results,
