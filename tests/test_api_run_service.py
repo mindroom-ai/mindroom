@@ -36,6 +36,7 @@ from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelIdentity, TextDelta, ToolCallReady, TurnCompleted
 from mindroom.llm.runs import (
     PROVIDER_CALLS_INCOMPLETE,
+    RUN_SETUP_CANCELLED,
     RunRecord,
     RunRequirement,
     RunStatus,
@@ -410,13 +411,14 @@ async def test_running_takeover_settles_exact_usage(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("legacy", [False, True], ids=["verified-zero", "unknown"])
+@pytest.mark.parametrize("mode", ["verified-zero", "after-paid-empty-retry", "unknown"])
 async def test_running_takeover_after_toolkit_setup_interruption(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    legacy: bool,
+    mode: str,
 ) -> None:
-    """An explicit zero-dispatch checkpoint does not delay enforcement, unlike a legacy empty record."""
+    """An interrupted setup does not delay enforcement, even after a paid dispatch in the same turn."""
+    retry = mode == "after-paid-empty-retry"
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
     config = run_config()
     config.models["fallback"] = ModelConfig(provider="ollama", id="fallback")
@@ -426,10 +428,15 @@ async def test_running_takeover_after_toolkit_setup_interruption(
     connecting = asyncio.Event()
 
     async def hold_connection(*_args: object) -> None:
-        connecting.set()
-        await asyncio.Future()
+        if not retry or primary.requests:
+            connecting.set()
+            await asyncio.Future()
 
-    primary = ScriptedModel([answer("Done.", usage(120_000, 0)), answer("Primary.", usage(0, 0))], identity=IDENTITY)
+    steps = [answer("", usage(10_000, 0))] if retry else []
+    primary = ScriptedModel(
+        [*steps, answer("Done.", usage(120_000, 0)), answer("Primary.", usage(0, 0))],
+        identity=IDENTITY,
+    )
     fallback = ScriptedModel(
         [answer("Fallback.", usage(0, 0)), answer("Fallback.", usage(0, 0))],
         identity=ModelIdentity(id="fallback", provider="Ollama"),
@@ -446,36 +453,48 @@ async def test_running_takeover_after_toolkit_setup_interruption(
                 row, _ = await original.submit(PERSON, PERSON, None, "general", "Read the note")
                 await asyncio.wait_for(connecting.wait(), 8)
                 await original.close()
-            assert not primary.requests
+            assert len(primary.requests) == int(retry)
             identity = api_execution_identity(row.agent, row.requester_id, row.session_id, paths)
 
-            def inspect_checkpoint(store: ConversationStore, session_id: str) -> None:
-                [record] = store.list_runs(session_id)
-                assert record.status is RunStatus.cancelled
-                assert record.model_calls == 0
-                assert not record.provider_calls
-                if legacy:
-                    session = store.load_session(session_id)
-                    assert session is not None
-                    store.save_interrupted_record(session, replace(record, model_calls=None))
-
-            await detached_run.with_agent_store(identity, config, paths, inspect_checkpoint)
+            await detached_run.with_agent_store(
+                identity,
+                config,
+                paths,
+                lambda store, session_id: _check_setup_checkpoint(store, session_id, int(retry), mode == "unknown"),
+            )
             await monitor._scan(requested=True)
-            assert monitor._spend_usd(PERSON) == 0
+            booked = 0.01 if retry else 0.0
+            assert monitor._spend_usd(PERSON) == pytest.approx(booked)
             resumed = RunService(app, paths, journal.api_runs)
             stack.push_async_callback(resumed.close)
             await resumed.start()
             ended = await wait_ended(resumed.store, row)
             assert (ended.output, ended.restarts) == ("Done.", 1)
-            assert ended.cost_usd == pytest.approx(0.12)
+            assert ended.cost_usd == pytest.approx(booked + 0.12)
             immediate = monitor._spend_usd(PERSON)
             wake = monitor._wake.is_set()
             followup, _ = await resumed.submit(PERSON, PERSON, None, "general", "Follow up")
             result = await wait_ended(resumed.store, followup)
-            assert (immediate, result.output, wake) == ((0, "Primary.", True) if legacy else (0.12, "Fallback.", False))
+            if mode == "unknown":
+                assert (immediate, result.output, wake) == (0.0, "Primary.", True)
+            else:
+                assert (immediate, result.output, wake) == (pytest.approx(booked + 0.12), "Fallback.", False)
             await monitor._scan(requested=True)
-            assert monitor._spend_usd(PERSON) == pytest.approx(0.12)
+            assert monitor._spend_usd(PERSON) == pytest.approx(booked + 0.12)
             await _assert_fallback_dispatch(resumed)
+
+
+def _check_setup_checkpoint(store: ConversationStore, session_id: str, started: int, omit_evidence: bool) -> None:
+    [record] = store.list_runs(session_id)
+    assert record.status is RunStatus.cancelled
+    assert record.model_calls == started
+    assert not record.provider_calls
+    metadata = dict(record.metadata or {})
+    assert metadata.pop(RUN_SETUP_CANCELLED) == record.run_id
+    if omit_evidence:
+        session = store.load_session(session_id)
+        assert session is not None
+        store.save_interrupted_record(session, replace(record, metadata=metadata))
 
 
 def _hold_running_takeover(monkeypatch: pytest.MonkeyPatch, first: ScriptedModel, *, saved: bool) -> asyncio.Event:

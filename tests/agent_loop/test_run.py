@@ -35,7 +35,7 @@ from mindroom.llm.errors import RateLimited
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.messages import COMPACTION_STATUS_KEY, CONTEXT_GAUGE_KEY, Message
 from mindroom.llm.provider import ModelIdentity, TextDelta, TurnCompleted, UsageReported
-from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
+from mindroom.llm.runs import RUN_SETUP_CANCELLED, RunRecord, RunStatus, ToolExecution
 from mindroom.llm.usage import RunMetrics, TokenCounts
 from mindroom.media_inputs import MediaInputs
 from mindroom.providers.openai.responses_wire import ResponsesWire, conversation_digest, responses_request_kwargs
@@ -452,12 +452,15 @@ async def test_cancellation_mid_stream_stores_a_cancelled_record_once_before_the
         saved.append(record.to_dict())
         writes.append("loop")
 
+    ctx = context()
+
     async def consume() -> None:
         try:
             async for _ in run_agent(
                 spec(model, toolkit(add)),
                 _prompt(),
-                ctx=context(),
+                ctx=ctx,
+                metadata={RUN_SETUP_CANCELLED: ctx.run_id},
                 persist=persist,
                 request_template=EMPTY_REQUEST,
             ):
@@ -475,6 +478,7 @@ async def test_cancellation_mid_stream_stores_a_cancelled_record_once_before_the
     assert writes == ["loop", "caller"]
     [stored] = saved
     assert stored["status"] == "CANCELLED"
+    assert RUN_SETUP_CANCELLED not in (stored.get("metadata") or {})
     assert "content" not in stored  # Nothing completed; no boilerplate text replaces the partial stream.
     assert [message["role"] for message in stored["messages"]] == ["system", "user", "assistant", "tool", "assistant"]
     assert stored["messages"][-1]["metrics"] == {"input_tokens": 50, "output_tokens": 2, "total_tokens": 52}

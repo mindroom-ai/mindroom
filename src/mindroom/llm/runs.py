@@ -33,6 +33,7 @@ type ProviderCalls = tuple[ProviderCall, ...]
 EMPTY_PROVIDER_CALLS: Decoded[ProviderCalls] = Decoded(())
 RUN_LOOP_STOP_REASON = "mindroom_loop_stop_reason"
 RUN_LOOP_STOP_DETAIL = "mindroom_loop_stop_detail"
+RUN_SETUP_CANCELLED = "mindroom_run_setup_cancelled"
 _PARTIAL_HANDOFF_SEPARATOR = "\n\nPartial text (not a final answer):\n"
 
 
@@ -700,6 +701,7 @@ __all__ = [
     "PROVIDER_CALLS_INCOMPLETE",
     "RUN_LOOP_STOP_DETAIL",
     "RUN_LOOP_STOP_REASON",
+    "RUN_SETUP_CANCELLED",
     "AnyRunRecord",
     "FailingTool",
     "ProviderCalls",

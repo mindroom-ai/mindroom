@@ -34,7 +34,7 @@ from mindroom.failure_text import failure_text
 from mindroom.history.run_checkpoint import is_recovered_run
 from mindroom.llm.events import ReportedCall, RunFinished, ToolStarted
 from mindroom.llm.provider import TextDelta
-from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, RunRecord, RunStatus, joined_texts
+from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, RUN_SETUP_CANCELLED, RunRecord, RunStatus, joined_texts
 from mindroom.llm.usage import Decoded, RunMetrics
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
@@ -254,12 +254,9 @@ def _ending(result: TurnResult, attempt: _Resumed, config: Config) -> _Ending:
 
 def _zero_dispatch_checkpoint(record: RunRecord) -> bool:
     """Recognize a saved cancellation before a model request started, not an empty usage report."""
-    # Setup initializes the counter before connecting tools; request dispatch increments it first.
-    # A legacy approval can seed zero on resume, but still carries its tool entries.
     return (
         record.status is RunStatus.cancelled
-        and type(record.model_calls) is int
-        and record.model_calls == 0
+        and (record.metadata or {}).get(RUN_SETUP_CANCELLED) == record.run_id
         and not record.tools
         and not record.provider_calls
         and carry_provider_calls(record).complete

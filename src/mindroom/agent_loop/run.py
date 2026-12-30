@@ -27,7 +27,14 @@ from mindroom.failure_text import failure_text
 from mindroom.goal_mode import persist_goal_outcome
 from mindroom.llm.events import RunFinished, ToolCompleted
 from mindroom.llm.messages import is_own_model_message, is_point_in_time_notice
-from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, RUN_LOOP_STOP_REASON, RunRecord, RunStatus, run_tool_executions
+from mindroom.llm.runs import (
+    EMPTY_PROVIDER_CALLS,
+    RUN_LOOP_STOP_REASON,
+    RUN_SETUP_CANCELLED,
+    RunRecord,
+    RunStatus,
+    run_tool_executions,
+)
 from mindroom.llm.usage import RunMetrics
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
@@ -393,6 +400,9 @@ async def drive_run[R: AnyRunRecord](  # noqa: C901, PLR0912
     carried = record.metrics.duration if record.metrics is not None else None
     started = time.monotonic() - (carried or 0.0)
     paused = False
+    # This is evidence of an earlier execution, not input to this one, even when it reuses a run ID.
+    if record.metadata is not None and RUN_SETUP_CANCELLED in record.metadata:
+        record.metadata = {key: value for key, value in record.metadata.items() if key != RUN_SETUP_CANCELLED}
     hooks = _with_once_loop_end(hooks)
     closes: list[ToolkitClose] = []
     run_closes = AsyncExitStack()
@@ -401,7 +411,16 @@ async def drive_run[R: AnyRunRecord](  # noqa: C901, PLR0912
         hooks = _restore_model_call_budget(spec, record, hooks)
         for call in (r.tool_execution.call for r in resumed or () if r.confirmation is False):
             yield ToolCompleted(call)
-        tools, nested_host = await _prepare_run_tools(spec, ctx, record, hooks, closes, run_closes, started=started)
+        tools, nested_host = await _prepare_run_tools(
+            spec,
+            ctx,
+            record,
+            hooks,
+            closes,
+            run_closes,
+            started=started,
+            fresh=resumed is None and entry is None,
+        )
         if entry is not None:
             await entry()
         loop = run_model_loop(
@@ -464,10 +483,17 @@ async def _prepare_run_tools(
     run_closes: AsyncExitStack,
     *,
     started: float,
+    fresh: bool,
 ) -> tuple[PreparedTools, NestedToolHost | None]:
     if turn_disallows_tools():
         return PreparedTools(functions={}), None
-    await connect_toolkits(spec.toolkits, closes)
+    try:
+        await connect_toolkits(spec.toolkits, closes)
+    except (asyncio.CancelledError, GeneratorExit):
+        # This fresh root has not entered the model loop, regardless of its inherited request count.
+        if fresh and isinstance(record, RunRecord) and record.parent_run_id is None:
+            record.metadata = {**(record.metadata or {}), RUN_SETUP_CANCELLED: record.run_id}
+        raise
     functions = spec.model_functions
     if not (binders := {name: fn.bind_run for name, fn in functions.items() if fn.bind_run is not None}):
         return PreparedTools(functions=functions), None
