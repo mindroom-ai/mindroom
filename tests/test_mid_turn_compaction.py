@@ -2517,6 +2517,62 @@ async def test_mid_turn_checkpoint_must_leave_room_for_more_xml_history(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("small_primary", [True, False], ids=["smaller-primary-recovers", "smaller-backup-recovers"])
+async def test_mid_turn_checkpoint_must_fit_after_summary_route_changes(
+    chunked_scope: tuple[Config, RuntimePaths, ConversationStore],
+    summary_calls: SummaryCalls,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    small_primary: bool,
+) -> None:
+    config, paths, storage = chunked_scope
+    config.models["summary"].fallbacks = ["backup"]
+    config.models["backup"] = ModelConfig(provider="openai", id="summary-backup")
+    small, large = ("summary", "backup") if small_primary else ("backup", "summary")
+    config.models[small].context_window = 5_500
+    config.models[large].context_window = 8_000
+    small_model = summary_model(model_id=small, token_counter=TokenCounter(estimate=utf8_byte_bound))
+    large_counter = TokenCounter(estimate=lambda text: utf8_byte_bound(text) + 1_200 * text.count("<run "))
+    large_model = summary_model(model_id=large, token_counter=large_counter)
+    available = {large: large_model}
+    monkeypatch.setattr(
+        "mindroom.providers.registry.build_single_model_provider",
+        lambda _config, _paths, name, **_kwargs: available[name],
+    )
+    monkeypatch.setattr("mindroom.providers.registry.fallback_eligibility", lambda *_args, **_kwargs: available.__contains__)
+
+    # This recap is shorter than the replaced history but its escaped XML alone exceeds the smaller route's budget.
+    summary_calls.summary = "&" * 600
+
+    async def summarize(**kwargs: Any) -> str:  # noqa: ANN401
+        assert kwargs["model"] is (large_model if large in available else small_model)
+        summary_calls.fail = large in available and bool(summary_calls.inputs)
+        return await summary_calls(**kwargs)
+
+    monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", summarize)
+    await _run(_scoped_agent(ToolLoopModel(tool_rounds=5), config, paths, storage), "Do the task")
+
+    first, second = summary_calls.inputs
+    assert "FIRST-HISTORY" in first and "SECOND-HISTORY" not in first
+    assert "Run truncated to fit compaction budget." not in first
+    assert "&amp;" * 600 in second and "SECOND-HISTORY" in second
+
+    reopened = create_session_storage("test_agent", config, paths, execution_identity=None)
+    checkpoint_rows = summary_rows_of(reopened, TEST_AGENT_SCOPE.key)
+    available.clear()
+    available[small] = small_model
+    summary_calls.summary = None
+    summary_calls.inputs.clear()
+    retried = await _run(_scoped_agent(ToolLoopModel(tool_rounds=5), config, paths, reopened), "Retry the task")
+
+    assert summary_calls.inputs, "the smaller route must be able to resume from disk"
+    assert "FIRST-HISTORY" in summary_calls.inputs[0]
+    assert "SECOND-HISTORY" in "\n".join(summary_calls.inputs)
+    assert checkpoint_rows == []
+    assert {fold.run_id for fold in folds_of(reopened, TEST_AGENT_SCOPE.key)} == {retried.run_id}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("reload_at", ["before-fold", "xml", "before-hook"])
 async def test_mid_turn_checkpoint_is_not_published_after_reload(
     chunked_scope: tuple[Config, RuntimePaths, ConversationStore],
