@@ -458,11 +458,6 @@ class TurnCompleted:
     live_image_received: bool = False
 
     @property
-    def provider_continue(self) -> bool:
-        """Whether the loop must send the adapter's native results."""
-        return self.message.provider_continuation_pending
-
-    @property
     def context_window_exceeded(self) -> bool:
         """Whether the provider signaled context exhaustion as a terminal event."""
         return self.stop_reason == "output_limit" and self.raw_stop_reason == "model_context_window_exceeded"

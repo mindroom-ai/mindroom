@@ -228,7 +228,7 @@ from tests.identity_helpers import persist_entity_accounts
 from tests.matrix_state_helpers import make_room_get_state_mock, save_matrix_state
 from tests.memory_plugin_support import memory_provider, memory_turn, note_state, record_reply_hooks
 from tests.providers.golden_support import streamed_reply
-from tests.providers.openai_family_support import openai_family_adapter
+from tests.providers.openai_family_support import video_adapter
 from tests.reply_span_helpers import paused_for_approval, response_span
 from tests.reply_turn_helpers import runner_for
 from tests.response_runner_helpers import (
@@ -269,7 +269,6 @@ from tests.tool_approval_helpers import gated_functions
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
     from pathlib import Path
-    from typing import Literal
 
     import httpx
     from nio import AsyncClient
@@ -9628,11 +9627,7 @@ async def test_approval_resume_vets_video_prefix_before_rendering(  # noqa: C901
         return "found"
 
     monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", read)
-    model = openai_family_adapter(
-        {"provider": "openai", "id": "video-fork-model", "api": "responses", "api_key": "test-key"},
-        tmp_path,
-        respond,
-    )
+    model = video_adapter(tmp_path, respond, "video-fork-model")
     spec = AgentSpec(id="general", name="General", model=model, system_messages=(), toolkits=(gated(lookup),))
     _, paused = await collect(
         run_agent(

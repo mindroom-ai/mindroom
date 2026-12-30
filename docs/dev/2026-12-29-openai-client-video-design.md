@@ -29,6 +29,7 @@ Uploading a second copy, choosing a sampling strategy in advance or duplicating 
   Normalization ignores only runtime-marked media-free queue notices and admitted one-shot unread-tool-result packets, never arbitrary ephemeral prompts or changed media.
   Explicit replay keeps valid encrypted reasoning with its required items and works even when the model returns no reasoning.
   Recheck source authority and stamps before replay, and keep extracted payloads out of durable history.
+  The Responses replay planner also drives sizing and warm-cache identity, which binds live exchanges by opaque identity rather than by persisting or rehashing sample payloads.
   Only the portable tool resolver and its wire projection can translate a bound turn without rewriting its recorded wire items.
   Pending results defer compaction for delivery, while an already-delivered read only raises the discretionary screenshot budget to two cumulative batches; real context sizing and compaction keep running.
   Later replay without the source must not resurrect grants, orphan native calls or separate signed reasoning from required items.

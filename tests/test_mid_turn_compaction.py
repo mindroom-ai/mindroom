@@ -179,7 +179,7 @@ from tests.history_helpers import (
     summary_rows_of,
 )
 from tests.providers.golden_support import streamed_reply
-from tests.providers.openai_family_support import openai_family_adapter
+from tests.providers.openai_family_support import offered_video_ids, video_adapter, video_metadata_call
 from tests.support.sessions import seed_session
 from tests.support.turn_mocks import install_model_providers, make_turn_context, make_visible_message
 from tests.support.turn_preparation import prepare_history_for_run_for_test
@@ -607,23 +607,11 @@ async def test_fold_one_shot_results_do_not_break_mixed_native_video_approval(  
         if len(sent) == 1:
             output = [function("probe_packet"), function("compact_context")]
         elif len(sent) == 2:
-            [ref] = [
-                part["video_id"]
-                for item in body["input"]
-                if isinstance(item.get("content"), list)
-                for part in item["content"]
-                if part.get("type") == "input_video_reference"
-            ]
+            [ref] = offered_video_ids(body)
             output = [
                 reasoning,
                 function("approve_video"),
-                {
-                    "type": "video_metadata_call",
-                    "execution": "client",
-                    "id": "vmc_fold",
-                    "call_id": "call_video",
-                    "video_id": ref,
-                },
+                video_metadata_call(ref, "vmc_fold", "call_video"),
             ]
         else:
             output = [
@@ -646,17 +634,7 @@ async def test_fold_one_shot_results_do_not_break_mixed_native_video_approval(  
         )
 
     (tmp_path / "openai").mkdir()
-    model = openai_family_adapter(
-        {
-            "provider": "openai",
-            "id": "video-fold",
-            "api": "responses",
-            "api_key": "test-key",
-            "extra_kwargs": {"store": store},
-        },
-        tmp_path / "openai",
-        respond,
-    )
+    model = video_adapter(tmp_path / "openai", respond, "video-fold", store=store)
     agent = _Agent(
         model,
         config,
@@ -772,13 +750,7 @@ async def test_native_video_work_survives_loss_of_replay(  # noqa: C901, PLR0915
     def respond(request: httpx.Request) -> httpx.Response:
         sent.append(body := json.loads(request.content))
         phase = len(sent)
-        refs = [
-            part["video_id"]
-            for item in body["input"]
-            if isinstance(item.get("content"), list)
-            for part in item["content"]
-            if part.get("type") == "input_video_reference"
-        ]
+        refs = offered_video_ids(body)
         if phase < settle_phase:
             output = _budget_video_calls(refs[0], phase, initial_calls)
         elif phase == settle_phase or (boundary == "fold" and phase == settle_phase + 1):
@@ -812,17 +784,7 @@ async def test_native_video_work_survives_loss_of_replay(  # noqa: C901, PLR0915
         return streamed_reply({"object": "response", "status": "completed", "id": f"resp_{phase}", "output": output})
 
     (tmp_path / "openai").mkdir()
-    model = openai_family_adapter(
-        {
-            "provider": "openai",
-            "id": "video-budget",
-            "api": "responses",
-            "api_key": "test-key",
-            "extra_kwargs": {"store": False},
-        },
-        tmp_path / "openai",
-        respond,
-    )
+    model = video_adapter(tmp_path / "openai", respond, "video-budget", store=False)
     store = create_state_storage("video-budget", tmp_path / "budget-state", TEST_AGENT_SCOPE)
     agent = _Agent(
         model,

@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 __all__ = [
     "RESPONSE_OUTPUT_KEY",
     "assistant_replay_items",
+    "output_text",
     "recorded_output",
     "replay_safe_compaction",
     "video_history",
@@ -93,6 +94,17 @@ def _function_call_items(message: Message) -> list[dict[str, Any]]:
     ]
 
 
+def output_text(output: list[dict[str, Any]]) -> str:
+    """Read the assistant text represented by the ordered output items."""
+    return "".join(
+        part.get("text", "")
+        for item in output
+        if item.get("type") == "message"
+        for part in item.get("content", ())
+        if part.get("type") == "output_text"
+    )
+
+
 def _as_recorded(
     message: Message,
     output: list[dict[str, Any]],
@@ -108,14 +120,7 @@ def _as_recorded(
     reasoning = [item for item in output if item.get("type") == "reasoning"]
     if not reasoning or not all(item.get("encrypted_content") for item in reasoning):
         return None
-    text = "".join(
-        part.get("text", "")
-        for item in output
-        if item.get("type") == "message"
-        for part in item.get("content", [])
-        if part.get("type") == "output_text"
-    )
-    if text != (message.content or ""):
+    if output_text(output) != (message.content or ""):
         return None
     by_call_id = {call["call_id"]: call for call in calls}
     recorded_calls = {item.get("call_id"): item for item in output if item.get("type") == "function_call"}

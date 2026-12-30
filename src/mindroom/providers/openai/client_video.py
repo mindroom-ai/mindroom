@@ -177,8 +177,12 @@ async def read_video(  # noqa: PLR0911
         return "The video decoder is busy. Try again."
     try:
         code, data = await _run(source, header, limit)
-        return _result(code, data, metadata=read is None)
+        result = _result(code, data, metadata=read is None)
     except (OSError, ValueError, TimeoutError, ExceptionGroup):
         return _CANNOT_DECODE
+    else:
+        if result == _DIAGNOSTICS["limits"] and limit < MAX_VIDEO_RESULT_BYTES:
+            return f"{result} Available result budget: {limit:,} bytes."
+        return result
     finally:
         _READ_WORKERS.release()

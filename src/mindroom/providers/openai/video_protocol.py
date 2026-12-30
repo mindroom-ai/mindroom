@@ -37,7 +37,9 @@ __all__ = [
     "VIDEO_TOOL",
     "VideoSource",
     "answer_video_calls",
+    "client_video_protocol_error",
     "is_client_video_item",
+    "is_video_call",
     "video_sources",
 ]
 
@@ -46,6 +48,11 @@ VIDEO_CALL_TYPES = frozenset({"video_metadata_call", "video_read_call"})
 _MAX_CALLS = 8
 # One metadata call and one read per work slot may arrive in the same response.
 _MAX_BATCH_CALLS = 2 * _MAX_CALLS
+
+
+def is_video_call(item: Mapping[str, Any]) -> bool:
+    """Identify a video call, independently of whether its protocol fields are valid."""
+    return isinstance(kind := item.get("type"), str) and kind in VIDEO_CALL_TYPES
 
 
 def is_client_video_item(item: Mapping[str, Any]) -> bool:
@@ -130,12 +137,12 @@ def video_sources(history: Sequence[Message]) -> dict[str, VideoSource]:
     }
 
 
-def _invalid_protocol(provider: str) -> ProviderError:
-    return ProviderError(
-        "The provider returned an invalid client video call.",
-        provider=provider,
-        code=CLIENT_VIDEO_PROTOCOL_ERROR,
-    )
+def client_video_protocol_error(
+    provider: str,
+    message: str = "The provider returned an invalid client video call.",
+) -> ProviderError:
+    """Mark a local terminal error, not a media fallback or a reroute candidate."""
+    return ProviderError(message, provider=provider, code=CLIENT_VIDEO_PROTOCOL_ERROR)
 
 
 def _validated_calls(
@@ -144,50 +151,37 @@ def _validated_calls(
     *,
     provider: str,
 ) -> list[dict[str, Any]]:
-    calls = [item for item in output if isinstance(kind := item.get("type"), str) and kind in VIDEO_CALL_TYPES]
+    calls = [item for item in output if is_video_call(item)]
     if len(calls) > _MAX_BATCH_CALLS:
-        msg = "The model exceeded the client video call limit for one batch."
-        raise ProviderError(msg, provider=provider, code=CLIENT_VIDEO_PROTOCOL_ERROR)
+        raise client_video_protocol_error(provider, "The model exceeded the client video call limit for one batch.")
     if not calls:
         return []
-    ids = {
-        item["id"]
-        for frame in earlier
-        for item in frame.output
-        if isinstance(kind := item.get("type"), str) and kind in VIDEO_CALL_TYPES
-    }
+    ids = {item["id"] for frame in earlier for item in frame.output if is_video_call(item)}
     call_ids = {result["call_id"] for frame in earlier for result in frame.results}
     for item in output:
         item_id, call_id = item.get("id"), item.get("call_id")
         kind = item.get("type")
-        if (
-            isinstance(kind, str)
-            and kind in VIDEO_CALL_TYPES
-            and not (
-                isinstance(item_id, str)
-                and item_id.strip()
-                and isinstance(call_id, str)
-                and call_id.strip()
-                and "file_id" not in item
-                and (
-                    (kind == "video_metadata_call" and item.get("execution") == "client" and "status" not in item)
-                    or (
-                        kind == "video_read_call"
-                        and item.get("execution", "client") == "client"
-                        and item.get("status") == "completed"
-                    )
+        if is_video_call(item) and not (
+            isinstance(item_id, str)
+            and item_id.strip()
+            and isinstance(call_id, str)
+            and call_id.strip()
+            and "file_id" not in item
+            and (
+                (kind == "video_metadata_call" and item.get("execution") == "client" and "status" not in item)
+                or (
+                    kind == "video_read_call"
+                    and item.get("execution", "client") == "client"
+                    and item.get("status") == "completed"
                 )
             )
         ):
-            raise _invalid_protocol(provider)
-        if isinstance(item_id, str):
-            if item_id in ids:
-                raise _invalid_protocol(provider)
-            ids.add(item_id)
-        if isinstance(call_id, str):
-            if call_id in call_ids:
-                raise _invalid_protocol(provider)
-            call_ids.add(call_id)
+            raise client_video_protocol_error(provider)
+        for value, seen in ((item_id, ids), (call_id, call_ids)):
+            if isinstance(value, str):
+                if value in seen:
+                    raise client_video_protocol_error(provider)
+                seen.add(value)
     return calls
 
 
@@ -224,7 +218,7 @@ async def answer_video_calls(
     if (calls and not sources) or any(
         item.get("type") in ("video_metadata_call_output", "video_read_call_output") for item in output
     ):
-        raise _invalid_protocol(provider)
+        raise client_video_protocol_error(provider)
     if not calls:
         return [], 0
     if budget is None:
@@ -238,8 +232,10 @@ async def answer_video_calls(
     admitted = min(len(calls), max(0, _MAX_CALLS - budget.calls))
     if admitted < len(calls):
         if budget.overflowed:
-            msg = "The model repeated a call after the turn's client video call limit was reported."
-            raise ProviderError(msg, provider=provider, code=CLIENT_VIDEO_PROTOCOL_ERROR)
+            raise client_video_protocol_error(
+                provider,
+                "The model repeated a call after the turn's client video call limit was reported.",
+            )
         budget.overflowed = True
     budget.calls += admitted
     results = []

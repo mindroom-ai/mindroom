@@ -128,6 +128,7 @@ async def test_video_decoder_never_returns_partial_over_budget_output(monkeypatc
     )
     assert isinstance(result, str)
     assert "shorter" in result
+    assert "Available result budget: 300 bytes." in result
     assert child_results == [(0, b'"limits"')]
 
 

@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.llm.errors import (
-    CLIENT_VIDEO_PROTOCOL_ERROR,
     CLIENT_VIDEO_UNSUPPORTED,
     ENCRYPTED_REPLAY_REJECTED,
     QUOTA_EXHAUSTED,
@@ -86,7 +85,7 @@ from mindroom.providers.openai.responses_wire import (
     responses_stop_reason,
     usage_report,
 )
-from mindroom.providers.openai.video_protocol import VIDEO_CALL_TYPES, answer_video_calls
+from mindroom.providers.openai.video_protocol import answer_video_calls, client_video_protocol_error, is_video_call
 from mindroom.providers.wire_options import merge_headers, non_secret_routing_headers
 from mindroom.token_counting.families import counter_for_model
 from mindroom.token_counting.requests import route_request_tokens
@@ -716,16 +715,16 @@ class ResponsesAdapter:
         *,
         stored: bool,
     ) -> TurnCompleted:
-        if not self.wire.client_video or parts.status != "completed" or event.stop_reason in ABNORMAL_STOP_REASONS:
-            return event
         output = parts.provider_data[RESPONSE_OUTPUT_KEY]
-        has_video_calls = any(isinstance(kind := item.get("type"), str) and kind in VIDEO_CALL_TYPES for item in output)
+        has_video_calls = any(map(is_video_call, output))
         if has_video_calls and request.reject_client_video_calls:
             return replace(event, stop_reason="tool_use")
         bound = (has_video_calls or event.message.tool_calls) and VideoExchange.matches_output(event.message, output)
         if has_video_calls and not bound:
-            msg = "The provider's client video response did not match its completed turn."
-            raise ProviderError(msg, provider=self.identity.provider, code=CLIENT_VIDEO_PROTOCOL_ERROR)
+            raise client_video_protocol_error(
+                self.identity.provider,
+                "The provider's client video response did not match its completed turn.",
+            )
         earlier = tuple(replay.video_frames.values())
         if request.video_budget is None and replay.videos:
             # Standalone callers have only their in-memory exchanges to account for earlier work.
@@ -910,18 +909,20 @@ class ResponsesAdapter:
                     else None
                 ),
             ):
-                if isinstance(event, TurnCompleted):
+                if not isinstance(event, TurnCompleted):
+                    yield event
+                    continue
+                turn = event
+                if self.wire.client_video and completed:
                     turn = await self._video_turn(
                         event,
                         parts,
                         replay,
                         dispatched,
                         request,
-                        stored=request_store(self.wire, request) is not False,
+                        stored=accumulator.store is not False,
                     )
-                    yield replace(turn, live_image_received=True) if received and completed else turn
-                else:
-                    yield event
+                yield replace(turn, live_image_received=True) if received and completed else turn
             return
         finally:
             if allowance_scope is not None and not completed:

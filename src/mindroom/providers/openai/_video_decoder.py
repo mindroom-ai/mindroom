@@ -13,7 +13,7 @@ import resource
 import sys
 import wave
 from fractions import Fraction
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
 if TYPE_CHECKING:
     import av
@@ -60,6 +60,10 @@ class _ReadError(ValueError):
     pass
 
 
+def _refuse(code: str) -> NoReturn:
+    raise _ReadError(code)
+
+
 def _isolate() -> None:
     """Apply limits and install a default-deny seccomp policy without privileges or a shell."""
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
@@ -101,8 +105,7 @@ def _url(mime: str, data: bytes) -> str:
 
 def _bounded_pixels(width: int, height: int) -> None:
     if not 0 < width * height <= _MAX_DECODED_PIXELS:
-        msg = "limits"
-        raise _ReadError(msg)
+        _refuse("limits")
 
 
 def _no_external_io(*_args: object) -> None:
@@ -128,13 +131,11 @@ def _geometry(
     crop = options.get("crop") or {"x": 0, "y": 0, "width": width, "height": height}
     x, y, w, h = (crop[key] for key in ("x", "y", "width", "height"))
     if x + w > width or y + h > height:
-        msg = "crop"
-        raise _ReadError(msg)
+        _refuse("crop")
     requested = options.get("size") or {"width": w, "height": h}
     target = (requested["width"], requested["height"])
     if max(target) > _MAX_EDGE:
-        msg = "limits"
-        raise _ReadError(msg)
+        _refuse("limits")
     return (x, y, x + w, y + h), target
 
 
@@ -147,14 +148,13 @@ def _frames(
     origin: Fraction,
     options: dict[str, Any],
     limit: int,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], int]:
     from PIL import Image  # noqa: PLC0415
 
     start, end = (Fraction(str(value)) for value in interval)
     step = 1 / Fraction(str(options["fps"]))
     if math.ceil((end - start) / step) > _MAX_FRAMES:
-        msg = "limits"
-        raise _ReadError(msg)
+        _refuse("limits")
     box, target = _geometry(size, options)
     frames = []
     sample_index = 0
@@ -181,16 +181,14 @@ def _frames(
             data = _url("image/jpeg", jpeg.getvalue())
             limit -= len(data) + 96
             if limit < 0:
-                msg = "limits"
-                raise _ReadError(msg)
+                _refuse("limits")
             frames.append({"timestamp_seconds": float(stamp), "image_url": data})
             last = float(stamp)
             sample_index = max(sample_index + 1, math.floor((stamp - start) / step) + 1)
             next_sample = start + sample_index * step
     if not frames:
-        msg = "no_frames"
-        raise _ReadError(msg)
-    return frames
+        _refuse("no_frames")
+    return frames, limit
 
 
 def _audio(source: bytes, origin: Fraction, start: float, end: float, limit: int) -> str:
@@ -198,11 +196,9 @@ def _audio(source: bytes, origin: Fraction, start: float, end: float, limit: int
 
     count = round((end - start) * _AUDIO_RATE)
     if count < 300:
-        msg = "short_audio"
-        raise _ReadError(msg)
+        _refuse("short_audio")
     if 4 * math.ceil((44 + 2 * count) / 3) + 128 > limit:
-        msg = "limits"
-        raise _ReadError(msg)
+        _refuse("limits")
     # A fixed source interval: initial and internal gaps are silent, and decoded samples beyond either edge are dropped.
     samples = bytearray(2 * count)
     with _open(source) as container:
@@ -264,12 +260,11 @@ def _decode(source: bytes, request: dict[str, Any]) -> dict[str, Any]:
         }
     start, end = read["start_seconds"], min(read["end_seconds"], duration)
     if start >= end:
-        msg = "interval"
-        raise _ReadError(msg)
+        _refuse("interval")
     limit = request["limit"]
     result = {}
     if "frames" in read["modalities"]:
-        frames = _frames(
+        result["frames"], limit = _frames(
             source,
             size=size,
             rotation=rotation,
@@ -278,13 +273,10 @@ def _decode(source: bytes, request: dict[str, Any]) -> dict[str, Any]:
             options=read["frames"],
             limit=limit,
         )
-        result["frames"] = frames
-        limit -= sum(len(frame["image_url"]) + 96 for frame in frames)
     if "audio" in read["modalities"] and has_audio:
         result["audio"] = {"start_seconds": start, "audio_url": _audio(source, origin, start, end, limit)}
     if not result:
-        msg = "no_audio"
-        raise _ReadError(msg)
+        _refuse("no_audio")
     return result
 
 

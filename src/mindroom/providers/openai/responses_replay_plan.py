@@ -16,6 +16,7 @@ from mindroom.llm.messages import is_queued_notice_message, media_items
 from mindroom.llm.request_identity import is_v2_stamp
 from mindroom.native_compaction import checkpoint_items, native_replay
 from mindroom.prompts import INLINE_MEDIA_FALLBACK_PROMPT
+from mindroom.providers.openai.response_replay import output_text
 from mindroom.providers.openai.tool_ids import reformat_tool_call_ids
 from mindroom.providers.openai.video_protocol import video_sources
 
@@ -32,6 +33,7 @@ __all__ = [
     "ResponsesReplay",
     "ResponsesWire",
     "VideoExchange",
+    "batch_suffix",
     "conversation_digest",
     "function_call",
     "matches_encrypted_owner",
@@ -134,14 +136,7 @@ class VideoExchange:
                 if not isinstance(arguments := item.get("arguments"), str):
                     return False
                 calls.append(function_call(item, arguments))
-        text = "".join(
-            part.get("text", "")
-            for item in output
-            if item.get("type") == "message"
-            for part in item.get("content", ())
-            if part.get("type") == "output_text"
-        )
-        return calls == (message.tool_calls or []) and text == (message.content or "")
+        return calls == (message.tool_calls or []) and output_text(output) == (message.content or "")
 
 
 def _latest_response(messages: Sequence[Message]) -> tuple[int, Message, str] | None:
@@ -406,12 +401,15 @@ def _video_frames(
     return frames
 
 
+def batch_suffix(messages: Sequence[Message]) -> Iterator[Message]:
+    """Yield the messages after a tool call through (but not including) the next assistant turn."""
+    return takewhile(lambda message: message.role != "assistant", messages)
+
+
 def _answered_functions(message: Message, suffix: Sequence[Message]) -> bool:
     if not message.tool_calls:
         return True
-    answers = Counter(
-        item.tool_call_id for item in takewhile(lambda item: item.role != "assistant", suffix) if item.role == "tool"
-    )
+    answers = Counter(item.tool_call_id for item in batch_suffix(suffix) if item.role == "tool")
     return all(
         sum(answers[key] for key in {call.get("id"), call.get("call_id")} - {None}) == 1 for call in message.tool_calls
     )

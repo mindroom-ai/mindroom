@@ -575,7 +575,7 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                 break
             calls_at_last_answer = record.model_calls
             if not message.tool_calls:
-                if turn.provider_continue:
+                if message.provider_continuation_pending:
                     continue
                 if turn.stop_reason in ("output_limit", "incomplete", "content_filter", "refusal"):
                     record.metadata = {**(record.metadata or {}), RUN_LOOP_STOP_REASON: turn.stop_reason}
@@ -1482,7 +1482,7 @@ def _validate_completed_turn(turn: TurnCompleted | None, *, provider: str) -> Tu
     stop = turn.stop_reason
     msg = turn.message
     has_text = bool(msg.get_content_string().strip())
-    has_calls = bool(msg.tool_calls) or turn.provider_continue
+    has_calls = bool(msg.tool_calls) or msg.provider_continuation_pending
     if not has_calls and has_text:
         return turn
     if turn.context_window_exceeded:

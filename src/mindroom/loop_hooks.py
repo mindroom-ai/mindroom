@@ -44,10 +44,7 @@ from mindroom.delegation.lifecycle import (
 )
 from mindroom.history.compaction_status import settle_compaction_at_loop_end
 from mindroom.history.context_gauge import ChildMeterLimits
-from mindroom.history.message_content import (
-    has_in_turn_fallback,
-    prune_in_turn_tool_images,
-)
+from mindroom.history.message_content import has_in_turn_fallback, prune_in_turn_tool_images
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.native_compaction_hook import native_compaction_after_turn_hook
 from mindroom.history.run_checkpoint import checkpoint_hooks

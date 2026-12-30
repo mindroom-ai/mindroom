@@ -17,7 +17,6 @@ import time
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from itertools import takewhile
 from typing import TYPE_CHECKING, Any
 
 from mindroom.llm.errors import ModelSafeguardRefusal
@@ -54,6 +53,7 @@ from mindroom.providers.openai.response_replay import (
 from mindroom.providers.openai.responses_replay_plan import (
     CONVERSATION_DIGEST_KEY,
     ENCRYPTED_OWNER_KEY,
+    batch_suffix,
     function_call,
     matches_encrypted_owner,
     request_replay,
@@ -73,7 +73,7 @@ from mindroom.providers.tool_policy import disable_tool_selection
 from mindroom.providers.wire_options import merge_headers
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Sequence
 
     from mindroom.llm.errors import ProviderError
     from mindroom.llm.media import Video
@@ -172,10 +172,6 @@ def _assistant_items(message: Message, index: int, replay: ResponsesReplay) -> l
     return assistant_replay_items(message, replay.native_route, encrypted=encrypted)
 
 
-def _batch_suffix(messages: Sequence[Message]) -> Iterator[Message]:
-    return takewhile(lambda message: message.role != "assistant", messages)
-
-
 def _function_result(message: Message, call_ids: dict[str, str]) -> dict[str, Any] | None:
     result = tool_result_view(message)
     if not result.call_id:
@@ -199,7 +195,7 @@ def _frame_results(
         return []
     results = {result["call_id"]: result for result in frame.results}
     order = [item["call_id"] for item in frame.output if isinstance(item.get("call_id"), str)]
-    for index, message in enumerate(_batch_suffix(history[start:]), start=start):
+    for index, message in enumerate(batch_suffix(history[start:]), start=start):
         if message.role == "tool" and (result := _function_result(message, call_ids)) and result["call_id"] in order:
             results[result["call_id"]] = result
             moved.add(index)

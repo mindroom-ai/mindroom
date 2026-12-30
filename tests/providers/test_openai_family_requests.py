@@ -74,7 +74,15 @@ from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.tool_function import ToolValue
 from tests.agent_loop.helpers import collect, context, gated, toolkit
 from tests.providers.golden_support import pipeline_provider, responses_events, streamed_reply
-from tests.providers.openai_family_support import openai_family_adapter, provider_runtime, responses_adapter
+from tests.providers.openai_family_support import (
+    offered_video_ids,
+    openai_family_adapter,
+    provider_runtime,
+    responses_adapter,
+    stub_video_metadata,
+    video_adapter,
+    video_metadata_call,
+)
 from tests.support.video import clip_bytes
 
 if TYPE_CHECKING:
@@ -982,16 +990,12 @@ async def test_native_video_continues_through_an_ordinary_tool_and_keeps_usage(
         called.append(True)
         return "synthetic value"
 
-    adapter = openai_family_adapter(
-        {
-            "provider": "openai",
-            "id": "video-test-model",
-            "api": "responses",
-            "api_key": "test-key",
-            "extra_kwargs": {"store": store, "extra_body": {"include": ["message.output_text.logprobs"]}},
-        },
+    adapter = video_adapter(
         tmp_path,
         respond,
+        "video-test-model",
+        store=store,
+        extra_body={"include": ["message.output_text.logprobs"]},
     )
     spec = AgentSpec(id="code", name="Code", model=adapter, system_messages=(), toolkits=(toolkit(lookup),))
     clip = tmp_path / "original.mp4"
@@ -1061,11 +1065,7 @@ async def test_native_video_admission_reports_individual_omissions_and_keeps_sib
     big = tmp_path / "large.mp4"
     with big.open("wb") as file:
         file.truncate(MAX_IMAGE_SOURCE_BYTES + 1)
-    adapter = openai_family_adapter(
-        {"provider": "openai", "id": "video-admission-model", "api": "responses", "api_key": "test-key"},
-        tmp_path,
-        respond,
-    )
+    adapter = video_adapter(tmp_path, respond, "video-admission-model")
     model = pipeline_provider(adapter)
     _, record = await collect(
         run_agent(
@@ -1102,10 +1102,7 @@ async def test_pending_native_video_result_survives_an_over_budget_screenshot_ba
     """Retain delivered video context through ordinary batches, but retire it at the hard media bound."""
     sent: list[dict[str, Any]] = []
 
-    async def metadata(*_args: object, **_kwargs: object) -> dict[str, float]:
-        return {"duration_seconds": 1.0}
-
-    monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", metadata)
+    monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", stub_video_metadata)
 
     def screenshots(count: int) -> ToolValue:
         """Take one or more screenshots."""
@@ -1142,13 +1139,7 @@ async def test_pending_native_video_result_survives_an_over_budget_screenshot_ba
                 ]
                 output = [
                     _REASONING,
-                    {
-                        "type": "video_metadata_call",
-                        "execution": "client",
-                        "id": "vmc_1",
-                        "call_id": "call_meta",
-                        "video_id": reference["video_id"],
-                    },
+                    video_metadata_call(reference["video_id"], "vmc_1", "call_meta"),
                     capture(2, 30, portable=portable),
                 ]
             case 3:
@@ -1178,19 +1169,12 @@ async def test_pending_native_video_result_survives_an_over_budget_screenshot_ba
                 output = [_ANSWER]
         return streamed_reply({**_response([]).model_dump(mode="json"), "output": output, "id": f"resp_{len(sent)}"})
 
-    adapter = openai_family_adapter(
-        {
-            "provider": "openai",
-            "id": "video-screenshots-model",
-            "api": "responses",
-            "api_key": "test-key",
-            "extra_kwargs": {
-                "store": store,
-                "base_url": "https://api.openai.com:443/v1" if portable else OPENAI_BASE_URL_DEFAULT,
-            },
-        },
+    adapter = video_adapter(
         tmp_path,
         respond,
+        "video-screenshots-model",
+        store=store,
+        base_url="https://api.openai.com:443/v1" if portable else OPENAI_BASE_URL_DEFAULT,
     )
     assert adapter.capabilities.native_client_video
     if portable:
@@ -1281,10 +1265,7 @@ async def test_mixed_native_video_replays_after_runtime_queue_notice_drifts(  # 
         queue.pending = drift == "move"
         return "mixed result"
 
-    async def metadata(*_args: object, **_kwargs: object) -> dict[str, float]:
-        return {"duration_seconds": 1.0}
-
-    monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", metadata)
+    monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", stub_video_metadata)
 
     def respond(request: httpx.Request) -> httpx.Response:
         sent.append(json.loads(request.content))
@@ -1292,29 +1273,13 @@ async def test_mixed_native_video_replays_after_runtime_queue_notice_drifts(  # 
             ref = next(
                 part["video_id"] for part in sent[0]["input"][0]["content"] if part["type"] == "input_video_reference"
             )
-            video = {
-                "type": "video_metadata_call",
-                "id": "vmc_queue",
-                "call_id": "call_video",
-                "execution": "client",
-                "video_id": ref,
-            }
+            video = video_metadata_call(ref, "vmc_queue", "call_video")
             output = [_STORED_REASONING if drift == "unusable-reasoning" else _REASONING, video, _CALL]
         else:
             output = [read_call] if len(sent) == 1 else [_ANSWER]
         return streamed_reply({**_response([]).model_dump(mode="json"), "output": output, "id": f"resp_{len(sent)}"})
 
-    model = openai_family_adapter(
-        {
-            "provider": "openai",
-            "id": "video-queue",
-            "api": "responses",
-            "api_key": "test-key",
-            "extra_kwargs": {"store": store},
-        },
-        tmp_path,
-        respond,
-    )
+    model = video_adapter(tmp_path, respond, "video-queue", store=store)
     spec = AgentSpec(
         id="code",
         name="Code",
@@ -1427,22 +1392,12 @@ async def test_retired_native_video_replay_does_not_refund_paid_work(
         ref = body["input"][0]["content"][1]["video_id"]
         base = 0 if len(sent) == 1 else initial_calls + len(sent) - 2
         output = [
-            {
-                "type": "video_metadata_call",
-                "execution": "client",
-                "id": f"vmc_{i}",
-                "call_id": f"call_budget_{i}",
-                "video_id": ref,
-            }
+            video_metadata_call(ref, f"vmc_{i}", f"call_budget_{i}")
             for i in range(base, initial_calls if not base else base + 1)
         ]
         return streamed_reply({**_response([]).model_dump(mode="json"), "output": output})
 
-    model = openai_family_adapter(
-        {"provider": "openai", "id": "video-paid-work", "api": "responses", "api_key": "test-key"},
-        tmp_path,
-        respond,
-    )
+    model = video_adapter(tmp_path, respond, "video-paid-work")
     prompt = Message(role="user", content="Inspect", videos=[Video(content=b"clip")])
     budget = VideoBudget() if run_owned else None
     request = ModelRequest(messages=(prompt,), video_budget=budget)
@@ -1536,17 +1491,7 @@ async def test_mixed_native_video_budget_serves_remaining_reads_in_the_pipeline(
                 output = ([{**_ANSWER, "id": "msg_first"}] if visible_text else []) + output + [_CALL]
         return streamed_reply({**_response([]).model_dump(mode="json"), "output": output, "id": f"resp_{phase}"})
 
-    adapter = openai_family_adapter(
-        {
-            "provider": "openai",
-            "id": "video-mixed-limit",
-            "api": "responses",
-            "api_key": "test-key",
-            "extra_kwargs": {"store": False},
-        },
-        tmp_path,
-        respond,
-    )
+    adapter = video_adapter(tmp_path, respond, "video-mixed-limit", store=False)
     spec = AgentSpec(
         id="code",
         name="Code",
@@ -1627,17 +1572,7 @@ async def test_malformed_ordinary_arguments_do_not_retain_a_paid_native_exchange
             assert all(message.provider_exchange is None for message in state.messages)
         return SendRequest()
 
-    model = openai_family_adapter(
-        {
-            "provider": "openai",
-            "id": "video-malformed-args",
-            "api": "responses",
-            "api_key": "test-key",
-            "extra_kwargs": {"store": False},
-        },
-        tmp_path,
-        respond,
-    )
+    model = video_adapter(tmp_path, respond, "video-malformed-args", store=False)
     _, record = await collect(
         run_agent(
             AgentSpec(id="code", name="Code", model=model, system_messages=(), toolkits=(toolkit(lookup),)),
@@ -1674,21 +1609,11 @@ async def test_warm_summary_native_video_tools_do_not_read_or_charge(
         body = json.loads(request.content)
         assert {"type": "video_read", "execution": "client"} in body["tools"]
         ref = body["input"][0]["content"][1]["video_id"]
-        call = {
-            "type": "video_metadata_call",
-            "id": "vmc_summary",
-            "call_id": "call_summary",
-            "execution": "client",
-            "video_id": ref,
-        }
+        call = video_metadata_call(ref, "vmc_summary", "call_summary")
         output = [_ANSWER] if len(sent) == 1 else [call]
         return streamed_reply({**_response([]).model_dump(mode="json"), "output": output})
 
-    model = openai_family_adapter(
-        {"provider": "openai", "id": "video-summary", "api": "responses", "api_key": "test-key"},
-        tmp_path,
-        respond,
-    )
+    model = video_adapter(tmp_path, respond, "video-summary")
     base = ModelRequest(messages=[Message(role="user", content="Inspect", videos=[Video(content=b"clip")])])
     assert any(isinstance(event, TurnCompleted) for event in [event async for event in model.stream(base)])
     fork = compaction_fork_request(base, warm_only=False)
@@ -1740,17 +1665,7 @@ async def test_native_video_anchor_delta_prices_post_anchor_frame(
         reply["usage"]["output_tokens_details"]["reasoning_tokens"] = 1300
         return streamed_reply({**reply, "output": [_REASONING, video]})
 
-    model = openai_family_adapter(
-        {
-            "provider": "openai",
-            "id": "video-delta",
-            "api": "responses",
-            "api_key": "test-key",
-            "extra_kwargs": {"store": store},
-        },
-        tmp_path,
-        respond,
-    )
+    model = video_adapter(tmp_path, respond, "video-delta", store=store)
     prompt = Message(role="user", content="Inspect", videos=[Video(content=b"clip")])
     prefix = ModelRequest(messages=(prompt,))
     [answer] = [event.message async for event in model.stream(prefix) if isinstance(event, TurnCompleted)]
@@ -1778,30 +1693,16 @@ async def test_native_video_warm_fork_and_sizing_follow_the_sent_prefix(  # noqa
     accepted: list[ModelRequest] = []
     clip = Message(role="user", content="Inspect", videos=[Video(content=b"clip")], audio=[Audio(content=b"audio")])
 
-    async def metadata(*_args: object, **_kwargs: object) -> dict[str, float]:
-        return {"duration_seconds": 1.0}
-
-    monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", metadata)
+    monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", stub_video_metadata)
 
     def respond(request: httpx.Request) -> httpx.Response:
         sent.append(body := json.loads(request.content))
         ordinal = len(sent)
         output = [_CALL] if ordinal == 1 else [_ANSWER]
         if ordinal in {2, 3}:
-            ref = next(
-                part["video_id"]
-                for item in sent[1]["input"]
-                for part in item.get("content", ())
-                if isinstance(part, dict) and part.get("type") == "input_video_reference"
-            )
+            [ref] = offered_video_ids(sent[1])
             output = [
-                {
-                    "type": "video_metadata_call",
-                    "id": f"vmc_{ordinal}",
-                    "call_id": f"call_video_{ordinal}",
-                    "execution": "client",
-                    "video_id": ref,
-                },
+                video_metadata_call(ref, f"vmc_{ordinal}", f"call_video_{ordinal}"),
             ]
         if ordinal == 2 or (not store and ordinal in {3, 4, 5}):
             assert "data:audio/wav;base64,YXVkaW8=" in json.dumps(body["input"])
@@ -1817,17 +1718,7 @@ async def test_native_video_warm_fork_and_sizing_follow_the_sent_prefix(  # noqa
         accepted.append(replace(request, messages=tuple(state.messages)))
 
     model = pipeline_provider(
-        openai_family_adapter(
-            {
-                "provider": "openai",
-                "id": "gpt-5.4",
-                "api": "responses",
-                "api_key": "test-key",
-                "extra_kwargs": {"store": store},
-            },
-            tmp_path,
-            respond,
-        ),
+        video_adapter(tmp_path, respond, "gpt-5.4", store=store),
     )
     await collect(
         run_agent(
@@ -1921,11 +1812,7 @@ async def test_native_only_continuation_retires_the_one_shot_packet_and_obeys_th
         reply = _response([]).model_dump(mode="json")
         return streamed_reply({**reply, "output": [call], "id": f"resp_{index}"})
 
-    model = openai_family_adapter(
-        {"provider": "openai", "id": "video-budget-model", "api": "responses", "api_key": "test-key"},
-        tmp_path,
-        respond,
-    )
+    model = video_adapter(tmp_path, respond, "video-budget-model")
     offer, optional_input, consume = unread_tool_result_hooks()
     earlier = Message(
         role="assistant",
@@ -1979,13 +1866,7 @@ async def test_native_video_calls_fail_closed_without_reading(
         sent.append(request.content)
         body = json.loads(request.content)
         ref = body["input"][0]["content"][1]["video_id"]
-        call = {
-            "type": "video_metadata_call",
-            "execution": "client",
-            "id": "vmc_one",
-            "call_id": "call_video",
-            "video_id": ref,
-        }
+        call = video_metadata_call(ref, "vmc_one", "call_video")
         cases = {
             "unknown": [{**call, "video_id": str(tmp_path / "not-offered.mp4")}],
             "duplicate": [call, {**call, "id": "vmc_two"}],
@@ -1997,11 +1878,7 @@ async def test_native_video_calls_fail_closed_without_reading(
         reply = _response([], status="incomplete" if invalid == "incomplete" else "completed").model_dump(mode="json")
         return streamed_reply({**reply, "output": cases[invalid]})
 
-    model = openai_family_adapter(
-        {"provider": "openai", "id": "untrusted-video-model", "api": "responses", "api_key": "test-key"},
-        tmp_path,
-        respond,
-    )
+    model = video_adapter(tmp_path, respond, "untrusted-video-model")
     assert isinstance(model, ResponsesAdapter)
     budget = VideoBudget()
     request = ModelRequest(
@@ -2012,7 +1889,7 @@ async def test_native_video_calls_fail_closed_without_reading(
         events = [event async for event in model.stream(request)]
         assert any(isinstance(event, UsageReported) for event in events)
         turn = next(event for event in events if isinstance(event, TurnCompleted))
-        assert turn.provider_continue == (invalid == "unknown")
+        assert turn.message.provider_continuation_pending == (invalid == "unknown")
         assert "video_metadata_call" not in json.dumps(turn.message.to_dict())
         if invalid == "unknown":
             replay_request = replace(request, messages=[*request.messages, turn.message], portable_replay=True)
@@ -2068,11 +1945,7 @@ async def test_cancelling_during_native_read_settles_usage_without_continuing(
         reply = _response([]).model_dump(mode="json")
         return streamed_reply({**reply, "output": [call, {**call, "id": "vmc_cancel", "call_id": "call_second"}]})
 
-    model = openai_family_adapter(
-        {"provider": "openai", "id": "video-cancel-model", "api": "responses", "api_key": "test-key"},
-        tmp_path,
-        respond,
-    )
+    model = video_adapter(tmp_path, respond, "video-cancel-model")
     task = asyncio.create_task(
         collect(
             run_agent(
@@ -2141,11 +2014,7 @@ async def test_provider_error_cannot_echo_sample_bytes_into_failed_run_history(
         reply = _response([]).model_dump(mode="json")
         return streamed_reply({**reply, "output": [call]})
 
-    model = openai_family_adapter(
-        {"provider": "openai", "id": "video-echo-model", "api": "responses", "api_key": "test-key"},
-        tmp_path,
-        respond,
-    )
+    model = video_adapter(tmp_path, respond, "video-echo-model")
     with pytest.raises(ProviderError) as caught:
         await collect(
             run_agent(
@@ -2180,24 +2049,14 @@ async def test_inaccessible_client_video_replay_drops_calls_and_reasoning_togeth
             )
             output = [
                 _REASONING,
-                {
-                    "type": "video_metadata_call",
-                    "execution": "client",
-                    "id": "vmc_one",
-                    "call_id": "call_meta",
-                    "video_id": ref,
-                },
+                video_metadata_call(ref, "vmc_one", "call_meta"),
             ]
         else:
             output = [_ANSWER]
         reply = _response([]).model_dump(mode="json")
         return streamed_reply({**reply, "output": output, "id": f"resp_{len(sent)}"})
 
-    adapter = openai_family_adapter(
-        {"provider": "openai", "id": "video-loss-model", "api": "responses", "api_key": "test-key"},
-        tmp_path,
-        respond,
-    )
+    adapter = video_adapter(tmp_path, respond, "video-loss-model")
     assert isinstance(adapter, ResponsesAdapter)
     clip = tmp_path / "clip.mp4"
     clip.write_bytes(b"synthetic corrupt video")  # The diagnostic is still a completed native result.
@@ -2233,16 +2092,11 @@ def test_native_video_request_respects_ownership_and_never_admits_a_url(tmp_path
         "previous_response_id": {"previous_response_id": "resp_external"},
         "invalid_include": {"include": "message.output_text.logprobs"},
     }
-    adapter = openai_family_adapter(
-        {
-            "provider": "openai",
-            "id": "video-override-model",
-            "api": "responses",
-            "api_key": "test-key",
-            "extra_kwargs": {"extra_body": authored.get(setting, {})},
-        },
+    adapter = video_adapter(
         tmp_path,
         lambda _request: pytest.fail("Rendering must not dispatch"),
+        "video-override-model",
+        extra_body=authored.get(setting, {}),
     )
     assert isinstance(adapter, ResponsesAdapter)
     video = Video(url="https://example.invalid/clip.mp4") if setting == "url" else Video(content=b"clip")
@@ -2260,10 +2114,10 @@ def test_native_video_request_respects_ownership_and_never_admits_a_url(tmp_path
 @pytest.mark.parametrize("conflict", ["bytes", "message"])
 def test_native_video_references_fail_closed_on_conflicting_identities(tmp_path: Path, conflict: str) -> None:
     """Repeated opens are allowed only for identical sources in one unambiguous message."""
-    adapter = openai_family_adapter(
-        {"provider": "openai", "id": "video-conflict-model", "api": "responses", "api_key": "test-key"},
+    adapter = video_adapter(
         tmp_path,
         lambda _request: pytest.fail("Rendering must not dispatch"),
+        "video-conflict-model",
     )
     assert isinstance(adapter, ResponsesAdapter)
     first = Video(id="att_same", content=b"first")
@@ -2507,16 +2361,12 @@ async def test_native_view_file_read_survives_a_mixed_approval_round_trip(  # no
         called.append(key)
         return "synthetic value"
 
-    adapter = openai_family_adapter(
-        {
-            "provider": "openai",
-            "id": "video-approval-model",
-            "api": "responses",
-            "api_key": "test-key",
-            "extra_kwargs": {"store": store, **({"base_url": "https://api.openai.com:443/v1"} if portable else {})},
-        },
+    adapter = video_adapter(
         tmp_path,
         respond,
+        "video-approval-model",
+        store=store,
+        base_url="https://api.openai.com:443/v1" if portable else OPENAI_BASE_URL_DEFAULT,
     )
     log_dir = tmp_path / "logs"
     model = pipeline_provider(adapter, log_dir=log_dir)
