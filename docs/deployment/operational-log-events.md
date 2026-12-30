@@ -443,6 +443,7 @@ Set [`agents.<name>.log_llm_requests: false`](../configuration/agents.md#configu
 Its tool records still show timing and outcome but omit arguments, results, and exception text, including from the `tool_call_failed` warning.
 Tool successes are still recorded only when global request logging is enabled, and a team request omits payloads if any participating agent opts out.
 This setting does not change conversation history or remove existing records, and it does not control ordinary provider retry and fallback warnings or third-party diagnostics.
+Team prompt and reply previews still appear in the `team_prompt_preview` and `team_response_preview` INFO events, and the full text of long team replies still appears in the `team_response_full` DEBUG event.
 
 Export `MINDROOM_TIMING=1` before startup to log timing for tool calls and one INFO-level `Dispatch pipeline timing` summary per turn, including `time_to_model_request_ms` and context, queue, payload, agent-build, and model spans.
 A reply whose tool call waited more than 1.5 seconds for a worker to start, or whose worker failed to start, also carries `worker_wait_ms`, the longest such wait, which matches `wait_ms` of that start's [`worker_cold_start`](#worker_cold_start) record; a streamed reply also shows a warmup notice during that wait.
