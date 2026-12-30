@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 import warnings
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, NoReturn, cast
 
 import aiohttp
@@ -26,6 +27,7 @@ import structlog
 import uvicorn
 from fastapi import FastAPI, WebSocket
 from mem0 import AsyncMemory
+from structlog.testing import capture_logs
 from uvicorn.logging import AccessFormatter
 
 from mindroom import logging_config
@@ -35,9 +37,11 @@ from mindroom.logging_config import (
     configure_default_logging,
     current_log_file,
     get_logger,
+    log_explicit_tool_result,
     setup_logging,
     setup_subprocess_logging,
     subprocess_logging_env,
+    tool_payload_log_guard,
 )
 from mindroom.message_target import MessageTarget
 from mindroom.redaction import REDACTED
@@ -718,6 +722,68 @@ def test_a_logger_survives_pickling_and_copying() -> None:
 
     for clone in (pickle.loads(pickle.dumps(logger)), copy.copy(logger), copy.deepcopy(logger)):  # noqa: S301
         clone.info("copied")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["configured", "library", "default", "capture"])
+async def test_tool_log_methods_follow_the_guard_at_emission(
+    mode: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Held and derived methods still obey policy, without muting non-tool or explicit result diagnostics."""
+    if mode == "configured":
+        monkeypatch.setenv("MINDROOM_LOG_FORMAT", "json")
+        setup_logging(level="INFO", runtime_paths=_runtime_paths(tmp_path))
+    elif mode == "library":
+        logging_config.use_library_logging()
+        caplog.set_level(logging.INFO)
+    else:
+        configure_default_logging()
+
+    name = "mindroom.custom_tools.synthetic" if mode == "capture" else "mindroom.tools.synthetic"
+    with capture_logs() if mode == "capture" else nullcontext([]) as logs:
+        tool = get_logger(name)
+        cached = tool.warning
+        bound = tool.bind(tool_marker="preserved-binding", dropped="removed-binding")
+        derived = bound.unbind("dropped").try_unbind("missing")
+        fresh = bound.new(tool_marker="fresh-binding")
+        async_log = derived.awarning
+
+        cached("visible-before")
+        protected = False
+        with tool_payload_log_guard(lambda: protected):
+            cached("visible-prior-to-reload")
+            protected = True
+            held_during_veto = tool.warning
+            cached("hidden-cached-event")
+            derived.warning("hidden-derived-event")
+            fresh.warning("hidden-new-event")
+            await async_log("hidden-async-event")
+            get_logger("mindroom.other").bind().warning("visible-independent")
+            log_explicit_tool_result(name, "visible-explicit-result", results="synthetic result")
+        held_during_veto("visible-after")
+        await async_log("visible-bound-async")
+        fresh.warning("visible-new")
+
+    captured = capsys.readouterr()
+    output = captured.out + captured.err + caplog.text + repr(logs)
+    assert "hidden-" not in output
+    for visible in (
+        "visible-before",
+        "visible-prior-to-reload",
+        "visible-independent",
+        "visible-explicit-result",
+        "visible-after",
+        "visible-bound-async",
+        "visible-new",
+        "preserved-binding",
+        "fresh-binding",
+    ):
+        assert visible in output
+    assert "removed-binding" not in output
 
 
 def test_library_logging_renders_no_record_below_the_level(monkeypatch: pytest.MonkeyPatch) -> None:

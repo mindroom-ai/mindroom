@@ -13,7 +13,7 @@ from mindroom.cancellation import (
     task_cancel_source_from_message,
 )
 from mindroom.final_delivery import Cancelled
-from mindroom.logging_config import bound_log_context
+from mindroom.logging_config import bound_log_context, failure_log_fields
 from mindroom.matrix.presence import is_user_online
 from mindroom.orchestration.runtime import log_cancelled_response
 from mindroom.tool_system.events import StreamingLifecycleSuspensionError
@@ -269,12 +269,10 @@ class ResponseAttemptRunner:
             except StreamingLifecycleSuspensionError:
                 raise
             except Exception as error:
-                fields = (
-                    {"error_type": type(error).__name__, "exc_info": False}
-                    if payload_vetoed()
-                    else {"error": str(error)}
+                logger.exception(
+                    "Error during response generation",
+                    **failure_log_fields(error, vetoed=payload_vetoed(), detail=True, traceback="implicit"),
                 )
-                logger.exception("Error during response generation", **fields)
                 # What failed around the attempt, such as recording its Stop button, must not leave the attempt
                 # running after its span ends, where a Stop no longer reaches it.
                 if not task.done():

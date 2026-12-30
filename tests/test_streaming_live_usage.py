@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom import reply_lifecycle as rl
 from mindroom.agent_cli.shell_contract import AgentCliShellEnv
@@ -758,6 +759,71 @@ async def test_approval_pause_and_resume_carry_live_usage(
         assert final_ai_run["usage"]["output_tokens"] == 350
     finally:
         await shutdown_approval_runtime()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("echo_tool")
+@pytest.mark.parametrize("vetoed", [False, True], ids=["allowed", "reloaded"])
+async def test_resumed_progress_failure_follows_the_published_logging_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    vetoed: bool,
+) -> None:
+    """An edit already in flight in an approval resume logs against the replacement config, not the claim snapshot."""
+    started, reload, answer_gate = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    turn = await setup_turn(
+        tmp_path,
+        monkeypatch,
+        tools=[ECHO_TOOL],
+        scripts={
+            "default": [calls(tool_call("echo", "call-1", text="hi")), gated_answer("All ", answer_gate, "done.")],
+        },
+    )
+    turn.bot.config.tool_approval = ToolApprovalConfig(
+        rules=[ApprovalRuleConfig(match="echo", action="require_approval")],
+    )
+    turn.bot.config.background_tool_jobs.enabled = False
+    install_approval_store(turn)
+    error = RuntimeError("synthetic-resumed-edit-failure")
+
+    async def fail_held_edit(*_args: object, **_kwargs: object) -> None:
+        started.set()
+        await reload.wait()
+        raise error
+
+    try:
+        assert await turn.runner.generate_response(_plain_request(_target())) == Owned()
+        updated = await approve_call(turn, "call-1")
+        with capture_logs() as logs, patch("mindroom.streaming.edit_message_result", new=fail_held_edit):
+            async with running_task(
+                dispatch_approval(turn.runner.approvals, updated, target=_target()),
+                reload,
+                answer_gate,
+            ) as task:
+                await asyncio.wait_for(started.wait(), timeout=10)
+                if vetoed:
+                    config = turn.bot.config
+                    general = config.agents["general"].model_copy(update={"log_llm_requests": False})
+                    published = config.model_copy(update={"agents": {**config.agents, "general": general}})
+                    monkeypatch.setattr(turn.bot._runtime_view.orchestrator, "config", published)
+                reload.set()
+                answer_gate.set()
+                await asyncio.wait_for(task, timeout=10)
+    finally:
+        await shutdown_approval_runtime()
+
+    assert stream_status(turn.homeserver.writes[-1]) == STREAM_STATUS_COMPLETED
+    [entry] = [entry for entry in logs if entry["event"] == "Progress edits stopped before terminal delivery"]
+    if vetoed:
+        assert "synthetic-resumed-edit-failure" not in repr(entry)
+        assert not entry.get("exc_info")
+        assert error not in entry.values()
+        assert entry["error_type"] == "RuntimeError"
+    else:
+        assert entry["error"] == str(error)
+        assert "error_type" not in entry
+        assert not entry.get("exc_info")
 
 
 @pytest.mark.asyncio

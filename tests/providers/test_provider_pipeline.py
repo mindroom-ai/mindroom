@@ -12,7 +12,7 @@ import sys
 import threading
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock
 
 import httpx
@@ -2544,6 +2544,72 @@ async def test_a_response_record_that_cannot_be_written_is_reported_and_the_answ
     ]
     [failure] = [entry for entry in logs if entry["event"] == "Failed to emit LLM response telemetry"]
     assert (failure.get("model_name"), failure.get("agent_name")) == ("default", None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("site", ["sink", "request", "response"])
+@pytest.mark.parametrize("mode", ["allowed", "team", "broken-policy", "broken-logger"])
+async def test_request_log_failure_diagnostics_preserve_the_provider_outcome(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    site: str,
+    mode: str,
+) -> None:
+    """Team warnings omit tracebacks even when the team can write full requests."""
+    event = {
+        "sink": "Failed to record provider call",
+        "request": "Failed to persist LLM request log",
+        "response": "Failed to emit LLM response telemetry",
+    }[site]
+    diagnostic = RuntimeError("synthetic-telemetry-failure")
+    provider_error = InvalidRequest("provider error", provider="Scripted", status_code=400)
+    usage = MessageMetrics(tokens=TokenCounts(input_tokens=3, output_tokens=1))
+    answer = _turn(usage=usage)
+    inner = _ScriptedProvider([[UsageReported(usage), answer], [UsageReported(usage), provider_error]])
+    write_line = request_log_stage._write_line
+
+    def fail_write(path: Path, payload: dict[str, object]) -> None:
+        if site == ("response" if payload.get("record") == "response" else "request"):
+            raise diagnostic
+        write_line(path, payload)
+
+    def fail_sink(_call: ProviderCall) -> None:
+        raise diagnostic
+
+    def warning_veto() -> bool:
+        if mode == "broken-policy":
+            raise diagnostic
+        return mode == "team"
+
+    def fail_diagnostic(_logger: object, _method: str, fields: dict[str, Any]) -> dict[str, Any]:
+        if mode == "broken-logger" and fields["event"] == event:
+            raise diagnostic
+        return fields
+
+    monkeypatch.setattr(request_log_stage, "_write_line", fail_write)
+    log = replace(_request_log(tmp_path), warning_payload_veto=warning_veto)
+    provider = WrappedProvider(inner, partial(logged_stream, log=log))
+    sink = ProviderCallSink(record=fail_sink) if site == "sink" else None
+    request = replace(_request(), provider_call_sink=sink)
+    with capture_logs(processors=[fail_diagnostic]) as logs:
+        completed = (await drain(provider, request))[-1]
+        assert isinstance(completed, TurnCompleted)
+        assert completed.message is answer.message
+        with pytest.raises(InvalidRequest) as raised:
+            await drain(provider, request)
+    assert raised.value is provider_error
+    assert [entry["usage_available"] for entry in logs if entry["event"] == "LLM usage"] == [True, True]
+    assert len(list(tmp_path.glob("llm-requests-*.jsonl"))) == (0 if site == "request" else 1)
+
+    failures = [entry for entry in logs if entry["event"] == event]
+    assert len(failures) == (0 if mode.startswith("broken-") else 2)
+    if mode == "allowed":
+        assert all(entry["exc_info"] is True and "error_type" not in entry for entry in failures)
+    if mode == "team":
+        assert all(not entry.get("exc_info") for entry in failures), failures
+        assert "synthetic-telemetry-failure" not in repr(failures)
+        assert all(not isinstance(value, BaseException) for entry in failures for value in entry.values())
+        assert all(entry["error_type"] == "RuntimeError" for entry in failures)
 
 
 def test_concurrent_large_records_each_land_on_their_own_line(tmp_path: Path) -> None:

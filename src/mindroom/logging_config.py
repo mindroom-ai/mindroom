@@ -14,6 +14,7 @@ import sys
 import traceback
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from inspect import iscoroutinefunction
 from io import StringIO
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -26,7 +27,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
     from contextlib import AbstractContextManager
     from types import TracebackType
-    from typing import TextIO
+    from typing import Literal, TextIO
 
     from structlog.typing import ExceptionRenderer, ExcInfo, Processor
 
@@ -37,6 +38,7 @@ __all__ = [
     "configure_default_logging",
     "current_log_file",
     "exception_frames",
+    "failure_log_fields",
     "get_logger",
     "log_explicit_tool_result",
     "setup_logging",
@@ -640,32 +642,64 @@ def exception_frames(error: BaseException) -> list[str]:
     ]
 
 
+def failure_log_fields(
+    error: BaseException,
+    *,
+    vetoed: bool,
+    detail: bool = False,
+    traceback: Literal["implicit", "explicit"] | None = None,
+) -> dict[str, str | bool]:
+    """Shape a diagnostic without rendering a protected failure or enabling its implicit traceback."""
+    fields: dict[str, str | bool] = {}
+    if vetoed:
+        fields["error_type"] = type(error).__name__
+    elif detail:
+        fields["error"] = str(error)
+    if traceback == "explicit" or (traceback == "implicit" and vetoed):
+        fields["exc_info"] = not vetoed
+    return fields
+
+
+_TOOL_LOG_METHODS = {"debug", "info", "warning", "warn", "error", "exception", "critical", "fatal", "log", "msg"}
+
+
 class _Logger:
     """A logger that follows structlog's configuration, or after `use_library_logging` MindRoom's own processors."""
 
-    def __init__(self, name: str) -> None:
+    def __init__(self, name: str, backend: structlog.stdlib.BoundLogger | None = None) -> None:
         self._name = name
-        self._configured_logger = structlog.get_logger(name)
+        self._bound_backend = backend
+        self._configured_logger = structlog.get_logger(name) if backend is None else None
 
-    def __reduce__(self) -> tuple[type[_Logger], tuple[str]]:
-        """Pickle and copy by name, since `__getattr__` cannot serve a copy whose attributes are not set yet."""
-        return _Logger, (self._name,)
+    def __reduce__(self) -> tuple[type[_Logger], tuple[str, structlog.stdlib.BoundLogger | None]]:
+        """Reconstruct the proxy without fetching attributes before initialization."""
+        return _Logger, (self._name, self._bound_backend)
 
     def _backend(self) -> structlog.stdlib.BoundLogger:
+        if self._bound_backend is not None:
+            return self._bound_backend
         if _library_logging:
             # Built here rather than from structlog's configuration, which the program owns and may set to anything.
             return structlog.stdlib.BoundLogger(logging.getLogger(self._name), _LIBRARY_PROCESSORS, {})
         return cast("structlog.stdlib.BoundLogger", self._configured_logger)
 
     def __getattr__(self, attribute: str) -> object:
-        if (
-            attribute in {"debug", "info", "warning", "warn", "error", "exception", "critical", "fatal", "log", "msg"}
-            and self._name.startswith(("mindroom.tools.", "mindroom.custom_tools."))
-            and _tool_payload_logging_vetoed()
-        ):
-            # Even a rendered event name or an implicit exception traceback can contain the payload.
-            return lambda *_args, **_kwargs: None
-        return getattr(self._backend(), attribute)
+        method = getattr(self._backend(), attribute)
+        if not self._name.startswith(("mindroom.tools.", "mindroom.custom_tools.")):
+            return method
+        if attribute in {"bind", "new", "unbind", "try_unbind"}:
+            return lambda *args, **kwargs: _Logger(self._name, method(*args, **kwargs))
+        # Even an already rendered event or an implicit exception traceback can contain the payload.
+        if attribute.removeprefix("a") not in _TOOL_LOG_METHODS:
+            return method
+        if iscoroutinefunction(method):
+
+            async def emit(*args: object, **kwargs: object) -> None:
+                if not _tool_payload_logging_vetoed():
+                    await method(*args, **kwargs)
+
+            return emit
+        return lambda *args, **kwargs: None if _tool_payload_logging_vetoed() else method(*args, **kwargs)
 
 
 def log_explicit_tool_result(name: str, event: str, *, results: str) -> None:

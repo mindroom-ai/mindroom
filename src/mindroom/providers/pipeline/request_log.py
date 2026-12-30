@@ -8,6 +8,7 @@ Requests that never reach dispatch have no id, sink entry, or JSONL records.
 from __future__ import annotations
 
 import json
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from time import monotonic, time
@@ -29,7 +30,7 @@ from mindroom.llm.provider import (
 )
 from mindroom.llm.request_context import REQUEST_ATTRIBUTION_FIELDS, current_llm_request_log_context, json_safe
 from mindroom.llm.usage import ProviderCall
-from mindroom.logging_config import get_logger
+from mindroom.logging_config import failure_log_fields, get_logger
 from mindroom.model_usage import metrics_context_tokens
 from mindroom.providers.extra_kwargs import strip_sensitive_tool_maps
 from mindroom.providers.names import ROUTE_PROVIDERS, is_openrouter_gemini_model
@@ -73,6 +74,14 @@ class RequestLog:
     def warning_payload_vetoed(self) -> bool:
         """Check the diagnostic policy, which can be stricter than the full request log's policy."""
         return (self.warning_payload_veto or self.payload_vetoed)()
+
+    def _log_failure(self, event: str, error: Exception, *, inner: ModelProvider | None = None, **context: str) -> None:
+        # Neither the policy callback nor a logging processor may replace the provider's outcome.
+        with suppress(Exception):
+            fields = failure_log_fields(error, vetoed=self.warning_payload_vetoed(), traceback="implicit")
+            if inner is not None:
+                context.update(model_name=self.model_name, model_id=inner.identity.id)
+            logger.exception(event, **context, **fields)
 
     def _enabled_debug(self) -> DebugConfig | None:
         """Return the current logging settings unless either the global switch or an agent veto forbids writes."""
@@ -449,8 +458,9 @@ class _RequestAttempt:
             if sink is not None and call is not None:
                 try:
                     sink.record(call)
-                except Exception:
-                    logger.exception("Failed to record provider call", provider_attempt_id=call.provider_attempt_id)
+                except Exception as error:
+                    attempt_id = call.provider_attempt_id
+                    log._log_failure("Failed to record provider call", error, provider_attempt_id=attempt_id)
             # Preserve the request log's historical no-usage marker for all-zero reports.
             usage = received if received is not None and received.reported else None
             _log_usage(
@@ -483,12 +493,8 @@ class _RequestAttempt:
                     _write_line(active_log_path, response)
 
                 await run_blocking_until_complete(log._write_if_enabled, write_response)
-        except Exception:
-            logger.exception(
-                "Failed to emit LLM response telemetry",
-                model_name=log.model_name,
-                model_id=inner.identity.id,
-            )
+        except Exception as error:
+            log._log_failure("Failed to emit LLM response telemetry", error, inner=inner)
         finally:
             if active_log_path is not None:
                 try:
@@ -556,8 +562,8 @@ async def logged_stream(inner: ModelProvider, request: ModelRequest, *, log: Req
 
         try:
             await run_blocking_until_complete(log._write_if_enabled, write)
-        except Exception:
-            logger.exception("Failed to persist LLM request log", model_name=log.model_name, model_id=inner.identity.id)
+        except Exception as error:
+            log._log_failure("Failed to persist LLM request log", error, inner=inner)
 
     try:
         events = inner.stream(replace(request, on_send=on_send))
