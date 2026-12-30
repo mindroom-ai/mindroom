@@ -11,7 +11,7 @@ import httpx
 import pytest
 from openai import APIConnectionError, APIStatusError, AuthenticationError, PermissionDeniedError
 from openai.resources.embeddings import Embeddings
-from openai.types import CreateEmbeddingResponse
+from openai.types import CreateEmbeddingResponse, Embedding
 
 import mindroom.knowledge.refresh_runner as refresh_runner_module
 from mindroom.background_tasks import wait_for_background_tasks
@@ -367,7 +367,7 @@ def test_probe_bounds_openai_client_timeout(tmp_path: Path, monkeypatch: pytest.
     """Probes cap the SDK client so a stalled endpoint fails in seconds, not minutes."""
     client = MagicMock()
     client.embeddings.create.return_value = SimpleNamespace(
-        data=[SimpleNamespace(embedding=[0.1, 0.2])],
+        data=[Embedding(index=0, embedding=[0.1, 0.2], object="embedding")],
         usage=None,
     )
     embedder = OpenAIEmbedder(
