@@ -39,6 +39,7 @@ from mindroom.providers.identity import model_identity
 from mindroom.providers.registry import build_model_provider
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
+from mindroom.session_storage.usage_reader import read_stored_usage
 from mindroom.usage import stats_storage
 from mindroom.usage.settlement import price_run_usage
 from tests.budget_helpers import set_month_spend
@@ -483,7 +484,6 @@ async def test_requested_recount_recovers_busy_storage_but_does_not_retry_ordina
     save = _priced_store(monitor, config)
     save("initial", 375_000, OCTOBER)
     attempts = 0
-    read_stored_usage = stats_storage.read_stored_usage
     retry_waiting, release_retry = asyncio.Event(), asyncio.Event()
 
     def read(path: Path, names: TableNames, *, since: float | None) -> object:
