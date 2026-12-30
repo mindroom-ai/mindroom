@@ -79,6 +79,7 @@ agents:
     display_name: Research
     model: luna
     memory_backend: plugin:graph_memory
+    tools: [memory]
 ```
 
 Use a model with reliable structured output for `knowledge_graph.model` and configure access to that model and the [embedder](#embedder).
@@ -86,7 +87,7 @@ The graph dependencies load only when learning or searching a graph; install `mi
 The same [AI Policy & Trust Zones](ai-policy.md#tagging-destinations) apply to the extraction model (`memory`) and the embedder (`embedding`).
 
 The provider learns on a best-effort basis from the final redacted user prompt that MindRoom hands off after an eligible reply, not from appended history, assistant replies, or tool output.
-It skips recognizable slash and bang commands, but ordinary prompts asking to save or delete a note may still be learned from independently.
+It skips recognizable slash and bang commands, but it can still learn from ordinary prompts asking to save or delete a note.
 It does not backfill history, guarantee learning, or undo earlier learning after a message is redacted.
 
 Learned facts are read-only through the `memory` tool; search and recall return current matches, not superseded facts.
@@ -95,7 +96,8 @@ Saving or editing a note does not submit it for extraction, and deleting it does
 
 A shared agent shares its facts and notes across requesters and conversations; private instances keep their own, and the plugin does not save team turns or share team memory.
 The learned graphs live separately from historical knowledge graphs under `graph_memory/relate/` in the storage directory.
-Changing the embedding configuration or raising `knowledge_graph.generation` starts a fresh learned graph without backfilling; explicit notes and their IDs are unchanged.
+Changing the embedding configuration or `knowledge_graph.generation` selects a different learned graph without backfilling; returning to an earlier combination reopens its graph.
+Explicit notes and their IDs are unchanged.
 
 ## Find Anything Embeddings
 

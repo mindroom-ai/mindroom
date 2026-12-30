@@ -11175,12 +11175,19 @@ expose = [
 [[modules]]
 path = "mindroom.bundled_plugins.graph_memory.memory"
 depends_on = ["mindroom.plugin_api", "mindroom.plugin_graph"]
+visibility = []
+
+# The manifest names this factory dynamically, not through a Python import.
+[[interfaces]]
+from = ["mindroom.bundled_plugins.graph_memory.memory"]
+expose = ["create_memory_backend"]
 
 [[modules]]
 path = "mindroom.plugin_graph"
 depends_on = [
     "mindroom.ai_policy",
     "mindroom.background_tasks",
+    "mindroom.knowledge_graph.async_support",
     "mindroom.knowledge_graph.names",
     "mindroom.knowledge_graph.scope",
     "mindroom.knowledge_graph.store",
@@ -11190,6 +11197,10 @@ depends_on = [
     "mindroom.runtime_resolution",
     "mindroom.tool_system.runtime_context",
 ]
+
+[[interfaces]]
+from = ["mindroom.plugin_graph"]
+expose = ["ScopedGraph", "memory_state_root"]
 
 [[modules]]
 path = "mindroom.plugin_check"
@@ -13777,11 +13788,6 @@ from = ["mindroom.tool_system.runtime_context"]
 expose = ["live_config_context"]
 from = ["mindroom.tool_system.runtime_context"]
 visibility = ["mindroom.api.openai_compat", "mindroom.api.run_service", "mindroom.knowledge_graph.clients", "mindroom.reply_turn.locked_turn", "mindroom.response_runner", "mindroom.router.relay", "mindroom.teams"]
-
-[[interfaces]]
-from = ["mindroom.tool_system.runtime_context"]
-expose = ["live_runtime_config_provider"]
-visibility = ["mindroom.plugin_graph"]
 
 [[interfaces]]
 from = ["mindroom.tool_system.runtime_context"]
@@ -18547,6 +18553,8 @@ visibility = [
     "mindroom.knowledge_graph.clients",
     "mindroom.knowledge_graph.ingestion",
     "mindroom.knowledge_graph.store",
+    "mindroom.knowledge_graph.runtime",
+    "mindroom.plugin_graph",
 ]
 
 [[modules]]
@@ -18573,6 +18581,7 @@ depends_on = [
     "mindroom.knowledge_graph.scope",
     "mindroom.knowledge_graph.usage",
     "mindroom.tool_system.dependencies",
+    "mindroom.tool_system.runtime_context",
     "mindroom.providers.model_http_client",
 ]
 
@@ -18639,7 +18648,7 @@ visibility = ["mindroom.knowledge_graph.ingestion"]
 
 [[modules]]
 path = "mindroom.knowledge_graph.runtime"
-depends_on = ["mindroom.knowledge_graph.ingestion", "mindroom.knowledge_graph.store", "mindroom.background_tasks"]
+depends_on = ["mindroom.knowledge_graph.async_support", "mindroom.knowledge_graph.ingestion", "mindroom.knowledge_graph.store", "mindroom.background_tasks"]
 visibility = ["mindroom.orchestrator"]
 
 [[modules]]

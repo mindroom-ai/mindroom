@@ -4331,6 +4331,7 @@ agents:
     display_name: Research
     model: luna
     memory_backend: plugin:graph_memory
+    tools: [memory]
 ```
 
 Use a model with reliable structured output for `knowledge_graph.model` and configure access to that model and the [embedder](#embedder).
@@ -4338,7 +4339,7 @@ The graph dependencies load only when learning or searching a graph; install `mi
 The same [AI Policy & Trust Zones](https://docs.mindroom.chat/ai-policy/#tagging-destinations) apply to the extraction model (`memory`) and the embedder (`embedding`).
 
 The provider learns on a best-effort basis from the final redacted user prompt that MindRoom hands off after an eligible reply, not from appended history, assistant replies, or tool output.
-It skips recognizable slash and bang commands, but ordinary prompts asking to save or delete a note may still be learned from independently.
+It skips recognizable slash and bang commands, but it can still learn from ordinary prompts asking to save or delete a note.
 It does not backfill history, guarantee learning, or undo earlier learning after a message is redacted.
 
 Learned facts are read-only through the `memory` tool; search and recall return current matches, not superseded facts.
@@ -4347,7 +4348,8 @@ Saving or editing a note does not submit it for extraction, and deleting it does
 
 A shared agent shares its facts and notes across requesters and conversations; private instances keep their own, and the plugin does not save team turns or share team memory.
 The learned graphs live separately from historical knowledge graphs under `graph_memory/relate/` in the storage directory.
-Changing the embedding configuration or raising `knowledge_graph.generation` starts a fresh learned graph without backfilling; explicit notes and their IDs are unchanged.
+Changing the embedding configuration or `knowledge_graph.generation` selects a different learned graph without backfilling; returning to an earlier combination reopens its graph.
+Explicit notes and their IDs are unchanged.
 
 ## Find Anything Embeddings
 
@@ -21562,6 +21564,7 @@ MindRoom removes the scratch directory on close; an unclean shutdown can leave i
 The runtime is not an OS sandbox. MindRoom disables tool and configuration discovery, denies runtime permission requests, and verifies the effective tool inventory before sending a prompt. Only MindRoom executes offered tools and applies its approval rules.
 The knowledge graph uses embedded RelateDB with a separate persistent store per scope under the primary-only `knowledge_graph/relate/` directory and no listening socket, so workers cannot reach it.
 A backend or incompatible format change rebuilds the graph from stored sessions rather than migrating it, leaving the previous stores and ingestion progress on disk.
+The optional Graphiti memory provider keeps learned graph files under primary-only `graph_memory/relate/` and editable notes in each scope’s primary-only `agent_state/` directory.
 Knowledge indexes, including private agents' indexes and their publication and refresh-status files, live in the primary-only `knowledge_db/` storage directory, like knowledge Git directories, so no worker can write the index files the primary opens.
 
 The Slack app's credentials (`slack_app`: bot token, signing secret, and app-level token) and each person's Slack user token (`slack_oauth`) stay in the primary runtime: `slack` always runs there, and `slack_app` can never be granted to a worker through `worker_grantable_credentials`.
@@ -24257,6 +24260,7 @@ It opens nothing until needed and uses separate physical graphs for individual s
 `await graph.ingest(ctx, text)` learns from the text you supply, using `knowledge_graph.model`, the configured `memory.embedder`, and the conversation's usage attribution.
 `await graph.search(ctx, query, limit=...)` returns current `(opaque_reference, text)` matches, using the configured embedder.
 The operations check live AI policy and scope, refuse with `MemoryPolicyError`, and report outages with `MemoryBackendUnavailableError`.
+Propagate a policy refusal without returning partial results or recording exposures.
 Learning is not an exact write receipt: extraction may yield no facts, and later evidence may supersede facts.
 The shipped [`graph_memory` provider](https://docs.mindroom.chat/memory/#backend-plugingraph_memory) uses this API; other providers using it access the same learned graph for a given physical scope and embedding generation.
 

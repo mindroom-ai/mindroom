@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from mindroom.background_tasks import SupervisedLoop
+from mindroom.knowledge_graph.async_support import GraphCall
 from mindroom.knowledge_graph.ingestion import KnowledgeGraphIngestionWorker
 from mindroom.knowledge_graph.store import GraphitiStore, record_knowledge_graph_failure, set_knowledge_graph_store
 
@@ -38,7 +39,10 @@ class KnowledgeGraphRuntime:
             return
         if self._loop is not None:
             return
-        store = GraphitiStore(lambda: self.config_provider() or config, self.runtime_paths, asyncio.get_running_loop())
+        store = GraphitiStore(
+            self.runtime_paths.storage_root / "knowledge_graph" / "relate",
+            GraphCall(lambda: self.config_provider() or config, self.runtime_paths, asyncio.get_running_loop()),
+        )
         worker = KnowledgeGraphIngestionWorker(
             runtime_paths=self.runtime_paths,
             config_provider=self.config_provider,

@@ -3,11 +3,28 @@
 from __future__ import annotations
 
 import asyncio
-from contextvars import copy_context
+from contextvars import ContextVar, copy_context
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from collections.abc import Coroutine
+    from collections.abc import Callable, Coroutine
+
+    from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
+
+
+@dataclass(frozen=True)
+class GraphCall:
+    """The configuration, runtime loop, and optional scope guard for one graph caller."""
+
+    config: Callable[[], Config]
+    paths: RuntimePaths
+    loop: asyncio.AbstractEventLoop
+    check_scope: Callable[[], None] = lambda: None
+
+
+SCOPED_GRAPH_CALL: ContextVar[GraphCall] = ContextVar("scoped_graph_call")
 
 
 class UnusableExtractionError(ValueError):
@@ -31,4 +48,4 @@ async def run_on_loop[T](loop: asyncio.AbstractEventLoop, coroutine: Coroutine[A
         raise RuntimeError(msg) from None
 
 
-__all__ = ["UnusableExtractionError", "run_on_loop"]
+__all__ = ["SCOPED_GRAPH_CALL", "GraphCall", "UnusableExtractionError", "run_on_loop"]

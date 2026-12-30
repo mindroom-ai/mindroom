@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -20,17 +21,25 @@ from structlog.testing import capture_logs
 from mindroom.agent_loop.helper import HelperResult
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
+from mindroom.custom_tools.memory import MemoryTools
 from mindroom.history.storage import new_scope_session
 from mindroom.history.types import HistoryScope
 from mindroom.knowledge_graph import clients as graph_clients
 from mindroom.knowledge_graph import store as graph_store
+from mindroom.knowledge_graph.scope import graph_scope
 from mindroom.llm.usage import HelperUsage, RunMetrics
 from mindroom.memory import functions as memory
-from mindroom.memory.contracts import MemoryBackendUnavailableError, MemoryExposure, MemoryPolicyError
+from mindroom.memory.contracts import (
+    MemoryBackendUnavailableError,
+    MemoryCallContext,
+    MemoryExposure,
+    MemoryPolicyError,
+)
 from mindroom.memory.runtime import retire_memory
-from mindroom.memory.shared import MemoryNotFoundError
+from mindroom.memory.shared import MemoryNotFoundError, MemoryResult
 from mindroom.message_target import MessageTarget
 from mindroom.plugin_check import check_plugin, imports_outside_plugin_api, resolve_plugin_root
+from mindroom.plugin_graph import ScopedGraph, memory_state_root
 from mindroom.redaction import REDACTED
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.runtime_context import live_config_context, tool_runtime_context
@@ -73,6 +82,21 @@ def _config(*, selected: bool = True, with_model: bool = True) -> Config:
             "knowledge_graph": {"model": "extract"} if with_model else {},
             "plugins": [{"path": _PLUGIN}],
         },
+    )
+
+
+def _read_context(config: Config, paths: RuntimePaths) -> MemoryCallContext:
+    return MemoryCallContext(
+        backend=_SELECTOR,
+        caller="alpha",
+        operation="search",
+        config=config,
+        runtime_paths=paths,
+        identity=None,
+        session_id=None,
+        requester_id=_ALICE,
+        scope=None,
+        room_state_events_querier=None,
     )
 
 
@@ -172,6 +196,105 @@ async def test_private_notes_require_requester_and_never_fall_back(tmp_path: Pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("deny", ["notes", "graph"])
+@pytest.mark.parametrize("recall", [False, True])
+async def test_search_denial_is_not_partial_success(tmp_path: Path, deny: str, recall: bool) -> None:
+    """Neither search path may return notes or record exposures after a policy denial."""
+    config, paths = _config(), test_runtime_paths(tmp_path)
+    args = ("alpha", config, paths)
+    live = config.model_copy(deep=True)
+    exposures: list[MemoryExposure] = []
+    async with _turn(config, paths) as turn:
+        await memory.add_agent_memory("Project Atlas note", *args)
+        graph = graph_scope("alpha", config, paths, None)
+        (paths.storage_root / "graph_memory" / "relate" / graph.graph_name).mkdir(parents=True)
+        if deny == "notes":
+            del live.agents["alpha"]
+        else:
+            live.ai_policy = AIPolicyConfig(default="any", purposes={"embedding": []})
+        with tool_runtime_context(replace(turn, config_provider=lambda: live, _memory_exposures=exposures)):
+            search = memory.build_memory_prompt_parts if recall else memory.search_agent_memories
+            with pytest.raises(MemoryPolicyError):
+                await search("Project Atlas", *args)
+            if not recall:
+                assert await MemoryTools(*args).memory("search", query="Project Atlas") == (
+                    "Failed to search memories: Memory access denied."
+                )
+    assert exposures == []
+
+
+@pytest.mark.asyncio
+async def test_search_reports_graph_outage_but_not_total_note_outage(tmp_path: Path) -> None:
+    """A healthy notes search can degrade independently of graph storage."""
+    config, paths = _config(), test_runtime_paths(tmp_path)
+    args = ("alpha", config, paths)
+    exposures: list[MemoryExposure] = []
+    ctx = _read_context(config, paths)
+    async with _turn(config, paths) as turn:
+        await memory.add_agent_memory("Project Atlas note", *args)
+        graph = graph_scope("alpha", config, paths, None)
+        (paths.storage_root / "graph_memory" / "relate" / graph.graph_name).mkdir(parents=True)
+        with (
+            patch.object(graph_store, "ensure_tool_deps", side_effect=ImportError),
+            tool_runtime_context(replace(turn, _memory_exposures=exposures)),
+        ):
+            result = await MemoryTools(*args).memory("search", query="Project Atlas")
+            assert "Learned graph facts could not be searched" in result
+            assert "Project Atlas note" in result
+            parts = await memory.build_memory_prompt_parts("Project Atlas", *args)
+            assert "do not assume they were checked" in parts.transient_turn_context
+            assert "Project Atlas note" in parts.transient_turn_context
+            first, second = exposures
+            assert first == second
+
+            (memory_state_root(ctx) / "graph-memory-notes.sqlite3").write_text("broken database", encoding="utf-8")
+            assert await MemoryTools(*args).memory("search", query="Project Atlas") == (
+                "Failed to search memories: Memory backend unavailable."
+            )
+            with pytest.raises(MemoryBackendUnavailableError):
+                await memory.build_memory_prompt_parts("Project Atlas", *args)
+            assert len(exposures) == 2
+
+
+@pytest.mark.asyncio
+async def test_new_client_waits_for_native_close_and_rechecks_scope(tmp_path: Path) -> None:
+    """A new binding can't reopen the graph until the closing binding releases it."""
+    config, paths = _config(), test_runtime_paths(tmp_path)
+    ctx = _read_context(config, paths)
+    scope = graph_scope("alpha", config, paths, None)
+    (paths.storage_root / "graph_memory" / "relate" / scope.graph_name).mkdir(parents=True)
+    first, second = ScopedGraph(paths), ScopedGraph(paths)
+    closing, release = threading.Event(), threading.Event()
+    live = config
+    native_close = graph_clients.MindRoomRelateDriver.close
+
+    async def pause_close(driver: graph_clients.MindRoomRelateDriver) -> None:
+        closing.set()
+        assert await asyncio.to_thread(release.wait, 10)
+        await native_close(driver)
+
+    with patch.object(graph_store, "create_configured_embedder", return_value=_HashEmbedder()):
+        assert await first.search(ctx, "Atlas", limit=1) == []
+        with patch.object(graph_clients.MindRoomRelateDriver, "close", pause_close):
+            close = asyncio.create_task(first.aclose())
+            try:
+                assert await asyncio.to_thread(closing.wait, 10)
+                with live_config_context(lambda: live):
+                    pending = asyncio.create_task(second.search(ctx, "Atlas", limit=1))
+                await asyncio.sleep(0)  # It reached the closing owner's wait, before any graph work.
+                assert not pending.done()
+                live = config.model_copy(deep=True)
+                del live.agents["alpha"]
+            finally:
+                release.set()
+                await close
+            with pytest.raises(MemoryPolicyError):
+                await asyncio.wait_for(pending, 10)
+        assert await second.search(ctx, "Atlas", limit=1) == []
+        await second.aclose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("agent", ["alpha", "private"])
 async def test_current_facts_use_only_the_completed_prompt_and_survive_retirement(  # noqa: PLR0915 - native lifecycle scenario
     tmp_path: Path,
@@ -263,16 +386,27 @@ async def test_current_facts_use_only_the_completed_prompt_and_survive_retiremen
             assert len({entry.token for entry in exposures}) == 2
             [note] = (await memory.search_agent_memories("Project Atlas", *args, editable=True, limit=2)).results
             await memory.delete_agent_memory(note["id"], *args)
-            [learned] = (await memory.search_agent_memories("Project Atlas", *args, limit=1)).results
-            assert learned["memory"] == fact
-            assert "id" not in learned
+            assert "[id=?] " + fact in await MemoryTools(*args).memory("search", query="Project Atlas", limit=1)
             assert (await memory.search_agent_memories("Project Atlas", "beta", config, paths)).results == []
             if agent == "private":
                 bob = build_requester_execution_identity(agent_name=agent, runtime_paths=paths, requester_id=_BOB)
                 outcome = await memory.search_agent_memories("Project Atlas", *args, execution_identity=bob)
                 assert outcome.results == []
                 assert outcome.degraded_reason is None
+        # Selecting another generation never rewrites the first graph or the independently stored notes.
+        await _assert_generation_reuse(config, paths, agent, fact)
     assert not (paths.storage_root / "knowledge_graph").exists()
+
+
+async def _assert_generation_reuse(config: Config, paths: RuntimePaths, agent: str, fact: str) -> None:
+    async def search() -> list[MemoryResult]:
+        async with _turn(config, paths, agent):
+            return (await memory.search_agent_memories("Project Atlas", agent, config, paths, limit=1)).results
+
+    config.knowledge_graph.generation = 1
+    assert await search() == []
+    config.knowledge_graph.generation = 0
+    assert await search() == [{"memory": fact}]
 
 
 @pytest.mark.asyncio

@@ -2002,6 +2002,7 @@ It opens nothing until needed and uses separate physical graphs for individual s
 `await graph.ingest(ctx, text)` learns from the text you supply, using `knowledge_graph.model`, the configured `memory.embedder`, and the conversation's usage attribution.
 `await graph.search(ctx, query, limit=...)` returns current `(opaque_reference, text)` matches, using the configured embedder.
 The operations check live AI policy and scope, refuse with `MemoryPolicyError`, and report outages with `MemoryBackendUnavailableError`.
+Propagate a policy refusal without returning partial results or recording exposures.
 Learning is not an exact write receipt: extraction may yield no facts, and later evidence may supersede facts.
 The shipped [`graph_memory` provider](memory.md#backend-plugingraph_memory) uses this API; other providers using it access the same learned graph for a given physical scope and embedding generation.
 

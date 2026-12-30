@@ -98,7 +98,6 @@ __all__ = [
     "live_config_context",
     "live_plugins",
     "live_runtime_config",
-    "live_runtime_config_provider",
     "member_tool_scope",
     "note_call_cancelled_never_ran",
     "note_call_refusal",
@@ -763,8 +762,11 @@ _LIVE_CONFIG_PROVIDER: ContextVar[Callable[[], Config | None] | None] = ContextV
 
 
 @contextmanager
-def live_config_context(provider: Callable[[], Config | None] | None) -> Iterator[None]:
-    """Bind live config for a request without establishing requester authority."""
+def live_config_context(provider: Callable[[], Config | None] | None, *, fallback: bool = False) -> Iterator[None]:
+    """Bind live config for a request, optionally only in the absence of an existing source."""
+    if fallback and _LIVE_CONFIG_PROVIDER.get() is not None:
+        yield
+        return
     token = _LIVE_CONFIG_PROVIDER.set(provider)
     try:
         yield
@@ -772,24 +774,16 @@ def live_config_context(provider: Callable[[], Config | None] | None) -> Iterato
         _LIVE_CONFIG_PROVIDER.reset(token)
 
 
-def live_runtime_config_provider() -> Callable[[], Config | None] | None:
-    """Capture the live source before temporarily binding another source for a nested call."""
-    if (context := get_tool_runtime_context()) is not None:
-        if context.config_provider is not None:
-            return context.config_provider
-        if (orchestrator := context.orchestrator) is not None:
-            return lambda: orchestrator.config
-        return None
-    if (detached := get_detached_requester_context()) is not None:
-        return detached.config_provider
-    return _LIVE_CONFIG_PROVIDER.get()
-
-
 def live_runtime_config() -> Config | None:
     """Return a live config source's current value, never a detached tool snapshot."""
-    if (provider := live_runtime_config_provider()) is not None:
-        return provider()
-    return None
+    if (context := get_tool_runtime_context()) is not None:
+        if context.config_provider is not None:
+            return context.config_provider()
+        return context.orchestrator.config if context.orchestrator is not None else None
+    if (detached := get_detached_requester_context()) is not None:
+        return detached.config_provider()
+    provider = _LIVE_CONFIG_PROVIDER.get()
+    return provider() if provider is not None else None
 
 
 def require_tool_runtime_context() -> ToolRuntimeContext:

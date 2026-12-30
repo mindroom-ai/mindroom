@@ -8,6 +8,8 @@ limit, the media fallback prompt, and the request log, then through its fallback
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 from enum import Enum
 from functools import cache, partial
@@ -76,7 +78,7 @@ from mindroom.tool_system.plugins import model_stage_binding
 from mindroom.tool_system.runtime_context import live_runtime_config
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+    from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 
     from mindroom.ai_policy import AIPolicyError, AIPolicyScope
     from mindroom.budgets.monitor import BudgetMonitor
@@ -98,6 +100,7 @@ __all__ = [
     "check_extra_kwargs",
     "configured_model",
     "fallback_eligibility",
+    "model_policy_check",
     "model_token_counter",
     "require_model_policy",
     "supports_tool_free_requests",
@@ -244,8 +247,23 @@ def _model_denial(
     )
 
 
+_MODEL_POLICY_CHECK: ContextVar[Callable[[], None] | None] = ContextVar("model_policy_check", default=None)
+
+
+@contextmanager
+def model_policy_check(check: Callable[[], None]) -> Iterator[None]:
+    """Guard a helper's outbound model attempts with its caller's live scope check."""
+    token = _MODEL_POLICY_CHECK.set(check)
+    try:
+        yield
+    finally:
+        _MODEL_POLICY_CHECK.reset(token)
+
+
 def require_model_policy(config: Config, model_name: str, *, purpose: AIPurpose) -> None:
     """Refuse a pinned model destination before using it under the current policy."""
+    if (check := _MODEL_POLICY_CHECK.get()) is not None:
+        check()
     live = live_runtime_config() or config
     with refresh_active_ai_policy_scope(live):
         if denial := _model_denial(config, model_name, purpose, site="model_provider", live=live):

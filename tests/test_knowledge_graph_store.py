@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from concurrent.futures import Future
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from itertools import count
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -42,7 +43,7 @@ from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.knowledge_graph import clients as clients_module
 from mindroom.knowledge_graph import store as store_module
-from mindroom.knowledge_graph.async_support import run_on_loop
+from mindroom.knowledge_graph.async_support import GraphCall, run_on_loop
 from mindroom.knowledge_graph.clients import MindRoomEmbedder, MindRoomLLMClient, MindRoomRelateDriver
 from mindroom.knowledge_graph.extraction import ENTITY_TYPES, extraction_instructions
 from mindroom.knowledge_graph.names import KnownEntity
@@ -99,7 +100,10 @@ async def store(tmp_path: Path) -> AsyncIterator[GraphitiStore]:
     )
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path)
     with patch.object(store_module, "create_configured_embedder", return_value=_HashEmbedder()):
-        graph_store = GraphitiStore(lambda: config, paths, asyncio.get_running_loop())
+        graph_store = GraphitiStore(
+            paths.storage_root / "knowledge_graph" / "relate",
+            GraphCall(lambda: config, paths, asyncio.get_running_loop()),
+        )
         try:
             yield graph_store
         finally:
@@ -129,6 +133,7 @@ async def _seed_fact(
     source_description: str,
     valid_at: datetime,
     invalid_at: datetime | None = None,
+    expired_at: datetime | None = None,
     seen: int = 1,
 ) -> str:
     """Store a fact supported by ``seen`` episodes, one day apart from ``valid_at``, numbered in their descriptions.
@@ -168,6 +173,7 @@ async def _seed_fact(
             created_at=valid_at,
             valid_at=valid_at,
             invalid_at=invalid_at,
+            expired_at=expired_at,
         )
         await edge.generate_embedding(embedder)
         await edge.save(driver)
@@ -264,6 +270,18 @@ async def test_fact_search_finds_a_bm25_hit_without_vector_similarity(store: Gra
         hits = await store.search_facts(ALPHA, query, limit=5)
     embed.assert_awaited_once_with([query], purpose="query")
     assert [fact.uuid for fact in hits] == [fact_id]
+
+
+@pytest.mark.asyncio
+async def test_current_fact_filters_apply_before_native_limit(store: GraphitiStore) -> None:
+    """Both native search legs must leave room for the current edge even if stale edges rank higher."""
+    query = "Atlas compass"
+    seed = partial(_seed_fact, store, ALPHA, source_description="conversation: source", valid_at=JAN)
+    stale = await seed(fact=query, invalid_at=MAR)
+    historical = await seed(fact=query, expired_at=MAR)
+    current = await seed(fact="Atlas compass calibration")
+    assert (await store.search_facts(ALPHA, query, limit=1))[0].uuid in {stale, historical}
+    assert await store.search_current_facts(ALPHA, query, limit=1) == [(current, "Atlas compass calibration")]
 
 
 @pytest.mark.asyncio
@@ -390,7 +408,7 @@ async def test_episode_batches_missing_embeddings_before_the_write(store: Graphi
 @pytest.mark.asyncio
 async def test_ingestion_invalidates_a_bm25_hit_without_blocking_exact_lookups(store: GraphitiStore) -> None:
     """An exact lookup still works while an invalidating episode waits for a missing embedding."""
-    scope = graph_scope("mind", store._config_provider(), store._runtime_paths, None)
+    scope = graph_scope("mind", store._call().config(), store._call().paths, None)
     old_fact, new_fact = "Alice runs OpenAI", "Bob now leads (OpenAI's) research team"
     alice = await _seed_entity(store, scope, "Alice")
     company = await _seed_entity(store, scope, "OpenAI")
@@ -1006,7 +1024,10 @@ async def test_relate_uses_runtime_stack_threshold(tmp_path: Path, threshold: st
             "MINDROOM_EVENT_LOOP_STALL_STACK_THRESHOLD_SECONDS": threshold,
         },
     )
-    graph_store = GraphitiStore(Config, paths, asyncio.get_running_loop())
+    graph_store = GraphitiStore(
+        paths.storage_root / "knowledge_graph" / "relate",
+        GraphCall(Config, paths, asyncio.get_running_loop()),
+    )
     with capture_logs() as logs, patch.object(clients_module, "monotonic", side_effect=count(0.0, 0.5)):
         try:
             entity_id = await _seed_entity(graph_store, ALPHA, "Alice", name_embedding=[1.0] * 32)
@@ -1201,7 +1222,7 @@ async def test_extraction_goes_to_the_owners_loop_whoever_calls_first(store: Gra
 
     graphiti = await _opened_client(store, ALPHA)
 
-    assert graphiti.llm_client._runtime_loop is asyncio.get_running_loop()
+    assert graphiti.llm_client._call().loop is asyncio.get_running_loop()
 
 
 @pytest.mark.asyncio
@@ -1213,7 +1234,10 @@ async def test_closing_an_unused_store_starts_no_thread(tmp_path: Path) -> None:
         knowledge_graph={"model": "luna"},
     )
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path)
-    graph_store = GraphitiStore(lambda: config, paths, asyncio.get_running_loop())
+    graph_store = GraphitiStore(
+        paths.storage_root / "knowledge_graph" / "relate",
+        GraphCall(lambda: config, paths, asyncio.get_running_loop()),
+    )
 
     await graph_store.close()
 
@@ -1226,11 +1250,19 @@ def test_importing_graphiti_leaves_the_environment_alone(tmp_path: Path) -> None
     dotenv_file.write_text("KG_IMPORT_PROBE=leaked\n", encoding="utf-8")
     script = f"""
 import os
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from unittest.mock import patch
 import dotenv.main
-with patch.object(dotenv.main, "find_dotenv", return_value={str(dotenv_file)!r}):
-    from mindroom.knowledge_graph.store import _import_graphiti
+from mindroom.knowledge_graph.store import _import_graphiti
+
+ready = Barrier(2, timeout=10)
+def start(_):
+    ready.wait()
     _import_graphiti()
+
+with patch.object(dotenv.main, "find_dotenv", return_value={str(dotenv_file)!r}), ThreadPoolExecutor(2) as threads:
+    list(threads.map(start, range(2)))
 assert "KG_IMPORT_PROBE" not in os.environ, "Graphiti's .env reached os.environ"
 assert "PYTHON_DOTENV_DISABLED" not in os.environ
 """
@@ -1245,7 +1277,7 @@ def test_graph_operations_install_graphiti_before_importing_it() -> None:
 import asyncio
 import sys
 from contextlib import asynccontextmanager
-from mindroom.config.main import Config
+from pathlib import Path
 from mindroom.knowledge_graph.store import GraphitiStore
 
 class ClientReached(Exception):
@@ -1258,7 +1290,7 @@ async def client(self, scope, *, write=False):
     yield
 
 GraphitiStore._graphiti_client = client
-store = GraphitiStore(Config, None, None)
+store = GraphitiStore(Path("unused"))
 for call in (
     store.search_facts(None, "q", 1),
     store.search_current_facts(None, "q", 1),
@@ -1287,7 +1319,9 @@ async def test_lazy_loading_rejects_an_incompatible_relate_version(
     dist_info.mkdir(parents=True)
     (dist_info / "METADATA").write_text("Metadata-Version: 2.1\nName: relate-db\nVersion: 1.6.0\n", encoding="utf-8")
     monkeypatch.syspath_prepend(str(dist_info.parent))
-    store._paths_source = replace(store._runtime_paths, process_env={"MINDROOM_NO_AUTO_INSTALL_TOOLS": "1"})
+    call = store._call()
+    paths = replace(call.paths, process_env={"MINDROOM_NO_AUTO_INSTALL_TOOLS": "1"})
+    store._call = lambda: replace(call, paths=paths)
 
     with pytest.raises(ImportError, match=r"relate-db 1\.6\.0 \(needs ==1\.5\.0\)"):
         await store.delete_fact(ALPHA, "missing")
@@ -1325,7 +1359,7 @@ async def test_startup_backoff_resets_on_close_or_config_change(store: GraphitiS
         if reset_by == "close":
             await store.close()
         else:
-            store._config_provider().memory.embedder.config.dimensions = 256
+            store._call().config().memory.embedder.config.dimensions = 256
         with pytest.raises(RuntimeError, match=r"^dependency install failed$"):
             await store.delete_fact(ALPHA, "missing")
         with pytest.raises(RuntimeError, match="retry in 5s: dependency install failed"):
@@ -1376,13 +1410,14 @@ async def test_embedder_reload_replaces_idle_handles_while_busy_handles_drain(st
     alpha = await _opened_client(store, ALPHA)
     beta = await _opened_client(store, BETA)
     assert alpha.embedder is beta.embedder
-    config = store._config_provider().model_copy(deep=True)
+    call = store._call()
+    config = call.config().model_copy(deep=True)
     config.memory.embedder.config.dimensions = 256
 
     async def reload() -> None:
         async with asyncio.TaskGroup() as tasks:
             async with store._graphiti_client(ALPHA) as held:
-                store._config_provider = lambda: config
+                store._call = lambda: replace(call, config=lambda: config)
                 fresh_beta = await tasks.create_task(_opened_client(store, BETA))
                 assert fresh_beta.embedder is not held.embedder
                 assert _native(beta).state is StoreState.CLOSED
@@ -1405,10 +1440,11 @@ async def test_embedder_reload_replaces_idle_handles_while_busy_handles_drain(st
 )
 async def test_a_scope_queued_at_the_pool_lock_checks_the_live_embedder(store: GraphitiStore, compatible: bool) -> None:
     """A queued scope cannot open with incompatible vectors, but can use a refreshed compatible client."""
-    config = store._config_provider()
+    call = store._call()
+    config = call.config()
     config.memory.embedder.config.dimensions = 32
     config.memory.embedder.tags = ["local"]
-    scope = graph_scope("mind", config, store._runtime_paths, None)
+    scope = graph_scope("mind", config, store._call().paths, None)
     original = await _opened_client(store, BETA)
     updated = config.model_copy(deep=True)
     if compatible:
@@ -1423,7 +1459,7 @@ async def test_a_scope_queued_at_the_pool_lock_checks_the_live_embedder(store: G
             pending = asyncio.create_task(_opened_client(store, scope))
             await asyncio.sleep(0)  # Same loop: the borrower runs until it waits on the pool lock.
             assert not pending.done()
-            store._config_provider = lambda: updated
+            store._call = lambda: replace(call, config=lambda: updated)
         return await pending
 
     if compatible:
@@ -1515,12 +1551,13 @@ async def test_close_during_index_build_disposes_the_opening_handle(store: Graph
     native: list[RelateStore] = []
     started = threading.Event()
 
-    async def wait_for_indexes(graphiti: Graphiti) -> None:
-        native.append(_native(graphiti))
+    async def wait_for_indexes(driver: MindRoomRelateDriver) -> None:
+        assert isinstance(driver._store, RelateStore)
+        native.append(driver._store)
         started.set()
         await asyncio.Future()
 
-    with patch.object(Graphiti, "build_indices_and_constraints", wait_for_indexes):
+    with patch.object(MindRoomRelateDriver, "build_indices_and_constraints", wait_for_indexes):
         lookup = asyncio.create_task(store.entity(ALPHA, "Alice"))
         assert await asyncio.to_thread(started.wait, 10)
         await asyncio.wait_for(store.close(), timeout=15)
@@ -1548,11 +1585,12 @@ async def test_the_embedder_is_built_off_the_event_loop(store: GraphitiStore) ->
 @pytest.mark.asyncio
 async def test_episode_embeddings_recheck_the_agents_live_allowlist(store: GraphitiStore) -> None:
     """The episode's entry scope cannot keep sending text after its agent loses the embedder's tag."""
-    config = store._config_provider()
+    call = store._call()
+    config = call.config()
     config.agents["mind"].allow_ai_tags = ["local"]
     config.memory.embedder.tags = ["local"]
     live = config
-    store._config_provider = lambda: live
+    store._call = lambda: replace(call, config=lambda: live)
     graphiti = await _opened_client(store, ALPHA)
     revoked = config.model_copy(deep=True)
     revoked.agents["mind"].allow_ai_tags = []
@@ -1579,7 +1617,7 @@ async def test_extraction_sends_only_the_episode_itself(store: GraphitiStore) ->
     The episode is extracted into the entity types, with the generic type excluded and the instructions added: the
     built-in ones, the configured ones, and the names of the agents and people the episode knows.
     """
-    store._config_provider().knowledge_graph.extraction_instructions = "Focus on lab equipment."
+    store._call().config().knowledge_graph.extraction_instructions = "Focus on lab equipment."
     graphiti = await _opened_client(store, ALPHA)
     known = (KnownEntity("alice", "person", ("@alice:x",)),)
     episode = EpisodeInput("conversation", "conversation", "alice: hi", "conversation: room !r", JAN, known)

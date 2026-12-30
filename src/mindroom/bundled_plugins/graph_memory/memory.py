@@ -6,27 +6,24 @@ import asyncio
 import re
 import sqlite3
 from contextlib import closing
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from uuid import uuid4
 
+# A bundled provider uses the same public facade as an external provider.
 from mindroom.plugin_api import (
-    VOICE_PREFIX,
-    MemoryAddResult,
-    MemoryBackendUnavailableError,
-    MemoryCallContext,
-    MemoryCapabilities,
-    MemoryEntrypointContext,
-    MemoryNotFoundError,
-    MemoryPolicyError,
-    MemoryProvider,
-    MemoryResult,
-    MemorySearchOutcome,
-    RuntimePaths,
+    VOICE_PREFIX,  # privata: ignore
+    MemoryAddResult,  # privata: ignore
+    MemoryBackendUnavailableError,  # privata: ignore
+    MemoryCallContext,  # privata: ignore
+    MemoryCapabilities,  # privata: ignore
+    MemoryEntrypointContext,  # privata: ignore
+    MemoryNotFoundError,  # privata: ignore
+    MemoryProvider,  # privata: ignore
+    MemoryResult,  # privata: ignore
+    MemorySearchOutcome,  # privata: ignore
+    RuntimePaths,  # privata: ignore
 )
 from mindroom.plugin_graph import ScopedGraph, memory_state_root
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 __all__ = ["create_memory_backend"]
 
@@ -51,19 +48,24 @@ def _final_prompt(ctx: MemoryCallContext, messages: list[dict[str, str]]) -> str
 
 
 def _rows(
-    path: Path,
+    ctx: MemoryCallContext,
     statement: str,
     parameters: tuple[object, ...],
     *,
     create: bool,
+    write: bool,
     words: frozenset[str],
 ) -> list[MemoryResult]:
+    path = memory_state_root(ctx) / "graph-memory-notes.sqlite3"
     if create:
         path.parent.mkdir(parents=True, exist_ok=True)
     elif not path.exists():
         return []
     # The transaction (and UNIQUE constraint) coordinates independent instances, including across processes.
     with closing(sqlite3.connect(path)) as db, db:
+        if write or create:
+            db.execute("BEGIN IMMEDIATE")
+            memory_state_root(ctx)  # The writer lock may have outlasted the scope that admitted us.
         db.execute(_CREATE_NOTES)
         if words:
             db.create_function("matches", 1, lambda text: len(words.intersection(_WORD.findall(text.casefold()))))
@@ -75,16 +77,17 @@ async def _notes(
     statement: str,
     *parameters: object,
     create: bool = False,
+    write: bool = False,
     words: frozenset[str] = frozenset(),
 ) -> list[MemoryResult]:
     try:
-        path = memory_state_root(ctx) / "graph-memory-notes.sqlite3"
-        return await asyncio.to_thread(_rows, path, statement, parameters, create=create, words=words)
+        return await asyncio.to_thread(_rows, ctx, statement, parameters, create=create, write=write, words=words)
     except (OSError, sqlite3.Error):
         raise MemoryBackendUnavailableError from None
 
 
 def _expose_notes(ctx: MemoryCallContext, notes: list[MemoryResult]) -> None:
+    memory_state_root(ctx)
     for note in notes:
         ctx.expose(note["id"])
 
@@ -126,33 +129,29 @@ class _GraphMemory:
     ) -> MemorySearchOutcome:
         if limit <= 0 or not (words := frozenset(_WORD.findall(query.casefold()))):
             return MemorySearchOutcome([])
-        try:
-            notes = await _notes(
-                ctx,
-                "SELECT id, content FROM notes WHERE matches(content) > 0 ORDER BY matches(content) DESC, rowid LIMIT ?",
-                limit,
-                words=words,
-            )
-        except (MemoryPolicyError, MemoryBackendUnavailableError):
-            if not recall:
-                raise
-            return MemorySearchOutcome([], "Graph memory could not be read; do not assume memory was checked.")
-        _expose_notes(ctx, notes)
-        remaining = limit - len(notes)
-        if not editable and remaining:
+        notes = await _notes(
+            ctx,
+            "SELECT id, content FROM notes WHERE matches(content) > 0 ORDER BY matches(content) DESC, rowid LIMIT ?",
+            limit,
+            words=words,
+        )
+        facts: list[tuple[str, str]] = []
+        reason = None
+        if not editable and (remaining := limit - len(notes)):
+            # Keep the notes only on a graph outage, never on a policy refusal.
             try:
                 facts = await self._graph.search(ctx, query, limit=remaining)
-            except (MemoryPolicyError, MemoryBackendUnavailableError):
+            except MemoryBackendUnavailableError:
                 reason = (
-                    "Learned graph facts could not be searched; do not assume they were checked"
+                    "Learned graph facts could not be searched; do not assume they were checked."
                     if recall
-                    else ("learned graph facts could not be searched")
+                    else "Learned graph facts could not be searched."
                 )
-                return MemorySearchOutcome(notes, reason)
-            for fact_id, text in facts[:remaining]:
-                ctx.expose(f"fact:{fact_id}")
-                notes.append({"memory": text})
-        return MemorySearchOutcome(notes)
+        _expose_notes(ctx, notes)
+        for fact_id, text in facts:
+            ctx.expose(f"fact:{fact_id}")
+            notes.append({"memory": text})
+        return MemorySearchOutcome(notes, reason)
 
     async def list_all(self, ctx: MemoryCallContext, *, limit: int) -> list[MemoryResult]:
         notes = await _notes(ctx, "SELECT id, content FROM notes ORDER BY rowid LIMIT ?", max(limit, 0))
@@ -167,11 +166,22 @@ class _GraphMemory:
     async def update(self, ctx: MemoryCallContext, memory_id: str, content: str) -> None:
         if not content.strip():
             raise MemoryBackendUnavailableError
-        if not await _notes(ctx, "UPDATE notes SET content = ? WHERE id = ? RETURNING id, content", content, memory_id):
+        if not await _notes(
+            ctx,
+            "UPDATE notes SET content = ? WHERE id = ? RETURNING id, content",
+            content,
+            memory_id,
+            write=True,
+        ):
             raise MemoryNotFoundError(memory_id)
 
     async def delete(self, ctx: MemoryCallContext, memory_id: str) -> None:
-        if not await _notes(ctx, "DELETE FROM notes WHERE id = ? RETURNING id, content", memory_id):
+        if not await _notes(
+            ctx,
+            "DELETE FROM notes WHERE id = ? RETURNING id, content",
+            memory_id,
+            write=True,
+        ):
             raise MemoryNotFoundError(memory_id)
 
     async def store_conversation(self, ctx: MemoryCallContext, messages: list[dict[str, str]]) -> None:

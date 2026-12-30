@@ -43,7 +43,7 @@ from relate.exceptions import ProgrammingError
 from mindroom.agent_loop.helper import complete_prompt
 from mindroom.embeddings.errors import EmbedderRequestError, embedder_batch_cardinality_mismatch
 from mindroom.helper_usage import HelperUsageOwner, record_helper_usage
-from mindroom.knowledge_graph.async_support import UnusableExtractionError, run_on_loop
+from mindroom.knowledge_graph.async_support import SCOPED_GRAPH_CALL, UnusableExtractionError, run_on_loop
 from mindroom.knowledge_graph.usage import current_usage_target
 from mindroom.llm.provider import RequestOverrides
 from mindroom.logging_config import get_logger
@@ -66,9 +66,8 @@ if TYPE_CHECKING:
     from graphiti_core.prompts.models import Message
     from graphiti_core.search.search_filters import SearchFilters
 
-    from mindroom.config.main import Config
-    from mindroom.constants import RuntimePaths
     from mindroom.embeddings.base import Embedder
+    from mindroom.knowledge_graph.async_support import GraphCall
 
 __all__ = ["MindRoomEmbedder", "MindRoomGraphiti", "MindRoomLLMClient", "MindRoomRelateDriver", "UnusedCrossEncoder"]
 
@@ -141,20 +140,10 @@ class MindRoomGraphiti(Graphiti):
 class MindRoomLLMClient(LLMClient):
     """Run Graphiti's extraction prompts on the ``knowledge_graph.model`` entry with structured output."""
 
-    def __init__(
-        self,
-        config_provider: Callable[[], Config],
-        runtime_paths: RuntimePaths | Callable[[], RuntimePaths],
-        runtime_loop: asyncio.AbstractEventLoop | Callable[[], asyncio.AbstractEventLoop],
-        *,
-        live_config_provider: Callable[[], Config] | None = None,
-    ) -> None:
-        # The model is read from config on every call; Graphiti uses its own copy only as a cache key, and caching is off.
+    def __init__(self, call: Callable[[], GraphCall]) -> None:
+        # Graphiti uses its own model only as a cache key, and caching is off.
         super().__init__(None)
-        self._config_provider = config_provider
-        self._live_config_provider = live_config_provider
-        self._runtime_paths = runtime_paths
-        self._runtime_loop = runtime_loop
+        self._call = call
 
     async def _generate_response(
         self,
@@ -169,16 +158,13 @@ class MindRoomLLMClient(LLMClient):
         del max_tokens, model_size, model
         # Graphiti calls from the knowledge graph loop, but the runtime loop owns the model providers' pooled HTTP
         # connections, so the extraction itself runs there.
-        loop = self._runtime_loop() if callable(self._runtime_loop) else self._runtime_loop
-        return await run_on_loop(loop, self._extract(messages, response_model))
+        return await run_on_loop(self._call().loop, self._extract(messages, response_model))
 
     async def _extract(self, messages: list[Message], response_model: type[BaseModel] | None) -> dict[str, Any]:
-        paths = self._runtime_paths() if callable(self._runtime_paths) else self._runtime_paths
-        # A scoped caller may have lost access while waiting to extract.
-        if self._live_config_provider is not None:
-            self._live_config_provider()
-        with live_config_context(self._live_config_provider or self._config_provider):
-            config = self._config_provider()
+        call = self._call()
+        # Legacy background ingestion has no turn source; never replace a real source copied across loops.
+        with live_config_context(call.config, fallback=True), provider_registry.model_policy_check(call.check_scope):
+            config = call.config()
             model_name = config.knowledge_graph.model
             if model_name is None:
                 msg = "knowledge_graph.model is not set"
@@ -187,7 +173,7 @@ class MindRoomLLMClient(LLMClient):
             identity = target.execution_identity if target is not None else None
             provider = await provider_registry.abuild_model_provider(
                 config,
-                paths,
+                call.paths,
                 model_name,
                 execution_identity=identity,
                 purpose="memory",
@@ -209,7 +195,7 @@ class MindRoomLLMClient(LLMClient):
                         create_session_storage,
                         target.agent_name,
                         config,
-                        paths,
+                        call.paths,
                         execution_identity=identity,
                     ),
                     session_id=target.session_id,
@@ -318,6 +304,12 @@ class _GuardedRelateTransaction(RelateTransaction):
     # Coverage: tests/test_knowledge_graph_store.py::test_indeterminate_commit_disposes_the_handle
     #           tests/test_knowledge_graph_store.py::test_cancelled_queued_commit_disposes_the_handle
     async def commit(self) -> str | None:
+        if (call := SCOPED_GRAPH_CALL.get(None)) is not None:
+            try:
+                call.check_scope()
+            except Exception:
+                await self.rollback()
+                raise
         try:
             return await super().commit()
         except (TransactionOutcomeIndeterminateError, asyncio.CancelledError):
