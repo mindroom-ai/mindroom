@@ -79,6 +79,7 @@ from mindroom.response_turn import ResponsePausedForApproval
 from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY
 from mindroom.streaming import PausePresentationError, StreamingDeliveryError
 from mindroom.thread_summary.schedule import thread_summary_message_count_hint
+from mindroom.tool_system.runtime_context import live_config_context
 from mindroom.turn_origin import TurnIntent
 
 if TYPE_CHECKING:
@@ -367,7 +368,7 @@ class LockedTurns:
         async def save(source: MemorySource) -> None:
             # Pin the turn's destination, not permission to send data to it.
             live = self.deps.runtime.config
-            with entity_ai_policy_scope(live, agent_name):
+            with entity_ai_policy_scope(live, agent_name), live_config_context(lambda: self.deps.runtime.config):
                 if not allows_completed_conversation_write(selector, config, live):
                     return
                 try:

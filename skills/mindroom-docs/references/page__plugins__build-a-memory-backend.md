@@ -224,3 +224,17 @@ A deferred `store_conversation` receives the completed reply's frozen tuple, inc
 Exposure records are provenance, not permission to publish.
 Plugin API 1.71 does not provide a send-time authorization hook that rechecks reply memory against the live audience.
 Use non-secret strings and see [Reply memory exposures](https://docs.mindroom.chat/hooks/#reply-memory-exposures) for the snapshots and approval retention.
+
+### Scoped graph operations
+
+Use `ScopedGraph` and `memory_state_root` from `mindroom.plugin_graph` in a memory provider that needs a scoped graph and its own explicit records.
+`memory_state_root(ctx)` returns the primary state directory of the resolved individual caller and denies access if a private requester cannot be resolved or the call is for a team.
+Use a unique filename for your own records within that directory.
+
+Create `ScopedGraph(runtime_paths)` in the memory factory and await `graph.aclose()` when the provider closes.
+It opens nothing until needed and uses separate physical graphs for individual scopes, disjoint from the historical knowledge graph.
+`await graph.ingest(ctx, text)` learns from the text you supply, using `knowledge_graph.model`, the configured `memory.embedder`, and the conversation's usage attribution.
+`await graph.search(ctx, query, limit=...)` returns current `(opaque_reference, text)` matches, using the configured embedder.
+The operations check live AI policy and scope, refuse with `MemoryPolicyError`, and report outages with `MemoryBackendUnavailableError`.
+Learning is not an exact write receipt: extraction may yield no facts, and later evidence may supersede facts.
+The shipped [`graph_memory` provider](https://docs.mindroom.chat/memory/#backend-plugingraph_memory) uses this API; other providers using it access the same learned graph for a given physical scope and embedding generation.

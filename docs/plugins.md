@@ -224,6 +224,7 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](hooks.md) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
+Plugin API 1.76 adds [scoped graph operations](#scoped-graph-operations) for memory providers.
 Plugin API 1.75 adds [model stages](#model-stages), including the `model_module` manifest field and the types and helpers for rewriting requests and streaming events.
 
 Plugin API 1.74 adds the optional `ProviderCall.claude_explicit_profile` flag, which marks usage from an explicitly selected Claude Code login without recording its path or account.
@@ -1970,6 +1971,20 @@ A deferred `store_conversation` receives the completed reply's frozen tuple, inc
 Exposure records are provenance, not permission to publish.
 Plugin API 1.71 does not provide a send-time authorization hook that rechecks reply memory against the live audience.
 Use non-secret strings and see [Reply memory exposures](hooks.md#reply-memory-exposures) for the snapshots and approval retention.
+
+### Scoped graph operations
+
+Use `ScopedGraph` and `memory_state_root` from `mindroom.plugin_graph` in a memory provider that needs a scoped graph and its own explicit records.
+`memory_state_root(ctx)` returns the primary state directory of the resolved individual caller and denies access if a private requester cannot be resolved or the call is for a team.
+Use a unique filename for your own records within that directory.
+
+Create `ScopedGraph(runtime_paths)` in the memory factory and await `graph.aclose()` when the provider closes.
+It opens nothing until needed and uses separate physical graphs for individual scopes, disjoint from the historical knowledge graph.
+`await graph.ingest(ctx, text)` learns from the text you supply, using `knowledge_graph.model`, the configured `memory.embedder`, and the conversation's usage attribution.
+`await graph.search(ctx, query, limit=...)` returns current `(opaque_reference, text)` matches, using the configured embedder.
+The operations check live AI policy and scope, refuse with `MemoryPolicyError`, and report outages with `MemoryBackendUnavailableError`.
+Learning is not an exact write receipt: extraction may yield no facts, and later evidence may supersede facts.
+The shipped [`graph_memory` provider](memory.md#backend-plugingraph_memory) uses this API; other providers using it access the same learned graph for a given physical scope and embedding generation.
 
 ## Event sources
 

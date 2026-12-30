@@ -51,6 +51,48 @@ Conversation history is separate and stays in the session; see [History & Compac
 Memories retrieved for a reply [stay in that conversation's history](https://docs.mindroom.chat/configuration/history/#history-settings), so its later replies can still see them after the memory is deleted.
 OpenClaw-compatible agents use this same backend selection.
 
+## Backend: `plugin:graph_memory`
+
+The bundled Graphiti plugin learns facts from new conversations and recalls current matches without enabling the separate [knowledge graph](https://docs.mindroom.chat/knowledge-graph/).
+Enable the plugin and select it for an agent:
+
+```yaml
+plugins:
+  - path: python:mindroom.bundled_plugins.graph_memory
+models:
+  luna:
+    provider: openai
+    id: gpt-6-luna
+knowledge_graph:
+  model: luna
+memory:
+  embedder:
+    provider: openai
+    config:
+      model: text-embedding-3-small
+agents:
+  research:
+    display_name: Research
+    model: luna
+    memory_backend: plugin:graph_memory
+```
+
+Use a model with reliable structured output for `knowledge_graph.model` and configure access to that model and the [embedder](#embedder).
+The graph dependencies load only when learning or searching a graph; install `mindroom[knowledge_graph]` ahead of time when automatic installs are disabled.
+The same [AI Policy & Trust Zones](https://docs.mindroom.chat/ai-policy/#tagging-destinations) apply to the extraction model (`memory`) and the embedder (`embedding`).
+
+The provider learns on a best-effort basis from the final redacted user prompt that MindRoom hands off after an eligible reply, not from appended history, assistant replies, or tool output.
+It skips recognizable slash and bang commands, but ordinary prompts asking to save or delete a note may still be learned from independently.
+It does not backfill history, guarantee learning, or undo earlier learning after a message is redacted.
+
+Learned facts are read-only through the `memory` tool; search and recall return current matches, not superseded facts.
+Use `memory` add, list, get, update, or delete for exact editable notes; identical text can exist independently as a note and a fact.
+Saving or editing a note does not submit it for extraction, and deleting it does not delete an independent fact.
+
+A shared agent shares its facts and notes across requesters and conversations; private instances keep their own, and the plugin does not save team turns or share team memory.
+The learned graphs live separately from historical knowledge graphs under `graph_memory/relate/` in the storage directory.
+Changing the embedding configuration or raising `knowledge_graph.generation` starts a fresh learned graph without backfilling; explicit notes and their IDs are unchanged.
+
 ## Find Anything Embeddings
 
 Set `recall.enabled: true` to let eligible signed-in MindRoom Chat users opt into meaning search using this instance's `memory.embedder`.

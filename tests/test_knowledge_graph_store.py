@@ -1252,14 +1252,19 @@ class ClientReached(Exception):
     pass
 
 @asynccontextmanager
-async def client(self, scope):
+async def client(self, scope, *, write=False):
     assert "graphiti_core" not in sys.modules
     raise ClientReached
     yield
 
 GraphitiStore._graphiti_client = client
 store = GraphitiStore(Config, None, None)
-for call in (store.search_facts(None, "q", 1), store.entity(None, "n"), store.add_episode(None, None, None)):
+for call in (
+    store.search_facts(None, "q", 1),
+    store.search_current_facts(None, "q", 1),
+    store.entity(None, "n"),
+    store.add_episode(None, None, None),
+):
     try:
         asyncio.run(call)
     except ClientReached:
@@ -1282,7 +1287,7 @@ async def test_lazy_loading_rejects_an_incompatible_relate_version(
     dist_info.mkdir(parents=True)
     (dist_info / "METADATA").write_text("Metadata-Version: 2.1\nName: relate-db\nVersion: 1.6.0\n", encoding="utf-8")
     monkeypatch.syspath_prepend(str(dist_info.parent))
-    store._runtime_paths = replace(store._runtime_paths, process_env={"MINDROOM_NO_AUTO_INSTALL_TOOLS": "1"})
+    store._paths_source = replace(store._runtime_paths, process_env={"MINDROOM_NO_AUTO_INSTALL_TOOLS": "1"})
 
     with pytest.raises(ImportError, match=r"relate-db 1\.6\.0 \(needs ==1\.5\.0\)"):
         await store.delete_fact(ALPHA, "missing")

@@ -7068,6 +7068,7 @@ visibility = [
 [[modules]]
 path = "mindroom.reply_turn.locked_turn"
 depends_on = [
+    "mindroom.tool_system.runtime_context",
     "mindroom.goal_admission",
     "mindroom.ai_policy",
     "mindroom.memory.contracts",
@@ -7727,6 +7728,7 @@ visibility = [
     "mindroom.memory.functions",
     "mindroom.memory.runtime",
     "mindroom.plugin_api",
+    "mindroom.plugin_graph",
 ]
 
 [[modules]]
@@ -11094,7 +11096,7 @@ depends_on = [
     "mindroom.run_telemetry",
     "mindroom.turn_origin",
 ]
-visibility = []
+visibility = ["mindroom.bundled_plugins.graph_memory.memory"]
 
 [[modules]]
 path = "mindroom.plugin_testing"
@@ -11146,6 +11148,25 @@ expose = [
     "SentMessage",
     "TurnRefused",
     "load_plugin",
+]
+
+[[modules]]
+path = "mindroom.bundled_plugins.graph_memory.memory"
+depends_on = ["mindroom.plugin_api", "mindroom.plugin_graph"]
+
+[[modules]]
+path = "mindroom.plugin_graph"
+depends_on = [
+    "mindroom.ai_policy",
+    "mindroom.background_tasks",
+    "mindroom.knowledge_graph.names",
+    "mindroom.knowledge_graph.scope",
+    "mindroom.knowledge_graph.store",
+    "mindroom.knowledge_graph.usage",
+    "mindroom.memory.contracts",
+    "mindroom.providers.registry",
+    "mindroom.runtime_resolution",
+    "mindroom.tool_system.runtime_context",
 ]
 
 [[modules]]
@@ -13733,7 +13754,12 @@ from = ["mindroom.tool_system.runtime_context"]
 [[interfaces]]
 expose = ["live_config_context"]
 from = ["mindroom.tool_system.runtime_context"]
-visibility = ["mindroom.api.openai_compat", "mindroom.api.run_service", "mindroom.knowledge_graph.clients", "mindroom.response_runner", "mindroom.router.relay", "mindroom.teams"]
+visibility = ["mindroom.api.openai_compat", "mindroom.api.run_service", "mindroom.knowledge_graph.clients", "mindroom.reply_turn.locked_turn", "mindroom.response_runner", "mindroom.router.relay", "mindroom.teams"]
+
+[[interfaces]]
+from = ["mindroom.tool_system.runtime_context"]
+expose = ["live_runtime_config_provider"]
+visibility = ["mindroom.plugin_graph"]
 
 [[interfaces]]
 from = ["mindroom.tool_system.runtime_context"]
@@ -18473,7 +18499,7 @@ visibility = ["mindroom.knowledge_graph.store"]
 [[modules]]
 path = "mindroom.knowledge_graph.names"
 depends_on = ["mindroom.constants"]
-visibility = ["mindroom.knowledge_graph.ingestion", "mindroom.knowledge_graph.store"]
+visibility = ["mindroom.knowledge_graph.ingestion", "mindroom.knowledge_graph.store", "mindroom.plugin_graph"]
 
 [[modules]]
 path = "mindroom.knowledge_graph.clients"

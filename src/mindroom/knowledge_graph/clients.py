@@ -144,12 +144,15 @@ class MindRoomLLMClient(LLMClient):
     def __init__(
         self,
         config_provider: Callable[[], Config],
-        runtime_paths: RuntimePaths,
-        runtime_loop: asyncio.AbstractEventLoop,
+        runtime_paths: RuntimePaths | Callable[[], RuntimePaths],
+        runtime_loop: asyncio.AbstractEventLoop | Callable[[], asyncio.AbstractEventLoop],
+        *,
+        live_config_provider: Callable[[], Config] | None = None,
     ) -> None:
         # The model is read from config on every call; Graphiti uses its own copy only as a cache key, and caching is off.
         super().__init__(None)
         self._config_provider = config_provider
+        self._live_config_provider = live_config_provider
         self._runtime_paths = runtime_paths
         self._runtime_loop = runtime_loop
 
@@ -166,10 +169,15 @@ class MindRoomLLMClient(LLMClient):
         del max_tokens, model_size, model
         # Graphiti calls from the knowledge graph loop, but the runtime loop owns the model providers' pooled HTTP
         # connections, so the extraction itself runs there.
-        return await run_on_loop(self._runtime_loop, self._extract(messages, response_model))
+        loop = self._runtime_loop() if callable(self._runtime_loop) else self._runtime_loop
+        return await run_on_loop(loop, self._extract(messages, response_model))
 
     async def _extract(self, messages: list[Message], response_model: type[BaseModel] | None) -> dict[str, Any]:
-        with live_config_context(self._config_provider):
+        paths = self._runtime_paths() if callable(self._runtime_paths) else self._runtime_paths
+        # A scoped caller may have lost access while waiting to extract.
+        if self._live_config_provider is not None:
+            self._live_config_provider()
+        with live_config_context(self._live_config_provider or self._config_provider):
             config = self._config_provider()
             model_name = config.knowledge_graph.model
             if model_name is None:
@@ -179,7 +187,7 @@ class MindRoomLLMClient(LLMClient):
             identity = target.execution_identity if target is not None else None
             provider = await provider_registry.abuild_model_provider(
                 config,
-                self._runtime_paths,
+                paths,
                 model_name,
                 execution_identity=identity,
                 purpose="memory",
@@ -201,7 +209,7 @@ class MindRoomLLMClient(LLMClient):
                         create_session_storage,
                         target.agent_name,
                         config,
-                        self._runtime_paths,
+                        paths,
                         execution_identity=identity,
                     ),
                     session_id=target.session_id,

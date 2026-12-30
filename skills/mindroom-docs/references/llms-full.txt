@@ -4303,6 +4303,48 @@ Conversation history is separate and stays in the session; see [History & Compac
 Memories retrieved for a reply [stay in that conversation's history](https://docs.mindroom.chat/configuration/history/#history-settings), so its later replies can still see them after the memory is deleted.
 OpenClaw-compatible agents use this same backend selection.
 
+## Backend: `plugin:graph_memory`
+
+The bundled Graphiti plugin learns facts from new conversations and recalls current matches without enabling the separate [knowledge graph](https://docs.mindroom.chat/knowledge-graph/).
+Enable the plugin and select it for an agent:
+
+```yaml
+plugins:
+  - path: python:mindroom.bundled_plugins.graph_memory
+models:
+  luna:
+    provider: openai
+    id: gpt-6-luna
+knowledge_graph:
+  model: luna
+memory:
+  embedder:
+    provider: openai
+    config:
+      model: text-embedding-3-small
+agents:
+  research:
+    display_name: Research
+    model: luna
+    memory_backend: plugin:graph_memory
+```
+
+Use a model with reliable structured output for `knowledge_graph.model` and configure access to that model and the [embedder](#embedder).
+The graph dependencies load only when learning or searching a graph; install `mindroom[knowledge_graph]` ahead of time when automatic installs are disabled.
+The same [AI Policy & Trust Zones](https://docs.mindroom.chat/ai-policy/#tagging-destinations) apply to the extraction model (`memory`) and the embedder (`embedding`).
+
+The provider learns on a best-effort basis from the final redacted user prompt that MindRoom hands off after an eligible reply, not from appended history, assistant replies, or tool output.
+It skips recognizable slash and bang commands, but ordinary prompts asking to save or delete a note may still be learned from independently.
+It does not backfill history, guarantee learning, or undo earlier learning after a message is redacted.
+
+Learned facts are read-only through the `memory` tool; search and recall return current matches, not superseded facts.
+Use `memory` add, list, get, update, or delete for exact editable notes; identical text can exist independently as a note and a fact.
+Saving or editing a note does not submit it for extraction, and deleting it does not delete an independent fact.
+
+A shared agent shares its facts and notes across requesters and conversations; private instances keep their own, and the plugin does not save team turns or share team memory.
+The learned graphs live separately from historical knowledge graphs under `graph_memory/relate/` in the storage directory.
+Changing the embedding configuration or raising `knowledge_graph.generation` starts a fresh learned graph without backfilling; explicit notes and their IDs are unchanged.
+
 ## Find Anything Embeddings
 
 Set `recall.enabled: true` to let eligible signed-in MindRoom Chat users opt into meaning search using this instance's `memory.embedder`.
@@ -5272,6 +5314,8 @@ A knowledge graph gives an agent a model of the people, projects, documents, and
 MindRoom builds it with [Graphiti](https://github.com/getzep/graphiti) in the background from the agent's finished conversations, and the agent looks facts up with the `knowledge_graph` tool.
 To have the agent also explore its data sources on a schedule, add the [`exploration`](https://docs.mindroom.chat/scheduling/#exploration) automation.
 [Memory](https://docs.mindroom.chat/memory/) keeps what is worth remembering as text and a [knowledge base](https://docs.mindroom.chat/knowledge/) searches your documents; the graph links the entities that conversations and tool results reveal, with dated facts, so an agent can answer who owns what, how things connect, and what changed.
+
+For automatic recall from new user prompts without historical or tool ingestion, use the separate [Graphiti memory plugin](https://docs.mindroom.chat/memory/#backend-plugingraph_memory).
 
 ## Enable It
 
@@ -22431,6 +22475,7 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](https://docs.mindroom.chat/hooks/) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
+Plugin API 1.76 adds [scoped graph operations](#scoped-graph-operations) for memory providers.
 Plugin API 1.75 adds [model stages](#model-stages), including the `model_module` manifest field and the types and helpers for rewriting requests and streaming events.
 
 Plugin API 1.74 adds the optional `ProviderCall.claude_explicit_profile` flag, which marks usage from an explicitly selected Claude Code login without recording its path or account.
@@ -24177,6 +24222,20 @@ A deferred `store_conversation` receives the completed reply's frozen tuple, inc
 Exposure records are provenance, not permission to publish.
 Plugin API 1.71 does not provide a send-time authorization hook that rechecks reply memory against the live audience.
 Use non-secret strings and see [Reply memory exposures](https://docs.mindroom.chat/hooks/#reply-memory-exposures) for the snapshots and approval retention.
+
+### Scoped graph operations
+
+Use `ScopedGraph` and `memory_state_root` from `mindroom.plugin_graph` in a memory provider that needs a scoped graph and its own explicit records.
+`memory_state_root(ctx)` returns the primary state directory of the resolved individual caller and denies access if a private requester cannot be resolved or the call is for a team.
+Use a unique filename for your own records within that directory.
+
+Create `ScopedGraph(runtime_paths)` in the memory factory and await `graph.aclose()` when the provider closes.
+It opens nothing until needed and uses separate physical graphs for individual scopes, disjoint from the historical knowledge graph.
+`await graph.ingest(ctx, text)` learns from the text you supply, using `knowledge_graph.model`, the configured `memory.embedder`, and the conversation's usage attribution.
+`await graph.search(ctx, query, limit=...)` returns current `(opaque_reference, text)` matches, using the configured embedder.
+The operations check live AI policy and scope, refuse with `MemoryPolicyError`, and report outages with `MemoryBackendUnavailableError`.
+Learning is not an exact write receipt: extraction may yield no facts, and later evidence may supersede facts.
+The shipped [`graph_memory` provider](https://docs.mindroom.chat/memory/#backend-plugingraph_memory) uses this API; other providers using it access the same learned graph for a given physical scope and embedding generation.
 
 ## Event sources
 

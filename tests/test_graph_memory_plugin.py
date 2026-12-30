@@ -1,0 +1,393 @@
+"""The bundled graph provider through package discovery, ordinary dispatch, and primary storage."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+from dataclasses import replace
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock, MagicMock, patch
+from uuid import uuid4
+
+import pytest
+from graphiti_core.prompts.dedupe_edges import EdgeDuplicate
+from graphiti_core.prompts.dedupe_nodes import NodeResolutions
+from graphiti_core.prompts.extract_edges import ExtractedEdges
+from graphiti_core.prompts.extract_nodes import ExtractedEntities, SummarizedEntities
+from structlog.testing import capture_logs
+
+from mindroom.agent_loop.helper import HelperResult
+from mindroom.config.ai_policy import AIPolicyConfig
+from mindroom.config.main import Config
+from mindroom.history.storage import new_scope_session
+from mindroom.history.types import HistoryScope
+from mindroom.knowledge_graph import clients as graph_clients
+from mindroom.knowledge_graph import store as graph_store
+from mindroom.llm.usage import HelperUsage, RunMetrics
+from mindroom.memory import functions as memory
+from mindroom.memory.contracts import MemoryBackendUnavailableError, MemoryExposure, MemoryPolicyError
+from mindroom.memory.runtime import retire_memory
+from mindroom.memory.shared import MemoryNotFoundError
+from mindroom.message_target import MessageTarget
+from mindroom.plugin_check import check_plugin, imports_outside_plugin_api, resolve_plugin_root
+from mindroom.redaction import REDACTED
+from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.tool_system.runtime_context import live_config_context, tool_runtime_context
+from mindroom.tool_system.worker_routing import build_requester_execution_identity
+from mindroom.user_turn_time import prefix_user_turn_time
+from tests.authorization_helpers import make_test_tool_runtime_context
+from tests.memory_plugin_support import bound_memory_plugins, loaded_plugins
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.sessions import seed_session_row
+from tests.support.turn_mocks import make_visible_message
+from tests.test_knowledge_graph_store import _HashEmbedder
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+    from pathlib import Path
+
+    from graphiti_core.prompts.models import Message
+    from pydantic import BaseModel
+
+    from mindroom.constants import RuntimePaths
+    from mindroom.llm.provider import ModelProvider
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
+
+_PLUGIN = "python:mindroom.bundled_plugins.graph_memory"
+_SELECTOR = "plugin:graph_memory"
+_ALICE = "@alice:example.test"
+_BOB = "@bob:example.test"
+
+
+def _config(*, selected: bool = True, with_model: bool = True) -> Config:
+    return Config.model_validate(
+        {
+            "agents": {
+                "alpha": {"display_name": "Alpha Assistant"},
+                "beta": {"display_name": "Beta"},
+                "private": {"display_name": "Private", "private": {"per": "user"}},
+            },
+            "models": {"extract": {"provider": "openai", "id": "synthetic-extractor"}},
+            "memory": {"backend": _SELECTOR if selected else "file"},
+            "knowledge_graph": {"model": "extract"} if with_model else {},
+            "plugins": [{"path": _PLUGIN}],
+        },
+    )
+
+
+@asynccontextmanager
+async def _turn(config: Config, paths: RuntimePaths, agent: str = "alpha") -> AsyncIterator[ToolRuntimeContext]:
+    async with bound_memory_plugins(config, paths) as plugins:
+        turn = make_test_tool_runtime_context(
+            agent_name=agent,
+            config=config,
+            runtime_paths=paths,
+            plugins=plugins,
+            client=MagicMock(),
+            target=MessageTarget("!room:test", "$src", "$thread", None, "session"),
+            requester_id=_ALICE,
+            conversation_reader=MagicMock(),
+            relations=MagicMock(),
+        )
+        with tool_runtime_context(turn):
+            yield turn
+
+
+@pytest.mark.asyncio
+async def test_bundled_package_is_strict_opt_in_and_lazy(tmp_path: Path) -> None:
+    """Load the package even without optional dependencies or an extraction model."""
+    root = resolve_plugin_root(_PLUGIN)
+    assert check_plugin(root).name == "graph_memory"
+    assert not imports_outside_plugin_api(root)
+
+    paths = test_runtime_paths(tmp_path)
+    unselected = _config(selected=False)
+    assert [plugin.name for plugin in loaded_plugins(unselected, paths).loaded_plugins] == ["graph_memory"]
+    with patch.object(graph_store, "ensure_tool_deps", side_effect=ImportError("optional dependency")) as install:
+        async with bound_memory_plugins(unselected, paths) as plugins:
+            assert plugins.generation.memory is None
+        config = _config(with_model=False)
+        async with _turn(config, paths):
+            assert memory.memory_capabilities("alpha", config, paths).stores_conversations
+            assert await memory.list_all_agent_memories("alpha", config, paths) == []
+            command = prefix_user_turn_time("@Alpha Assistant !help", timezone="UTC", timestamp_ms=1768000000000)
+            for prompt in ("   ", command, "Alpha Assistant /goal status", "@alpha:example.test /help", "🎤 !help"):
+                await memory.store_conversation_memory(prompt, "alpha", "session", config, paths)
+        install.assert_not_called()
+    assert not paths.storage_root.exists()
+
+
+@pytest.mark.asyncio
+async def test_exact_notes_survive_restart_and_generation_change(tmp_path: Path) -> None:
+    """Persist edits by ID, handle duplicates, and keep explicit writes out of Graphiti."""
+    config, paths = _config(), test_runtime_paths(tmp_path)
+    args = ("alpha", config, paths)
+    with patch.object(graph_store, "ensure_tool_deps", side_effect=AssertionError) as install:
+        async with _turn(config, paths):
+            results = await asyncio.gather(*(memory.add_agent_memory("Green tea", *args) for _ in range(2)))
+            assert sorted(result.status for result in results if result is not None) == ["created", "duplicate"]
+            await memory.add_agent_memory("Green tea with mint", *args)
+            note, *_ = (await memory.search_agent_memories("green tea", *args, editable=True, limit=1)).results
+            assert note["memory"] == "Green tea"
+            note_id = note["id"]
+            assert await memory.get_agent_memory(note_id, *args) == note
+            with pytest.raises(MemoryBackendUnavailableError):
+                await memory.update_agent_memory(note_id, "Green tea with mint", *args)
+            assert await memory.get_agent_memory(note_id, *args) == note
+            await memory.update_agent_memory(note_id, "Black coffee", *args)
+        config.knowledge_graph.generation = 1
+        async with _turn(config, paths):
+            edited = await memory.get_agent_memory(note_id, *args)
+            assert edited is not None
+            assert edited["memory"] == "Black coffee"
+            assert await memory.get_agent_memory(note_id, "beta", config, paths) is None
+            await memory.delete_agent_memory(note_id, *args)
+            assert await memory.get_agent_memory(note_id, *args) is None
+            with pytest.raises(MemoryNotFoundError):
+                await memory.delete_agent_memory(note_id, *args)
+        install.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_private_notes_require_requester_and_never_fall_back(tmp_path: Path) -> None:
+    """One requester's IDs cannot read or mutate the other requester's notes."""
+    config, paths = _config(), test_runtime_paths(tmp_path)
+    args = ("private", config, paths)
+    alice, bob = (
+        build_requester_execution_identity(agent_name="private", runtime_paths=paths, requester_id=who)
+        for who in (_ALICE, _BOB)
+    )
+    async with _turn(config, paths) as turn:
+        await memory.add_agent_memory("Alice note", *args, execution_identity=alice)
+        [note] = await memory.list_all_agent_memories(*args, execution_identity=alice)
+        assert await memory.list_all_agent_memories(*args, execution_identity=bob) == []
+        assert await memory.get_agent_memory(note["id"], *args, execution_identity=bob) is None
+        with pytest.raises(MemoryNotFoundError):
+            await memory.delete_agent_memory(note["id"], *args, execution_identity=bob)
+        with pytest.raises(MemoryPolicyError):
+            await memory.add_agent_memory("No requester", *args, source=memory.MemorySource(turn.plugins, None))
+        with pytest.raises(MemoryPolicyError):
+            await memory.store_conversation_memory("Team prompt", ["alpha", "beta"], "session", config, paths)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("agent", ["alpha", "private"])
+async def test_current_facts_use_only_the_completed_prompt_and_survive_retirement(  # noqa: PLR0915 - native lifecycle scenario
+    tmp_path: Path,
+    agent: str,
+) -> None:
+    """Run extraction and search against native storage, overlapping two ordinary bindings."""
+    config, paths = _config(), test_runtime_paths(tmp_path)
+    args = (agent, config, paths)
+    extracting = asyncio.Event()
+    resume = asyncio.Event()
+    old_fact = "Mira previously led Project Atlas"
+    fact = "Mira leads Project Atlas"
+    prompt = f"{fact}\npassword: unlogged-synthetic-value"
+
+    async def extract(
+        self: graph_clients.MindRoomLLMClient,
+        messages: list[Message],
+        response_model: type[BaseModel] | None,
+    ) -> dict[str, object]:
+        del self
+        if response_model is ExtractedEntities:
+            text = "\n".join(message.content for message in messages)
+            assert fact in text
+            assert f"password: {REDACTED}" in text
+            assert "unlogged-synthetic-value" not in text
+            assert "Exclude my history" not in text
+            assert "Exclude this assistant response" not in text
+            extracting.set()
+            await resume.wait()
+            return {
+                "extracted_entities": [
+                    {"name": "Mira", "entity_type_id": 1},
+                    {"name": "Project Atlas", "entity_type_id": 8},
+                ],
+            }
+        if response_model is ExtractedEdges:
+            return {
+                "edges": [
+                    {
+                        "source_entity_name": "Mira",
+                        "target_entity_name": "Project Atlas",
+                        "relation_type": "LEADS",
+                        "fact": description,
+                        "valid_at": datetime(2026, 1, 1, tzinfo=UTC).isoformat(),
+                        "invalid_at": invalidated,
+                    }
+                    for description, invalidated in ((old_fact, "2026-02-01T00:00:00+00:00"), (fact, None))
+                ],
+            }
+        return {
+            NodeResolutions: {"entity_resolutions": []},
+            EdgeDuplicate: {"duplicate_facts": [], "contradicted_facts": []},
+            SummarizedEntities: {"summaries": []},
+        }[response_model]
+
+    history = [
+        make_visible_message(sender=_ALICE, body="Exclude my history"),
+        make_visible_message(sender="@assistant:example.test", body="Exclude this assistant response"),
+    ]
+    with (
+        patch.object(graph_store, "create_configured_embedder", return_value=_HashEmbedder()),
+        patch.object(graph_clients.MindRoomLLMClient, "_extract", extract),
+    ):
+        async with _turn(config, paths, agent) as first, asyncio.TaskGroup() as tasks:
+            save = tasks.create_task(
+                memory.store_conversation_memory(prompt, agent, "session", config, paths, history, _ALICE),
+            )
+            try:
+                await asyncio.wait_for(extracting.wait(), timeout=10)
+                await retire_memory(first.plugins.generation)
+                async with _turn(config, paths, agent):
+                    await memory.add_agent_memory(fact, *args)
+                    # Recall while extraction still holds the handle; the retiring instance cannot close it.
+                    before = await memory.search_agent_memories("Project Atlas", *args, limit=2)
+                    assert before.degraded_reason is None
+                    assert [result["memory"] for result in before.results] == [fact]
+                    resume.set()
+                    await save
+                    after = await memory.search_agent_memories("Project Atlas", *args, limit=2)
+                    assert [result["memory"] for result in after.results] == [fact, fact]
+            finally:
+                resume.set()
+        async with _turn(config, paths, agent) as turn:
+            exposures: list[MemoryExposure] = []
+            with tool_runtime_context(replace(turn, _memory_exposures=exposures)):
+                parts = await memory.build_memory_prompt_parts("Project Atlas", *args)
+            assert fact in parts.transient_turn_context
+            assert old_fact not in parts.transient_turn_context
+            assert len({entry.token for entry in exposures}) == 2
+            [note] = (await memory.search_agent_memories("Project Atlas", *args, editable=True, limit=2)).results
+            await memory.delete_agent_memory(note["id"], *args)
+            [learned] = (await memory.search_agent_memories("Project Atlas", *args, limit=1)).results
+            assert learned["memory"] == fact
+            assert "id" not in learned
+            assert (await memory.search_agent_memories("Project Atlas", "beta", config, paths)).results == []
+            if agent == "private":
+                bob = build_requester_execution_identity(agent_name=agent, runtime_paths=paths, requester_id=_BOB)
+                outcome = await memory.search_agent_memories("Project Atlas", *args, execution_identity=bob)
+                assert outcome.results == []
+                assert outcome.degraded_reason is None
+    assert not (paths.storage_root / "knowledge_graph").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["missing_model", "denied_model", "denied_embedder", "dependencies"])
+async def test_store_failures_are_safe_without_logging_the_prompt(
+    tmp_path: Path,
+    failure: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An unacknowledged extraction never looks like a successful write."""
+    config, paths = _config(with_model=failure != "missing_model"), test_runtime_paths(tmp_path)
+    live = config.model_copy(deep=True)
+    denied = failure.startswith("denied_")
+    if denied:
+        live.ai_policy = AIPolicyConfig(
+            default="any",
+            purposes={"memory" if failure == "denied_model" else "embedding": []},
+        )
+    prompt = "Unlogged synthetic message"
+    with (
+        patch.object(graph_store, "ensure_tool_deps", side_effect=ImportError(prompt)) as install,
+        capture_logs() as logs,
+        live_config_context(lambda: live),
+        pytest.raises(MemoryPolicyError if denied else MemoryBackendUnavailableError) as error,
+        # Match a deferred call: it has a pinned provider and policy source, not an ambient turn.
+    ):
+        async with bound_memory_plugins(config, paths) as plugins:
+            await memory.store_conversation_memory(
+                prompt,
+                "alpha",
+                "session",
+                config,
+                paths,
+                source=memory.MemorySource(plugins, None),
+            )
+    assert prompt not in str(error.value)
+    assert prompt not in str(logs)
+    assert prompt not in caplog.text
+    assert install.call_count == (1 if failure == "dependencies" else 0)
+
+
+@pytest.mark.asyncio
+async def test_deferred_extraction_rechecks_model_policy_after_startup(tmp_path: Path) -> None:
+    """A suspended deferred write cannot send to a model after live permission is withdrawn."""
+    config, paths = _config(), test_runtime_paths(tmp_path)
+    live = config
+
+    def revoke(*_args: object) -> None:
+        nonlocal live
+        live = config.model_copy(update={"ai_policy": AIPolicyConfig(default="any", purposes={"memory": []})})
+
+    with (
+        patch.object(graph_store, "ensure_tool_deps", side_effect=revoke),
+        patch.object(graph_clients, "complete_prompt", new_callable=AsyncMock) as complete,
+        live_config_context(lambda: live),
+        pytest.raises(MemoryPolicyError),
+    ):
+        async with bound_memory_plugins(config, paths) as plugins:
+            await memory.store_conversation_memory(
+                "Unlogged synthetic message",
+                "alpha",
+                "session",
+                config,
+                paths,
+                source=memory.MemorySource(plugins, None),
+            )
+    complete.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_open_graph_uses_each_bindings_model_and_runtime_loop(tmp_path: Path) -> None:
+    """Two independent headless loops may reuse one open handle without sharing their model configuration."""
+    paths = test_runtime_paths(tmp_path)
+    first = _config()
+    first.models["extract"].provider = "synthetic"
+    second = first.model_copy(deep=True)
+    second.models["extract"].id = "second-extractor"
+    calls: list[tuple[asyncio.AbstractEventLoop, str]] = []
+    store = create_session_storage("alpha", first, paths, None)
+    seed_session_row(
+        store,
+        new_scope_session(session_id="session", scope=HistoryScope(kind="agent", scope_id="alpha")),
+    )
+
+    async def infer(
+        provider: ModelProvider,
+        _prompt: str,
+        *,
+        schema: type[BaseModel],
+        **_kwargs: object,
+    ) -> HelperResult:
+        calls.append((asyncio.get_running_loop(), provider.identity.id))
+        return HelperResult(
+            content=schema.model_validate({"extracted_entities": [], "edges": []}),
+            usage=HelperUsage(
+                run_id=uuid4().hex,
+                model=provider.identity.id,
+                provider="synthetic",
+                metrics=RunMetrics(),
+            ),
+        )
+
+    async def run_second() -> asyncio.AbstractEventLoop:
+        async with _turn(second, paths):
+            await memory.store_conversation_memory("Second prompt", "alpha", "session", second, paths)
+        return asyncio.get_running_loop()
+
+    with (
+        patch.object(graph_store, "create_configured_embedder", return_value=_HashEmbedder()),
+        patch.object(graph_clients, "complete_prompt", infer),
+    ):
+        async with _turn(first, paths):
+            await memory.store_conversation_memory("First prompt", "alpha", "session", first, paths)
+            second_loop = await asyncio.to_thread(asyncio.run, run_second())
+    assert set(calls) == {
+        (asyncio.get_running_loop(), "synthetic-extractor"),
+        (second_loop, "second-extractor"),
+    }
