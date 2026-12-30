@@ -62,6 +62,7 @@ __all__ = [
     "pending_event_addressing",
     "requester_coalescing_key",
     "split_reply_segment",
+    "submission_mid_turn_mode",
     "tagged_coalesced_prompt",
 ]
 
@@ -512,7 +513,8 @@ def _batch_thread_model_choice(events: list[PendingEvent]) -> ThreadModelChoice 
     return None
 
 
-def _submission_mid_turn_mode(tail: PendingEvent, address: PendingEvent) -> MidTurnMode:
+def submission_mid_turn_mode(tail: PendingEvent, address: PendingEvent) -> MidTurnMode:
+    """Resolve a send's effective mode from its tail and resolved address."""
     if (marker := submission_marker(tail)) is not None and marker.more:
         return MidTurnMode.QUEUE
     mode = tail.facts.mid_turn_mode(tail.event)
@@ -620,6 +622,6 @@ def build_prepared_turn(
         queued_submission_for_another=queued_submission_for_another,
         detach_notices=detach_notices,
         mid_turn_mode=coalesced_mid_turn_mode(
-            _submission_mid_turn_mode(group[-1], address) for group, address in zip(groups, addresses, strict=True)
+            submission_mid_turn_mode(group[-1], address) for group, address in zip(groups, addresses, strict=True)
         ),
     )

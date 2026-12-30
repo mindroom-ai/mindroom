@@ -16,6 +16,7 @@ from mindroom.constants import MID_TURN_MODE_KEY, SUBMISSION_CONTENT_KEY, VOICE_
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
 from mindroom.dispatch_source import VOICE_SOURCE_KIND, source_kind_bypasses_coalescing
 from mindroom.logging_config import get_logger
+from mindroom.mid_turn import MidTurnMode
 from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.runtime_shutdown import (
@@ -37,6 +38,7 @@ from .batch import (
     is_active_follow_up_coalescing_key,
     pending_event_addressing,
     split_reply_segment,
+    submission_mid_turn_mode,
 )
 from .cleanup import (
     ClaimedSegmentOwner,
@@ -777,6 +779,7 @@ class CoalescingGate:
         expired_open = open_front and submission_timed_out
         addressing: bool | None = None
         captions = CoalescingGate._legacy_captions(groups)
+        off_room_boundary: bool | None = None
         immediate_count = 0
         for index, group in enumerate(groups):
             pending = group[-1].pending_event
@@ -798,13 +801,22 @@ class CoalescingGate:
                     return immediate_count
             elif text:
                 immediate_count = index + 1
+            address = CoalescingGate._submission_address(group)
+            off_room = address.off_room_address
+            send_boundary = (
+                off_room if off_room or submission_mid_turn_mode(pending, address) is MidTurnMode.STEER else None
+            )
             if marker is not None:
-                event_addressing = None if promoting and marker.more else CoalescingGate._submission_for_another(group)
+                event_addressing = None if promoting and marker.more else bool(address.event.for_another_participant)
             else:
                 event_addressing = ordinary_address if ordinary_address is not None else id(group[0]) in captions
-            if addressing is not None and event_addressing != addressing:
+            # An off-room send must not mask an independently stopped reply in the same batch.
+            if (addressing is not None and event_addressing != addressing) or (
+                off_room_boundary is not None and send_boundary is not None and off_room_boundary != send_boundary
+            ):
                 return index
             addressing = event_addressing
+            off_room_boundary = send_boundary if send_boundary is not None else off_room_boundary
         return len(groups)
 
     @staticmethod
