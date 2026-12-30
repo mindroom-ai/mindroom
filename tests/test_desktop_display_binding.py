@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import sys
+import threading
+import time
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock, MagicMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 from nio import AuthenticatedDevice, AuthenticatedToDeviceEvent
@@ -28,10 +30,9 @@ from mindroom.desktop.os_safety import DesktopGUIError
 from mindroom.desktop.protocol import DESKTOP_COMMAND_EVENT_TYPE, DesktopProtocolError, DesktopResponse
 from mindroom.desktop.provider import DesktopProviderError, LocalDesktopProvider, normalized_point
 from mindroom.matrix.device_identity import PinnedMatrixDevice
-from tests.desktop_helpers import ALICE, MEDIA, NOW_SECONDS, _command
+from tests.desktop_helpers import ALICE, MEDIA, NOW_SECONDS, _command, virtual_ax_clock
 from tests.test_desktop_accessibility import _fake_mac_backend
 from tests.test_desktop_macos_capture import _frame
-from tests.test_desktop_macos_input_monitor import _quartz
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
@@ -269,6 +270,22 @@ def test_post_capture_and_mid_drag_topology_checks(
             mac.drag(destination=_destination(state), start_x=1, start_y=1, end_x=100, end_y=100)
 
 
+class _ArmedPhysicalInputMonitor(PhysicalInputMonitor):
+    """Keep foreground quiet and delivery checks without starting a Quartz tap."""
+
+    @property
+    def armed(self) -> bool:
+        return self._active
+
+    def start(self) -> bool:
+        self._active = True
+        return True
+
+    def stop(self, *, wait: bool = False) -> None:
+        del wait
+        self._active = False
+
+
 @pytest.fixture
 def screen_bridge(mac: LocalDesktopProvider, monkeypatch: pytest.MonkeyPatch) -> Iterator[ScreenBridge]:
     """Drive the real observation and receipt lifecycle with a synthetic transport and display."""
@@ -292,12 +309,14 @@ def screen_bridge(mac: LocalDesktopProvider, monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(macos_capture, "capture_display", capture)
     encoded = macos_imageio.EncodedCapture(b"synthetic", 3200, 1800, 991, 557)
     monkeypatch.setattr(macos_imageio, "encode_cgimage_to_jpeg", Mock(return_value=encoded))
+    clock = virtual_ax_clock(monkeypatch)
     bridge = DesktopBridge(
         object(),
         mac,
         policy,
         clock=lambda: NOW_SECONDS,
-        escape_monitor_factory=lambda callback: PhysicalInputMonitor(callback, quartz_loader=_quartz),
+        monotonic_clock=clock,
+        escape_monitor_factory=lambda callback: _ArmedPhysicalInputMonitor(callback, monotonic_clock=clock),
         display_sleep_assertion=MagicMock(),
     )
 
@@ -318,6 +337,42 @@ def screen_bridge(mac: LocalDesktopProvider, monkeypatch: pytest.MonkeyPatch) ->
         yield bridge, run, click, capture
     finally:
         bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stall_seconds", [0.0, 10.0])
+async def test_screen_bridge_click_ignores_monotonic_stalls_without_starting_tap_threads(
+    screen_bridge: ScreenBridge,
+    monkeypatch: pytest.MonkeyPatch,
+    stall_seconds: float,
+) -> None:
+    """A synthetic click keeps its deadline and needs no native tap thread."""
+    bridge, run, click, _ = screen_bridge
+    bridge.grant_local_control(60)
+    state_id = (await run("get_app_state", 1, app=_SCREEN, observation="tree")).result["state"]["state_id"]
+    now = bridge.monotonic_clock()
+    admit = bridge.on_to_device_event
+
+    async def admit_then_stall(event: AuthenticatedToDeviceEvent) -> None:
+        nonlocal now
+        await admit(event)
+        now += stall_seconds
+
+    # Replace only captured real-time defaults; leave injected clocks and asyncio alone.
+    if bridge.monotonic_clock is time.monotonic:
+        monkeypatch.setattr(bridge, "monotonic_clock", lambda: now)
+    monitor = bridge._escape_monitor
+    if monitor._monotonic_clock is time.monotonic:
+        monkeypatch.setattr(monitor, "_monotonic_clock", lambda: now)
+    monkeypatch.setattr(bridge, "on_to_device_event", admit_then_stall)
+
+    with patch.object(threading.Thread, "start", autospec=True, side_effect=threading.Thread.start) as start:
+        response = await run("click", 2, app=_SCREEN, x=500, y=500, state_id=state_id, observation="tree")
+
+    assert response.ok, response.error
+    assert "state" in response.result
+    click.assert_called_once()
+    assert "escape-monitor" not in [call.args[0].name for call in start.call_args_list]
 
 
 @pytest.mark.asyncio
