@@ -25,13 +25,14 @@ from mindroom.approval.response import plan_approval_calls, publish_generation
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.egress_broker import EgressService
+from mindroom.config.egress_presets import EGRESS_PRESETS
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.custom_tools import egress_credentials as egress_credentials_module
 from mindroom.custom_tools.egress_credentials import EgressCredentialsTools
 from mindroom.egress_broker import user_services
-from mindroom.egress_broker.rules import EgressRules, Route, route_request
+from mindroom.egress_broker.rules import EgressRules, Route, inject_credentials, route_request
 from mindroom.egress_broker.secrets import egress_key_path, load_egress_document, save_secret
 from mindroom.egress_broker.user_services import (
     _USER_SERVICES_CREDENTIAL_SERVICE,
@@ -39,7 +40,7 @@ from mindroom.egress_broker.user_services import (
     load_user_services,
     save_user_service,
 )
-from mindroom.event_journal.approval_calls import ApprovalDecision, tool_job_run_id
+from mindroom.event_journal.approval_calls import ApprovalDecision, approval_arguments_digest, tool_job_run_id
 from mindroom.event_journal.approval_cards import TIMEOUT_REASON
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.llm.runs import RunStatus
@@ -50,6 +51,7 @@ from mindroom.oauth.credential_store import _oauth_credential_database_path
 from mindroom.oauth.github import github_oauth_provider
 from mindroom.oauth.google import google_oauth_provider
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
+from mindroom.requester_identity import managed_entity_user_ids
 from mindroom.response_sources import ResponseSources
 from mindroom.secret_requests import SECRET_REQUEST_CONTENT_KEY, secret_request_registry
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
@@ -178,9 +180,13 @@ def _context(
     )
 
 
-def _list(tool: EgressCredentialsTools, context: ToolRuntimeContext | None) -> dict[str, object]:
+def _list(
+    tool: EgressCredentialsTools,
+    context: ToolRuntimeContext | None,
+    service: str | None = None,
+) -> dict[str, object]:
     with tool_runtime_context(context):
-        return json.loads(tool.list_egress_credentials())
+        return json.loads(tool.list_egress_credentials(service=service))
 
 
 def _statuses(payload: dict[str, object]) -> dict[str, bool]:
@@ -1831,6 +1837,18 @@ _GITHUB_ACME: dict[str, object] = {
     "rules": [{"host": "api.github.com", "path_prefix": "/repos/mindroom-ai/", "auth": {"type": "bearer"}}],
 }
 _EDIT = {"restrict_to_rules": False}
+_UPDATE_AUTH = {
+    "rule": {"action": "update", "number": 1, "port": 8443, "auth": {"type": "header", "name": "X-Example"}},
+}
+_REMOVE_RULE = {"rule": {"action": "remove", "number": 2}}
+_PRIVATE_AUTH = {
+    "host": "api.github.com",
+    "path_prefix": "/unrelated",
+    "auth": {"type": "header", "name": "X-Private", "template": "invented-private-template {secret}"},
+}
+_ADD_PATH = {
+    "rule": {"action": "add", "host": "API.GITHUB.COM.", "path_prefix": "/v1/decisions", "auth": {"type": "bearer"}},
+}
 
 
 async def _edit_turn(tool: EgressCredentialsTools, service: str, patch: dict[str, object]) -> dict[str, object]:
@@ -1946,17 +1964,34 @@ async def _settle_edit(approvals: ApprovalManager, card: ApprovalCardView, decis
         "policy-only",
         "labels",
         "restrict",
+        "shared-add",
+        "personal-update",
+        "personal-remove",
+        "stale-key",
+        "stale-preset",
+        "preset-add",
+        "revoked-manager",
+        "policy-changed",
     ],
 )
-async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: C901, PLR0912, PLR0915 - full review-to-routing flow
+async def test_service_edit_requires_an_exact_job_approval(  # noqa: C901, PLR0912, PLR0915 - full review-to-routing flow
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     decision: str,
 ) -> None:
     """The generic card reviews the exact edits; approval saves them without touching the key."""
-    tool, context = _asking(tmp_path, services={}, MINDROOM_PUBLIC_URL="https://mindroom.example", **_PAGE_SERVED)
+    shared = decision in {"shared-add", "revoked-manager"}
+    scope = "shared" if shared else ("user" if decision == "personal-update" else "user_agent")
+    tool, context = _asking(
+        tmp_path,
+        services={},
+        worker_scope=scope,
+        agent_fields=({"credential_managers": [_ALICE]} if shared else {"private": {"per": scope}}),
+        MINDROOM_PUBLIC_URL="https://mindroom.example",
+        **_PAGE_SERVED,
+    )
     manager = get_runtime_credentials_manager(context.runtime_paths)
-    target = worker_target()
+    target = worker_target(scope=scope)
     started = {**_GITHUB_ACME}
     patch: dict[str, object] = _EDIT
     expected_review = {
@@ -1976,8 +2011,34 @@ async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: C9
             restrict_to_rules="false → true",
             effect="On matching hosts and ports, requests not covered by any of your personal rules will be blocked.",
         )
-    _save_mine(manager, "github-acme", started, {})
-    should_save = decision in {"approved", "labels", "restrict"}
+    if decision in {"shared-add", "revoked-manager", "stale-key", "stale-preset", "preset-add", "policy-changed"}:
+        patch = _ADD_PATH
+    if decision in {"stale-preset", "preset-add"}:
+        started.pop("rules")
+    if decision == "personal-update":
+        patch = _UPDATE_AUTH
+        started["rules"] = [*started["rules"], _PRIVATE_AUTH]
+    if decision == "personal-remove":
+        patch = _REMOVE_RULE
+        started["rules"] = [*started["rules"], _ADD_PATH["rule"] | {"host": "api.github.com"}]
+        del started["rules"][1]["action"]
+    save_user_service(
+        manager,
+        target,
+        "github-acme",
+        EgressService.model_validate(started),
+        config_services={},
+        oauth_providers=(),
+    )
+    should_save = decision in {
+        "approved",
+        "labels",
+        "restrict",
+        "shared-add",
+        "personal-update",
+        "personal-remove",
+        "preset-add",
+    }
 
     def stored_entry() -> dict[str, object]:
         document = load_egress_document(manager, target, _USER_SERVICES_CREDENTIAL_SERVICE)
@@ -1990,13 +2051,15 @@ async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: C9
     assert key_path is not None
     key_bytes, mtime = key_path.read_bytes(), key_path.stat().st_mtime_ns
 
-    def route(path: str) -> Route:
+    def route(path: str, port: int = 443) -> Route:
         operator = context.current_config.egress_broker
         broker = effective_config(operator, manager, target)
-        return route_request(EgressRules(operator=operator, effective=broker), "api.github.com", 443, path)
+        return route_request(EgressRules(operator=operator, effective=broker), "api.github.com", port, path)
 
     initial_route = route("/rate_limit")
-    assert initial_route.refusal == (None if decision == "restrict" else "path_not_allowed")
+    assert initial_route.refusal == (
+        None if decision in {"restrict", "stale-preset", "preset-add"} else "path_not_allowed"
+    )
     assert initial_route.restricted_by_operator is False
     runtime = await tool_job_runtime(tmp_path)
     pin_background_tool_jobs(context.config, context.runtime_paths)
@@ -2042,7 +2105,13 @@ async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: C9
                     if decision == "policy-only"
                     else _edit_turn(tool, "github-acme", patch),
                 )
-                content = (await asyncio.wait_for(initial, JOB_TEST_TIMEOUT)).payload
+                ready, _ = await asyncio.wait(
+                    {initial, reply},
+                    timeout=JOB_TEST_TIMEOUT,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                assert initial in ready, reply.result() if reply in ready else "No approval card posted"
+                content = initial.result().payload
                 card = await wait_for_pending_card(cards.approvals, room_id=_ROOM, card_event_id="$edit")
                 [job] = await runtime.list_jobs(owner=owner, depth=0)
                 assert (card.owner_kind, job.status) == ("job", "awaiting_approval")
@@ -2057,10 +2126,43 @@ async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: C9
                     approver_user_id=_ALICE,
                 )
                 assert not sweep
-                assert content["arguments"] == expected_review
+                if "rule" in patch:
+                    review = content["arguments"]
+                    assert set(review) == {"target", "rule", "effect"}
+                    assert ("Shared" if shared else "Personal") in review["target"]
+                    assert 'service "github-acme" on agent "code"' in review["target"]
+                    assert "api.github.com" in review["rule"]
+                    assert "saved key is unchanged" in review["effect"]
+                    if decision == "personal-update":
+                        assert review["rule"] == (
+                            'Update rule 1: "api.github.com", any port, path prefix "/repos/mindroom-ai/"; '
+                            'bearer in header "Authorization" → "api.github.com", port 8443, '
+                            'path prefix "/repos/mindroom-ai/"; header "X-Example" (key as-is)'
+                        )
+                    elif decision == "personal-remove":
+                        assert "Remove rule 2" in review["rule"]
+                        assert "will no longer be sent by this rule" in review["effect"]
+                    else:
+                        assert f"Add rule {len(EgressService.model_validate(started).rules) + 1}" in review["rule"]
+                        assert "/v1/decisions" in review["rule"]
+                        if decision in {"stale-preset", "preset-add"}:
+                            assert "replaces the inherited github rules" in review["effect"]
+                    assert "invented-private-template" not in json.dumps(content)
+                    assert _SECRET not in json.dumps(content)
+                else:
+                    assert content["arguments"] == expected_review
                 assert stored_entry() == before
                 if decision == "save-error":
                     monkeypatch.setattr(user_services, "save_egress_document", failed_write)
+                if decision == "revoked-manager":
+                    context.config.agents["code"].credential_managers = [_BOB]
+                if decision == "policy-changed":
+                    context.config.egress_broker.unmatched_hosts = "deny"
+                if decision == "stale-key":
+                    save_secret(manager, target, "github-acme", "invented-rotated-key")
+                    key_bytes, mtime = key_path.read_bytes(), key_path.stat().st_mtime_ns
+                if decision == "stale-preset":
+                    monkeypatch.setitem(EGRESS_PRESETS["github"], "display_name", "Changed preset")
                 if decision == "stale":
                     before = {**before, "description": "Changed on Agent Keys"}
                     _save_mine(manager, "github-acme", before, {})
@@ -2090,8 +2192,17 @@ async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: C9
                         assert result == {"status": "declined", "message": reason}
                     else:
                         assert result["status"] == ("saved" if should_save else "error")
-                    if decision == "stale":
+                    recorded = await cards.approvals.detached_decision(card.call)
+                    assert recorded is not None
+                    assert recorded.arguments_digest == approval_arguments_digest(
+                        {"review": content["arguments"], "approver": _ALICE},
+                    )
+                    if decision in {"stale", "stale-key", "stale-preset"}:
                         assert "changed" in str(result["message"])
+                    if decision == "revoked-manager":
+                        assert "credential managers" in str(result["message"])
+                    if decision == "policy-changed":
+                        assert "administrator" in str(result["message"])
                     if decision == "scope-changed":
                         assert "personal" in str(result["message"])
                     if decision == "save-error":
@@ -2103,7 +2214,37 @@ async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: C9
         await runtime.shutdown()
         await approvals.shutdown()
 
-    assert stored_entry() == ({**before, **patch} if should_save else before)
+    if decision in {"shared-add", "preset-add"}:
+        prior_rules = EgressService.model_validate(before).rules
+        assert stored_entry() == {
+            **before,
+            "rules": [
+                *[rule.model_dump(exclude_unset=True) for rule in prior_rules],
+                {"host": "api.github.com", "path_prefix": "/v1/decisions", "auth": {"type": "bearer"}},
+            ],
+        }
+        match = route("/v1/decisions").match
+        assert match is not None
+        assert match.service == "github-acme"
+        assert match.auth.type == "bearer"
+    elif decision == "personal-update":
+        updated, unrelated = before["rules"]
+        assert stored_entry() == {
+            **before,
+            "rules": [{**updated, "port": 8443, "auth": {"type": "header", "name": "X-Example"}}, unrelated],
+        }
+        path = "/repos/mindroom-ai/app"
+        assert route(path).match is None
+        match = route(path, port=8443).match
+        assert match is not None
+        assert match.service == "github-acme"
+        headers, _ = inject_credentials([], path.encode(), match.auth, _SECRET)
+        assert headers == [(b"x-example", _SECRET.encode())]
+    elif decision == "personal-remove":
+        assert stored_entry() == {**before, "rules": before["rules"][:1]}
+        assert route("/v1/decisions").refusal == "path_not_allowed"
+    else:
+        assert stored_entry() == ({**before, **patch} if should_save else before)
     assert (key_path.read_bytes(), key_path.stat().st_mtime_ns) == (key_bytes, mtime)
     if decision == "restrict":
         personal_refusal = route("/rate_limit")
@@ -2130,6 +2271,24 @@ async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: C9
         ("disabled", _EDIT, "API-key"),
         ("own", {"enabled": False}, "only"),
         ("own", {"rules": []}, "only"),
+        ("own", {**_ADD_PATH, **_EDIT}, "mixed"),
+        ("own", {"rule": []}, "object"),
+        ("own", {"rule": {"action": "replace", "number": 1}}, "one rule action"),
+        ("own", {"rule": {"action": "remove", "number": True}}, "integer"),
+        ("own", {"rule": {"action": "remove", "number": 1}}, "last rule"),
+        ("own", {"rule": {"action": "update", "number": 1, "host": "API.GITHUB.COM."}}, "no changes"),
+        ("own", {"rule": {"action": "update", "number": 1, "auth": {"type": "header"}}}, "invalid"),
+        ("own", {"rule": {"action": "update", "number": 1, "host": "api.github.com@other.test"}}, "review"),
+        ("own", {"rule": {"action": "update", "number": 1, "path_prefix": "/switch\u202ehere"}}, "review"),
+        (
+            "own",
+            {"rule": {"action": "update", "number": 1, "path_prefix": "/ghp_abcdefghijklmnopqrstuvwxyz0123456789"}},
+            "review",
+        ),
+        ("private-auth", {"rule": {"action": "update", "number": 2, "auth": {"type": "bearer"}}}, "review"),
+        ("shared", _ADD_PATH, "credential managers"),
+        ("agent-request", _ADD_PATH, "Only a person"),
+        ("unscoped", _ADD_PATH, "named shared"),
         ("own", {"preset": "openai"}, "only"),
         ("own", {"restrict_to_rules": "false"}, "boolean"),
         ("own", {"restrict_to_rules": True}, "no changes"),
@@ -2169,9 +2328,17 @@ async def test_refused_service_edits_never_ask_or_write(
         tmp_path,
         {"github-acme": {**_GITHUB_ACME, **configured}} if configured is not None else {},
         worker_scope="shared" if case == "shared" else "user_agent",
+        agent_fields={"private": None, "worker_scope": None} if case == "unscoped" else None,
     )
     manager = get_runtime_credentials_manager(context.runtime_paths)
     target = worker_target()
+    if case == "unscoped":
+        tool = _tool(context.runtime_paths, worker_scope=None)
+    if case == "agent-request":
+        [agent_id] = sorted(managed_entity_user_ids("code", context.config, context.runtime_paths))
+        context = replace(context, requester_id=agent_id)
+    if case == "private-auth":
+        _save_mine(manager, "github-acme", {**_GITHUB_ACME, "rules": [*_GITHUB_ACME["rules"], _PRIVATE_AUTH]}, {})
     if case == "disabled":
         _save_mine(manager, "github-acme", {**_GITHUB_ACME, "enabled": False}, {})
         assert "github-acme" not in _statuses(_list(tool, context))
@@ -2214,4 +2381,42 @@ async def test_refused_service_edits_never_ask_or_write(
     assert message in str(result["message"])
     assert "Agent Keys page" in str(result["message"])
     approvals.request_background_approval.assert_not_called()
+    assert "invented-private-template" not in json.dumps(result)
+    assert "ghp_abcdefghijklmnopqrstuvwxyz0123456789" not in json.dumps(result)
     assert load_user_services(manager, target) == before
+
+
+def test_rule_discovery_is_on_demand_and_for_the_current_store_manager(tmp_path: Path) -> None:
+    """A named lookup shows ordered summaries only while the requester can manage that store."""
+    tool, context = _asking(
+        tmp_path,
+        services={},
+        worker_scope="shared",
+        agent_fields={"credential_managers": [_ALICE]},
+    )
+    manager = get_runtime_credentials_manager(context.runtime_paths)
+    target = worker_target(scope="shared")
+    basic = {"host": "api.github.com", "port": 8443, "auth": {"type": "basic", "username": "invented-private-name"}}
+    service = EgressService.model_validate({**_GITHUB_ACME, "rules": [basic, _PRIVATE_AUTH]})
+    save_user_service(manager, target, "github-acme", service, config_services={}, oauth_providers=())
+    save_secret(manager, target, "github-acme", _SECRET)
+    assert "rules" not in _entry(_list(tool, context), "github-acme")
+    assert _list(tool, context, "github-acme") == {
+        "service": "github-acme",
+        "rules": [
+            {"number": 1, "host": "api.github.com", "port": 8443, "path_prefix": "/", "auth_type": "basic"},
+            {
+                "number": 2,
+                "host": "api.github.com",
+                "path_prefix": "/unrelated",
+                "auth_type": "template",
+                "auth_name": "X-Private",
+            },
+        ],
+    }
+    context.config.agents["code"].credential_managers = [_BOB]
+    denied = _list(tool, context, "github-acme")
+    assert denied["status"] == "error"
+    assert "rules" not in denied
+    [agent_id] = sorted(managed_entity_user_ids("code", context.config, context.runtime_paths))
+    assert "rules" not in _list(tool, replace(context, requester_id=agent_id), "github-acme")

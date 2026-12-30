@@ -3177,6 +3177,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.api.egress_broker"
 depends_on = [
+    "mindroom.egress_broker.rule_summaries",
     "mindroom.api.config_lifecycle",
     "mindroom.api.credentials_target",
     "mindroom.api.dashboard_credential_scope",
@@ -3191,6 +3192,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.api.egress_status"
 depends_on = [
+    "mindroom.egress_broker.rule_summaries",
     "mindroom.api.config_lifecycle",
     "mindroom.api.connection_agents",
     "mindroom.api.oauth",
@@ -3647,6 +3649,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.api.egress_credentials"
 depends_on = [
+    "mindroom.egress_broker.rule_summaries",
     "mindroom.api.config_lifecycle",
     "mindroom.api.connection_agents",
     "mindroom.api.connections_api_session",
@@ -11299,6 +11302,21 @@ visibility = [
 ]
 
 [[modules]]
+path = "mindroom.egress_broker.rule_edits"
+depends_on = ["mindroom.config.egress_broker"]
+visibility = ["mindroom.custom_tools.egress_credentials"]
+
+[[modules]]
+path = "mindroom.egress_broker.rule_summaries"
+depends_on = []
+visibility = [
+    "mindroom.api.egress_broker",
+    "mindroom.api.egress_credentials",
+    "mindroom.api.egress_status",
+    "mindroom.custom_tools.egress_credentials",
+]
+
+[[modules]]
 path = "mindroom.egress_broker.rules"
 depends_on = ["mindroom.config.egress_broker", "mindroom.egress_broker.secrets"]
 visibility = ["mindroom.egress_broker", "mindroom.egress_broker.user_services"]
@@ -11416,6 +11434,9 @@ depends_on = []
 [[modules]]
 path = "mindroom.custom_tools.egress_credentials"
 depends_on = [
+    "mindroom.egress_broker.rule_edits",
+    "mindroom.egress_broker.rule_summaries",
+    "mindroom.redaction",
     "mindroom.approval.tool_approval",
     "mindroom.config.egress_broker",
     "mindroom.config.main",
