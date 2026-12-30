@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from .models import ResponseRole
+
 if TYPE_CHECKING:
     from collections.abc import Collection
 
     from .backend import Transaction
-    from .models import ResponseRole
 
 __all__ = ["discharge", "select"]
 
@@ -27,9 +28,9 @@ def select(
                 """
                 UPDATE journal_events SET response_role = ?
                 WHERE principal_id = ? AND event_id = ? AND state = 'pending' AND work_key IS NOT NULL
-                  AND COALESCE(response_role, '') NOT IN ('routed', 'covered', 'discharged')
+                  AND COALESCE(response_role, '') NOT IN (?, ?, ?)
                 """,
-                (role, principal_id, event_id),
+                (role, principal_id, event_id, ResponseRole.ROUTED, ResponseRole.COVERED, ResponseRole.DISCHARGED),
             )
 
 
@@ -45,9 +46,17 @@ def discharge(
             transaction.execute(
                 """
                 UPDATE journal_events
-                SET response_role = CASE WHEN response_role = 'selected_shared' THEN 'covered' ELSE 'discharged' END
+                SET response_role = CASE WHEN response_role = ? THEN ? ELSE ? END
                 WHERE principal_id = ? AND event_id = ? AND state = 'pending' AND work_key IS NOT NULL
-                  AND COALESCE(response_role, '') NOT IN ('covered', 'discharged')
+                  AND COALESCE(response_role, '') NOT IN (?, ?)
                 """,
-                (principal_id, event_id),
+                (
+                    ResponseRole.SELECTED_SHARED,
+                    ResponseRole.COVERED,
+                    ResponseRole.DISCHARGED,
+                    principal_id,
+                    event_id,
+                    ResponseRole.COVERED,
+                    ResponseRole.DISCHARGED,
+                ),
             )

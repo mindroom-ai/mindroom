@@ -24,6 +24,7 @@ from .models import (
     EventKind,
     JournalEvent,
     PendingPage,
+    ResponseRole,
     SemanticConsumer,
 )
 from .schema import SETTLED_STATE
@@ -464,17 +465,27 @@ def has_outstanding_response(
           ON membership.principal_id = source.principal_id AND membership.room_id = source.room_id
           AND membership.departure_fenced = 0 AND membership.membership_epoch = source.membership_epoch
         WHERE source.state = 'pending' AND source.room_id = ? AND source.work_key = ?
-          AND (source.sender = ? OR source.response_role = 'routed')
-          AND source.principal_id IN ({in})
-          AND COALESCE(source.response_role, '') NOT IN ('observer', 'covered', 'discharged')
-          AND (COALESCE(source.response_role, '') <> 'candidate' OR NOT EXISTS (
+          AND (source.sender = ? OR source.response_role = ?)
+          AND COALESCE(source.response_role, '') NOT IN (?, ?, ?)
+          AND (COALESCE(source.response_role, '') <> ? OR NOT EXISTS (
               SELECT 1 FROM journal_events AS receipt
               WHERE receipt.room_id = source.room_id AND receipt.event_id = source.event_id
-                AND receipt.response_role = 'covered'
+                AND receipt.response_role = ?
           ))
+          AND source.principal_id IN ({in})
         LIMIT 1
         """,
-            (room_id, work_key, owner_sender),
+            (
+                room_id,
+                work_key,
+                owner_sender,
+                ResponseRole.ROUTED,
+                ResponseRole.OBSERVER,
+                ResponseRole.COVERED,
+                ResponseRole.DISCHARGED,
+                ResponseRole.CANDIDATE,
+                ResponseRole.COVERED,
+            ),
             principal_ids,
         ),
     )
@@ -495,10 +506,10 @@ def _settle(transaction: Transaction, principal_id: str, event_id: str, *, cover
         """
         UPDATE journal_events
         SET state = ?, source_json = '', semantic_consumer = NULL,
-            response_role = CASE WHEN ? AND response_role = 'selected_shared' THEN 'covered' ELSE response_role END
+            response_role = CASE WHEN ? AND response_role = ? THEN ? ELSE response_role END
         WHERE principal_id = ? AND event_id = ? AND state = 'pending'
         """,
-        (SETTLED_STATE, covers_response, principal_id, event_id),
+        (SETTLED_STATE, covers_response, ResponseRole.SELECTED_SHARED, ResponseRole.COVERED, principal_id, event_id),
     )
     transaction.execute(
         "DELETE FROM interactive_selections WHERE principal_id = ? AND source_event_id = ?",

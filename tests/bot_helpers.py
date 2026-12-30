@@ -89,7 +89,7 @@ async def resolve_response_action_for_test(
     return await policy._resolve_response_action(
         dispatch,
         room,
-        explicit_members=policy._context_team_mentions(
+        explicit_members=policy._explicit_team_mentions(
             dispatch.context,
             dispatch.requester_user_id,
             room_id=room.room_id,

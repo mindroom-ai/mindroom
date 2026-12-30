@@ -723,9 +723,9 @@ async def test_contact_counterparty_cannot_split_a_batch_by_naming_the_owners_pr
     prepared = await bot._turn_dispatcher._prepare_dispatch(turn)
     assert prepared is not None
     policy = bot._turn_policy
-    assert policy._context_team_mentions(prepared.context, CO_OWNER, room_id=room.room_id) is None
+    assert policy._explicit_team_mentions(prepared.context, CO_OWNER, room_id=room.room_id) is None
     # Outside the contact room, the same requester really could ask for both agents.
-    assert (policy._context_team_mentions(prepared.context, CO_OWNER, room_id=OTHER_ROOM) is not None) is (
+    assert (policy._explicit_team_mentions(prepared.context, CO_OWNER, room_id=OTHER_ROOM) is not None) is (
         alias == "hidden"
     )
     plan = await policy.plan_turn(room, prepared, has_active_response_for_target=lambda _: True)

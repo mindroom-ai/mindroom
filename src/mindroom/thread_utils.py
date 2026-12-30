@@ -208,9 +208,11 @@ def command_mention_names(
 def _split_room_mentioned_agents(
     raw_mentioned_agents: Sequence[MatrixID],
     room: nio.MatrixRoom,
+    *,
+    confirmed_only: bool = False,
 ) -> tuple[list[MatrixID], list[MatrixID]]:
-    """Partition mentions in message order, treating unknown membership as joined."""
-    if not raw_mentioned_agents or not room_membership_is_complete(room):
+    """Partition mentions in message order, normally treating unknown membership as joined."""
+    if not raw_mentioned_agents or (not confirmed_only and not room_membership_is_complete(room)):
         return list(raw_mentioned_agents), []
     joined = cached_joined_member_ids(room)
     live: list[MatrixID] = []
@@ -228,8 +230,9 @@ def analyze_message_mentions(
     *,
     room: nio.MatrixRoom,
     trust_skip_mentions: bool = False,
+    confirmed_only: bool = False,
 ) -> RoomMentionAnalysis:
-    """Resolve managed and human room mentions, failing closed on incomplete membership."""
+    """Resolve room mentions, counting only known members when confirming an observed address."""
     raw_content = event_source.get("content", {})
     if trust_skip_mentions and skips_mentions(raw_content):
         return RoomMentionAnalysis.empty()
@@ -237,7 +240,7 @@ def analyze_message_mentions(
     all_mentioned_ids = _extract_mentioned_user_ids(content, config, runtime_paths)
     registry = entity_identity_registry(config, runtime_paths)
     raw = _agents_from_user_ids(all_mentioned_ids, registry)
-    live, unjoined = _split_room_mentioned_agents(raw, room)
+    live, unjoined = _split_room_mentioned_agents(raw, room, confirmed_only=confirmed_only)
     non_agent_mentions = [
         uid
         for uid in all_mentioned_ids
@@ -245,7 +248,10 @@ def analyze_message_mentions(
     ]
     has_non_agent_mentions = persisted_owner_matrix_id(runtime_paths) in all_mentioned_ids or (
         bool(non_agent_mentions)
-        and (not room_membership_is_complete(room) or not cached_joined_member_ids(room).isdisjoint(non_agent_mentions))
+        and (
+            (not confirmed_only and not room_membership_is_complete(room))
+            or not cached_joined_member_ids(room).isdisjoint(non_agent_mentions)
+        )
     )
 
     return RoomMentionAnalysis(live, unjoined, raw, agent_id in raw, has_non_agent_mentions)

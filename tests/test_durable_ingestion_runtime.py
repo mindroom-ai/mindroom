@@ -24,6 +24,7 @@ from mindroom.background_tasks import run_coroutine_until_complete, wait_for_bac
 from mindroom.bot import AgentBot
 from mindroom.bot_room_lifecycle import BotRoomLifecycle
 from mindroom.config.access import ResponderAccessConfig
+from mindroom.config.agent import AgentConfig
 from mindroom.config.matrix import MatrixSyncConfig
 from mindroom.config.personal_rooms import PersonalRoomsConfig
 from mindroom.constants import AUTOMATION_ORIGIN_KEY, ROUTER_AGENT_NAME, SOURCE_KIND_KEY
@@ -58,6 +59,7 @@ from mindroom.startup_errors import PermanentStartupError
 from tests.access_schema_support import refresh_memberships, with_responder_access
 from tests.bot_helpers import _hook_plugin, make_matrix_client_mock
 from tests.durable_sync_helpers import skip_crypto_maintenance
+from tests.identity_helpers import entity_ids
 from tests.journal_helpers import admit_dispatch_event, membership_position
 from tests.matrix_state_helpers import save_matrix_state
 from tests.room_settings_helpers import set_room_model_override
@@ -1753,7 +1755,10 @@ async def test_a_message_from_before_the_join_gets_no_decrypt_notice(
     "case",
     [
         "addressed",
+        "other-agent",
+        "departed-agent",
         "human",
+        "departed-human",
         "silent-addressed",
         "silent-human",
         "media",
@@ -1772,7 +1777,15 @@ async def test_admit_schedule_response_evidence(tmp_path: Path, case: str) -> No
     me, human = bot.matrix_id.full_id, "@human:localhost"
     room = nio.MatrixRoom(ROOM, me)
     room.add_member(me, None, None)
-    room.add_member(human, None, None)
+    if case != "departed-human":
+        room.add_member(human, None, None)
+    target = human if case in {"human", "silent-human", "departed-human"} else me
+    if case in {"other-agent", "departed-agent"}:
+        bot.config.agents["other"] = AgentConfig(display_name="Other", rooms=[ROOM])
+        target = entity_ids(bot.config, bot.runtime_paths)["other"].full_id
+        if case == "other-agent":
+            room.add_member(target, None, None)
+    assert not room.members_synced  # Sliding Sync can omit the mentioned account before the callback refreshes.
     bot.client = make_matrix_client_mock(user_id=me)
     bot.client.rooms[ROOM] = room
     event_type = "m.room.message"
@@ -1782,7 +1795,7 @@ async def test_admit_schedule_response_evidence(tmp_path: Path, case: str) -> No
         "msgtype": "m.text",
         SOURCE_KIND_KEY: SCHEDULED_SOURCE_KIND,
         SCHEDULED_TASK_ID_KEY: work_key,
-        "m.mentions": {"user_ids": [human if case in {"human", "silent-human"} else me]},
+        "m.mentions": {"user_ids": [target]},
     }
     if case == "media":
         content |= {"msgtype": "m.image", "url": "mxc://localhost/example"}
@@ -1832,7 +1845,7 @@ async def test_admit_schedule_response_evidence(tmp_path: Path, case: str) -> No
         work_key="daily" if case in {"nul", "surrogate"} else work_key,
         principal_ids=(principal.principal_id,),
         owner_sender=None if case.startswith("route") else (human if case == "spoofed" else me),
-    ) is (case in {"addressed", "media", "route", "silent-addressed"})
+    ) is (case in {"addressed", "departed-agent", "departed-human", "media", "route", "silent-addressed"})
 
     if case in {"blank", "nul", "surrogate", "oversize"}:
         key = await bot.orchestrator.event_journal_store().backend.read(

@@ -6367,6 +6367,7 @@ async def test_unconsumed_edit_physical_tombstone_settles_checkpoint(
     store = TurnStore(
         TurnStoreDeps(
             turn_records=journal.turn_records("general"),
+            principal_id="general@alice",
             legacy_responses_file=None,
             state_writer=Mock(),
             tool_runtime=Mock(),

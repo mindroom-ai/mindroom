@@ -24,7 +24,7 @@ from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.models import ResponseRole
 from mindroom.event_journal.room_claims import COMMAND_CLAIM_PURPOSE
 from mindroom.managed_room_notice import managed_room_notice, responder_display_names
-from mindroom.matrix.room_membership import cached_joined_member_ids
+from mindroom.matrix.room_membership import cached_joined_member_ids, room_membership_is_complete
 from mindroom.matrix.rooms import is_dm_room
 from mindroom.mid_turn import MidTurnMode
 from mindroom.responder_availability import filter_materializable_responders
@@ -893,7 +893,8 @@ class TurnPolicy:
         requester_id: str,
     ) -> ResponseRole | None:
         """Observe explicit schedule addressing without selecting an owner or limiting future dispatch."""
-        analysis = analyze_message_mentions(
+        analyze_mentions = partial(
+            analyze_message_mentions,
             source,
             self.deps.matrix_id,
             self.deps.runtime.config,
@@ -901,10 +902,15 @@ class TurnPolicy:
             room=room,
             trust_skip_mentions=True,
         )
+        analysis = analyze_mentions()
         direct = analysis.direct_addressing()
         members = self._explicit_team_mentions(analysis, requester_id, room_id=room.room_id)
         if members is None and direct is False:
-            return ResponseRole.OBSERVER
+            # A refresh may drop the only recipient and let this copy answer.
+            confirmed = (
+                room_membership_is_complete(room) or analyze_mentions(confirmed_only=True).direct_addressing() is False
+            )
+            return ResponseRole.OBSERVER if confirmed else None
         if direct:
             if self.deps.agent_name in self.deps.runtime.config.teams:
                 candidates = self._classify_candidates(room, requester_id)
