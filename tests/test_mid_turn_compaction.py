@@ -2399,6 +2399,45 @@ async def test_failed_mid_turn_fold_resumes_from_a_durable_historical_prefix(
 
 
 @pytest.mark.asyncio
+async def test_mid_turn_checkpoint_must_leave_room_for_more_xml_history(
+    chunked_scope: tuple[Config, RuntimePaths, ConversationStore],
+    summary_calls: SummaryCalls,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, paths, storage = chunked_scope
+    # This summary shrinks reply history, but XML escaping makes it too expensive on the summary route.
+    summary_calls.summary = "&" * 400
+
+    def estimate(text: str) -> int:
+        return utf8_byte_bound(text) + 1_200 * text.count("<run ") + 10 * text.count("&amp;")
+
+    install_model_providers(monkeypatch, {"summary": summary_model(token_counter=TokenCounter(estimate=estimate))})
+
+    async def fail_if_a_fallback_can_continue(**kwargs: Any) -> str:  # noqa: ANN401
+        summary_calls.fail = bool(summary_calls.inputs)
+        return await summary_calls(**kwargs)
+
+    monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", fail_if_a_fallback_can_continue)
+    await _run(_scoped_agent(ToolLoopModel(tool_rounds=5), config, paths, storage), "Do the task")
+
+    assert "FIRST-HISTORY" in summary_calls.inputs[0]
+    assert "SECOND-HISTORY" not in summary_calls.inputs[0]
+    reopened = create_session_storage("test_agent", config, paths, execution_identity=None)
+    assert summary_rows_of(reopened, TEST_AGENT_SCOPE.key) == []
+    assert folds_of(reopened, TEST_AGENT_SCOPE.key) == []
+
+    monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", summary_calls)
+    summary_calls.fail = False
+    summary_calls.summary = None
+    summary_calls.inputs.clear()
+    retried = await _run(_scoped_agent(ToolLoopModel(tool_rounds=5), config, paths, reopened), "Retry the task")
+
+    assert "FIRST-HISTORY" in summary_calls.inputs[0]
+    assert "SECOND-HISTORY" in "\n".join(summary_calls.inputs)
+    assert [fold.run_id for fold in folds_of(reopened, TEST_AGENT_SCOPE.key)] == [retried.run_id]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("reload_at", ["before-fold", "xml", "before-hook"])
 async def test_mid_turn_checkpoint_is_not_published_after_reload(
     chunked_scope: tuple[Config, RuntimePaths, ConversationStore],

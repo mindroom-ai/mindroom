@@ -789,7 +789,8 @@ async def test_approval_resume_keeps_saved_checkpoint_beside_newly_capped_histor
     )
     _pad_checkpoint_history(agent)
     newest = _completed_run(
-        "run-3", messages=[Message(role="user", content="q3"), Message(role="assistant", content="a3")]
+        "run-3",
+        messages=[Message(role="user", content="q3"), Message(role="assistant", content="a3")],
     )
     agent.store.save_run(agent.session, newest, record_usage=False)
     _install_checkpoint_summary_model(monkeypatch)
