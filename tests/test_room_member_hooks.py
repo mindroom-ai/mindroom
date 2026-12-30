@@ -21,6 +21,7 @@ from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_ROOM_MEMBER_JOINED, EVENT_ROOM_MEMBER_LEFT
 from mindroom.matrix.personal_rooms import PersonalRoomService
+from mindroom.matrix.state import update_matrix_state
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.orchestration.config_updates import configured_entity_names
 from mindroom.requester_identity import mindroom_user_id
@@ -41,7 +42,10 @@ if TYPE_CHECKING:
     from tests.runtime_fakes import ReadyRuntime
 
 
-def _room(room_id: str = "!lobby:localhost") -> MagicMock:
+_LOBBY_ID = "!lobby:localhost"
+
+
+def _room(room_id: str = _LOBBY_ID) -> MagicMock:
     room = MagicMock()
     room.room_id = room_id
     room.canonical_alias = "#lobby:localhost"
@@ -109,14 +113,16 @@ def _steward_bot(
     *,
     bot_accounts: list[str] | None = None,
     mindroom_user: dict[str, str] | None = None,
-    managed_room: str | None = None,
+    in_lobby: bool = False,
+    personal_rooms: PersonalRoomsConfig | None = None,
 ) -> AgentBot:
     """Build the bot that stewards every room of the running case."""
     runtime_paths = test_runtime_paths(tmp_path)
     config = bind_runtime_paths(
         Config(
-            agents={"helper": AgentConfig(display_name="Helper")},
-            rooms={managed_room: RoomConfig()} if managed_room is not None else {},
+            agents={"helper": AgentConfig(display_name="Helper", rooms=["lobby"] if in_lobby else [])},
+            rooms={"lobby": RoomConfig()} if in_lobby else {},
+            personal_rooms=personal_rooms,
             bot_accounts=bot_accounts or [],
             mindroom_user=mindroom_user,
         ),
@@ -127,7 +133,17 @@ def _steward_bot(
         runtime_paths,
         usernames={ROUTER_AGENT_NAME: "mindroom_router", "helper": "mindroom_helper"},
     )
-    bot = make_test_agent_bot(_user(_STEWARD), config=config, runtime_paths=runtime_paths)
+    if in_lobby:
+        update_matrix_state(
+            runtime_paths,
+            lambda state: state.add_room("lobby", _LOBBY_ID, "#lobby:localhost", "Lobby"),
+        )
+    bot = make_test_agent_bot(
+        _user(_STEWARD),
+        config=config,
+        runtime_paths=runtime_paths,
+        rooms=[_LOBBY_ID] if in_lobby else [],
+    )
     bot.orchestrator.steward = _STEWARD
     return _connect(bot)
 
@@ -143,7 +159,20 @@ def _connect(bot: AgentBot) -> AgentBot:
 def _other_bot(steward: AgentBot) -> AgentBot:
     """Build the case's other entity, which stewards no room, in the steward's runtime."""
     name = "helper" if _STEWARD == ROUTER_AGENT_NAME else ROUTER_AGENT_NAME
-    return _connect(make_test_agent_bot(_user(name), orchestrator=steward.orchestrator))
+    return _connect(make_test_agent_bot(_user(name), rooms=steward.rooms.copy(), orchestrator=steward.orchestrator))
+
+
+def _configured_bystander(steward: AgentBot) -> AgentBot:
+    """Require startup to select both members of the replay pair."""
+    assert configured_entity_names(steward.config) == [ROUTER_AGENT_NAME, "helper"]
+    return _other_bot(steward)
+
+
+def _lobby_pair(tmp_path: Path, *, onboarding: bool = False) -> tuple[AgentBot, AgentBot]:
+    """Build the steward and bystander in one configured lobby."""
+    personal_rooms = PersonalRoomsConfig(agent="helper", onboarding_rooms=["lobby"]) if onboarding else None
+    steward = _steward_bot(tmp_path, in_lobby=True, personal_rooms=personal_rooms)
+    return steward, _configured_bystander(steward)
 
 
 async def _admit_member(bot: AgentBot, room: nio.MatrixRoom, event: nio.RoomMemberEvent) -> None:
@@ -596,13 +625,11 @@ async def test_saved_claim_owner_replays_its_membership_event_after_restart(
     prev_membership: str,
 ) -> None:
     """Bystander-first delivery leaves the hook and unknown-prior onboarding owed to the original principal."""
-    steward = _steward_bot(tmp_path)
-    other = _other_bot(steward)
-    steward.config.personal_rooms = PersonalRoomsConfig(agent="helper", onboarding_rooms=["!lobby:localhost"])
+    steward, other = _lobby_pair(tmp_path, onboarding=True)
     ensure = AsyncMock(return_value=None)
     monkeypatch.setattr(PersonalRoomService, "ensure", ensure)
     seen = _recording(steward, event_name)
-    room = nio.MatrixRoom("!lobby:localhost", steward.matrix_id.full_id)
+    room = nio.MatrixRoom(_LOBBY_ID, steward.matrix_id.full_id)
     event = _room_member_event(membership=membership, prev_membership=None if membership == "join" else prev_membership)
     journal = steward.orchestrator.event_journal_store()
     try:
@@ -618,9 +645,14 @@ async def test_saved_claim_owner_replays_its_membership_event_after_restart(
         await _close_journal(steward)
 
     restarted = _connect(
-        make_test_agent_bot(steward.agent_user, config=steward.config, runtime_paths=steward.runtime_paths),
+        make_test_agent_bot(
+            steward.agent_user,
+            config=steward.config,
+            runtime_paths=steward.runtime_paths,
+            rooms=steward.rooms.copy(),
+        ),
     )
-    replacement_steward = _other_bot(restarted)
+    replacement_steward = _configured_bystander(restarted)
     restarted.orchestrator.steward = replacement_steward.agent_name
     restarted.orchestrator.hook_registry_state.registry = steward.orchestrator.hook_registry
     try:
@@ -649,10 +681,9 @@ async def test_hook_is_lost_when_the_claims_owner_never_receives_the_event(
     prev_membership: str,
 ) -> None:
     """The only admitted copy settles without running the hook or retaining input for a later steward."""
-    steward = _steward_bot(tmp_path)
-    other = _other_bot(steward)
+    steward, other = _lobby_pair(tmp_path)
     seen = _recording(steward, event_name)
-    room = nio.MatrixRoom("!lobby:localhost", other.matrix_id.full_id)
+    room = nio.MatrixRoom(_LOBBY_ID, other.matrix_id.full_id)
     event = _room_member_event(membership=membership, prev_membership=prev_membership)
     journal = steward.orchestrator.event_journal_store()
     try:
@@ -721,11 +752,10 @@ async def test_removing_claim_owner_leaves_only_its_copy_replayable(
             await release.wait()
         seen.append(ctx.agent_name)
 
-    steward = _steward_bot(tmp_path, managed_room="lobby")
-    other = _other_bot(steward)
+    steward, other = _lobby_pair(tmp_path)
     runtime = steward.orchestrator
     runtime.hook_registry_state.registry = HookRegistry.from_plugins([_plugin("onboarding", [changed])])
-    room = nio.MatrixRoom("!lobby:localhost", steward.matrix_id.full_id)
+    room = nio.MatrixRoom(_LOBBY_ID, steward.matrix_id.full_id)
     event = _room_member_event(membership=membership, prev_membership=prev_membership)
     dispatcher = steward._journal_dispatcher
     try:
@@ -742,7 +772,14 @@ async def test_removing_claim_owner_leaves_only_its_copy_replayable(
             await _close_journal(steward)
             config = runtime.config.model_copy(update={"agents": {}})
             assert configured_entity_names(config) == [other.agent_name]
-            other = _connect(make_test_agent_bot(other.agent_user, config=config, runtime_paths=runtime.runtime_paths))
+            other = _connect(
+                make_test_agent_bot(
+                    other.agent_user,
+                    config=config,
+                    runtime_paths=runtime.runtime_paths,
+                    rooms=other.rooms.copy(),
+                ),
+            )
             other.orchestrator.hook_registry_state.registry = runtime.hook_registry
             await other.orchestrator._end_unconfigured_entity_replies(config)
         else:
@@ -797,13 +834,11 @@ async def test_rejoin_with_unknown_prior_membership_does_not_repeat_hook_or_onbo
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A settled first join suppresses a later rejoin with unknown prior membership on the new steward."""
-    steward = _steward_bot(tmp_path)
-    other = _other_bot(steward)
-    steward.config.personal_rooms = PersonalRoomsConfig(agent="helper", onboarding_rooms=["!lobby:localhost"])
+    steward, other = _lobby_pair(tmp_path, onboarding=True)
     ensure = AsyncMock(return_value=None)
     monkeypatch.setattr(PersonalRoomService, "ensure", ensure)
     seen = _recording(steward, EVENT_ROOM_MEMBER_JOINED)
-    room = nio.MatrixRoom("!lobby:localhost", steward.matrix_id.full_id)
+    room = nio.MatrixRoom(_LOBBY_ID, steward.matrix_id.full_id)
     first_join = _room_member_event(event_id="$join1", prev_membership=None)
     leave = _room_member_event(event_id="$leave", membership="leave", prev_membership="join")
     rejoin = _room_member_event(event_id="$join2", prev_membership=None)
