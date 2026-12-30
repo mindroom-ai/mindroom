@@ -1581,7 +1581,7 @@ async def test_only_the_same_login_inherits_an_active_exhaustion_reset(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("later", ["denial", "sibling-denial", "approval", "reconnect"])
+@pytest.mark.parametrize("later", ["denial", "sibling-denial", "sibling-403", "approval", "reconnect"])
 async def test_late_guard_results_do_not_override_newer_priority(
     tmp_path: Path,
     traffic: _Traffic,
@@ -1591,11 +1591,13 @@ async def test_late_guard_results_do_not_override_newer_priority(
     primary = _provider_with_fallbacks(paths)
     traffic.allow_api = True
     newer_denial = later in {"denial", "sibling-denial"}
-    if later == "sibling-denial":
+    last_resort = later in {"sibling-denial", "sibling-403"}
+    earlier_approval = newer_denial or last_resort
+    if last_resort:
         traffic.usage.append(httpx.Response(200, json=_WEEKLY_DENIAL))
         assert (await complete(primary, _REQUEST)).message.meta.fallback_model == "api"
         traffic.replies.append(httpx.Response(429, json={"error": {"code": "insufficient_quota", "message": "quota"}}))
-    started, release = traffic.hold_usage(_PAYLOAD if newer_denial else _WEEKLY_DENIAL)
+    started, release = traffic.hold_usage(_PAYLOAD if earlier_approval else _WEEKLY_DENIAL)
     request = replace(_REQUEST, force_fresh_allowance=True)
     old = asyncio.create_task(complete(primary, request))
     try:
@@ -1606,18 +1608,20 @@ async def test_late_guard_results_do_not_override_newer_priority(
         elif later == "denial":
             traffic.usage.append(httpx.Response(200, json=_WEEKLY_DENIAL))
             assert (await complete(primary, request)).message.meta.fallback_model == "api"
-        elif later == "sibling-denial":
-            traffic.usage.append(httpx.Response(200, json=_WEEKLY_DENIAL))
-            with pytest.raises(CodexIncludedUsageExhausted):
+        elif last_resort:
+            denied = later == "sibling-denial"
+            traffic.usage.append(httpx.Response(200, json=_WEEKLY_DENIAL) if denied else httpx.Response(403))
+            with pytest.raises(ProviderError) as error:
                 await complete(_guarded_provider(paths, id="gpt-6.3-astra"), request)
+            assert error.value.code == (CODEX_INCLUDED_USAGE_EXHAUSTED if denied else CODEX_INCLUDED_USAGE_BLOCKED)
         else:
             traffic.usage.append(httpx.Response(200, json=_SAFE_PAYLOAD))
             await complete(_guarded_provider(paths, id="gpt-6.3-astra"), request)
             await complete(_usage_provider(paths, _EXTRA | {"require_included_usage": False}), _REQUEST)
     finally:
         release.set()
-        assert (await old).message.meta.fallback_model == (None if newer_denial else "api")
-    if later == "sibling-denial":
+        assert (await old).message.meta.fallback_model == (None if earlier_approval else "api")
+    if last_resort:
         # Discard the independent API cooldown before checking the Codex route's priority.
         fallback_stage._COOLDOWN_UNTIL.clear()
     traffic.usage.append(httpx.Response(200, json=_PAYLOAD))

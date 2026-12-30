@@ -10,6 +10,7 @@ from collections import OrderedDict
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from functools import partial
 from itertools import count
 from typing import TYPE_CHECKING, Any, Literal
 from weakref import WeakKeyDictionary, WeakValueDictionary
@@ -122,10 +123,12 @@ class _AllowanceCheck:
     order: _AllowanceOrder
     started: int
 
-    def recover(self) -> None:
+    def publish(self, *, allowed: bool) -> None:
         with _LOCK:
             if not self.order.retired and self.started >= self.order.latest:
-                self.order.latest = self.order.recovered = self.started
+                self.order.latest = self.started
+                if allowed:
+                    self.order.recovered = self.started
 
     def recovered(self) -> bool:
         with _LOCK:
@@ -133,7 +136,7 @@ class _AllowanceCheck:
 
     def verified_recovery(self, payload: object, account_id: str | None) -> Callable[[], None] | None:
         if _included_usage_decision(payload, account_id)[0] == "allowed":
-            return self.recover
+            return partial(self.publish, allowed=True)
         return None
 
 
@@ -145,19 +148,11 @@ _ORDERS: WeakValueDictionary[tuple[str, str | None], _AllowanceOrder] = WeakValu
 _IN_FLIGHT: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[_ProbeKey, _InFlightProbe]] = WeakKeyDictionary()
 
 
-def begin_allowance_check(
-    scope: str,
-    account_id: str | None,
-    *,
-    guarded: bool = False,
-) -> _AllowanceCheck:
-    """Record WHAM start order; only guarded checks and verified recovery can fence earlier approvals."""
+def begin_allowance_check(scope: str, account_id: str | None) -> _AllowanceCheck:
+    """Stamp a WHAM GET without changing the latest verified decision."""
     with _LOCK:
         order = _ORDERS.setdefault((scope, account_id), _AllowanceOrder())
-        started = next(_NEXT_GENERATION)
-        if guarded:
-            order.latest = started
-        return _AllowanceCheck(order, started)
+        return _AllowanceCheck(order, next(_NEXT_GENERATION))
 
 
 def retire_allowance_checks(home: Path, current_owner: str | None) -> None:
@@ -422,11 +417,11 @@ def _publish_probe(payload: _UsageAttempt, key: _ProbeKey, *, allowed: bool) -> 
 
 async def _probe_allowance(token: str, account_id: str | None, key: _ProbeKey | None) -> _ProbeResult:
     headers = _codex_headers(token, account_id)
-    check = begin_allowance_check(key[0], account_id, guarded=True) if key is not None else None
+    check = begin_allowance_check(key[0], account_id) if key is not None else None
     payload = await _read_usage(_CODEX_USAGE_URL, headers, overall_timeout=_USAGE_TIMEOUT_SECONDS)
     if payload == "transient":
         if key is not None:
-            check = begin_allowance_check(key[0], account_id, guarded=True)
+            check = begin_allowance_check(key[0], account_id)
         payload = await _read_usage(_CODEX_USAGE_URL, headers, overall_timeout=_USAGE_TIMEOUT_SECONDS)
     if payload == "unauthorized":
         decision = ("unauthorized", None, None)
@@ -435,10 +430,10 @@ async def _probe_allowance(token: str, account_id: str | None, key: _ProbeKey | 
     else:
         decision = _included_usage_decision(payload, account_id)
     allowed = decision[0] == "allowed"
-    if allowed and check is not None:
-        check.recover()
     if key is not None:
         _publish_probe(payload, key, allowed=allowed)
+    if check is not None and (allowed or decision[0] == "exhausted"):
+        check.publish(allowed=allowed)
     return decision, check
 
 
