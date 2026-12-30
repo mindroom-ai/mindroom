@@ -408,13 +408,18 @@ class ToolJobRuntimeCoordinator:
         return reply is not None and reply.stop_receipt_order != job.reply_stop_order
 
     def _grant(self, job: BackgroundJob) -> JobGrant:
-        """Recheck current delegation, team membership, and requester reply access."""
+        stopped = self._runtime is not None and self._runtime.is_awaiting_continuation(job.job_id)
+        access, joined = self._grants(job, stopped=stopped)
+        return "pending" if joined is None and access == "allowed" else access
+
+    def _grants(self, job: BackgroundJob, *, stopped: bool) -> tuple[JobGrant, bool | None]:
+        """Check access separately from the target membership required by a room-only workflow call."""
         config = self.config_provider()
         owner = job.owner
         if owner.channel != "matrix" or owner.requester_id is None or owner.room_id is None:
-            return "denied"
+            return "denied", False
         if owner.agent_name not in config.agents:
-            return "denied"
+            return "denied", False
         answers_for_caller = job.depth == 0 or is_workflow_node_job(job)
         entities = (
             accessed_entities(config, owner.recipient, owner.agent_name) if answers_for_caller else {owner.agent_name}
@@ -425,18 +430,18 @@ class ToolJobRuntimeCoordinator:
             child = delegation_child(job)
             child_name = child.child_agent_name
             grant = delegation_grant(child)
-            if grant == "workflow":
-                # Only a room-based grant depends on the target's bot, not the job's transport bot.
-                runs = workflow_runs_agent(owner.agent_name, child_name, config, None)
-                if runs is None:
-                    runs = self._target_joined(child_name, owner.room_id)
+            if grant == "workflow" and not workflow_runs_agent(owner.agent_name, child_name, config, False):
+                if stopped and config.matrix_sync.mode == "sliding":
+                    runs = self._target_joined(child_name, owner.room_id, config)
+                else:
+                    runs = bot_in_room(self.bot_provider(child_name), owner.room_id)
             if (
                 not caller_grants_child(owner.agent_name, child_name, config, grant)
                 or child_name not in config.agents
                 or child.storage_bindings != freeze_delegation_storage(config, child.storage_bindings)
                 or runs is False
             ):
-                return "denied"
+                return "denied", False
             if grant != "workflow" or child_name != owner.agent_name:
                 # A run's copy of its own agent keeps the access the requester has to that agent, as its dispatch
                 # said (`authorize_delegation`): possibly only through the team that answers.
@@ -463,9 +468,9 @@ class ToolJobRuntimeCoordinator:
                 ),
             )
         ):
-            return "denied"
+            return "denied", False
         if answers_for_caller and not transport_allows_actor(config, owner.recipient, owner.agent_name):
-            return "denied"
+            return "denied", False
         access = requester_access(
             config,
             owner.requester_id,
@@ -474,7 +479,7 @@ class ToolJobRuntimeCoordinator:
             self.runtime_paths,
             self.agent_reply_memberships,
         )
-        return "pending" if runs is None and access == "allowed" else access
+        return access, runs
 
     def _authorize_execution(
         self,
@@ -738,7 +743,7 @@ class ToolJobRuntimeCoordinator:
         ready = await self._ready_bot(job)
         if ready is None:
             return
-        bot, still_ready = (ready, None) if isinstance(ready, str) else ready
+        bot, still_ready = ready
         if isinstance(bot, str):
             logger.info("Subagent job ends instead of continuing after a restart", job_id=job.job_id, reason=bot)
             await runtime.continue_stopped(job.job_id, None, still_ready=still_ready)
@@ -748,21 +753,11 @@ class ToolJobRuntimeCoordinator:
             return
         # The task starts in this context, so its child runs in its conversation as a reply's job does.
         with tool_runtime_context(context):
-            recovered_join = (
-                partial(self._recovered_target_join, job)
-                if self.config_provider().matrix_sync.mode == "sliding"
-                else None
-            )
             try:
                 spec = await (
                     continued_workflow_job(job)
                     if job.kind == "workflow"
-                    else continued_subagent_job(
-                        job,
-                        runtime,
-                        reconcile_run=reconcile_peer_delivery,
-                        recovered_join=recovered_join,
-                    )
+                    else continued_subagent_job(job, runtime, reconcile_run=reconcile_peer_delivery)
                 )
             except DelegationPendingError:
                 # The bot of a run's agent is still starting: a later pass decides.
@@ -776,9 +771,8 @@ class ToolJobRuntimeCoordinator:
             await runtime.continue_stopped(job.job_id, spec, still_ready=still_ready)
 
     def _room_source(self, name: str) -> _RoomSource | None:
-        bot = self.bot_provider(name)
         if (
-            bot is None
+            (bot := self.bot_provider(name)) is None
             or not bot.running
             or not bot.accepting_work
             or not bot.first_sync_complete
@@ -791,11 +785,11 @@ class ToolJobRuntimeCoordinator:
     async def _ready_bot(  # noqa: C901, PLR0911 - keep transport guards with the decisions they validate.
         self,
         job: BackgroundJob,
-    ) -> tuple[AgentBot | str, _TransportReady] | str | None:
+    ) -> tuple[AgentBot | str, _TransportReady | None] | None:
         """Resolve transport readiness, keeping any room decision guarded until it is acted on."""
         recipient = job.owner.recipient
         if self.entity_unavailable(recipient):
-            return f"the bot of {recipient!r} could not start"
+            return f"the bot of {recipient!r} could not start", None
         config = self.config_provider()
         if (source := self._room_source(recipient)) is None:
             return None
@@ -811,48 +805,45 @@ class ToolJobRuntimeCoordinator:
                 and (room_id is None or client.rooms.get(room_id) is room)
             )
 
+        def joined_here() -> bool | None:
+            if sliding and room_id is not None:
+                return self._sliding_joined(source, room_id)
+            return room_id in client.rooms
+
         async def still_ready() -> bool:
-            return (
-                current()
-                and room_id is not None
-                and room_id in client.rooms
-                and (
-                    not sliding
-                    or (await bot.has_initial_room_state(room_id) and current() and room_id not in client.invited_rooms)
-                )
+            if not current() or room_id is None or room_id not in client.rooms:
+                return False
+            return not sliding or (
+                await bot.has_initial_room_state(room_id) and current() and room_id not in client.invited_rooms
             )
 
-        joined = self._sliding_joined(source, room_id) if sliding else room_id in client.rooms
-        if joined is None:
-            return None
-        if not joined:
+        joined = joined_here()
+        if joined is False:
 
             async def still_departed() -> bool:
-                if not current():
-                    return False
-                if sliding and room_id is not None:
-                    return self._sliding_joined(source, room_id) is False
-                return room_id not in client.rooms
+                return current() and joined_here() is False
 
             return f"the bot of {recipient!r} is no longer in the job's room", still_departed
-        if sliding and not (self._room_retained(source, room_id, config, current) and await still_ready()):
+        if joined is None or (
+            sliding and not (self._room_retained(source, room_id, config, current) and await still_ready())
+        ):
             return None
-        grant = self._grant(job)
+        grant, target_joined = self._grants(job, stopped=True)
+        if target_joined is not True:
+            return None
+
+        async def access_still(expected: JobGrant) -> bool:
+            return await still_ready() and self._grants(job, stopped=True) == (expected, True)
+
         if grant == "allowed":
-            return bot, still_ready
+            return bot, partial(access_still, "allowed")
         now = asyncio.get_running_loop().time()
         if grant == "pending" and now - self._unresolved_since.setdefault(job.job_id, now) >= _ACCESS_WAIT_SECONDS:
-            return "its requester's access stayed unresolved after the bot's first sync", still_ready
+            reason = "its requester's access stayed unresolved after the bot's first sync"
+            return reason, partial(access_still, "pending")
         return None
 
-    def _recovered_target_join(self, job: BackgroundJob) -> bool | None:
-        # Revocation, not a stale decision made while preparing the adapter, owns a proven loss of authorization.
-        return self._target_joined(delegation_child(job).child_agent_name, job.owner.room_id) or None
-
-    def _target_joined(self, name: str, room_id: str | None) -> bool | None:
-        config = self.config_provider()
-        if config.matrix_sync.mode != "sliding" or room_id is None:
-            return bot_in_room(self.bot_provider(name), room_id)
+    def _target_joined(self, name: str, room_id: str, config: Config) -> bool | None:
         if (source := self._room_source(name)) is None:
             return None
         joined = self._sliding_joined(source, room_id)
@@ -880,7 +871,6 @@ class ToolJobRuntimeCoordinator:
         if (probe := self._room_roster_probes.get(source)) is None:
             self._room_roster_probes[source] = asyncio.create_task(
                 self._probe_room_evidence(bot.current_joined_room_ids),
-                name=f"tool-job-roster:{bot.agent_name}",
             )
         elif probe.done() and (joined := probe.result()) is not None:
             return (None if room_id in client.invited_rooms else True) if room_id in joined else False
@@ -900,10 +890,7 @@ class ToolJobRuntimeCoordinator:
 
         key = (source, room_id, id(config))
         if (probe := self._room_retention_probes.get(key)) is None:
-            self._room_retention_probes[key] = asyncio.create_task(
-                self._probe_room_evidence(retained),
-                name=f"tool-job-room-retention:{source[0].agent_name}",
-            )
+            self._room_retention_probes[key] = asyncio.create_task(self._probe_room_evidence(retained))
         return probe is not None and probe.done() and probe.result() is True
 
     @staticmethod

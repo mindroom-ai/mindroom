@@ -1523,27 +1523,23 @@ def _workflow_runs_agent_in_context(
     agent_name: str,
     config: Config,
     context: ToolRuntimeContext | None,
-    recovered_join: Callable[[], bool | None] | None = None,
 ) -> bool | None:
-    """Check the workflow grant using live recovery evidence when supplied, otherwise the turn's bot roster."""
-    if workflow_runs_agent(caller_name, agent_name, config, False):
-        return True
-    if recovered_join is not None:
-        return recovered_join()
-    if context is not None and context.orchestrator is not None:
-        return bot_in_room(context.orchestrator.agent_bots.get(agent_name), context.room_id)
-    return False
+    """Check the workflow grant using the bot's room roster in this context.
+
+    Where no orchestrator holds the bots, nobody can say whether the agent's own bot is in the room, which is no.
+    """
+    orchestrator = context.orchestrator if context is not None else None
+    joined = (
+        bot_in_room(orchestrator.agent_bots.get(agent_name), context.room_id)
+        if context is not None and orchestrator is not None
+        else False
+    )
+    return workflow_runs_agent(caller_name, agent_name, config, joined)
 
 
-def _run_runs_agent(
-    caller_name: str,
-    agent_name: str,
-    config: Config,
-    context: ToolRuntimeContext | None,
-    recovered_join: Callable[[], bool | None] | None,
-) -> bool:
+def _run_runs_agent(caller_name: str, agent_name: str, config: Config, context: ToolRuntimeContext | None) -> bool:
     """At admission, retry while the workflow participant's bot cannot yet say whether it joined."""
-    runs = _workflow_runs_agent_in_context(caller_name, agent_name, config, context, recovered_join)
+    runs = _workflow_runs_agent_in_context(caller_name, agent_name, config, context)
     if runs is None:
         msg = f"The bot of '{agent_name}' is still starting. Try again in a moment."
         raise DelegationPendingError(msg)
@@ -1665,7 +1661,7 @@ def authorize_delegation(  # noqa: PLR0911
     saved_model: str | None = None,
     grant: _DelegationGrant = "delegate",
     purpose: _DelegationPurpose = "admission",
-    recovered_join: Callable[[], bool | None] | None = None,
+    workflow_room_prechecked: bool = False,
 ) -> Config | str:
     """Recheck the caller's current grant and requester authority, returning the live config."""
     if purpose == "admission" and (
@@ -1720,7 +1716,8 @@ def authorize_delegation(  # noqa: PLR0911
         not caller_grants_child(caller_name, agent_name, active_config, grant)
         or (
             grant == "workflow"
-            and not _run_runs_agent(caller_name, agent_name, active_config, runtime_context, recovered_join)
+            and not workflow_room_prechecked
+            and not _run_runs_agent(caller_name, agent_name, active_config, runtime_context)
         )
     ):
         return f"Cannot delegate to '{agent_name}': it is no longer an allowed target."

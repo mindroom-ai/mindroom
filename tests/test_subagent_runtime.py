@@ -68,6 +68,7 @@ from tests.tool_job_helpers import (
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
     from pathlib import Path
 
     from mindroom.delegation.state import DelegationChild
@@ -675,8 +676,8 @@ async def test_a_disabled_instance_leaves_saved_jobs_untouched(tmp_path: Path) -
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("requester", ["member", "stranger"])
-async def test_a_stopped_subagent_job_continues_only_for_a_synced_bot_and_a_proven_requester(
+@pytest.mark.parametrize("requester", ["member", "stranger", "expired", "member-at-expiry"])
+async def test_a_stopped_subagent_job_continues_only_for_a_synced_bot_and_a_proven_requester(  # noqa: PLR0915 - one saved job through recovery.
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     requester: str,
@@ -731,9 +732,34 @@ async def test_a_stopped_subagent_job_continues_only_for_a_synced_bot_and_a_prov
             await coordinator._reconcile()
             assert [waiting.job_id for waiting in runtime.awaiting_continuation()] == [job.job_id]
         assert prepared == []
-        membership.state = requester
+        if requester in {"expired", "member-at-expiry"}:
+            coordinator._unresolved_since[job.job_id] -= 601
+            if requester == "member-at-expiry":
+                settle = runtime.continue_stopped
+
+                async def resolve_before_settling(
+                    job_id: str,
+                    _spec: None,
+                    *,
+                    still_ready: Callable[[], Awaitable[bool]] | None,
+                ) -> None:
+                    membership.state = "member"
+                    await settle(job_id, None, still_ready=still_ready)
+
+                with patch.object(runtime, "continue_stopped", side_effect=resolve_before_settling) as expiry:
+                    await coordinator._reconcile()
+                expiry.assert_awaited_once()
+                assert [waiting.job_id for waiting in runtime.awaiting_continuation()] == [job.job_id]
+                assert prepared == []
+            else:
+                await coordinator._reconcile()
+                assert runtime._entries[job.job_id].job.status == "interrupted"
+                assert prepared == []
+                return
+        else:
+            membership.state = requester
         await coordinator._reconcile()
-        if requester == "member":
+        if membership.state == "member":
             assert prepared == [job.job_id]
             assert runtime._entries[job.job_id].job.status == "interrupted"
         else:

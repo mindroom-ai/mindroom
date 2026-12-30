@@ -25,6 +25,7 @@ from mindroom.delegation.background import delegation_child
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.llm.messages import is_context_gauge_message
 from mindroom.llm.usage import Decoded
+from mindroom.orchestration import tool_job_runtime as job_coordinator_module
 from mindroom.script_runs import manager as manager_module
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.launch_contract import WORKFLOW_INITIAL_CONTINUATION
@@ -149,6 +150,35 @@ async def test_running_agent_is_continued_not_restarted_and_its_node_attaches(st
 
 
 @pytest.mark.asyncio
+async def test_fresh_room_only_workflow_child_can_dispatch_from_cached_join(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fresh dispatch uses the normal room grant, not the stopped job's observation gate."""
+    with workflow_stack(tmp_path, extra_tools=("workflow",), other_agents=("roommate",)) as stack:
+        room_id = stack.context.room_id
+        stack.bot_rooms = {"roommate": (room_id,)}
+        stack._open()
+        stack.context.config.matrix_sync = MatrixSyncConfig(mode="sliding")
+        await _opened(stack, monkeypatch)
+        coordinator = stopped_job_coordinator(stack.jobs, stack.context.config, stack.context.runtime_paths, None)
+        target = coordinator.bot_provider("roommate")
+        assert target is not None
+        assert target.client is not None
+        target.client.rooms = {room_id: nio.MatrixRoom(room_id, "@roommate:test")}
+        target.observed_sliding_join.return_value = False
+        target.current_joined_room_ids = AsyncMock(return_value=None)
+        coordinator.bot_provider = {"roommate": target}.get
+        monkeypatch.setattr(stack.jobs, "_grant", coordinator._grant)
+
+        model = stack.child_script(answer("done"), agent="roommate")
+        assert await stack.result("@0", "agent", _PROMPT | {"agent": "roommate"}) == "done"
+        assert len(model.requests) == 1
+        target.current_joined_room_ids.assert_not_awaited()
+        await stack.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("target_membership", ["joined late", "departed", "cached", "invited"])
 async def test_stopped_room_only_workflow_child_requires_its_targets_membership(  # noqa: PLR0915 - one workflow restart.
     tmp_path: Path,
@@ -213,6 +243,24 @@ async def test_stopped_room_only_workflow_child_requires_its_targets_membership(
             assert not model.requests
 
         if target_membership == "joined late":
+            # Keep the loop's timers real; only the reconciliation clock crosses the requester deadline.
+            clock = SimpleNamespace(now=asyncio.get_running_loop().time())
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    job_coordinator_module,
+                    "asyncio",
+                    SimpleNamespace(
+                        create_task=asyncio.create_task,
+                        timeout=asyncio.timeout,
+                        get_running_loop=lambda: SimpleNamespace(time=lambda: clock.now),
+                    ),
+                )
+                await coordinator._continue_stopped_jobs(stack.jobs)
+                clock.now += 601
+                await asyncio.gather(*coordinator._room_retention_probes.values())
+                await coordinator._continue_stopped_jobs(stack.jobs)
+                assert [job.job_id for job in stack.jobs.awaiting_continuation()] == [before.job_id]
+                assert not model.requests
             target_roster.return_value = frozenset({room_id})
             await stack.jobs.cancel_revoked()
             await asyncio.gather(*coordinator._room_roster_probes.values())

@@ -64,11 +64,11 @@ What the feature does and how to configure it is on [Agent Orchestration](../too
   The pass waits for the job's bot to complete its first sync and for the room to be ready on that bot's current Matrix session.
   Classic sync supplies joined rooms on the first sync; Sliding Sync may omit them, so the first sync or a cached room alone does not make the job ready.
   The worker checks Sliding Sync membership and retention in the background so slow Matrix reads do not delay unrelated work.
-  A room-only workflow target must independently observe its own join, but its bot need not be ready to deliver the job's reply.
+  To continue a stopped room-only workflow child, the target's bot must independently observe its own join, but need not be ready to deliver the job's reply.
   It requests observation of a retained joined room before continuing the job.
   A confirmed departure or a bot that failed to start for good ends the job interrupted; an unresolved room or a late bot keeps it waiting.
   The runtime rechecks the bot, room, and requester's access before launching the saved continuation.
-  Once the bot and room are ready, unresolved access, as when the control client has left a grant room, ends the job interrupted after 10 minutes in that process; confirmed revocation cancels it.
+  Once room readiness and any required target join are established, unresolved requester access ends the job interrupted after 10 minutes in that process; confirmed revocation cancels it.
   The child is sent `SUBAGENT_RESTART_CONTINUATION_PROMPT` with tool guidance, what the cut-short turn was sent, and an account of its cut-short run's calls, the one a replayed reply's prompt gets of its stopped attempt, after its history; what the turn was sent and the account are each bounded.
   Both are in the prompt because the child's history limits apply to a recovered run as to any turn and may leave the task and the calls out; the stored history is unchanged and the prompt adds one user message, so a provider's prompt cache still matches whatever history the request replays.
   A turn that called no tool left nothing in history to continue from, so it is sent again what it was sent: a subagent's turn its task, and a continuation its prompt, so a second restart before the continuation's first call loses none of the account.

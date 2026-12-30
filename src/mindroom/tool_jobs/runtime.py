@@ -1503,6 +1503,10 @@ class ToolJobRuntime:
     def _awaits_continuation(entry: _Entry) -> bool:
         return entry.interruption is not None and entry.task is None and _stopped_while_working(entry.job)
 
+    def is_awaiting_continuation(self, job_id: str) -> bool:
+        """Distinguish a retained interruption from a fresh or already continued job."""
+        return (entry := self._live.get(job_id)) is not None and self._awaits_continuation(entry)
+
     def awaiting_continuation(self) -> tuple[BackgroundJob, ...]:
         """Return the jobs a restart stopped that wait for `continue_stopped`, which continues or settles each."""
         return tuple(entry.job for entry in self._live.values() if self._awaits_continuation(entry))
@@ -1571,13 +1575,13 @@ class ToolJobRuntime:
             job if waited_for_approval(job) else replace(job, status="running"),
             adapter=_canonical_job_adapter(job, source, job_turn_restrictions(entry.job)),
         )
-        ready = still_ready is None or await still_ready()
+        ready = (still_ready is None or await still_ready()) and self._grant(entry.job) == "allowed"
         if not ready:
-            # A replacement must prepare its own continuation, without spending a restart attempt on this one.
+            # A later pass must prepare its own continuation, without spending a restart attempt on this one.
             await self._publish(entry, _updated(previous))
         if self._shutting_down:
             entry.control.cancel(shutdown=True)
-        elif ready and self._grant(entry.job) == "allowed":
+        elif ready:
             entry.cancel = spec.cancel
             entry.task_cancelled = False
             entry.task = asyncio.create_task(self._run(entry, spec.operation), name=f"tool-job:{entry.job.job_id}")
