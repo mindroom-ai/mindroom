@@ -48,7 +48,8 @@ class ThreadModelTools(Toolkit):
     offer_background_after = False
     offer_output_path = False
 
-    def __init__(self) -> None:
+    def __init__(self, *, runtime_config: Config | None = None) -> None:
+        self._runtime_config = runtime_config
         super().__init__(
             name="thread_model",
             tools=[self.thread_model],
@@ -257,7 +258,7 @@ class ThreadModelTools(Toolkit):
             return self._payload("error", action="switch", message="This thread is unavailable for model selection.")
         child = self._child_allowed_models(context, immediate=immediate)
         switchable = self._available_models(context, current, entities, child)
-        config = context.config if immediate else current
+        config = (self._runtime_config or context.config) if immediate else current
         entity = context.recipient if child_run is None else context.agent_name
         if immediate:
             switchable = immediate_switch_models(config, current, entity, switchable)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from mindroom.tool_system.declarations import SetupType, ToolCategory, ToolFileAccess, ToolStatus
+from mindroom.tool_system.declarations import SetupType, ToolCategory, ToolFileAccess, ToolManagedInitArg, ToolStatus
 from mindroom.tool_system.registration import register_tool_with_metadata
 
 if TYPE_CHECKING:
@@ -25,6 +25,7 @@ __all__ = ["thread_model_tools"]
     icon="Cpu",
     icon_color="text-purple-500",
     docs_url="https://docs.mindroom.chat/configuration/models/#thread_model",
+    managed_init_args=(ToolManagedInitArg.RUNTIME_CONFIG,),
     function_names=("thread_model",),
     action_scoped_grants=("thread_model",),
 )
