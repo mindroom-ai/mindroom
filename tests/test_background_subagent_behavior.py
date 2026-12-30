@@ -2255,17 +2255,17 @@ async def test_one_stopped_job_that_fails_does_not_hold_up_the_pass(
         await conversation.runtime.recover()
         context = _delegate_runtime_context(conversation.config, conversation.paths, execution_identity=_IDENTITY)
         coordinator = stopped_job_coordinator(conversation.runtime, conversation.config, conversation.paths, context)
-        grants = coordinator._grants
+        grant = coordinator._grant
         failing, other = (job.job_id for job in conversation.runtime.awaiting_continuation())
         assert {failing, other} == {first, second}
 
-        def failing_grant(job: BackgroundJob, *, stopped: bool) -> tuple[JobGrant, bool | None]:
+        def failing_grant(job: BackgroundJob) -> str:
             if job.job_id == failing:
                 msg = "membership store is down"
                 raise RuntimeError(msg)
-            return grants(job, stopped=stopped)
+            return grant(job)
 
-        monkeypatch.setattr(coordinator, "_grants", failing_grant)
+        monkeypatch.setattr(coordinator, "_grant", failing_grant)
         await coordinator._continue_stopped_jobs(conversation.runtime)
         await wait_for_status(conversation.runtime, other, "completed")
         assert [job.job_id for job in conversation.runtime.awaiting_continuation()] == [failing]

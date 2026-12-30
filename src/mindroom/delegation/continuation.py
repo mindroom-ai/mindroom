@@ -265,8 +265,6 @@ def _authorize_continuation(
         depth=depth,
         saved_model=child.requested_model_name,
         grant=delegation_grant(child),
-        # Recovery rechecks the target's room grant under the job lock, rather than using this context's cache.
-        workflow_room_prechecked=True,
     )
     if isinstance(authorized, str):
         return authorized

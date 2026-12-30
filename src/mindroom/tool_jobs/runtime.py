@@ -1503,10 +1503,6 @@ class ToolJobRuntime:
     def _awaits_continuation(entry: _Entry) -> bool:
         return entry.interruption is not None and entry.task is None and _stopped_while_working(entry.job)
 
-    def is_awaiting_continuation(self, job_id: str) -> bool:
-        """Distinguish a retained interruption from a fresh or already continued job."""
-        return (entry := self._live.get(job_id)) is not None and self._awaits_continuation(entry)
-
     def awaiting_continuation(self) -> tuple[BackgroundJob, ...]:
         """Return the jobs a restart stopped that wait for `continue_stopped`, which continues or settles each."""
         return tuple(entry.job for entry in self._live.values() if self._awaits_continuation(entry))
@@ -2540,8 +2536,6 @@ class ToolJobRuntime:
             for entry in revoked:
                 # One failed job must not block the rest; it retries on the next pass.
                 try:
-                    if not cache_allowed(entry.job) and self._grant(entry.job) != "denied":
-                        continue  # An earlier cancellation may have yielded across a bot change.
                     await self._request_cancel(entry)
                 except Exception:
                     logger.exception("Tool job revocation failed", job_id=entry.job.job_id)

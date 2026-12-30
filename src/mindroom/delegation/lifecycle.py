@@ -1661,7 +1661,6 @@ def authorize_delegation(  # noqa: PLR0911
     saved_model: str | None = None,
     grant: _DelegationGrant = "delegate",
     purpose: _DelegationPurpose = "admission",
-    workflow_room_prechecked: bool = False,
 ) -> Config | str:
     """Recheck the caller's current grant and requester authority, returning the live config."""
     if purpose == "admission" and (
@@ -1714,11 +1713,7 @@ def authorize_delegation(  # noqa: PLR0911
         return "Cannot authorize a live shell: its local directory delegation is not running or no longer allowed."
     if purpose == "admission" and (
         not caller_grants_child(caller_name, agent_name, active_config, grant)
-        or (
-            grant == "workflow"
-            and not workflow_room_prechecked
-            and not _run_runs_agent(caller_name, agent_name, active_config, runtime_context)
-        )
+        or (grant == "workflow" and not _run_runs_agent(caller_name, agent_name, active_config, runtime_context))
     ):
         return f"Cannot delegate to '{agent_name}': it is no longer an allowed target."
     # A workflow participant is the caller's own copy inside the caller's tool call, so the requester

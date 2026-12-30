@@ -61,15 +61,14 @@ What the feature does and how to configure it is on [Agent Orchestration](../too
   Jobs a subagent starts never outlive its turn and do not restart on their own.
   The worker's pass launches the continuation, not recovery, which runs before the first sync; the launch is the one `continue_subagent` uses, so the caller's delegation and the requester's access are checked again.
   A stopped job has no task for a while, so every fact that decides whether it goes on is read from a durable record by the start that would continue it, not kept beside the job.
-  The pass waits for the job's bot to complete its first sync and for the room to be ready on that bot's current Matrix session.
+  The pass waits for the job's recipient bot to complete its first sync and for the room to be ready on that bot's current Matrix session.
   Classic sync supplies joined rooms on the first sync; Sliding Sync may omit them, so the first sync or a cached room alone does not make the job ready.
   The worker checks Sliding Sync membership and retention in the background so slow Matrix reads do not delay unrelated work.
-  To continue a stopped room-only workflow child, the target's bot must independently observe its own join, but need not be ready to deliver the job's reply.
-  It requests observation of a retained joined room before continuing the job.
+  The worker requests room state when the recipient is joined and the room is retained but has not supplied its initial state.
   A confirmed departure cancels a workflow job so maintenance stops the run; other jobs end interrupted.
   A bot that failed to start for good ends the job interrupted; an unresolved room or a late bot keeps it waiting.
   The runtime rechecks the bot, room, and requester's access before launching the saved continuation.
-  Once room readiness and any required target join are established, unresolved requester access ends the job interrupted after 10 minutes in that process; confirmed revocation cancels it.
+  Once the recipient's room is ready, unresolved access ends the job interrupted after 10 minutes in that process; confirmed revocation cancels it.
   The child is sent `SUBAGENT_RESTART_CONTINUATION_PROMPT` with tool guidance, what the cut-short turn was sent, and an account of its cut-short run's calls, the one a replayed reply's prompt gets of its stopped attempt, after its history; what the turn was sent and the account are each bounded.
   Both are in the prompt because the child's history limits apply to a recovered run as to any turn and may leave the task and the calls out; the stored history is unchanged and the prompt adds one user message, so a provider's prompt cache still matches whatever history the request replays.
   A turn that called no tool left nothing in history to continue from, so it is sent again what it was sent: a subagent's turn its task, and a continuation its prompt, so a second restart before the continuation's first call loses none of the account.
