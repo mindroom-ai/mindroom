@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Literal
 from mindroom.ai_policy import immediate_switch_models, selectable_models
 from mindroom.authorization import addressable_responder_names
 from mindroom.budgets.monitor import resolve_budget_fallback
+from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contract introspection
 from mindroom.config.models import split_model_reference, unsupported_level_message
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
 from mindroom.delegation.lifecycle import running_child_run
@@ -26,7 +27,6 @@ from mindroom.tools.native_helpers import validate_action_params
 if TYPE_CHECKING:
     import nio
 
-    from mindroom.config.main import Config
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolFunction
 

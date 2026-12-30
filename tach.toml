@@ -5754,6 +5754,7 @@ depends_on = [
     "mindroom.ai_policy",
     "mindroom.budgets.monitor",
     "mindroom.model_selection_scope",
+    "mindroom.config.main",
     "mindroom.config.models",
     "mindroom.custom_tools.tool_payloads",
     "mindroom.delegation.lifecycle",
