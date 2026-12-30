@@ -575,7 +575,8 @@ async def test_proxy_refusal_logs_the_connect_requirement(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A Squid-style refusal of CONNECT to port 80 fails the connection and names what the proxy must allow."""
-    _resolve_as(monkeypatch, {"public.example": "8.8.8.8"})
+    host, address = "synthetic-navigation.example", "8.8.8.8"
+    _resolve_as(monkeypatch, {host: address})
     squid = SquidLikeUpstream(connect_ports=SQUID_DEFAULT_CONNECT_PORTS)
     url = urlsplit(await squid.start())
     upstream = _UpstreamProxy(host=url.hostname, port=url.port, tls=False)
@@ -583,15 +584,17 @@ async def test_proxy_refusal_logs_the_connect_requirement(
     await proxy.start()
     try:
         with capture_logs() as logs:
-            assert await _relay_reply(proxy, "public.example", 80) != 0
+            assert await _relay_reply(proxy, host, 80) != 0
     finally:
         await proxy.close()
         await squid.close()
-    target = b"public.example" if by_hostname else b"8.8.8.8"
-    assert squid.requests == [b"CONNECT " + target + b":80 HTTP/1.1"]
+    target = host if by_hostname else address
+    assert squid.requests == [f"CONNECT {target}:80 HTTP/1.1".encode()]
     [refusal] = [entry for entry in logs if entry["event"] == "browser_egress_proxy_refused_tunnel"]
     assert refusal["status"] == "403"
     assert requirement in refusal["requirement"]
+    assert target not in repr(refusal)
+    assert "destination" not in refusal
 
 
 @pytest.mark.asyncio

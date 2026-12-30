@@ -2781,7 +2781,7 @@ async def test_guard_keeps_channels_and_parallel_calls_separate_and_resets_compl
     inner = _ScriptedProvider([[*safe, indexed]])
     seen: list[StreamEvent] = []
 
-    with pytest.raises(ProviderUnavailable, match=r"\('tool_args', 0\): period 1") as raised:
+    with pytest.raises(ProviderUnavailable, match="tool_args: period 1") as raised:
         await drain_into(seen, WrappedProvider(inner, stream_guard_stream), _request())
 
     assert raised.value.code == STREAM_DEGENERATE
@@ -2794,7 +2794,8 @@ _REPEATING_ARGS = StreamProgress(produced_work=True, tool_args="x" * (2 * _GUARD
 @pytest.mark.asyncio
 @pytest.mark.parametrize("first_code", [STREAM_DEGENERATE, STREAM_STALLED])
 async def test_uncommitted_argument_loop_shares_the_one_immediate_stall_retry(first_code: str) -> None:
-    repeating: list[_Step] = [_REPEATING_ARGS, _turn()]
+    key = "synthetic-provider-item-id"
+    repeating: list[_Step] = [replace(_REPEATING_ARGS, tool_call_key=key), _turn()]
     stalled: list[_Step] = [
         ProviderUnavailable("Model stream stalled", provider=_IDENTITY.provider, code=STREAM_STALLED),
     ]
@@ -2804,6 +2805,11 @@ async def test_uncommitted_argument_loop_shares_the_one_immediate_stall_retry(fi
         await drain(pipeline_provider(inner), _request())
 
     assert (raised.value.code, len(inner.requests), inner.closed) == (STREAM_DEGENERATE, 2, 2)
+    assert key not in repr((str(raised.value), logs))
+    assert "tool_args: period 1" in str(raised.value)
+    assert [entry["channel"] for entry in logs if entry["event"] == "stream_repetition_detected"] == ["tool_args"] * (
+        2 if first_code == STREAM_DEGENERATE else 1
+    )
     [retry] = [entry for entry in logs if entry["event"] == "provider_request_retried"]
     assert (retry["reason"], retry["delay_seconds"]) == (first_code, 0.0)
 

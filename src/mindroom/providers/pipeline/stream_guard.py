@@ -135,15 +135,16 @@ async def stream_guard_stream(
                 if (tail := tails.get(channel)) is None:
                     tails[channel] = tail = _Tail()
                 if (period := tail.add(chunk)) is not None:
+                    channel_name = channel[0] if isinstance(channel, tuple) else channel
                     logger.warning(
                         "stream_repetition_detected",
                         provider=inner.identity.provider,
                         model_id=inner.identity.id,
-                        channel=channel,
+                        channel=channel_name,
                         period=period,
                         chars_streamed=tail.chars_streamed,
                         window_chars=_WINDOW_CHARS,
                     )
-                    msg = f"Model stream repeated in {channel}: period {period}, {tail.chars_streamed} chars streamed"
+                    msg = f"Model stream repeated in {channel_name}: period {period}, {tail.chars_streamed} chars streamed"
                     raise ProviderUnavailable(msg, provider=inner.identity.provider, code=STREAM_DEGENERATE)
             yield event
