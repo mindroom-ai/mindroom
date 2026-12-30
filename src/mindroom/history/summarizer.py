@@ -84,6 +84,14 @@ _FORK_FALLBACK_REASONS: tuple[tuple[type[Exception], str], ...] = (
     (ProviderError, "provider_error"),
 )
 _FOCUS_BUDGET_ERROR = "Not enough summary input budget; shorten focus and try again."
+_SUMMARY_STRUCTURE_CORRECTION = (
+    "\n\nThe previous response missed the requested format. Return only the summary, "
+    "with text under each Markdown heading."
+)
+
+
+class _CompactionSummaryStructureError(CompactionSummaryIncompleteError):
+    """The completed summary did not meet the built-in format requirement."""
 
 
 @dataclass(frozen=True)
@@ -379,7 +387,7 @@ async def _validate_summary(
 ) -> None:
     if prompt == COMPACTION_SUMMARY_PROMPT and not await asyncio.to_thread(_has_populated_sections, summary):
         msg = "The compaction response must contain at least two populated Markdown sections."
-        raise CompactionSummaryIncompleteError(msg)
+        raise _CompactionSummaryStructureError(msg)
     await _check_summary_budget(summary, max_summary_tokens, model)
     if validate_final_summary is not None:
         await asyncio.to_thread(validate_final_summary, summary)
@@ -610,6 +618,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
     last_error: Exception | None = (
         st.warm_failure if isinstance(st.warm_failure, _FORK_ALTERNATE_ROUTE_ERRORS) else None
     )
+    correct_structure = isinstance(st.warm_failure, _CompactionSummaryStructureError)
     for route in st._xml_models():
         if route is first and isinstance(st.warm_failure, ModelSafeguardRefusal) and last_error is not None:
             # A distinct route was actually tried; don't send the history back to the refusing route.
@@ -672,7 +681,10 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
             final_chunk = folded_count == len(runs)
             ceiling = carry_target if not final_chunk or smaller_route else None
             body_tokens = replay_body_tokens(ceiling=ceiling) if xml_budget != "none" else None
-            directive = tighter_guidance or _fitting_summary_guidance(body_tokens, budget - input_est)
+            headroom = budget - input_est
+            directive = tighter_guidance or _fitting_summary_guidance(body_tokens, headroom)
+            if correct_structure and utf8_byte_bound(directive + _SUMMARY_STRUCTURE_CORRECTION) <= headroom:
+                directive += _SUMMARY_STRUCTURE_CORRECTION
             check_replay_fit = xml_budget == "each_chunk" or (xml_budget == "last_chunk" and final_chunk)
             fields = {
                 "session_id": summarizer.session_id,
@@ -715,11 +727,12 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                     raise
                 fields["duration_ms"] = _elapsed_ms(started)
                 logger.warning("Compaction summary chunk failed", **fields, error=failure_text(exc))
+                correct_structure = isinstance(exc, _CompactionSummaryStructureError)
                 if isinstance(exc, AIPolicyError) and candidate.eligible is not None:
                     break
                 if _terminal_summary_error(exc):
                     raise
-                # A failed correction leaves the replay rejection as this route's error.
+                # A failed tighter retry leaves the replay rejection as this route's error.
                 if not tighter_guidance:
                     last_error = exc
                 if (
@@ -740,7 +753,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                 )
                 if decision is not None:
                     if decision.kind == "tighter-guidance":
-                        tighter_guidance = _fitting_summary_guidance(decision.body_tokens, budget - input_est)
+                        tighter_guidance = _fitting_summary_guidance(decision.body_tokens, headroom)
                         if not tighter_guidance:
                             break
                         continue

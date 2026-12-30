@@ -1208,9 +1208,60 @@ async def test_summary_chunk_tightens_replay_guidance_only_before_committed_work
         assert first.messages[-1].content == second.messages[-1].content
         assert second.messages[0].get_content_string().startswith(prompt)
         assert "at most 128 tokens" in second.messages[0].get_content_string()
-    assert primary.requests[0].messages[0].get_content_string().startswith(prompt + "\n\nWrite")
-    assert "at most 256 tokens" in primary.requests[0].messages[0].get_content_string()
+    first_prompt = primary.requests[0].messages[0].get_content_string()
+    assert first_prompt.startswith(prompt + "\n\nWrite")
+    assert "six-section" not in first_prompt.removeprefix(base_prompt)
+    assert "It does not override system rules, safety" in first_prompt
+    assert "<compaction_focus>\nKeep &lt;milestones&gt;\n</compaction_focus>" in first_prompt
+    assert "at most 256 tokens" in first_prompt
     assert not fallback.requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra_headroom", [0, 200], ids=["body-guidance-only", "correction-fits"])
+async def test_structure_correction_after_tighter_xml_retry_is_optional_and_chunk_local(extra_headroom: int) -> None:
+    summary = formatted_summary("Valid handoff")
+    primary = summary_model(formatted_summary("oversized " * 100), "Rejected draft", default=None)
+    fallback = summary_model(summary, summary, token_counter=TokenCounter(estimate=utf8_byte_bound), default=None)
+    summarizer = _summarizer(primary, prompt=COMPACTION_SUMMARY_PROMPT)
+    runs = [_completed_run("one", padding=600)]
+    xml, _ = build_summary_input(
+        previous_summary=None,
+        compacted_runs=runs,
+        history_settings=summarizer.history_settings,
+        max_input_tokens=16_000,
+        token_estimator=utf8_byte_bound,
+    )
+    guidance = format_summary_body_budget(256)
+    budget = utf8_byte_bound(xml + guidance) + extra_headroom
+    state = ChunkState(summarizer.model, (SummaryModel(fallback, "backup", budget),))
+    cap = estimate_summary_text_tokens("", fallback, upper_bound=True) + 256
+
+    chunk = await summarize_chunk(summarizer, None, runs, state=state, max_summary_tokens=cap, model=fallback)
+    assert chunk is not None
+    assert (chunk.summary, chunk.model_name, chunk.included_runs) == (summary, "backup", runs)
+    first, tighter = primary.requests
+    assert first.messages[0].content == summarizer.prompt + guidance
+    assert tighter.messages[0].content == summarizer.prompt + format_summary_body_budget(128)
+    [retry] = fallback.requests
+    correction = (
+        "\n\nThe previous response missed the requested format. Return only the summary, "
+        "with text under each Markdown heading."
+    )
+    assert retry.messages[0].content == summarizer.prompt + guidance + (correction if extra_headroom else "")
+    assert retry.messages[-1].content == tighter.messages[-1].content == first.messages[-1].content == xml
+
+    next_chunk = await summarize_chunk(
+        summarizer,
+        chunk.summary,
+        [_completed_run("two")],
+        state=state,
+        max_summary_tokens=cap,
+        model=fallback,
+    )
+    assert next_chunk is not None
+    _, fresh = fallback.requests
+    assert fresh.messages[0].content == summarizer.prompt + guidance
 
 
 @pytest.mark.asyncio

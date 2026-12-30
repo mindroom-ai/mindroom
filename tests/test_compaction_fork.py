@@ -1738,6 +1738,10 @@ async def test_mid_turn_fork_refusal_is_not_stored(
 
     _, fork, xml, resumed = model.requests
     assert "CONTEXT COMPACTION" in fork.messages[-1].get_content_string()
+    correction = "The previous response missed the requested format."
+    assert correction not in fork.messages[-1].get_content_string()
+    assert correction in xml.messages[0].get_content_string()
+    assert all(refusal not in message.get_content_string() for message in xml.messages)
     assert "<new_conversation>" in xml.messages[-1].get_content_string()
     assert not xml.tools
     assert record.content == "All finished"
@@ -1990,6 +1994,7 @@ async def test_fork_fallback_to_primary_xml() -> None:
     cases: list[tuple[list[Any], str, str, int | None, Any]] = [
         ([UsageReported(billed), ToolCallReady(tc), tc_turn], "xml-tool", "tool_call", None, capture_usage),
         (summary_steps(summary_turn("truncated", stop_reason="output_limit")), "xml-out", "output_limit", None, None),
+        (summary_steps(summary_turn("partial", stop_reason="incomplete")), "xml-partial", "incomplete", None, None),
         (
             [_raise_step(ContextWindowExceeded("too long", provider="openai"))],
             "xml-ctx",
@@ -1997,11 +2002,12 @@ async def test_fork_fallback_to_primary_xml() -> None:
             None,
             None,
         ),
-        (summary_steps("word " * 500), "concise", "exceeds_max_summary_tokens", 80, None),
+        (summary_steps(formatted_summary("word " * 500)), "concise", "exceeds_max_summary_tokens", 80, None),
     ]
     for steps, expected_xml, expected_reason, max_tokens, on_usage in cases:
-        xml_primary = summary_model(expected_xml, model_id=_ID.id, provider=_ID.provider)
+        xml_primary = summary_model(formatted_summary(expected_xml), model_id=_ID.id, provider=_ID.provider)
         fork_model, summarizer, fork, runs = _fork_case(steps, xml_primary, on_usage=on_usage)
+        summarizer = replace(summarizer, prompt=COMPACTION_SUMMARY_PROMPT)
         with capture_logs() as logs:
             summary, _ = await summarize_runs(
                 summarizer,
@@ -2011,7 +2017,8 @@ async def test_fork_fallback_to_primary_xml() -> None:
                 max_summary_tokens=max_tokens,
                 model=fork_model,
             )
-        assert (summary, len(xml_primary.requests)) == (expected_xml, 1)
+        assert (summary, len(xml_primary.requests)) == (formatted_summary(expected_xml), 1)
+        assert xml_primary.requests[0].messages[0].content == summarizer.prompt
         assert any(entry.get("fork_fallback_reason") == expected_reason for entry in logs)
 
     assert (len(recorded), recorded[0][1].tokens.cache_read_tokens) == (1, 900)

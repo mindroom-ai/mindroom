@@ -79,6 +79,7 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
   Idle compaction never falls back, because it exists to use the cache while it is warm.
 - With the built-in prompt, both the fork and the XML request require at least two Markdown headings with nonblank bodies before the summary can replace any replayed history.
   This catches unstructured or single-section refusals without judging what a summary says.
+  After a format rejection, an already-permitted fallback can get a fixed reminder if it fits, without carrying the rejected draft forward.
   An authored prompt can use a different format.
 - The destination history budget guides the generated summary body after reserving space for the replay wrapper.
   This is prompt guidance, not a wire output limit: lowering `max_tokens` can truncate the handoff or leave no room for reasoning.
