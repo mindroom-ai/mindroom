@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 
 from mindroom import turn_store
-from mindroom.event_journal import journal, turn_rows
+from mindroom.event_journal import journal_rows, turn_rows
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.legacy_ledger import legacy_summary_sources
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
@@ -372,7 +372,7 @@ class TurnStateAdapter:
         """Settle a reply's sources and complete their turn in one transaction, as a reply's ``SettleSources`` does."""
 
         def settle(transaction: Transaction) -> bool:
-            journal.settle_many(transaction, PRINCIPAL, tuple(sources))
+            journal_rows.settle_many(transaction, PRINCIPAL, tuple(sources))
             return turn_rows.complete_turn_of(transaction, AGENT, tuple(sources))
 
         return "completed" if await self.journal.backend.write(settle) else "unchanged"
