@@ -346,26 +346,28 @@ class _BrightDataTools(Toolkit):
     def _poll_snapshot(self, snapshot_id: str, source_type: str) -> str:
         import requests
 
-        attempts = 0
-        max_attempts = self.timeout
-        while attempts < max_attempts:
+        deadline = time.monotonic() + self.timeout
+        while (remaining := deadline - time.monotonic()) > 0:
             try:
                 snapshot_response = requests.get(
                     f"https://api.brightdata.com/datasets/v3/snapshot/{snapshot_id}",
                     params={"format": "json"},
                     headers=self.headers,
-                    timeout=30,
+                    timeout=min(30, remaining),
                 )
                 snapshot_data = snapshot_response.json()
-                if isinstance(snapshot_data, dict) and snapshot_data.get("status") == "running":
-                    attempts += 1
-                    time.sleep(1)
-                    continue
-                return json.dumps(snapshot_data)
+                running = isinstance(snapshot_data, dict) and snapshot_data.get("status") == "running"
+                result = None if running else json.dumps(snapshot_data)
             except Exception:
-                attempts += 1
-                time.sleep(1)
-        return f"Timeout after {max_attempts} seconds waiting for {source_type} data"
+                result = None
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if result is not None:
+                return result
+            time.sleep(min(1, remaining))
+        return f"Timeout after {self.timeout} seconds waiting for {source_type} data"
 
 
 @register_tool_with_metadata(
