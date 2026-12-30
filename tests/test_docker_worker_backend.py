@@ -70,9 +70,11 @@ from mindroom.tool_system.worker_routing import (
 )
 from mindroom.workers import progress as progress_module
 from mindroom.workers import runtime as workers_runtime_module
+from mindroom.workers import worker_retirement
 from mindroom.workers.backend import WorkerBackendShuttingDownError, WorkerStartTimeoutError
 from mindroom.workers.backends import docker as docker_backend_module
 from mindroom.workers.backends import docker_projection as docker_projection_module
+from mindroom.workers.backends import legacy_docker_worker_metadata
 from mindroom.workers.backends.docker import (
     _WORKER_CONTROL_DIRNAME,
     _DockerWorkerBackend,
@@ -3886,6 +3888,7 @@ async def test_startup_adopts_docker_records_but_not_local_worker_records(tmp_pa
 async def test_startup_skips_corrupt_docker_records_and_adopts_healthy_peers(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Review the whole tree at startup even when mounted or control records cannot be decoded."""
     paths = test_runtime_paths(tmp_path)
@@ -3894,18 +3897,28 @@ async def test_startup_skips_corrupt_docker_records_and_adopts_healthy_peers(
     healthy = worker_root_path(root, healthy_key) / "metadata" / "worker.json"
     healthy.parent.mkdir(parents=True)
     healthy.write_text(json.dumps({"worker_key": healthy_key, "container_name": "untrusted"}), encoding="utf-8")
-    nested = b'{"worker_key":' + b"[" * 65536 + b"0" + b"]" * 65536 + b"}"
+    recursion_record = b'{"simulate_recursion_error":true}'
     bad_records = {
-        worker_root_path(root, "v1:default:unscoped:agent_b") / "metadata" / "worker.json": nested,
+        worker_root_path(root, "v1:default:unscoped:agent_b") / "metadata" / "worker.json": recursion_record,
         worker_root_path(root, "v1:default:unscoped:agent_c") / "metadata" / "worker.json": (
             b'{"worker_key":"\\ud800","container_name":"untrusted"}'
         ),
         worker_root_path(root, "v1:default:unscoped:agent_d") / "metadata" / "worker.json": b'{"worker_key":"\xff"}',
-        _control_metadata_path(root, "v1:default:unscoped:agent_e"): nested,
+        _control_metadata_path(root, "v1:default:unscoped:agent_e"): recursion_record,
     }
     for path, record in bad_records.items():
         path.parent.mkdir(parents=True)
         path.write_bytes(record)
+
+    # Inject the decoder error because a fixed nesting depth is not portable across platforms.
+    def loads(payload: bytes | str) -> object:
+        if payload in (recursion_record, recursion_record.decode()):
+            raise RecursionError
+        return json.loads(payload)
+
+    decoder = SimpleNamespace(loads=loads, JSONDecodeError=json.JSONDecodeError)
+    monkeypatch.setattr(worker_retirement, "json", decoder)
+    monkeypatch.setattr(legacy_docker_worker_metadata, "json", decoder)
 
     await prepare_runtime_storage(paths)
 
@@ -5383,22 +5396,74 @@ def test_docker_projection_rechecks_nested_assets_without_repeated_classificatio
     paths = local_worker_state_paths_for_root(tmp_path / "workers" / "worker")
 
     initial = manager._projected_config(paths, launch=launch, worker_key=_TEST_UNSCOPED_WORKER_KEY)
-    original_stat = Path.stat
+    source_name = str(guide)
+    original_stat = os.stat
     checks = 0
 
-    def count_stat(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+    def count_stat(
+        path: str | Path | int,
+        *,
+        dir_fd: int | None = None,
+        follow_symlinks: bool = True,
+    ) -> os.stat_result:
         nonlocal checks
-        if path == guide:
+        if str(path) == source_name:
             checks += 1
-        return original_stat(path, follow_symlinks=follow_symlinks)
+        return original_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
 
-    monkeypatch.setattr(Path, "stat", count_stat)
+    monkeypatch.setattr(os, "stat", count_stat)
     reused = manager._projected_config(paths, launch=launch, worker_key=_TEST_UNSCOPED_WORKER_KEY, materialize=False)
     assert reused == initial
     assert 1 <= checks <= 2
     guide.write_bytes(b"second version")
     rotated = manager._projected_config(paths, launch=launch, worker_key=_TEST_UNSCOPED_WORKER_KEY)
     assert rotated.root != initial.root
+
+
+def test_docker_projection_avoids_repeated_leaf_classification_when_materializing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A cold mount should not classify an ordinary leaf repeatedly in each source pass."""
+    config_text, sources = _projected_config_fixture(tmp_path)
+    guide = sources["knowledge_root"] / "nested" / "intro.md"
+    guide.parent.mkdir()
+    guide.write_bytes(b"intro")
+    guide.chmod(0o640)
+    backend, _, _ = _backend(monkeypatch, tmp_path, config_text=config_text)
+    launch = _launch(backend._runtime_paths)
+    paths = local_worker_state_paths_for_root(tmp_path / "workers" / "worker")
+    source_name = str(guide)
+    original_stat = os.stat
+    probes = 0
+
+    def count_stat(
+        path: str | Path | int,
+        *,
+        dir_fd: int | None = None,
+        follow_symlinks: bool = True,
+    ) -> os.stat_result:
+        nonlocal probes
+        if str(path) == source_name:
+            probes += 1
+        return original_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(os, "stat", count_stat)
+    mounts, projection = backend._projection_manager.config_mount_specs(
+        paths,
+        launch=launch,
+        worker_key=_TEST_UNSCOPED_WORKER_KEY,
+        materialize_projection=True,
+        storage_mounts=(),
+    )
+
+    assert projection is not None
+    assert projection.ready
+    assert mounts == [(projection.root, "/app/config-host", True)]
+    projected_guide = projection.root / ".mindroom-worker-assets/knowledge_bases/docs/nested/intro.md"
+    assert projected_guide.read_bytes() == b"intro"
+    assert projected_guide.stat().st_mode & 0o777 == 0o640
+    assert probes <= 6
 
 
 def test_docker_projection_leaves_the_shared_launch_config_data_unchanged(

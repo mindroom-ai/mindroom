@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Final, TypedDict, cast, get_args
 from mindroom.ai_policy import (
     check_tags_allowed,
     current_ai_policy_scope,
+    payload_logging_opted_out,
     rebind_ai_policy_scope,
     refresh_active_ai_policy_scope,
     retained_model_tags,
@@ -27,6 +28,7 @@ from mindroom.config.models import (
 )
 from mindroom.llm.errors import AuthenticationFailed, ModelStageError, ProviderError
 from mindroom.llm.provider import ModelRequest
+from mindroom.llm.request_context import current_llm_request_log_context
 from mindroom.logging_config import get_logger
 from mindroom.providers.anthropic.settings import ACCEPTED_KEYS as CLAUDE_ACCEPTED_KEYS
 from mindroom.providers.anthropic.settings import ENDPOINT_VARIABLES as CLAUDE_ENDPOINT_VARIABLES
@@ -73,7 +75,7 @@ from mindroom.requester_identity import canonical_human_requester_id
 from mindroom.token_counting.families import counter_for_model
 from mindroom.tool_system.context_scope import current_budget_monitor, current_requester_id
 from mindroom.tool_system.plugins import model_stage_binding
-from mindroom.tool_system.runtime_context import live_runtime_config
+from mindroom.tool_system.runtime_context import current_execution_identity, live_runtime_config, logging_runtime_config
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Mapping, Sequence
@@ -82,7 +84,7 @@ if TYPE_CHECKING:
     from mindroom.budgets.monitor import BudgetMonitor
     from mindroom.config.ai_policy import AIPurpose
     from mindroom.config.main import Config
-    from mindroom.config.models import ModelConfig
+    from mindroom.config.models import DebugConfig, ModelConfig
     from mindroom.constants import RuntimePaths
     from mindroom.llm.provider import ModelIdentity, ModelProvider, StreamEvent, TokenCounter
     from mindroom.providers.pipeline.fallback import FallbackEligibility
@@ -602,6 +604,22 @@ def _guard_stage(
     return guard
 
 
+def _debug_config(
+    config: Config,
+    execution_identity: ToolExecutionIdentity | None,
+    bound_scope: AIPolicyScope | None,
+) -> DebugConfig | None:
+    live = logging_runtime_config() or config
+    if not live.debug.log_llm_requests:
+        return None
+    identity = execution_identity or current_execution_identity()
+    attributed = (
+        current_llm_request_log_context().get("agent_id") if identity is None or not identity.agent_name else None
+    )
+    name = (identity.agent_name if identity else None) or (attributed if isinstance(attributed, str) else None)
+    return None if payload_logging_opted_out(config, live, name, bound=bound_scope) else live.debug
+
+
 def _build_single_provider(
     config: Config,
     runtime_paths: RuntimePaths,
@@ -645,7 +663,7 @@ def _build_single_provider(
     request_log = RequestLog(
         model_name=model_name,
         configured_provider=model_config.provider,
-        debug=config.debug,
+        debug_config=partial(_debug_config, config, execution_identity, bound_scope),
         storage_root=runtime_paths.storage_root,
         codex_usage_scope=user_codex_usage_scope(codex_owner, model_config.codex_connection) if codex_owner else None,
         claude_explicit_profile=(

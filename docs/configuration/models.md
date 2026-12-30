@@ -342,6 +342,26 @@ Set an agent's `model: orcarouter`, or select it for a thread with `!model orcar
 To keep the key out of YAML, omit `extra_kwargs.api_key` and save the key in this model's **API Key** field in the dashboard's **Models** editor, so OrcaRouter and direct OpenAI models use separate keys.
 `ORCAROUTER_API_KEY` is not read automatically.
 
+## Nodecode via the OpenAI-Compatible Endpoint
+
+[Nodecode](https://nodecode.ai/docs/cyber) works through the `openai` provider with its endpoint and a Nodecode API key (`sk-nc-...` from [API Keys](https://nodecode.ai/account/keys)):
+
+```yaml
+models:
+  nodecode:
+    provider: openai
+    id: nodecode-cyber-v1
+    api: chat_completions
+    stream_idle_timeout_seconds: 300  # hosted service behind a custom endpoint; see Stalled Streams
+    extra_kwargs:
+      base_url: https://api.nodecode.ai/v1
+      api_key: ${NODECODE_API_KEY}
+```
+
+`nodecode-cyber-v1` also works with `api: responses`.
+Set an agent's `model: nodecode`, or select it for a thread with `!model nodecode`.
+Save `NODECODE_API_KEY` in the environment or `.env`, or omit `extra_kwargs.api_key` and save the key in this model's **API Key** field in the dashboard's **Models** editor, so Nodecode and direct OpenAI models use separate keys.
+
 ## Codex Models with ChatGPT Login
 
 Use `provider: codex` to call models through a ChatGPT sign-in instead of the billed OpenAI API.
@@ -441,6 +461,7 @@ Connection names select sign-ins, not data boundaries: configure only destinatio
 In MindRoom Chat, **Usage & Limits → My Codex accounts** shows up to seven days of reported MindRoom use per personal connection, even if you are not an administrator.
 API-equivalent cost estimates what that reported use would cost at the configured API rates; it is not a bill, and attempts without recorded usage or prices can leave totals incomplete.
 Quota readings update with Codex use and can include other Codex clients; reconnecting starts a new quota history but does not erase MindRoom usage for the connection.
+Shared usage reports group Codex tokens and estimated costs that cannot be assigned to one account under **OpenAI Codex**, without exposing personal connections.
 
 ### Stop Codex before continuing on paid credits
 
@@ -461,6 +482,9 @@ The check does not change billing or reserve usage: a single large request or si
 If MindRoom verifies that the primary included allowance is exhausted, it can try the next alias in `fallbacks` without sending to that Codex login.
 MindRoom tries cooling routes after non-cooling routes, in configured order except for routes demoted by a safeguard refusal earlier in the turn.
 An exhausted route stays in cooldown until the earliest relevant reported reset, or for two minutes if there is no reset hint.
+If another guarded request or a manual refresh in Connections verifies new allowance on the same login, the route can return to its usual priority sooner.
+A manual refresh deduplicated without a live check does not restore priority.
+Refreshing in Connections does not authorize a send: the usual allowance guard still applies.
 If the allowance check returns `401 Unauthorized`, MindRoom tries to refresh the managed Codex login once and checks the allowance again before sending.
 If the login needs to be reconnected or the fresh check still returns `401`, MindRoom raises `AuthenticationFailed`, which can trigger a configured fallback.
 A temporary refresh outage is handled as provider unavailability and can also trigger a configured fallback.
@@ -599,8 +623,8 @@ models:
 Each profile is an operator-owned sign-in, not a private connection for the person talking to the agent.
 Each account's extra-usage setting still applies, so a request can incur extra charges on the selected account without trying a fallback.
 Usage shows each profile's subscription windows separately.
-With explicit profiles configured, seven-day Claude Code tokens and costs appear as unattributed because history does not identify the account.
-If you return to the inherited login only, totals that include recorded explicit-profile usage stay unattributed until that usage leaves the seven-day window.
+With explicit profiles configured, seven-day tokens and estimated costs appear under **Anthropic (Claude Code)** rather than under a particular subscription because usage history does not identify the account.
+Returning to the inherited login does not assign recorded explicit-profile usage to it.
 
 ## Models with GitHub Copilot
 

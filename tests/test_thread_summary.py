@@ -26,6 +26,7 @@ from mindroom.ai_policy import AIPolicyError, agent_ai_policy_scope, require_tag
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.coalescing.batch import PreparedTurn
 from mindroom.config.agent import AgentConfig, RoomConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
 from mindroom.constants import (
@@ -44,6 +45,7 @@ from mindroom.final_delivery import Completed, FinalDeliveryOutcome
 from mindroom.hooks.context import MessageEnvelope
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.provider import Capabilities, RequestOverrides
+from mindroom.llm.request_context import bind_logging_config
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.conversation_hydration import HYDRATED_PROMPT_WINDOW_MESSAGES
 from mindroom.matrix.conversation_reads import DeliveredResponse, complete_thread_history
@@ -4453,6 +4455,29 @@ class TestGenerateSummary:
         [body] = wire.bodies
         expected = summary_temperature if sends_temperature else None
         assert _sent_temperature(model_config["provider"], body) == expected
+
+    async def test_logging_publication_does_not_reauthorize_the_temperature_stripped_summary(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Read the published logging policy without comparing summary-only settings for authorization."""
+        wire = _SummaryWire()
+        monkeypatch.setattr(MODEL_HTTP_CLIENT, "send", wire.client.send)
+        config = _mock_config(summary_temperature=None)
+        config.models["summary"] = _wire_model_config({"provider": "openai", "id": "gpt-6-astra"}, wire)
+        config.models["summary"].tags = ["local"]
+        config.ai_policy = AIPolicyConfig(default=["local"])
+        config.debug.log_llm_requests = True
+        live = config.model_copy(deep=True)
+        live.debug.log_llm_requests = False
+        paths = _runtime_paths(tmp_path)
+
+        with bind_logging_config(lambda: live), pytest.raises(ProviderError, match="bad"):
+            await self._summarize(_make_thread_history(3), config, paths, model_name="summary")
+        [body] = wire.bodies
+        assert "temperature" not in body
+        assert not list((paths.storage_root / "logs" / "llm_requests").glob("*.jsonl"))
 
     @pytest.mark.parametrize("summary_temperature", [0.2, None], ids=["configured", "null"])
     @pytest.mark.parametrize(

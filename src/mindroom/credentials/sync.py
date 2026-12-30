@@ -43,7 +43,7 @@ _ENV_NAMED_PROVIDER_SERVICES = {v: k for k, v in _PROVIDER_SERVICE_ENV_ALIASES.i
 _EMBEDDER_KEYLESS_PLACEHOLDER_API_KEY = "mindroom-keyless-placeholder"
 
 
-def get_api_key_for_provider(provider: str, runtime_paths: RuntimePaths) -> str | None:
+def get_api_key_for_provider(provider: str, runtime_paths: RuntimePaths, *, refresh_env: bool = False) -> str | None:
     """Get API key for a provider from the shared credentials store.
 
     A key saved in the dashboard wins over the provider's environment variable, which the store reads under it.
@@ -51,6 +51,7 @@ def get_api_key_for_provider(provider: str, runtime_paths: RuntimePaths) -> str 
     Args:
         provider: The provider name (e.g., 'openai', 'anthropic')
         runtime_paths: Explicit runtime context for credential lookup.
+        refresh_env: Reread the provider's mounted key file on each lookup.
 
     Returns:
         The API key if found, None otherwise
@@ -60,7 +61,14 @@ def get_api_key_for_provider(provider: str, runtime_paths: RuntimePaths) -> str 
     # Special case for Ollama - return None as it doesn't use API keys
     if provider == "ollama":
         return None
-    return get_api_key_for_service(provider, runtime_paths)
+    if not refresh_env or (variable := _PROVIDER_SERVICE_ENV_ALIASES.get(provider)) is None:
+        return get_api_key_for_service(provider, runtime_paths)
+    manager = get_runtime_shared_credentials_manager(runtime_paths)
+
+    def load_key(service: str) -> str | None:
+        return manager.get_api_key(service, live_env=(variable, runtime_paths) if service == provider else None)
+
+    return resolve_provider_service_api_key(provider, load_key)[1]
 
 
 def provider_key_with_source(provider: str, runtime_paths: RuntimePaths) -> tuple[str | None, str | None]:

@@ -674,7 +674,7 @@ class TestTheHandoffIsOneTransaction:
 
         with (
             patch(
-                "mindroom.event_journal.journal._settle",
+                "mindroom.event_journal.journal_rows._settle",
                 side_effect=CrashError("the settlement could not be written"),
             ),
             pytest.raises(CrashError),

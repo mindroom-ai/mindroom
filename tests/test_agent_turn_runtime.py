@@ -103,7 +103,7 @@ from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.bot_helpers import _hook_plugin, _matrix_room, make_test_agent_bot, unique_room_send_responses
 from tests.delegation_helpers import ScriptedAgents
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
-from tests.fakes.summary_model import summary_model
+from tests.fakes.summary_model import formatted_summary, summary_model
 from tests.history_helpers import RecordingCompactionLifecycle, SummaryCalls
 from tests.identity_helpers import entity_ids
 from tests.providers.golden_support import pipeline_provider
@@ -837,7 +837,7 @@ async def test_thread_messages_a_mid_turn_fold_summarized_stay_out_of_the_next_t
         [calls(tool_call("touch", "call_1", label="a"), metrics=usage(1_000_000, 1)), second_reply, answer("Slot 7.")],
         context_window=4000,
     )
-    install_model_providers(monkeypatch, {"summary": summary_model("SUMMARY")})
+    install_model_providers(monkeypatch, {"summary": summary_model(formatted_summary("SUMMARY"))})
     earlier = make_visible_message(
         sender="@alice:localhost",
         body="The deploy key is in vault slot 7.",
@@ -890,7 +890,7 @@ async def test_the_next_turn_reads_a_run_local_fold_s_summary_in_place_of_what_i
         [calls(tool_call("touch", "call_1", label="a"), metrics=usage(1_000_000, 1)), second_reply, answer("Slot 7.")],
         context_window=4000,
     )
-    install_model_providers(monkeypatch, {"summary": summary_model("SUMMARY")})
+    install_model_providers(monkeypatch, {"summary": summary_model(formatted_summary("SUMMARY"))})
     earlier = make_visible_message(
         sender="@alice:localhost",
         body="The deploy key is in vault slot 7.",
@@ -1828,7 +1828,7 @@ async def test_a_reply_posts_its_mid_turn_compaction_notices_and_seeds_no_earlie
         [calls(tool_call("touch", "call_1", label="a"), metrics=usage(1_000_000, 1)), answer("done")],
         context_window=4000,
     )
-    summarizer = summary_model("SUMMARY")
+    summarizer = summary_model(formatted_summary("SUMMARY"))
     install_model_providers(monkeypatch, {"summary": summarizer})
     lifecycle = RecordingCompactionLifecycle()
     seeded = {COMPACTED_REQUESTS_METADATA_KEY: [{"input_tokens": 10}], "room_topic": "kept"}
@@ -1868,7 +1868,7 @@ async def test_an_interrupted_record_leaves_out_the_calls_an_earlier_attempt_of_
         tools=(PROBE_TOOL, "thread_model"),
         context_window=4000,
     )
-    install_model_providers(monkeypatch, {"summary": summary_model("SUMMARY")})
+    install_model_providers(monkeypatch, {"summary": summary_model(formatted_summary("SUMMARY"))})
 
     with pytest.raises(asyncio.CancelledError):
         await _stream(reply)

@@ -98,5 +98,5 @@ models:
 Each profile is an operator-owned sign-in, not a private connection for the person talking to the agent.
 Each account's extra-usage setting still applies, so a request can incur extra charges on the selected account without trying a fallback.
 Usage shows each profile's subscription windows separately.
-With explicit profiles configured, seven-day Claude Code tokens and costs appear as unattributed because history does not identify the account.
-If you return to the inherited login only, totals that include recorded explicit-profile usage stay unattributed until that usage leaves the seven-day window.
+With explicit profiles configured, seven-day tokens and estimated costs appear under **Anthropic (Claude Code)** rather than under a particular subscription because usage history does not identify the account.
+Returning to the inherited login does not assign recorded explicit-profile usage to it.

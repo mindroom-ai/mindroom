@@ -656,7 +656,7 @@ async def test_background_job_handoffs_survive_an_oversized_summary_input_in_ord
         history_settings = context.config.resolve_scope("leader").history_settings
         chunks = []
         while pending:
-            chunk, included = build_summary_input(
+            chunk, included, _ = build_summary_input(
                 previous_summary=None,
                 compacted_runs=pending,
                 max_input_tokens=4096,

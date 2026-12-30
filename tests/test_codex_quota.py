@@ -88,11 +88,27 @@ async def test_live_probe_only_updates_current_display_windows(
             )
         return {
             "account_id": "workspace-b" if result == "mismatch" else account_id,
-            "rate_limit": {"primary_window": {"used_percent": 30, "reset_after_seconds": 600}},
+            "plan_type": "pro",
+            "rate_limit": {
+                "allowed": True,
+                "limit_reached": False,
+                "primary_window": {
+                    "used_percent": 30,
+                    "limit_window_seconds": 18000,
+                    "reset_after_seconds": 600,
+                    "reset_at": 0,
+                },
+            },
         }
 
     monkeypatch.setattr(provider_probes, "fetch_codex_usage", fetch)
-    assert await probe_codex_quota(paths, _USER, "work", _NOW) == (result in {"ok", "newer"})
+    probe = await probe_codex_quota(paths, _USER, "work", _NOW)
+    if result in {"ok", "newer", "not_signed_in"}:
+        assert probe is not None
+        assert probe.succeeded == (result != "not_signed_in")
+        assert (probe.publish_allowance is not None) == probe.succeeded
+    else:
+        assert probe is None  # Includes strict approval for a login replaced before publication.
     reading = limit_store.get_passive_windows("codex", scope)
     percentages = [window.used_percent for window in reading.windows] if reading else []
     assert percentages == {"ok": [30], "not_signed_in": [], "newer": [20, 45]}.get(result, [20])
