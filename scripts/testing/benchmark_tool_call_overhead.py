@@ -14,8 +14,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
-import structlog
-
 from mindroom.config.main import Config
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import resolve_runtime_paths
@@ -378,10 +376,6 @@ def main() -> None:
     logging.getLogger().setLevel(logging.WARNING)
     logging.getLogger("mindroom").setLevel(logging.WARNING)
     logging.getLogger("mindroom.hooks").disabled = True
-    structlog.configure(
-        wrapper_class=structlog.make_filtering_bound_logger(logging.WARNING),
-        cache_logger_on_first_use=False,
-    )
     if args.docker_image:
         results = _run_docker_shell_benchmark(args.docker_image, args.iterations, args.warmup)
     elif args.shell:

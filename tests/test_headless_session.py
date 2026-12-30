@@ -11,7 +11,7 @@ from uuid import uuid4
 
 import pytest
 
-from mindroom import ai, headless, logging_config
+from mindroom import ai, headless
 from mindroom.agent_cli.lifetime import CliTurnLifetime
 from mindroom.constants import AGENT_STATE_MIGRATION_RECEIPT
 from mindroom.delegation.steering import MAX_PENDING_STEERS, MAX_STEERING_CHARS
@@ -38,11 +38,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.llm.provider import ModelRequest
-
-
-@pytest.fixture(autouse=True)
-def _restore_logging(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(logging_config, "_library_logging", False)
 
 
 @pytest.mark.asyncio

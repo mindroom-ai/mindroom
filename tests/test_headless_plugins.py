@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from mindroom import headless, logging_config, plugin_api, plugin_worker_services
+from mindroom import headless, plugin_api, plugin_worker_services
 from mindroom.ai import ai_response
 from mindroom.constants import resolve_runtime_paths
 from mindroom.headless import HeadlessConfigError, HeadlessSession, run_turn, run_workflow, validate_config
@@ -124,12 +124,6 @@ async def record(ctx):
     if ctx.tool_name == 'TOOL' and not ctx.blocked:
         (ctx.state_root / 'after.txt').write_text(str(ctx.result))
 '''
-
-
-@pytest.fixture(autouse=True)
-def _restore_logging(monkeypatch: pytest.MonkeyPatch) -> None:
-    # tests/conftest.py's autouse fixture restores the published generation and module state.
-    monkeypatch.setattr(logging_config, "_library_logging", False)
 
 
 def _plugin(root: Path, **manifest: str) -> Path:
