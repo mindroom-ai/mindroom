@@ -107,8 +107,6 @@ class PreparedDispatch:
     scheduled_history_budget: ScheduledHistoryBudget | None = None
     scheduled_model: str | None = None
     source_disposition: SourceDisposition | None = None
-    # A sender-visible off-room address, frozen on the effective parts of the send at ingress.
-    off_room_address: bool = False
 
     def __post_init__(self) -> None:
         """Require the prepared envelope and dispatch target to describe the same delivery."""

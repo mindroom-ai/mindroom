@@ -444,7 +444,6 @@ class TestAgentBot(AgentBotTestBase):
             handled_turn=ANY,
             prompt_is_structured=False,
             mid_turn_mode=MidTurnMode.STEER,
-            off_room_address=False,
             restrictions=TurnRestrictions(),
         )
 

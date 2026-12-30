@@ -382,7 +382,6 @@ def _batch_payload_metadata(
             if id(pending) in address_ids
             for content in metadata.mention_sources or ()
         ),
-        off_room_address=any(address.off_room_address for address in addresses),
     )
 
 

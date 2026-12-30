@@ -1274,7 +1274,6 @@ class TestRouterSkipsSingleAgent:
             ),
             "prompt_is_structured": False,
             "mid_turn_mode": MidTurnMode.STEER,
-            "off_room_address": False,
         }
 
         # Verify it didn't log about skipping

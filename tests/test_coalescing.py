@@ -4433,7 +4433,6 @@ def test_textless_upload_resolves_handoff_mode(*, off_room: bool, expected: MidT
         queues_other_run=nothing_else_queued,
     )
     assert batch.mid_turn_mode is expected
-    assert batch.payload.off_room_address is off_room
 
 
 @pytest.mark.parametrize(
@@ -4472,7 +4471,6 @@ def test_submission_handoff_folds_mode_per_effective_address(
         queues_other_run=nothing_else_queued,
     )
     assert batch.mid_turn_mode is expected
-    assert batch.payload.off_room_address is not overrides_address
     assert caption.event.source["content"][MID_TURN_MODE_KEY] == closing_mode
 
 

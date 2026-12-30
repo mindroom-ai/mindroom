@@ -1922,26 +1922,30 @@ async def test_steered_follow_up_survives_stale_history(  # noqa: C901, PLR0915 
 
 
 @pytest.mark.usefixtures("tools", "enforce_turn_authorization")
-@pytest.mark.parametrize("submission", ["legacy-audio", "open-photo", "closed-photo", "off-room-photo"])
+@pytest.mark.parametrize("submission", ["legacy-audio", "open-photo", "closed-photo", "off-room-photo", "mixed"])
 async def test_steward_relay_uses_the_completed_sends_mode(  # noqa: C901, PLR0915 - exercise real journal handoff
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     submission: str,
 ) -> None:
-    """Only a complete send can relay Steer, and its last part owns the mode."""
+    """Relay Steer only for an eligible send, including when an independent off-room send shares the batch."""
     legacy = submission == "legacy-audio"
-    off_room = submission == "off-room-photo"
-    closed = submission in {"closed-photo", "off-room-photo"}
+    mixed = submission == "mixed"
+    off_room = submission in {"off-room-photo", "mixed"}
+    closed = submission in {"closed-photo", "off-room-photo", "mixed"}
     scripts = {"default": [], "judge": [answer(_WAIT)]}
     if off_room:
-        scripts["route"] = [answer('{"entity_name":"general","reasoning":"General can help"}')]
+        fallback = "writer" if mixed else "general"
+        scripts["route"] = [answer(f'{{"entity_name":"{fallback}","reasoning":"A candidate can help"}}')]
     turn = await _flow(tmp_path, monkeypatch, scripts=scripts, judge=True)
     router, writer = _thread_observers(turn)
     turn.bot.orchestrator.steward = ROUTER_AGENT_NAME
     config = turn.bot.config
     for name in ("general", "writer"):
-        config.agents[name].thread_mode = "room"
+        config.agents[name].thread_mode = "thread" if mixed else "room"
         config.agents[name].access = ResponderAccessConfig(users=[_REQUESTER])
+    thread = "$thread:localhost" if mixed else None
+    relation = {"m.relates_to": {"rel_type": "m.thread", "event_id": thread}} if mixed else {}
     room = _room(_RELAY_SENDER)
     room.add_member(router.bot.matrix_id.full_id, "Steward", None)
     room.add_member(writer.bot.matrix_id.full_id, "Writer", None)
@@ -1967,12 +1971,38 @@ async def test_steward_relay_uses_the_completed_sends_mode(  # noqa: C901, PLR09
         monkeypatch.setattr(gate_module, "_SUBMISSION_WAIT_SECONDS", 5.0 if closed else 0.15)
         for observer in (turn, router):
             _serve_photo(observer)
-    sent_modes: list[object] = []
+    routes: list[dict[str, Any]] = []
     local_modes: list[MidTurnMode] = []
+    # The steward can have a previous dispatch in flight when the new burst arrives.
+    entered, release = asyncio.Event(), asyncio.Event()
+    original_dispatch = TurnDispatcher.dispatch_turn
 
-    async def arrive() -> None:
+    async def dispatch(dispatcher: TurnDispatcher, batch: PreparedTurn) -> bool:
+        if dispatcher.deps.agent_name == ROUTER_AGENT_NAME and batch.handled_turn.source_event_ids == ("$prior",):
+            entered.set()
+            await release.wait()
+        return await original_dispatch(dispatcher, batch)
+
+    if thread is not None:
+        history = thread_history_result(
+            [
+                make_visible_message(event_id=thread, sender=_REQUESTER, body="Question", timestamp=1),
+                make_visible_message(sender=_AGENT_ID, body="Earlier General", timestamp=2, thread_id=thread),
+                make_visible_message(sender=_RELAY_SENDER, body="Earlier Writer", timestamp=3, thread_id=thread),
+            ],
+            is_full_history=True,
+        )
+        monkeypatch.setattr(ConversationResolver, "_read_thread_messages", AsyncMock(return_value=history))
+        monkeypatch.setattr(TurnDispatcher, "dispatch_turn", dispatch)
+
+    def receipt_order() -> list[tuple[str, dict[str, object], EventKind]]:
         source = "$audio" if legacy else "$photo"
-        content = {"msgtype": "m.audio", "body": "note.ogg", "url": "mxc://localhost/audio", MID_TURN_MODE_KEY: "steer"}
+        content: dict[str, object] = {
+            "msgtype": "m.audio",
+            "body": "note.ogg",
+            "url": "mxc://localhost/audio",
+            MID_TURN_MODE_KEY: "queue" if off_room else "steer",
+        }
         if not legacy:
             content.update(
                 {
@@ -1983,37 +2013,63 @@ async def test_steward_relay_uses_the_completed_sends_mode(  # noqa: C901, PLR09
                 },
             )
         closing = content | {SUBMISSION_CONTENT_KEY: {"id": "send", "more": False}, MID_TURN_MODE_KEY: "queue"}
+        if submission == "off-room-photo":
+            content["m.mentions"] = {"user_ids": [_RESEARCH_ID]}
         if off_room:
-            content.update({MID_TURN_MODE_KEY: "queue", "m.mentions": {"user_ids": [_RESEARCH_ID]}})
             closing = {
                 "msgtype": "m.text",
                 "body": "Look at the photo",
-                MID_TURN_MODE_KEY: "steer",
+                MID_TURN_MODE_KEY: "queue" if mixed else "steer",
                 SUBMISSION_CONTENT_KEY: {"id": "send", "more": False},
             }
-        for observer in (turn, router):
-            await _dispatch_room_message(observer, source, 2, content, kind=EventKind.MEDIA)
-            if closed:
+        if mixed:
+            closing["m.mentions"] = {"user_ids": [_RESEARCH_ID]}
+        events = [(source, content, EventKind.MEDIA)]
+        if closed:
+            events.append(("$last", closing, EventKind.MESSAGE if off_room else EventKind.MEDIA))
+        if mixed:
+            events.insert(
+                0,
+                (_STEER, {"msgtype": "m.text", "body": _STEER_TEXT, MID_TURN_MODE_KEY: "steer"}, EventKind.MESSAGE),
+            )
+        return events
+
+    events = receipt_order()
+    source_ids = [event_id for event_id, _, _ in events]
+
+    async def arrive() -> None:
+        try:
+            if mixed:
                 await _dispatch_room_message(
-                    observer,
-                    "$last",
-                    3,
-                    closing,
-                    kind=EventKind.MESSAGE if off_room else EventKind.MEDIA,
+                    router,
+                    "$prior",
+                    1,
+                    relation
+                    | {
+                        "msgtype": "m.text",
+                        "body": "Earlier question",
+                        MID_TURN_MODE_KEY: "queue",
+                        "m.mentions": {"user_ids": [_AGENT_ID]},
+                    },
                 )
+                await entered.wait()
+            for observer in (turn, router):
+                for timestamp, (event_id, part, kind) in enumerate(events, start=2):
+                    await _dispatch_room_message(observer, event_id, timestamp, relation | part, kind=kind)
+        finally:
+            release.set()
         # Watch normal gate expiry, not drain_all (which would flush the opener early).
         gate = router.bot._coalescing_gate
-        while gate.has_pending_source_event(source):  # noqa: ASYNC110 - allow the actual deadline to expire
+        while any(gate.has_pending_source_event(event_id) for event_id in source_ids):  # noqa: ASYNC110 - allow the actual deadline to expire
             await asyncio.sleep(0.001)
-        queue = turn.runner.lifecycle_coordinator._conversation_for(_target())
+        queue = turn.runner.lifecycle_coordinator._conversation_for(_target(thread_id=thread))
         local_modes.extend(message.mode for message in queue.pending_message_snapshot())
-        assert all(message.text is None for message in queue.pending_message_snapshot())
-        routes = _published_routes(router)
-        [route] = routes
-        assert route[ROUTE_EVENT_TYPE]["event_ids"] == ([source, "$last"] if closed else [source])
-        assert route[ROUTE_EVENT_TYPE]["entity"] == _AGENT_ID
-        sent_modes.append(route[MID_TURN_MODE_KEY])
-        await _deliver_routes(routes, router, turn, writer, timestamp=4)
+        if not mixed:
+            assert all(message.text is None for message in queue.pending_message_snapshot())
+        routes.extend(
+            route for route in _published_routes(router) if set(source_ids) & set(route[ROUTE_EVENT_TYPE]["event_ids"])
+        )
+        await _deliver_routes(routes, router, turn, writer, timestamp=5 if mixed else 4)
         if off_room:
             while turn.bot._coalescing_gate.lanes.has_pending_source_event("$route0"):  # noqa: ASYNC110
                 await asyncio.sleep(0.001)
@@ -2023,16 +2079,24 @@ async def test_steward_relay_uses_the_completed_sends_mode(  # noqa: C901, PLR09
         [_first_batch_during(arrive), answer("Finished."), answer("Audio follow-up.")],
     )
     async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
-        await turn.runner.generate_response(_first_request())
+        await turn.runner.generate_response(_first_request(thread_id=thread))
         await drain_coalescing(turn.bot)
     final = _last_edit(turn, (await _reply(turn, _SOURCE)).event_id)
-    assert local_modes == ([MidTurnMode.STEER] if legacy else [MidTurnMode.QUEUE] if closed and not off_room else [])
-    assert _completed_run_metadata(final).get("ended_for") == ("steer" if legacy else None)
-    assert sent_modes == ["steer" if legacy else "queue"]
+    if not mixed:
+        assert local_modes == (
+            [MidTurnMode.STEER] if legacy else [MidTurnMode.QUEUE] if closed and not off_room else []
+        )
+    assert _completed_run_metadata(final).get("ended_for") == ("steer" if legacy or mixed else None)
+    [route] = routes
+    assert route[ROUTE_EVENT_TYPE]["event_ids"] == source_ids
+    assert route[ROUTE_EVENT_TYPE]["entity"] == _AGENT_ID
+    assert route[MID_TURN_MODE_KEY] == ("steer" if legacy or mixed else "queue")
     assert not turn.models["judge"].requests
     if off_room:
-        assert len(turn.models["route"].requests) == 1
-        assert turn.homeserver.bodies[-1] == "Audio follow-up."
+        assert len(turn.models["route"].requests) == (0 if mixed else 1)
+        assert turn.homeserver.bodies[-1] == ("Finished." if mixed else "Audio follow-up.")
+    if mixed:
+        assert [_current_images(request) for request in model.requests] == [[], [image_bytes()]]
 
 
 @pytest.mark.usefixtures("tools", "enforce_turn_authorization")
@@ -2160,7 +2224,7 @@ async def test_unrelated_steward_handoff_keeps_a_submission_together(  # noqa: P
     standalone = {"handoff": [("$route0",)], "goal": [("$bob",)], "edit": [("$bob",)], "none": []}
     assert [batch.handled_turn.source_event_ids for batch in batches] == [("$photo", "$caption"), *standalone[between]]
     assert [event.event_id for event in batches[0].media_events] == ["$photo"]
-    assert batches[0].payload.off_room_address
+    assert batches[0].mid_turn_mode is MidTurnMode.QUEUE
     if between in {"goal", "edit"}:
         assert batches[1].handled_turn.disposition_for() is SourceDisposition.GOAL
 

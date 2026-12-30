@@ -1167,7 +1167,6 @@ class TurnDispatcher:
                     handled_turn=prepared.handled_turn,
                     prompt_is_structured=turn.current_prompt_is_structured,
                     mid_turn_mode=prepared.dispatch.mid_turn_mode,
-                    off_room_address=prepared.dispatch.off_room_address,
                 )
 
     async def _has_newer_unresponded_in_thread(
@@ -1477,7 +1476,6 @@ class TurnDispatcher:
             scheduled_history_budget=_scheduled_history_budget_for_dispatch(event, origin.intent),
             scheduled_model=_scheduled_model_for_dispatch(event, origin.intent),
             source_disposition=handled_turn.disposition_for(),
-            off_room_address=turn.payload.off_room_address,
         )
 
     async def _commit_routed_edit(
