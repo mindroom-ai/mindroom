@@ -1,44 +1,31 @@
-# Let the model inspect an authorized video
+# Keep OpenAI client video exchanges inside ResponsesAdapter
 
-`view_file(path)` chooses a local video just as it chooses an image.
-The same video can enter a request from Matrix or through `attachment(action="get", attachment_id=…, view=True)`.
-Opening it must not change the source or replace a reusable attachment with a sample.
+`view_file(path)`, scoped attachment viewing, and Matrix video ingress authorize original video bytes without exposing a new tool or granting access to any other source.
+An authorized attachment remains reopenable and saveable byte for byte, including after approval when the original scope can be reestablished.
+Worker, workdir, conversation and vetted fork boundaries apply to these reads just as they do to other primary-owned media access.
 
-## Why this boundary
+## Why adapter-only
 
-The [OpenAI client video protocol](https://developers.openai.com/api/docs/guides/tools-video-understanding#read-video-in-your-app) lets the model ask for metadata and then choose intervals, frames, crops, sizes or audio.
-A live direct Responses probe accepted a client metadata call and an ordinary function in the same streamed response, requested nine frames of a synthetic clip, and identified their colors and the function's private test value.
-The hosted variant rejected the combination with ordinary functions.
-Uploading a second copy, choosing a sampling strategy in advance or duplicating these parameters on a MindRoom tool would each solve a different problem.
+The [OpenAI client video protocol](https://developers.openai.com/api/docs/guides/tools-video-understanding#read-video-in-your-app) lets the model choose what to read without uploading a separate copy or guessing what to sample.
+A direct Astra probe passed six out of six paired adapter-only tasks: all four mixed batches reissued their deferred functions, and the model repeated reads after an ordinary function when it still needed the video.
+Choose smaller ownership and occasional rereads over stored continuations, video-specific checkpoints, replay-prefix tracking, and optimizations that try to keep samples alive across ordinary tool turns.
 
-## Invariants
+## Wire and execution contract
 
-- The path tool retains its existing workspace, workdir and worker authority under the [security model](../architecture/security-posture.md).
-  A worker can return bounded bytes, never a primary path or grant.
-  Only the primary assigns reusable handles and only already authorized videos can satisfy native calls.
-  A model-supplied ID selects a source in that request, never an attachment lookup, URL or path.
-- Only direct OpenAI Responses with an eligible video offers the client tool and reference together.
-  No model allowlist predicts support, and a compatible endpoint or a subscription login does not establish this contract.
-  A real rejection named the video tool rather than an input index, so the normal media retry must retain ordinary tools and other media and learn only after success on the same fixed route.
-- Native reads are part of provider input, not general-purpose functions with new authority.
-  Keep ordinary functions on the normal execution and approval path, including mixed batches and resumed turns.
-  Each completed native call needs a result tied to its call ID before another inference or compaction, without repeating an ordinary action.
-  Account for each inference and bound or cancel further work even if the model requests only reads.
-- A stored continuation sends only new results with the previous response ID when the exact effective prefix and route still match.
-  If only the narrowly normalized prefix matches, replay the current history and the original ordered output and results explicitly rather than using the stored response ID.
-  Normalization ignores only runtime-marked media-free queue notices and admitted one-shot unread-tool-result packets, never arbitrary ephemeral prompts or changed media.
-  Explicit replay keeps valid encrypted reasoning with its required items and works even when the model returns no reasoning.
-  Recheck source authority and stamps before replay, and keep extracted payloads out of durable history.
-  The Responses replay planner also drives sizing and warm-cache identity, which binds live exchanges by opaque identity rather than by persisting or rehashing sample payloads.
-  Only the portable tool resolver and its wire projection can translate a bound turn without rewriting its recorded wire items.
-  Pending results defer compaction for delivery, while an already-delivered read only raises the discretionary screenshot budget to two cumulative batches; real context sizing and compaction keep running.
-  Later replay without the source must not resurrect grants, orphan native calls or separate signed reasoning from required items.
-- Both metadata and decoding operate on untrusted input.
-  Use a restricted process with bounded input, work, output and lifetime, no credentials, no external media resolution and no model-supplied command or filename.
-  Report an unavailable decoder or an invalid read honestly without exposing host details or learning that the model lacks video support.
+Only eligible first-party Responses requests with authorized sources may offer native video references and the client video tool, alongside all the ordinary and hosted tools.
+There is no model allowlist, no forced serialization and no change to compatible endpoints or subscription login routes.
+The adapter uses stateless replay with `store: false` for these exchanges and follows the ordinary Responses wire contract rather than adding a second history planner.
+A completed batch containing video calls is validated before any decode, replayed in order with its valid encrypted reasoning and compression, and answered by call ID.
+Every ordinary function in such a batch receives a paired “Deferred, not run; call again separately without any video calls.” result, with no execution, approval, or user-visible tool event.
+Only the final nonnative response releases normal text or ordinary functions with canonical IDs and namespaces, retaining necessary hosted discovery without a replay chain that depends on hidden video.
+Intermediate visible output waits until the batch is classified, but progress, steering and cancellation remain active and each stream is closed.
+A genuine unsupported-route rejection may retry selectively before committing work, preserving siblings and ordinary tools and learning only after verified success on the same route.
 
-## Acceptance
+## Bounds and privacy
 
-Verify real generated clips through direct ingress, path viewing, scoped reopening, byte-for-byte saving and cross-scope refusal.
-Exercise mixed calls, approval, both continuation modes, cancellation, malformed input and selective rejection with sibling media.
-Compare an unchanged text request, a compatible endpoint and a subscription route to their existing wire contracts.
+One adapter stream is one logical model request, with a single dispatch notification and separate admission and usage accounting for each physical POST.
+Cumulative and interrupted usage reflects completed POSTs even if the next decode or response is interrupted, without implying a reusable cache or context anchor.
+The run retains only numeric in-memory video spend across ordinary handoffs: eight reads and four MiB including metadata and diagnostics, at most sixteen calls per batch, and a bounded chance to finish after exhaustion.
+Resume or restart can start a fresh budget but must recheck source authority and identity.
+No native exchange, sample, source locator, raw error echo or dependent reasoning becomes durable history, a request log, a later turn, or another provider's projection.
+Both metadata and decoding use an isolated, resource-bounded PyAV child without credentials, external media resolution or model-supplied executable arguments.
