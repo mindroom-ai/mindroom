@@ -465,7 +465,6 @@ async def _consume_frame(
 
     session._transport.request = request
     skip_crypto_maintenance(session)
-    runner = asyncio.create_task(session.run())
     complete = False
     seen: list[SyncRecord] = []
 
@@ -473,8 +472,9 @@ async def _consume_frame(
         nonlocal complete
         complete = True
 
-    try:
-        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS), asyncio.TaskGroup() as tasks:
+        runner = tasks.create_task(session.run())
+        try:
             while not complete:
                 batch = await session.next_batch()
                 if batch is not None:
@@ -489,9 +489,8 @@ async def _consume_frame(
                 )
                 if facts is None:
                     await session.wait_for_work()
-    finally:
-        runner.cancel()
-        await asyncio.gather(runner, return_exceptions=True)
+        finally:
+            runner.cancel()
     return seen
 
 
@@ -634,6 +633,12 @@ async def test_durable_sync_reply_grant_fences(  # noqa: PLR0915 - one observer 
                 assert [
                     (record.room_id, record.source["reason"]) for record in seen if record.kind is RecordKind.LOSS
                 ] == ([] if loss_reason is None else [(room_id, loss_reason)])
+                if joining:
+                    assert (new_room, requester, {"membership": "join"}) in [
+                        (record.room_id, record.source.get("state_key"), record.source.get("content"))
+                        for record in seen
+                        if record.kind is RecordKind.STATE and record.source.get("type") == "m.room.member"
+                    ]
                 membership = "join" if joining else "leave" if change == "leave" else None
                 admissions = [call.args[0] for call in before_admission.call_args_list]
                 assert [
