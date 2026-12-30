@@ -13,6 +13,8 @@ import asyncio
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from markdown_it import MarkdownIt
+
 from mindroom.cancellation import request_task_cancel
 from mindroom.history.types import COMPACTION_SUMMARY_RETRY_FLOOR_TOKENS
 from mindroom.llm.errors import (
@@ -465,7 +467,10 @@ async def generate_compaction_summary(
 def _normalize_compaction_summary_text(raw_text: str) -> str:
     normalized = raw_text.strip()
     if normalized.startswith("```") and normalized.endswith("```"):
-        first_newline = normalized.find("\n")
-        if first_newline != -1:
-            normalized = normalized[first_newline + 1 : -3].strip()
+        tokens = MarkdownIt("commonmark").parse(normalized)
+        if len(tokens) == 1 and tokens[0].type == "fence":
+            lines = normalized.splitlines(keepends=True)
+            # An unclosed fence also produces a fence token, but has only one delimiter line.
+            if len(lines) == len(tokens[0].content.splitlines()) + 2:
+                return "".join(lines[1:-1]).strip()
     return normalized

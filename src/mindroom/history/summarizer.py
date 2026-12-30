@@ -8,7 +8,10 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial
+from itertools import pairwise
 from typing import TYPE_CHECKING, Literal, NamedTuple
+
+from markdown_it import MarkdownIt
 
 from mindroom.ai_policy import (
     AIPolicyError,
@@ -48,6 +51,7 @@ from mindroom.llm.errors import (
 )
 from mindroom.logging_config import get_logger
 from mindroom.native_compaction import checkpoint_tail, iter_readable_checkpoints, replay_basis
+from mindroom.prompts import COMPACTION_SUMMARY_PROMPT
 from mindroom.providers import registry as provider_registry
 from mindroom.timing import timed
 from mindroom.token_counting.counts import count, utf8_byte_bound
@@ -82,6 +86,14 @@ _FORK_FALLBACK_REASONS: tuple[tuple[type[Exception], str], ...] = (
 )
 _FOCUS_BUDGET_ERROR = "Not enough summary input budget; shorten focus and try again."
 _warning_payload_vetoed = partial(payload_logging_vetoed, provider_warnings=True)
+_SUMMARY_STRUCTURE_CORRECTION = (
+    "\n\nThe previous response missed the requested format. Return only the summary, "
+    "with text under each Markdown heading."
+)
+
+
+class _CompactionSummaryStructureError(CompactionSummaryIncompleteError):
+    """The completed summary did not meet the built-in format requirement."""
 
 
 @dataclass(frozen=True)
@@ -125,8 +137,14 @@ class Summarizer:
     before_request: Callable[[], None] | None = None
     clock: Callable[[], float] = time.time
     focus_tokens: int = 0
+    focus_directive: str = ""
     allow_warm_fork: bool = True
     payload_vetoed: Callable[[], bool] = _warning_payload_vetoed
+
+    @property
+    def _request_prompt(self) -> str:
+        """Return the configured prompt followed by any per-request focus."""
+        return self.prompt + self.focus_directive
 
     def check_request_allowed(self) -> None:
         """Let the caller stop compaction before paying for a summary attempt."""
@@ -335,7 +353,7 @@ def load_summarizer(  # noqa: C901 - Keep route planning and initial provider pr
     # A warm fork sends on the turn's provider; separate logins can have identical upstream identities.
     return Summarizer(
         first,
-        config.get_prompt("COMPACTION_SUMMARY_PROMPT") + steer,
+        config.get_prompt("COMPACTION_SUMMARY_PROMPT"),
         plan.compaction_timeout_seconds,
         history_settings,
         session_id,
@@ -345,11 +363,12 @@ def load_summarizer(  # noqa: C901 - Keep route planning and initial provider pr
         fallbacks=tuple(fallbacks),
         on_model_attempt=on_model_attempt,
         focus_tokens=plan.summary_input_budget_tokens - primary_budget,
-        payload_vetoed=payload_vetoed,
+        focus_directive=steer,
         # A promoted fallback can reuse a warm request only if it kept the turn's provider binding.
         allow_warm_fork=(
             plan.can_summarize_on_active_connection and (primary_error is None or first.model is active_model)
         ),
+        payload_vetoed=payload_vetoed,
     )
 
 
@@ -362,12 +381,32 @@ async def _check_summary_budget(summary: str, max_summary_tokens: int | None, mo
         raise SummaryBudgetExceededError(msg, summary_tokens=tokens, available_tokens=max_summary_tokens)
 
 
+def _has_populated_sections(summary: str) -> bool:
+    """Require body content under at least two titled top-level headings."""
+    populated = 0
+    needs_body = False
+    for previous, token in pairwise(MarkdownIt("commonmark").parse(summary)):
+        if previous.type == "heading_open":
+            if previous.level == 0:
+                needs_body = bool(token.content.strip())
+        elif needs_body and token.type in {"inline", "fence", "code_block"} and token.content.strip():
+            populated += 1
+            if populated == 2:
+                return True
+            needs_body = False
+    return False
+
+
 async def _validate_summary(
     summary: str,
+    prompt: str,
     max_summary_tokens: int | None,
     model: ModelProvider | None,
     validate_final_summary: Callable[[str], None] | None,
 ) -> None:
+    if prompt == COMPACTION_SUMMARY_PROMPT and not await asyncio.to_thread(_has_populated_sections, summary):
+        msg = "The compaction response must contain at least two populated Markdown sections."
+        raise _CompactionSummaryStructureError(msg)
     await _check_summary_budget(summary, max_summary_tokens, model)
     if validate_final_summary is not None:
         await asyncio.to_thread(validate_final_summary, summary)
@@ -430,9 +469,12 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
             clock=summarizer.clock,
         )
         directive = format_summary_body_budget(summary_body_tokens)
-        fork_request, skip_reason = await asyncio.to_thread(prepare, summary_prompt=summarizer.prompt + directive)
+        fork_request, skip_reason = await asyncio.to_thread(
+            prepare,
+            summary_prompt=summarizer._request_prompt + directive,
+        )
         if directive and skip_reason in {"exceeds_context_window", "near_native_trigger"}:
-            fork_request, skip_reason = await asyncio.to_thread(prepare, summary_prompt=summarizer.prompt)
+            fork_request, skip_reason = await asyncio.to_thread(prepare, summary_prompt=summarizer._request_prompt)
     fields = {"session_id": summarizer.session_id, "scope": summarizer.scope.key, "mid_turn": fork.mid_turn}
     if fork_request is None:
         logger.info(
@@ -478,7 +520,7 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
             reject_tool_calls=True,
             committed_work=committed_work,
         )
-        await _validate_summary(summary, max_summary_tokens, model, validate_final_summary)
+        await _validate_summary(summary, summarizer.prompt, max_summary_tokens, model, validate_final_summary)
     except Exception as exc:
         if committed_work.is_set():
             raise
@@ -601,6 +643,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
     last_error: Exception | None = (
         st.warm_failure if isinstance(st.warm_failure, _FORK_ALTERNATE_ROUTE_ERRORS) else None
     )
+    correct_structure = isinstance(st.warm_failure, _CompactionSummaryStructureError)
     for route in st._xml_models():
         if route is first and isinstance(st.warm_failure, ModelSafeguardRefusal) and last_error is not None:
             # A distinct route was actually tried; don't send the history back to the refusing route.
@@ -670,7 +713,10 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
             final_chunk = folded_count == len(runs)
             ceiling = carry_target if not final_chunk or smaller_route else None
             body_tokens = replay_body_tokens(ceiling=ceiling) if xml_budget != "none" else None
-            directive = tighter_guidance or _fitting_summary_guidance(body_tokens, budget - input_est)
+            headroom = budget - input_est
+            directive = tighter_guidance or _fitting_summary_guidance(body_tokens, headroom)
+            if correct_structure and utf8_byte_bound(directive + _SUMMARY_STRUCTURE_CORRECTION) <= headroom:
+                directive += _SUMMARY_STRUCTURE_CORRECTION
             check_replay_fit = xml_budget == "each_chunk" or (xml_budget == "last_chunk" and final_chunk)
             fields = {
                 "session_id": summarizer.session_id,
@@ -695,7 +741,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                 summary = await generate_compaction_summary(
                     model=provider,
                     summary_input=summary_input,
-                    summary_prompt=summarizer.prompt + directive,
+                    summary_prompt=summarizer._request_prompt + directive,
                     timeout_seconds=summarizer.timeout_seconds,
                     keep_thinking_setting=candidate.keeps_thinking_setting,
                     on_usage=summarizer.on_usage,
@@ -703,6 +749,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                 )
                 await _validate_summary(
                     summary,
+                    summarizer.prompt,
                     max_summary_tokens if check_replay_fit else None,
                     model,
                     validate_final_summary if final_chunk else None,
@@ -717,11 +764,12 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                     error_type=type(exc).__name__,
                     error=None if summarizer.payload_vetoed() else failure_text(exc),
                 )
+                correct_structure = isinstance(exc, _CompactionSummaryStructureError)
                 if isinstance(exc, AIPolicyError) and candidate.eligible is not None:
                     break
                 if _terminal_summary_error(exc):
                     raise
-                # A failed correction leaves the replay rejection as this route's error.
+                # A failed tighter retry leaves the replay rejection as this route's error.
                 if not tighter_guidance:
                     last_error = exc
                 if (
@@ -742,7 +790,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                 )
                 if decision is not None:
                     if decision.kind == "tighter-guidance":
-                        tighter_guidance = _fitting_summary_guidance(decision.body_tokens, budget - input_est)
+                        tighter_guidance = _fitting_summary_guidance(decision.body_tokens, headroom)
                         if not tighter_guidance:
                             break
                         continue

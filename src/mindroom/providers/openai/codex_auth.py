@@ -294,17 +294,17 @@ def write_codex_auth(
     *,
     credentials_manager: CredentialsManager | None = None,
     before_write: Callable[[], bool] | None = None,
-) -> bool:
-    """Atomically replace the login unless the guard refuses publication under the refresh lock."""
-    _validated_tokens(auth_payload)
+) -> str | None:
+    """Atomically replace the login and return its owner, unless the publication guard refuses."""
+    tokens = _validated_tokens(auth_payload)
     payload = dict(auth_payload)
     payload["mindroom_login_id"] = secrets.token_hex(16)
     _mkdir_private(codex_home)
     with advisory_file_lock(codex_home / _AUTH_LOCK_NAME):
         if before_write is not None and not before_write():
-            return False
+            return None
         _write_auth(codex_home / "auth.json", payload, credentials_manager)
-    return True
+    return _login_owner_tag(codex_home, payload, tokens)
 
 
 def delete_codex_auth(

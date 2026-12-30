@@ -5396,22 +5396,74 @@ def test_docker_projection_rechecks_nested_assets_without_repeated_classificatio
     paths = local_worker_state_paths_for_root(tmp_path / "workers" / "worker")
 
     initial = manager._projected_config(paths, launch=launch, worker_key=_TEST_UNSCOPED_WORKER_KEY)
-    original_stat = Path.stat
+    source_name = str(guide)
+    original_stat = os.stat
     checks = 0
 
-    def count_stat(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+    def count_stat(
+        path: str | Path | int,
+        *,
+        dir_fd: int | None = None,
+        follow_symlinks: bool = True,
+    ) -> os.stat_result:
         nonlocal checks
-        if path == guide:
+        if str(path) == source_name:
             checks += 1
-        return original_stat(path, follow_symlinks=follow_symlinks)
+        return original_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
 
-    monkeypatch.setattr(Path, "stat", count_stat)
+    monkeypatch.setattr(os, "stat", count_stat)
     reused = manager._projected_config(paths, launch=launch, worker_key=_TEST_UNSCOPED_WORKER_KEY, materialize=False)
     assert reused == initial
     assert 1 <= checks <= 2
     guide.write_bytes(b"second version")
     rotated = manager._projected_config(paths, launch=launch, worker_key=_TEST_UNSCOPED_WORKER_KEY)
     assert rotated.root != initial.root
+
+
+def test_docker_projection_avoids_repeated_leaf_classification_when_materializing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A cold mount should not classify an ordinary leaf repeatedly in each source pass."""
+    config_text, sources = _projected_config_fixture(tmp_path)
+    guide = sources["knowledge_root"] / "nested" / "intro.md"
+    guide.parent.mkdir()
+    guide.write_bytes(b"intro")
+    guide.chmod(0o640)
+    backend, _, _ = _backend(monkeypatch, tmp_path, config_text=config_text)
+    launch = _launch(backend._runtime_paths)
+    paths = local_worker_state_paths_for_root(tmp_path / "workers" / "worker")
+    source_name = str(guide)
+    original_stat = os.stat
+    probes = 0
+
+    def count_stat(
+        path: str | Path | int,
+        *,
+        dir_fd: int | None = None,
+        follow_symlinks: bool = True,
+    ) -> os.stat_result:
+        nonlocal probes
+        if str(path) == source_name:
+            probes += 1
+        return original_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(os, "stat", count_stat)
+    mounts, projection = backend._projection_manager.config_mount_specs(
+        paths,
+        launch=launch,
+        worker_key=_TEST_UNSCOPED_WORKER_KEY,
+        materialize_projection=True,
+        storage_mounts=(),
+    )
+
+    assert projection is not None
+    assert projection.ready
+    assert mounts == [(projection.root, "/app/config-host", True)]
+    projected_guide = projection.root / ".mindroom-worker-assets/knowledge_bases/docs/nested/intro.md"
+    assert projected_guide.read_bytes() == b"intro"
+    assert projected_guide.stat().st_mode & 0o777 == 0o640
+    assert probes <= 6
 
 
 def test_docker_projection_leaves_the_shared_launch_config_data_unchanged(

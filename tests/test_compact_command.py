@@ -68,7 +68,7 @@ from tests.access_schema_support import refresh_memberships
 from tests.authorization_helpers import isolated_membership_index, make_test_command_handler_context
 from tests.bot_helpers import make_test_agent_bot
 from tests.fakes.scripted_model import Await, usage
-from tests.fakes.summary_model import summary_model, summary_steps, summary_turn
+from tests.fakes.summary_model import formatted_summary, summary_model, summary_steps, summary_turn
 from tests.history_helpers import _completed_run, _completed_team_run, _plugin, _runtime_paths, summary_rows_of
 from tests.identity_helpers import persist_entity_accounts
 from tests.journal_helpers import admit_dispatch_event, record_room_history_recovery
@@ -112,6 +112,7 @@ def _config(tmp_path: Path, *, context_window: int | None = 48_000) -> tuple[Con
                 "secret": AgentConfig(display_name="Secret", access=ResponderAccessConfig(users=["@bob:example.test"])),
             },
             teams={"squad": TeamConfig(display_name="Squad", role="Pair up", agents=["code", "docs"], access=alice)},
+            prompts={"COMPACTION_SUMMARY_PROMPT": "Summarize the conversation in plain text."},
             defaults=DefaultsConfig(tools=[], compaction=CompactionConfig()),
             memory=MemoryConfig(backend="none"),
             models={"default": ModelConfig(provider="openai", id="test-model", context_window=context_window)},
@@ -1876,15 +1877,16 @@ async def test_active_runs_contact_room_fold_skips_publication(
     room.add_member(BOB, "Bob", None)
     await _hydrate(target)
     puts, _ = _record_active_runs(target)
+    summary = formatted_summary("contact summary")
     install_model_providers(
         monkeypatch,
-        {"default": summary_model("contact summary", model_id="test-model", provider="openai")},
+        {"default": summary_model(summary, model_id="test-model", provider="openai")},
     )
     await _dispatch_message(target, room, command)
     update_contacts(paths, lambda book: book.contacts.append(record))
     await asyncio.wait_for(await _start_fold(target), 30)
     await _wait_active_runs_workers(target)
-    assert _summaries(config, paths, "code") == ["contact summary"]
+    assert _summaries(config, paths, "code") == [summary]
     assert puts == []
     assert target.client is not None
     target.client.room_put_state.assert_not_awaited()

@@ -5972,6 +5972,7 @@ depends_on = [
     "mindroom.history.summary_input",
     "mindroom.llm",
     "mindroom.native_compaction",
+    "mindroom.prompts",
     "mindroom.providers.registry",
     "mindroom.token_counting.counts",
     "mindroom.logging_config",
@@ -8010,6 +8011,7 @@ path = "mindroom.prompts"
 depends_on = []
 visibility = [
     "mindroom.config.main",
+    "mindroom.history.summarizer",
     "mindroom.prompt_templates",
 ]
 

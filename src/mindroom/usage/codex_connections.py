@@ -51,6 +51,7 @@ _PROBE_BACKOFF = 25.0
 _FORCE_COOLDOWN = 10.0
 
 type _ScanKey = tuple[int, int, str, frozenset[str]]
+type _Publication = Callable[[], None] | None
 
 
 @dataclass(slots=True)
@@ -132,7 +133,9 @@ class CodexUsageReader:
         )
         self._cache: OrderedDict[_ScanKey, _CompletedScan] = OrderedDict()
         self._quota_reads: set[asyncio.Task[object]] = set()
-        self._probes: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Task[None]]] = WeakKeyDictionary()
+        self._probes: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Task[_Publication]]] = (
+            WeakKeyDictionary()
+        )
         self._probe_timing: OrderedDict[str, _ProbeTiming] = OrderedDict()
         self._probe_slots = asyncio.Semaphore(4)
         self._closed = False
@@ -202,13 +205,13 @@ class CodexUsageReader:
             if not _probe_due(scope, timing, force=force):
                 return
 
-            async def run() -> None:
+            async def run() -> _Publication:
                 try:
                     async with asyncio.timeout(_PROBE_TIMEOUT), self._probe_slots:
                         # A reload can invalidate the owner or model while this flight is queued.
                         if not can_probe():
-                            return
-                        ok = await probe_codex_quota(
+                            return None
+                        result = await probe_codex_quota(
                             paths,
                             user_id,
                             connection,
@@ -216,7 +219,8 @@ class CodexUsageReader:
                             expected_scope=scope,
                         )
                 except TimeoutError:
-                    ok = False
+                    result = None
+                ok = result is not None and result.succeeded
                 finished = monotonic()
                 put_bounded(
                     self._probe_timing,
@@ -225,11 +229,14 @@ class CodexUsageReader:
                     max_entries=64,
                 )
 
+                return result.publish_allowance if result is not None else None
+
             flight = single_flight(self._probes, scope, run)
         # Bound the request wait even if an accepted credential worker still needs to drain.
         await asyncio.wait((flight,), timeout=_PROBE_TIMEOUT)
-        if flight.done() and not flight.cancelled():
-            flight.result()
+        publish = flight.result() if flight.done() and not flight.cancelled() else None
+        if force and publish is not None and not self._closed and can_probe():
+            publish()
 
     async def _resolve_scan(
         self,
