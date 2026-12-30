@@ -43,6 +43,7 @@ from mindroom.api.worker_ssh import stop_worker_ssh
 from mindroom.api.worker_terminal import close_worker_terminals
 from mindroom.api.worker_terminal import router as worker_terminal_router
 from mindroom.http_validation import validation_error_response
+from mindroom.logging_config import setup_stdout_logging
 from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY, WORKER_COMPUTER_ENABLED_ENV
 from mindroom.tool_system.worker_routing import resolved_worker_key_scope
 from mindroom.worker_computer.display import WorkerDisplay
@@ -178,6 +179,7 @@ def _uvicorn_log_config() -> dict[str, Any]:
 
 def _main() -> None:
     """Serve the runner on every interface, at the configured runner port or 8766."""
+    setup_stdout_logging()
     uvicorn.run(
         app,
         # Workers are reached over the container network; the runner token guards every route but the health probe.

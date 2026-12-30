@@ -19,7 +19,6 @@ from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.config.models import DebugConfig
 from mindroom.config.runtime import load_config, validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
-from mindroom.logging_config import use_library_logging
 from mindroom.providers.registry import build_model_provider
 
 from .cases import CASES, CASES_BY_ID
@@ -49,7 +48,6 @@ def _parser() -> argparse.ArgumentParser:
 
 def _configure_cli_logging(*, verbose: bool) -> None:
     """Route MindRoom logs to stderr at WARNING by default (DEBUG with ``--verbose``)."""
-    use_library_logging()
     level = logging.DEBUG if verbose else logging.WARNING
     logging.basicConfig(level=level, stream=sys.stderr, format="%(message)s", force=True)
     logging.getLogger("mindroom").setLevel(level)

@@ -100,9 +100,6 @@ def _emit(output: TextIO, format_: _Format | _RunFormat, run: runs.Run) -> None:
 def _command(format_: _Format | _RunFormat, log_level: str = "WARNING") -> Iterator[TextIO]:
     try:
         with _isolated_stdout() as output:
-            from mindroom.logging_config import use_library_logging  # noqa: PLC0415
-
-            use_library_logging()
             root = logging.getLogger()
             previous = root.level
             handler = logging.StreamHandler(sys.stderr)

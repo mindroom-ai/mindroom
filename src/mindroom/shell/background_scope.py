@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import logging
 import threading
 import uuid
 from contextvars import ContextVar
@@ -12,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from mindroom.background_tasks import run_coroutine_until_complete
+from mindroom.logging_config import get_logger
 from mindroom.shell.registry import ProcessRegistry
 
 if TYPE_CHECKING:
@@ -24,7 +24,7 @@ __all__ = [
     "shell_background_scope",
 ]
 
-_logger = logging.getLogger(__name__)
+_logger = get_logger(__name__)
 
 
 @dataclass

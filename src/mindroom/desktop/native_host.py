@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import os
 import stat
 import sys
@@ -59,6 +58,7 @@ from mindroom.desktop.native_protocol import (
 from mindroom.desktop.overlay import OverlayHost
 from mindroom.desktop.shell import DesktopApprovalInterlock
 from mindroom.file_locks import async_exclusive_file_lock
+from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
@@ -75,7 +75,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.device_identity import PinnedMatrixDevice
 
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 _CAPABILITIES = ("observe", "control", "browser", "files", "shell", "multi_account", "overlay_v1", "live_desktop_v1")
 _DEVICE_ACTIONS = frozenset(

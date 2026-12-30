@@ -5,7 +5,6 @@ Startup tries the move, and opening the reminder store can retry it.
 
 from __future__ import annotations
 
-import logging
 import os
 import shutil
 import sqlite3
@@ -17,12 +16,13 @@ from pathlib import Path
 from typing import Literal
 
 from mindroom.durable_write import fsync_directory_durable
+from mindroom.logging_config import get_logger
 
 __all__ = ["migrate_legacy_reminders_database"]
 
 _BUSY_TIMEOUT_MS = 5_000
 _LEGACY_MIGRATION_LOCK = threading.Lock()
-_LOGGER = logging.getLogger(__name__)
+_LOGGER = get_logger(__name__)
 
 
 def _sidecars(path: Path) -> tuple[Path, ...]:

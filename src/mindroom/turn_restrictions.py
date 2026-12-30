@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING
@@ -218,7 +217,10 @@ def parse_turn_restrictions(raw: object, *, allow_none: bool = False) -> TurnRes
     try:
         return _parse_restricted(raw)
     except ValueError:
-        logging.getLogger(__name__).warning("Malformed turn restrictions; denying all tool use")
+        # Keep the tool function and authoring imports independent of the logging stack.
+        from mindroom.logging_config import get_logger  # noqa: PLC0415
+
+        get_logger(__name__).warning("Malformed turn restrictions; denying all tool use")
         return _MALFORMED_TURN_RESTRICTIONS
 
 

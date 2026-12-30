@@ -732,7 +732,6 @@ from pathlib import Path
 from threading import Event
 
 from mindroom.constants import tracking_dir
-from mindroom.logging_config import use_library_logging
 from mindroom.tool_system.tool_calls import aclose_tool_call_logs
 from tests.runtime_fixture_helpers import flush_tool_call_logs, test_runtime_paths
 from tests.test_tool_calls import _BlockedStderr, _record_test_call
@@ -746,7 +745,6 @@ if sys.argv[2] == "closed":
     sys.stderr.close()
 else:
     sys.stderr = _BlockedStderr(Event())  # Not released, even during atexit.
-use_library_logging()
 logging.basicConfig(level=logging.WARNING)
 
 _record_test_call(blocked, 0)
@@ -777,7 +775,6 @@ import sys
 from pathlib import Path
 from threading import Event
 
-from mindroom.logging_config import use_library_logging
 from mindroom.tool_system import tool_calls
 from tests.runtime_fixture_helpers import flush_tool_call_logs, test_runtime_paths
 from tests.test_tool_calls import _BlockedStderr, _ObservedQueue, _record_test_call
@@ -785,7 +782,6 @@ from tests.test_tool_calls import _BlockedStderr, _ObservedQueue, _record_test_c
 paths = test_runtime_paths(Path(sys.argv[1]))
 point = sys.argv[2]
 writing, write_release = Event(), Event()
-use_library_logging()
 logging.basicConfig(stream=_BlockedStderr(Event()), level=logging.WARNING)
 
 writer = tool_calls._TOOL_CALL_WRITER

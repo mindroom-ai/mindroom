@@ -232,7 +232,7 @@ def test_openweather_http_200_request_logs_never_leak_api_key(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """HTTPX INFO logs on HTTP 200 drop the query string so OpenWeather appid never reaches MindRoom logs."""
-    from mindroom.logging_config import configure_default_logging, current_log_file, setup_logging  # noqa: PLC0415
+    from mindroom.logging_config import current_log_file, setup_logging, setup_stdout_logging  # noqa: PLC0415
 
     owm_cls = cast("Any", builtin_tool_registry().factory("openweather")())
     secret_key = "owm-super-secret-query-token-987654"  # noqa: S105 - synthetic test fixture
@@ -274,4 +274,4 @@ def test_openweather_http_200_request_logs_never_leak_api_key(
             assert secret_key not in formatted
             assert "appid=" not in formatted
     finally:
-        configure_default_logging()
+        setup_stdout_logging()

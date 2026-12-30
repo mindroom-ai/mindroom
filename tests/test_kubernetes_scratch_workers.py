@@ -92,6 +92,7 @@ def test_scratch_child_resumes_at_quota_after_upgrade_or_rotation(
         assert set(apps.deployments) == {resumed.worker_id}
 
 
+@pytest.mark.usefixtures("library_logging")
 def test_failed_scratch_retirement_counts_toward_quota_and_can_be_retried(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -4295,6 +4295,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.api.sandbox_runner_app"
 depends_on = [
+    "mindroom.logging_config",
     "mindroom.tool_system.worker_routing",
     "mindroom.worker_computer.worker_browser",
     "mindroom.api.sandbox_exec",
@@ -9044,6 +9045,7 @@ visibility = [
 [[modules]]
 path = "mindroom.desktop.browser_extension_install"
 depends_on = [
+    "mindroom.logging_config",
     "mindroom.desktop.native_messaging_framing",
 ]
 
@@ -10139,7 +10141,6 @@ depends_on = [
     "mindroom.reactive_triggers.store",
     "mindroom.tool_system.worker_routing",
     "mindroom.config.worker_backend",
-    "mindroom.logging_config",
     "mindroom.model_defaults",
     "mindroom.runtime_env_policy",
     "mindroom.workspaces",
@@ -10362,7 +10363,6 @@ depends_on = [
     "mindroom.cli.headless_worker",
     "mindroom.constants",
     "mindroom.file_locks",
-    "mindroom.logging_config",
     "mindroom.workflow_runs.structured",
 ]
 visibility = ["mindroom.cli.main"]
@@ -10395,7 +10395,7 @@ visibility = ["mindroom.cli.headless", "mindroom.cli.headless_worker"]
 
 [[modules]]
 path = "mindroom.cli.headless_worker"
-depends_on = ["mindroom.cli.headless_runs", "mindroom.cli.headless_turn", "mindroom.file_locks", "mindroom.logging_config"]
+depends_on = ["mindroom.cli.headless_runs", "mindroom.cli.headless_turn", "mindroom.file_locks"]
 visibility = ["mindroom.cli.headless"]
 
 [[modules]]
@@ -11802,7 +11802,7 @@ visibility = [
 
 [[modules]]
 path = "mindroom.workers.worker_retirement"
-depends_on = []
+depends_on = ["mindroom.logging_config"]
 visibility = [
     "mindroom.shared_directories.store",
     "mindroom.workers.backends.docker",
@@ -14561,6 +14561,7 @@ visibility = ["mindroom.workers.backends.docker"]
 [[modules]]
 path = "mindroom.workers.backends.kubernetes"
 depends_on = [
+    "mindroom.logging_config",
     "mindroom.path_confinement",
     "mindroom.tool_system.worker_routing",
     "mindroom.workers.backend",
@@ -14632,6 +14633,7 @@ visibility = ["mindroom.workers.backends.kubernetes", "mindroom.workers.backends
 [[modules]]
 path = "mindroom.workers.backends.legacy_docker_worker_metadata"
 depends_on = [
+    "mindroom.logging_config",
     "mindroom.path_confinement",
     "mindroom.tool_system.worker_routing",
     "mindroom.workers.worker_retirement",
@@ -16430,6 +16432,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.desktop.native_host"
 depends_on = [
+    "mindroom.logging_config",
     "mindroom.desktop.overlay",
     "mindroom.desktop.live_helper",
     "mindroom.desktop.account_key",
@@ -16500,7 +16503,7 @@ visibility = [
 
 [[modules]]
 path = "mindroom.browser.playwright_mcp_session"
-depends_on = []
+depends_on = ["mindroom.logging_config"]
 
 [[modules]]
 path = "mindroom.browser.playwright_mcp_process"
@@ -19565,7 +19568,7 @@ visibility = [
 
 [[modules]]
 path = "mindroom.shell.background_scope"
-depends_on = ["mindroom.shell.registry", "mindroom.background_tasks"]
+depends_on = ["mindroom.shell.registry", "mindroom.background_tasks", "mindroom.logging_config"]
 visibility = [
     "mindroom.api.run_service",
     "mindroom.api.sandbox_runner",
@@ -22723,7 +22726,6 @@ depends_on = [
     "mindroom.config.runtime",
     "mindroom.config.tool_aliases",
     "mindroom.constants",
-    "mindroom.logging_config",
     "mindroom.matrix.state",
     "mindroom.runtime_env_policy",
     "mindroom.tool_system.agent_tools",
@@ -23235,7 +23237,7 @@ depends_on = ["mindroom.dispatch_source", "mindroom.turn_restrictions"]
 
 [[modules]]
 path = "mindroom.turn_restrictions"
-depends_on = ["mindroom.constants"]
+depends_on = ["mindroom.constants", "mindroom.logging_config"]
 
 [[modules]]
 path = "mindroom.turns.facts"
@@ -23290,6 +23292,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.workers.runtime"
 depends_on = [
+    "mindroom.logging_config",
     "mindroom.config.worker_projection",
     "mindroom.tool_system.placement",
     "mindroom.tool_system.plugins",
@@ -23536,7 +23539,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.reminders.legacy_migration"
-depends_on = ["mindroom.durable_write"]
+depends_on = ["mindroom.durable_write", "mindroom.logging_config"]
 
 [[modules]]
 path = "mindroom.reminders.models"

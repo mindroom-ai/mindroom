@@ -120,6 +120,7 @@ async def _assert_setup_headers(headers: object, *, access: bool, static: bool =
         (True, None, False),
     ],
 )
+@pytest.mark.usefixtures("library_logging")
 def test_login_authenticates_with_configured_headers_and_saves_access_mode(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

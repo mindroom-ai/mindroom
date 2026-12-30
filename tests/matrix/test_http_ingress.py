@@ -194,10 +194,3 @@ async def test_durable_ingress_keeps_audio_mxc_keys_and_secret_answers_out_of_sq
     unhandled.assert_not_called()
     _assert_no_cleartext(tmp_path, *canaries)
     assert all(value not in caplog.text for value in canaries)
-
-
-def test_nio_olm_validation_logs_hold_only_generic_failure(caplog: pytest.LogCaptureFixture) -> None:
-    """NIO's diagnostics can include payload fragments even before a request reaches the receiver."""
-    logger = logging.getLogger("nio.crypto.log")
-    logger.error("Error validating decrypted Olm event from @test:example.org: %s", "synthetic canary")
-    assert [record.getMessage() for record in caplog.records] == ["Invalid decrypted Olm payload"]

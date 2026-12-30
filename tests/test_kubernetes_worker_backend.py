@@ -4952,6 +4952,7 @@ def test_kubernetes_maintenance_removes_the_files_a_failed_removal_left_behind(
     [(errno.ENOSPC, False), (errno.EDQUOT, False), (errno.EIO, True)],
     ids=["full", "quota", "reuse"],
 )
+@pytest.mark.usefixtures("library_logging")
 def test_kubernetes_retirement_can_free_space_when_a_marker_cannot_be_allocated(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -4989,7 +4990,8 @@ def test_kubernetes_retirement_can_free_space_when_a_marker_cannot_be_allocated(
     assert worker.worker_id not in apps.deployments
     assert not root.exists()
     assert not marker.exists()
-    assert caplog.messages.count("worker_retirement_marker_allocation_failed") == int(not matching_marker)
+    marker_warnings = [msg for msg in caplog.messages if "worker_retirement_marker_allocation_failed" in msg]
+    assert len(marker_warnings) == int(not matching_marker)
 
 
 @pytest.mark.parametrize("blocker", ["running", "terminating", "replica_set", "lookup_fails"])
@@ -6196,6 +6198,7 @@ def test_kubernetes_backend_reconcile_revalidates_live_state_before_recreating(t
     )
 
 
+@pytest.mark.usefixtures("library_logging")
 def test_kubernetes_backend_reconcile_defers_user_agent_workers_without_persisted_visibility(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
@@ -7288,6 +7291,7 @@ def test_kubernetes_backend_keeps_a_later_use_of_a_worker_when_its_setup_wait_en
 
 
 @pytest.mark.parametrize("failure", ["refused", "unreachable", "backend"])
+@pytest.mark.usefixtures("library_logging")
 def test_kubernetes_backend_returns_the_ready_worker_when_recording_its_use_after_the_setup_wait_fails(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -9489,6 +9493,7 @@ def auxiliary_touch_backend(tmp_path: Path) -> tuple[_KubernetesWorkerBackend, _
 
 
 @pytest.mark.parametrize("stage", ["read-error", "patch-error", "refresh", "replacement"])
+@pytest.mark.usefixtures("library_logging")
 def test_auxiliary_execute_keeps_runner_answer_through_idle_refresh(
     auxiliary_touch_backend: tuple[_KubernetesWorkerBackend, _FakeAppsApi, WorkerHandle],
     monkeypatch: pytest.MonkeyPatch,

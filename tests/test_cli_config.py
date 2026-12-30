@@ -53,7 +53,6 @@ from mindroom.credentials.environment import get_secret_from_env
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.error_handling import AvatarGenerationError, AvatarSyncError
 from mindroom.event_journal.opening import EventJournalBindingError
-from mindroom.logging_config import configure_default_logging, uses_default_logging
 from mindroom.matrix.health import MSC4186_UNSTABLE_FEATURE
 from mindroom.matrix.state import MatrixAccount, MatrixState
 from mindroom.model_defaults import (
@@ -533,20 +532,17 @@ def test_config_init_prints_the_llama_cpp_commands_whole_on_one_line(narrow_mark
     assert f"  {llama_cpp_server_command(LLAMA_CPP_QWEN)}  Start the larger local model option" in lines
 
 
-def test_load_config_quiet_restores_unconfigured_structlog(tmp_path: Path) -> None:
-    """Quiet CLI loads must exercise and restore the default structlog path."""
+def test_load_config_quiet_leaves_logging_configuration_untouched(tmp_path: Path) -> None:
+    """A CLI config load does not change the caller's structlog configuration."""
     config_path = tmp_path / "config.yaml"
     _write_minimal_runtime_config(config_path)
     runtime_paths = constants_module.resolve_primary_runtime_paths(config_path=config_path, process_env={})
 
-    configure_default_logging()
-    with patch.object(structlog, "configure", wraps=structlog.configure) as configure:
-        loaded_config = config_cli.load_config_quiet(runtime_paths)
+    config_before_load = structlog.get_config()
+    loaded_config = config_cli.load_config_quiet(runtime_paths)
 
-    assert isinstance(configure.call_args_list[0].kwargs["logger_factory"], structlog.stdlib.LoggerFactory)
     assert loaded_config.agents
-    assert uses_default_logging()
-    assert isinstance(structlog.get_config()["logger_factory"], structlog.PrintLoggerFactory)
+    assert structlog.get_config() == config_before_load
 
 
 def test_activate_cli_runtime_explicit_path_keeps_exported_storage_override(

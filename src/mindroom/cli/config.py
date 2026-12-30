@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import io
 import json
-import logging
 import os
 import platform
 import secrets
@@ -82,7 +81,7 @@ from mindroom.runtime_env_policy import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Mapping
 
     from mindroom.ai_policy_audit import AIPolicyAuditReport
     from mindroom.config.main import Config
@@ -1164,46 +1163,15 @@ def config_path_cmd(
 # ---------------------------------------------------------------------------
 
 
-def _call_quietly[T](call: Callable[[], T]) -> T:
-    """Call one config loader or check while temporarily suppressing structlog output below warnings.
-
-    structlog's default PrintLogger bypasses stdlib log levels, so we
-    route it through stdlib with the root level at WARNING for the
-    duration of the call then restore the default so later callers
-    (e.g. the bot) can configure structlog themselves.
-    """
-    import structlog  # noqa: PLC0415
-
-    from mindroom.logging_config import configure_default_logging, uses_default_logging  # noqa: PLC0415
-
-    was_default = uses_default_logging()
-    if was_default:
-        logging.basicConfig(format="%(message)s", level=logging.WARNING)
-        structlog.configure(
-            wrapper_class=structlog.stdlib.BoundLogger,
-            logger_factory=structlog.stdlib.LoggerFactory(),
-        )
-    try:
-        return call()
-    finally:
-        if was_default:
-            configure_default_logging()
-
-
 def load_config_quiet(
     runtime_paths: RuntimePaths,
     *,
     tolerate_plugin_load_errors: bool = False,
 ) -> Config:
-    """Load config while temporarily suppressing structlog output."""
+    """Load config for a CLI command without configuring logging."""
     from mindroom.config.runtime import load_config  # noqa: PLC0415
 
-    return _call_quietly(
-        lambda: load_config(
-            runtime_paths,
-            tolerate_plugin_load_errors=tolerate_plugin_load_errors,
-        ),
-    )
+    return load_config(runtime_paths, tolerate_plugin_load_errors=tolerate_plugin_load_errors)
 
 
 def automation_reference_issues(config: Config, runtime_paths: RuntimePaths) -> list[str]:
@@ -1211,15 +1179,12 @@ def automation_reference_issues(config: Config, runtime_paths: RuntimePaths) -> 
     from mindroom.automations.registry import automation_reference_errors  # noqa: PLC0415
     from mindroom.tool_system.plugins import ConfigPlugins, dispose_plugins, prepare_plugins  # noqa: PLC0415
 
-    def check() -> list[str]:
-        generation = prepare_plugins(config, runtime_paths)
-        try:
-            automations = ConfigPlugins.of(generation, config, runtime_paths).hooks.automations
-        finally:
-            dispose_plugins(generation)
-        return automation_reference_errors(config, automations)
-
-    return _call_quietly(check)
+    generation = prepare_plugins(config, runtime_paths)
+    try:
+        automations = ConfigPlugins.of(generation, config, runtime_paths).hooks.automations
+    finally:
+        dispose_plugins(generation)
+    return automation_reference_errors(config, automations)
 
 
 @config_app.command("use-local-model", rich_help_panel="Create and edit")

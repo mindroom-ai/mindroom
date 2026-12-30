@@ -1,4 +1,4 @@
-"""Logging configuration for mindroom using structlog."""
+"""MindRoom's library log processors and standalone process logging setup."""
 
 from __future__ import annotations
 
@@ -33,15 +33,13 @@ if TYPE_CHECKING:
 
 __all__ = [
     "bound_log_context",
-    "configure_default_logging",
     "current_log_file",
     "exception_frames",
     "get_logger",
     "setup_logging",
+    "setup_stdout_logging",
     "setup_subprocess_logging",
     "subprocess_logging_env",
-    "use_library_logging",
-    "uses_default_logging",
 ]
 
 _LOG_LEVEL_ENV = "LOG_LEVEL"
@@ -190,10 +188,7 @@ def _hand_rendered_line_to_logger(
     return line
 
 
-# structlog's builtin console renderer prints Rich tracebacks with every frame's
-# locals: resolved config, credentials, subprocess environments. Processes that
-# never call `setup_logging`, such as subprocess entrypoints and the sandbox
-# runner, log through these processors instead, and so does library logging.
+# Use plain tracebacks for library and standalone stdout records so frame locals are never rendered.
 _DEFAULT_PROCESSORS: list[Processor] = [
     structlog.contextvars.merge_contextvars,
     structlog.processors.add_log_level,
@@ -215,28 +210,24 @@ _LIBRARY_PROCESSORS: list[Processor] = [
     structlog.stdlib.PositionalArgumentsFormatter(),
     *_DEFAULT_PROCESSORS,
 ]
-_library_logging = False
+_library_logging = True
 
 
-def use_library_logging() -> None:
-    """Hand MindRoom's records to stdlib logging, where the program's own logging setup decides what shows.
-
-    MindRoom's records keep `_DEFAULT_PROCESSORS`' rendering and redaction, whatever the program configures structlog
-    to do. Until the program configures stdlib logging, Python prints only warnings and errors, on stderr.
-    """
-    global _library_logging
-    _library_logging = True
-
-
-def configure_default_logging() -> None:
-    """Restore the logging a process uses until it calls `setup_logging`."""
+def setup_stdout_logging() -> None:
+    """Configure a standalone process to emit MindRoom's redacted text logs to stdout."""
     structlog.reset_defaults()
     structlog.configure(processors=_DEFAULT_PROCESSORS)
+    _install_runtime_log_filters()
+    global _library_logging
+    _library_logging = False
 
 
-def uses_default_logging() -> bool:
-    """Return whether the processors are still the ones `configure_default_logging` installed."""
-    return structlog.get_config()["processors"] is _DEFAULT_PROCESSORS
+def _install_runtime_log_filters() -> None:
+    """Scrub third-party records only when MindRoom owns the process logging."""
+    # Logger filters survive later dictConfig calls, including Uvicorn's own logging setup.
+    logging.getLogger("uvicorn.access").addFilter(_scrub_request_record)
+    logging.getLogger("uvicorn.error").addFilter(_scrub_request_record)
+    logging.getLogger("nio.crypto.log").addFilter(_scrub_olm_validation_record)
 
 
 def _normalize_log_level(level: str) -> str:
@@ -584,7 +575,9 @@ def _configure_logging(*, level: str, log_file: Path | None) -> str:
         wrapper_class=structlog.stdlib.BoundLogger,
         cache_logger_on_first_use=True,
     )
-    global _previous_excepthook
+    _install_runtime_log_filters()
+    global _library_logging, _previous_excepthook
+    _library_logging = False
     if _previous_excepthook is None:
         # Once is enough: Typer installs its own hook before running the command that sets up logging.
         _previous_excepthook, sys.excepthook = sys.excepthook, _flush_logs_before_excepthook
@@ -600,7 +593,7 @@ def exception_frames(error: BaseException) -> list[str]:
 
 
 class _Logger:
-    """A logger that follows structlog's configuration, or after `use_library_logging` MindRoom's own processors."""
+    """Use MindRoom's library processors unless a standalone entry point explicitly sets up logging."""
 
     def __init__(self, name: str) -> None:
         self._name = name
@@ -625,7 +618,7 @@ def get_logger(name: str = __name__) -> structlog.stdlib.BoundLogger:
         name: Logger name (typically __name__)
 
     Returns:
-        A structlog logger, which logs through MindRoom's own processors after `use_library_logging`
+        A structlog logger that processes records before handing them to the host's stdlib logging by default.
 
     """
     return cast("structlog.stdlib.BoundLogger", _Logger(name))
@@ -634,12 +627,3 @@ def get_logger(name: str = __name__) -> structlog.stdlib.BoundLogger:
 def bound_log_context(**context: object) -> AbstractContextManager[None]:
     """Temporarily bind structured log fields for the current async/task scope."""
     return structlog.contextvars.bound_contextvars(**context)
-
-
-if not structlog.is_configured():
-    configure_default_logging()
-# A logger's filters outlast every later `dictConfig`, such as the one each uvicorn server runs as it starts,
-# so every server in a process that imports this module keeps these.
-logging.getLogger("uvicorn.access").addFilter(_scrub_request_record)
-logging.getLogger("uvicorn.error").addFilter(_scrub_request_record)
-logging.getLogger("nio.crypto.log").addFilter(_scrub_olm_validation_record)

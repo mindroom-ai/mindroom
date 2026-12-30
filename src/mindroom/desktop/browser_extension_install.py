@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import logging
 import os
 import re
 import shlex
@@ -24,8 +23,9 @@ from mindroom.desktop.native_messaging_framing import (
     allowed_browser_extension_origins,
     compute_extension_id,
 )
+from mindroom.logging_config import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 _LEGACY_INSTALL_STAMP_FILE = "mindroom-install-stamp.txt"
 

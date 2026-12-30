@@ -389,6 +389,11 @@ def capfd(
     yield from _flush_stderr_before_reads(capfd, monkeypatch)
 
 
+@pytest.fixture
+def library_logging() -> None:
+    """Capture MindRoom's rendered records with stdlib handlers instead of structlog's test processors."""
+
+
 @pytest.fixture(autouse=True)
 def _isolate_structlog_configuration(
     monkeypatch: pytest.MonkeyPatch,
@@ -397,9 +402,6 @@ def _isolate_structlog_configuration(
     """Silence incidental logs and prevent global logging configuration leaks."""
     structlog_config = structlog.get_config()
     _configure_quiet_structlog()
-    # A headless run turns on library logging for the whole process, which would hide every later test's logs.
-    if (logging_config := _loaded_module_for_isolation("mindroom.logging_config")) is not None:
-        logging_config._library_logging = False
     if request.node.path.name != "test_logging_config.py":
         monkeypatch.setattr(structlog, "configure", _configure_uncached_structlog)
     # `setup_logging` also sets the root level and handlers; a DEBUG root makes every later test on this worker
@@ -408,12 +410,23 @@ def _isolate_structlog_configuration(
     root_handlers, root_level = root_logger.handlers[:], root_logger.level
     manager = root_logger.manager
     saved_disable = manager.disable
+    # Standalone logging installs these filters explicitly; other filters can still be installed once on import.
+    for name in ("uvicorn.access", "uvicorn.error", "nio.crypto.log"):
+        logger = logging.getLogger(name)
+        monkeypatch.setattr(logger, "filters", logger.filters[:])
     logger_states = {
         name: (logger.level, logger.disabled, logger.propagate)
         for name, logger in list(manager.loggerDict.items())
         if isinstance(logger, logging.Logger)
     }
-    yield
+    # Keep capture_logs and the quiet test defaults working even for modules first imported during the test.
+    with ExitStack() as subscriptions:
+        request.config.stash[_IMPORT_WATCH].when_loaded(
+            subscriptions,
+            "mindroom.logging_config",
+            lambda module: monkeypatch.setattr(module, "_library_logging", "library_logging" in request.fixturenames),
+        )
+        yield
     for handler in set(root_logger.handlers).difference(root_handlers):
         # Stops the writer threads of the handlers `setup_logging` added.
         if handler.name in {"console", "file"}:
@@ -432,8 +445,6 @@ def _isolate_structlog_configuration(
     # This also clears every logger's isEnabledFor cache after restoring the flags.
     root_logger.setLevel(root_level)
     _STRUCTLOG_CONFIGURE(**structlog_config)
-    if (logging_config := _loaded_module_for_isolation("mindroom.logging_config")) is not None:
-        logging_config._library_logging = False
 
 
 @pytest.fixture(autouse=True)
