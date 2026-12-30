@@ -15,7 +15,7 @@ from mindroom.config.main import Config
 from mindroom.config.personal_rooms import PersonalRoomsConfig
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.event_journal import membership_hooks
-from mindroom.event_journal.models import EventClass, EventKind
+from mindroom.event_journal.models import DepartureSource, EventClass, EventKind
 from mindroom.hooks.context import RoomMemberJoinedContext, RoomMemberLeftContext
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
@@ -27,6 +27,7 @@ from tests.bot_helpers import _hook_plugin as _plugin
 from tests.bot_helpers import make_test_agent_bot
 from tests.identity_helpers import persist_entity_accounts
 from tests.journal_helpers import admit_dispatch_event
+from tests.journal_membership_helpers import admit_room_membership
 from tests.runtime_fixture_helpers import bind_runtime_paths, make_matrix_client_mock, test_runtime_paths
 from tests.support.common import TEST_PASSWORD
 from tests.support.turn_deps import install_runtime_journal_support
@@ -36,6 +37,7 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
     from mindroom.event_journal.store import PrincipalStore
+    from tests.runtime_fakes import ReadyRuntime
 
 
 def _room(room_id: str = "!lobby:localhost") -> MagicMock:
@@ -551,6 +553,14 @@ async def _assert_member_copy_settled(bot: AgentBot, event: nio.RoomMemberEvent)
     assert settled.source == {}
 
 
+async def _close_journal(bot: AgentBot) -> None:
+    """Close the runtime's journal and release its shared lease."""
+    runtime = cast("ReadyRuntime", bot.orchestrator)
+    journal, runtime._open_journal = runtime._open_journal, None
+    if journal is not None:
+        await journal.close()
+
+
 @pytest.mark.asyncio
 @_CHANGES
 async def test_member_joined_runs_once_when_steward_changes(
@@ -602,7 +612,7 @@ async def test_saved_claim_owner_replays_its_membership_event_after_restart(
         await _assert_member_copy_settled(other, event)
         assert await steward.journal_principal().is_pending(event.event_id)
     finally:
-        await journal.close()
+        await _close_journal(steward)
 
     restarted = _connect(
         make_test_agent_bot(steward.agent_user, config=steward.config, runtime_paths=steward.runtime_paths),
@@ -624,7 +634,7 @@ async def test_saved_claim_owner_replays_its_membership_event_after_restart(
         else:
             ensure.assert_not_awaited()
     finally:
-        await restarted.orchestrator.event_journal_store().close()
+        await _close_journal(restarted)
 
 
 @pytest.mark.asyncio
@@ -650,16 +660,34 @@ async def test_hook_is_lost_when_the_claims_owner_never_receives_the_event(
         await _assert_member_copy_settled(other, event)
 
         steward.orchestrator.steward = other.agent_name
+        await _admit_member(other, room, event)
         assert await other._journal_dispatcher.drain_once() == 0
+        await _assert_member_copy_settled(other, event)
         assert seen == []
     finally:
-        await journal.close()
+        await _close_journal(steward)
 
 
-async def _remove_while_hook_is_blocked(steward: AgentBot, release: asyncio.Event) -> None:
+async def _admit_departure_on_room_leave(bot: AgentBot, room_id: str) -> None:
+    """Have the mock transport admit the producer's leave observation before returning success."""
+    principal = bot.journal_principal()
+    await admit_room_membership(principal, room_id, "join")
+    client = cast("AsyncMock", bot.client)
+    client.joined_rooms.return_value = nio.JoinedRoomsResponse(rooms=[room_id])
+
+    async def leave(leaving_room_id: str) -> nio.RoomLeaveResponse:
+        await admit_room_membership(principal, leaving_room_id, "leave", source=DepartureSource.LOCAL)
+        return nio.RoomLeaveResponse()
+
+    client.room_leave.side_effect = leave
+
+
+async def _remove_while_hook_is_blocked(steward: AgentBot, room_id: str, release: asyncio.Event) -> None:
     removing = asyncio.create_task(steward.orchestrator.fleet.remove({steward.agent_name}))
     try:
         assert await asyncio.wait_for(asyncio.shield(removing), timeout=5) == set()
+        assert steward.agent_name not in steward.orchestrator.agent_bots
+        assert await steward.journal_principal().active_membership_epoch(room_id) is None
     finally:
         # If removal wrongly waits for the hook, unblock it only after the timeout so teardown can finish.
         release.set()
@@ -682,7 +710,8 @@ async def test_removing_claim_owner_leaves_only_its_copy_replayable(
     release = asyncio.Event()
     seen: list[str] = []
 
-    @hook(event_name)
+    # Removal must stop the hook before its own timeout can unblock it.
+    @hook(event_name, timeout_ms=10_000)
     async def changed(ctx: RoomMemberJoinedContext | RoomMemberLeftContext) -> None:
         if ctx.agent_name == _STEWARD:
             entered.set()
@@ -693,12 +722,13 @@ async def test_removing_claim_owner_leaves_only_its_copy_replayable(
     other = _other_bot(steward)
     runtime = steward.orchestrator
     runtime.hook_registry_state.registry = HookRegistry.from_plugins([_plugin("onboarding", [changed])])
-    journal = runtime.event_journal_store()
     principal_id = steward.journal_principal().principal_id
     room = nio.MatrixRoom("!lobby:localhost", steward.matrix_id.full_id)
     event = _room_member_event(membership=membership, prev_membership=prev_membership)
     dispatcher = steward._journal_dispatcher
     try:
+        if not offline:
+            await _admit_departure_on_room_leave(steward, room.room_id)
         await _admit_member(other, room, event)
         assert await other._journal_dispatcher.drain_once() == 1
         await _admit_member(steward, room, event)
@@ -707,17 +737,16 @@ async def test_removing_claim_owner_leaves_only_its_copy_replayable(
 
         if offline:
             await dispatcher.stop()
-            await journal.close()
+            await _close_journal(steward)
             config = runtime.config.model_copy(update={"agents": {}})
             other = _connect(make_test_agent_bot(other.agent_user, config=config, runtime_paths=runtime.runtime_paths))
-            journal = other.orchestrator.event_journal_store()
             other.orchestrator.hook_registry_state.registry = runtime.hook_registry
             await other.orchestrator._end_unconfigured_entity_replies(config)
         else:
-            await _remove_while_hook_is_blocked(steward, release)
+            await _remove_while_hook_is_blocked(steward, room.room_id, release)
 
-        assert steward.agent_name not in other.orchestrator.agent_bots
         other.orchestrator.steward = other.agent_name
+        journal = other.orchestrator.event_journal_store()
         owner_store = journal.principal(principal_id)
         assert await owner_store.is_pending(event.event_id)
         pending = await owner_store.load_event(event.event_id)
@@ -730,7 +759,7 @@ async def test_removing_claim_owner_leaves_only_its_copy_replayable(
     finally:
         release.set()
         await dispatcher.stop()
-        await journal.close()
+        await _close_journal(other)
 
 
 @pytest.mark.asyncio
@@ -760,11 +789,11 @@ async def test_claimed_hook_cancelled_before_it_ran_is_retried_by_its_owner_afte
 
 
 @pytest.mark.asyncio
-async def test_rejoin_after_steward_change_does_not_repeat_hook_or_onboarding(
+async def test_rejoin_with_unknown_prior_membership_does_not_repeat_hook_or_onboarding_after_steward_change(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A settled first join suppresses a later rejoin even on the bystander that becomes steward."""
+    """A settled first join suppresses a later rejoin with unknown prior membership on the new steward."""
     steward = _steward_bot(tmp_path)
     other = _other_bot(steward)
     steward.config.personal_rooms = PersonalRoomsConfig(agent="helper", onboarding_rooms=["!lobby:localhost"])
@@ -790,7 +819,7 @@ async def test_rejoin_after_steward_change_does_not_repeat_hook_or_onboarding(
         assert seen == [_STEWARD]
         ensure.assert_awaited_once()
     finally:
-        await steward.orchestrator.event_journal_store().close()
+        await _close_journal(steward)
 
 
 @pytest.mark.asyncio
