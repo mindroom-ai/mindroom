@@ -943,13 +943,29 @@ def record_visible_echo(
     )
 
 
-def record_placeholder(transaction: Transaction, agent_name: str, *, turn_key: str, response_event_id: str) -> None:
-    """Record the visible placeholder an unfinished turn's reply streams into."""
-    transaction.execute(
-        "UPDATE turns SET response_event_id = ?, updated_at = ? "
-        "WHERE agent_name = ? AND turn_key = ? AND NOT completed",
-        (response_event_id, time.time(), agent_name, turn_key),
+def record_placeholder(
+    transaction: Transaction,
+    agent_name: str,
+    *,
+    turn_key: str,
+    response_event_id: str,
+    schedule_route: tuple[str, tuple[str, ...]] | None = None,
+) -> None:
+    """Checkpoint a visible placeholder or a route already accepted by Matrix."""
+    sql = (
+        "UPDATE turns SET response_event_id = ?, updated_at = ? WHERE agent_name = ? AND turn_key = ? AND NOT completed"
     )
+    params = (response_event_id, time.time(), agent_name, turn_key)
+    if schedule_route is None:
+        transaction.execute(sql, params)
+    elif (row := transaction.fetchone(sql + " RETURNING room_id", params)) is not None:
+        principal_id, sources = schedule_route
+        response_obligations.discharge(
+            transaction,
+            principal_id,
+            sources,
+            deleted_events(transaction, agent_name, str(row["room_id"]), sources),
+        )
 
 
 def record_command_started(transaction: Transaction, agent_name: str, *, turn_key: str) -> None:

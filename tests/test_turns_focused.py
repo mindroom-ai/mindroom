@@ -7250,12 +7250,30 @@ async def test_router_relay_replay_picks_nobody_new_past_its_own_unreadable_hist
 
 
 @pytest.mark.asyncio
-async def test_router_relay_replay_adopts_durable_response(config: Config, tmp_path: Path) -> None:
+@pytest.mark.parametrize("scheduled", [False, True], ids=["ordinary", "scheduled"])
+async def test_router_relay_replay_adopts_durable_response(config: Config, tmp_path: Path, scheduled: bool) -> None:
     """A router replay must reuse the relay persisted before terminal settlement."""
     harness = _build_harness(config, tmp_path, agent_name=ROUTER_AGENT_NAME)
     room = _room_with_members(config, ROUTER_AGENT_NAME, "general")
-    event = _text_event("route this", event_id="$router-replay:localhost")
+    event = (
+        _scheduled_fire_event(config, extra_content={content_keys.SCHEDULED_TASK_ID_KEY: "daily"})
+        if scheduled
+        else _text_event("route this", event_id="$router-replay:localhost")
+    )
     handled_turn = TurnRecord.create([event.event_id], completed=False)
+
+    principal_id = harness.journal_principal.principal_id
+    peer_id = "peer@other"
+    if scheduled:
+        wake = replace(
+            journal_message(event.event_id)[0],
+            room_id=room.room_id,
+            sender=event.sender,
+            work_key="daily",
+            response_role=ResponseRole.CANDIDATE,
+        )
+        await harness.journal_principal.admit(wake)
+        await harness.journal_store.principal(peer_id).admit(wake)
 
     with patch.object(harness.turn_store, "record_responded_turn"):
         await execute_router_relay(
@@ -7272,6 +7290,19 @@ async def test_router_relay_replay_adopts_durable_response(config: Config, tmp_p
     assert pending_turn is not None
     assert pending_turn.completed is False
     assert pending_turn.response_event_id == "$route-1:localhost"
+    if scheduled:
+        reopened = EventJournalStore.open_sqlite(tmp_path / "tracking" / "event_journal.db")
+        try:
+            for copy in (principal_id, peer_id):
+                assert await reopened.principal(copy).is_pending(event.event_id)
+                assert not await reopened.has_outstanding_response(
+                    room_id=room.room_id,
+                    work_key="daily",
+                    principal_ids=(copy,),
+                    owner_sender=event.sender,
+                )
+        finally:
+            await reopened.close()
 
     await execute_router_relay(
         harness.dispatcher.deps,

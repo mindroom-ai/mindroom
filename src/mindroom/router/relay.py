@@ -558,11 +558,8 @@ async def execute_router_relay(  # noqa: PLR0911
             raise RuntimeError(msg)
         deps.logger.info("Routed to entity", suggested_entity=suggested_entity)
         # The route is not an outbox delivery, so a replay before the turn is recorded answered adopts it from here.
-        await deps.turn_store.record_placeholder(turn, event_id)
-        await deps.turn_store.record_responded_turn(
-            canonicalize_turn_record(turn, response_event_id=event_id),
-            accepted_schedule_route=schedule_route,
-        )
+        await deps.turn_store.record_placeholder(turn, event_id, accepted_schedule_route=schedule_route)
+        await deps.turn_store.record_responded_turn(canonicalize_turn_record(turn, response_event_id=event_id))
         # The route is this steward's whole answer: nothing else settles the messages it routed.
         await deps.visible_responses.settle_source_events_ignored(turn)
     return None

@@ -29,7 +29,11 @@ from mindroom.config.matrix import MatrixSyncConfig
 from mindroom.config.personal_rooms import PersonalRoomsConfig
 from mindroom.constants import AUTOMATION_ORIGIN_KEY, ROUTER_AGENT_NAME, SOURCE_KIND_KEY
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
-from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
+from mindroom.dispatch_source import (
+    SCHEDULED_SOURCE_KIND,
+    SILENT_SCHEDULE_SOURCE_KIND,
+    TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+)
 from mindroom.event_journal.models import EventClass, EventKind, RoomMembershipPosition
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
@@ -38,6 +42,7 @@ from mindroom.matrix import decrypt_failure
 from mindroom.matrix._owned_session import MatrixCredentials, open_owned_matrix_session
 from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch
 from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
+from mindroom.matrix.large_messages import prepare_large_message
 from mindroom.matrix.media import transport_closed_for_shutdown
 from mindroom.matrix.personal_rooms import PersonalRoomService
 from mindroom.matrix.room_membership import ensure_room_membership_synced, room_membership_snapshot
@@ -1765,6 +1770,7 @@ async def test_a_message_from_before_the_join_gets_no_decrypt_notice(
         "spoofed",
         "route",
         "route-copy",
+        "route-preview",
         "blank",
         "nul",
         "surrogate",
@@ -1803,14 +1809,21 @@ async def test_admit_schedule_response_evidence(tmp_path: Path, case: str) -> No
         event_type = SILENT_SCHEDULE_EVENT_TYPE
         del content[SCHEDULED_TASK_ID_KEY]
         content |= {SOURCE_KIND_KEY: SILENT_SCHEDULE_SOURCE_KIND, SILENT_SCHEDULE_RUN_CONTENT_KEY: {"task_id": "daily"}}
-    if case in {"route", "route-copy"}:
+    if case.startswith("route"):
         event_type = ROUTE_EVENT_TYPE
         content = {
             "body": "Reminder",
+            SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
             AUTOMATION_ORIGIN_KEY: SCHEDULED_SOURCE_KIND,
             SCHEDULED_TASK_ID_KEY: "daily",
-            ROUTE_EVENT_TYPE: {"entity": me if case == "route" else human, "event_ids": ["$original"]},
+            ROUTE_EVENT_TYPE: {"entity": human if case == "route-copy" else me, "event_ids": ["$original"]},
         }
+    if case == "route-preview":
+        client = make_matrix_client_mock(user_id=me)
+        client.upload.return_value = (nio.UploadResponse("mxc://localhost/full-route"), None)
+        content["body"] = "Scheduled prompt details. " * 3_000
+        content = await prepare_large_message(client, ROOM, content, room_encrypted=False, sidecar_required=True)
+        assert "io.mindroom.long_text" in content
     principal = bot.journal_principal()
     batch = SyncBatch(
         uuid4(),
@@ -1845,7 +1858,9 @@ async def test_admit_schedule_response_evidence(tmp_path: Path, case: str) -> No
         work_key="daily" if case in {"nul", "surrogate"} else work_key,
         principal_ids=(principal.principal_id,),
         owner_sender=None if case.startswith("route") else (human if case == "spoofed" else me),
-    ) is (case in {"addressed", "departed-agent", "departed-human", "media", "route", "silent-addressed"})
+    ) is (
+        case in {"addressed", "departed-agent", "departed-human", "media", "route", "route-preview", "silent-addressed"}
+    )
 
     if case in {"blank", "nul", "surrogate", "oversize"}:
         key = await bot.orchestrator.event_journal_store().backend.read(

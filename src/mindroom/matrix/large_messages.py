@@ -20,6 +20,7 @@ from aiohttp import ClientConnectionError
 
 from mindroom.constants import (
     ATTACHMENT_IDS_KEY,
+    AUTOMATION_ORIGIN_KEY,
     HOOK_MESSAGE_RECEIVED_DEPTH_KEY,
     HOOK_SOURCE_KEY,
     ORIGINAL_SENDER_KEY,
@@ -100,6 +101,7 @@ _PASSTHROUGH_CONTENT_KEYS = frozenset(
         HOOK_SOURCE_KEY,
         SKIP_MENTIONS_KEY,
         SOURCE_KIND_KEY,
+        AUTOMATION_ORIGIN_KEY,
         ATTACHMENT_IDS_KEY,
         HOOK_MESSAGE_RECEIVED_DEPTH_KEY,
         ORIGINAL_SENDER_KEY,

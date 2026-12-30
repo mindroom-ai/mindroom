@@ -403,14 +403,21 @@ class TurnStore:
             self.retry_when_claim_releases(room_id, turn_record.source_event_ids)
         return result if isinstance(result, turn_rows.PendingTurn) else None
 
-    async def record_placeholder(self, turn_record: TurnRecord, response_event_id: str) -> None:
-        """Record the visible message an unfinished turn's answer streams into or was recovered as."""
+    async def record_placeholder(
+        self,
+        turn_record: TurnRecord,
+        response_event_id: str,
+        *,
+        accepted_schedule_route: bool = False,
+    ) -> None:
+        """Checkpoint a visible response ID, discharging the steward if Matrix accepted a schedule route."""
         turn_key = turn_record.turn_key
         assert turn_key is not None, "a placeholder belongs to a stored turn"
         await self.deps.turn_records.write(
             turn_rows.record_placeholder,
             turn_key=turn_key,
             response_event_id=response_event_id,
+            schedule_route=(self.deps.principal_id, turn_record.source_event_ids) if accepted_schedule_route else None,
         )
 
     async def record_command_checkpoint(
