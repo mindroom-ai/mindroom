@@ -472,25 +472,34 @@ async def _consume_frame(
         nonlocal complete
         complete = True
 
-    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS), asyncio.TaskGroup() as tasks:
-        runner = tasks.create_task(session.run())
-        try:
-            while not complete:
-                batch = await session.next_batch()
-                if batch is not None:
-                    seen.extend(batch.records)
-                facts = await _consume_one_ingestion_batch(
-                    session,
-                    bot.journal_principal(),
-                    account_id=bot.matrix_id.full_id,
-                    before_admission=bot._before_ingestion_admission,
-                    after_admission=bot._after_ingestion_admission,
-                    after_sync=after_sync,
-                )
-                if facts is None:
-                    await session.wait_for_work()
-        finally:
-            runner.cancel()
+    async def consume() -> None:
+        while not complete:
+            batch = await session.next_batch()
+            if batch is not None:
+                seen.extend(batch.records)
+            facts = await _consume_one_ingestion_batch(
+                session,
+                bot.journal_principal(),
+                account_id=bot.matrix_id.full_id,
+                before_admission=bot._before_ingestion_admission,
+                after_admission=bot._after_ingestion_admission,
+                after_sync=after_sync,
+            )
+            if facts is None:
+                await session.wait_for_work()
+
+    consumer = asyncio.create_task(consume())
+    runner = asyncio.create_task(session.run())
+    try:
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+            done, _ = await asyncio.wait((runner, consumer), return_when=asyncio.FIRST_COMPLETED)
+            if runner in done:
+                runner.result()
+            await consumer
+    finally:
+        runner.cancel()
+        consumer.cancel()
+        await asyncio.gather(runner, consumer, return_exceptions=True)
     return seen
 
 
