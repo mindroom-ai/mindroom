@@ -21,11 +21,7 @@ from mindroom.embeddings.errors import (
     extract_classified_embedder_detail,
 )
 from mindroom.embeddings.factory import create_configured_embedder
-from mindroom.embeddings.health_state import (
-    INERT_EMBEDDER_HEALTH_RECORDER,
-    capture_embedder_health_recorder,
-    get_embedder_failure,
-)
+from mindroom.embeddings.health_state import capture_embedder_health_recorder, get_embedder_failure
 from mindroom.embeddings.openai_embedder import _MAX_TEXTS_PER_REQUEST, OpenAIEmbedder
 from mindroom.memory.contracts import MemoryPolicyError
 from tests.runtime_fixture_helpers import test_runtime_paths
@@ -139,7 +135,7 @@ async def test_aembed_rechecks_before_sending_next_batch(tmp_path: Path) -> None
     embedder = create_configured_embedder(
         config,
         paths,
-        health_recorder=INERT_EMBEDDER_HEALTH_RECORDER,
+        health_recorder=capture_embedder_health_recorder(),
         check_attempt=Mock(side_effect=[None, MemoryPolicyError()]),
     )
     assert isinstance(embedder, OpenAIEmbedder)

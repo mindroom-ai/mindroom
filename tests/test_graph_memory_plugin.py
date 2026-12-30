@@ -1002,7 +1002,10 @@ async def test_recall_uses_learned_facts_from_the_completed_prompt(
         outcome = await memory.search_agent_memories("Project Atlas", *args, execution_identity=bob)
         assert outcome.results == ([] if agent == "private" else [{"memory": _ATLAS_FACT}])
         assert outcome.degraded_reason is None
-    await _assert_generation_reuse(config, paths, agent, _ATLAS_FACT)
+    for generation, expected in ((1, []), (0, [{"memory": _ATLAS_FACT}])):
+        config.knowledge_graph.generation = generation
+        async with _turn(config, paths, agent):
+            assert (await memory.search_agent_memories("Project Atlas", *args, limit=1)).results == expected
     assert not (paths.storage_root / "knowledge_graph").exists()
 
 
@@ -1228,17 +1231,6 @@ async def test_parallel_edge_failure_drains_sibling_before_retiring_provider(
                 assert isinstance(result, MemoryBackendUnavailableError)
                 assert settled.is_set()
                 close.assert_awaited_once()
-
-
-async def _assert_generation_reuse(config: Config, paths: RuntimePaths, agent: str, fact: str) -> None:
-    async def search() -> list[MemoryResult]:
-        async with _turn(config, paths, agent):
-            return (await memory.search_agent_memories("Project Atlas", agent, config, paths, limit=1)).results
-
-    config.knowledge_graph.generation = 1
-    assert await search() == []
-    config.knowledge_graph.generation = 0
-    assert await search() == [{"memory": fact}]
 
 
 @pytest.mark.asyncio
