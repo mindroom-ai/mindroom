@@ -1238,6 +1238,88 @@ async def test_off_room_marked_caption_cannot_supersede_the_neighboring_photo(
     ) is (following != "joined")
 
 
+async def test_newer_bare_media_submission_does_not_supersede_an_image_loading_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unaddressed media close cannot replace an earlier turn whose image is absent from text history."""
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        seed_source=False,
+        scripts={"default": [answer("First photo."), answer("Next two.")]},
+    )
+    turn.bot.config.agents["general"].thread_mode = "thread"
+    room = _room()
+    room.members_synced = True
+    turn.bot.client.rooms[_ROOM] = room
+    thread = "$thread:localhost"
+    visible = [
+        make_visible_message(event_id=thread, sender=_REQUESTER, body="Thread root", timestamp=1),
+        make_visible_message(sender=_AGENT_ID, body="Earlier reply", timestamp=2, thread_id=thread),
+    ]
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def read_history(*_args: object, **_kwargs: object) -> ThreadHistoryResult:
+        return thread_history_result(visible, is_full_history=True)
+
+    async def read_dispatch_history(*args: object, **kwargs: object) -> ThreadHistoryResult:
+        entered.set()
+        await release.wait()
+        return await read_history(*args, **kwargs)
+
+    monkeypatch.setattr(ConversationResolver, "fetch_thread_history", read_history)
+    monkeypatch.setattr(ConversationResolver, "_dispatch_thread_snapshot", read_dispatch_history)
+    photos = {"earlier": image_bytes((73, 53)), "open": image_bytes((79, 59)), "close": image_bytes((83, 61))}
+
+    async def download(mxc: str, **_kwargs: object) -> nio.DownloadResponse:
+        return nio.DownloadResponse(body=photos[mxc.rsplit("/", 1)[-1]], content_type="image/png", filename="photo.png")
+
+    turn.bot.client.download = AsyncMock(side_effect=download)
+
+    async def send_photo(name: str, timestamp: int, *, more: bool | None = None) -> None:
+        event_id = f"${name}:localhost"
+        content = {
+            "msgtype": "m.image",
+            "body": "photo.png",
+            "url": f"mxc://localhost/{name}",
+            "m.relates_to": {"rel_type": "m.thread", "event_id": thread},
+            MID_TURN_MODE_KEY: "queue",
+        }
+        if more is not None:
+            content[SUBMISSION_CONTENT_KEY] = {"id": "next-send", "more": more}
+        visible.append(
+            make_visible_message(
+                event_id=event_id,
+                sender=_REQUESTER,
+                content=content,
+                timestamp=timestamp,
+                thread_id=thread,
+            ),
+        )
+        await _dispatch_room_message(turn, event_id, timestamp, content, kind=EventKind.MEDIA)
+        gate = turn.bot._coalescing_gate
+        while gate.lanes.has_pending_source_event(event_id):  # noqa: ASYNC110 - wait for real lane handoff
+            await asyncio.sleep(0.001)
+
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        try:
+            await send_photo("earlier", 1_000)
+            await entered.wait()
+            await send_photo("open", 1_020, more=True)
+            await send_photo("close", 1_040, more=False)
+        finally:
+            release.set()
+        await drain_coalescing(turn.bot)
+
+    assert [_current_images(request) for request in turn.models["default"].requests] == [
+        [photos["earlier"]],
+        [photos["open"], photos["close"]],
+    ]
+    await _assert_settled(turn, "$earlier:localhost")
+
+
 @pytest.mark.usefixtures("tools")
 async def test_live_debounce_cannot_cut_off_a_ready_submission_close(
     tmp_path: Path,

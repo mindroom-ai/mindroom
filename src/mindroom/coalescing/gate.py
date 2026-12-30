@@ -1060,13 +1060,13 @@ class CoalescingGate:
                     refresh(closer, address)
 
     def queued_submission_for_another(self, room_id: str, source_event_id: str) -> bool | None:
-        """Give replay checking the effective address of a close the gate still owns."""
+        """Give replay checking the effective address of a queued close, if known."""
         for key, gate in self._gates.items():
             if key.room_id == room_id:
                 for window in self._queued_windows(gate):
                     for group in window:
                         if group[-1].source_event_id == source_event_id:
-                            return self._submission_for_another(group)
+                            return pending_event_addressing(self._submission_address(group))
         return None
 
     def _busy_conversation_key(self, key: CoalescingKey, admission: _QueuedEvent) -> CoalescingKey:
