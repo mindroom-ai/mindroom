@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import threading
 import time
 from dataclasses import replace
@@ -34,19 +35,23 @@ from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.constants import ROUTER_AGENT_NAME, RuntimePaths, resolve_runtime_paths
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import ModelMetrics, ProviderCall, RunMetrics, TokenCounts
+from mindroom.providers.identity import model_identity
 from mindroom.providers.registry import build_model_provider
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
+from mindroom.usage import stats_storage
 from mindroom.usage.settlement import price_run_usage
 from tests.budget_helpers import set_month_spend
 from tests.identity_helpers import fixture_entity_matrix_id
 from tests.matrix_state_helpers import persist_owner_account
-from tests.support.sessions import persist_session
+from tests.support.sessions import persist_runs, persist_session
 from tests.support.usage import usage_paths
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
     from pathlib import Path
+
+    from mindroom.session_storage.schema import TableNames
 
 ALICE = "@alice:example.test"
 ALICE_BRIDGE = "@telegram-alice:example.test"
@@ -124,6 +129,31 @@ def _monitor(
         **{"min_scan_interval_seconds": 0, "scan_spacing_factor": 0, **timing},
     )
     return monitor, current
+
+
+def _priced_store(monitor: BudgetMonitor, config: Config) -> Callable[[str, int, datetime], None]:
+    config.agents.update(code=AgentConfig(display_name="Code"), unused=AgentConfig(display_name="Unused"))
+    config.models["astra"].pricing = ModelPricing(input=1, output=0)
+    model = model_identity(config.models["astra"])
+    storage = create_session_storage("code", config, monitor.runtime_paths, None)
+    session = ConversationSession(kind="agent", session_id="session-1", owner_id="code")
+
+    def save(run_id: str, tokens: int, when: datetime) -> None:
+        persist_runs(
+            storage,
+            session,
+            RunRecord(
+                run_id=run_id,
+                user_id=ALICE,
+                status=RunStatus.completed,
+                model_provider=model.provider,
+                model=model.id,
+                created_at=int(when.timestamp()),
+                metrics=RunMetrics(tokens=TokenCounts(input_tokens=tokens).with_totals()),
+            ),
+        )
+
+    return save
 
 
 def _decide(monitor: BudgetMonitor, requester_id: str | None, model_name: str) -> str:
@@ -438,6 +468,105 @@ async def test_scan_failure_keeps_previous_snapshot_and_reply_costs(
     finally:
         release_retry.set()
         await monitor.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("busy", [True, False], ids=["busy", "ordinary-partial"])
+async def test_requested_recount_recovers_busy_storage_but_does_not_retry_ordinary_partial(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    busy: bool,
+) -> None:
+    clock, config = _Clock(), _config()
+    monitor, _current = _monitor(tmp_path, config, clock)
+    save = _priced_store(monitor, config)
+    save("initial", 375_000, OCTOBER)
+    attempts = 0
+    read_stored_usage = stats_storage.read_stored_usage
+    retry_waiting, release_retry = asyncio.Event(), asyncio.Event()
+
+    def read(path: Path, names: TableNames, *, since: float | None) -> object:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 2:
+            message = "database is locked" if busy else "disk I/O error"
+            raise sqlite3.OperationalError(message)
+        return read_stored_usage(path, names, since=since)
+
+    async def sleep(_delay: float) -> None:
+        retry_waiting.set()
+        await release_retry.wait()
+
+    monkeypatch.setattr(stats_storage, "read_stored_usage", read)
+    monkeypatch.setattr(monitor_module, "time", SimpleNamespace(monotonic=lambda: 0.0))
+    monkeypatch.setattr(
+        monitor_module,
+        "asyncio",
+        SimpleNamespace(to_thread=asyncio.to_thread, wait_for=asyncio.wait_for, sleep=sleep),
+    )
+    await monitor.sync(config)
+    try:
+        await _until(lambda: monitor.status().snapshot is not None)
+        previous = monitor.status().snapshot
+        assert previous is not None
+        assert previous.unavailable_sources == 1  # An unused configured agent has not created a store.
+        assert monitor._spend_usd(ALICE) == 0.375
+        clock.now += timedelta(seconds=1)
+        save("live", 125_000, clock.now)
+        monitor.response_finished(ALICE, 0.125, clock.now)
+        save("overlapping", 250_000, OCTOBER)
+        monitor.response_finished(ALICE, 0.25, OCTOBER - timedelta(seconds=1))
+        await _until(lambda: attempts == 2 and not monitor._scan_in_flight)
+        if busy:
+            assert monitor.status().snapshot is previous
+            assert monitor._spend_usd(ALICE) == 0.50
+            await _until(retry_waiting.is_set)
+            release_retry.set()
+            await _until(lambda: monitor._spend_usd(ALICE) == 0.75)
+            assert attempts == 3
+        else:
+            snapshot = monitor.status().snapshot
+            assert snapshot is not None
+            assert snapshot.unavailable_sources > 0
+            assert monitor._spend_usd(ALICE) == 0.0
+            assert not retry_waiting.is_set()
+        assert not monitor._wake.is_set()
+    finally:
+        release_retry.set()
+        await monitor.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["startup", "repricing", "rollover", "scheduled"])
+async def test_busy_recount_can_publish_partial_spend(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    clock, config = _Clock(), _config()
+    monitor, current = _monitor(tmp_path, config, clock)
+    save = _priced_store(monitor, config)
+    save("initial", 375_000, OCTOBER)
+    if case != "startup":
+        await monitor._scan(requested=True)
+        assert monitor._spend_usd(ALICE) == 0.375
+    if case == "repricing":
+        config = current[0] = config.model_copy(deep=True)
+        config.models["astra"].pricing = ModelPricing(input=2, output=0)
+    elif case == "rollover":
+        clock.now = datetime(2026, 11, 1, tzinfo=UTC)
+
+    def read(*_args: object, **_kwargs: object) -> object:
+        message = "database is locked"
+        raise sqlite3.OperationalError(message)
+
+    monkeypatch.setattr(stats_storage, "read_stored_usage", read)
+    timing = await monitor._scan(requested=case != "scheduled")
+    assert timing is not None
+    assert monitor.spend_ready_for(config)
+    assert monitor._spend_usd(ALICE) == 0.0
+    assert timing[2] is (case != "scheduled")
 
 
 @pytest.mark.asyncio

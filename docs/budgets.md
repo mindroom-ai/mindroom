@@ -81,7 +81,7 @@ A completed agent or team reply with a known cost usually counts as soon as it f
 A reply that stops, fails, resumes after approval or restart, overlaps a recount, or has incomplete cost details counts once spend is recounted from recorded usage soon after it ends.
 A composer edit (`composer_edit`) with complete cost details counts immediately, even on a model refusal, unless it overlaps a recount.
 Composer edits that overlap a recount or have incomplete cost details count once spend is recounted from recorded usage.
-If a requested recount fails, MindRoom retries it after a delay rather than waiting for the next scheduled recount.
+If a requested recount fails or encounters a busy database, MindRoom retries it after a delay rather than waiting for the next scheduled recount.
 Other usage, such as delegated agents, voice calls, and other helper work, counts at the next recount: at startup, about every six hours, when the month starts, when budgets are turned on, and after a config change that adds or removes agents or teams, makes an agent private or shared, or changes model prices, bot accounts, the internal user, or bridge aliases.
 A reply that already started finishes on its model; once the spend reaches the cap, subsequent replies use the fallback.
 
