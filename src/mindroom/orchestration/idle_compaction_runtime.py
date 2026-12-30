@@ -31,7 +31,7 @@ from mindroom.history.storage import remove_history_of_redacted_events
 from mindroom.history.summary_call import SummaryBudgetExceededError
 from mindroom.history.types import HistoryScope
 from mindroom.history.warm_frames import has_fork_frame, warm_frame_key
-from mindroom.llm.request_context import bind_llm_request_log_context, bind_logging_config
+from mindroom.llm.request_context import bind_llm_request_log_context
 from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.providers import registry as provider_registry
 from mindroom.thread_tags import RESOLVED_THREAD_TAG, ThreadTagsError, get_thread_tag_content, parse_thread_tag_record
@@ -167,12 +167,7 @@ class IdleCompactionService:
     async def _process_candidate(self, key: _CandidateKey, candidate: _PendingCandidate) -> None:
         correlation_id = f"idle-compact:{uuid4().hex}"
         log_context = _idle_log_context(key, candidate, correlation_id)
-        with (
-            bind_logging_config(self.config_provider),
-            bound_log_context(**log_context),
-            bind_llm_request_log_context(**log_context),
-            ExitStack() as owner_logs,
-        ):
+        with bound_log_context(**log_context), bind_llm_request_log_context(**log_context), ExitStack() as owner_logs:
             try:
                 await self._attempt(key, candidate, correlation_id, owner_logs)
             except ConversationChangedError:

@@ -14118,6 +14118,8 @@ visibility = ["mindroom._headless_workflow", "mindroom.workflow_runs.peer_delive
 [[modules]]
 path = "mindroom.api.mcp_gateway"
 depends_on = [
+    "mindroom.llm",
+    "mindroom.api.openai_compat",
     "mindroom.api.auth",
     "mindroom.api.config_lifecycle",
     "mindroom.api.mcp_clients",
@@ -19356,6 +19358,7 @@ visibility = ["mindroom.reactive_triggers.service"]
 [[modules]]
 path = "mindroom.reactive_triggers.service"
 depends_on = [
+    "mindroom.llm",
     "mindroom.agent_activity.recorder",
     "mindroom.event_journal",
     "mindroom.matrix.agent_authored",

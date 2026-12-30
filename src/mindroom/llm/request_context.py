@@ -42,11 +42,11 @@ _REQUEST_HEADERS: ContextVar[Callable[[], Mapping[str, str]] | None] = ContextVa
 )
 
 
-_LOGGING_CONFIG: ContextVar[Callable[[], Config] | None] = ContextVar("mindroom_logging_config", default=None)
+_LOGGING_CONFIG: ContextVar[Callable[[], Config | None] | None] = ContextVar("mindroom_logging_config", default=None)
 
 
 @contextmanager
-def bind_logging_config(provider: Callable[[], Config] | None) -> Iterator[None]:
+def bind_logging_config(provider: Callable[[], Config | None] | None) -> Iterator[None]:
     """Bind a publication source for logging only, without changing runtime authorization or routing."""
     token = _LOGGING_CONFIG.set(provider)
     try:
