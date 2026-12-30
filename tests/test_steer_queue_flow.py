@@ -56,7 +56,7 @@ from mindroom.mid_turn import MidTurnMode
 from mindroom.owner_run_options import restore_owner_run
 from mindroom.prompts import QUEUED_MESSAGE_NOTICE_TEXT
 from mindroom.response_payload_preparation import _STEER_CONTINUATION_LINE, _steered_follow_up_prompt
-from mindroom.routing_judgment import ResponderSelection
+from mindroom.router.judgment import ResponderSelection
 from mindroom.teams.presentation import NO_TEAM_RESPONSE
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import follow_up_envelope

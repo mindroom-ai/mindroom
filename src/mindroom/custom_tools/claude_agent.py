@@ -33,7 +33,7 @@ from mindroom.providers.names import ROUTE_PROVIDERS
 from mindroom.runtime_shutdown import close_at_process_shutdown
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.context_scope import current_call, current_requester_id, get_tool_runtime_context
-from mindroom.tools.native_helpers import validate_action_params
+from mindroom.tool_system.native_helpers import validate_action_params
 
 if TYPE_CHECKING:
     from pathlib import Path

@@ -20,7 +20,7 @@ import humanize
 import nio
 from cron_descriptor import Options, get_description
 from croniter import CroniterError, croniter
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator
 from pydantic.json_schema import SkipJsonSchema  # noqa: TC002 - pydantic resolves field annotations at runtime
 
 from mindroom.approval import manager as approval_manager
@@ -196,13 +196,24 @@ def _shift_cron_weekdays(field: str, shift: int) -> str | None:
     return ",".join(str(day) for day in sorted({(day + shift) % 7 for day in days}))
 
 
+def _validate_skip_if_running(
+    schedule_type: str | None,
+    value: bool,
+    *,
+    error_type: type[Exception] = SchedulingError,
+) -> bool:
+    """Reject the recurring-only option consistently on persisted and user-facing paths."""
+    if schedule_type == "once" and value:
+        msg = "skip_if_running is only valid for recurring schedules"
+        raise error_type(msg)
+    return value
+
+
 # LEGACY_COMPAT: Scheduled workflows without an explicit new-thread setting.
 # Legacy format: Scheduled workflows omitted new_thread and therefore reused their persisted thread by default.
 # Last legacy release: v2026.3.109; replacement: v2026.3.110 persisted explicit thread-creation mode.
 # Handling: Pydantic defaults missing new_thread to false, preserving the old same-thread behavior.
 # Coverage: tests/test_workflow_scheduling.py::TestWorkflowSerialization::test_workflow_old_payload_defaults_new_thread_false.
-
-
 # LEGACY_COMPAT: Scheduled workflows without a history limit.
 # Legacy format: Scheduled workflows omitted history_limit and exposed the full available thread history.
 # Last legacy release: v2026.7.136; replacement: v2026.7.137 persisted the optional history bound.
@@ -264,6 +275,14 @@ class ScheduledWorkflow(BaseModel):
     # Coverage: tests/test_workflow_scheduling.py::TestWorkflowSerialization::test_legacy_workflow_json_is_byte_identical,
     #   tests/test_workflow_scheduling.py::TestCronSchedule::test_local_time_cron_round_trips_and_tracks_dst.
     cron_timezone: SkipJsonSchema[str | None] = Field(default=None, exclude_if=lambda value: value is None)
+
+    # Omit the default so existing checkpoint and transaction digests stay stable.
+    skip_if_running: SkipJsonSchema[bool] = Field(default=False, exclude_if=lambda value: not value)
+
+    @field_validator("skip_if_running")
+    @classmethod
+    def _skip_if_running_requires_cron(cls, value: bool, info: ValidationInfo) -> bool:
+        return _validate_skip_if_running(info.data.get("schedule_type"), value, error_type=ValueError)
 
     @field_validator("execute_at")
     @classmethod
@@ -466,6 +485,7 @@ def build_edited_scheduled_workflow(
     execute_at: datetime | None = None,
     cron_expression: str | None = None,
     silent: bool | None = None,
+    skip_if_running: bool | None = None,
 ) -> ScheduledWorkflow:
     """Build a validated patch-style workflow edit while preserving immutable metadata."""
     if schedule_type and schedule_type != existing_workflow.schedule_type:
@@ -492,18 +512,23 @@ def build_edited_scheduled_workflow(
             _raise_schedule_edit_error("cron_expression is required for cron schedules")
         resolved_execute_at = None
 
-    message_value = (message if message is not None else existing_workflow.message).strip()
-    if not message_value:
+    message_value = existing_workflow.message if message is None else message.strip()
+    if not message_value.strip():
         _raise_schedule_edit_error("message cannot be empty")
-    description_value = (description if description is not None else existing_workflow.description).strip()
     return existing_workflow.model_copy(
         update={
             "execute_at": resolved_execute_at,
             "cron_schedule": cron_schedule,
             "message": message_value,
-            "description": description_value or message_value,
+            "description": existing_workflow.description
+            if description is None
+            else (description.strip() or message_value),
             "room_id": room_id,
             "silent": existing_workflow.silent if silent is None else silent,
+            "skip_if_running": _validate_skip_if_running(
+                existing_workflow.schedule_type,
+                existing_workflow.skip_if_running if skip_if_running is None else skip_if_running,
+            ),
         },
     )
 
@@ -1122,7 +1147,7 @@ def _scheduled_task_response_text(
         delivery = "Room-level roots for findings/failures"
     else:
         delivery = "New thread per fire" if workflow.new_thread else "Current room/thread scope"
-    response_text += f"**Delivery:** {delivery}\n"
+    response_text += f"**Delivery:** {delivery}{'; Skip overlaps' if workflow.skip_if_running else ''}\n"
     return response_text + f"\n**Task ID:** `{task_id}`"
 
 
@@ -1163,6 +1188,7 @@ async def schedule_task(
     history_limit: int | None = None,
     silent: bool = False,
     model: str | None = None,
+    skip_if_running: bool | None = None,
 ) -> str:
     """Schedule a structured one-time or recurring workflow and return the confirmation.
 
@@ -1182,12 +1208,16 @@ async def schedule_task(
     if sum(value is not None for value in (execute_at, delay_seconds, cron)) != 1:
         _raise_schedule_edit_error("Provide exactly one of execute_at, delay_seconds, or cron.")
 
+    schedule_type: Literal["once", "cron"] = "once" if cron is None else "cron"
+    skip_if_running = _validate_skip_if_running(
+        schedule_type,
+        schedule_type == "cron" if skip_if_running is None else skip_if_running,
+    )
     task_timezone = (
         _validate_timezone(timezone) if timezone is not None else entity_timezone(config, context.agent_name)
     )
     resolved_execute_at = _parse_once_time(execute_at=execute_at, delay_seconds=delay_seconds, timezone=task_timezone)
     cron_schedule = _parse_cron_schedule(cron, cron_timezone=task_timezone) if cron is not None else None
-    schedule_type: Literal["once", "cron"] = "cron" if cron_schedule is not None else "once"
     cron_timezone = task_timezone if cron_schedule is not None else None
 
     await _validate_schedule_responders(context, message=message_value)
@@ -1209,6 +1239,7 @@ async def schedule_task(
         timezone=task_timezone,
         source_event_id=context.reply_to_event_id,
         cron_timezone=cron_timezone,
+        skip_if_running=skip_if_running,
     )
 
     try:
@@ -1502,6 +1533,7 @@ async def edit_scheduled_task(
     clear_history_limit: bool = False,
     silent: bool | None = None,
     model: str | None = None,
+    skip_if_running: bool | None = None,
 ) -> str:
     """Edit an existing scheduled task using structured patch semantics and return the confirmation.
 
@@ -1550,6 +1582,7 @@ async def edit_scheduled_task(
             execute_at=resolved_execute_at,
             cron_expression=cron,
             silent=silent,
+            skip_if_running=skip_if_running,
         )
         if existing == updated_workflow.model_copy(update={"created_by": existing.created_by}):
             _raise_schedule_edit_error("No changes specified for this scheduled task.")
@@ -1628,6 +1661,8 @@ async def list_scheduled_tasks(  # noqa: C901
             if workflow.history_limit is not None:
                 task_line += f"\n  History: {_history_limit_display(workflow.history_limit)}"
             task_line += f"\n  Mode: {'Silent' if workflow.silent else 'Visible'}"
+            if workflow.skip_if_running:
+                task_line += "; Skip overlaps"
             lines.append(task_line)
 
     if tasks:

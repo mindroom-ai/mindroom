@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from mindroom.hooks.types import EnrichmentItem
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.media_inputs import MediaInputs
-    from mindroom.participation import ParticipationGate
+    from mindroom.participation.gate import ParticipationGate
     from mindroom.response_lifecycle import QueuedHumanNoticeReservation
     from mindroom.response_payload_preparation import ResponsePayloadPreparation
     from mindroom.timing import DispatchPipelineTiming

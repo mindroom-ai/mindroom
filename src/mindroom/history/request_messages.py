@@ -8,28 +8,32 @@ from __future__ import annotations
 
 from collections import deque
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from itertools import islice, takewhile
-from typing import TYPE_CHECKING
+from types import NoneType
+from typing import TYPE_CHECKING, Any
 
 from mindroom.history.message_content import project_history_media_for_replay, with_tool_calls
 from mindroom.history.run_visibility import replays_in_scope
 from mindroom.history.summary_message import compaction_summary_message, is_scope_summary, summary_follows
 from mindroom.history.tool_pruning import apply_pruned_tool_outputs
 from mindroom.history.types import history_scope_state_from_metadata
+from mindroom.llm.media import Audio, File, Image, Video
+from mindroom.llm.message_meta import UNSET, InvalidStamp, MessageMeta, ModelProvenance
 from mindroom.llm.messages import (
+    Message,
     is_continuation_notice,
     is_media_follow_up,
     is_point_in_time_notice,
     is_queued_notice_message,
 )
+from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
 
     from mindroom.history.types import HistoryScope, ResolvedHistorySettings, ResolvedReplayPlan, ScopeSummary
-    from mindroom.llm.messages import Message
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.media_inputs import MediaInputs
     from mindroom.session_storage.types import ConversationSession
@@ -229,6 +233,88 @@ def filter_tool_calls(messages: Sequence[Message], max_tool_calls: int) -> list[
     return filtered
 
 
+# Compare exact type identities without invoking an unfamiliar type's metaclass.
+_REPLAY_SCALARS = {id(cls) for cls in (NoneType, bool, int, float, str, bytes)}
+# These are plain slotted dataclasses with no custom copy protocol.
+_REPLAY_FIELDS = {
+    id(cls): tuple(field.name for field in fields(cls))
+    for cls in (
+        Message,
+        MessageMetrics,
+        TokenCounts,
+        MessageMeta,
+        ModelProvenance,
+        InvalidStamp,
+        Image,
+        Audio,
+        File,
+        Video,
+    )
+}
+
+
+class _UnfamiliarReplayValueError(Exception):
+    """A value outside the plain replay graph needs the full copy protocol."""
+
+
+def _copy_replay_value(value: Any, memo: dict[int, Any]) -> Any:  # noqa: ANN401
+    """Copy plain replay data, registering shells before following references."""
+    cls = type(value)
+    if value is UNSET or id(cls) in _REPLAY_SCALARS:
+        return value
+    key = id(value)
+    if (existing := memo.get(key)) is not None:
+        return existing
+    if cls is list:
+        result: list[Any] = []
+        memo[key] = result
+        for item in value:
+            result.append(_copy_replay_value(item, memo))  # noqa: PERF401 - avoid a generator frame during recursion
+        return result
+    if cls is dict:
+        return _copy_replay_dict(value, memo)
+    if cls is tuple:
+        # A back-reference through a mutable object may already have completed this tuple.
+        items = tuple(_copy_replay_value(item, memo) for item in value)
+        unchanged = all(item is original for item, original in zip(items, value, strict=True))
+        return value if unchanged else memo.setdefault(key, items)
+    if (names := _REPLAY_FIELDS.get(id(cls))) is None:
+        raise _UnfamiliarReplayValueError
+    record = memo[key] = object.__new__(cls)
+    _copy_replay_fields(value, record, names, memo)
+    return record
+
+
+def _copy_replay_dict(value: dict[Any, Any], memo: dict[int, Any]) -> dict[Any, Any]:
+    """Copy the entries in order, only when the keys are plain scalars."""
+    result: dict[Any, Any] = {}
+    memo[id(value)] = result
+    for key, item in value.items():
+        if id(type(key)) not in _REPLAY_SCALARS:
+            raise _UnfamiliarReplayValueError
+        result[key] = _copy_replay_value(item, memo)
+    return result
+
+
+def _copy_replay_fields(value: object, record: object, names: tuple[str, ...], memo: dict[int, Any]) -> None:
+    """Fill the slots of a registered record, including frozen records with mutable contents."""
+    for name in names:
+        item = getattr(value, name)
+        if id(type(item)) not in _REPLAY_SCALARS:
+            item = _copy_replay_value(item, memo)
+        object.__setattr__(record, name, item)
+
+
+def _copy_request_history(history: Sequence[Message]) -> Sequence[Message]:
+    """Detach one attempt's replay graph; unfamiliar objects get the ordinary copy protocol for the entire graph."""
+    try:
+        return _copy_replay_value(history, {})
+    except (_UnfamiliarReplayValueError, AttributeError, RecursionError):
+        # Drop the partial copy before invoking any custom copy hooks.
+        pass
+    return deepcopy(history)
+
+
 def build_request(
     *,
     summary: ScopeSummary | None,
@@ -242,7 +328,11 @@ def build_request(
     never edits the prepared input a retried attempt reuses. Pass ``summary=None`` when the run replays no stored
     history; a run that replays the summary but no runs passes it with empty ``history``.
     """
-    return request_layout(summary=summary, history=deepcopy(history), turn=with_media(deepcopy(turn), media))
+    return request_layout(
+        summary=summary,
+        history=_copy_request_history(history),
+        turn=with_media(deepcopy(turn), media),
+    )
 
 
 def with_media(turn: TurnMessages, media: MediaInputs) -> TurnMessages:

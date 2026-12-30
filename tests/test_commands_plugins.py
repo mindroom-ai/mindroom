@@ -27,7 +27,7 @@ from mindroom.matrix.thread_membership import ThreadMembershipLookupError
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.plugin_api import CommandContext, command
 from mindroom.reply_lifecycle import WriteStage
-from mindroom.routing_judgment import ResponderSelection
+from mindroom.router.judgment import ResponderSelection
 from mindroom.thread_utils import has_multiple_non_agent_users_in_thread
 from mindroom.tool_system.plugin_imports import PluginValidationError
 from mindroom.tool_system.plugins import ConfigPlugins, config_plugins, prepare_plugins, publish_plugins

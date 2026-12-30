@@ -39,16 +39,16 @@ from mindroom.llm.messages import (
 from mindroom.llm.provider import complete, count_turn_usage
 from mindroom.logging_config import get_logger
 from mindroom.memory.prompting import strip_user_turn_time_prefix
-from mindroom.participation import PARTICIPATION_QUESTION, ParticipationDecision
+from mindroom.participation.gate import PARTICIPATION_QUESTION, ParticipationDecision
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
 
     from mindroom.agent_loop.model_loop import BeforeRequestHook, LoopState, RequestDecision
     from mindroom.llm.provider import ModelProvider
-    from mindroom.participation import ParticipationGate
+    from mindroom.participation.gate import ParticipationGate
 
-logger = get_logger(__name__)
+logger = get_logger("mindroom.participation_hook")
 
 _DECISION_INSTRUCTION = (
     f"{PARTICIPATION_QUESTION.instructions}\n"

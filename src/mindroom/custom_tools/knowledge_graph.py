@@ -17,7 +17,7 @@ from mindroom.knowledge_graph.scope import graph_scope
 from mindroom.knowledge_graph.store import knowledge_graph_store
 from mindroom.logging_config import get_logger
 from mindroom.tool_system.authoring import Toolkit
-from mindroom.tools.native_helpers import reject_unexpected_args, restrict_actions
+from mindroom.tool_system.native_helpers import reject_unexpected_args, restrict_actions
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable

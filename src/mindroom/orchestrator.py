@@ -466,6 +466,7 @@ class _MultiAgentOrchestrator:
             config_provider=lambda: self.config,
             bots=lambda: self.agent_bots,
             hooks=self.hook_registry_state.lifetime(),
+            event_journal=self.event_journal_store,
         )
         self.thread_snooze = ThreadSnoozeRuntimeCoordinator(
             runtime_paths=self.runtime_paths,
@@ -532,7 +533,11 @@ class _MultiAgentOrchestrator:
             self._computer_runtime,
             self._call_transcripts_runtime,
         )
-        self._skill_reviews = SkillReviewRunner(self.runtime_paths, lambda agent_name: self.agent_bots.get(agent_name))
+        self._skill_reviews = SkillReviewRunner(
+            self.runtime_paths,
+            lambda agent_name: self.agent_bots.get(agent_name),
+            logging_config_provider=lambda: self.config,
+        )
         self._automations = AutomationRunner(
             runtime_paths=self.runtime_paths,
             config_provider=lambda: self.config,

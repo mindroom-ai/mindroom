@@ -33,6 +33,7 @@ from . import (
     outbox,
     reads,
     replies,
+    reply_messages,
     turn_rows,
 )
 from .identity import agent_of_principal, decode_thread_id, encode_thread_id
@@ -244,13 +245,15 @@ def _apply_semantic_ingestion_disposition(
     principal_id: str,
     event: InboundEvent,
     projected: ProjectedEvent | None,
+    *,
+    projected_redactions: list[str],
 ) -> bool:
     """Admit or deduplicate one semantic event under the locked tenure."""
     state = _claim_membership_state(transaction, principal_id, event.room_id)
     if event.kind in TURN_BACKED_KINDS and state.departure_fenced:
         _admit_suppressed_semantic_identity(transaction, principal_id, event)
         return False
-    semantic_result = _admit(transaction, principal_id, event, projected)
+    semantic_result = _admit(transaction, principal_id, event, projected, projected_redactions=projected_redactions)
     if semantic_result is AdmissionResult.DUPLICATE:
         retained = _require_matching_semantic_event(transaction, principal_id, event)
         if retained["kind"] == EventKind.OPAQUE_HISTORY and projected is not None:
@@ -324,6 +327,8 @@ def _apply_ingestion_disposition(
     transaction: Transaction,
     principal_id: str,
     admission: IngestionRecordAdmission,
+    *,
+    projected_redactions: list[str],
 ) -> bool:
     """Apply one validated record effect, returning whether it dispatches."""
     disposition = admission.disposition
@@ -356,6 +361,7 @@ def _apply_ingestion_disposition(
         principal_id,
         cast("InboundEvent", admission.event),
         admission.projected,
+        projected_redactions=projected_redactions,
     )
 
 
@@ -386,8 +392,14 @@ def admit_ingestion_batch(
             raise IngestionBatchSequenceError
         return AdmissionFacts(False, False, tuple(AdmissionFacts(False, False) for _ in admission.records))
     facts = []
+    projected_redactions: list[str] = []
     for record in admission.records:
-        semantic_new = _apply_ingestion_disposition(transaction, principal_id, record)
+        semantic_new = _apply_ingestion_disposition(
+            transaction,
+            principal_id,
+            record,
+            projected_redactions=projected_redactions,
+        )
         if semantic_new and record.event is not None:
             _snapshot_interactive_source(
                 transaction,
@@ -400,6 +412,14 @@ def admit_ingestion_batch(
                 ),
             )
         facts.append(AdmissionFacts(True, semantic_new))
+    # An earlier redaction callback would drain even the debt of a later record or another room.
+    if projected_redactions and not reply_messages.has_deletion_endings(transaction, principal_id):
+        # New redactions are not turn sources, so there is no turn or approval replay to settle.
+        journal_rows.settle_many(transaction, principal_id, tuple(projected_redactions))
+        settled = set(projected_redactions)
+        for index, record in enumerate(admission.records):
+            if record.event is not None and record.event.event_id in settled:
+                facts[index] = AdmissionFacts(True, False)
     return AdmissionFacts(True, any(f.semantic_event_new for f in facts), tuple(facts))
 
 
@@ -901,6 +921,8 @@ def _admit(
     principal_id: str,
     event: InboundEvent,
     projected: ProjectedEvent | None,
+    *,
+    projected_redactions: list[str] | None = None,
 ) -> AdmissionResult:
     """Insert, deduplicate, and project one event in a single transaction.
 
@@ -948,6 +970,7 @@ def _admit(
             receipt_order=int(row["receipt_order"]),
             membership_epoch=epoch,
             settle_redacted_arrival=True,
+            projected_redactions=projected_redactions if actionable and event.kind is EventKind.REDACTION else None,
         )
     return AdmissionResult.ADMITTED
 
@@ -1024,6 +1047,7 @@ def _project_with_redactions(
     receipt_order: int,
     membership_epoch: int,
     settle_redacted_arrival: bool,
+    projected_redactions: list[str] | None = None,
 ) -> None:
     """Project one event and apply the redaction authority it reports, in this transaction.
 
@@ -1031,6 +1055,8 @@ def _project_with_redactions(
     login of it. An event that arrives already redacted ends the replies that
     lost their last source to it, and with ``settle_redacted_arrival`` its own
     pending row retires, as admission does for the event it just admitted.
+
+    With a batch collector, record the admitted redaction's ID only after its deletion took effect.
     """
     redacted_event_id = project(
         transaction,
@@ -1049,6 +1075,8 @@ def _project_with_redactions(
             event_id=redacted_event_id,
             receipt_order=receipt_order,
         )
+        if projected_redactions is not None and projected.event_type == "m.room.redaction":
+            projected_redactions.append(projected.event_id)
         return
     if settle_redacted_arrival:
         _settle_redacted_turn_source(

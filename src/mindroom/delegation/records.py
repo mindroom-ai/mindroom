@@ -38,7 +38,7 @@ from mindroom.tool_system.worker_routing import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping
+    from collections.abc import Iterator, Mapping, Sequence
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -304,7 +304,14 @@ class DelegationRecordOwner:
         event: DelegationEvent,
     ) -> None:
         """Append one full, redacted event and refresh the record's exports."""
-        await run_blocking_until_complete(self._append_event, handle, event)
+        await run_blocking_until_complete(self._append_snapshot_prefix, handle, (event,), 0)
+
+    async def reconcile_snapshot(self, handle: DelegationRecordHandle, events: Sequence[DelegationEvent]) -> None:
+        """Replay an ordered snapshot, sharing the first successful repair across consecutive ordinary duplicates."""
+        index = 0
+        while index < len(events):
+            # Cancellation drains only the current operation, never a later new event in the snapshot.
+            index = await run_blocking_until_complete(self._append_snapshot_prefix, handle, events, index)
 
     async def finish(
         self,
@@ -422,17 +429,27 @@ class DelegationRecordOwner:
             indexes = (_event_index(json.loads(line)["event_id"], prefix) for line in _committed_lines(handle, state))
             return max(indexes, default=0)
 
-    def _append_event(self, handle: DelegationRecordHandle, event: DelegationEvent) -> None:
+    def _append_snapshot_prefix(
+        self,
+        handle: DelegationRecordHandle,
+        events: Sequence[DelegationEvent],
+        index: int,
+    ) -> int:
         handle = self._validated_handle(handle)
         with _record_lock(handle):
             state = _load_state(handle)
+            event = events[index]
+            index += 1
             if isinstance(state, WorkspaceOnlyRecord):
-                return
+                return index
             if event.event_id is not None and _event_id_digest(event.event_id) in state.event_ids:
                 _sync_log(handle)
                 # A replay repairs the event export a crash may have left short, and a replayed status change the views.
-                _write_exports(handle, state, refresh=event.status is not None)
-                return
+                exported = _write_exports(handle, state, refresh=event.status is not None)
+                if exported and event.status is None and index < len(events):
+                    # The log is synced and the export repaired for these committed events under the same lock.
+                    index = _skip_snapshot_duplicates(events, index, set(state.event_ids))
+                return index
             _ensure_active(state.run)
             sequence = state.run["event_count"] + 1
             data, artifacts = _redacted_event_data(sequence=sequence, data=event.data)
@@ -454,6 +471,7 @@ class DelegationRecordOwner:
             _write_exports(handle, state, line, artifacts, refresh=refresh)
             if refresh:
                 _write_state(handle, state)
+            return index
 
     def _finish(
         self,
@@ -638,6 +656,16 @@ def _event_id_digest(event_id: str) -> str:
     return hashlib.blake2b(event_id.encode("utf-8", "surrogatepass"), digest_size=16).hexdigest()
 
 
+def _skip_snapshot_duplicates(events: Sequence[DelegationEvent], index: int, committed_ids: set[str]) -> int:
+    """Stop before a new event or status refresh, which needs its own durable operation."""
+    while index < len(events):
+        event = events[index]
+        if event.status is not None or event.event_id is None or _event_id_digest(event.event_id) not in committed_ids:
+            break
+        index += 1
+    return index
+
+
 def _event_index(event_id: object, prefix: str) -> int:
     """Return the integer ``event_id`` carries after ``prefix``, or 0 for an id of another shape."""
     if not isinstance(event_id, str) or not event_id.startswith(prefix):
@@ -778,12 +806,13 @@ def _write_exports(
     *,
     final: bool = False,
     refresh: bool = True,
-) -> None:
+) -> bool:
     """Write the workspace exports and the caller's receipt from the committed state, never reading them back.
 
     The event export is appended for each event; run.json and the receipt are rewritten only with ``refresh``.
     Worker code can replace these files or their directories at will, so a failed write is only logged.
     """
+    exported = True
     try:
         with _record_directory(handle) as record_fd:
             if artifacts:
@@ -799,12 +828,18 @@ def _write_exports(
                 _write_transcript(handle, record_fd, state)
     except (OSError, ValueError) as exc:
         logger.warning("delegation_record_export_failed", delegation_id=handle.locator.delegation_id, error=str(exc))
-    if not refresh:
-        return
-    try:
-        _write_receipt(handle, state.run)
-    except (OSError, ValueError) as exc:
-        logger.warning("delegation_receipt_export_failed", delegation_id=handle.locator.delegation_id, error=str(exc))
+        exported = False
+    if refresh:
+        try:
+            _write_receipt(handle, state.run)
+        except (OSError, ValueError) as exc:
+            logger.warning(
+                "delegation_receipt_export_failed",
+                delegation_id=handle.locator.delegation_id,
+                error=str(exc),
+            )
+            return False
+    return exported
 
 
 def _append_export(record_fd: int, line: bytes, *, size_before: int) -> bool:
