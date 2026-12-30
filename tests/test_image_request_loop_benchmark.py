@@ -114,7 +114,7 @@ async def test_dispatch_heartbeat_carries_a_late_log_tick_into_azure_preparation
             messages=benchmark.synthetic_histories(64)["grouped"],
             logging=True,
             iterations=1,
-            warmup=0,
+            warmup=1,
         )
 
     assert result.to_dispatch.peak_lag_ms.max == pytest.approx(29)
