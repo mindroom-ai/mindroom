@@ -1616,7 +1616,7 @@ async def test_live_opt_out_suppresses_pending_response_and_retry_payloads(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("queued_write", [1, 2], ids=["request", "response"])
-@pytest.mark.parametrize("disable", ["agent", "global"])
+@pytest.mark.parametrize("disable", ["agent", "global", "mixed"])
 async def test_queued_debug_write_obeys_disabling_reload(
     runtime_paths: RuntimePaths,
     wire: Wire,
@@ -1626,19 +1626,26 @@ async def test_queued_debug_write_obeys_disabling_reload(
 ) -> None:
     config = _debug_logging_config()
     live = config
-    disabled = config.model_copy(deep=True)
-    if disable == "agent":
-        disabled.agents["normal"].log_llm_requests = False
-    else:
-        disabled.debug.log_llm_requests = False
+    agent_disabled = config.model_copy(deep=True)
+    agent_disabled.agents["normal"].log_llm_requests = False
+    global_disabled = config.model_copy(deep=True)
+    global_disabled.debug.log_llm_requests = False
     loop = asyncio.get_running_loop()
     published = threading.Event()
     handoffs = 0
 
     def publish_reload() -> None:
         nonlocal live
-        live = disabled
+        live = global_disabled if disable == "global" else agent_disabled
         published.set()
+
+    def read_live() -> Config:
+        nonlocal live
+        snapshot = live
+        if disable == "mixed" and snapshot is agent_disabled:
+            # Move to another vetoed config after the queued writer reads its first snapshot.
+            live = global_disabled
+        return snapshot
 
     async def hold_write[Result](operation: Callable[..., Result], *args: object) -> Result:
         nonlocal handoffs
@@ -1662,7 +1669,7 @@ async def test_queued_debug_write_obeys_disabling_reload(
     response = load_golden(FIXTURE_ROOT / "openai_chat" / "plain_turn.json")["response_raw"]
     wire.replies.append(lambda _: encoded_response(response))
     calls: list[ProviderCall] = []
-    with bind_llm_request_log_context(agent_id="normal"), live_config_context(lambda: live):
+    with bind_llm_request_log_context(agent_id="normal"), live_config_context(read_live):
         provider = build_model_provider(config, runtime_paths)
         turn = await complete(
             provider,
@@ -1670,6 +1677,8 @@ async def test_queued_debug_write_obeys_disabling_reload(
         )
 
     assert published.is_set()
+    if disable == "mixed":
+        assert live is global_disabled
     assert wire.body()["messages"][-1]["content"] == "queued payload"
     [usage] = calls
     assert usage.tokens == turn.message.metrics.tokens

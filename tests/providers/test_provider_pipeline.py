@@ -2346,12 +2346,15 @@ async def test_request_log_names_the_model_config_and_takes_the_agent_from_the_c
     [("OpenAI", 1_000, 200, 0.8), ("Anthropic", 1_900, 1_100, 0.421053)],
     ids=["cache-inside-input", "cache-beside-input"],
 )
+@pytest.mark.parametrize("from_callback", [False, True], ids=["settings", "callback"])
 async def test_usage_telemetry_is_logged_without_the_request_log(
     tmp_path: Path,
     provider: str,
     context_tokens: int,
     uncached: int,
     ratio: float,
+    *,
+    from_callback: bool,
 ) -> None:
     """Every request reports its usage; Anthropic counts cached tokens beside the input, not inside it."""
     usage = MessageMetrics(
@@ -2366,6 +2369,8 @@ async def test_usage_telemetry_is_logged_without_the_request_log(
     identity = replace(_IDENTITY, provider=provider)
     inner = _ScriptedProvider([[UsageReported(usage), _turn(usage=usage)]], identity=identity)
     log = _request_log(tmp_path, enabled=False, provider=provider.lower())
+    if from_callback:
+        log = replace(log, debug=lambda: DebugConfig(log_llm_requests=False))
 
     with capture_logs() as logs, bind_llm_request_log_context(correlation_id="corr-1", full_prompt="private"):
         await drain(WrappedProvider(inner, partial(logged_stream, log=log)), ModelRequest(messages=[_user()]))

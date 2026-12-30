@@ -84,7 +84,7 @@ if TYPE_CHECKING:
     from mindroom.budgets.monitor import BudgetMonitor
     from mindroom.config.ai_policy import AIPurpose
     from mindroom.config.main import Config
-    from mindroom.config.models import ModelConfig
+    from mindroom.config.models import DebugConfig, ModelConfig
     from mindroom.constants import RuntimePaths
     from mindroom.llm.provider import ModelIdentity, ModelProvider, StreamEvent, TokenCounter
     from mindroom.providers.pipeline.fallback import FallbackEligibility
@@ -399,14 +399,18 @@ def _build_model_provider(
     logging_config_provider = current_logging_config_provider()
     agent_name = execution_identity.agent_name if execution_identity is not None else None
 
-    def payload_vetoed(*, provider_warnings: bool = False) -> bool:
+    def payload_vetoed(*, provider_warnings: bool = False, snapshot: Config | None = None) -> bool:
         return payload_logging_vetoed(
             config,
             agent_name,
             bound_scope=bound_scope,
-            logging_config_provider=logging_config_provider,
+            logging_config_provider=(lambda: snapshot) if snapshot is not None else logging_config_provider,
             provider_warnings=provider_warnings,
         )
+
+    def request_log_debug() -> DebugConfig | None:
+        live = logging_runtime_config(config, logging_config_provider=logging_config_provider) or config
+        return None if payload_vetoed(snapshot=live) else live.debug
 
     warning_payload_vetoed = partial(payload_vetoed, provider_warnings=True)
     build = partial(
@@ -417,9 +421,8 @@ def _build_model_provider(
         purpose=purpose,
         bound_scope=bound_scope,
         binding=binding,
-        payload_vetoed=payload_vetoed,
+        request_log_debug=request_log_debug,
         warning_payload_vetoed=warning_payload_vetoed,
-        logging_config_provider=logging_config_provider,
     )
     provider = build(model_name)
     chain = _fallback_chain(
@@ -626,9 +629,8 @@ def _build_single_provider(
     purpose: AIPurpose,
     bound_scope: AIPolicyScope | None,
     binding: StageBinding | None,
-    payload_vetoed: Callable[[], bool],
+    request_log_debug: Callable[[], DebugConfig | None],
     warning_payload_vetoed: Callable[[], bool],
-    logging_config_provider: Callable[[], Config | None] | None,
     fallback: bool = False,
 ) -> ModelProvider:
     """Return the provider of the model configured as ``model_name`` alone, without its fallback chain."""
@@ -665,8 +667,7 @@ def _build_single_provider(
     request_log = RequestLog(
         model_name=model_name,
         configured_provider=model_config.provider,
-        debug=lambda: (logging_runtime_config(config, logging_config_provider=logging_config_provider) or config).debug,
-        payload_vetoed=payload_vetoed,
+        debug=request_log_debug,
         warning_payload_veto=warning_payload_vetoed,
         storage_root=runtime_paths.storage_root,
         codex_usage_scope=user_codex_usage_scope(codex_owner, model_config.codex_connection) if codex_owner else None,

@@ -705,13 +705,13 @@ def _record_activity_answer(
     )
 
 
-def _debug_summary(config: Config, agent_name: str | None, *, failed: bool) -> str | None:
+def _debug_summary(config: Config, agent_name: str | None, *, failed: bool, live: Config | None = None) -> str | None:
     """Keep nested-call summaries and summarize opted-out payloads only in operator diagnostics."""
     if tool_call_summary_only():
         return tool_call_summary(failed=failed)
-    return (
-        tool_call_summary(failed=failed, label="Summary-only") if payload_logging_vetoed(config, agent_name) else None
-    )
+    if payload_logging_vetoed(config, agent_name, logging_config_provider=(lambda: live) if live is not None else None):
+        return tool_call_summary(failed=failed, label="Summary-only")
+    return None
 
 
 def _record_answer(
@@ -724,9 +724,10 @@ def _record_answer(
     """Record a call that answered: a failed outcome always, as a failure; a success when LLM requests are logged."""
     config = resolved_context.config
     failed = _answered_failure(result)
-    if not failed and not (logging_runtime_config(config) or config).debug.log_llm_requests:
+    live = None if failed else logging_runtime_config(config) or config
+    if live is not None and not live.debug.log_llm_requests:
         return
-    summary = _debug_summary(config, resolved_context.agent_name, failed=failed)
+    summary = _debug_summary(config, resolved_context.agent_name, failed=failed, live=live)
     arguments = {} if summary is not None else args
     if failed:
         record_tool_failure(

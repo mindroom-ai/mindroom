@@ -1417,23 +1417,42 @@ async def test_oauth_required_tool_result_is_recorded_when_debug_enabled(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_tool_success_logging_follows_live_debug_flag(tmp_path: Path) -> None:
-    """Disabling debug.log_llm_requests on a live reload immediately stops logging successful tool calls."""
+@pytest.mark.parametrize("mixed", [False, True], ids=["globally-disabled", "mixed-snapshots"])
+async def test_tool_success_logging_follows_live_debug_flag(tmp_path: Path, *, mixed: bool) -> None:
+    """Use one publication for the global success-record switch and the agent's payload veto."""
     runtime_context = _tool_runtime_context(tmp_path, log_llm_requests=True)
-    reloaded = runtime_context.config.model_copy(deep=True)
-    reloaded.debug.log_llm_requests = False
-    runtime_context = replace(runtime_context, config_provider=lambda: reloaded)
+    live = runtime_context.config
+    global_disabled = live.model_copy(deep=True)
+    global_disabled.debug.log_llm_requests = False
+    agent_disabled = live.model_copy(deep=True)
+    agent_disabled.agents["code"].log_llm_requests = False
+
+    def read_live() -> Config:
+        nonlocal live
+        snapshot = live
+        if snapshot is agent_disabled:
+            live = global_disabled
+        return snapshot
+
+    runtime_context = replace(runtime_context, config_provider=read_live)
     bridge = tool_policy(HookRegistry.empty())
 
     async def next_func(**_kwargs: object) -> str:
-        return "ok"
+        nonlocal live
+        live = agent_disabled if mixed else global_disabled
+        return "synthetic-success-result"
 
     with tool_runtime_context(runtime_context):
-        assert await bridge("echo", next_func, {}) == "ok"
+        assert await bridge("echo", next_func, {}) == "synthetic-success-result"
 
     flush_tool_call_logs()
     log_path = runtime_context.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
-    assert not log_path.exists()
+    if mixed:
+        [record] = [json.loads(line) for line in log_path.read_text().splitlines()]
+        assert record["success"] is True
+        assert "synthetic-success-result" not in repr(record)
+    else:
+        assert not log_path.exists()
 
 
 @pytest.mark.asyncio

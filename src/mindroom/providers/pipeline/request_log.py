@@ -60,20 +60,19 @@ logger = get_logger(__name__)
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class RequestLog:
-    """Log settings for a model config key and its authored provider."""
+    """Log settings for a model config key, with a live callback returning debug settings or None on veto."""
 
     model_name: str
     configured_provider: str
-    debug: DebugConfig | Callable[[], DebugConfig]
+    debug: DebugConfig | Callable[[], DebugConfig | None]
     storage_root: Path
     codex_usage_scope: str | None = None
     claude_explicit_profile: bool = False
-    payload_vetoed: Callable[[], bool] = no_payload_veto
-    warning_payload_veto: Callable[[], bool] | None = None
+    warning_payload_veto: Callable[[], bool] = no_payload_veto
 
     def warning_payload_vetoed(self) -> bool:
         """Check the diagnostic policy, which can be stricter than the full request log's policy."""
-        return (self.warning_payload_veto or self.payload_vetoed)()
+        return self.warning_payload_veto()
 
     def _log_failure(self, event: str, error: Exception, *, inner: ModelProvider | None = None, **context: str) -> None:
         # Neither the policy callback nor a logging processor may replace the provider's outcome.
@@ -86,8 +85,8 @@ class RequestLog:
     def _enabled_debug(self) -> DebugConfig | None:
         """Return the current logging settings unless either the global switch or an agent veto forbids writes."""
         source = self.debug
-        debug = cast("Callable[[], DebugConfig]", source)() if callable(source) else source
-        return debug if debug.log_llm_requests and not self.payload_vetoed() else None
+        debug = cast("Callable[[], DebugConfig | None]", source)() if callable(source) else source
+        return debug if debug is not None and debug.log_llm_requests else None
 
     def _write_if_enabled(self, write: Callable[[DebugConfig], None]) -> None:
         """Recheck live settings when the executor starts, before the writer does any work."""
