@@ -45,13 +45,13 @@ from mindroom.matrix_rtc.call_tools import CallAgentTooling, build_call_tools
 from mindroom.media_inputs import MediaInputs
 from mindroom.memory.auto_flush import _extract_memory_summary
 from mindroom.message_target import MessageTarget
-from mindroom.participation import ParticipationGate
+from mindroom.participation.gate import ParticipationGate
 from mindroom.providers import registry
 from mindroom.providers.assistant_turn import _stamp_model
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.response_turn import TurnSinks
-from mindroom.routing import suggest_responder
-from mindroom.routing_judgment import ResponderSelection
+from mindroom.router.judgment import ResponderSelection
+from mindroom.router.selection import suggest_responder
 from mindroom.runtime_state import clear_api_server_address, set_api_server_address
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
@@ -69,6 +69,7 @@ from mindroom.voice.handler import _process_transcription
 from tests.agno_parity.golden_files import sorted_keys, turn_message
 from tests.api.conftest import publish_api_config
 from tests.authorization_helpers import make_test_tool_runtime_context
+from tests.fakes.summary_model import formatted_summary
 from tests.identity_helpers import entity_ids
 from tests.runtime_fakes import openai_compat_app
 from tests.runtime_fixture_helpers import (
@@ -1016,7 +1017,9 @@ async def _run_participation_decision(root: Path) -> ScenarioOutput:
 
 
 _COMPACT_PROMPT = "Please compact our conversation before we continue."
-_COMPACTION_SUMMARY_TEXT = "Alice asked the assistant to compact the conversation; it scheduled compaction."
+_COMPACTION_SUMMARY_TEXT = formatted_summary(
+    "Alice asked the assistant to compact the conversation; it scheduled compaction.",
+)
 
 
 def answer_compaction(call: ModelCall) -> OwnedMessage:
@@ -1234,7 +1237,7 @@ SCENARIOS: dict[str, Scenario] = {
     ),
     **_structured_helper(
         "routing",
-        "mindroom.routing.suggest_responder",
+        "mindroom.router.selection.suggest_responder",
         _routing,
         '{"entity_name": "assistant", "reasoning": "Handbook questions."}',
     ),

@@ -285,7 +285,9 @@ async def olm_transport(
 @pytest.mark.asyncio
 async def test_first_contact_public_transport_delivers_authenticated_custom_event() -> None:
     async with olm_transport() as (client, peer, requests, _):
-        await _sender(client, pin_for(peer))(content={"secret": "value"})
+        with patch.object(client, "encrypted_to_device", wraps=client.encrypted_to_device) as encrypted_send:
+            await _sender(client, pin_for(peer))(content={"secret": "value"})
+        assert encrypted_send.await_args.kwargs == {"recipient_ed25519": pin_for(peer).ed25519}
         assert [item["path"].rsplit("/", 2)[-2:] for item in requests[:2]] == [["keys", "query"], ["keys", "claim"]]
         (put,) = wire_puts(requests)
         assert set(put["body"]["messages"]) == {RECIPIENT}
@@ -295,6 +297,28 @@ async def test_first_contact_public_transport_delivers_authenticated_custom_even
         assert decrypted.source["content"] == {"secret": "value"}
         assert decrypted.authenticated_sender.device_id == "CLOUD"
         assert not client.olm.device_store[RECIPIENT]["DESKTOP"].verified
+
+
+@pytest.mark.asyncio
+async def test_volatile_reply_uses_existing_olm_session(tmp_path: Path) -> None:
+    async with olm_transport(durable_path=tmp_path / "crypto") as (client, peer, requests, _):
+        send = _sender(client, pin_for(peer))
+        await send(content={})
+        requests.clear()
+        await send(content={"reply": True}, volatile=True)
+        (put,) = requests
+        assert wire_puts(requests) == [put]
+        assert (await decrypt_peer_put(client, peer, put)).source["content"] == {"reply": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", [{"authorize": lambda: True}, {"delivery_key": "journal-id"}])
+async def test_volatile_transport_rejects_scoped_delivery(scope: dict) -> None:
+    client = AsyncMock(spec=nio.AsyncClient)
+    send = _sender(client, PinnedMatrixDevice(RECIPIENT, "DESKTOP", "ed25519"))
+    with pytest.raises(OlmToDeviceError, match="cannot be combined with authorize or delivery_key"):
+        await send(content={}, volatile=True, **scope)
+    client.encrypted_to_device.assert_not_awaited()
 
 
 @pytest.mark.asyncio

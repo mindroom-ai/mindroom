@@ -7,7 +7,7 @@ import fcntl
 import json
 import re
 from contextlib import asynccontextmanager, contextmanager, suppress
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from mindroom.background_tasks import run_blocking_until_complete
@@ -339,7 +339,8 @@ async def reserve_subagent_turn(
                     raise RuntimeError(msg)
             elif child.previous_delegation_id is not None:
                 raise SubagentSessionError(_UNAVAILABLE)
-            write_json_file_durable(path, {"owner": _owner(owner), "child": asdict(child)}, strict_atomic_replace=True)
+            record = {"owner": _owner(owner), "child": child.to_dict()}
+            write_json_file_durable(path, record, strict_atomic_replace=True)
         return None
 
     return await run_blocking_until_complete(reserve)
@@ -368,7 +369,7 @@ def _update_subagent_turn_sync(
         payload = json.loads(path.read_text())
         if payload["child"]["delegation_id"] != child.delegation_id:
             return
-        payload["child"] = asdict(child)
+        payload["child"] = child.to_dict()
         if paused_tools is not None:
             if paused_tools.attachment_ids:
                 payload["child_attachment_ids"] = paused_tools.attachment_ids

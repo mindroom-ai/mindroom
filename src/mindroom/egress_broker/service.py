@@ -73,6 +73,7 @@ if TYPE_CHECKING:
 __all__ = [
     "active_audit_log",
     "active_ca_pem",
+    "execution_env_for_local_child",
     "execution_env_for_primary_shell",
     "execution_env_for_worker",
     "manage_url",
@@ -125,6 +126,7 @@ class _BrokerRuntime:
     credentials_manager: CredentialsManager
     primary_url: str
     primary_ca_env: Mapping[str, str]
+    local_child_ca_env: Mapping[str, str]
 
 
 @dataclass
@@ -463,6 +465,9 @@ class _BrokerService:
                 **trusted_tool_runtime_env_values(self._runtime_paths),
             },
         )
+        # Do not copy the primary's CA inputs into a directory child: a combined PEM can also contain a key.
+        local_child_ca_env = {BROKER_CA_PEM_ENV: ca.cert_pem}
+        apply_runner_ca_bundle(local_child_ca_env, state_dir / "local_child_ca", public_roots_only=True)
         self.runtime = _BrokerRuntime(
             url=self._settings.url,
             signer=signer,
@@ -472,6 +477,7 @@ class _BrokerService:
             # The bound port, which the system picks for the default broker.
             primary_url=replace(self._settings, port=broker.port).primary_url,
             primary_ca_env=primary_ca_env,
+            local_child_ca_env=local_child_ca_env,
         )
 
     def stop(self) -> None:
@@ -665,6 +671,24 @@ def execution_env_for_primary_shell(
         values={**values, **runtime.primary_ca_env},
         git_config=broker_git_config(env["HTTPS_PROXY"]),
     )
+
+
+def execution_env_for_local_child(target: ResolvedWorkerTarget) -> dict[str, str]:
+    """Return the public-only proxy environment, with no credentials or placeholders."""
+    runtime = _active.runtime
+    claims = WorkerClaims.from_worker_target(_signable_target(target))
+    if runtime is None or claims is None:
+        msg = "Local sandbox internet needs a running egress broker and requester identity; use network=false."
+        raise ValueError(msg)
+    env = broker_execution_env(
+        broker_url=runtime.primary_url,
+        token=runtime.signer.mint(replace(claims, public_only=True)),
+        ca_pem="",
+        placeholder_env={},
+        extra_no_proxy_hosts=(),
+    )
+    del env[BROKER_CA_PEM_ENV]
+    return {**env, **runtime.local_child_ca_env}
 
 
 def _execution_env(

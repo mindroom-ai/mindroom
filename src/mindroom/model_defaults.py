@@ -46,13 +46,13 @@ __all__ = (
     "OPENAI_DECISIONS_MODEL",
     "OPENAI_EMBEDDING_DIMENSIONS",
     "OPENAI_EMBEDDING_SMALL",
-    "OPENAI_GPT_6_3_ASTRA",
     "OPENAI_IMAGE",
     "OPENAI_LIVE_NATIVE_VIDEO",
     "OPENAI_TRANSCRIPTION",
     "OPENAI_TTS",
     "OPENROUTER_BASE_URL_DEFAULT",
     "OPENROUTER_SYSTEM_UPDATE_MODELS",
+    "OPENROUTER_TTS_PRESET",
     "REPLICATE_VIDEO",
     "SENTENCE_TRANSFORMERS_DEFAULT",
     "ZAI_BASE_URL_DEFAULT",
@@ -112,8 +112,7 @@ CODEX_GPT_ENDPOINT = "gpt-5.6-sol"
 # Just under the Codex catalog's 95% effective budget (258,400) of its 272k context window.
 _CODEX_CONTEXT_WINDOW = 258_000
 _KIMI = "k3.1-pro"
-OPENAI_GPT_6_3_ASTRA = "gpt-6.3-astra"
-_OPENAI_GPT = OPENAI_GPT_6_3_ASTRA
+_OPENAI_GPT = "gpt-6.3-astra"
 _OPENAI_GPT_SOL = "gpt-6.2-sol"
 _OPENAI_GPT_LUNA = "gpt-6-luna"
 # The Decisions API serves only this model, so it does not follow the Luna default.
@@ -201,6 +200,8 @@ SENTENCE_TRANSFORMERS_DEFAULT = "sentence-transformers/all-MiniLM-L6-v2"
 OPENAI_TRANSCRIPTION = "gpt-transcribe"
 _OPENROUTER_OPENAI_TRANSCRIPTION = f"openai/{OPENAI_TRANSCRIPTION}"
 OPENAI_TTS = "gpt-realtime-2.1-mini"
+# Model and compatible voice for the OpenRouter starter.
+OPENROUTER_TTS_PRESET = ("elevenlabs/eleven-v4-turbo", "sarah")
 OPENAI_LIVE_NATIVE_VIDEO = "gpt-live-1.2"
 OPENAI_IMAGE = "gpt-image-2.6-sunburst"
 OPENAI_AVATAR_IMAGE = OPENAI_IMAGE

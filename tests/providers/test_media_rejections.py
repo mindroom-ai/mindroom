@@ -26,6 +26,8 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
+from mindroom.attachments.media import attachment_records_to_media
+from mindroom.attachments.storage import register_local_attachment
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.llm.errors import (
@@ -37,14 +39,15 @@ from mindroom.llm.errors import (
 )
 from mindroom.llm.media import Audio, File, Image, Video, image_format
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import ModelRequest, complete
+from mindroom.llm.provider import ModelRequest, ToolSpec, complete
 from mindroom.llm.request_context import bind_request_headers
-from mindroom.model_defaults import OPENROUTER_BASE_URL_DEFAULT
+from mindroom.model_defaults import GROQ_HOST_DEFAULT, OPENAI_BASE_URL_DEFAULT, OPENROUTER_BASE_URL_DEFAULT
 from mindroom.prompts import INLINE_MEDIA_FALLBACK_PROMPT
 from mindroom.providers.anthropic import messages as claude_messages
 from mindroom.providers.errors import part_at, path_tokens
 from mindroom.providers.gemini import adapter as gemini_adapter
 from mindroom.providers.gemini.wire import rejected_media as gemini_rejected_media
+from mindroom.providers.ollama.adapter import build_provider as build_ollama_provider
 from mindroom.providers.openai import chat as chat_adapter
 from mindroom.providers.openai import codex_auth
 from mindroom.providers.openai import responses as responses_adapter
@@ -52,13 +55,15 @@ from mindroom.providers.openai.build import build_provider
 from mindroom.providers.openai.codex_auth import shared_codex_home, write_codex_auth
 from mindroom.providers.openai.errors import provider_error as openai_provider_error
 from mindroom.providers.openai.errors import rejected_media as openai_rejected_media
-from mindroom.providers.openai.responses_wire import conversation_digest
+from mindroom.providers.openai.kimi_auth import KIMI_BASE_URL
+from mindroom.providers.openai.responses_wire import ConversationDigest
 from mindroom.providers.pipeline import retry as retry_stage
 from mindroom.providers.pipeline import webp as webp_stage
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.media import _FALLBACK_MARKER
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.tool_system.tool_function import ToolValue
+from mindroom.voice.openai_realtime_speech import pcm_to_wav
 from tests.agent_loop.helpers import run_loop, toolkit
 from tests.agent_loop.helpers import spec as agent_spec
 from tests.providers.family_support import (
@@ -70,13 +75,15 @@ from tests.providers.family_support import (
     user_parts,
 )
 from tests.providers.golden_support import (
+    FIXTURE_ROOT,
     Wire,
     hide_provider_environment,
+    load_golden,
     pipeline_provider,
     sse_response,
     streamed_reply,
 )
-from tests.providers.openai_family_support import provider_runtime, unsigned_jwt
+from tests.providers.openai_family_support import openai_family_adapter, provider_runtime, unsigned_jwt
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -94,7 +101,7 @@ _PHOTO = Image(id="att_photo", content=b"PNG photo", mime_type="image/png")
 _SCAN = Image(id="att_scan", content=b"PNG scan", mime_type="image/png")
 _REPORT = File(id="att_report", content=b"%PDF-1.4 report", filename="report.pdf", mime_type="application/pdf")
 _CLIP = Audio(id="att_clip", content=b"RIFF clip", format="wav", mime_type="audio/wav")
-_LLAMA_CPP_NO_VIDEO = "video input is not supported - hint: if this is unexpected, you may need to provide the mmproj"
+_MMPROJ_HINT = " - hint: if this is unexpected, you may need to provide the mmproj"
 
 # Recorded rejections, each the ``error`` object of a 400 response.
 _CHAT_MARKDOWN_FILE = {
@@ -145,6 +152,12 @@ _RESPONSES_SVG_FILE = {
     "type": "invalid_request_error",
     "param": None,
     "code": None,
+}
+_RESPONSES_AUDIO_UNSUPPORTED = {
+    "message": "Audio input is not supported by this model.",
+    "type": "invalid_request_error",
+    "param": "input",
+    "code": "invalid_value",
 }
 _GEMINI_INVALID_ARGUMENT = {
     "code": 400,
@@ -352,12 +365,50 @@ async def test_a_chat_rejection_that_names_no_part_or_kind_retries_without_any_m
     spec = FAMILIES["openai_chat"]
     notes = File(id="att_notes", content=b"# notes one", filename="notes.md", mime_type="text/markdown")
     message = Message(role="user", content=_PROMPT, images=[_PHOTO], audio=[_CLIP], files=[notes])
-    wire = Wire(_rejected(_CHAT_AUDIO), spec.reply())
+    wire = Wire(_rejected({"message": "invalid message format"}), spec.reply())
 
     await complete(pipeline_provider(spec.adapter(tmp_path, wire)), ModelRequest(messages=[message]))
 
     assert len(wire.requests) == 2
     assert wire.body()["messages"][-1]["content"] == f"{_PROMPT}\n\n{_NOTE}"
+
+
+@pytest.mark.asyncio
+async def test_groq_proxy_chat_allowlist_keeps_the_png_without_learning_a_ban(tmp_path: Path) -> None:
+    """The whole-message validator explicitly accepts image_url, even though its param names no part."""
+    spec = FAMILIES["openai_chat"]
+    rejected = {**_CHAT_AUDIO, "message": _CHAT_AUDIO["message"].replace("[0]", "[1]"), "param": "messages[1]"}
+    wire = Wire(_rejected(rejected), spec.reply(), spec.reply())
+    config = {
+        "provider": "groq",
+        "id": "same-model",
+        "api_key": "test-key",
+        "extra_kwargs": {"base_url": "https://proxy.test"},
+    }
+    provider = pipeline_provider(openai_family_adapter(config, tmp_path, wire.respond))
+    message = Message(
+        role="user",
+        content=_PROMPT,
+        images=[_PHOTO],
+        audio=[_CLIP],
+        files=[_REPORT],
+        videos=[Video(content=b"clip")],
+    )
+    tool = ToolSpec(name="lookup", description="Look up a value.", parameters={"type": "object"}, strict=None)
+    request = ModelRequest(messages=[Message(role="system", content="Inspect the input."), message], tools=[tool])
+
+    assert (await complete(provider, request)).content == "ok"
+    assert (await complete(provider, request)).content == "ok"
+
+    assert len(wire.requests) == 3
+    assert all(sent.url.host == "proxy.test" for sent in wire.requests)
+    first, retry, fresh = (wire.body(i) for i in range(3))
+    parts = user_parts(first)
+    assert {part["type"] for part in parts} == {"text", "image_url", "input_audio", "file", "video_url"}
+    assert user_parts(retry)[1:] == [part for part in parts if part["type"] == "image_url"]
+    assert _FALLBACK_MARKER in prompt_text(retry)
+    assert user_parts(fresh) == parts
+    assert first["tools"] == retry["tools"] == fresh["tools"]
 
 
 @pytest.mark.asyncio
@@ -413,6 +464,67 @@ async def test_openrouter_rejecting_file_data_preserves_images_and_audio(tmp_pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["router", "headers", "combination"])
+async def test_request_local_video_rejection_does_not_teach_the_route(tmp_path: Path, scope: str) -> None:
+    """Retry without video without generalizing a routing or combination rejection to future sends."""
+    extra: dict[str, Any] = {"extra_body": {"models": ["z-ai/alternate"]}} if scope == "router" else {}
+    spec = replace(
+        FAMILIES["openai_chat"],
+        config={"provider": "openrouter", "id": f"z-ai/{scope}", "api_key": "test-key", "extra_kwargs": extra},
+    )
+    error = "Video input is not supported with files" if scope == "combination" else "Video input is not supported"
+    wire = Wire(_rejected({"message": error}), spec.reply())
+    provider = pipeline_provider(spec.adapter(tmp_path, wire))
+    video = Video(id="att_video", content=b"mp4 video")
+    request = ModelRequest(messages=[Message(role="user", content=_PROMPT, videos=[video], files=[_REPORT])])
+
+    if scope == "headers":
+        with bind_request_headers(lambda: {"X-Test-Route": "other"}):
+            await complete(provider, request)
+    else:
+        await complete(provider, request)
+    assert sends(wire.body(0), b"mp4 video")
+    assert not sends(wire.body(1), b"mp4 video")
+    assert sends(wire.body(1), b"%PDF-1.4 report")
+    await complete(provider, request)
+    assert sends(wire.body(2), b"mp4 video")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("family", "field"),
+    [("openai_chat", "models"), ("openai_responses", "fallbacks"), ("openai_chat", "provider")],
+)
+async def test_compatible_proxy_with_authored_routing_does_not_learn_media_limits(
+    tmp_path: Path,
+    family: str,
+    field: str,
+) -> None:
+    """Authored model or upstream routing disables learning on compatible proxies, not only OpenRouter hosts."""
+    spec = FAMILIES[family]
+    extra = {"base_url": "https://router.test/v1"}
+    routing = {"only": ["upstream"]} if field == "provider" else ["upstream/alternate"]
+    routed = replace(
+        spec,
+        config={
+            **spec.config,
+            "extra_kwargs": {**extra, "request_params": {"extra_body": {field: routing}}},
+        },
+    )
+    rejection = _rejected({"message": "Video input is not supported"})
+    wire = Wire(rejection, spec.reply())
+    provider = pipeline_provider(routed.adapter(tmp_path, wire))
+    request = ModelRequest(messages=[Message(role="user", content=_PROMPT, videos=[Video(content=b"mp4 video")])])
+
+    await complete(provider, request)
+    await complete(provider, request)
+
+    assert len(wire.requests) == 3
+    assert wire.body(0)[field] == routing
+    assert [sends(wire.body(i), b"mp4 video") for i in range(3)] == [True, False, True]
+
+
+@pytest.mark.asyncio
 async def test_openrouter_404_video_rejection_preserves_other_media_and_learns_gap(tmp_path: Path) -> None:
     """OpenRouter's 404 video capability gap retries without video, keeps other media, and skips video next turn."""
     spec = replace(
@@ -446,44 +558,434 @@ async def test_openrouter_404_video_rejection_preserves_other_media_and_learns_g
 
 
 @pytest.mark.asyncio
-async def test_llama_cpp_mmproj_500_omits_only_video_and_remembers_it(tmp_path: Path) -> None:
-    """llama.cpp reports unsupported video as 500; retry and later turns keep the image without resending video."""
-    spec = replace(FAMILIES["openai_chat"], config={"provider": "llama_cpp", "id": "no-video-mmproj"})
-    error = {"code": 500, "message": _LLAMA_CPP_NO_VIDEO, "type": "server_error"}
-    wire = Wire(httpx.Response(500, json={"error": error}), spec.reply())
+async def test_ollama_rejects_empty_or_invalid_audio_by_id_without_teaching_a_kind_ban(tmp_path: Path) -> None:
+    """Reject a forged WAV by ID before dispatch, while keeping the other inputs and leaving the source intact."""
+    spec = FAMILIES["ollama"]
+    wire = Wire(spec.reply())
     provider = pipeline_provider(spec.adapter(tmp_path, wire))
-    message = Message(role="user", content=_PROMPT, images=[_PHOTO], videos=[Video(content=b"mp4 video")])
-    request = ModelRequest(messages=[message])
+    bad = replace(_CLIP, content=b"RIFF-not-wave", id="att_bad")
+    wav = replace(_CLIP, content=b"RIFF\x00\x00\x00\x00WAVEdata")
+    ogg = replace(_CLIP, content=b"OggS-not-wave", id="att_ogg")
+    empty_path = tmp_path / "empty.wav"
+    empty_path.touch()
+    empty = Audio(id="att_empty", filepath=str(empty_path), format="wav")
+    message = Message(role="user", content=_PROMPT, images=[_PHOTO], audio=[bad, empty, wav, ogg])
 
-    await complete(provider, request)
+    await complete(provider, ModelRequest(messages=[message]))
+    await complete(provider, ModelRequest(messages=[replace(message, audio=[wav])]))
 
     assert len(wire.requests) == 2
-    assert [part["type"] for part in user_parts(wire.body(0))] == ["text", "image_url", "video_url"]
-    retry = wire.body(1)
-    assert prompt_text(retry) == f"{_PROMPT}\n\n{_NOTE}"
-    assert [part["type"] for part in user_parts(retry)] == ["text", "image_url"]
-    assert sends(retry, b"PNG photo")
+    assert prompt_text(wire.body(0)) == _named("audio (att_bad)", "audio (att_empty)", "audio (att_ogg)")
+    assert prompt_text(wire.body(1)) == _PROMPT
+    assert all(
+        sends(wire.body(index), data) for index in (0, 1) for data in (b"RIFF\x00\x00\x00\x00WAVEdata", b"PNG photo")
+    )
+    assert not any(sends(wire.body(0), item.content or b"") for item in (bad, ogg))
+    assert message.audio == [bad, empty, wav, ogg]
+    assert empty_path.read_bytes() == b""
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "keeps_image"),
+    [
+        pytest.param("audio input is not supported" + _MMPROJ_HINT, True, id="no-audio"),
+        pytest.param(
+            "Multimodal data provided, but model does not support multimodal requests.",
+            False,
+            id="text-only",
+        ),
+        pytest.param("Failed to load image or audio file", False, id="decode-failure"),
+    ],
+)
+async def test_ollama_media_http_500_retries_with_tools(
+    tmp_path: Path,
+    error: str,
+    *,
+    keeps_image: bool,
+) -> None:
+    """A native media rejection is not transient; only explicit audio incompatibility is learned."""
+    spec = FAMILIES["ollama"]
+    wire = Wire(httpx.Response(500, json={"error": error}), spec.reply())
+    provider = pipeline_provider(spec.adapter(tmp_path, wire))
+    wav = replace(_CLIP, content=b"RIFF\x00\x00\x00\x00WAVEdata")
+    message = Message(role="user", content=_PROMPT, images=[_PHOTO], audio=[wav])
+    tool = ToolSpec(name="lookup", description="Look up a value.", parameters={"type": "object"}, strict=None)
+    request = ModelRequest(messages=[message], tools=[tool])
+
+    await complete(provider, request)
     await complete(provider, request)
 
     assert len(wire.requests) == 3
+    assert [sends(wire.body(i), wav.content or b"") for i in range(3)] == [True, False, not keeps_image]
+    assert [sends(wire.body(i), b"PNG photo") for i in range(3)] == [True, keeps_image, True]
+    assert all(set(spec.wire_tools(wire.body(i))) == {tool.name} for i in range(3))
+    assert _FALLBACK_MARKER in prompt_text(wire.body(1))
+    assert message.audio == [wav]
+
+
+@pytest.mark.asyncio
+async def test_ollama_keeps_the_image_when_audio_is_rejected_by_item_and_then_by_kind(tmp_path: Path) -> None:
+    """An Ogg clip rejected by ID before sending and WAV rejected upstream by kind still leave the PNG on the wire."""
+    spec = FAMILIES["ollama"]
+    wire = Wire(httpx.Response(500, json={"error": "audio input is not supported" + _MMPROJ_HINT}), spec.reply())
+    provider = pipeline_provider(spec.adapter(tmp_path, wire))
+    wav = replace(_CLIP, content=b"RIFF\x00\x00\x00\x00WAVEdata")
+    ogg = replace(_CLIP, content=b"OggS-not-wave", id="att_ogg")
+    message = Message(role="user", content=_PROMPT, images=[_PHOTO], audio=[ogg, wav])
+
+    answer = await complete(provider, ModelRequest(messages=[message]))
+
+    assert (answer.content, len(wire.requests)) == ("ok", 2)
+    assert [sends(wire.body(i), wav.content or b"") for i in range(2)] == [True, False]
+    assert all(sends(wire.body(i), b"PNG photo") and not sends(wire.body(i), b"OggS-not-wave") for i in range(2))
+    assert prompt_text(wire.body(1)) == _named("audio (att_ogg)", "audio (att_clip)")
+    assert message.audio == [ogg, wav]
+
+
+@pytest.mark.asyncio
+async def test_ollama_can_retry_webp_after_rejecting_audio(tmp_path: Path) -> None:
+    """A prior audio-only rejection does not disable WebP recovery for the remaining image."""
+    spec = FAMILIES["ollama"]
+    wire = Wire(
+        httpx.Response(500, json={"error": "audio input is not supported" + _MMPROJ_HINT}),
+        httpx.Response(415, json={"error": "Unsupported MIME type: image/webp"}),
+        spec.reply(),
+    )
+    webp = _webp_photo()
+    wav = replace(_CLIP, content=pcm_to_wav(b"\x00\x00"))
+    message = Message(role="user", content=_PROMPT, images=[webp], audio=[wav])
+    tool = ToolSpec(name="lookup", description="Look up a value.", parameters={"type": "object"}, strict=None)
+
+    provider = pipeline_provider(spec.adapter(tmp_path, wire))
+    await complete(provider, ModelRequest(messages=[message], tools=[tool]))
+
+    first, second, retry = (wire.body(i) for i in range(3))
+    assert [image_format(base64.b64decode(body["messages"][-1]["images"][0])) for body in (first, second, retry)] == [
+        "webp",
+        "webp",
+        "png",
+    ]
+    assert base64.b64decode(first["messages"][-1]["images"][1]) == wav.content
+    assert len(second["messages"][-1]["images"]) == len(retry["messages"][-1]["images"]) == 1
+    assert prompt_text(second) == prompt_text(retry) == f"{_PROMPT}\n\n{_NOTE}"
+    assert first["tools"] == second["tools"] == retry["tools"]
+    assert message.images == [webp]
+    assert message.audio == [wav]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("family", "diagnostic", "sent_media", "kept_media", "reject_retry"),
+    [
+        pytest.param(
+            "openai_responses",
+            "'type' must be one of 'input_text', 'input_image', or 'input_file'",
+            ("input_audio", "input_video"),
+            ("input_image",),
+            False,
+            id="responses-allowlist",
+        ),
+        pytest.param(
+            "openai_responses",
+            "input[0]: content[2]: unknown content type: input_audio",
+            ("input_audio",),
+            ("input_image",),
+            False,
+            id="ollama-responses-audio",
+        ),
+        pytest.param(
+            "openai_responses",
+            "input[0]: content[2]: unknown content type: input_video",
+            ("input_video",),
+            ("input_image",),
+            False,
+            id="ollama-responses-video",
+        ),
+        pytest.param(
+            "openai_responses",
+            "input[0]: content[1]: unknown content type: input_audio",
+            ("input_audio",),
+            (),
+            False,
+            id="responses-type-mismatch",
+        ),
+        pytest.param(
+            "openai_chat",
+            "invalid message format",
+            ("input_audio", "video_url"),
+            ("image_url", "input_audio"),
+            False,
+            id="ollama-chat-audio-sibling",
+        ),
+        pytest.param(
+            "openai_chat",
+            "unsupported content[].type",
+            ("video_url",),
+            ("image_url",),
+            False,
+            id="older-llama-chat",
+        ),
+        pytest.param("openai_chat", "invalid message format", ("video_url",), ("image_url",), True, id="chat-backstop"),
+    ],
+)
+async def test_compatible_http_400_retries_with_the_standard_image_part(
+    tmp_path: Path,
+    family: str,
+    diagnostic: str,
+    sent_media: tuple[str, ...],
+    kept_media: tuple[str, ...],
+    *,
+    reject_retry: bool,
+) -> None:
+    """Keep the supported wire parts on retry without learning from a format rejection."""
+    spec = FAMILIES[family]
+    responses = family == "openai_responses"
+    image_type = "input_image" if responses else "image_url"
+    video_type = "input_video" if responses else "video_url"
+    message = Message(
+        role="user",
+        content=_PROMPT,
+        images=[_PHOTO],
+        audio=[replace(_CLIP, content=pcm_to_wav(b"\x00\x00"))] if "input_audio" in sent_media else None,
+        videos=[Video(id="att_video", content=b"mp4 video")] if video_type in sent_media else None,
+    )
+    tool = ToolSpec(name="lookup", description="Look up a value.", parameters={"type": "object"}, strict=None)
+    request = ModelRequest(messages=[message], tools=[tool])
+    config = {**spec.config, "extra_kwargs": {"base_url": "http://compatible.test/v1"}}
+    rejections = [_rejected({"message": diagnostic}) for _ in range(2 if reject_retry else 1)]
+    wire = Wire(*rejections, spec.reply(), spec.reply())
+    provider = pipeline_provider(replace(spec, config=config).adapter(tmp_path, wire))
+
+    assert (await complete(provider, request)).content == "ok"
+    first, retry = wire.body(0), wire.body(1)
+    parts = user_parts(first)
+    assert tuple(part["type"] for part in parts[1:]) == (image_type, *sent_media)
+    expected_parts = [part for part in parts[1:] if part["type"] in kept_media]
+    assert user_parts(retry)[1:] == expected_parts
+    assert _FALLBACK_MARKER in prompt_text(retry)
+    if reject_retry:
+        assert len(wire.requests) == 3
+        assert not sends(wire.body(), b"PNG photo")
+    else:
+        assert len(wire.requests) == 2
+    assert (await complete(provider, request)).content == "ok"
+    assert user_parts(wire.body()) == parts
+    assert all(wire.body(i)["tools"] == first["tools"] for i in range(len(wire.requests)))
+    assert message.images == [_PHOTO]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param({"message": "Unsupported MIME type: audio/wav"}, id="mime"),
+        pytest.param({"message": "Unsupported Media Type", "param": "input[0].content[2].input_audio"}, id="param"),
+        pytest.param({"message": "Audio input is not supported by this model."}, id="capability-wording"),
+    ],
+)
+async def test_responses_http_415_keeps_the_png_without_learning_an_audio_ban(
+    tmp_path: Path,
+    error: dict[str, str],
+) -> None:
+    """The rejected WAV is not evidence that the same route rejects other audio."""
+    spec = FAMILIES["openai_responses"]
+    config = {**spec.config, "extra_kwargs": {"base_url": "http://compatible.test/v1"}}
+    wire = Wire(httpx.Response(415, json={"error": error}), spec.reply(), spec.reply())
+    provider = pipeline_provider(replace(spec, config=config).adapter(tmp_path, wire))
+    wav = replace(_CLIP, content=pcm_to_wav(b"\x00\x00"))
+    request = ModelRequest(messages=[Message(role="user", content=_PROMPT, images=[_PHOTO], audio=[wav])])
+
+    assert (await complete(provider, request)).content == "ok"
+    assert (await complete(provider, request)).content == "ok"
+
+    assert len(wire.requests) == 3
+    first, retry, fresh = (user_parts(wire.body(i)) for i in range(3))
+    assert [part["type"] for part in first] == ["input_text", "input_image", "input_audio"]
+    assert retry[1:] == first[1:2]
+    assert fresh == first
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "kind"),
+    [
+        pytest.param({"provider": "llama_cpp"}, "video", id="llama-cpp-video"),
+        pytest.param({"provider": "openai"}, "video", id="compatible-default"),
+        pytest.param({"provider": "openai", "api": "chat_completions"}, "video", id="compatible-chat"),
+        pytest.param({"provider": "llama_cpp"}, "audio", id="llama-cpp-audio"),
+    ],
+)
+async def test_llama_cpp_mmproj_500_omits_only_the_rejected_kind_and_remembers_it(
+    tmp_path: Path,
+    route: dict[str, str],
+    kind: str,
+) -> None:
+    """A llama.cpp HTTP 500 for unsupported audio or video leaves the original PNG and tools on the wire."""
+    spec = replace(
+        FAMILIES["openai_chat"],
+        config={
+            **route,
+            "id": f"no-{kind}-mmproj",
+            "api_key": "test-key",
+            "extra_kwargs": {"base_url": "http://llama.test:8080/v1"},
+        },
+    )
+    # The llama.cpp b13792 server reports this media capability rejection as an HTTP 500.
+    error = {"code": 500, "message": f"{kind} input is not supported" + _MMPROJ_HINT, "type": "server_error"}
+    wire = Wire(httpx.Response(500, json={"error": error}), spec.reply())
+    provider = pipeline_provider(spec.adapter(tmp_path, wire))
+    fixture = load_golden(FIXTURE_ROOT / "openai_chat" / "image_input.json")["input"]["messages"][-1]["images"][0]
+    photo = Image.from_dict({**fixture, "id": _PHOTO.id})
+    message = Message(role="user", content=_PROMPT, images=[photo])
+    wav = pcm_to_wav(b"\x00\x00")
+    retained = []
+    if kind == "audio":
+        clips = []
+        for name, data in (("clip.wav", wav), ("fresh.wav", pcm_to_wav(b"\x01\x00"))):
+            path = tmp_path / name
+            path.write_bytes(data)
+            record = register_local_attachment(tmp_path, path, kind="audio", mime_type="application/octet-stream")
+            assert record is not None
+            assert record.local_path.suffix == ".bin"
+            [audio], _, _, _ = attachment_records_to_media([record])
+            assert (audio.id, audio.format) == (record.attachment_id, None)
+            assert audio.mime_type in {"audio/wav", "audio/x-wav"}
+            clips.append(audio)
+            retained.append((record.local_path, data))
+        message.audio = clips[:1]
+        next_message = replace(message, audio=clips[1:])
+        part_type = "input_audio"
+    else:
+        message.videos = [Video(id="att_video", content=b"mp4 video")]
+        next_message = message
+        part_type = "video_url"
+    tool = ToolSpec(name="lookup", description="Look up a value.", parameters={"type": "object"}, strict=None)
+    request = ModelRequest(messages=[message], tools=[tool])
+    next_request = replace(request, messages=[next_message])
+    originals = message.to_dict(), next_message.to_dict()
+
+    answer = await complete(provider, request)
+
+    assert (answer.content, len(wire.requests)) == ("ok", 2)
+    first, retry = wire.body(0), wire.body(1)
+    assert [part["type"] for part in user_parts(first)] == ["text", "image_url", part_type]
+    if kind == "audio":
+        assert user_parts(first)[2]["input_audio"] == {"data": base64.b64encode(wav).decode(), "format": "wav"}
+    image = {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{fixture['content']}"}}
+    assert user_parts(first)[1] == image
+    assert user_parts(retry) == [{"type": "text", "text": f"{_PROMPT}\n\n{_NOTE}"}, image]
+
+    next_answer = await complete(provider, next_request)
+
+    assert (next_answer.content, len(wire.requests)) == ("ok", 3)
     assert wire.body(2)["messages"] == retry["messages"]
+    assert spec.wire_tools(first) == {
+        tool.name: {"name": tool.name, "description": tool.description, "parameters": {"type": "object"}},
+    }
+    assert retry["tools"] == wire.body(2)["tools"] == first["tools"]
+    assert (request.messages[0].to_dict(), next_request.messages[0].to_dict()) == originals
+    assert all(path.read_bytes() == data for path, data in retained)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("family", ["openai_chat", "openai_responses", "ollama"])
+async def test_authored_gateway_route_cannot_teach_another_route_to_omit_audio(tmp_path: Path, family: str) -> None:
+    """Only the backend selected by authored HTTP options rejects audio, not another backend at the same URL."""
+    spec = FAMILIES[family]
+    backend = "x-backend" if family == "openai_chat" else "shard"
+    wav = pcm_to_wav(b"\x00\x00")
+    message = Message(role="user", content=_PROMPT, images=[_PHOTO], audio=[replace(_CLIP, content=wav)])
+    request = ModelRequest(messages=[message])
+
+    def provider(label: str, wire: Wire) -> ModelProvider:
+        root = tmp_path / label
+        root.mkdir()
+        if family == "ollama":
+            cfg = ModelConfig(
+                **spec.config,
+                extra_kwargs={"client_params": {"params": {backend: label}, "transport": wire.transport}},
+            )
+            return pipeline_provider(
+                build_ollama_provider(cfg, resolve_runtime_paths(storage_path=root, process_env={})),
+            )
+        field = "extra_headers" if family == "openai_chat" else "extra_query"
+        options = {"base_url": "http://gateway.test/v1", "request_params": {field: {backend: label}}}
+        return pipeline_provider(replace(spec, config={**spec.config, "extra_kwargs": options}).adapter(root, wire))
+
+    detail = "audio input is not supported" + _MMPROJ_HINT
+    if family == "openai_responses":
+        rejection = _rejected(_RESPONSES_AUDIO_UNSUPPORTED)
+    else:
+        rejection = httpx.Response(500, json={"error": detail if family == "ollama" else {"message": detail}})
+    a, b = Wire(rejection, spec.reply()), Wire(spec.reply())
+    assert (await complete(provider("a", a), request)).content == "ok"
+    assert (await complete(provider("b", b), request)).content == "ok"
+
+    assert (len(a.requests), len(b.requests)) == (2, 1)
+    encoded_wav = base64.b64encode(wav).decode()
+    for wire, label in ((a, "a"), (b, "b")):
+        sent = wire.requests[0]
+        assert (sent.headers if family == "openai_chat" else sent.url.params)[backend] == label
+        assert encoded_wav in json.dumps(user_parts(wire.body(0)))
+    assert encoded_wav not in json.dumps(user_parts(a.body(1)))
+    assert all(sends(wire.body(), b"PNG photo") for wire in (a, b))
 
 
 @pytest.mark.parametrize(
-    ("provider", "message"),
-    [("LlamaCpp", "Video encoder failed unexpectedly"), ("OpenAI", _LLAMA_CPP_NO_VIDEO)],
+    "message",
+    [
+        "Video encoder failed unexpectedly",
+        "Audio input is not supported in this format",
+        "audio input is not supported",
+    ],
 )
-def test_other_video_500s_are_still_transient(provider: str, message: str) -> None:
-    """Neither a generic llama.cpp crash nor another backend's wording opts out of transient retry."""
+def test_other_media_500s_are_still_transient(message: str) -> None:
+    """On a llama.cpp Chat route, neither a generic crash nor other media wording opts out of transient retry."""
     request = httpx2.Request("POST", "https://api.openai.test/v1/chat/completions")
     body = {"code": 500, "message": message, "type": "server_error"}
     error = openai.InternalServerError(message, response=httpx2.Response(500, request=request), body=body)
 
-    failure = openai_provider_error(error, provider=provider)
+    failure = openai_provider_error(error, provider="LlamaCpp", llama_chat=True)
 
     assert isinstance(failure, ProviderUnavailable)
     assert failure.retryable
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("family", "endpoint"),
+    [
+        ("openai_chat", OPENAI_BASE_URL_DEFAULT),
+        ("openai_chat", OPENROUTER_BASE_URL_DEFAULT),
+        ("openai_chat", f"{GROQ_HOST_DEFAULT}/openai/v1"),
+        ("openai_chat", KIMI_BASE_URL),
+        ("openai_responses", "http://llama.test:8080/v1"),
+    ],
+)
+async def test_mmproj_audio_500_stays_transient_outside_compatible_chat(
+    tmp_path: Path,
+    family: str,
+    endpoint: str,
+) -> None:
+    """The exact rejection is not a media fallback signal on hosted Chat or on any Responses wire."""
+    spec = FAMILIES[family]
+    configured = replace(
+        spec,
+        config={
+            **spec.config,
+            "extra_kwargs": {"base_url": "https://shadowed.test/v1", "client_params": {"base_url": endpoint + "/"}},
+        },
+    )
+    error = {"code": 500, "message": "audio input is not supported" + _MMPROJ_HINT, "type": "server_error"}
+    wire = Wire(httpx.Response(500, json={"error": error}), spec.reply())
+    request = ModelRequest(messages=[Message(role="user", content=_PROMPT, images=[_PHOTO], audio=[_CLIP])])
+
+    assert (await complete(pipeline_provider(configured.adapter(tmp_path, wire)), request)).content == "ok"
+
+    assert len(wire.requests) == 2
+    assert sends(wire.body(1), b"PNG photo")
+    assert wire.body(0) == wire.body(1)
 
 
 @pytest.mark.asyncio
@@ -510,6 +1012,65 @@ async def test_learned_video_rejection_stays_on_the_provider_and_wire_that_rejec
         wire = Wire(family.reply())
         await complete(pipeline_provider(replace(family, config=route_config).adapter(tmp_path, wire)), request)
         assert user_parts(wire.body())[1]["type"] == part
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("by_version", [False, True], ids=["deployment", "api-version"])
+async def test_learned_azure_media_rejection_stays_on_the_effective_route(tmp_path: Path, *, by_version: bool) -> None:
+    """Identical model bodies can target different Azure deployments or API versions through client overrides."""
+    model = "same-wire-model"
+    reply = FAMILIES["openai_chat"].reply
+    wire = Wire(_rejected({"message": "This model does not support audio input"}), reply(), reply(), reply())
+    request = ModelRequest(messages=[Message(role="user", content=_PROMPT, audio=[_CLIP])])
+    config = {"provider": "azure", "id": "configured-model", "api_key": "test-key"}
+
+    rejected = ("rejects-audio", "2024-10-21")
+    accepted = ("rejects-audio", "2025-04-01-preview") if by_version else ("accepts-audio", rejected[1])
+    for index, (deployment, version) in enumerate((rejected, accepted, rejected)):
+        root = tmp_path / str(index)
+        root.mkdir()
+        extra = {
+            "azure_endpoint": "https://resource.openai.azure.com",
+            "azure_deployment": "shadowed",
+            "api_version": rejected[1] if index == 1 else accepted[1],
+            "client_params": {"azure_deployment": deployment, "api_version": version},
+            "request_params": {"model": model},
+        }
+        adapter = openai_family_adapter({**config, "extra_kwargs": extra}, root, wire.respond)
+        assert (await complete(pipeline_provider(adapter), request)).content == "ok"
+
+    assert [(sent.url.path, sent.url.params["api-version"]) for sent in wire.requests] == [
+        (f"/openai/deployments/{deployment}/chat/completions", version)
+        for deployment, version in (rejected, rejected, accepted, rejected)
+    ]
+    assert [wire.body(i)["model"] for i in range(4)] == [model] * 4
+    assert [sends(wire.body(i), b"RIFF clip") for i in range(4)] == [True, False, True, False]
+
+
+@pytest.mark.asyncio
+async def test_learned_azure_media_rejection_stays_on_the_effective_proxy(tmp_path: Path) -> None:
+    """A null resource override lets different proxy endpoints serve the same Azure model body."""
+    reply = FAMILIES["openai_chat"].reply
+    wire = Wire(_rejected({"message": "This model does not support video input"}), reply(), reply(), reply())
+    request = ModelRequest(messages=[Message(role="user", content=_PROMPT, videos=[Video(content=b"clip")])])
+
+    for index, host in enumerate(("first.test", "second.test", "first.test")):
+        root = tmp_path / str(index)
+        root.mkdir()
+        config = {
+            "provider": "azure",
+            "id": "same-model",
+            "api_key": "test-key",
+            "extra_kwargs": {
+                "azure_endpoint": "https://resource.openai.azure.com",
+                "client_params": {"azure_endpoint": None, "base_url": f"https://{host}/v1"},
+            },
+        }
+        adapter = openai_family_adapter(config, root, wire.respond)
+        assert (await complete(pipeline_provider(adapter), request)).content == "ok"
+
+    assert [sent.url.host for sent in wire.requests] == ["first.test", "first.test", "second.test", "first.test"]
+    assert [sends(wire.body(i), b"clip") for i in range(4)] == [True, False, True, False]
 
 
 def _webp_photo(*, animated: bool = False) -> Image:
@@ -568,6 +1129,29 @@ async def test_openrouter_upstream_webp_rejection_transcodes_and_learns_proactiv
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("error", ["WebP is not supported with video", "Only JPEG and PNG are supported with video"])
+async def test_webp_video_combination_rejection_retries_without_learning(tmp_path: Path, error: str) -> None:
+    """The mixed request retries with PNG and the video; image-only requests still try the original WebP."""
+    spec = replace(FAMILIES["openai_chat"], config={"provider": "llama_cpp", "id": "webp-video"})
+    webp = _webp_photo()
+    image_only = Message(role="user", content=_PROMPT, images=[webp])
+    mixed = replace(image_only, videos=[Video(id="att_video", content=b"mp4 video")])
+    wire = Wire(_rejected({"message": error}), spec.reply(), spec.reply())
+    provider = pipeline_provider(spec.adapter(tmp_path, wire))
+
+    await complete(provider, ModelRequest(messages=[mixed]))
+    await complete(provider, ModelRequest(messages=[image_only]))
+
+    original_url = f"data:image/webp;base64,{base64.b64encode(webp.content or b'').decode()}"
+    assert user_parts(wire.body(0))[1]["image_url"]["url"] == original_url
+    assert user_parts(wire.body(1))[1]["image_url"]["url"].startswith("data:image/png;base64,")
+    assert sends(wire.body(0), b"mp4 video")
+    assert sends(wire.body(1), b"mp4 video")
+    assert user_parts(wire.body(2))[1]["image_url"]["url"] == original_url
+    assert not webp_stage.LEARNED_WEBP_UNSUPPORTED
+
+
+@pytest.mark.asyncio
 async def test_chat_image_parse_error_code_with_generic_message_transcodes_webp(tmp_path: Path) -> None:
     """OpenAI wire ``code: image_parse_error`` triggers WebP transcoding via ``error.provider_code``."""
     webp = _webp_photo()
@@ -611,27 +1195,34 @@ async def test_chat_animated_webp_with_allowlist_including_webp_retries_without_
 
 
 @pytest.mark.asyncio
-async def test_chat_http_415_webp_rejection_transcodes_preserves_pdf_and_learns(tmp_path: Path) -> None:
-    """HTTP 415 Unsupported Media Type for ``image/webp`` transcodes to PNG, keeps the PDF, and learns."""
+@pytest.mark.parametrize("dynamic", [False, True])
+async def test_webp_retry_keeps_pdf_and_learns_only_on_fixed_routes(tmp_path: Path, *, dynamic: bool) -> None:
+    """HTTP 415 transcodes only WebP, and bound headers neither learn nor inherit a route ban."""
     spec = FAMILIES["openai_chat"]
     webp = _webp_photo()
     rejection = httpx.Response(415, json={"error": {"message": "Unsupported MIME type: image/webp"}})
-    wire = Wire(rejection, spec.reply(), spec.reply())
+    wire = Wire(rejection, *(spec.reply() for _ in range(3)))
     provider = pipeline_provider(spec.adapter(tmp_path, wire))
     message = Message(role="user", content=_PROMPT, images=[webp], files=[_REPORT])
 
-    turn_1 = await complete(provider, ModelRequest(messages=[message]))
-    turn_2 = await complete(provider, ModelRequest(messages=[message]))
+    def headers() -> dict[str, str]:
+        return {"X-Test-Route": "other"}
 
-    assert (turn_1.content, turn_2.content, len(wire.requests)) == ("ok", "ok", 3)
-    assert user_parts(wire.body(0))[1]["image_url"]["url"].startswith("data:image/webp;base64,")
-    for idx in (1, 2):
+    request = ModelRequest(messages=[message])
+    with bind_request_headers(headers if dynamic else None):
+        await complete(provider, request)
+    await complete(provider, request)
+    with bind_request_headers(headers):
+        await complete(provider, request)
+
+    assert len(wire.requests) == 4
+    for idx, fmt in enumerate(("webp", "png", "webp" if dynamic else "png", "webp")):
         assert prompt_text(wire.body(idx)) == _PROMPT
         url = user_parts(wire.body(idx))[1]["image_url"]["url"]
-        assert url.startswith("data:image/png;base64,")
-        assert image_format(base64.b64decode(url.split(",", 1)[1])) == "png"
+        assert url.startswith(f"data:image/{fmt};base64,")
+        assert image_format(base64.b64decode(url.split(",", 1)[1])) == fmt
         assert sends(wire.body(idx), b"%PDF-1.4 report")
-    assert webp_stage.LEARNED_WEBP_UNSUPPORTED
+    assert bool(webp_stage.LEARNED_WEBP_UNSUPPORTED) is not dynamic
 
 
 @pytest.mark.asyncio
@@ -679,7 +1270,9 @@ async def test_learned_webp_route_attributed_413_on_pdf_drops_only_pdf_and_keeps
     )
     wire = Wire(rejection, spec.reply())
     adapter = spec.adapter(tmp_path, wire)
-    webp_stage.LEARNED_WEBP_UNSUPPORTED.add(webp_stage.media_route(adapter))
+    route = webp_stage.media_route(adapter)
+    assert route is not None
+    webp_stage.LEARNED_WEBP_UNSUPPORTED.add(route)
     provider = pipeline_provider(adapter)
     message = Message(role="user", content=_PROMPT, images=[webp], files=[_REPORT])
 
@@ -1568,22 +2161,28 @@ async def test_codex_short_file_rejection_groups_pdfs_without_stripping_png(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["failed-targeted-retry", "only-prose-path", "mixed-mapping"])
+@pytest.mark.parametrize("case", ["failed-targeted-retry", "only-prose-path", "mixed-mapping", "webp-retry-answers"])
 async def test_codex_unconfirmed_retry_does_not_remember_files(shared_codex_runtime: RuntimePaths, case: str) -> None:
-    """A retry without all matching parts or a broad retry cannot confirm attribution."""
+    """A retry without all matching parts, a broad retry, or a later WebP retry cannot confirm attribution."""
     blob = File(id="att_blob", content=b"binary data!", filename="data.bin", mime_type="application/octet-stream")
-    param = None if case == "only-prose-path" else f"input[0].content[{2 if case == 'mixed-mapping' else 1}].file_data"
+    webp = case == "webp-retry-answers"
+    # A raw content file or an image precedes the blob.
+    shifted = webp or case == "mixed-mapping"
+    param = None if case == "only-prose-path" else f"input[0].content[{2 if shifted else 1}].file_data"
     reply = FAMILIES["openai_responses"].reply
     rejected = [_rejected({**_RESPONSES_BINARY_FILE, "param": param})]
     if case == "failed-targeted-retry":
         rejected.append(_rejected(_RESPONSES_SVG_FILE))
+    if webp:
+        rejected.append(_rejected({"code": "image_parse_error", "message": "Could not parse the image."}))
     content: str | list[Any] = _PROMPT
     if case == "mixed-mapping":
         content = _raw_responses_file("data.bin", "application/octet-stream")
     wire = Wire(*rejected, reply(), reply())
     provider = pipeline_provider(_dashboard_codex(shared_codex_runtime, wire))
+    images = [_webp_photo()] if webp else None
     request = ModelRequest(
-        messages=[Message(role="user", content=content, files=[blob, _REPORT])],
+        messages=[Message(role="user", content=content, images=images, files=[blob, _REPORT])],
         rejected_inline_files={},
     )
 
@@ -1594,7 +2193,7 @@ async def test_codex_unconfirmed_retry_does_not_remember_files(shared_codex_runt
     if case == "mixed-mapping":
         assert not sends(wire.body(1), b"binary data!")
         assert all(_RAW_FILE.encode() in sent.content for sent in wire.requests[:2])
-    assert sends(wire.body(), b"%PDF-1.4 report") is (case == "mixed-mapping")
+    assert sends(wire.body(), b"%PDF-1.4 report") is shifted
     assert (await complete(provider, request)).content == "ok"
     assert sends(wire.body(), b"binary data!")
 
@@ -1625,35 +2224,111 @@ async def test_responses_rejecting_one_kind_retries_without_that_kind(
 
 
 @pytest.mark.asyncio
-async def test_astra_replay_does_not_claim_rejected_audio_was_heard(tmp_path: Path) -> None:
-    """Audio rejected on its first attempt gets a neutral attachment hint on replay."""
-    spec = replace(
-        FAMILIES["openai_responses"],
-        config={"provider": "openai", "api": "responses", "id": "gpt-6.3-astra", "api_key": "test-key"},
-    )
-    wire = Wire(_rejected({"message": "Could not decode audio format"}), spec.reply())
-    provider = pipeline_provider(spec.adapter(tmp_path, wire))
+@pytest.mark.parametrize(
+    ("config", "rejection", "learned"),
+    [
+        pytest.param(
+            {"provider": "openai", "api": "responses", "id": "gpt-6.3-astra", "api_key": "test-key"},
+            {"message": "Audio is not supported in this format"},
+            False,
+            id="decode-failure",
+        ),
+        pytest.param(
+            {"provider": "openai", "api": "responses", "id": "gpt-6-luna", "api_key": "test-key"},
+            _RESPONSES_AUDIO_UNSUPPORTED,
+            True,
+            id="openai-unsupported",
+        ),
+        pytest.param(
+            {"provider": "codex", "id": "gpt-6.2-sol", "extra_kwargs": {"codex_home": "<codex_home>"}},
+            _RESPONSES_AUDIO_UNSUPPORTED,
+            True,
+            id="codex-unsupported",
+        ),
+    ],
+)
+async def test_responses_audio_rejection_retries_without_audio_and_replays_with_a_note(
+    tmp_path: Path,
+    config: dict[str, Any],
+    rejection: dict[str, Any],
+    *,
+    learned: bool,
+) -> None:
+    """A model capability rejection also skips fresh audio on the next request; a decode failure does not."""
+    reply = FAMILIES["openai_responses"].reply
+    wire = Wire(_rejected(rejection), reply(), reply())
+    provider = pipeline_provider(openai_family_adapter(config, tmp_path, wire.respond))
     message = Message(role="user", content=_PROMPT, images=[_PHOTO], audio=[_CLIP])
     request = ModelRequest(messages=[message], portable_replay=True)
 
     answer = await complete(provider, request)
-    await complete(provider, replace(request, messages=[message, answer.message, Message(role="user", content="Next")]))
 
-    assert len(wire.requests) == 3
-    assert sends(wire.body(0), b"RIFF clip")
-    assert not sends(wire.body(1), b"RIFF clip")
-    assert sends(wire.body(1), b"PNG photo")
-    assert wire.body(2)["input"][0]["content"][0]["text"] == (
+    assert (answer.content, len(wire.requests)) == ("ok", 2)
+    first, retry = wire.body(0), wire.body(1)
+    assert [part["type"] for part in user_parts(first)] == ["input_text", "input_image", "input_audio"]
+    assert sends(first, b"RIFF clip")
+    assert user_parts(retry) == [{"type": "input_text", "text": f"{_PROMPT}\n\n{_NOTE}"}, user_parts(first)[1]]
+
+    other = replace(_CLIP, id="att_other", content=b"RIFF other")
+    follow_up = Message(role="user", content="Next", audio=[other])
+    next_answer = await complete(provider, replace(request, messages=[message, answer.message, follow_up]))
+
+    assert (next_answer.content, len(wire.requests)) == ("ok", 3)
+    replayed_text, replayed_image = wire.body(2)["input"][0]["content"]
+    assert replayed_image == user_parts(first)[1]
+    answered_note = (
         f"{_PROMPT}\n\n[Earlier inline audio omitted]\nNot sent: audio (att_clip).\n"
         'Call attachment(action="get", attachment_id=..., view=True) to inspect the audio if needed.'
     )
+    assert replayed_text["text"] == (f"{_PROMPT}\n\n{_NOTE}" if learned else answered_note)
+    assert sends(wire.body(2), b"RIFF other") is (not learned)
+    assert prompt_text(wire.body(2)) == (f"Next\n\n{_NOTE}" if learned else "Next")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("config", "override_key"),
+    [
+        pytest.param({"provider": "openai", "api": "responses", "api_key": "test-key"}, "request_params", id="openai"),
+        pytest.param({"provider": "codex", "extra_kwargs": {"codex_home": "<codex_home>"}}, "extra_body", id="codex"),
+    ],
+)
+async def test_learned_responses_audio_rejection_stays_on_the_model_sent_on_the_wire(
+    tmp_path: Path,
+    config: dict[str, Any],
+    override_key: str,
+) -> None:
+    """An override can teach the rejecting model to omit audio, but not the configured model."""
+    astra, luna = "gpt-6.3-astra", "gpt-6-luna"
+    reply = FAMILIES["openai_responses"].reply
+    wire = Wire(_rejected(_RESPONSES_AUDIO_UNSUPPORTED), reply())
+    extra_kwargs = {**config.get("extra_kwargs", {}), override_key: {"model": luna}}
+    overridden = openai_family_adapter({**config, "id": astra, "extra_kwargs": extra_kwargs}, tmp_path, wire.respond)
+    request = ModelRequest(messages=[Message(role="user", content=_PROMPT, audio=[_CLIP])])
+
+    assert (await complete(pipeline_provider(overridden), request)).content == "ok"
+    assert overridden.identity.id == astra
+    assert len(wire.requests) == 2
+    assert [wire.body(i)["model"] for i in range(2)] == [luna, luna]
+    assert sends(wire.body(0), b"RIFF clip")
+    assert not sends(wire.body(1), b"RIFF clip")
+
+    for model_id, expects_audio in [(astra, True), (luna, False)]:
+        root = tmp_path / model_id
+        root.mkdir()
+        plain_wire = Wire(reply())
+        plain = openai_family_adapter({**config, "id": model_id}, root, plain_wire.respond)
+        assert (await complete(pipeline_provider(plain), request)).content == "ok"
+        assert len(plain_wire.requests) == 1
+        assert plain_wire.body()["model"] == model_id
+        assert sends(plain_wire.body(), b"RIFF clip") is expects_audio, model_id
 
 
 @pytest.mark.asyncio
 async def test_responses_rejecting_an_extension_leaves_the_continued_response_chained(tmp_path: Path) -> None:
     """Only the files the request sent are named, so the stored response's conversation stays as it was.
 
-    This Responses route omits audio, so the earlier turn keeps the plain note it was stored with.
+    Answered audio is replaced by the same note on both attempts, so it does not affect their chain.
     """
     earlier = Message(
         role="user",
@@ -1662,8 +2337,15 @@ async def test_responses_rejecting_an_extension_leaves_the_continued_response_ch
         files=[File(id="att_old_notes", content=b"# notes one", filename="notes.md", mime_type="text/markdown")],
     )
     # The stored response recorded the conversation as its request sent it, the audio replaced by the note.
-    sent_earlier = replace(earlier, audio=None, content=f"Read these notes.\n\n{_NOTE}")
-    stored = {"response_id": "resp_1", "mindroom_conversation_sha256": conversation_digest([sent_earlier])}
+    sent_earlier = replace(
+        earlier,
+        audio=None,
+        content=(
+            "Read these notes.\n\n[Earlier inline audio omitted]\nNot sent: audio (att_old_clip).\n"
+            'Call attachment(action="get", attachment_id=..., view=True) to inspect the audio if needed.'
+        ),
+    )
+    stored = {"response_id": "resp_1", "mindroom_conversation_sha256": ConversationDigest().through([sent_earlier])}
     reply = Message(role="assistant", content="Read.", provider_data=stored)
     notes = File(id="att_notes", content=b"# notes two", filename="notes.md", mime_type="text/markdown")
     message = Message(role="user", content=_PROMPT, images=[_PHOTO], files=[notes])
@@ -1831,7 +2513,7 @@ async def test_a_wrong_naming_still_ends_with_the_media_free_request(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A naming that points at an innocent attachment costs one request, and the media-free request answers."""
+    """A naming that points at an innocent attachment costs one request, and the media-free request names both."""
     module, rejection = _WRONG_NAMING_SITES[family]
     reader = "_rejected_media" if module is claude_messages else "rejected_media"
     monkeypatch.setattr(module, reader, lambda *_args, **_kwargs: frozenset({_REPORT.id}))
@@ -1844,7 +2526,7 @@ async def test_a_wrong_naming_still_ends_with_the_media_free_request(
     assert (turn.content, len(wire.requests)) == ("ok", 3)
     assert sends(wire.body(1), b"PNG photo")
     assert not sends(wire.body(1), b"%PDF-1.4 report")
-    assert user_parts(wire.body())[0]["text"] == f"{_PROMPT}\n\n{_NOTE}"
+    assert user_parts(wire.body())[0]["text"] == _named("image (att_photo)", "report.pdf (att_report)")
     assert not any(sends(wire.body(), data) for data in (b"PNG photo", b"%PDF-1.4 report"))
 
 

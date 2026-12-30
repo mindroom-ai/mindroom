@@ -44,6 +44,7 @@ from mindroom.dispatch_source import (
 from mindroom.event_journal import (
     approval_calls,
     journal,
+    journal_rows,
     outbox,
     reads,
     reply_messages,
@@ -426,6 +427,12 @@ class _PausingTransaction:
         self._pause(sql)
         return rows
 
+    def fetchset(self, sql: str, params: Sequence[object] = ()) -> frozenset[tuple[object, ...]]:
+        """Run one query, then pause."""
+        rows = self._inner.fetchset(sql, params)
+        self._pause(sql)
+        return rows
+
     def signal(self, value: object) -> None:
         """Record a signal on the real transaction."""
         self._inner.signal(value)
@@ -539,6 +546,10 @@ class _HydrationWriteTransaction:
     def fetchall(self, sql: str, params: Sequence[object] = ()) -> tuple[Mapping[str, object], ...]:
         """Run one query without changing the write profile."""
         return self._inner.fetchall(sql, params)
+
+    def fetchset(self, sql: str, params: Sequence[object] = ()) -> frozenset[tuple[object, ...]]:
+        """Run one query without changing the write profile."""
+        return self._inner.fetchset(sql, params)
 
     def signal(self, value: object) -> None:
         """Record a signal on the real transaction."""
@@ -9749,6 +9760,10 @@ class TestOffloadedStatementsOutliveTheAwaitThatStartedThem:
             before = read_epoch(transaction)
             first_read.set()
             assert writer_committed.wait(SETTLE_TIMEOUT_SECONDS), "concurrent journal write did not commit"
+            assert transaction.fetchset(
+                "SELECT principal_id, membership_epoch FROM room_membership WHERE principal_id = ? AND room_id = ?",
+                ("agent@alice", ROOM),
+            ) == {("agent@alice", before)}
             return before, read_epoch(transaction)
 
         reading = asyncio.create_task(journal_store.backend.read(interleaved_snapshot))
@@ -10449,7 +10464,7 @@ class TestHotQueriesAreIndexCovered:
             recorder = PlanRecorder(database)
             for room_id in (None, ROOM):
                 for after_receipt_order in (None, 1):
-                    journal.pending(
+                    journal_rows.pending(
                         cast("Transaction", recorder),
                         "principal",
                         limit=50,
@@ -10555,6 +10570,40 @@ class TestHotQueriesAreIndexCovered:
         column_reads = {row[6] for row in database.execute("EXPLAIN " + sql, ("x", "x", "x")) if row[1] == "Column"}
 
         assert _SQLITE_BYTE_LENGTH_ONLY_COLUMN_READ in column_reads, column_reads
+
+    async def test_fingerprinting_does_not_build_named_rows_for_every_reply(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A fingerprint already needs all the triples; don't hold a second set of row wrappers too."""
+        named_rows = 0
+        row_factory = sqlite3.Row
+
+        def count_rows(cursor: sqlite3.Cursor, values: tuple[object, ...]) -> sqlite3.Row:
+            nonlocal named_rows
+            named_rows += 1
+            return row_factory(cursor, values)
+
+        monkeypatch.setattr(sqlite3, "Row", count_rows)
+        store = EventJournalStore.open_sqlite(tmp_path / "fingerprint.db")
+        try:
+            principal = store.principal("agent@alice")
+            replies = tuple(projection(f"$reply{i}", thread_id="$root") for i in range(50))
+            assert await principal.install_hydrated_conversation(
+                room_id=ROOM,
+                thread_id="$root",
+                events=(projection("$root"), *replies),
+                complete=True,
+                expected_membership_epoch=0,
+            )
+            named_rows = 0
+            result = await principal.thread_fingerprint(room_id=ROOM, thread_id="$root")
+            assert result is not None
+            assert result[1] == {("$root", "$root", None), *((r.event_id, r.event_id, None) for r in replies)}
+            assert named_rows <= 1  # Only the hydration marker.
+        finally:
+            await store.close()
 
     async def test_a_thread_fingerprint_seeks_the_thread_instead_of_walking_the_room(self, tmp_path: Path) -> None:
         """Each read of a thread's fingerprint is entered on the thread or the root's ID, never on the room alone.

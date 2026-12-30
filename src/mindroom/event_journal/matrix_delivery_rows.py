@@ -16,7 +16,7 @@ from mindroom import reply_lifecycle as rl
 from mindroom.matrix_content_keys import SILENT_SCHEDULE_RUN_EVENT_TYPE
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
-from . import journal, outbox, replies, reply_messages, reply_spans, turn_rows
+from . import journal_rows, outbox, replies, reply_messages, reply_spans, turn_rows
 from .identity import agent_of_principal
 from .membership_state import (
     claim_active_membership_epoch,
@@ -95,7 +95,7 @@ def enqueue_delivery(
     sent visible. Recovery looks in the room for what an ended membership's
     attempt left, adopts it, or retires the row.
     """
-    admitted_owner = journal.admitted_membership_owner(transaction, principal_id, admitted_event_id)
+    admitted_owner = journal_rows.admitted_membership_owner(transaction, principal_id, admitted_event_id)
     attempted = outbox.is_attempted(
         transaction,
         principal_id,
@@ -200,7 +200,7 @@ def enqueue_final_answer(
         )
     )
     settled = tuple(dict.fromkeys(bound or (delivery_id,)))
-    journal.settle_many(transaction, principal_id, settled)
+    journal_rows.settle_many(transaction, principal_id, settled)
     return FinalAnswerEnqueue(transaction_id=transaction_id, settled_event_ids=settled)
 
 
@@ -276,7 +276,7 @@ def turn_membership_is_current(
     room_id: str,
 ) -> bool:
     """Return whether the membership that admitted a turn is still the room's."""
-    owner = journal.admitted_membership_owner(transaction, principal_id, turn_id)
+    owner = journal_rows.admitted_membership_owner(transaction, principal_id, turn_id)
     if owner is None:
         owner = outbox.turn_ownership(transaction, principal_id, delivery_id=turn_id)
     if owner is None:

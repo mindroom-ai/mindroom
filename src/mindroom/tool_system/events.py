@@ -64,6 +64,7 @@ __all__ = [
     "message_tool_trace",
     "project_reply_text",
     "remap_visible_tool_marker_indices",
+    "render_canonical_tool_markdown",
     "renumbered_tool_trace",
     "serialize_tool_trace",
     "serialize_tool_trace_entry",
@@ -112,6 +113,8 @@ _ROOM_THREADS_KEY_PATTERN = re.compile(
 )
 _TOOL_REF_ICON = "🔧"
 _TOOL_PENDING_MARKER = " ⏳"
+_CANONICAL_MARKER_NAME = re.compile(r"[A-Za-z0-9_-]+")
+_CANONICAL_MARKER_INTRO = re.compile(r"[A-Za-z][A-Za-z0-9 .,!?'-]*")
 _VISIBLE_TOOL_MARKER_LINE_PATTERN = re.compile(r"^\s*🔧 `[^`]+` \[\d+\](?: ⏳)?\s*$")
 # Bounded so an index in untrusted text never reaches int()'s digit limit.
 _VISIBLE_TOOL_MARKER_INDEX_PATTERN = re.compile(r"(?<= \[)\d{1,9}(?=\](?: ⏳)?\s*$)")
@@ -138,6 +141,7 @@ class ToolTraceEntry:
     # The call's id, which public Matrix metadata carries too, so a client draws a card that names its call (a secret
     # request's) at the call's line.
     tool_call_id: str | None = field(default=None, compare=False)
+    background_job_id: str | None = None
     # Internal continuation identity; public Matrix metadata omits these fields.
     # The team member whose slot shows the call, by config name; None for a team leader's call and any call outside a
     # team.
@@ -291,7 +295,8 @@ class StreamingToolTracker:
         pending_tool = self.pending_tools.pop(pending_pos) if pending_pos is not None else None
         completed_trace = format_tool_completed_event(call, origin=origin, preview_limits=self.preview_limits)
         completed_trace.member_id = member_id
-        self.completed_tools.append(completed_trace)
+        if completed_trace.background_job_id is None:
+            self.completed_tools.append(completed_trace)
         return pending_tool, completed_trace
 
     def update_visible_trace_entry(
@@ -310,13 +315,17 @@ class StreamingToolTracker:
         existing_entry.truncated = existing_entry.truncated or completed_trace.truncated
         existing_entry.is_error = completed_trace.is_error
         existing_entry.call = completed_trace.call
+        existing_entry.background_job_id = completed_trace.background_job_id
+        if completed_trace.background_job_id is not None and completed_trace.parent_bash_call_id is not None:
+            existing_entry.parent_bash_call_id = completed_trace.parent_bash_call_id
         return True
 
     def restore_pending(self, tool_trace: Sequence[ToolTraceEntry]) -> None:
         """Restore only exact pending slots from a durable presentation snapshot."""
         for tool_index, trace_entry in enumerate(tool_trace, start=1):
             if trace_entry.type == "tool_call_completed":
-                self.completed_tools.append(trace_entry)
+                if trace_entry.background_job_id is None:
+                    self.completed_tools.append(trace_entry)
                 continue
             self.pending_tools.append(
                 _PendingStreamingTool(
@@ -599,6 +608,7 @@ def tool_trace_identity(entry: ToolTraceEntry) -> tuple[object, ...]:
         entry.parent_bash_call_id,
         entry.toolkit_name,
         entry.is_error,
+        entry.background_job_id,
     )
 
 
@@ -1044,10 +1054,37 @@ def _trace_calls(layer: Mapping[str, Any], version: int) -> dict[int, dict[str, 
 
 def _marker_texts(index: int, event: Mapping[str, Any]) -> tuple[str, str]:
     """Return one call's marker as a body line and as a top-level HTML block, as MindRoom Chat writes them back."""
-    name, pending = event["tool_name"], event.get("type") == "tool_call_started"
+    return _tool_marker_pair(event["tool_name"], index, pending=event.get("type") == "tool_call_started")
+
+
+def _tool_marker_pair(name: str, index: int, *, pending: bool) -> tuple[str, str]:
+    """Render a canonical marker line and its matching HTML paragraph."""
     suffix = f" [{index}]{_TOOL_PENDING_MARKER if pending else ''}"
     code = name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
     return f"{_TOOL_REF_ICON} `{name}`{suffix}", f"<p>{_TOOL_REF_ICON} <code>{code}</code>{suffix}</p>"
+
+
+def render_canonical_tool_markdown(
+    text: str,
+    trace: Sequence[ToolTraceEntry],
+    render_markdown: Callable[[str], str],
+) -> str:
+    """Render exact trace-ordered marker paragraphs without invoking the general Markdown parser on them."""
+    blocks = text.split("\n\n")
+    start = len(blocks) - len(trace)
+    # Only a plain, single-line intro is independent of the markers (e.g. a reference could turn [1] into a link).
+    if start not in (0, 1) or (start and not _CANONICAL_MARKER_INTRO.fullmatch(blocks[0])):
+        return render_markdown(text)
+    html: list[str] = []
+    for index, (block, entry) in enumerate(zip(blocks[start:], trace, strict=True), start=1):
+        if not _CANONICAL_MARKER_NAME.fullmatch(entry.tool_name):
+            return render_markdown(text)
+        line, paragraph = _tool_marker_pair(entry.tool_name, index, pending=entry.type == "tool_call_started")
+        if block != line:
+            return render_markdown(text)
+        html.append(f"{paragraph}\n")
+    intro = render_markdown(blocks[0]) if start else ""
+    return intro + "".join(html)
 
 
 def _body_with_markers(body: str, placed: list[tuple[int, dict[str, Any]]]) -> str | None:
@@ -1629,7 +1666,7 @@ def with_stored_calls(trace: Sequence[ToolTraceEntry], tools: Sequence[ToolExecu
     restored = list(trace)
     for index in reversed(range(len(restored))):
         calls = stored.get(restored[index].tool_call_id or "")
-        if calls:
+        if calls and restored[index].background_job_id is None:
             restored[index] = replace(restored[index], call=calls.pop())
     return restored
 
@@ -1665,6 +1702,7 @@ def format_tool_completed_event(
         is_error=call.is_error is True,
         preview_limits=preview_limits,
     )
+    trace.background_job_id = call.background_job_id
     return _identified(trace, call, origin)
 
 
@@ -1695,6 +1733,8 @@ def serialize_tool_trace_entry(
         event["args_preview"] = _redact_preview(args)
     if result is not None:
         event["result_preview"] = _redact_preview(result)
+    if entry.background_job_id is not None:
+        event["background_job_id"] = entry.background_job_id
     if entry.truncated:
         event["truncated"] = True
     if entry.is_error and entry.type == "tool_call_completed":
@@ -1746,6 +1786,7 @@ def deserialize_tool_trace(stored: Sequence[Mapping[str, object]]) -> list[ToolT
         args_preview = event.get("args_preview")
         result_preview = event.get("result_preview")
         tool_call_id = event.get("tool_call_id")
+        background_job_id = event.get("background_job_id")
         legacy_scope = event.get("scope_key")
         member_id = event.get("member_id") if legacy_scope is None else _legacy_member_id(legacy_scope)
         parent_bash_call_id = event.get("parent_bash_call_id")
@@ -1760,6 +1801,17 @@ def deserialize_tool_trace(stored: Sequence[Mapping[str, object]]) -> list[ToolT
             or (args_preview is not None and not isinstance(args_preview, str))
             or (result_preview is not None and not isinstance(result_preview, str))
             or (tool_call_id is not None and (not isinstance(tool_call_id, str) or not tool_call_id))
+            or (
+                background_job_id is not None
+                and (
+                    not isinstance(background_job_id, str)
+                    or re.fullmatch(r"[a-f0-9]{16}(?:[a-f0-9]{48})?", background_job_id) is None
+                    or event_type != "tool_call_completed"
+                    or tool_call_id is None
+                    or result_preview is not None
+                    or is_error is True
+                )
+            )
             or (member_id is not None and (not isinstance(member_id, str) or not member_id))
             or (parent_bash_call_id is not None and not isinstance(parent_bash_call_id, str))
             or (toolkit_name is not None and not isinstance(toolkit_name, str))
@@ -1775,6 +1827,7 @@ def deserialize_tool_trace(stored: Sequence[Mapping[str, object]]) -> list[ToolT
                 result_preview=result_preview,
                 truncated=truncated is True,
                 tool_call_id=cast("str | None", tool_call_id),
+                background_job_id=background_job_id,
                 member_id=cast("str | None", member_id),
                 parent_bash_call_id=parent_bash_call_id,
                 toolkit_name=toolkit_name,

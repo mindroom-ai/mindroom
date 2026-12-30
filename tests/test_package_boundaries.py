@@ -21,7 +21,7 @@ PACKAGES_BY_LAYER = {
     """,
     "execution_runtime": """
         agent_cli agent_loop approval automations browser delegation egress egress_broker history hooks
-        judgment knowledge knowledge_graph listening live_frames mcp_gateway memory personal_status reminders
+        judgment knowledge knowledge_graph listening live_frames mcp_gateway memory participation personal_status reminders
         room_activity room_tree scheduling script_runs shell teams terminal thread_summary tool_jobs tool_system
         worker_computer workers workflow_runs
     """,
@@ -32,12 +32,48 @@ PACKAGES_BY_LAYER = {
     "orchestration": """
         coalescing commands orchestration reply_turn router services turns
     """,
-    "entrypoints": "api cli",
+    "entrypoints": "api cli headless_runtime",
 }
 LAYER_NAMES = tuple(PACKAGES_BY_LAYER)
 PACKAGE_LAYERS: dict[str, int] = {
     package: layer for layer, packages in enumerate(PACKAGES_BY_LAYER.values()) for package in packages.split()
 }
+
+# Prefer feature packages; adding a shared root module requires explicit ownership justification.
+LOOSE_MODULE_NAMES = """
+access_policy active_runs agent_cli_launchers agent_descriptions agent_modes agent_policy agent_reply_membership
+agent_reply_membership_sync agents ai ai_policy ai_policy_audit ai_run_metadata ai_runtime asgi_scope atomic_file
+authorization avatar_generation background_tasks bot bot_room_lifecycle bot_runtime_view bounded_bytes cancellation
+claude_sdk_process command_catalog_receiver command_registry command_turn_executor constants conversation_resolver
+conversation_state_writer database_runtime debug_report delivery_gateway delivery_replay detached_run
+dispatch_callback_outcome dispatch_handoff dispatch_recovery_context dispatch_replay_guard dispatch_source
+durable_write edit_regenerator entity_directory entity_resolution entity_rooms error_handling event_loop_stall
+event_sources execution_preparation failure_text file_access file_locks file_watcher final_delivery frontend_assets
+git_invocation git_urls github_app_auth github_client goal_admission goal_mode goal_rules headless heap_probe
+helper_usage homeassistant_requests homeassistant_url_validation http_error_detail http_pool http_validation
+inbound_turn_normalizer ingress_validation inline_byte_limits integrations interactive interactive_models
+journal_dispatch json_utils legacy_delivery_replay legacy_room_settings legacy_state_root_records legacy_streaming
+legacy_thread_tags logging_config loop_hooks managed_avatars managed_room_notice matrix_content_keys
+matrix_filtered_state matrix_identifiers matrix_openid media_delivery media_inputs memory_scope_ids message_target
+metadata_merge mid_turn mid_turn_judgment model_catalog model_catalog_receiver model_defaults model_selection
+model_selection_scope model_usage monty_runtime native_compaction nested_callability orchestrator origins
+owner_run_options path_confinement path_globs path_safety pending_event_worker personal_agents
+personal_room_lifecycle plugin_api plugin_check plugin_context plugin_http plugin_install plugin_lifecycle
+plugin_loop_hooks plugin_testing plugin_worker_relay plugin_worker_services post_response_effects postgres_utils
+pre_model_preparation preload_cap prompt_message_tags prompt_templates prompts public_fetch reaction_dispatch
+redaction reply_ai_run_progress reply_lifecycle reply_presentation reply_scope requester_identity
+responder_availability response_activity response_admission response_lifecycle response_payload_preparation
+response_runner response_shutdown_diagnostics response_sources response_turn room_agent_access room_settings
+room_steward run_metadata_keys run_storage run_telemetry runtime_env_policy runtime_protocols runtime_resolution
+runtime_shutdown runtime_state script_sdk secret_request_cards secret_requests server_fetch_httpx2 server_fetch_url
+session_ids sqlite_utils startup_errors startup_maintenance startup_pinned_settings steward_duties stop
+storage_format streaming streaming_warmup system_prompt thread_auto_reopen thread_models thread_snooze thread_tags
+thread_utils thread_workflow timestamp_formatting timing tls_trust tool_approval_grants topic_generator
+trafilatura_call_limit turn_continuation turn_model turn_origin turn_plan turn_policy turn_record turn_rerun
+turn_restrictions turn_store user_stop_reconciliation user_turn_time vendor_telemetry
+visible_response_reconciliation voice_calls workflow workflow_constants workspaces yaml_io
+"""
+ALLOWED_LOOSE_MODULES = frozenset(LOOSE_MODULE_NAMES.split())
 
 ALLOWED_BIDIRECTIONAL_PACKAGE_PAIRS = frozenset(
     {
@@ -80,7 +116,6 @@ ALLOWED_BIDIRECTIONAL_PACKAGE_PAIRS = frozenset(
         ("history", "usage"),
         ("hooks", "tool_system"),
         ("judgment", "tool_system"),
-        ("live_frames", "workflow_runs"),
         ("matrix", "router"),
         ("mcp", "oauth"),
         ("mcp", "tool_system"),
@@ -151,7 +186,6 @@ ALLOWED_UPWARD_LAYER_EDGES = frozenset(
         ("usage", "history"),
         ("usage", "tool_system"),
         ("voice", "coalescing"),
-        ("voice", "turns"),
     },
 )
 
@@ -249,6 +283,16 @@ def _assert_exact(allowlist: str, new: list[str], stale: list[str]) -> None:
         *(f"  Remove stale entry: {entry}" for entry in stale),
     ]
     assert not violations, f"{allowlist} must only shrink:\n" + "\n".join(violations)
+
+
+def test_exact_loose_modules() -> None:
+    """Require exact root module names, including when one name is swapped for another."""
+    actual = {path.stem for path in MINDROOM_SOURCE.glob("*.py") if path.is_file() and path.stem != "__init__"}
+    _assert_exact(
+        "ALLOWED_LOOSE_MODULES",
+        sorted(actual - ALLOWED_LOOSE_MODULES),
+        sorted(ALLOWED_LOOSE_MODULES - actual),
+    )
 
 
 def test_every_package_has_a_layer() -> None:

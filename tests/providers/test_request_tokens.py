@@ -74,6 +74,7 @@ _TRANSPORT_KEYS = frozenset(
         "media_type",
         "mime_type",
         "image_url",
+        "audio_url",
         "video_url",
         "file_id",
         "file_data",
@@ -654,7 +655,7 @@ def test_request_sizing_never_counts_attached_file_bytes(tmp_path: Path) -> None
     assert model.request_tokens(ModelRequest(messages=(message,))) < 10_000
 
 
-@pytest.mark.parametrize("family", ["gemini", "openai_chat"])
+@pytest.mark.parametrize("family", ["gemini", "openai_chat", "openai_responses", "codex"])
 def test_a_restored_metadata_only_voice_clip_adds_no_media_tokens(tmp_path: Path, family: str) -> None:
     """An unanswered restored clip has no bytes for the model even on a route that takes audio."""
     route = pipeline_provider(_route(family, tmp_path))

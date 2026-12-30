@@ -286,13 +286,14 @@ class StoreBackend(Driver):
 
     @override
     def append_chunk(self, session: ConversationSession, basis: object, run_ids: Sequence[str], summary: str) -> bool:
-        return append_compaction_chunk(
+        row_id = append_compaction_chunk(
             self.store,
             session=session,
             basis=cast("StoredPrefixProof", basis),
             included_run_ids=run_ids,
             summary=summary,
         )
+        return row_id is not None
 
     def _summary_usage(self, session: ConversationSession, initial_session: ConversationSession | None) -> None:
         save_compaction_usage(

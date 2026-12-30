@@ -123,6 +123,8 @@ def bind_test_embedded_runtime(api_app: FastAPI, **overrides: Any) -> None:  # n
 
     runtime_paths = require_api_state(api_app).snapshot.runtime_paths
     lent = ready_runtime(Config(), runtime_paths).embedded_runtime()
+    # Without a test-owned serving config, use the app's published snapshot instead of the fake's defaults.
+    overrides.setdefault("active_config", None)
     bind_embedded_runtime(api_app, replace(lent, **overrides))
 
 

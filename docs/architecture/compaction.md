@@ -77,6 +77,21 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
   After a failed fork, backup summary models go before the original one, because its route just failed.
   A failure ends the compaction instead when policy forbids another request, when no route is left that could succeed, or when a retry would repeat work a hosted tool already started.
   Idle compaction never falls back, because it exists to use the cache while it is warm.
+- With the built-in prompt, both the fork and the XML request require at least two Markdown headings with nonblank bodies before the summary can replace any replayed history.
+  This catches unstructured or single-section refusals without judging what a summary says.
+  After a format rejection, an already-permitted fallback can get a fixed reminder if it fits, without carrying the rejected draft forward.
+  An authored prompt can use a different format.
+- The destination history budget guides the generated summary body after reserving space for the replay wrapper.
+  This is prompt guidance, not a wire output limit: lowering `max_tokens` can truncate the handoff or leave no room for reasoning.
+  Guidance is omitted if it would prevent the same XML input or warm fork from fitting.
+  A cold tokenizer's byte bound still protects replay validation, but it can overstate the wrapper enough to make a positive replay budget look unusable.
+  A prompt target, including for a tighter retry, requires a measured wrapper.
+  When replay guidance applies, XML summaries carried into another chunk or produced by a smaller route are asked to leave extra room for new history.
+  Replay and rewrite checks still decide whether the whole summary may be used, and nothing saves a truncated response.
+  Run-local XML omits replay-budget guidance because the rewritten request has its own fit check.
+  A measured replay overrun gives a body budget after the wrapper, so the same XML input can use its one retry if tighter guidance fits and no provider work has committed.
+  A final rewrite must also fit beside the kept live content, which may already fill the window, so a rewrite rejection does not trigger a tighter retry even though an eligible fallback can still produce a fitting rewrite.
+  A provider output-limit stop calls for smaller input rather than tighter guidance because the draft was truncated, not measured as an oversized replay summary.
 - The XML request turns off the provider's own retries, because the summary retry policy owns them, and the prompt cache, because a one-off summary never reuses its prefix.
 - On the Claude routes, the XML request leaves out the authored `thinking` setting, and on GitHub Copilot the `reasoning_effort`, because thinking spends the output budget the summary needs.
   A Claude effort level is still sent.
@@ -97,6 +112,25 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
 - A fold is run-local when its run may not replay stored history (team members, workflow participants, scheduled tasks with `history_limit: 0`), or when its run stores in no scope (listening turns).
   A run-local summary is an ordinary message of its own run, covers any history the request did replay, and is saved only when that run is.
   A conversation's first turn has no stored history yet, but its fold is still scoped.
+- A scoped mid-turn fold can save an intermediate XML summary only when it covers whole runs from the start of the stored history and fits the reply's history budget on its own.
+  The summary and the uncovered suffix together must not exceed the estimated size of the original replay projection; this does not guarantee a fit under a later replay policy.
+  The saved summary must leave room for at least an excerpt of the next run in the smallest planned summary route's XML input budget, with headroom for both the serving route's estimate and the largest tokenizer-family margin because a restart can change routes or warm a previously cold tokenizer.
+  Focused compaction and requests that did not replay the full stored basis do not save intermediate rows.
+  Any configured or effective replay limit, including a scheduled message cap that the current history fits within, disables intermediate rows because a later replay can drop older messages but keep their summary.
+  A turn paused in the same session blocks further intermediate rows without invalidating an otherwise valid final fold.
+  A config reload observed by the last admission check inside the write transaction blocks that checkpoint and stops further checkpoints during the fold, because approval can resume with different replay limits or provider settings.
+  Reload is not synchronized with commit, so a checkpoint admitted before reload can still commit.
+  Committed checkpoints remain ordinary saved summaries; later run or message caps limit raw history, not the saved summary.
+  Intermediate rows are also disabled when the request has a native checkpoint or enables native replay, the primary can bind pending tool calls or signed thinking to the replayed prefix, the turn has used a fallback, or the primary has configured fallbacks.
+  A route that manages its own history also blocks intermediate rows unless the request uses explicit portable replay without a native checkpoint.
+  When a model stage hides an explicitly stored Responses route, even the outer request's portable replay flag does not permit intermediate rows, because the stage can rebuild the request without that flag.
+  An approval resume rebuilds history from storage, so replacing the prefix could invalidate a native checkpoint or signed thinking, or prevent continuation of provider-stored history or a parked session.
+  Saving stops at the first chunk that cannot be saved independently, including a chunk with a budget-truncated run or a replayed pruned inline result that an approval resume might no longer be able to look up.
+  That chunk and all later chunks stay in memory until the final fold.
+  A restart can reuse a saved prefix, but later runs appended to storage during the fold are not absorbed into its proof or summary.
+  The live request stays unchanged until the final row atomically stores all current-turn fold effects, so a later failed or cancelled chunk can leave historical progress without folding any of the running turn.
+  A historical checkpoint runs the before hook for its own runs, but only the final fold reports success and runs the after hook.
+  Pre-reply compaction refreshes stored snapshots after each append, but rebasing a mid-turn proof must keep its original uncovered runs so its final fold still matches the live request.
 
 ## Sizing
 

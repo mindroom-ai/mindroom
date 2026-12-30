@@ -16,14 +16,18 @@ from typing import TYPE_CHECKING, Any, cast
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
 
+    from mindroom.config.main import Config
+
 __all__ = [
     "REQUEST_ATTRIBUTION_FIELDS",
     "JSONValue",
     "RequestAttribution",
     "apply_request_headers",
     "bind_llm_request_log_context",
+    "bind_logging_config",
     "bind_request_headers",
     "current_llm_request_log_context",
+    "current_logging_config",
     "has_bound_request_headers",
     "json_safe",
 ]
@@ -36,6 +40,25 @@ _REQUEST_HEADERS: ContextVar[Callable[[], Mapping[str, str]] | None] = ContextVa
     "mindroom_llm_request_headers",
     default=None,
 )
+
+
+_LOGGING_CONFIG: ContextVar[Callable[[], Config | None] | None] = ContextVar("mindroom_logging_config", default=None)
+
+
+@contextmanager
+def bind_logging_config(provider: Callable[[], Config | None] | None) -> Iterator[None]:
+    """Bind a publication source for logging only, without changing runtime authorization or routing."""
+    token = _LOGGING_CONFIG.set(provider)
+    try:
+        yield
+    finally:
+        _LOGGING_CONFIG.reset(token)
+
+
+def current_logging_config() -> Config | None:
+    """Read the published config from the logging-only binding, when provided."""
+    provider = _LOGGING_CONFIG.get()
+    return provider() if provider is not None else None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

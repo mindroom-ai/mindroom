@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from mindroom.approval.card_actions import is_process_active_approval_card
 from mindroom.approval.inbound import maybe_handle_tool_approval_reply
+from mindroom.approval.wait_notice import mark_waiting_for_approval
 from mindroom.coalescing.batch import (
     CoalescingKey,
     PendingEvent,
@@ -68,13 +69,13 @@ from mindroom.thread_utils import (
 from mindroom.timing import (
     attach_dispatch_pipeline_timing,
     create_dispatch_pipeline_timing,
+    elapsed_ms_since,
     emit_elapsed_timing,
     event_timing_scope,
     get_dispatch_pipeline_timing,
 )
 from mindroom.turn_record import TurnRecord, canonicalize_turn_record
 from mindroom.turns.facts import command_for, is_voice_echo
-from mindroom.turns.queued_notice import mark_waiting_for_approval
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
@@ -856,6 +857,8 @@ class TurnIngress:
             event_id=event.event_id,
             room_id=room.room_id,
         )
+        if dispatch_timing is not None:
+            dispatch_timing.note(diag_callback_to_tracker_ms=elapsed_ms_since(receipt_time, clock=time.monotonic))
         attach_dispatch_pipeline_timing(event.source, dispatch_timing)
         if ticket is None:
             ticket = self.reserve_prompt_ingress_order(

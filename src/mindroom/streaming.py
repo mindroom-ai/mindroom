@@ -66,6 +66,7 @@ from mindroom.tool_system.events import (
     StreamingPresentation,
     StructuredStreamChunk,
     project_reply_text,
+    render_canonical_tool_markdown,
     serialize_tool_trace_entry,
 )
 from mindroom.tool_system.events import tool_entry_live_started_at as _tool_entry_live_started_at
@@ -255,6 +256,7 @@ class _StreamingDeliverySnapshot:
     warmup_suffix_lines: tuple[RenderedWarmupLine, ...]
     stream_status: str
     markdown_renderer: Callable[[str], str]
+    replaces_text: bool
     allowed_entity_names: frozenset[str] | None
     chars_since_last_update: int
     tool_trace_version: int = 0
@@ -308,6 +310,15 @@ def _prepare_delivery_from_snapshot(snapshot: _StreamingDeliverySnapshot) -> _Pr
     )
     extra_content = dict(snapshot.extra_content or {})
     extra_content[STREAM_STATUS_KEY] = snapshot.stream_status
+    markdown_renderer = snapshot.markdown_renderer
+    if snapshot.visible_trace and not snapshot.replaces_text and "@" not in display_text:
+
+        def render_with_tool_markers(markdown: str) -> str:
+            if markdown != display_text:
+                return snapshot.markdown_renderer(markdown)
+            return render_canonical_tool_markdown(markdown, snapshot.visible_trace, snapshot.markdown_renderer)
+
+        markdown_renderer = render_with_tool_markers
     content = format_message_with_mentions(
         config=snapshot.config,
         runtime_paths=snapshot.runtime_paths,
@@ -317,7 +328,7 @@ def _prepare_delivery_from_snapshot(snapshot: _StreamingDeliverySnapshot) -> _Pr
         latest_thread_event_id=latest_for_message,
         tool_trace=list(snapshot.visible_trace) or None,
         extra_content=extra_content,
-        markdown_renderer=snapshot.markdown_renderer,
+        markdown_renderer=markdown_renderer,
         allowed_entity_names=snapshot.allowed_entity_names,
     )
     # Matrix suppresses progress notices before evaluating mention push rules.
@@ -673,6 +684,17 @@ class _StreamingResponse:
     def visible_tool_trace(self) -> tuple[ToolTraceEntry, ...]:
         """Return the visible tool trace in reply order, including work from earlier spans."""
         return self._visible_trace(with_answer(self.base_presentation, self._span_answer()))
+
+    def has_handoff_for(self, call_id: str) -> bool:
+        """Check slots after this call only; providers can reuse call IDs within a span."""
+        for entry in reversed(self.tool_trace):
+            if entry.member_id is not None:
+                continue
+            if entry.tool_call_id == call_id:
+                break
+            if entry.background_job_id is not None and entry.parent_bash_call_id == call_id:
+                return True
+        return False
 
     def visible_tool_count(self) -> int:
         """Return how many tool calls the reply shows so far, where a new reasoning segment or compaction anchors."""
@@ -1147,6 +1169,7 @@ class _StreamingResponse:
             warmup_suffix_lines=tuple(warmup_suffix_lines),
             stream_status=self._resolve_stream_status(),
             markdown_renderer=self._render_markdown,
+            replaces_text=self.replaces_text,
             allowed_entity_names=self._joined_mention_names(client),
             chars_since_last_update=self.chars_since_last_update,
             tool_trace_version=self._tool_trace_version,
@@ -1579,6 +1602,16 @@ async def _consume_streaming_chunks(  # noqa: C901 - one branch per chunk or del
                 _queue_delivery_request(
                     delivery_queue,
                     progress_hint=weights is None,
+                    # A handoff can land before the shell returns its handle; don't leave its spinner behind.
+                    force_refresh=streaming.show_tool_calls
+                    and (
+                        chunk.call.background_job_id is not None
+                        or (
+                            weights is not None
+                            and chunk.origin is None
+                            and streaming.has_handoff_for(chunk.call.tool_call_id)
+                        )
+                    ),
                     prior_delta_at=prior_delta_at if weights else None,
                 )
             elif weights is not None:

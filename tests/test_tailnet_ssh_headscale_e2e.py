@@ -437,14 +437,13 @@ def _own(folder: Path, owner: str) -> None:
 
 
 def _worker_wake(stack: _Stack, name: str) -> Callable[[set[str]], int]:
-    port = _free_port()
+    ready_port: int | None = None
     lock = threading.Lock()
-    started = False
 
     def wake(logins: set[str]) -> int:
-        nonlocal started
+        nonlocal ready_port
         with lock:
-            if not started:
+            if ready_port is None:
                 (stack.root / "workspace").mkdir(parents=True)
                 (stack.root / "workspace" / "shared").write_text("shared worker\n", encoding="utf-8")
                 _own(stack.root, "1000:1000")
@@ -470,7 +469,7 @@ def _worker_wake(stack: _Stack, name: str) -> Callable[[set[str]], int]:
                 _PROJECTION,
                 stdin=json.dumps({"link": stack.link.model_dump(mode="json"), "keys": keys}),
             )
-            if not started:
+            if ready_port is None:
                 _docker(
                     "run",
                     "--detach",
@@ -487,7 +486,7 @@ def _worker_wake(stack: _Stack, name: str) -> Callable[[set[str]], int]:
                     "--volume",
                     f"{stack.root}/.runtime:{_WORKER_ROOT}/.runtime:ro",
                     "--publish",
-                    f"127.0.0.1:{port}:{WORKER_SSH_PORT}",
+                    f"127.0.0.1::{WORKER_SSH_PORT}",
                     _WORKER_IMAGE,
                     "python",
                     "-c",
@@ -496,9 +495,14 @@ def _worker_wake(stack: _Stack, name: str) -> Callable[[set[str]], int]:
                     str(session.LAUNCH_PATH),
                     json.dumps(_LAUNCH),
                 )
+                mappings = _docker("port", name, f"{WORKER_SSH_PORT}/tcp").splitlines()
+                assert len(mappings) == 1, f"Expected one worker SSH port mapping: {mappings!r}"
+                host, port_text = mappings[0].rsplit(":", 1)
+                assert host == "127.0.0.1", f"Expected IPv4 loopback worker SSH mapping: {mappings[0]!r}"
+                port = int(port_text)
                 _eventually("worker sshd banner", lambda: _answers_ssh(port), seconds=60)
-                started = True
-        return port
+                ready_port = port
+            return ready_port
 
     return wake
 

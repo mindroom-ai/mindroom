@@ -36,6 +36,7 @@ from mindroom.secret_requests import (
 )
 from mindroom.tool_jobs.control import current_job_control, current_job_id, job_checkpoint
 from mindroom.tool_jobs.instances import get_background_runtime
+from mindroom.tool_system.cli_events import cli_call_excluded_from_reply
 from mindroom.tool_system.context_scope import current_tool_call
 
 if TYPE_CHECKING:
@@ -199,15 +200,9 @@ async def ask_with_card(
 
     The request returned is settled: its `outcome` is done and the posted card shows it.
 
-    The card, and each edit of it, names the reply whose tool call asks and that call, when the reply shows an event.
-    A call made through the CLI from a Bash call has a line of its own in the reply, so the card names that call.
+    The card and its edits keep the reply and call anchor chosen at publication, if the reply shows an event.
+    A CLI card has no anchor when its shell already handed off before publication.
     """
-    call = current_tool_call()
-    card = replace(
-        card,
-        response_event_id=current_reply_event_id(),
-        tool_call_id=None if call is None else call.context.call_id,
-    )
     thread_id = context.resolved_thread_id
     latest_thread_event_id = context.reply_to_event_id
     if thread_id is not None and latest_thread_event_id is None:
@@ -219,6 +214,14 @@ async def ask_with_card(
             return "The thread's latest message could not be found, so no card was posted."
     # A Stop of the reply that started this call's job, before the card is posted, posts none.
     job_checkpoint(approval=True)
+    # Decide at publication, not before the thread lookup. Edits keep the anchor the posted card used.
+    call = current_tool_call()
+    if not cli_call_excluded_from_reply():
+        card = replace(
+            card,
+            response_event_id=current_reply_event_id(),
+            tool_call_id=None if call is None else call.context.call_id,
+        )
     registry = secret_request_registry()
     request = registry.register(
         room_id=context.room_id,

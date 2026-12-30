@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from collections.abc import Mapping
 
 from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
-
-if TYPE_CHECKING:
-    from collections.abc import Mapping
 
 __all__ = [
     "CALL_CONTENT_KEY",
@@ -63,6 +60,7 @@ __all__ = [
     "SUPPRESS_PUSH_KEY",
     "THREAD_SUMMARY_CONTENT_KEY",
     "TODO_POKE_CONTENT_KEY",
+    "TOOL_APPROVAL_CONTENT_KEY",
     "TOOL_TRACE_CONTENT_KEY",
     "TRIGGER_HEALTH_KEY",
     "TRIGGER_HEALTH_SOURCE_KIND",
@@ -75,6 +73,8 @@ __all__ = [
     "is_no_reply_prefix",
     "is_silent_schedule_no_report_response",
     "is_standalone_no_reply",
+    "is_tool_approval_event",
+    "is_tool_approval_notice",
     "without_no_report_lines",
 ]
 
@@ -178,6 +178,8 @@ DURABLE_DELIVERY_ID_KEY = "io.mindroom.delivery_id"
 
 # Per-message map of encrypted inline <img src="mxc://..."> URIs to their Matrix EncryptedFile descriptors.
 INLINE_MEDIA_CONTENT_KEY = "io.mindroom.inline_media"
+# The marker on a Matrix notice that represents a tool approval card.
+TOOL_APPROVAL_CONTENT_KEY = "io.mindroom.tool_approval"
 TOOL_TRACE_CONTENT_KEY = "io.mindroom.tool_trace"
 # Rich payloads that belong to a Matrix edit's replacement, not its fallback.
 EDIT_REPLACEMENT_ONLY_CONTENT_KEYS = frozenset(
@@ -215,6 +217,25 @@ RESOLVED_IN_TURN_KEY = "io.mindroom.resolved_in_turn"
 # Outbound notice metadata, not an inbound turn source.
 TRIGGER_HEALTH_SOURCE_KIND = "trigger_health"
 TRIGGER_HEALTH_KEY = "io.mindroom.trigger_health"
+
+
+def is_tool_approval_notice(content: Mapping[str, object]) -> bool:
+    """Recognize a marked card or its replacement before treating it as a conversation message."""
+    return any(
+        isinstance(layer, Mapping)
+        and layer.get("msgtype") == "m.notice"
+        and layer.get(TOOL_APPROVAL_CONTENT_KEY) is True
+        for layer in (content, content.get("m.new_content"))
+    )
+
+
+def is_tool_approval_event(source: Mapping[str, object] | None) -> bool:
+    """Recognize either approval wire format, including their edits."""
+    source = source or {}
+    event_type, content = source.get("type"), source.get("content")
+    return event_type == TOOL_APPROVAL_CONTENT_KEY or (
+        event_type == "m.room.message" and isinstance(content, Mapping) and is_tool_approval_notice(content)
+    )
 
 
 def is_member_notification(content: Mapping[str, object]) -> bool:

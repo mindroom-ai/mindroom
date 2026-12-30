@@ -70,6 +70,7 @@ from mindroom.matrix_content_keys import (
     STREAM_STATUS_KEY,
     STREAM_STATUS_PENDING,
     STREAM_STATUS_STREAMING,
+    TOOL_APPROVAL_CONTENT_KEY,
 )
 from mindroom.pending_event_worker import _BATCH_SIZE, _MAX_RETRY_DELAY_SECONDS, PendingEventWorker
 from mindroom.response_lifecycle import ResponseLifecycleCoordinator, response_lifecycle_reservation_context
@@ -720,6 +721,31 @@ class TestAdmissionAdapter:
         )
         assert isinstance(event, nio.Event)
         assert projected_event(ROOM, event) is None
+
+    @pytest.mark.parametrize("shape", ["original", "edit", "marked-text"])
+    async def test_only_marked_notice_layers_stay_out_of_the_projection(self, shape: str) -> None:
+        """An approval card and its edits are context-only without becoming visible conversation history."""
+        content = {"msgtype": "m.text" if shape == "marked-text" else "m.notice", "body": "Review the arguments"}
+        if shape == "edit":
+            content = {
+                "msgtype": "m.text",
+                "body": "* Approved",
+                "m.relates_to": {"rel_type": "m.replace", "event_id": "$card"},
+                "m.new_content": {**content, TOOL_APPROVAL_CONTENT_KEY: True},
+            }
+        else:
+            content[TOOL_APPROVAL_CONTENT_KEY] = True
+        source = {**text_event("$event").source, "content": content}
+        views = ingestion_timeline_views(room_id=ROOM, source=source, provenance=nio.TimelineEventProvenance.LIVE)
+
+        assert views is not None
+        inbound, projected = views
+        if shape == "marked-text":
+            assert inbound.event_class is EventClass.ACTIONABLE
+            assert projected is not None
+        else:
+            assert inbound.event_class is EventClass.CONTEXT_ONLY
+            assert projected is None
 
     async def test_a_redaction_projects_onto_its_target(self) -> None:
         """A redaction projects onto its target."""

@@ -26,6 +26,7 @@ from fastapi.testclient import TestClient
 from starlette.requests import ClientDisconnect
 
 from mindroom.api import agent_streams, main, workspace_files
+from mindroom.api.client_api import create_client_api_app
 from mindroom.api.client_sessions import client_session_store
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
@@ -49,6 +50,7 @@ from tests.api.test_plugin_room_agents import (
     _turn_worker,
 )
 from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.matrix_http import matrix_http_client, matrix_identity
 from tests.test_plugin_client_stream import _serving
 from tests.workspace_files.test_watch import broken_scan
 
@@ -73,6 +75,7 @@ class _Client:
 
     def __init__(self, room: _Room) -> None:
         room.app.include_router(workspace_files.router)
+        room.app.include_router(workspace_files.direct_router)
         self.room = room
         self.http = TestClient(room.app)
 
@@ -490,8 +493,8 @@ def _stream_room(tmp_path: Path, agents: dict[str, AgentConfig] | None = None) -
 
 @asynccontextmanager
 async def _served(room: _Room) -> AsyncIterator[Callable[[str, str], Awaitable[aiohttp.ClientWebSocketResponse]]]:
-    """Serve the room's API with the workspace routes; yield a call that opens one person's stream of an agent."""
-    room.app.include_router(workspace_files.router)
+    """Serve the workspace stream and yield a call that opens it for a person and agent."""
+    room.app.include_router(workspace_files.direct_router)
     async with _serving(room.app) as port, aiohttp.ClientSession() as client:
 
         async def follow(user_id: str, agent: str) -> aiohttp.ClientWebSocketResponse:
@@ -1024,6 +1027,20 @@ def test_raw_endpoints_are_direct_http_only() -> None:
     paths = main.app.openapi()["paths"]
     assert "post" in paths[f"{workspace}/raw-ticket"]
     assert f"{workspace}/raw" not in paths
+
+
+def test_raw_endpoints_reject_a_matrix_room_member(client: _Client, raw_video: tuple[bytes, str]) -> None:
+    """The same member and valid playback ticket work directly but not over Matrix HTTP."""
+    payload, ticket = raw_video
+    url = client._url("coder", "raw")
+    params = {"ticket": ticket}
+    direct = client.http.get(url, params=params, headers={"Range": "bytes=4-7"})
+    assert (direct.status_code, direct.content) == (206, payload[4:8])
+    matrix = matrix_http_client(create_client_api_app(client.room.app), matrix_identity(BOB))
+    denied = matrix.post(client._url("coder", "raw-ticket"), json={"path": "demo.mp4"})
+    for response in (denied, matrix.get(url, params=params), matrix.head(url, params=params)):
+        assert response.status_code == 404
+        assert response.headers["cache-control"] == "no-store"
 
 
 def test_raw_ticket_format_and_claim_validation() -> None:

@@ -199,10 +199,10 @@ Duplicates are rejected, and `"any"` is reserved for allowlists, not a tag.
 A `model@level` [reasoning variant](https://docs.mindroom.chat/configuration/models/#reasoning-levels) inherits its base model's tags.
 If the primary model is allowed, its `fallbacks` chain skips disallowed models; a policy denial on the primary does not trigger the chain.
 
-These 20 built-in toolkits are governed by `ai_tool`:
+These 21 built-in toolkits are governed by `ai_tool`:
 
 - `openai`, `gemini`, `groq`, `cartesia`, `eleven_labs`, `fal`, `replicate`, `modelslabs`, `lumalabs`, `claude_agent`, `mem0`, `zep`
-- `matrix_voice_message`, `agentql`, `scrapegraph`, `tavily`, `linkup`, `exa`, `jina`, `firecrawl`
+- `matrix_voice_message`, `agentql`, `scrapegraph`, `tavily`, `linkup`, `exa`, `jina`, `firecrawl`, `tinyfish`
 
 [Plugins](https://docs.mindroom.chat/plugins/#decorator-fields) can declare `ai_service_tool=True` to opt a toolkit into the same policy.
 Avatar generation also uses `ai_tool`, with tags from `ai_policy.tool_tags.avatar_generation`.
@@ -240,11 +240,27 @@ Set `agents.<name>.allow_ai_tags` to a list of tags to restrict calls on behalf 
 Omit it, set it to `null`, or use `"any"` to inherit; `[]` denies all governed AI calls in that zone.
 
 A destination must have a tag in the **intersection** of the instance allowlist for that purpose, the agent's zone, and any active outer restriction.
-An unrestricted rule adds no constraint; no nested scope can widen the result.
+An unrestricted rule adds no constraint; no nested scope can widen the result, except that another agent's subagent starts from its own zone.
 For example, a `[local]` agent under `purposes.embedding: [zdr]` cannot use an embedder even if it carries both tags, because the allowlists have no tag in common.
 
 - **Teams:** Configured and ad hoc teams use the intersection of all participating members' zones, including for coordinator calls, team-mode selection, and summaries.
-- **Delegation and subagents:** The child runs under both the caller's and the child's zones.
+  A member's copy of itself stays inside that intersection, but a member's subagent of another agent leaves it and runs under that agent's own zone.
+- **Subagent zones:** A subagent of another agent uses that agent's zone, even if wider; a self-copy stays in the caller's zone.
+  The zone governs AI destinations, not what the child can read.
+- **What children can read:** Children get the caller's task and messages, not its conversation history.
+  Ordinary standard-mode children recall their own and team memories when enabled; sandboxed children do not.
+  Memory plugins may read room state through the calling turn's bot.
+  When available, `matrix_message` reads as that bot (the outermost turn's bot for nested children), limited to history the human requester may see, or every joined human when the requester is not a person.
+  It can read the starting room, rooms the bot and requester share where the child's agent admits the requester, and, when the requester is the agent's owner and that agent admits them, its contact rooms.
+  `matrix_user` acts as the requester.
+- **Files:** Supporting tools can use inbound attachments carried in the caller's tool context; workflow agent nodes do not inherit them automatically.
+  Inbound attachments are never inlined automatically into the model request.
+  The child does not inherit files the caller's turn registered if, under the live instance policy, its zone allows a tag for any purpose that the caller's run does not, even if no destination has that tag.
+  A shared worker, shared workspace, or explicit [local directory mount](https://docs.mindroom.chat/tools/execution-and-coding/#local-directory-sandboxed-subagents) can still expose those files.
+- **Containment:** `delegate_to` limits direct delegation only; children can delegate through their own lists.
+  The [`workflow` tool](https://docs.mindroom.chat/tools/workflows/) can also run agents whose bots are in the run's room and that may answer the requester there.
+  Check zones along delegation chains and which agents workflows can reach given room membership and requester access.
+  Only the instance `ai_policy` caps governed AI calls for every agent.
 - **Personal agents:** Set the zone on `personal_agents.<template>.agent` for every user's agent, or in `personal_agents.<template>.users.<user_id>` for one user's agent.
   A user's zone is intersected with the template's, so it can only narrow it, and `null` or `"any"` keeps the template's zone.
   Key each `users` override by the exact owner `user_id` recorded in `tracking/personal_agents.json` (normally the canonical Matrix ID, not an alias).
@@ -293,6 +309,7 @@ The **Ungoverned egress** section is informational: it lists known network and c
 
 The audit checks `reranker` and `voice.intelligence.model` against the instance policy only, not each agent's zone.
 A mixed setup can pass `--strict` even if MindRoom skips cloud reranking for a restricted agent or uses the raw transcript for inbound voice in its room.
+`--strict` does not list `allowed_subagent_models` for targets a caller can reach only through a workflow.
 
 When policy is active, startup, hot reload, and `mindroom config validate` report non-blocking findings for blocked destinations and unused tags.
 For runtime denials, look for the structured log event `ai_policy_blocked`, which names the site, purpose, destination, its tags, the allowed tags, the consequence, and any restricting scope.

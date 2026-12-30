@@ -23,6 +23,7 @@ from mindroom.background_tasks import SupervisedLoop, run_blocking_until_complet
 from mindroom.event_journal.models import ConversationCursor
 from mindroom.event_sources import EventSourceDeliveryReceipts, EventSourceReceiptReadError, EventSourceRegistry
 from mindroom.hooks.execution import judgment_observation
+from mindroom.llm.request_context import bind_logging_config
 from mindroom.logging_config import get_logger
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.conversation_reads import projected_visible_messages
@@ -43,7 +44,8 @@ from mindroom.reactive_triggers.github_pr import GitHubPRPoller
 from mindroom.reactive_triggers.matching import (
     is_human_room_trigger_actor,
     is_reactive_trigger_event_content,
-    matches_room_message,
+    matches_room_message_pattern,
+    matches_room_message_scope,
     observed_room_message_denials,
 )
 from mindroom.reactive_triggers.models import (
@@ -1285,8 +1287,8 @@ class ReactiveTriggerService:
         )
         if decision == "hold":
             return False
-        if decision == "skip":
-            self._unfinished_waits.pop(rule.trigger_id, None)
+        self._unfinished_waits.pop(rule.trigger_id, None)
+        if decision == "skip" or not matches_room_message_pattern(rule.source, msg.body):
             return await asyncio.to_thread(
                 self._store.advance_room_cursor,
                 rule.trigger_id,
@@ -1294,7 +1296,6 @@ class ReactiveTriggerService:
                 expected_rule_uid=rule.rule_uid,
             )
 
-        self._unfinished_waits.pop(rule.trigger_id, None)
         policy = (
             observed_room_message_denials(
                 msg.sender,
@@ -1325,24 +1326,16 @@ class ReactiveTriggerService:
                 "sender": msg.sender,
             },
         )
-        if matches_room_message(rule.source, event, config=config, runtime_paths=self.runtime_paths):
-            enqueued = await asyncio.to_thread(
-                self._store.enqueue_firing,
-                rule.trigger_id,
-                msg.event_id,
-                event,
-                advance_cursor=msg_cursor,
-                expected_rule_uid=rule.rule_uid,
-            )
-            if enqueued:
-                self.notify_work()
-        else:
-            return await asyncio.to_thread(
-                self._store.advance_room_cursor,
-                rule.trigger_id,
-                msg_cursor,
-                expected_rule_uid=rule.rule_uid,
-            )
+        enqueued = await asyncio.to_thread(
+            self._store.enqueue_firing,
+            rule.trigger_id,
+            msg.event_id,
+            event,
+            advance_cursor=msg_cursor,
+            expected_rule_uid=rule.rule_uid,
+        )
+        if enqueued:
+            self.notify_work()
         return True
 
     async def _check_room_message_eligibility(
@@ -1356,7 +1349,7 @@ class ReactiveTriggerService:
         observed_room: nio.MatrixRoom | None,
         poll_failed_rooms: set[str],
     ) -> _MessageDecision:
-        """Check loop guard, bot filter, owner membership, sender authorization, and bounded unfinished wait."""
+        """Check loop guards, authorization, and scope before waiting for a reply to settle."""
         assert isinstance(rule.source, RoomMessageSourceSpec)
         assert bot.client is not None
 
@@ -1386,6 +1379,15 @@ class ReactiveTriggerService:
         )
         if sender_decision != "allow":
             return sender_decision
+        if not matches_room_message_scope(
+            rule.source,
+            room_id=source_room_id,
+            thread_id=msg.thread_id,
+            actor=msg.sender,
+            config=config,
+            runtime_paths=self.runtime_paths,
+        ):
+            return "skip"
         return "hold" if self._should_hold_unfinished_reply(rule.trigger_id, msg) else "allow"
 
     def _check_room_message_sender_authorization(
@@ -1766,14 +1768,17 @@ class ReactiveTriggerService:
 
         triage_reason: str | None = None
         if rule.triage is not None:
-            with judgment_observation(
-                self._hook_bindings() if self._hook_bindings is not None else None,
-                live_config,
-                self.runtime_paths,
-                owner=self,
-                agent_name=rule.target.agent,
-                room_id=rule.target.room_id,
-                thread_id=rule.target.thread_id,
+            with (
+                bind_logging_config(self.config_provider),
+                judgment_observation(
+                    self._hook_bindings() if self._hook_bindings is not None else None,
+                    live_config,
+                    self.runtime_paths,
+                    owner=self,
+                    agent_name=rule.target.agent,
+                    room_id=rule.target.room_id,
+                    thread_id=rule.target.thread_id,
+                ),
             ):
                 outcome = await evaluate_triage(
                     rule,

@@ -33,9 +33,10 @@ if TYPE_CHECKING:
     from mindroom.terminal.client import TerminalStream, WorkerTerminals
     from mindroom.terminal.session import TerminalInfo
 
-__all__ = ["close_terminal", "list_terminals", "open_terminal", "router", "terminal_stream"]
+__all__ = ["close_terminal", "direct_router", "list_terminals", "open_terminal", "router", "terminal_stream"]
 
 router = APIRouter(prefix="/api/rooms/{room_id}", tags=["terminals"])
+direct_router = APIRouter(prefix=router.prefix, tags=router.tags)
 
 _NO_TERMINALS = "This agent has no terminals."
 _NO_TYPING = (
@@ -146,7 +147,7 @@ async def close_terminal(room: _Room, agent_user_id: str, terminal_id: str) -> R
     return Response(status_code=204)
 
 
-@router.websocket("/agents/{agent_user_id}/terminals/{terminal_id}")
+@direct_router.websocket("/agents/{agent_user_id}/terminals/{terminal_id}")
 async def terminal_stream(websocket: WebSocket, room_id: str, agent_user_id: str, terminal_id: str) -> None:
     """Relay one terminal's output to the viewer and, while it may type, its keys and size to the terminal."""
     async with client_stream(websocket, room_id) as user:

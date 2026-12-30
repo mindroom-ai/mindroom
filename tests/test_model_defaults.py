@@ -74,7 +74,7 @@ def test_saas_default_config_models_match_central_defaults() -> None:
 
 
 def test_saas_default_config_works_with_only_an_openrouter_key() -> None:
-    """Hosted tenants may only have an OpenRouter key, so router and memory must not need other providers."""
+    """Hosted tenants may only have an OpenRouter key for chat, memory, and voice."""
     repo_root = Path(__file__).resolve().parents[1]
     config_path = repo_root / "cluster" / "k8s" / "instance" / "default-config.yaml"
     config = Config.model_validate(yaml.safe_load(config_path.read_text(encoding="utf-8")))
@@ -89,6 +89,11 @@ def test_saas_default_config_works_with_only_an_openrouter_key() -> None:
     assert config.voice.stt.host == model_defaults.OPENROUTER_BASE_URL_DEFAULT
     assert config.voice.stt.credentials_service == "openrouter"
     assert config.models[config.voice.intelligence.model].provider == "openrouter"
+    voice_tool = next(
+        tool for tool in config.personal_agents["mind"].agent.tools if tool.name == "matrix_voice_message"
+    )
+    assert voice_tool.defer is True
+    assert voice_tool.overrides == {"model": "elevenlabs/eleven-v4-turbo", "voice": "sarah"}
     embedder = config.memory.embedder
     assert embedder.provider == "openai"
     assert embedder.config.host == model_defaults.OPENROUTER_BASE_URL_DEFAULT
@@ -116,6 +121,7 @@ def test_saas_default_config_is_generated_from_config_init(tmp_path: Path) -> No
     assert "matrix_username" not in generated["personal_agents"]["mind"]
     agent = generated["personal_agents"]["mind"]["agent"]
     assert agent["skill_learning"] == {"enabled": True}
+    assert {"match": "matrix_api_write", "action": "require_approval"} in generated["tool_approval"]["rules"]
     assert {"match": "publish_report", "action": "require_approval"} in generated["tool_approval"]["rules"]
     # An explicit worker_tools list would override the chart's sandbox routing for execution tools.
     assert "worker_tools" not in generated["defaults"]
@@ -135,10 +141,19 @@ def test_saas_default_config_is_generated_from_config_init(tmp_path: Path) -> No
         },
     )
     config = validate_config_with_runtime(generated, runtime)
+    assert config.tool_approval.default == "auto_approve"
+    assert not any(rule.matches_tool("matrix_api_read") for rule in config.tool_approval.rules)
     mind_tools = config.personal_agents["mind"].agent.tools
-    assert {"triggers", "report_publishing", "thread_snooze", "personal_status"} <= {
-        tool.name for tool in mind_tools if tool.defer
-    }
+    assert {
+        "triggers",
+        "report_publishing",
+        "thread_snooze",
+        "personal_status",
+        "desktop",
+        "matrix_voice_message",
+        "matrix_api",
+        "code_mode",
+    } <= {tool.name for tool in mind_tools if tool.defer}
     excluded_tools = {"update_awareness", "script", "workflow", "matrix_user"}
     assert excluded_tools.isdisjoint(tool.name for tool in [*mind_tools, *config.defaults.tools])
     assert "update_awareness" not in yaml.dump(generated)

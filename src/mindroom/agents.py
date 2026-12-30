@@ -49,17 +49,19 @@ from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.custom_tools.code_mode import code_mode_callable
 from mindroom.custom_tools.computer_announcement import computer_announcement_middleware
 from mindroom.custom_tools.job import JobTools
+from mindroom.custom_tools.local_subagent_shell import LocalSubagentShell
 from mindroom.custom_tools.subagent_parent import SubagentParentTools
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
-from mindroom.delegation.lifecycle import running_child_job_turn, running_child_run
+from mindroom.delegation.lifecycle import reauthorize_child, running_child_job_turn, running_child_run
 from mindroom.delegation.personas import (
     caller_toolkit_names,
     persona_allows,
     persona_tool_policy,
     require_built_persona_tools,
 )
-from mindroom.delegation.state import is_delegation_function
+from mindroom.delegation.state import child_execution_identity, is_delegation_function
+from mindroom.delegation.workers import local_sandbox_caller_root
 from mindroom.desktop.credentials import has_ready_self_service_desktop
 from mindroom.egress_broker.env import egress_broker_serves_workers
 from mindroom.entity_resolution import entity_identity_registry
@@ -82,6 +84,7 @@ from mindroom.prompt_templates import openai_compat_identity, render_prompt_temp
 from mindroom.providers import registry as provider_registry
 from mindroom.runtime_resolution import (
     ResolvedAgentRuntime,
+    resolve_agent_execution,
     resolve_agent_runtime,
     resolve_agent_storage,
 )
@@ -2239,15 +2242,92 @@ def _create_sandbox_agent(
     require_persona_tool_routes: bool = True,
 ) -> AgentBuild:
     """Build a sandboxed subagent strictly by allowlist (no workspace scaffold, memory, skills, knowledge, or ambient prompt)."""
-    with _agent_create_timing("resolve_runtime"):
-        storage = resolve_agent_storage(agent_name, config, runtime_paths, execution_identity=execution_identity)
-        agent_runtime = storage.with_workspace(storage.workspace(config, runtime_paths, create=False))
     agent_config = config.get_agent(agent_name)
     if provider is None:
         provider = _build_agent_model_provider(config, runtime_paths, model.model_name, execution_identity)
     persona_prompt = persona.system_prompt if persona is not None else None
-    narrowed_tools = persona.tools if persona is not None else tool_names
     agent = config.resolve_agent(agent_name)
+    channel = execution_channel(execution_identity)
+    request_template = ModelRequest(
+        messages=(),
+        overrides=RequestOverrides(wait_for_connectivity=channel == "matrix"),
+    )
+    if worker_sandbox.network is not None:
+        obs = running_child_run()
+        if obs is None or obs.child.child_agent_name != agent_name or obs.child.worker_sandbox != worker_sandbox:
+            msg = "A local directory sandbox requires a matching running subagent."
+            raise ValueError(msg)
+        child = obs.child
+        target_identity = child_execution_identity(child)
+        caller_identity = replace(target_identity, agent_name=child.caller_agent_name)
+
+        def authorize_launch() -> tuple[Path, ResolvedWorkerTarget] | None:
+            if running_child_run() is not obs:
+                return None
+            authorized = reauthorize_child(
+                child,
+                child.task,
+                config=config,
+                runtime_paths=runtime_paths,
+                execution_identity=caller_identity,
+                purpose="live_shell",
+            )
+            if isinstance(authorized, str):
+                return None
+            return (
+                local_sandbox_caller_root(child.caller_agent_name, authorized, runtime_paths, caller_identity),
+                resolve_agent_execution(
+                    agent_name,
+                    authorized,
+                    runtime_paths,
+                    execution_identity=target_identity,
+                ).worker_target,
+            )
+
+        toolkit = LocalSubagentShell(runtime_paths, worker_sandbox, authorize_launch)
+        internet = "Public internet via the HTTP/HTTPS proxy." if worker_sandbox.network else "Internet is disabled."
+        confinement = (
+            f"{worker_sandbox.workspace_description()} Shell only; other host projects are not visible. "
+            f"Git is read-only: leave changes uncommitted. HOME is temporary per command. {internet}"
+        )
+        prompt = (
+            PromptSpec(
+                role=join_sections(
+                    (
+                        _subagent_context(config, agent_name, delegation_depth, (), channel=channel),
+                        agent_config.role,
+                        confinement,
+                        "Sandbox limits override any assumptions in your role or instructions about other tools, "
+                        "workspace context, skills, or memory.",
+                    ),
+                ),
+                instructions=tuple(agent_config.instructions),
+            )
+            if child.caller_agent_name != agent_name
+            else PromptSpec(persona=persona_prompt, role=confinement, instructions=())
+        )
+        return AgentBuild(
+            spec=AgentSpec(
+                id=agent_name,
+                name=agent_config.display_name,
+                model=provider,
+                system_messages=(),
+                toolkits=(adapt_toolkit(toolkit, key="shell"),),
+                max_tool_calls_per_turn=agent.max_tool_calls_per_turn,
+                max_model_calls_per_turn=agent.max_model_calls_per_turn,
+            ),
+            model_name=model.model_name,
+            prompt=prompt,
+            request_template=request_template,
+            history_settings=agent.history_settings,
+            surface=AgentSurface(mode="standard", worker_sandbox=worker_sandbox),
+            tool_policy=(),
+            tool_jobs=None,
+        )
+    with _agent_create_timing("resolve_runtime"):
+        storage = resolve_agent_storage(agent_name, config, runtime_paths, execution_identity=execution_identity)
+        agent_runtime = storage.with_workspace(storage.workspace(config, runtime_paths, create=False))
+    narrowed_tools = persona.tools if persona is not None else tool_names
     agent_tools = AgentTools(config=config, facts=agent.tools, tools=plugins.tools)
     tool_function_filter, disabled_tool_names = persona_tool_policy(
         narrowed_tools,
@@ -2290,7 +2370,6 @@ def _create_sandbox_agent(
         max_tool_calls_per_turn=agent.max_tool_calls_per_turn,
         max_model_calls_per_turn=agent.max_model_calls_per_turn,
     )
-    channel = execution_channel(execution_identity)
     subagent_context = _subagent_context(config, agent_name, delegation_depth, (), channel=channel)
     prompt = PromptSpec(
         persona=persona_prompt,
@@ -2304,27 +2383,13 @@ def _create_sandbox_agent(
             has_persona=persona_prompt is not None,
         ),
         instructions=(subagent_context,) if subagent_context else (),
-        markdown=False,
         tool_instructions=tool_assembly.instructions,
         turn_context=render_session_context(config, agent.timezone),
-        skills_block=None,
-        knowledge_block=None,
     )
     surface = AgentSurface(
         mode=agent_mode,
-        cli_shell=False,
-        deferred=(),
-        context_documents=(),
-        context_files=(),
-        knowledge_sources=(),
         identity=persona_prompt,
         subagent_context=subagent_context,
-        toolkit_names=(),
-        memory_root=None,
-        runtime_context="",
-        minimal_instructions=(),
-        interactive_prompt="",
-        output_file_policy=None,
         worker_sandbox=worker_sandbox,
     )
     logger.info(
@@ -2347,11 +2412,7 @@ def _create_sandbox_agent(
         model_name=model.model_name,
         spec=spec,
         prompt=prompt,
-        request_template=ModelRequest(
-            messages=(),
-            deferred_tools=DeferredTools(names=frozenset(), portable=False),
-            overrides=RequestOverrides(wait_for_connectivity=execution_channel(execution_identity) == "matrix"),
-        ),
+        request_template=request_template,
         history_settings=agent.history_settings,
         tool_policy=bind_live_tools(spec.model_functions, middleware),
         tool_jobs=tool_jobs,

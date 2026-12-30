@@ -29,6 +29,7 @@ from mindroom.usage.provider_analytics import attribute_7d_usage
 from mindroom.usage.provider_limits import get_provider_usage_snapshot
 from mindroom.usage.provider_usage_scan import scan_provider_usage
 from mindroom.usage.stats import UsageDailyBreakdownRow, UsageModelBreakdownRow
+from tests.fakes.summary_model import formatted_summary
 from tests.providers.claude_code.support import CONVERSATION, fake_cli, text_turn, user
 from tests.support.sessions import persist_runs
 
@@ -162,7 +163,7 @@ async def test_compaction_only_switches_profiles_with_an_authored_fallback(
         tmp_path,
         profiles={
             str(primary): {"account": {"tokenSource": "none"}},
-            str(backup): {"turns": [text_turn("Backup summary.")]},
+            str(backup): {"turns": [text_turn(formatted_summary("Backup summary."))]},
         },
     )
     summary = cli.model(config_dir=str(primary)).model_copy(
@@ -204,7 +205,7 @@ async def test_compaction_only_switches_profiles_with_an_authored_fallback(
     )
     runs = [RunRecord(run_id="run", status=RunStatus.completed, messages=[user("Summarize this.")])]
     if authored:
-        assert await summarize_runs(summarizer, None, runs) == ("Backup summary.", "reply")
+        assert await summarize_runs(summarizer, None, runs) == (formatted_summary("Backup summary."), "reply")
     else:
         with pytest.raises(AuthenticationFailed, match="not signed in"):
             await summarize_runs(summarizer, None, runs)
@@ -258,9 +259,10 @@ async def test_retained_usage_does_not_credit_a_removed_claude_profile(
     (rollup,) = attribution.top_models_7d
     total = call.tokens.total_tokens
     if explicit:
-        assert not attribution.tokens_by_account
-        assert attribution.unattributed_tokens_7d == daily.unattributed_tokens == total
-        assert attribution.unattributed_cost_usd_7d == daily.unattributed_cost_usd == 0.0008
+        assert attribution.tokens_by_account == daily.by_account == {"claude_code:provider": total}
+        assert daily.cost_by_account == {"claude_code:provider": 0.0008}
+        assert attribution.cost_by_account == {"claude_code:default": None, "claude_code:provider": 0.0008}
+        assert attribution.unattributed_tokens_7d == daily.unattributed_tokens == 0
         assert rollup.account_id is None
     else:
         assert attribution.tokens_by_account == daily.by_account == {"claude_code:default": total}
@@ -312,7 +314,7 @@ def test_config_rejects_invalid_profile_paths_without_echoing_them(tmp_path: Pat
 
 
 @pytest.mark.asyncio
-async def test_usage_windows_are_per_profile_and_shared_model_totals_are_unattributed(
+async def test_usage_windows_are_per_profile_and_ambiguous_totals_are_provider_only(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -352,12 +354,18 @@ async def test_usage_windows_are_per_profile_and_shared_model_totals_are_unattri
 
     monkeypatch.setattr("mindroom.usage.provider_limits.scan_provider_usage", scan)
     snapshot = await get_provider_usage_snapshot(config=config, runtime_paths=cli.runtime_paths, now=now)
-    a, b = snapshot.accounts
+    a, b, group = snapshot.accounts
     assert (a.model_keys, a.windows[0].used_percent, a.stale) == (("alpha", "alpha-copy"), 15.0, False)
     assert (b.model_keys, b.windows[0].used_percent, b.stale) == (("beta",), 62.0, True)
     assert len(cli.events("spawn")) == 3
-    assert all(account.tokens_7d == 0 and account.cost_usd_7d is None for account in snapshot.accounts)
-    assert (snapshot.unattributed_tokens_7d, snapshot.unattributed_cost_usd_7d) == (15, 0.05)
+    assert all(account.tokens_7d == 0 and account.cost_usd_7d is None for account in (a, b))
+    assert (group.id, group.provider, group.display_name) == (
+        "claude_code:provider",
+        "Anthropic (Claude Code)",
+        "Anthropic (Claude Code)",
+    )
+    assert (group.tokens_7d, group.cost_usd_7d, group.model_keys, group.windows) == (15, 0.05, (), ())
+    assert (snapshot.unattributed_tokens_7d, snapshot.unattributed_cost_usd_7d) == (0, None)
     assert all(str(path) not in str(snapshot.to_dict()) for path in (first, second))
 
     # Losing a probe after alias order changes does not move or drop the old reading.
@@ -367,7 +375,7 @@ async def test_usage_windows_are_per_profile_and_shared_model_totals_are_unattri
     )
     renamed = Config(models={"beta": beta, "zulu": alpha})
     refresh = await get_provider_usage_snapshot(config=renamed, runtime_paths=cli.runtime_paths, now=now)
-    assert [(acct.model_keys, acct.windows[0].used_percent) for acct in refresh.accounts] == [
+    assert [(acct.model_keys, acct.windows[0].used_percent) for acct in refresh.accounts if acct.windows] == [
         (("beta",), 70.0),
         (("zulu",), 15.0),
     ]

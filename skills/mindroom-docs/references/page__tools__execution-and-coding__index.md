@@ -206,13 +206,47 @@ If a sandbox root is refused because it contains a configured credential file, m
 When an exact command genuinely needs host access, `run_unsandboxed_shell_command` asks for separate approval with a justification, even during an auto-approve window.
 Review any executable inputs from a writable workspace, such as `.git/hooks`, before approving host execution.
 
+### Local directory-sandboxed subagents
+
+On a non-Kubernetes Linux primary with Bubblewrap, share one directory with a shell-only subagent using `run_subagent(agent_name="helper", task="…", title="…", mount_dir="project")`.
+Omit `agent_name` to start a shell-only copy of the caller, which does not get the caller's configured role or instructions.
+Naming the caller itself as `agent_name` starts the same copy with the same prompt.
+The caller must be allowed to delegate to the target, and both agents must have `file_access: unrestricted` and an allowed, non-approval-gated local shell with `local_sandbox: off`.
+A different target agent uses its own configured model by default and runs in its own [AI trust zone](https://docs.mindroom.chat/ai-policy/#agent-trust-zones-allow_ai_tags).
+That agent keeps its own identity, configured role, and instructions.
+The role and instructions go to the model, including text loaded by `!include_text`, so do not put secrets in them.
+Either kind of child gets only the confined shell, with no preloaded workspace context, skills, knowledge, or memory.
+This mode requires Bubblewrap with `--bind-fd` and `--ro-bind-fd` support.
+Relative paths start at the caller's workspace; `mount_read_only=true` prevents writes to the selected directory.
+The child shares the host kernel, gets a fresh temporary `HOME` per command, and sees neither the parent's tools nor its shell credentials.
+Python versions installed by uv are mounted read-only, so existing project environments keep working.
+A directory that contains them, or the Python environment that runs MindRoom, is refused.
+Mount one repository rather than a parent directory of several repositories, because only existing Git metadata at the mount root is protected.
+Git metadata is read-only and Git configuration is hidden, so the child can inspect changes but should leave commits to the parent; SSH Git is unsupported.
+Git's submodule metadata is hidden, so `git status` can fail when a repository has initialized submodules.
+Git LFS files can show as modified because the child does not inherit your Git configuration.
+By default the child reaches the public internet through the HTTP/HTTPS egress proxy without Agent Keys, so anything in the mounted directory can be sent out.
+The requester's host and path rules apply, but private network destinations remain blocked.
+When unmatched hosts are allowed, HTTPS to those hosts is tunnelled without inspection.
+Use `network=false` to disable internet access or when the broker is unavailable.
+A filesystem Unix socket in the mounted directory can still reach its host peer even with `network=false`.
+Give the child only the files it needs and review its changes before executing them on the host.
+Follow-ups reuse the mount and recheck permissions.
+Forks, workflow script calls, and workflow follow-ups cannot use this mode, but an agent running in a workflow can start an ordinary directory-sandboxed child.
+
 ### Workers vs. Local OS Sandbox
 
-| Choose | When to use it | What it isolates |
+Use Docker or Kubernetes workers for multi-user deployments or untrusted workloads: worker-routed tools and terminals run in containers, away from the MindRoom runtime.
+Use the local OS sandbox on a trusted, single-user Mac or Linux host without containers: it confines only shell commands, using Bubblewrap on Linux and Seatbelt on macOS.
+With neither, an allowed local shell runs with MindRoom's host permissions, which suits only a trusted agent that needs host access.
+
+| What to sandbox | Local OS sandbox | Worker containers |
 | --- | --- | --- |
-| [Docker or Kubernetes workers](https://docs.mindroom.chat/deployment/sandbox-proxy/) | Multi-user deployments or untrusted workloads. | Worker-routed tools and terminals run in containers, away from the MindRoom runtime. |
-| Local OS Sandbox | A trusted, single-user Mac or Linux host without Docker or Kubernetes. | Only `shell` commands are sandboxed; an exact host command can run once after you approve its card. |
-| Off | A trusted local development or power-user agent that needs host access. | No local OS sandbox; an allowed local shell runs with MindRoom's host permissions. |
+| An agent's own shell | Set [`local_sandbox`](#shell); IP networking is off unless `local_sandbox_network` allows it. | Run `shell` in a [Docker or Kubernetes worker](https://docs.mindroom.chat/deployment/sandbox-proxy/). |
+| One subagent | Linux only: [`run_subagent(mount_dir="…")`](#local-directory-sandboxed-subagents) from an agent whose own `local_sandbox` is off; public internet is on unless `network=false`. | Kubernetes only: a [dedicated worker](https://docs.mindroom.chat/tools/agent-orchestration/#dedicated-workers) with `sandbox=true` or `mount_dir`; in [off-cluster scratch mode](https://docs.mindroom.chat/deployment/kubernetes/#off-cluster-scratch-workers), `dedicated_worker=true` alone is enough. |
+| One command | Not available. | Kubernetes only: [`run_worker_command`](#named-workers) with `sandbox=true` or `mount_dir`; scratch workers are always sandboxed and accept neither. |
+
+[`python_sandbox`](#python_sandbox), [`e2b`](https://docs.mindroom.chat/tools/automation-and-platforms/#e2b), and [`daytona`](https://docs.mindroom.chat/tools/automation-and-platforms/#daytona) are separate tools that run code in their own sandboxes and do not change where `shell` runs.
 
 ### Example
 

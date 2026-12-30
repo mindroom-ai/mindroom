@@ -10,7 +10,7 @@ from functools import wraps
 from threading import Lock
 from typing import TYPE_CHECKING, Protocol, Self, cast
 
-from mindroom.config.ai_policy import AIPolicyConfig
+from mindroom.config.ai_policy import AI_PURPOSES, AIPolicyConfig
 from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.logging_config import get_logger
 
@@ -36,6 +36,7 @@ __all__ = [
     "is_model_allowed",
     "model_tags",
     "narrowed_ai_policy",
+    "payload_logging_opted_out",
     "rebind_ai_policy_scope",
     "refresh_active_ai_policy_scope",
     "require_embedder_allowed",
@@ -44,6 +45,8 @@ __all__ = [
     "require_tool_allowed",
     "restricted_ai_policy_scope",
     "retained_destination",
+    "subagent_ai_policy_scope",
+    "subagent_widens_ai_policy_scope",
     "team_ai_policy_scope",
     "with_agent_ai_policy_scope",
     "with_ai_policy_scope",
@@ -116,6 +119,24 @@ def _principal_allowlist(config: Config, names: Sequence[str]) -> frozenset[str]
     return intersect_allowlists(*(config.agents[name].allow_ai_tags for name in names if name in config.agents))
 
 
+def payload_logging_opted_out(
+    config: Config,
+    live: Config,
+    agent_name: str | None,
+    *,
+    bound: AIPolicyScope | None = None,
+) -> bool:
+    """Honor the active and bound principals before falling back to a named agent or team."""
+    names = tuple(name for scope in (current_ai_policy_scope(), bound) if scope for name in scope.principals)
+    if not names and agent_name is not None:
+        team = live.teams.get(agent_name) or config.teams.get(agent_name)
+        names = tuple(team.agents) if team is not None else (agent_name,)
+    return any(
+        agent.log_llm_requests is False if (agent := live.agents.get(name)) is not None else name in config.agents
+        for name in names
+    )
+
+
 def refresh_active_ai_policy_scope(config: Config) -> _Scope:
     """Narrow the active execution using its principals' live caps without widening the outer scope."""
     if (scope := current_ai_policy_scope()) is None or not scope.principals:
@@ -128,6 +149,42 @@ def agent_ai_policy_scope(config: Config, agent_name: str) -> _Scope:
     if (agent := config.agents.get(agent_name)) is None:
         return rebind_ai_policy_scope(None)
     return _narrow_ai_policy_scope(agent.allow_ai_tags, label=f"agents.{agent_name}", principals=(agent_name,))
+
+
+@contextmanager
+def _own_agent_ai_policy_scope(config: Config, agent_name: str) -> Iterator[None]:
+    token = _POLICY_SCOPE.set(None)
+    try:
+        with agent_ai_policy_scope(config, agent_name):
+            yield
+    finally:
+        _POLICY_SCOPE.reset(token)
+
+
+def subagent_ai_policy_scope(config: Config, caller_name: str, agent_name: str) -> _Scope:
+    """Bind a subagent's own zone in place of its caller's; a copy of the caller stays within the caller's scope.
+
+    Messaging the target directly would start a turn under only its zone, as no taint follows data across turns, so
+    the caller's zone is no boundary for what it hands over and keeping it would only stop delegation to a wider zone.
+    """
+    # An unknown target keeps the active scope; authorization refuses its turn before it runs.
+    if agent_name == caller_name or agent_name not in config.agents:
+        return agent_ai_policy_scope(config, agent_name)
+    return _own_agent_ai_policy_scope(config, agent_name)
+
+
+def subagent_widens_ai_policy_scope(config: Config, caller_name: str, agent_name: str) -> bool:
+    """Return whether the child can use a tag for a purpose its caller's live scope does not allow for that purpose."""
+    if agent_name == caller_name or agent_name not in config.agents:
+        return False
+    with refresh_active_ai_policy_scope(config), agent_ai_policy_scope(config, caller_name):
+        caller_caps = tuple(allowed_tags(config.ai_policy, purpose) for purpose in AI_PURPOSES)
+    with _own_agent_ai_policy_scope(config, agent_name):
+        child_caps = tuple(allowed_tags(config.ai_policy, purpose) for purpose in AI_PURPOSES)
+    return any(
+        caller_cap is not None and (child_cap is None or not child_cap <= caller_cap)
+        for caller_cap, child_cap in zip(caller_caps, child_caps, strict=True)
+    )
 
 
 def team_ai_policy_scope(config: Config, member_names: Sequence[str], *, team_name: str | None = None) -> _Scope:

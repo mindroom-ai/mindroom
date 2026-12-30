@@ -48,6 +48,7 @@ from mindroom.tool_system.context_scope import get_detached_requester_context
 from mindroom.tool_system.output_files import current_tool_workdir
 from tests.budget_helpers import COUNT_SCHEMA, priced_model
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
+from tests.fakes.summary_model import formatted_summary
 from tests.identity_helpers import persist_entity_accounts
 from tests.minimal_agent_fixtures import ScriptedProvider, offered_tools
 from tests.providers.anthropic_family_support import claude_message
@@ -1098,7 +1099,7 @@ def _model_server(monkeypatch: pytest.MonkeyPatch, route: str, *replies: _Reply 
 
     def respond(request: httpx2.Request) -> httpx.Response:
         body = request.content.decode()
-        reply = "the summary" if _SUMMARY_PROMPT_MARKER in body else pending.pop(0)
+        reply = formatted_summary("the summary") if _SUMMARY_PROMPT_MARKER in body else pending.pop(0)
         return _wire_reply(route, reply if isinstance(reply, str | tuple) else reply(body), len(wire.requests))
 
     wire = Wire(respond)

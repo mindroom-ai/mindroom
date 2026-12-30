@@ -19,7 +19,7 @@ from mindroom.background_tasks import run_blocking_until_complete, wait_for_futu
 from mindroom.config.worker_backend import auxiliary_scratch_selected
 from mindroom.delegation.fork_policy import SessionForkError
 from mindroom.delegation.state import RUN_SUBAGENT, SubagentPersona
-from mindroom.delegation.workers import parse_delegation_sandbox
+from mindroom.delegation.workers import local_sandbox_request, parse_delegation_sandbox
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.faults import hold
 from mindroom.script_runs.models import TERMINAL_SCRIPT_RUN_STATES, ScriptToolGrant, utc_timestamp
@@ -1045,6 +1045,8 @@ async def _new_call_error(  # noqa: C901, PLR0911, PLR0912 - pre-dispatch refusa
         and any(other.key != node.key and other.state in LIVE_NODE_STATES for other in turn_ctx.in_attempt)
     ):
         return {"kind": "failed", "message": _SESSION_BUSY.format(name=node.name or turn_ctx.session.key)}
+    if node.kind in ("agent", "session") and local_sandbox_request(node.request, engine.runtime_paths):
+        return {"kind": "refused", "message": "Cannot run a local directory sandbox in a workflow."}
     # A contradictory spawn must not advertise a peer-capable session before its first turn.
     if (
         node.kind == "session"

@@ -7,7 +7,7 @@ import inspect
 import json
 from dataclasses import replace
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from unittest.mock import AsyncMock, MagicMock
 
 import nio
@@ -18,6 +18,7 @@ from structlog.testing import capture_logs
 
 import mindroom.custom_tools.chat_ui as chat_ui_module
 import mindroom.tools  # noqa: F401
+from mindroom.config.agent import AgentConfig
 from mindroom.constants import HOOK_SOURCE_KEY, TURN_RESTRICTIONS_KEY
 from mindroom.custom_tools.chat_ui import ChatUITools, show_computer_once
 from mindroom.event_journal.models import EventClass, EventKind
@@ -28,6 +29,7 @@ from mindroom.message_target import MessageTarget
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.tool_access import validate_tool_arguments
 from mindroom.tool_system.toolkits import toolkit_function_names
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
 from tests.agent_tool_helpers import toolkit_offers
@@ -60,6 +62,12 @@ def _no_computer_shown_yet(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(chat_ui_module, "_SHOWN_COMPUTERS", {})
 
 
+@pytest.fixture
+def worker_computer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let tests of notice delivery assume a worker computer is available."""
+    monkeypatch.setattr(chat_ui_module, "worker_computer_provider", lambda *_: "browser")
+
+
 def test_chat_ui_tool_registered_and_exposes_only_bounded_arguments(tmp_path: Path) -> None:
     """The opt-in toolkit must not let the caller choose URLs, credentials, or identities."""
     context = _context(tmp_path)
@@ -67,8 +75,8 @@ def test_chat_ui_tool_registered_and_exposes_only_bounded_arguments(tmp_path: Pa
 
     assert metadata.requires_room_context
     assert metadata.function_names == (
-        "open_settings",
-        "open_panel",
+        "find_ui",
+        "open_ui",
         "show_canvas",
         "read_canvas_state",
     )
@@ -77,14 +85,14 @@ def test_chat_ui_tool_registered_and_exposes_only_bounded_arguments(tmp_path: Pa
         ("enable_canvas_libraries", False),
         ("enable_canvas_remote_assets", False),
     ]
-    assert sorted(ChatUITools().functions) == ["open_panel", "open_settings"]
+    assert sorted(ChatUITools().functions) == ["find_ui", "open_ui"]
     assert {"show_canvas", "read_canvas_state"} <= set(ChatUITools(enable_show_canvas=True).functions)
     assert isinstance(
         get_tool_by_name("chat_ui", context.runtime_paths, worker_target=None, tools=builtin_tool_registry()),
         ChatUITools,
     )
-    assert tuple(inspect.signature(ChatUITools.open_settings).parameters) == ("self", "section")
-    assert tuple(inspect.signature(ChatUITools.open_panel).parameters) == ("self", "panel")
+    assert tuple(inspect.signature(ChatUITools.find_ui).parameters) == ("self", "query", "kind", "limit")
+    assert tuple(inspect.signature(ChatUITools.open_ui).parameters) == ("self", "destination", "params")
     assert tuple(inspect.signature(ChatUITools.show_canvas).parameters) == (
         "self",
         "title",
@@ -102,9 +110,6 @@ def test_chat_ui_tool_registered_and_exposes_only_bounded_arguments(tmp_path: Pa
     assert inspect.signature(ChatUITools.show_canvas).parameters["width"].default is None
     assert inspect.signature(ChatUITools).parameters["enable_canvas_remote_assets"].default is False
     assert tuple(inspect.signature(ChatUITools.read_canvas_state).parameters) == ("self", "canvas_event_id")
-    assert inspect.signature(ChatUITools.open_panel).parameters["panel"].default == "members"
-    function = toolkit_offers(ChatUITools(), "open_panel")
-    assert function.parameters["properties"]["panel"]["enum"] == ["members", "computer"]
     libraries = toolkit_offers(ChatUITools(enable_show_canvas=True), "show_canvas").parameters["properties"][
         "libraries"
     ]
@@ -155,28 +160,26 @@ def test_show_canvas_schema_documents_state_lifecycle_and_update_inputs() -> Non
     assert "still needs html or path, cannot reopen unchanged" in props["canvas_event_id"]["description"]
 
 
-def test_excluding_a_function_an_option_left_off_is_a_no_op(tmp_path: Path) -> None:
-    """``show_canvas`` is declared but off by default, so excluding it keeps the toolkit and its other functions."""
-    context = _context(tmp_path)
-
+def _configured_chat_ui(context: ToolRuntimeContext, overrides: dict[str, object]) -> ChatUITools:
     toolkit = get_tool_by_name(
         "chat_ui",
         context.runtime_paths,
-        tool_config_overrides={"exclude_tools": ["show_canvas", "open_settings"]},
+        tool_config_overrides=overrides,
         worker_target=None,
         tools=builtin_tool_registry(),
     )
+    assert isinstance(toolkit, ChatUITools)
+    return toolkit
 
-    assert toolkit_function_names(toolkit) == ("open_panel",)
 
-
+@pytest.mark.usefixtures("worker_computer")
 @pytest.mark.asyncio
 async def test_computer_request_sends_exact_wire_metadata_from_canonical_context(tmp_path: Path) -> None:
     """Changing any runtime-derived identity or canonical thread field must break this contract."""
     context = _context(tmp_path)
 
     with tool_runtime_context(context):
-        result = json.loads(await ChatUITools().open_panel(panel="computer"))
+        result = json.loads(await ChatUITools().open_ui("room/panel/computer"))
 
     assert result["status"] == "ok"
     content = _sent_content(context)
@@ -209,13 +212,14 @@ async def test_computer_request_sends_exact_wire_metadata_from_canonical_context
     }
 
 
+@pytest.mark.usefixtures("worker_computer")
 @pytest.mark.asyncio
 async def test_ui_notice_survives_live_ingress_and_history_projection(tmp_path: Path) -> None:
     """The normal notice path must retain action metadata without creating agent work."""
     context = _context(tmp_path)
 
     with tool_runtime_context(context):
-        await ChatUITools().open_panel(panel="computer")
+        await ChatUITools().open_ui("room/panel/computer")
 
     content = _sent_content(context)
     source = {
@@ -273,14 +277,18 @@ async def test_canvas_notice_and_its_edit_create_no_agent_work(tmp_path: Path) -
         assert views[0].event_class is EventClass.CONTEXT_ONLY
 
 
+@pytest.mark.usefixtures("worker_computer")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("panel", ["members", "computer"])
-async def test_room_level_request_uses_null_thread_without_relation(tmp_path: Path, panel: str) -> None:
+async def test_room_level_request_uses_null_thread_without_relation(
+    tmp_path: Path,
+    panel: Literal["members", "computer"],
+) -> None:
     """Room-level requests must not invent a thread root or Matrix relation."""
     context = _context(tmp_path, thread_id=None, reply_to_event_id=None)
 
     with tool_runtime_context(context):
-        result = json.loads(await ChatUITools().open_panel(panel=panel))  # type: ignore[arg-type]
+        result = json.loads(await ChatUITools().open_ui(f"room/panel/{panel}"))
 
     assert result["status"] == "ok"
     content = _sent_content(context)
@@ -307,12 +315,13 @@ async def test_room_version_12_room_without_a_server_name_gets_the_request(tmp_p
     context = _context(tmp_path, room_id=room_id)
 
     with tool_runtime_context(context):
-        result = json.loads(await ChatUITools().open_panel(panel="members"))
+        result = json.loads(await ChatUITools().open_ui("room/panel/members"))
 
     assert result["status"] == "ok"
     assert _sent_content(context)["io.mindroom.ui_action"]["room_id"] == room_id
 
 
+@pytest.mark.usefixtures("worker_computer")
 @pytest.mark.asyncio
 async def test_thread_continuation_uses_latest_projected_event_for_fallback(tmp_path: Path) -> None:
     """A non-reply thread action must fall back to the latest event, not blindly to the root."""
@@ -320,7 +329,7 @@ async def test_thread_continuation_uses_latest_projected_event_for_fallback(tmp_
     context.conversation_reader.latest_thread_event_id.return_value = "$latest"
 
     with tool_runtime_context(context):
-        result = json.loads(await ChatUITools().open_panel(panel="computer"))
+        result = json.loads(await ChatUITools().open_ui("room/panel/computer"))
 
     assert result["status"] == "ok"
     assert _sent_content(context)["m.relates_to"] == {
@@ -335,13 +344,14 @@ async def test_thread_continuation_uses_latest_projected_event_for_fallback(tmp_
     )
 
 
+@pytest.mark.usefixtures("worker_computer")
 @pytest.mark.asyncio
 async def test_missing_thread_fallback_is_rejected_without_sending(tmp_path: Path) -> None:
     """A threaded action must not invent a fallback target when projection cannot resolve one."""
     context = _context(tmp_path, reply_to_event_id=None)
 
     with tool_runtime_context(context):
-        result = json.loads(await ChatUITools().open_panel(panel="computer"))
+        result = json.loads(await ChatUITools().open_ui("room/panel/computer"))
 
     assert result == {
         "action": "show_computer",
@@ -359,12 +369,15 @@ async def test_missing_thread_fallback_is_rejected_without_sending(tmp_path: Pat
     "section",
     ["general", "account", "notifications", "devices", "emojis-stickers", "developer", "about"],
 )
-async def test_open_settings_emits_each_supported_section(tmp_path: Path, section: str) -> None:
+async def test_open_ui_emits_each_legacy_settings_section(tmp_path: Path, section: str) -> None:
     """Every documented settings destination must survive into the wire payload unchanged."""
     context = _context(tmp_path)
 
+    function = toolkit_offers(ChatUITools(), "open_ui")
+    destination = f"settings/{section}"
+    validate_tool_arguments(function, {"destination": destination})
     with tool_runtime_context(context):
-        result = json.loads(await ChatUITools().open_settings(section=section))  # type: ignore[arg-type]
+        result = json.loads(await function.entrypoint(destination=destination))
 
     content = _sent_content(context)
     assert content["io.mindroom.ui_action"] == {
@@ -382,33 +395,21 @@ async def test_open_settings_emits_each_supported_section(tmp_path: Path, sectio
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("function_name", "arguments"),
-    [
-        ("open_settings", {"section": "security"}),
-        ("open_panel", {"panel": "files"}),
-        ("open_panel", {"panel": "browser"}),
-        ("open_panel", {"panel": "settings"}),
-    ],
+    "destination",
+    ["settings/security", "room/panel/files", "room/panel/browser", "room/panel/settings"],
 )
-async def test_invalid_action_argument_is_rejected_without_sending(
-    tmp_path: Path,
-    function_name: str,
-    arguments: dict[str, str],
-) -> None:
+async def test_invalid_action_argument_is_rejected_without_sending(tmp_path: Path, destination: str) -> None:
     """Unsupported UI targets must fail before they can become client instructions."""
     context = _context(tmp_path)
-    function = toolkit_offers(ChatUITools(), function_name)
-
-    with tool_runtime_context(context), pytest.raises(ValidationError, match=next(iter(arguments))):
-        await function.entrypoint(**arguments)
-
+    with tool_runtime_context(context):
+        assert json.loads(await ChatUITools().open_ui(destination))["status"] == "error"
     context.client.room_send.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 async def test_missing_runtime_context_is_rejected() -> None:
     """Detached calls must not accept caller-supplied routing as a substitute for runtime authority."""
-    result = json.loads(await ChatUITools().open_panel(panel="computer"))
+    result = json.loads(await ChatUITools().open_ui("room/panel/computer"))
 
     assert result["status"] == "error"
     assert "runtime context" in result["message"]
@@ -420,7 +421,7 @@ async def test_malformed_runtime_requester_is_rejected_without_sending(tmp_path:
     context = replace(_context(tmp_path), requester_id="not-a-matrix-user")
 
     with tool_runtime_context(context):
-        result = json.loads(await ChatUITools().open_panel(panel="computer"))
+        result = json.loads(await ChatUITools().open_ui("room/panel/computer"))
 
     assert result["status"] == "error"
     assert "requester" in result["message"]
@@ -472,7 +473,7 @@ async def test_malformed_matrix_target_is_rejected_without_sending(
     context = replace(_context(tmp_path), target=target)
 
     with tool_runtime_context(context):
-        result = json.loads(await ChatUITools().open_panel(panel="computer"))
+        result = json.loads(await ChatUITools().open_ui("room/panel/computer"))
 
     assert result["status"] == "error"
     assert message_fragment in result["message"]
@@ -485,7 +486,7 @@ async def test_transport_agent_mismatch_is_rejected_without_sending(tmp_path: Pa
     context = _context(tmp_path, transport_agent_name="router")
 
     with tool_runtime_context(context):
-        result = json.loads(await ChatUITools().open_panel(panel="computer"))
+        result = json.loads(await ChatUITools().open_ui("room/panel/computer"))
 
     assert result["status"] == "error"
     assert "transport identity" in result["message"]
@@ -499,7 +500,7 @@ async def test_matrix_sender_mismatch_is_rejected_without_sending(tmp_path: Path
     context.client.user_id = "@mindroom_other:example.org"
 
     with tool_runtime_context(context):
-        result = json.loads(await ChatUITools().open_panel(panel="computer"))
+        result = json.loads(await ChatUITools().open_ui("room/panel/computer"))
 
     assert result["status"] == "error"
     assert "Matrix sender" in result["message"]
@@ -512,7 +513,7 @@ async def test_team_context_is_rejected_without_sending(tmp_path: Path) -> None:
     context = _context(tmp_path, agent_name="research", include_team=True)
 
     with tool_runtime_context(context):
-        result = json.loads(await ChatUITools().open_panel(panel="computer"))
+        result = json.loads(await ChatUITools().open_ui("room/panel/computer"))
 
     assert result["status"] == "error"
     assert "configured agent" in result["message"]
@@ -526,7 +527,7 @@ async def test_delivery_failure_returns_error_without_claiming_the_ui_opened(tmp
     context.client.room_send.return_value = object()
 
     with tool_runtime_context(context):
-        result = json.loads(await ChatUITools().open_settings())
+        result = json.loads(await ChatUITools().open_ui("settings/general"))
 
     assert result == {
         "action": "open_settings",
@@ -541,21 +542,21 @@ async def test_delivery_failure_returns_error_without_claiming_the_ui_opened(tmp
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("panel", ["members", "computer", "browser"])
-async def test_panel_rejects_unexpected_url_without_sending(tmp_path: Path, panel: str) -> None:
+async def test_open_ui_rejects_unexpected_url_without_sending(tmp_path: Path, panel: str) -> None:
     """Panel requests cannot smuggle navigation or endpoints through extra arguments."""
     context = _context(tmp_path)
-    function = toolkit_offers(ChatUITools(), "open_panel")
+    function = toolkit_offers(ChatUITools(), "open_ui")
     with tool_runtime_context(context), pytest.raises(ValidationError, match="url"):
-        await function.entrypoint(panel=panel, url="https://example.org")
+        await function.entrypoint(destination=f"room/panel/{panel}", url="https://example.org")
     context.client.room_send.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 async def test_members_request_keeps_thread_transport_and_truthful_result(tmp_path: Path) -> None:
-    """The default Members action must retain its existing wire shape and canonical thread."""
+    """The Members action must retain its existing wire shape and canonical thread."""
     context = _context(tmp_path)
     with tool_runtime_context(context):
-        result = json.loads(await ChatUITools().open_panel())
+        result = json.loads(await ChatUITools().open_ui("room/panel/members"))
     assert _sent_content(context)["io.mindroom.ui_action"] == {
         "version": 1,
         "action": "open_panel",
@@ -580,9 +581,10 @@ def _show_computer_metadata(context: ToolRuntimeContext, thread_id: str | None) 
     }
 
 
+@pytest.mark.usefixtures("worker_computer")
 @pytest.mark.asyncio
 async def test_show_computer_once_sends_the_show_computer_notice_once_per_thread(tmp_path: Path) -> None:
-    """The first browser use announces the computer with the notice open_panel(panel='computer') sends, once."""
+    """The first browser use announces the computer with the notice open_ui('room/panel/computer') sends, once."""
     announced = _context(tmp_path)
     explicit = _context(tmp_path)
 
@@ -590,7 +592,7 @@ async def test_show_computer_once_sends_the_show_computer_notice_once_per_thread
         await show_computer_once()
         await show_computer_once()
     with tool_runtime_context(explicit):
-        await ChatUITools().open_panel(panel="computer")
+        await ChatUITools().open_ui("room/panel/computer")
 
     assert [log for log in logs if log["log_level"] == "warning"] == []
     announced.client.room_send.assert_awaited_once()
@@ -601,6 +603,7 @@ async def test_show_computer_once_sends_the_show_computer_notice_once_per_thread
     assert content["body"] == "Open this agent's worker computer in MindRoom Chat."
 
 
+@pytest.mark.usefixtures("worker_computer")
 @pytest.mark.asyncio
 async def test_explicit_computer_request_without_a_reply_identity_still_sends(tmp_path: Path) -> None:
     """Without a reply identity to compare, an explicit request sends even after the browser notice."""
@@ -608,12 +611,13 @@ async def test_explicit_computer_request_without_a_reply_identity_still_sends(tm
 
     with tool_runtime_context(context):
         await show_computer_once()
-        result = json.loads(await ChatUITools().open_panel(panel="computer"))
+        result = json.loads(await ChatUITools().open_ui("room/panel/computer"))
 
     assert result["status"] == "ok"
     assert context.client.room_send.await_count == 2
 
 
+@pytest.mark.usefixtures("worker_computer")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("first", ["browser", "explicit"])
 async def test_one_turn_sends_one_computer_notice(
@@ -631,17 +635,18 @@ async def test_one_turn_sends_one_computer_notice(
     context.client.room_send.side_effect = slow_send
 
     with tool_runtime_context(context):
-        calls = [show_computer_once(), ChatUITools().open_panel(panel="computer")]
+        calls = [show_computer_once(), ChatUITools().open_ui("room/panel/computer")]
         if first == "explicit":
             calls.reverse()
         results = await asyncio.gather(*calls)
-        repeated = json.loads(await ChatUITools().open_panel(panel="computer"))
+        repeated = json.loads(await ChatUITools().open_ui("room/panel/computer"))
 
     context.client.room_send.assert_awaited_once()
     assert repeated["status"] == "ok"
     assert all(json.loads(result)["status"] == "ok" for result in results if result is not None)
 
 
+@pytest.mark.usefixtures("worker_computer")
 @pytest.mark.asyncio
 async def test_a_racing_request_sends_when_the_announcement_fails(tmp_path: Path) -> None:
     """A notice that is not delivered does not count as shown, even for a request that waited on it."""
@@ -656,12 +661,13 @@ async def test_a_racing_request_sends_when_the_announcement_fails(tmp_path: Path
     context.client.room_send.side_effect = send
 
     with tool_runtime_context(context):
-        _announced, explicit = await asyncio.gather(show_computer_once(), ChatUITools().open_panel(panel="computer"))
+        _announced, explicit = await asyncio.gather(show_computer_once(), ChatUITools().open_ui("room/panel/computer"))
 
     assert context.client.room_send.await_count == 2
     assert json.loads(explicit)["message"] == "UI action request sent."
 
 
+@pytest.mark.usefixtures("worker_computer")
 @pytest.mark.asyncio
 async def test_a_cancelled_request_does_not_count_as_shown(tmp_path: Path) -> None:
     """Stopping a reply while its notice is sending lets the next browser call announce the computer."""
@@ -677,7 +683,7 @@ async def test_a_cancelled_request_does_not_count_as_shown(tmp_path: Path) -> No
     context.client.room_send.side_effect = stalled_send
 
     with tool_runtime_context(context):
-        request = asyncio.create_task(ChatUITools().open_panel(panel="computer"))
+        request = asyncio.create_task(ChatUITools().open_ui("room/panel/computer"))
         await sending.wait()
         request.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -688,6 +694,7 @@ async def test_a_cancelled_request_does_not_count_as_shown(tmp_path: Path) -> No
     assert context.client.room_send.await_count == 2
 
 
+@pytest.mark.usefixtures("worker_computer")
 @pytest.mark.asyncio
 async def test_a_later_turn_can_show_the_computer_again(tmp_path: Path) -> None:
     """A reply after the one that announced the computer can show it again, for example for a login."""
@@ -696,7 +703,7 @@ async def test_a_later_turn_can_show_the_computer_again(tmp_path: Path) -> None:
     with tool_runtime_context(replace(context, correlation_id="$first-turn")):
         await show_computer_once()
     with tool_runtime_context(replace(context, correlation_id="$second-turn")):
-        assert json.loads(await ChatUITools().open_panel(panel="computer"))["status"] == "ok"
+        assert json.loads(await ChatUITools().open_ui("room/panel/computer"))["status"] == "ok"
 
     assert context.client.room_send.await_count == 2
 
@@ -722,6 +729,7 @@ async def test_show_computer_once_announces_each_thread_and_the_room_timeline(tm
     assert "m.relates_to" not in _sent_content(contexts[2][0])
 
 
+@pytest.mark.usefixtures("worker_computer")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("alice_shows", ["explicitly", "by browsing"])
 async def test_each_requester_in_a_thread_gets_one_announcement(tmp_path: Path, alice_shows: str) -> None:
@@ -733,7 +741,7 @@ async def test_each_requester_in_a_thread_gets_one_announcement(tmp_path: Path, 
 
     with tool_runtime_context(alice):
         if alice_shows == "explicitly":
-            await ChatUITools().open_panel(panel="computer")
+            await ChatUITools().open_ui("room/panel/computer")
         await show_computer_once()
         await show_computer_once()
     with tool_runtime_context(bob):
@@ -746,13 +754,14 @@ async def test_each_requester_in_a_thread_gets_one_announcement(tmp_path: Path, 
         assert _sent_content(context)["io.mindroom.ui_action"]["thread_id"] == THREAD_ID
 
 
+@pytest.mark.usefixtures("worker_computer")
 @pytest.mark.asyncio
 async def test_explicit_computer_request_suppresses_the_announcement(tmp_path: Path) -> None:
     """A conversation the agent already showed its computer to gets no second notice from browsing."""
     context = _context(tmp_path)
 
     with tool_runtime_context(context):
-        assert json.loads(await ChatUITools().open_panel(panel="computer"))["status"] == "ok"
+        assert json.loads(await ChatUITools().open_ui("room/panel/computer"))["status"] == "ok"
         await show_computer_once()
 
     context.client.room_send.assert_awaited_once()
@@ -1608,7 +1617,7 @@ async def test_canvas_page_rejects_invalid_width_before_send_or_upload(tmp_path:
     _serve_upload(context)
 
     with tool_runtime_context(context):
-        result = json.loads(await ChatUITools().show_canvas(title="Plans", html="x" * 26_000, width=width))  # type: ignore[arg-type]
+        result = json.loads(await ChatUITools().show_canvas(title="Plans", html="x" * 26_000, width=width))
 
     assert result == {
         "tool": "chat_ui",
@@ -1628,7 +1637,7 @@ async def test_canvas_page_rejects_unknown_libraries_before_send_or_upload(tmp_p
     _serve_upload(context)
 
     with tool_runtime_context(context):
-        result = json.loads(await ChatUITools().show_canvas(title="Plans", html="x" * 26_000, libraries=libraries))  # type: ignore[arg-type]
+        result = json.loads(await ChatUITools().show_canvas(title="Plans", html="x" * 26_000, libraries=libraries))
 
     assert result["status"] == "error"
     assert result["message"] == "Canvas libraries must be a list of: chartjs, d3, mermaid, katex."
@@ -2049,3 +2058,184 @@ async def test_a_copy_buried_under_other_references_is_not_reported_as_nothing_s
 
     assert result["status"] == "error"
     assert "not among the newest references" in result["message"]
+
+
+@pytest.mark.asyncio
+async def test_find_ui_returns_room_bound_markdown_without_sending(tmp_path: Path) -> None:
+    """The agent can copy a link into an ordinary reply instead of sending an active notice."""
+    context = _context(tmp_path)
+    with tool_runtime_context(context):
+        payload = await ChatUITools().find_ui("members", kind="room_panel", limit=1)
+    result = json.loads(payload)
+    assert result["status"] == "ok"
+    assert any("“Find anything”" in group.get("summary", "") for group in result["topics"]["guides"])
+    assert payload == json.dumps(result, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    (match,) = result["results"]
+    assert match["markdown"] == (
+        f"[{match['title']}](mindroom://ui/room/panel/members?room=%21room%3Aexample.org&thread=%24root)"
+    )
+    context.client.room_send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_canvas_panel_is_discoverable_but_cannot_be_opened_by_open_ui(tmp_path: Path) -> None:
+    """The default toolkit offers a copyable link, not an alternate way to auto-open Canvas."""
+    context = _context(tmp_path)
+    toolkit = ChatUITools()
+    with tool_runtime_context(context):
+        found = json.loads(await toolkit.find_ui("room/panel/canvas", limit=1))
+        denied_payload = await toolkit.open_ui("room/panel/canvas")
+    denied = json.loads(denied_payload)
+    assert denied_payload == json.dumps(denied, sort_keys=True)
+    assert found["status"] == "ok"
+    (match,) = found["results"]
+    assert match["destination"] == "room/panel/canvas"
+    assert match["auto_openable"] is False
+    assert match["markdown"] == (
+        f"[{match['title']}](mindroom://ui/room/panel/canvas?room=%21room%3Aexample.org&thread=%24root)"
+    )
+    assert denied["status"] == "error"
+    assert "can only be opened with a link" in denied["message"]
+    context.client.room_send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("destination", "params", "wire_fields"),
+    [
+        ("settings/notifications", None, {"action": "open_settings", "section": "notifications"}),
+        ("settings", None, {"action": "open_settings", "section": "general"}),
+        ("settings/appearance", None, {"action": "open_settings", "section": "general"}),
+        ("settings/general", None, {"action": "open_settings", "section": "general"}),
+        ("settings/privacy", None, {"action": "open_settings", "section": "devices"}),
+        ("settings/devices", None, {"action": "open_settings", "section": "devices"}),
+        ("settings/chats", None, {"action": "open_settings", "section": "emojis-stickers"}),
+        ("settings/emojis-stickers", None, {"action": "open_settings", "section": "emojis-stickers"}),
+        ("settings/developer-tools", None, {"action": "open_settings", "section": "developer"}),
+        ("settings/developer", None, {"action": "open_settings", "section": "developer"}),
+        ("settings/mindroom", None, {"action": "open_destination", "destination": "settings/mindroom"}),
+        ("settings/computers", None, {"action": "open_destination", "destination": "settings/mindroom"}),
+        ("room/panel/members", {"room": ROOM_ID, "thread": THREAD_ID}, {"action": "open_panel", "panel": "members"}),
+        *(
+            (
+                destination,
+                {"setting": "messageSpacing"},
+                {
+                    "action": "open_destination",
+                    "destination": "settings/appearance",
+                    "params": {"setting": "messageSpacing"},
+                },
+            )
+            for destination in ("settings", "settings/appearance")
+        ),
+        (
+            "room/panel/plugin/acme/inspector",
+            {"room": ROOM_ID, "thread": THREAD_ID},
+            {"action": "open_destination", "destination": "room/panel/plugin/acme/inspector"},
+        ),
+    ],
+)
+async def test_open_ui_emits_only_the_validated_destination(
+    tmp_path: Path,
+    destination: str,
+    params: dict[str, str] | None,
+    wire_fields: dict[str, object],
+) -> None:
+    """Both new and legacy-compatible opens are one ordinary, requester-bound notice."""
+    context = _context(tmp_path)
+    with tool_runtime_context(context):
+        result = json.loads(await ChatUITools().open_ui(destination, params))
+    assert result["status"] == "ok"
+    assert result["event_id"] == "$ui-action"
+    content = _sent_content(context)
+    assert content["msgtype"] == "m.notice"
+    assert "in MindRoom Chat" in content["body"]
+    assert content["io.mindroom.ui_action"] == {
+        "version": 1,
+        "requester_id": REQUESTER_ID,
+        "agent_user_id": context.client.user_id,
+        "room_id": ROOM_ID,
+        "thread_id": THREAD_ID,
+        **wire_fields,
+    }
+
+
+@pytest.mark.asyncio
+async def test_open_ui_refuses_computer_without_a_worker(tmp_path: Path) -> None:
+    """A Computer request without a worker computer must not send a notice."""
+    context = _context(tmp_path)
+    with tool_runtime_context(context):
+        result = json.loads(await ChatUITools().open_ui("room/panel/computer"))
+    assert result["status"] == "error"
+    assert result["message"] == "This agent has no Computer panel."
+    context.client.room_send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_open_ui_cannot_redirect_the_notice_room_thread_or_computer(tmp_path: Path) -> None:
+    """A valid destination does not allow the model to replace any trusted routing field."""
+    context = _context(tmp_path)
+    toolkit = ChatUITools()
+    with tool_runtime_context(context):
+        for params, message in (
+            ({"room": "!elsewhere:example.org"}, "Destination must use the current room."),
+            ({"thread": "$other"}, "Destination must use the current thread."),
+            ({"agent": "@other:example.org"}, "Only this agent's Computer panel can be opened."),
+            ({"agent": "general"}, "Only this agent's Computer panel can be opened."),
+        ):
+            result = json.loads(await toolkit.open_ui("room/panel/computer", params))
+            assert result["status"] == "error"
+            assert result["message"] == message
+    context.client.room_send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("agent_ref", ["short_name", "matrix_id"])
+async def test_open_ui_sends_a_computer_notice_for_either_self_identifier(
+    tmp_path: Path,
+    agent_ref: Literal["short_name", "matrix_id"],
+) -> None:
+    """Both self identifiers send the same sender-bound notice on the first request."""
+    context = _context(tmp_path)
+    agent_config = AgentConfig(
+        display_name="Researcher",
+        tools=["chat_ui", "browser"],
+        worker_tools=["browser"],
+        worker_scope="user_agent",
+    )
+    context = replace(
+        context,
+        config=context.config.model_copy(
+            update={"agents": {**context.config.agents, context.agent_name: agent_config}},
+        ),
+        runtime_paths=replace(
+            context.runtime_paths,
+            process_env={
+                **context.runtime_paths.process_env,
+                "MINDROOM_WORKER_BACKEND": "docker",
+                "MINDROOM_WORKER_COMPUTER_ENABLED": "true",
+            },
+        ),
+        correlation_id="$turn",
+    )
+    agent = context.agent_name if agent_ref == "short_name" else context.client.user_id
+    toolkit = ChatUITools()
+    with tool_runtime_context(context):
+        result = json.loads(await toolkit.open_ui("room/panel/computer", {"agent": agent}))
+        assert result["status"] == "ok"
+        assert result["event_id"] == "$ui-action"
+        context.client.room_send.assert_awaited_once()
+        assert _sent_content(context)["io.mindroom.ui_action"] == _show_computer_metadata(context, THREAD_ID)
+        await toolkit.open_ui("room/panel/computer")
+    context.client.room_send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_explicitly_including_only_open_ui_allows_legacy_destinations(tmp_path: Path) -> None:
+    """The open_ui function alone can send both Settings and Members notices."""
+    context = _context(tmp_path)
+    toolkit = _configured_chat_ui(context, {"include_tools": ["open_ui"]})
+    assert toolkit_function_names(toolkit) == ("open_ui",)
+    with tool_runtime_context(context):
+        assert json.loads(await toolkit.open_ui("settings/notifications"))["status"] == "ok"
+        assert json.loads(await toolkit.open_ui("room/panel/members"))["status"] == "ok"

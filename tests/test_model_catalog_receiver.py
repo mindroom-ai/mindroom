@@ -174,13 +174,19 @@ async def test_catalog_checks_scope_before_waiting_for_the_send_lock(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The catalog reaches encrypted delivery while another operation holds the send lock."""
+    """The catalog reaches volatile delivery before NIO's fallback can wait for the shared lock."""
     callback, client, _, sent, _, _ = receiver_setup(tmp_path, monkeypatch)
     lock = asyncio.Lock()
     send_waiting = asyncio.Event()
 
-    async def encrypted_to_device(message: nio.ToDeviceMessage, *, recipient_ed25519: str) -> nio.ToDeviceResponse:
+    async def encrypted_to_device(
+        message: nio.ToDeviceMessage,
+        *,
+        recipient_ed25519: str,
+        volatile: bool,
+    ) -> nio.ToDeviceResponse:
         assert recipient_ed25519 == "fingerprint"
+        assert volatile is True
         send_waiting.set()
         async with lock:
             return nio.ToDeviceResponse(message)

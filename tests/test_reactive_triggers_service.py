@@ -49,6 +49,8 @@ from mindroom.matrix.source_provenance import TurnSource
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix_content_keys import (
     REACTIVE_TRIGGER_ID_KEY,
+    STREAM_STATUS_APPROVAL_PENDING,
+    STREAM_STATUS_COMPLETED,
     STREAM_STATUS_KEY,
     STREAM_STATUS_STREAMING,
     TRIGGER_HEALTH_KEY,
@@ -101,6 +103,7 @@ from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.contacts.test_admission import CONTACT_ROOM, _contact
 from tests.contacts.test_admission import _setup as _contact_setup
 from tests.identity_helpers import entity_ids
+from tests.journal_helpers import record_room_history_recovery
 from tests.matrix_state_helpers import save_matrix_state
 from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
@@ -111,6 +114,7 @@ from tests.runtime_fixture_helpers import (
 )
 from tests.support.common import SETTLE_TIMEOUT_SECONDS, loop_runs_while_blocked
 from tests.support.config_reload import orchestrator_runtime_paths
+from tests.test_event_journal_store import admit
 from tests.test_generated_agents import CO_OWNER
 
 if TYPE_CHECKING:
@@ -316,6 +320,7 @@ def _room_message_rule(
     trigger_id: str = "tr_room_1",
     *,
     room_id: str = _ROOM_A,
+    thread_id: str | None = None,
     target_room_id: str = _ROOM_B,
     target_thread_id: str | None = _THREAD_B,
     once: bool = False,
@@ -332,6 +337,7 @@ def _room_message_rule(
         owner_user_id=_OWNER,
         source=RoomMessageSourceSpec(
             room_id=room_id,
+            thread_id=thread_id,
             include_bots=include_bots,
             senders=senders or [],
             pattern=pattern,
@@ -1014,6 +1020,79 @@ async def test_restore_room_live_event_during_restore_wins_over_stale_snapshot(
 
 
 @pytest.mark.asyncio
+async def test_room_message_rules_hold_for_a_gap_between_pages(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+) -> None:
+    """A second watch reusing a successful repair cannot pass a gap recorded after the first page."""
+    config, runtime_paths = _make_config(tmp_path)
+    store = ReactiveTriggerStore(runtime_paths)
+    principal = journal_store.principal("agent@research")
+
+    async def repair(room_id: str) -> None:
+        recovery = await principal.room_history_recovery(room_id)
+        if recovery is not None:
+            await admit(principal, "$in-gap", room_id=room_id, sender=_OWNER, ts=20_000)
+            await principal.settle_room_history_recovery(
+                recovery,
+                exhausted_server=True,
+                unreadable=False,
+                attempted_policy_rank=1,
+                expected_membership_epoch=await principal.membership_epoch(room_id),
+            )
+
+    hydrator = _FakeHydrator(repair_room_history=AsyncMock(side_effect=repair))
+    reader = ConversationReader(store=principal, hydrator=cast("ConversationHydrator", hydrator))
+    bot = _make_fake_bot()
+    bot.conversation_reader = reader
+    service = ReactiveTriggerService(
+        runtime_paths=runtime_paths,
+        config_provider=lambda: config,
+        bots=lambda: {"research": bot},
+        memberships=AgentReplyMembershipIndex(),
+        store=store,
+    )
+    initial = RoomCursor(created_ts=10_000, logical_event_id="$start")
+    rule_ids = ("tr_first", "tr_second")
+    for rule_id in rule_ids:
+        store.create_trigger(_room_message_rule(rule_id), initial_cursor=initial)
+
+    original = ConversationReader.read_room_after
+    lost_history = False
+
+    async def page_then_loss(
+        reader: ConversationReader,
+        room_id: str,
+        after: ConversationCursor | None,
+        limit: int,
+        until_ts: int,
+    ) -> RoomPage:
+        nonlocal lost_history
+        page = await original(reader, room_id, after, limit, until_ts)
+        if not lost_history:
+            lost_history = True
+            await record_room_history_recovery(principal, room_id)
+            await admit(principal, "$after-gap", room_id=room_id, sender=_OWNER, ts=30_000)
+        return page
+
+    with patch.object(ConversationReader, "read_room_after", page_then_loss):
+        await service._poll_room_messages_once()
+
+    hydrator.repair_room_history.assert_awaited_once_with(_ROOM_A)
+    assert [store.get_room_cursor(rule_id) for rule_id in rule_ids] == [initial, initial]
+    assert store.list_due_firings() == []
+
+    await service._poll_room_messages_once()
+    await service._poll_room_messages_once()
+
+    assert hydrator.repair_room_history.await_count == 3
+    firings = store.list_due_firings()
+    for rule_id in rule_ids:
+        assert [f.dedupe_key for f in firings if f.trigger_id == rule_id] == ["$in-gap", "$after-gap"]
+        assert store.get_room_cursor(rule_id) == RoomCursor(created_ts=30_000, logical_event_id="$after-gap")
+
+
+@pytest.mark.asyncio
 async def test_room_message_poll_end_to_end_triage_once_and_cursor_persistence(tmp_path: Path) -> None:
     """Room watch drops triage-no without consuming once=True, fires on triage-yes, and advances cursor."""
     config, runtime_paths = _make_config(tmp_path)
@@ -1182,8 +1261,8 @@ async def test_room_message_poll_loop_guard_and_bot_filtering(tmp_path: Path) ->
 
 @pytest.mark.asyncio
 async def test_room_message_poll_stops_before_unfinished_reply_and_resolves_refetch(tmp_path: Path) -> None:
-    """Poller stops before unfinished streaming replies and resolves pending refetches without passing stopped_at."""
-    config, runtime_paths = _make_config(tmp_path)
+    """Poller waits for a potentially matching final body and resolves pending refetches."""
+    config, runtime_paths = _make_config(tmp_path, bot_accounts=[_BOT_ACC])
     store = ReactiveTriggerStore(runtime_paths)
 
     refresh_req = RefreshRequest(
@@ -1194,26 +1273,33 @@ async def test_room_message_poll_stops_before_unfinished_reply_and_resolves_refe
         refresh_token=1,
         membership_epoch=1,
     )
-    reader = _FakeConversationReader(
-        pages=[
-            RoomPage(
-                messages=(
-                    _visible_message("$m1", body="finished", created_ts=20_000),
-                    _visible_message(
-                        "$m2_streaming",
-                        body="typing...",
-                        created_ts=20_100,
-                        content_extra={STREAM_STATUS_KEY: STREAM_STATUS_STREAMING},
-                    ),
-                    _visible_message("$m3_after", body="after stream", created_ts=20_200),
-                ),
-                refresh_pending=(refresh_req,),
-                more=False,
-                last_cursor=ConversationCursor(created_ts=20_200, logical_event_id="$m3_after"),
-                stopped_at=ConversationCursor(created_ts=20_300, logical_event_id="$needs_refetch"),
-            ),
-        ],
+    streaming = _visible_message(
+        "$m2_streaming",
+        sender=_BOT_ACC,
+        thread_id=_THREAD_B,
+        body="typing...",
+        created_ts=20_100,
+        content_extra={STREAM_STATUS_KEY: STREAM_STATUS_STREAMING},
     )
+    finished = replace(
+        streaming,
+        revision_event_id="$m2_edit",
+        revision_ts=20_400,
+        content={"msgtype": "m.text", "body": "match after edit", STREAM_STATUS_KEY: STREAM_STATUS_COMPLETED},
+    )
+    after_stream = _visible_message("$m3_after", body="match after stream", created_ts=20_200, thread_id=_THREAD_B)
+    page = RoomPage(
+        messages=(
+            _visible_message("$m1", body="match before stream", created_ts=20_000, thread_id=_THREAD_B),
+            streaming,
+            after_stream,
+        ),
+        refresh_pending=(refresh_req,),
+        more=False,
+        last_cursor=ConversationCursor(created_ts=20_200, logical_event_id="$m3_after"),
+        stopped_at=ConversationCursor(created_ts=20_300, logical_event_id="$needs_refetch"),
+    )
+    reader = _FakeConversationReader(pages=[page, replace(page, messages=(finished, after_stream), refresh_pending=())])
     bot = _make_fake_bot(reader=reader)
     service = ReactiveTriggerService(
         runtime_paths=runtime_paths,
@@ -1224,18 +1310,25 @@ async def test_room_message_poll_stops_before_unfinished_reply_and_resolves_refe
     )
 
     store.create_trigger(
-        _room_message_rule("tr_stream"),
+        _room_message_rule("tr_stream", include_bots=True, thread_id=_THREAD_B, pattern="match"),
         initial_cursor=RoomCursor(created_ts=10_000, logical_event_id="$init"),
     )
 
-    snapshot = _room_state_snapshot(_ROOM_A, [_OWNER, _OTHER])
+    snapshot = _room_state_snapshot(_ROOM_A, [_OWNER, _OTHER, _BOT_ACC])
     with patch("mindroom.reactive_triggers.service.read_room_state", new=AsyncMock(return_value=snapshot)):
         await service._poll_room_messages_once()
+        assert [f.dedupe_key for f in store.list_due_firings()] == ["$m1"]
+        assert store.get_room_cursor("tr_stream") == RoomCursor(created_ts=20_000, logical_event_id="$m1")
+        reader.hydrator.resolve_refreshes.assert_awaited_once_with((refresh_req,))
 
-    # Only $m1 enqueued; cursor stopped at $m1 (before $m2_streaming and $m3_after)
-    assert [f.dedupe_key for f in store.list_due_firings()] == ["$m1"]
-    assert store.get_room_cursor("tr_stream") == RoomCursor(created_ts=20_000, logical_event_id="$m1")
-    reader.hydrator.resolve_refreshes.assert_awaited_once_with((refresh_req,))
+        await service._poll_room_messages_once()
+
+    assert [f.event.text for f in store.list_due_firings()] == [
+        "match before stream",
+        "match after edit",
+        "match after stream",
+    ]
+    assert store.get_room_cursor("tr_stream") == RoomCursor(created_ts=20_200, logical_event_id="$m3_after")
 
 
 @pytest.mark.asyncio
@@ -2173,8 +2266,23 @@ async def test_prune_old_firings_delegates_to_store(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_unfinished_bot_reply_does_not_block_include_bots_false_rule(tmp_path: Path) -> None:
-    """An approval-pending/streaming bot reply does not stall an include_bots=False rule."""
+@pytest.mark.parametrize(
+    ("status", "include_bots", "bot_thread", "senders"),
+    [
+        pytest.param(STREAM_STATUS_STREAMING, False, _THREAD_B, None, id="bot-filter"),
+        pytest.param(STREAM_STATUS_STREAMING, True, _THREAD_A, None, id="other-thread-streaming"),
+        pytest.param(STREAM_STATUS_APPROVAL_PENDING, True, _THREAD_A, None, id="other-thread-approval"),
+        pytest.param(STREAM_STATUS_STREAMING, True, _THREAD_B, [_OTHER], id="other-sender"),
+    ],
+)
+async def test_unfinished_bot_reply_does_not_block_out_of_scope_rule(
+    tmp_path: Path,
+    status: str,
+    include_bots: bool,
+    bot_thread: str,
+    senders: list[str] | None,
+) -> None:
+    """An unfinished bot reply the rule cannot match does not stall a later match."""
     config, runtime_paths = _make_config(tmp_path, bot_accounts=[_BOT_ACC])
     store = ReactiveTriggerStore(runtime_paths)
     reader = _FakeConversationReader(
@@ -2184,14 +2292,12 @@ async def test_unfinished_bot_reply_does_not_block_include_bots_false_rule(tmp_p
                     _visible_message(
                         "$m_bot_streaming",
                         sender=_BOT_ACC,
-                        body="waiting for approval...",
+                        body="important draft",
                         created_ts=20_000,
-                        content_extra={
-                            AGENT_AUTHORED_KEY: True,
-                            STREAM_STATUS_KEY: STREAM_STATUS_STREAMING,
-                        },
+                        thread_id=bot_thread,
+                        content_extra={AGENT_AUTHORED_KEY: True, STREAM_STATUS_KEY: status},
                     ),
-                    _visible_message("$m_human_after", sender=_OTHER, body="important update", created_ts=20_100),
+                    _visible_message("$m_human_after", body="important update", created_ts=20_100, thread_id=_THREAD_B),
                 ),
                 refresh_pending=(),
                 more=False,
@@ -2210,7 +2316,13 @@ async def test_unfinished_bot_reply_does_not_block_include_bots_false_rule(tmp_p
     )
 
     store.create_trigger(
-        _room_message_rule("tr_human_only", include_bots=False),
+        _room_message_rule(
+            "tr_watch",
+            include_bots=include_bots,
+            thread_id=_THREAD_B,
+            senders=senders,
+            pattern="important",
+        ),
         initial_cursor=RoomCursor(created_ts=10_000, logical_event_id="$init"),
     )
 
@@ -2219,8 +2331,8 @@ async def test_unfinished_bot_reply_does_not_block_include_bots_false_rule(tmp_p
         await service._poll_room_messages_once()
 
     assert [f.dedupe_key for f in store.list_due_firings()] == ["$m_human_after"]
-    assert store.get_room_cursor("tr_human_only") == RoomCursor(created_ts=20_100, logical_event_id="$m_human_after")
-    assert "tr_human_only" not in service._unfinished_waits
+    assert store.get_room_cursor("tr_watch") == RoomCursor(created_ts=20_100, logical_event_id="$m_human_after")
+    assert "tr_watch" not in service._unfinished_waits
 
 
 @pytest.mark.asyncio
@@ -2236,9 +2348,10 @@ async def test_unfinished_eligible_reply_waits_then_proceeds_after_timeout(tmp_p
                 sender=_OTHER,
                 body="still streaming forever",
                 created_ts=20_000,
+                thread_id=_THREAD_B,
                 content_extra={STREAM_STATUS_KEY: STREAM_STATUS_STREAMING},
             ),
-            _visible_message("$m_after_stream", sender=_OTHER, body="next msg", created_ts=20_100),
+            _visible_message("$m_after_stream", body="next streaming update", created_ts=20_100, thread_id=_THREAD_B),
         ),
         refresh_pending=(),
         more=False,
@@ -2256,7 +2369,7 @@ async def test_unfinished_eligible_reply_waits_then_proceeds_after_timeout(tmp_p
     )
 
     store.create_trigger(
-        _room_message_rule("tr_wait_stream"),
+        _room_message_rule("tr_wait_stream", thread_id=_THREAD_B, pattern="streaming"),
         initial_cursor=RoomCursor(created_ts=10_000, logical_event_id="$init"),
     )
 

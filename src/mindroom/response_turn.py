@@ -59,6 +59,7 @@ from mindroom.run_metadata_keys import (
     MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY,
     MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY,
 )
+from mindroom.timing import mark_pipeline_timing
 from mindroom.tool_jobs.consumption import finalize_consumption, set_consumption_storage
 from mindroom.tool_jobs.execution_scope import owned_tool_execution
 from mindroom.tool_system.context_bound_streams import closing_async_stream, context_bound_async_stream
@@ -100,7 +101,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.memory.contracts import MemoryExposure
     from mindroom.owner_run_options import OwnerRun
-    from mindroom.participation import ParticipationGate
+    from mindroom.participation.gate import ParticipationGate
     from mindroom.providers.login_notices import FallbackLoginNotice
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
     from mindroom.timing import DispatchPipelineTiming
@@ -1067,10 +1068,13 @@ async def _load_scope_session(
     run: TurnRunState,
 ) -> ScopeSessionContext:
     """Load the turn's scope session off the event loop, without the history of events since redacted."""
+    timing = ctx.pipeline_timing
+    mark_pipeline_timing(timing, "scope_session_load_start")
     scope_context, removed_event_ids = await load_scrubbed_scope_session(
         adapter.load_scope,
         ctx.redacted_history_events,
     )
+    mark_pipeline_timing(timing, "scope_session_load_ready")
     if removed_event_ids and scope_context.session is not None:
         logger.info(
             "Removed history derived from redacted events",

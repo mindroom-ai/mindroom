@@ -395,6 +395,8 @@ async def test_prepare_agent_and_prompt_joins_overlapping_branches_before_histor
             assert await asyncio.to_thread(agent_finished.wait, 1.0)
         await asyncio.sleep(0)
         assert not history_started.is_set()
+        assert "prompt_prepare_start" in pipeline_timing.marks
+        assert "prompt_prepare_ready" not in pipeline_timing.marks
 
         memory_release.set()
         agent_release.set()
@@ -411,6 +413,7 @@ async def test_prepare_agent_and_prompt_joins_overlapping_branches_before_histor
     assert pipeline_timing.metadata["prompt_branches_memory_backend"] == memory_backend
     assert "prompt_branches_start" in pipeline_timing.marks
     assert "prompt_branches_ready" in pipeline_timing.marks
+    assert "prompt_prepare_ready" in pipeline_timing.marks
 
 
 @pytest.mark.asyncio

@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
     from mindroom.path_confinement import LinuxMount
+    from mindroom.storage_format import VolumeFormatStatus
 
 __all__ = [
     "agent_state_prerequisites_error",
@@ -63,15 +64,19 @@ def _agent_state_migration_complete(storage_root: Path) -> bool:
     return True
 
 
-def needs_agent_state_migration(runtime_paths: RuntimePaths) -> bool:
+def needs_agent_state_migration(
+    runtime_paths: RuntimePaths,
+    *,
+    initial_statuses: tuple[VolumeFormatStatus, ...] | None = None,
+) -> bool:
     """Validate the storage format and workspace boundaries before deciding whether to relocate state."""
-    primary, *_ = check_storage_format(runtime_paths)
+    primary, *_ = initial_statuses or check_storage_format(runtime_paths)
     try:
         _check_workspace_namespaces(primary.root)
     except (OSError, ValueError) as exc:
         msg = f"Invalid workspace namespace: {exc}"
         raise StorageFormatError(msg) from exc
-    return primary.status != "current" and not _agent_state_migration_complete(primary.root)
+    return not primary.v2_converged and not _agent_state_migration_complete(primary.root)
 
 
 def migrate_agent_state(storage_root: Path) -> None:

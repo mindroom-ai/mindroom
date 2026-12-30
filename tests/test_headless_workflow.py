@@ -21,8 +21,7 @@ import nio
 import pytest
 import pytest_asyncio
 
-from mindroom import _headless_config, _headless_workflow, headless, logging_config
-from mindroom._headless_workflow import _Owner
+from mindroom import headless, logging_config
 from mindroom.agent_loop.spec import RunContext
 from mindroom.budgets.run_budget import (
     current_run_cost_budget,
@@ -47,6 +46,9 @@ from mindroom.headless import (
     run_workflow,
     validate_config,
 )
+from mindroom.headless_runtime import config as _headless_config
+from mindroom.headless_runtime import workflow as _headless_workflow
+from mindroom.headless_runtime.workflow import _Owner
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.types import EVENT_TOOL_RESULT_TRANSFORM
 from mindroom.llm.messages import is_context_gauge_message
@@ -84,6 +86,7 @@ from mindroom.workflow_runs.start import reserve_workflow
 from mindroom.workflow_runs.store import WorkflowRunStore, WorkflowRunStoreError, open_workflow_run_store
 from tests.budget_helpers import COUNT_SCHEMA, budget_monitor_with_spend, priced_model
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
+from tests.fakes.summary_model import formatted_summary
 from tests.listener_helpers import record_listener_sockets
 from tests.providers.golden_support import Wire
 from tests.support.plugins import publish_hook_plugin
@@ -1621,7 +1624,7 @@ async def test_minimal_subagent_workflow_preserves_lineage_and_send_headers(
             "node report",
             "helper done",
             ("compact_context", {}),
-            "summary",
+            formatted_summary("summary"),
             "done",
         ],
     )

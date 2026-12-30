@@ -34,12 +34,16 @@ from mindroom.history.context_gauge import ContextMeterTelemetry, context_gauge,
 from mindroom.history.conversation_text import is_own_thread_message
 from mindroom.history.message_content import has_in_turn_fallback
 from mindroom.history.policy import resolve_history_preparation_inputs
-from mindroom.history.replay import HistorySummaryBudgetError, scope_visible_runs
+from mindroom.history.replay import (
+    HistorySummaryBudgetError,
+    fold_replay_facts,
+    scope_visible_runs,
+)
 from mindroom.history.request_size import request_sizer
 from mindroom.history.runtime import compaction_failure_reason, run_scope_compaction_with_lifecycle, try_tier1_prune
 from mindroom.history.storage import new_scope_session, read_fold_basis, read_scope_state
 from mindroom.history.summarizer import load_summarizer, summarize_runs
-from mindroom.history.summary_fork import SummaryFork, holds_fold_basis
+from mindroom.history.summary_fork import SummaryFork
 from mindroom.history.summary_message import (
     compaction_summary_message,
     compaction_summary_text,
@@ -67,6 +71,7 @@ from mindroom.llm.runs import PROVIDER_CALLS_INCOMPLETE, RunRecord, RunStatus, T
 from mindroom.logging_config import get_logger
 from mindroom.run_metadata_keys import (
     AI_RUN_METADATA_KEY,
+    APPROVAL_REPLAY_BOUND_RUN_METADATA_KEY,
     PRIOR_USAGE_BY_RUN_METADATA_KEY,
     PRIOR_USAGE_RUN_METADATA_KEY,
 )
@@ -105,15 +110,20 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.run_storage import RunStorage
     from mindroom.session_storage.store import ConversationStore
-    from mindroom.session_storage.summary_rows import FoldBasis
     from mindroom.session_storage.types import ConversationSession
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 logger = get_logger(__name__)
 
-# Run metadata keys holding usage that belongs to the run whose record holds them, which a run seeded from it drops.
-_PRIOR_USAGE_KEYS = (PRIOR_USAGE_RUN_METADATA_KEY, PRIOR_USAGE_BY_RUN_METADATA_KEY)
-_RUN_USAGE_METADATA_KEYS = frozenset({COMPACTED_REQUESTS_METADATA_KEY, PROVIDER_CALLS_INCOMPLETE, *_PRIOR_USAGE_KEYS})
+_RUN_SEED_EXCLUDED_METADATA_KEYS = frozenset(
+    {
+        APPROVAL_REPLAY_BOUND_RUN_METADATA_KEY,
+        COMPACTED_REQUESTS_METADATA_KEY,
+        PRIOR_USAGE_BY_RUN_METADATA_KEY,
+        PRIOR_USAGE_RUN_METADATA_KEY,
+        PROVIDER_CALLS_INCOMPLETE,
+    },
+)
 
 
 @dataclass
@@ -382,14 +392,14 @@ def mid_turn_compaction_hook(
 
 
 def without_run_usage(metadata: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Return a run's metadata for seeding a new run, without the usage and prepared context that belong to that run.
+    """Return a run's metadata for seeding a new run, without its usage, prepared context or replay bound.
 
     That is the usage of the requests its mid-turn folds carried out of its messages, the usage its turn spent before
     it (``with_prior_usage``), its provider-call integrity marker, and the prepared context it published.
     """
     if metadata is None:
         return None
-    seeded = {key: value for key, value in metadata.items() if key not in _RUN_USAGE_METADATA_KEYS}
+    seeded = {key: value for key, value in metadata.items() if key not in _RUN_SEED_EXCLUDED_METADATA_KEYS}
     ai_run = seeded.get(AI_RUN_METADATA_KEY)
     if isinstance(ai_run, dict):
         seeded[AI_RUN_METADATA_KEY] = {key: value for key, value in ai_run.items() if key != "prepared_context"}
@@ -535,7 +545,7 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
         if (taken := take_request()) is None:
             return
         notice = (
-            f"Error: Mid-turn compaction failed ({failure}); context was NOT compacted."
+            f"Error: Mid-turn compaction failed ({failure}); the live request was not compacted."
             if failure is not None
             else "Mid-turn compaction skipped: nothing new to compact beyond the existing summary."
         )
@@ -631,6 +641,11 @@ async def _finish_fold(
     if state.run.tool_output_reader is not None:
         # The scoped checkpoint is still cancelled on disk, so only this run can recall its new folds yet.
         state.run.tool_output_reader.remember_folded(folded_messages)
+    if state.request_template.deferred_tools.portable and any(
+        message.role == "tool" and message.tool_name == "tool_search" and not message.tool_call_error
+        for message in folded_messages
+    ):
+        state.run.tool_search_state.clear()
     _disable_native_compaction(
         state,
         requested=requested,
@@ -659,12 +674,9 @@ async def _offer_unread_results(
 ) -> None:
     """Try one extra request size estimate after the baseline fold and all its effects have committed."""
     model = compaction.model
-    capabilities = model.capabilities
     if (
         (offer := compaction.offer_unread_results) is None
-        or capabilities.strict_tool_continuation
-        # A prefix binding can apply on the next request or resume even when it does not apply now.
-        or capabilities.strict_thinking_prefix is not None
+        or model.capabilities.may_bind_prefix
         or original.fallback_model is not None
         or state.staged_message_ids
         or layout.after_summary
@@ -964,40 +976,6 @@ async def _compact_run_local(
     return _Fold(rewritten_tokens, commit=commit_run_local)
 
 
-async def _select_scope_fold_fork(
-    policy: _Policy,
-    live_request: ModelRequest,
-    *,
-    layout: _Layout,
-    basis: FoldBasis,
-    scope: HistoryScope,
-    session_id: str,
-    run_id: str,
-) -> SummaryFork | None:
-    """Return the warm summary fork when the live history still matches ``basis``, else log the fallback."""
-    if policy.reloaded:
-        return None
-    basis_matches = await asyncio.to_thread(
-        holds_fold_basis,
-        layout.history,
-        basis_summary=basis.summary,
-        basis_runs=basis.runs,
-        scope=scope,
-        pruned_tool_outputs=basis.pruned_tool_outputs,
-    )
-    if basis_matches:
-        return _mid_turn_fork(policy, live_request, prompt_kept=layout.prompt_remains)
-    logger.info(
-        "Mid-turn compaction fork skipped; falling back to XML summary",
-        run_id=run_id,
-        session_id=session_id,
-        scope=scope.key,
-        compaction_strategy="xml",
-        fork_skip_reason="fold_basis_mismatch",
-    )
-    return None
-
-
 async def _compact_scope(
     compaction: _MidTurnCompaction,
     policy: _Policy,
@@ -1016,26 +994,40 @@ async def _compact_scope(
     hook_mode: CompactionMode,
     focus: str | None,
 ) -> _Fold | str:
-    """Append one summary row to ``session``'s scope, covering its runs after the latest row and this run's exchanges.
+    """Persist eligible historical prefixes and atomically append the current turn's fold.
 
-    The append stores the run's folded part with the row and leaves the turn's session as the store holds it, and
-    once the row is stored, the run's request and record follow. A summary over ``max_summary_tokens`` is not
-    stored, and the request stays as it was.
+    Only the final append changes the live request and record.
     """
     basis = await asyncio.to_thread(read_fold_basis, store, session)
     if basis is None:
         logger.warning("Mid-turn compaction skipped because the conversation changed", run_id=record.run_id)
         raise ConversationChangedError
     scope = owner_scope(session)
-    fork = await _select_scope_fold_fork(
-        policy,
-        live_request,
-        layout=layout,
-        basis=basis,
+    active_model = compaction.config.models.get(compaction.model_name)
+    basis_matches, checkpoint_run_limit = await asyncio.to_thread(
+        fold_replay_facts,
+        basis,
+        layout.history,
         scope=scope,
-        session_id=session.session_id,
-        run_id=record.run_id,
+        settings=policy.inputs.history_settings,
+        plan=compaction.replay_plan,
+        model=compaction.model,
+        request=live_request,
+        checkpoint_enabled=(
+            focus is None and not policy.reloaded and compaction.initial_inputs.history_settings.replays_whole_history
+        ),
+        has_fallback=bool(active_model and active_model.fallbacks) or has_in_turn_fallback(messages),
     )
+    fork = _mid_turn_fork(policy, live_request, prompt_kept=layout.prompt_remains) if basis_matches else None
+    if not basis_matches and not policy.reloaded:
+        logger.info(
+            "Mid-turn compaction fork skipped; falling back to XML summary",
+            run_id=record.run_id,
+            session_id=session.session_id,
+            scope=scope.key,
+            compaction_strategy="xml",
+            fork_skip_reason="fold_basis_mismatch",
+        )
     fold = _fold(record, layout)
     folded_calls = _folded_calls(fold)
     prepared: list[Message] | None = None
@@ -1066,7 +1058,6 @@ async def _compact_scope(
         on_model_attempt: Callable[[str], None],
     ) -> CompactionOutcome:
         nonlocal conversation_changed
-        # One fold writes one row, so there is no per-chunk progress to report.
         try:
             return await compact_running_turn(
                 storage=store,
@@ -1102,6 +1093,8 @@ async def _compact_scope(
                 complete=complete,
                 fork=fork,
                 hook_mode=hook_mode,
+                checkpoint_run_limit=checkpoint_run_limit,
+                checkpoint_allowed=lambda: (live_runtime_config() or compaction.config) is compaction.config,
             )
         except ConversationChangedError:
             conversation_changed = True
@@ -1122,9 +1115,11 @@ async def _compact_scope(
     )
     if conversation_changed:
         raise ConversationChangedError
-    if result.outcome is None:
-        return result.failure_reason or "no summary was committed"
-    return _Fold(result.outcome.after_tokens)
+    return (
+        _Fold(result.outcome.after_tokens)
+        if result.outcome is not None
+        else result.failure_reason or "no summary was committed"
+    )
 
 
 async def _load_fold_summarizer(

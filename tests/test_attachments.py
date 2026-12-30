@@ -854,6 +854,22 @@ def _move_registered_attachment(tmp_path: Path) -> tuple[Path, AttachmentRecord]
     return restored_root, record
 
 
+def test_cleanup_repairs_moved_record_before_pruning_old_media(tmp_path: Path) -> None:
+    """A sweep through a storage alias must persist the verified new path and protect it from orphan cleanup."""
+    storage, record = _move_registered_attachment(tmp_path)
+    alias = tmp_path / "alias"
+    alias.symlink_to(storage, target_is_directory=True)
+    relocated = storage.resolve() / "incoming_media" / record.local_path.name
+    old = (datetime.now(UTC) - timedelta(days=45)).timestamp()
+    os.utime(relocated, (old, old))
+
+    attachments_module._claim_and_cleanup_attachment_storage(alias)
+
+    metadata = storage / "attachments" / f"{record.attachment_id}.json"
+    assert json.loads(metadata.read_bytes()) == {**record.to_payload(), "local_path": str(relocated)}
+    assert relocated.read_bytes() == b"registered contents"
+
+
 @pytest.mark.parametrize("change", ["wrong_digest", "linked_file", "linked_directory"])
 def test_load_attachment_does_not_relocate_unverified_media(tmp_path: Path, change: str) -> None:
     """The filename at the new root does not authorize changed bytes or a symlink, even to matching bytes."""
@@ -894,6 +910,66 @@ def test_load_attachment_keeps_moved_record_when_persisting_its_relocation_fails
     assert loaded is not None
     assert loaded.local_path == relocated
     assert relocated.read_bytes() == b"registered contents"
+
+
+@pytest.mark.parametrize("scenario", ["orphan_pass", "expired_sibling", "mtime_fallback"])
+def test_attachment_cleanup_classifies_verified_relocation_after_save_failure(tmp_path: Path, scenario: str) -> None:
+    """A failed rewrite must not make an active moved record or its verified media eligible for deletion."""
+    storage, record = _move_registered_attachment(tmp_path)
+    relocated = storage / "incoming_media" / record.local_path.name
+    metadata = storage / "attachments" / f"{record.attachment_id}.json"
+    old = datetime.now(UTC) - timedelta(days=45)
+    sibling = metadata.with_name("att_expired.json")
+    if scenario == "expired_sibling":
+        sibling.write_text(
+            json.dumps({**record.to_payload(), "local_path": str(relocated), "created_at": old.isoformat()}),
+            encoding="utf-8",
+        )
+    elif scenario == "mtime_fallback":
+        metadata.write_text(json.dumps({**record.to_payload(), "created_at": None}), encoding="utf-8")
+    unchanged = metadata.read_bytes()
+    for path in (metadata, relocated):
+        os.utime(path, (old.timestamp(), old.timestamp()))
+
+    with patch.object(attachments_module, "_persist_attachment_record", return_value=False):
+        assert load_attachment(storage, record.attachment_id) is None
+        attachments_module._cleanup_attachment_storage(storage)
+
+    assert not sibling.exists()
+    if scenario == "mtime_fallback":
+        assert not metadata.exists()
+        assert not relocated.exists()
+        return
+    assert relocated.read_bytes() == b"registered contents"
+    assert metadata.read_bytes() == unchanged
+    loaded = load_attachment(storage, record.attachment_id)
+    assert loaded is not None
+    assert loaded.local_path == relocated
+    assert json.loads(metadata.read_bytes())["local_path"] == str(relocated)
+
+
+@pytest.mark.parametrize("payload", [b"\xff", b'{"kind": []}', b'{"kind": {}}'])
+def test_attachment_cleanup_isolates_malformed_metadata(tmp_path: Path, payload: bytes) -> None:
+    """Unreadable data receives the usual metadata grace without stopping unrelated pruning."""
+    records = tmp_path / "attachments"
+    records.mkdir()
+    fresh = records / "fresh.json"
+    stale = records / "stale.json"
+    orphan = tmp_path / "incoming_media" / "orphan.txt"
+    orphan.parent.mkdir()
+    orphan.write_bytes(b"orphan")
+    for path in (fresh, stale):
+        path.write_bytes(payload)
+    old = (datetime.now(UTC) - timedelta(days=45)).timestamp()
+    for path in (stale, orphan):
+        os.utime(path, (old, old))
+
+    assert load_attachment(tmp_path, fresh.stem) is None
+    attachments_module._cleanup_attachment_storage(tmp_path)
+
+    assert fresh.read_bytes() == payload
+    assert not stale.exists()
+    assert not orphan.exists()
 
 
 def test_attachment_records_to_media_includes_images(tmp_path: Path) -> None:
@@ -1537,6 +1613,39 @@ async def test_media_registration_returns_before_cleanup_and_deduplicates_scans(
         assert await register("$third") is not None
         assert await attachments_module.wait_for_attachment_cleanup_tasks()
         assert cleanup_calls == 1
+
+
+def test_cleanup_reuses_claimed_root_and_keeps_referenced_old_media(tmp_path: Path) -> None:
+    """One due sweep resolves the storage root once, even with shared or aliased media."""
+    root = tmp_path.resolve()
+    media = root / "incoming_media"
+    records = root / "attachments"
+    media.mkdir()
+    records.mkdir()
+    old = datetime.now(UTC) - timedelta(days=45)
+    shared = media / "shared.bin"
+    shared.write_bytes(b"shared")
+    os.utime(shared, (old.timestamp(), old.timestamp()))
+    alias = media / "alias.bin"
+    alias.symlink_to(shared)
+    for name, path, created in [("expired", shared, old.isoformat()), ("live", alias, "bad date"), ("other", alias, 0)]:
+        payload = {"local_path": str(path), "kind": "file", "created_at": created}
+        (records / f"{name}.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    resolve = Path.resolve
+    roots: list[Path] = []
+
+    def track_resolve(path: Path, strict: bool = False) -> Path:
+        if path == root:
+            roots.append(path)
+        return resolve(path, strict=strict)
+
+    with patch.object(Path, "resolve", track_resolve):
+        attachments_module._claim_and_cleanup_attachment_storage(root)
+
+    assert {p.stem for p in records.iterdir()} == {"live", "other"}
+    assert alias.read_bytes() == shared.read_bytes() == b"shared"
+    assert roots == [root]
 
 
 def test_attachment_cleanup_logs_scan_and_deletion_counts(tmp_path: Path) -> None:

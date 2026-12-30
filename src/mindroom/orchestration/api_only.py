@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from mindroom.background_tasks import create_background_task
-from mindroom.embeddings.embedder_health import check_embedder_health, handle_embedder_config_reload
+from mindroom.embeddings.embedder_health import check_embedder_health
 from mindroom.entity_resolution import persist_offline_entity_accounts
 from mindroom.matrix.state import has_real_matrix_accounts
 from mindroom.orchestration.config_warnings import warn_about_config_risks
@@ -46,8 +46,6 @@ async def apply_api_only_config(
     await publish()
     await sync_mcp(config)
     await sync_workspaces(config, paths, previous)
-    if previous is not None:
-        handle_embedder_config_reload(previous, config, paths)
     for service in services:
         await service.sync(config)
     if previous is None:

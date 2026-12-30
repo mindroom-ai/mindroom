@@ -193,6 +193,7 @@ class ToolFunction:
     ``compat_parameters`` names entrypoint parameters intentionally omitted from an open ``parameters`` schema for
     compactness or capability gating, so scheduled-call validation still accepts and type-checks them against the
     entrypoint without reopening parameters hidden because an action was disabled.
+    ``scheduled_call_rejection`` is an optional side-effect-free check for the scheduler after schema validation.
     ``description`` and ``strict`` are None when the tool never set them, which the wire omits.
     ``output_schema`` and ``returns`` are discovery metadata only, not part of the provider tool definition.
     ``managed_description``, if set, replaces the description when ``background_after`` is projected.
@@ -234,6 +235,7 @@ class ToolFunction:
     literal_arguments: frozenset[str] = frozenset()
     strict_boolean_arguments: tuple[str, ...] = ()
     compat_parameters: frozenset[str] = frozenset()
+    scheduled_call_rejection: Callable[[ToolRuntimeContext, Mapping[str, object]], str | None] | None = None
     strict: bool | None = None
     gate: ToolGate | None = None
     require_explicit_approval: bool = False
