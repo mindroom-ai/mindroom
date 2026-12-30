@@ -1704,6 +1704,12 @@ async def test_mid_turn_scoped_and_run_local_fork_compaction(tmp_path: Path, mon
             False,
             id="empty-and-bare-headings",
         ),
+        pytest.param(
+            "## Goal\n\n---\n\n## Progress\n\n---",
+            "## Goal\n\n- Collect the sample.\n\n## Progress\n\n-\n\n```text\n\n```",
+            False,
+            id="decorative-and-empty-bodies",
+        ),
     ],
 )
 async def test_mid_turn_fork_refusal_is_not_stored(

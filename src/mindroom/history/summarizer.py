@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial
+from itertools import pairwise
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from markdown_it import MarkdownIt
@@ -354,18 +355,19 @@ async def _check_summary_budget(summary: str, max_summary_tokens: int | None, mo
 
 
 def _has_populated_sections(summary: str) -> bool:
-    tokens = MarkdownIt("commonmark").parse(summary)
-    # Each top-level heading is an open, inline title, and close token, then the next block.
-    return (
-        sum(
-            token.type == "heading_open"
-            and token.level == 0
-            and bool(tokens[i + 1].content.strip())
-            and tokens[i + 3].type != "heading_open"
-            for i, token in enumerate(tokens[:-3])
-        )
-        >= 2
-    )
+    """Require body content under at least two titled top-level headings."""
+    populated = 0
+    needs_body = False
+    for previous, token in pairwise(MarkdownIt("commonmark").parse(summary)):
+        if previous.type == "heading_open":
+            if previous.level == 0:
+                needs_body = bool(token.content.strip())
+        elif needs_body and token.type in {"inline", "fence", "code_block"} and token.content.strip():
+            populated += 1
+            if populated == 2:
+                return True
+            needs_body = False
+    return False
 
 
 async def _validate_summary(
