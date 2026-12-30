@@ -2002,9 +2002,17 @@ async def test_first_lobby_sync_does_not_onboard_from_history(
         ]
 
 
+class _MissingFirstSyncInviteError(Exception):
+    """A first-sync join was settled before dispatch, but no invite was sent."""
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["classic", "sliding"])
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="#4042")
+@pytest.mark.xfail(
+    strict=True,
+    raises=_MissingFirstSyncInviteError,
+    reason="#4042: settled first-sync join sends no invite",
+)
 async def test_first_sync_join_after_steward_is_onboarded(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2026,8 +2034,14 @@ async def test_first_sync_join_after_steward_is_onboarded(
             initial=True,
         )
         await _consume_frame(router, session, initial)
+        settled_before_dispatch = await router.journal_principal().is_settled("$first-eligible")
         await router._journal_dispatcher.drain_once()
-        assert [user for _, user in server.invites] == ["@alice:localhost"]
+        invited_users = [user for _, user in server.invites]
+        if not invited_users:
+            assert settled_before_dispatch, "First-sync join was not settled before dispatch"
+            msg = "No personal room invite for the settled first-sync join"
+            raise _MissingFirstSyncInviteError(msg)
+        assert invited_users == ["@alice:localhost"]
 
 
 @pytest.mark.asyncio
