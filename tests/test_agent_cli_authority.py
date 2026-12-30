@@ -44,6 +44,7 @@ from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.agent_tool_calls import DeferredAgentToolkit, PreparedAgentToolCatalog
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.output_files import ToolOutputFilePolicy
+from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.toolkits import adapt_toolkit
 from tests.access_schema_support import (
     OBSERVER_USER_ID,
@@ -286,6 +287,35 @@ async def test_a_closed_response_owner_is_freed_without_a_garbage_collection(tmp
     with gc_paused():
         del owner, catalog
         assert [reference() for reference in released] == [None, None]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api")
+async def test_cli_authorization_releases_retired_catalogs_while_the_response_stays_live(tmp_path: Path) -> None:
+    """Authorizing a prepared tool must not keep earlier attempts' catalogs alive after rebind."""
+    runtime = _runtime_context(tmp_path)
+    runtime = replace(runtime, orchestrator=ready_runtime(runtime.config, runtime.runtime_paths))
+
+    def calculate() -> str:
+        return "42"
+
+    toolkit = adapt_toolkit(Toolkit(name="calculator", tools=[calculate]), key="calculator")
+    key = ToolKey("calculator", "calculate")
+    with gc_paused():
+        async with response_cli_lifetime() as lifetime:
+            catalog = _catalog(runtime)
+            await catalog.prepare([toolkit])
+            owner = _bound_owner(catalog, lifetime, tmp_path)
+            await owner.authorize_prepared_read(key)
+
+            for _ in range(2):
+                retired = weakref.ref(catalog)
+                await lifetime.retire_attempt()
+                catalog = _catalog(runtime)
+                await catalog.prepare([toolkit])
+                assert _bound_owner(catalog, lifetime, tmp_path) is owner
+                await owner.authorize_prepared_read(key)
+                assert retired() is None
 
 
 @pytest.mark.parametrize(
