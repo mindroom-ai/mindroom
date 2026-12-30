@@ -119,7 +119,29 @@ async def test_non_linux_video_decoder_returns_unavailable_without_launching(mon
 async def test_video_metadata_reports_display_rotation_and_audio() -> None:
     """Metadata uses displayed dimensions, not coded dimensions."""
     result = await read_video(clip_bytes(audio=True, rotation=90, start=3), None)
-    assert result == {"duration_seconds": 2, "width": 32, "height": 64, "source_fps": 4, "has_audio": True}
+    # The shifted AAC stream starts one priming frame earlier than the video.
+    assert result == {
+        "duration_seconds": pytest.approx(2 + 1024 / 24000, abs=1e-6),
+        "width": 32,
+        "height": 64,
+        "source_fps": 4,
+        "has_audio": True,
+    }
+
+
+@_linux_decoder
+@pytest.mark.asyncio
+async def test_video_duration_and_frames_use_the_container_clock_when_audio_starts_first() -> None:
+    """Five seconds of audio and two seconds of delayed video share the same container clock."""
+    source = clip_bytes(audio=True, start=3, audio_lead=3)
+    metadata = await read_video(source, None)
+    result = await read_video(
+        source,
+        _read(start_seconds=3.5, end_seconds=5.5, modalities=["frames"], frames={"fps": 2}),
+    )
+    assert metadata == {"duration_seconds": 5, "width": 64, "height": 32, "source_fps": 4, "has_audio": True}
+    assert isinstance(result, dict)
+    assert [frame["timestamp_seconds"] for frame in dict(result)["frames"]] == [3.5, 4.0, 4.5]
 
 
 @_linux_decoder

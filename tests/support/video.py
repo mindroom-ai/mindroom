@@ -7,8 +7,15 @@ import av
 from PIL import Image
 
 
-def clip_bytes(*, audio: bool = False, rotation: int = 0, start: int = 0, container_format: str = "mp4") -> bytes:
-    """Make a two-second clip with a red left half and a blue then green right half."""
+def clip_bytes(
+    *,
+    audio: bool = False,
+    rotation: int = 0,
+    start: int = 0,
+    container_format: str = "mp4",
+    audio_lead: int = 0,
+) -> bytes:
+    """Make two seconds of video with a red left half and a blue then green right half, optionally led by audio."""
     output = io.BytesIO()
     with av.open(output, "w", format=container_format) as container:
         video = container.add_stream("mpeg4", rate=4)
@@ -25,11 +32,12 @@ def clip_bytes(*, audio: bool = False, rotation: int = 0, start: int = 0, contai
         for packet in video.encode(None):
             container.mux(packet)
         if sound is not None:
-            frame = av.AudioFrame(format="s16", layout="mono", samples=48000)
+            samples = (2 + audio_lead) * 24000
+            frame = av.AudioFrame(format="s16", layout="mono", samples=samples)
             frame.sample_rate = 24000
             frame.time_base = Fraction(1, 24000)
-            frame.pts = start * 24000
-            frame.planes[0].update(b"\x00\x30" * 48000)
+            frame.pts = (start - audio_lead) * 24000
+            frame.planes[0].update(b"\x00\x30" * samples)
             for packet in sound.encode(frame):
                 container.mux(packet)
             for packet in sound.encode(None):

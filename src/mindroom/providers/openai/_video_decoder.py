@@ -244,7 +244,11 @@ def _decode(source: bytes, request: dict[str, Any]) -> dict[str, Any]:
             raise ValueError
         size = (first.width, first.height) if rotation % 180 == 0 else (first.height, first.width)
         origin = Fraction(container.start_time or 0, 1_000_000)
-        duration = float(stream.duration * stream.time_base) if stream.duration else (container.duration or 0) / 1e6
+        # The read interval is relative to the container origin, which may precede the video stream.
+        duration = (container.duration or 0) / 1e6
+        if duration <= 0 and stream.duration and stream.time_base:
+            offset = stream.start_time * stream.time_base - origin if stream.start_time is not None else 0
+            duration = float(offset + stream.duration * stream.time_base)
         fps = float(stream.average_rate or stream.guessed_rate or 0)
         has_audio = bool(container.streams.audio)
     if duration <= 0 or fps <= 0:
