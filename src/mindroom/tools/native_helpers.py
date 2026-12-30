@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import re
+import tokenize
 from dataclasses import replace
 from enum import Enum
+from io import StringIO
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
@@ -52,11 +54,7 @@ class UnsetType(Enum):
 # Typed as ``Any`` so both ``bool | None = UNSET`` and ``bool | None | UnsetType = UNSET`` typecheck cleanly.
 UNSET: Any = UnsetType.UNSET
 _HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
-_PYTHON_LITERAL_FIXES = (
-    (re.compile(r"\btrue\b"), "True"),
-    (re.compile(r"\bfalse\b"), "False"),
-    (re.compile(r"\bnone\b"), "None"),
-)
+_PYTHON_LITERAL_NAMES = {"true", "false", "none"}
 
 
 def resolve_bool_toggle(value: bool | None | UnsetType, *, default: bool) -> bool:
@@ -359,7 +357,17 @@ def format_http_error(
 
 
 def prepare_python_code(code: str) -> str:
-    """Fix lowercase JSON-style boolean/null literals common in model-generated Python."""
-    for pattern, replacement in _PYTHON_LITERAL_FIXES:
-        code = pattern.sub(replacement, code)
-    return code
+    """Normalize lowercase Python literal names without changing other source text."""
+    with StringIO(code, newline="") as source:
+        lines = source.readlines()
+        source.seek(0)
+        try:
+            for token in tokenize.generate_tokens(source.readline):
+                if token.type == tokenize.NAME and token.string in _PYTHON_LITERAL_NAMES:
+                    row, col = token.start
+                    line = lines[row - 1]
+                    # Replacing one character leaves later token positions unchanged.
+                    lines[row - 1] = line[:col] + line[col].upper() + line[col + 1 :]
+        except (tokenize.TokenError, SyntaxError, UnicodeError):
+            return code
+    return "".join(lines)
