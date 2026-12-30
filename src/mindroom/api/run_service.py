@@ -220,6 +220,20 @@ class _Resumed(NamedTuple):
     zero_dispatch_roots: frozenset[str] = frozenset()
 
 
+def _preflight_refusal(attempt: _Resumed, config: Config | None, error: str) -> _Ending:
+    """Settle a verified pause when its resume is refused before starting AI execution."""
+    quote = None
+    if attempt.paused is not None and config is not None:
+        quote = turn_budget_quote(
+            attempt.paused,
+            config,
+            completed=True,
+            require_dated=True,
+            zero_dispatch_roots=attempt.zero_dispatch_roots,
+        )
+    return _Ending("failed", error=error, cost=attempt.cost, budget_cost=quote)
+
+
 def _ending(result: TurnResult, attempt: _Resumed, config: Config) -> _Ending:
     completed, failed = result.completed, result.failed
     failed_record = failed.record if failed else None
@@ -471,7 +485,7 @@ class RunService:
             state.openai_responses.add(live.activity)
             access = await _wait_for_agent_access(self.app, row.agent, row.requester_id, paths)
             if isinstance(access, str):
-                return _Ending("failed", error=access, cost=attempt.cost)
+                return _preflight_refusal(attempt, config_provider() if paused else None, access)
             config, authority = access
             with (
                 detached_requester_context(authority),
@@ -481,7 +495,13 @@ class RunService:
             ):
                 turn = await prepare_agent_turn(identity, config, paths, attempt.prompt, state.runtime)
                 model = turn.active_model_name
-                resume = await resume_approved_turn(paused, answers, config, paths, identity, model) if paused else None
+                try:
+                    resume = (
+                        await resume_approved_turn(paused, answers, config, paths, identity, model) if paused else None
+                    )
+                except RuntimeError as error:
+                    logger.exception("API run failed", run_id=row.id)
+                    return _preflight_refusal(attempt, config, redact_sensitive_text(failure_text(error)))
                 turn = replace(
                     turn,
                     matrix_run_metadata=paused.metadata if paused else attempt.metadata,

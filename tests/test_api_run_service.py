@@ -1208,34 +1208,91 @@ async def test_waiting_owner_retires_on_refused_expiry(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
-@pytest.mark.parametrize("removed", ["access", "tool", "function"])
-async def test_refusal_after_pause_retains_cost(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, removed: str) -> None:
-    """Not executing the approved call does not discard the cost of reaching the pause."""
+@pytest.mark.parametrize(
+    ("removed", "paused_usage"),
+    [
+        ("access", "metered"),
+        ("tool", "metered"),
+        ("function", "metered"),
+        ("tool", "already-booked"),
+        ("tool", "unpriced"),
+        ("tool", "missing"),
+    ],
+)
+async def test_refusal_after_pause_retains_cost(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    removed: str,
+    paused_usage: str,
+) -> None:
+    """A refusal keeps the cost of reaching its pause and immediately enforces any known cap."""
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
     config = gated_run_config()
     config.agents["general"].access = ResponderAccessConfig(users=[PERSON])
-    model = ScriptedModel([calls(tool_call("read_file", "a", path="note"), metrics=usage(100, 20))], identity=IDENTITY)
-    install_model_providers(monkeypatch, {"default": model})
-    async with api_run_runtime(tmp_path, paths, config=config) as (app, journal, service):
+    config.models["fallback"] = ModelConfig(provider="ollama", id="fallback")
+    config.budgets = BudgetsConfig(monthly_limit_usd=0.10, fallback_model="fallback")
+    if paused_usage == "unpriced":
+        config.models["default"].pricing = None
+    metered = paused_usage in {"metered", "already-booked"}
+    read = tool_call("read_file", "a", path="note")
+    primary = ScriptedModel(
+        [
+            [
+                ToolCallReady(read),
+                TurnCompleted(message=Message(role="assistant", tool_calls=[read]), stop_reason="tool_use"),
+            ]
+            if paused_usage == "missing"
+            else calls(read, metrics=usage(125_000, 0)),
+            answer("Primary.", usage(0, 0)),
+        ],
+        identity=IDENTITY,
+    )
+    fallback = ScriptedModel(
+        [answer("Fallback.", usage(0, 0)), answer("Fallback.", usage(0, 0))],
+        identity=ModelIdentity(id="fallback", provider="Ollama"),
+    )
+    install_model_providers(monkeypatch, {"default": pipeline_provider(primary), "fallback": fallback})
+    monitor = BudgetMonitor(runtime_paths=paths, config_provider=lambda: current_config(app, paths))
+    app = openai_compat_app(paths, budget_monitor=monitor)
+    async with api_run_runtime(tmp_path, paths, app=app, config=config) as (_, journal, service):
         with registered_probe_tools():
+            await monitor._scan(requested=True)
             await service.start()
             row, _ = await service.submit(PERSON, PERSON, None, "general", "Read the note")
             (approval,) = await wait_approvals(journal.api_runs, row)
+            if paused_usage == "already-booked":
+                await monitor._scan(requested=True)
+            assert monitor._spend_usd(PERSON) == pytest.approx(0.125 if paused_usage == "already-booked" else 0.0)
+            refused = config.model_copy(deep=True)
             if removed == "access":
-                config.agents["general"].access = ResponderAccessConfig(users=["@other:example.org"])
-                error = "Requester is no longer authorized for the agent"
+                refused.agents["general"].access = ResponderAccessConfig(users=["@other:example.org"])
             elif removed == "tool":
-                config.agents["general"].tools = []
-                error = f"Saved approval toolkit {PROBE_TOOL!r} is no longer permitted"
+                refused.agents["general"].tools = []
             else:
-                config.agents["general"].tools = [{PROBE_TOOL: {"exclude_tools": ["read_file"]}}]
-                error = "read_file"
-            publish_api_config(app, config)
+                refused.agents["general"].tools = [{PROBE_TOOL: {"exclude_tools": ["read_file"]}}]
+            publish_api_config(app, refused)
             assert await service.decide(row, approval["approval_id"], "approved", None) == "accepted"
             ended = await wait_ended(journal.api_runs, row)
             assert ended.state == "failed"
-            assert error in (ended.error or "")
-            assert ended.cost_usd == pytest.approx(0.00014)
+            expected_error = {
+                "access": "Requester is no longer authorized for the agent",
+                "tool": f"Saved approval toolkit {PROBE_TOOL!r} is no longer permitted",
+                "function": "read_file",
+            }[removed]
+            assert expected_error in (ended.error or "")
+            assert ended.cost_usd == (pytest.approx(0.125) if metered else None)
+            assert (len(primary.requests), len(fallback.requests)) == (1, 0)
+            assert not any(event.kind == "tool_started" for event in await journal.api_runs.events(row.id, 0))
+            recount_requested = monitor._wake.is_set()
+            publish_api_config(app, config)
+            next_run, _ = await service.submit(PERSON, PERSON, None, "general", "Follow up")
+            assert (await wait_ended(journal.api_runs, next_run)).output == ("Fallback." if metered else "Primary.")
+            assert monitor._spend_usd(PERSON) == pytest.approx(0.125 if metered else 0.0)
+            assert recount_requested is (paused_usage == "missing")
+            await monitor._scan(requested=True)
+            assert monitor._spend_usd(PERSON) == pytest.approx(0.125 if metered else 0.0)
+            if metered:
+                await _assert_fallback_dispatch(service)
 
 
 @pytest.mark.asyncio
