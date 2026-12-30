@@ -16,6 +16,7 @@ from nio.durable import DurableSyncConfig, SlidingSyncConfig
 from structlog.testing import capture_logs
 
 from mindroom.api import config_lifecycle as api_config_lifecycle
+from mindroom.api import main as api_main
 from mindroom.api.config_lifecycle import load_config_into_app
 from mindroom.bot import AgentBot
 from mindroom.config.load_attempt import load_config_attempt
@@ -25,6 +26,7 @@ from mindroom.config.yaml_includes import source_files_fingerprint
 from mindroom.constants import resolve_runtime_paths
 from mindroom.matrix._owned_session import MatrixCredentials, open_owned_matrix_session
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.orchestrator import _MultiAgentOrchestrator
 from tests.api.conftest import api_snapshot, make_api_app
 from tests.runtime_fakes import ready_runtime
 from tests.support.config_reload import make_config_reload_lifecycle
@@ -140,7 +142,7 @@ async def test_comment_only_edit_is_acknowledged(tmp_path: Path) -> None:
     assert lifecycle.status.status == "applied"
     assert lifecycle.status.fingerprint != current.source_fingerprint
     # The dashboard's generation advanced with the new bytes, so trigger delivery rebinds to it.
-    lifecycle.rebind_published_config_consumers.assert_called_once_with()
+    lifecycle.rebind_published_config_consumers.assert_called_once_with(lifecycle.fully_applied_config)
 
 
 @pytest.mark.asyncio
@@ -265,6 +267,32 @@ async def test_sync_mode_reload_without_retained_bots_is_applied(tmp_path: Path)
     assert lifecycle.status.status == "applied"
     assert lifecycle.fully_applied_config is not None
     assert lifecycle.fully_applied_config.matrix_sync.mode == "sliding"
+
+
+@pytest.mark.asyncio
+async def test_api_only_reload_publishes_an_accepted_sync_mode_edit(tmp_path: Path) -> None:
+    """A mode edit stays editor-only until the runtime publishes it and keeps its editor generation on promotion."""
+    paths = _paths(tmp_path)
+    paths.config_path.write_text("matrix_sync: {mode: classic}\n")
+    app = api_main.app
+    api_main.initialize_api_app(app, paths)
+    startup = load_config_into_app(paths, app).loaded_config()
+    runtime = _MultiAgentOrchestrator(runtime_paths=paths, config=startup, no_matrix=True)
+    runtime.running = True
+    api_main.bind_embedded_runtime(app, runtime.embedded_runtime())
+    paths.config_path.write_text("matrix_sync: {mode: sliding}\n")
+    assert load_config_into_app(paths, app).loaded
+    staged = api_snapshot(app)
+    assert staged.runtime_config is startup
+    assert staged.editor_generation > staged.generation
+
+    await runtime.config_reload._apply_queued_config_reload()
+
+    live = api_snapshot(app)
+    assert runtime.config_reload.status.status == "applied"
+    assert live.generation == live.editor_generation == staged.editor_generation
+    assert live.runtime_config is runtime.config
+    assert runtime.config.matrix_sync.mode == "sliding"
 
 
 @pytest.mark.asyncio

@@ -665,7 +665,7 @@ class _MultiAgentOrchestrator:
             apply_update_plan=self._apply_api_only_update_plan if self.no_matrix else self._apply_config_update_plan,
             response_admission_gate=self.response_admission_gate,
             before_runtime_replacement=self._thread_export_runner.prepare_runtime_replacement,
-            rebind_published_config_consumers=lambda: self._bind_trigger_runtimes(),
+            rebind_published_config_consumers=self._rebind_published_config_consumers,
             finish_reload=self._script_runtime.finish_reload,
             after_reload=self._after_config_reload,
             config_update_lock=self._config_update_lock,
@@ -1086,6 +1086,17 @@ class _MultiAgentOrchestrator:
         for binder in self._runtime_binders:
             binder.bind_if_ready(self.config, self.agent_bots)
 
+    def _publish_deferred_api_config(self, config: Config) -> None:
+        if self.api_enabled:
+            from mindroom.api import main as api_main  # noqa: PLC0415
+            from mindroom.api.config_lifecycle import publish_deferred_config  # noqa: PLC0415
+
+            publish_deferred_config(api_main.app, self.runtime_paths, config)
+
+    def _rebind_published_config_consumers(self, config: Config) -> None:
+        self._publish_deferred_api_config(config)
+        self._bind_trigger_runtimes()
+
     async def _end_entity_replies(self, entity_names: set[str]) -> None:
         """End the journal replies of removed entities; no bot remains to finish them."""
         await self.event_journal_store().end_entity_replies(entity_names.__contains__, now_ns=time.time_ns())
@@ -1225,6 +1236,7 @@ class _MultiAgentOrchestrator:
             reset_worker_launch_config()
         else:
             self._commit_plugins(staged, new_config)
+        self._publish_deferred_api_config(new_config)
         handle_embedder_config_reload(current_config, new_config, self.runtime_paths)
         if plan.reply_membership_policy_changed:
             self.agent_reply_membership_sync.invalidate(new_config, reason="config_reload")
@@ -2063,7 +2075,6 @@ class _MultiAgentOrchestrator:
             reactive_triggers=self.reactive_triggers,
             reminders=self._reminders,
             active_config=lambda: self.config,
-            rejects_sync_mode=lambda config: self.config_reload.matrix_sync_mode_conflict(config) is not None,
             owner_client=lambda: self.running_entity_client(ROUTER_AGENT_NAME),
             activity_store=None if self._activity is None else self._activity.store,
             redacted_event_ids=self._audit_redactions,

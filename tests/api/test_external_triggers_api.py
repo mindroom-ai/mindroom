@@ -879,6 +879,48 @@ async def test_trigger_keeps_delivering_after_rejected_sync_mode_edit(
     assert saved.status_code == 200
 
 
+@pytest.mark.asyncio
+async def test_trigger_starts_when_mode_edit_saved_before_matrix_startup(
+    trigger_api: TriggerApiContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A save while Matrix is unavailable must not prevent the startup config from binding delivery."""
+    app = api_main.app
+    client = trigger_api.client
+    startup = config_lifecycle.require_api_state(app).snapshot.runtime_config
+    assert startup is not None
+    runtime = ready_runtime(startup, trigger_api.runtime_paths)
+    runtime.running = False
+    binding = get_app_state(app).external_trigger_runtime
+    assert binding is not None
+    api_main.unbind_external_trigger_runtime(app)
+    api_main.bind_embedded_runtime(app, runtime.embedded_runtime())
+    monkeypatch.setitem(app.dependency_overrides, verify_user, lambda: AuthUser(_OWNER, None, AuthSource.STANDALONE))
+    monkeypatch.setattr(external_triggers_api, "execute_external_trigger", AsyncMock(return_value="$matrix-event"))
+    monkeypatch.setattr("mindroom.orchestration.config_lifecycle._CONFIG_RELOAD_DEBOUNCE_SECONDS", 0)
+
+    edit = {**startup.authored_model_dump(), "matrix_sync": {"mode": "sliding"}}
+    assert client.put("/api/config/save", json=edit).status_code == 200
+    lifecycle = runtime.config_reload
+    lifecycle.request_reload()
+    assert lifecycle._reload_task is not None
+    await asyncio.wait_for(lifecycle._reload_task, timeout=2)
+    assert client.post("/api/config/load").json()["matrix_sync"]["mode"] == "sliding"
+
+    bot = binding.target_bot("research")
+    assert bot is not None
+    bot.stored_sync_mode = "classic"
+    install_bots(runtime, {"research": bot})
+    runtime.running = True
+    api_main.bind_external_trigger_runtime(app, runtime_config=startup, target_bot=binding.target_bot)
+    lifecycle.startup_published(startup)
+    assert lifecycle._reload_task is not None
+    await asyncio.wait_for(lifecycle._reload_task, timeout=2)
+
+    assert lifecycle.status.status == "failed"
+    assert _post_signed(trigger_api).status_code == 202
+
+
 def test_post_external_trigger_accepts_private_agent_target(
     private_trigger_api: TriggerApiContext,
     monkeypatch: pytest.MonkeyPatch,

@@ -98,8 +98,6 @@ class EmbeddedRuntime:
     reminders: ReminderRuntimeService
     # The orchestrator's published config can differ from the API's last parsed file.
     active_config: Callable[[], Config] | None = None
-    # A valid file can still be incompatible with the retained Matrix stores.
-    rejects_sync_mode: Callable[[Config], bool] | None = None
     owner_client: Callable[[], nio.AsyncClient | None] | None = None
     activity_store: ActivityStore | None = None
     redacted_event_ids: RedactionReader | None = None

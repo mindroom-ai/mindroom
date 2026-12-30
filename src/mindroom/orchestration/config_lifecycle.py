@@ -148,7 +148,7 @@ class ConfigReloadLifecycle:
     before_runtime_replacement: Callable[[], Awaitable[None]]
     # Rebinds runtime consumers of the published API config: a load that changes no effective
     # config, such as a comment edit, still advances the API generation they are bound to.
-    rebind_published_config_consumers: Callable[[], None]
+    rebind_published_config_consumers: Callable[[Config], None]
     # Releases the background script launch fence a reload took; launches read the applied config this publishes.
     finish_reload: Callable[[], Awaitable[None]]
     # Presentation writes run after reply admission reopens.
@@ -287,7 +287,7 @@ class ConfigReloadLifecycle:
         self.record_load_sources(published.source_files, loaded=published.config is not None)
         return published
 
-    def matrix_sync_mode_conflict(self, config: Config) -> MatrixSyncMode | None:
+    def _matrix_sync_mode_conflict(self, config: Config) -> MatrixSyncMode | None:
         """Check a mode edit against the stores of bots the edit retains."""
         requested_mode = config.matrix_sync.mode
         if requested_mode == self.current_config().matrix_sync.mode:
@@ -315,7 +315,7 @@ class ConfigReloadLifecycle:
             current_config = self._fully_applied_config or runtime_config
             self._fully_applied_config = current_config
 
-            if (bound_mode := self.matrix_sync_mode_conflict(new_config)) is not None:
+            if (bound_mode := self._matrix_sync_mode_conflict(new_config)) is not None:
                 self.status = ConfigReloadStatus(status="failed", fingerprint=new_config.source_fingerprint)
                 logger.warning(
                     "config_reload_matrix_sync_mode_rejected",
@@ -337,7 +337,7 @@ class ConfigReloadLifecycle:
             ):
                 logger.info("Configuration content unchanged; skipping publication")
                 self._record_applied(new_config)
-                self.rebind_published_config_consumers()
+                self.rebind_published_config_consumers(new_config)
                 return False
             repair_config = self._incomplete_config
             if repair_config is None and runtime_effective_config != current_effective_config:

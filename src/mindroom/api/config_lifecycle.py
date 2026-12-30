@@ -56,6 +56,7 @@ __all__ = [
     "embedded_room_api_app",
     "last_good_runtime_config",
     "load_config_into_app",
+    "publish_deferred_config",
     "publish_runtime_paths",
     "read_app_committed_runtime_config",
     "read_authored_config",
@@ -78,8 +79,8 @@ _REGISTERED_API_APPS_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
-class _RejectedEdit:
-    """Validated config the dashboard can edit but live API consumers must not use."""
+class _DeferredEdit:
+    """An authored sync-mode change awaiting publication by the reload owner."""
 
     config: Config
     generation: int
@@ -89,7 +90,7 @@ class _RejectedEdit:
 class ApiSnapshot:
     """One published API runtime snapshot.
 
-    ``generation`` is what runtime consumers bind to. A rejected edit only
+    ``generation`` is what runtime consumers bind to. A deferred edit only
     advances the dashboard's ``editor_generation``. ``revision`` advances on every
     publication without exception, including ones that deliberately leave the
     generation alone -- a refused or failed load. Writers compare-and-swap on
@@ -105,17 +106,17 @@ class ApiSnapshot:
     load_error: Exception | None = None
     source_fingerprint: str | None = None
     uses_includes: bool = False
-    rejected_edit: _RejectedEdit | None = None
+    deferred_edit: _DeferredEdit | None = None
 
     @property
     def editor_generation(self) -> int:
-        """Return the generation of the saved source, even if runtime rejected it."""
-        return self.generation if self.rejected_edit is None else self.rejected_edit.generation
+        """Return the generation of the saved source, even if runtime has not applied it."""
+        return self.generation if self.deferred_edit is None else self.deferred_edit.generation
 
     @property
     def authored_config(self) -> Config | None:
         """Return the last validated editor config."""
-        return self.runtime_config if self.rejected_edit is None else self.rejected_edit.config
+        return self.runtime_config if self.deferred_edit is None else self.deferred_edit.config
 
 
 def snapshot_oauth_providers(snapshot: ApiSnapshot) -> Mapping[str, OAuthProvider]:
@@ -242,7 +243,7 @@ def _published_snapshot(
     load_error: Exception | None | _Keep = _Keep.FIELD,
     source_fingerprint: str | None | _Keep = _Keep.FIELD,
     uses_includes: bool | _Keep = _Keep.FIELD,
-    rejected_edit: _RejectedEdit | None = None,
+    deferred_edit: _DeferredEdit | None = None,
 ) -> ApiSnapshot:
     """Return ``snapshot`` with the given fields as one new publication, always with a fresh commit revision."""
     return replace(
@@ -254,7 +255,7 @@ def _published_snapshot(
         load_error=snapshot.load_error if load_error is _Keep.FIELD else load_error,
         source_fingerprint=snapshot.source_fingerprint if source_fingerprint is _Keep.FIELD else source_fingerprint,
         uses_includes=snapshot.uses_includes if uses_includes is _Keep.FIELD else uses_includes,
-        rejected_edit=rejected_edit,
+        deferred_edit=deferred_edit,
     )
 
 
@@ -268,26 +269,44 @@ def _publish_config_source(
     load_error: Exception | None = None,
     increment_generation: bool = True,
 ) -> ApiSnapshot:
-    """Publish the saved source, preserving the runtime snapshot when its sync mode is refused."""
-    embedded = app_state(api_app).embedded
-    rejected_edit = None
+    """Show saved mode edits in the editor without publishing them to embedded consumers."""
+    deferred_edit = None
     if (
         config is not None
-        and embedded is not None
-        and embedded.rejects_sync_mode is not None
-        and embedded.rejects_sync_mode(config)
+        and current.runtime_config is not None
+        and app_state(api_app).embedded is not None
+        and config.matrix_sync.mode != current.runtime_config.matrix_sync.mode
     ):
-        rejected_edit = _RejectedEdit(config, current.editor_generation + increment_generation)
+        deferred_edit = _DeferredEdit(config, current.editor_generation + increment_generation)
     return _published_snapshot(
         current,
-        # The same source can be accepted later if the fleet changes.
-        increment_generation=rejected_edit is None and (increment_generation or current.rejected_edit is not None),
-        runtime_config=config if config is not None and rejected_edit is None else _Keep.FIELD,
+        increment_generation=deferred_edit is None and (increment_generation or current.deferred_edit is not None),
+        runtime_config=config if config is not None and deferred_edit is None else _Keep.FIELD,
         load_error=load_error,
         source_fingerprint=source_fingerprint,
         uses_includes=uses_includes,
-        rejected_edit=rejected_edit,
+        deferred_edit=deferred_edit,
     )
+
+
+def publish_deferred_config(api_app: FastAPI, runtime_paths: constants.RuntimePaths, config: Config) -> None:
+    """Make the reload owner's accepted mode edit live without replacing newer saved source."""
+    state = require_api_state(api_app)
+    with state.config_lock:
+        current = state.snapshot
+        if (
+            current.runtime_paths == runtime_paths
+            and current.deferred_edit is not None
+            and config.source_fingerprint is not None
+            and config.source_fingerprint == current.source_fingerprint
+        ):
+            state.snapshot = replace(
+                current,
+                generation=current.editor_generation,
+                revision=current.revision + 1,
+                runtime_config=config,
+                deferred_edit=None,
+            )
 
 
 def publish_runtime_paths(state: ApiState, runtime_paths: constants.RuntimePaths) -> bool:
@@ -382,7 +401,7 @@ def commit_dashboard_config(
         raise HTTPException(status_code=500, detail=f"Failed to save configuration: {exc!s}") from exc
     assert published is not None
     # The save replaced exactly the pinned config: the writer's revision check proved nothing was published between.
-    if published.rejected_edit is None:
+    if published.deferred_edit is None:
         _reconcile_knowledge_mode(pinned.runtime_config, commit.config, pinned.runtime_paths)
     return published
 
@@ -518,8 +537,8 @@ def read_committed_runtime_config(
 def read_authored_config(request: Request) -> Config:
     """Read the validated saved config for editing, even if the running bots declined it."""
     snapshot = _request_or_current_snapshot(request)
-    if snapshot.rejected_edit is not None:
-        return snapshot.rejected_edit.config
+    if snapshot.deferred_edit is not None:
+        return snapshot.deferred_edit.config
     return _loaded_runtime_config(snapshot)[0]
 
 
