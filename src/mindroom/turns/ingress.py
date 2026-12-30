@@ -299,8 +299,14 @@ class TurnIngress:
             room,
             facts=facts,
             ticket=ticket,
-            not_for_this_agent=not may_be_for_me,
             coalescing_key=requester_coalescing_key(room.room_id, coalescing_thread_id, facts.lane_requester_id),
+            # A steward that cannot answer may still route a direct wake when it dispatches.
+            scheduled_observer=(
+                not may_be_for_me
+                and facts.sender_is_managed
+                and facts.source_kind in (SCHEDULED_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND)
+                and not facts.routed_event_ids
+            ),
         )
         if may_be_for_me:
             mark_waiting_for_approval(self.deps, target, envelope)
@@ -715,9 +721,9 @@ class TurnIngress:
         facts: IngressFacts,
         ticket: IngressTicket,
         coalescing_key: CoalescingKey,
-        not_for_this_agent: bool = False,
+        scheduled_observer: bool = False,
     ) -> None:
-        """Queue prepared ingress, deferring to normal busy routing if its reply policy was not evaluated."""
+        """Route one prepared inbound event through the live coalescing gate."""
         dispatch_timing = get_dispatch_pipeline_timing(event.source)
         if dispatch_timing is not None:
             dispatch_timing.mark("gate_enter")
@@ -728,25 +734,17 @@ class TurnIngress:
             facts=facts,
             key=coalescing_key,
         )
-        for_another_participant = self._mentions_another_participant(room, event.source, facts)
         # Coalescing keys and lanes stay on the sender; the batch runs, and splits, by the effective requester.
         pending_event = PendingEvent(
             text_debounce_seconds=text_debounce_seconds,
             event=replace(
                 event,
                 turn_dispatch_recovery=turn_dispatch_recovery_active(),
-                for_another_participant=for_another_participant,
+                for_another_participant=self._mentions_another_participant(room, event.source, facts),
             ),
             room=room,
             facts=facts,
-            scheduled_observer=(
-                not_for_this_agent
-                # Explicit addressing also rules out the steward's fallback routing.
-                and for_another_participant is not None
-                and facts.sender_is_managed
-                and facts.source_kind in (SCHEDULED_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND)
-                and not facts.routed_event_ids
-            ),
+            scheduled_observer=scheduled_observer,
         )
         ticket.admit(coalescing_key, pending_event)
         emit_elapsed_timing(

@@ -6314,6 +6314,39 @@ async def test_scheduled_fire_into_persisted_thread_keeps_thread_session(config:
     assert target.session_id == f"{_ROOM_ID}:{_THREAD_ROOT}"
 
 
+@asynccontextmanager
+async def _busy_schedule_conversation(harness: _Harness, thread_id: str | None) -> AsyncIterator[asyncio.Future[str]]:
+    """Hold a conversation busy and report whether the gate waits for it or dispatches first."""
+    idle = asyncio.Event()
+    first: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+
+    async def wait_until_idle(_room_id: str, _thread_id: str | None) -> None:
+        if not first.done():
+            first.set_result("queued")
+        await idle.wait()
+
+    async def dispatch_batch(batch: PreparedTurn) -> None:
+        await harness.dispatcher.handle_prepared_turn(batch)
+        if not first.done():
+            first.set_result("dispatched")
+
+    gate = CoalescingGate(
+        dispatch_turn=dispatch_batch,
+        debounce_seconds=lambda: 0.0,
+        is_shutting_down=lambda: False,
+        wait_for_thread_response_idle=wait_until_idle,
+        active_thread_ids_for_room=lambda _room_id: frozenset({thread_id}) if not idle.is_set() else frozenset(),
+    )
+    _replace_harness_deps(harness, coalescing_gate=gate)
+    try:
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+            yield first
+    finally:
+        idle.set()
+        await gate.drain_all()
+        await harness.runner.settle_inbox_responses()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("silent", [False, True])
 @pytest.mark.parametrize(
@@ -6336,42 +6369,80 @@ async def test_scheduled_observer_settles_while_its_thread_is_busy(
     """Only the owner of a tagged schedule waits behind its own running response."""
     harness = _build_harness(config, tmp_path, agent_name=agent_name, thread_history=_follow_up_history(config))
     room = _room_with_members(config, agent_name, "general" if agent_name == "research" else "research")
-    idle = asyncio.Event()
-    first: asyncio.Future[str] = asyncio.get_running_loop().create_future()
-
-    async def wait_until_idle(_room_id: str, _thread_id: str | None) -> None:
-        if not first.done():
-            first.set_result("queued")
-        await idle.wait()
-
-    async def dispatch_batch(batch: PreparedTurn) -> None:
-        await harness.dispatcher.handle_prepared_turn(batch)
-        if not first.done():
-            first.set_result("dispatched")
-
-    gate = CoalescingGate(
-        dispatch_turn=dispatch_batch,
-        debounce_seconds=lambda: 0.0,
-        is_shutting_down=lambda: False,
-        wait_for_thread_response_idle=wait_until_idle,
-        active_thread_ids_for_room=lambda _room_id: frozenset({_THREAD_ROOT}) if not idle.is_set() else frozenset(),
-    )
-    _replace_harness_deps(harness, coalescing_gate=gate)
     extra: dict[str, Any] = {"m.relates_to": {"rel_type": "m.thread", "event_id": _THREAD_ROOT}}
     if mention_names:
         extra["m.mentions"] = {"user_ids": [_entity_user_id(config, name) for name in mention_names]}
     factory = _silent_schedule_event if silent else _scheduled_fire_event
     event = factory(config, extra_content=extra)
-    try:
+    async with _busy_schedule_conversation(harness, _THREAD_ROOT) as first:
         await harness.ingress.handle_text_event(room, event)
-        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
-            assert await first == ("dispatched" if is_observer else "queued")
+        assert await first == ("dispatched" if is_observer else "queued")
         assert harness.ignored_dispatch_sources == ([(event.event_id,)] if is_observer else [])
         assert harness.runner.requests == []
-    finally:
-        idle.set()
-        await gate.drain_all()
-        await harness.runner.settle_inbox_responses()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("silent", [False, True])
+@pytest.mark.parametrize("answerers", [("general",), ("general", "writer")], ids=["sole-answerer", "multi-answerer"])
+async def test_unmentioned_schedule_does_not_wait_for_busy_route_only_steward(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    silent: bool,
+    answerers: tuple[str, ...],
+) -> None:
+    """Only a possible reply waits for the busy room; its steward still applies normal routing rules."""
+    config = bind_runtime_paths(
+        Config(
+            agents={
+                name: AgentConfig(
+                    display_name=name.title(),
+                    thread_mode="room",
+                    access=ResponderAccessConfig(users=[_SENDER] if name in answerers else [_OWNER]),
+                )
+                for name in ("research", *answerers)
+            },
+            router=RouterConfig(access=ResponderAccessConfig(users=[_SENDER])),
+        ),
+        test_runtime_paths(tmp_path / "runtime"),
+    )
+    room = _joined_room(config, "research", *answerers, requester=_SENDER)
+    steward = _build_harness(config, tmp_path / "steward", agent_name="research")
+    steward.runtime.orchestrator.steward = "research"
+    assert steward.policy.routes_for_sender_in_room(_SENDER, room.room_id)
+    assert not steward.policy.can_reply_to_sender_in_room(_SENDER, room.room_id)
+    hooks = AsyncMock(return_value=False)
+    monkeypatch.setattr(steward.dispatcher.deps.ingress_hook_runner, "emit_message_received_hooks", hooks)
+    select = AsyncMock(return_value=ResponderSelection("general"))
+    monkeypatch.setattr("mindroom.router.relay.suggest_responder_for_message", select)
+    factory = _silent_schedule_event if silent else _scheduled_fire_event
+    event = factory(config, extra_content={})
+
+    async with _busy_schedule_conversation(steward, None) as first:
+        await steward.ingress.handle_text_event(room, event)
+        assert await first == "dispatched"
+        assert steward.policy.plan_turn_calls == 1
+        assert steward.runner.requests == []
+        hooks.assert_not_awaited()
+        if len(answerers) == 1:
+            select.assert_not_awaited()
+            assert not steward.gateway.routes
+            assert steward.ignored_dispatch_sources == [(event.event_id,)]
+        else:
+            select.assert_awaited_once()
+            [route] = steward.gateway.routes
+            assert route[content_keys.ROUTE_EVENT_TYPE]["event_ids"] == [event.event_id]
+            event = _route_as_delivered(config, route, steward="research")
+
+    responder = _build_harness(config, tmp_path / "responder")
+    responder.runtime.orchestrator.steward = "research"
+    async with _busy_schedule_conversation(responder, None) as first:
+        await responder.ingress.handle_text_event(room, event)
+        assert await first == "queued"
+        assert responder.runner.requests == []
+    [request] = responder.runner.requests
+    assert request.user_id == _SENDER
+    assert request.response_envelope.target.is_room_mode
 
 
 @pytest.mark.asyncio
