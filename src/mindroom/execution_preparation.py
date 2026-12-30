@@ -52,7 +52,7 @@ from mindroom.matrix_content_keys import (
 )
 from mindroom.media_inputs import MediaInputs
 from mindroom.memory.prompting import strip_user_turn_time_prefix
-from mindroom.prompt_message_tags import render_msg_tag
+from mindroom.prompt_rendering.message_tags import render_msg_tag
 from mindroom.reply_presentation import (
     PROGRESS_PLACEHOLDER,
     TEAM_PROGRESS_PLACEHOLDER,

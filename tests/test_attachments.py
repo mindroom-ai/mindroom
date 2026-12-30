@@ -48,7 +48,7 @@ from mindroom.llm.media import canonical_mime_type, is_text_mime_type
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest
 from mindroom.logging_config import bound_log_context
-from mindroom.prompt_message_tags import parse_msg_tags
+from mindroom.prompt_rendering.message_tags import parse_msg_tags
 from tests.providers.anthropic_family_support import claude_turn, route_provider, sse_reply
 from tests.providers.golden_support import Wire
 from tests.runtime_fixture_helpers import FakeMediaResponse, make_matrix_client_mock

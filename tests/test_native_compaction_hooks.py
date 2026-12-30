@@ -33,7 +33,7 @@ from mindroom.native_compaction import (
     native_checkpoint_state,
     native_replay,
 )
-from mindroom.prompt_message_tags import render_msg_tag
+from mindroom.prompt_rendering.message_tags import render_msg_tag
 from mindroom.run_metadata_keys import HOOK_SOURCE_RUN_METADATA_KEY, TURN_INTENT_RUN_METADATA_KEY
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.turn_origin import TurnIntent

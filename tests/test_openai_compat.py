@@ -107,7 +107,7 @@ from mindroom.llm.usage import Decoded, MessageMetrics, ProviderCall, RunMetrics
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.memory.functions import MemoryPromptParts
 from mindroom.plugin_api import RequestMessage
-from mindroom.prompt_message_tags import render_msg_tag
+from mindroom.prompt_rendering.message_tags import render_msg_tag
 from mindroom.response_turn import CompletedAttempt, detached_turn_context
 from mindroom.router.judgment import ResponderSelection
 from mindroom.teams import envelope as team_envelope

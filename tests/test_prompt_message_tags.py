@@ -1,6 +1,6 @@
 """Tests for model-facing Matrix ``<msg>`` tag rendering and reading them back."""
 
-from mindroom.prompt_message_tags import blank_msg_tags, parse_msg_tags, render_msg_tag
+from mindroom.prompt_rendering.message_tags import blank_msg_tags, parse_msg_tags, render_msg_tag
 
 
 def test_render_msg_tag_adds_display_name_next_to_canonical_matrix_id() -> None:

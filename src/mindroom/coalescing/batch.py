@@ -28,7 +28,7 @@ from mindroom.matrix.segmented_messages import SEGMENT_COUNT_KEY
 from mindroom.matrix_content_keys import DURABLE_DELIVERY_ID_KEY, ROUTE_DISPOSITION_KEY, ROUTE_REVISION_KEY
 from mindroom.mid_turn import MidTurnMode, coalesced_mid_turn_mode
 from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY, parse_thread_model_choice
-from mindroom.prompt_message_tags import render_msg_tag
+from mindroom.prompt_rendering.message_tags import render_msg_tag
 from mindroom.timestamp_formatting import normalize_timestamp_ms
 from mindroom.turn_record import SourceDisposition, SourceEventMetadata, TurnRecord
 from mindroom.turn_restrictions import TurnRestrictions

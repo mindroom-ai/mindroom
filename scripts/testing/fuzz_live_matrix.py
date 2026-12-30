@@ -55,7 +55,7 @@ from mindroom.event_journal.identity import agent_of_principal, journal_principa
 from mindroom.event_journal.schema import SQLITE_DIALECT, render
 from mindroom.matrix.visible_body import strip_matrix_rich_reply_fallback
 from mindroom.matrix_content_keys import STREAM_STATUS_KEY
-from mindroom.prompt_message_tags import parse_msg_tags
+from mindroom.prompt_rendering.message_tags import parse_msg_tags
 from mindroom.prompts import AGENT_IDENTITY_CONTEXT_TEMPLATE, CURRENT_MESSAGE_PROMPT_INTRO
 from mindroom.reply_presentation import _RESTART_INTERRUPTED_RESPONSE_NOTE, INTERRUPTED_RESPONSE_NOTE
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY

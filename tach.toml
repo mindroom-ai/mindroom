@@ -1198,7 +1198,7 @@ depends_on = [
     "mindroom.ai_policy",
     "mindroom.delegation.lifecycle",
     "mindroom.custom_tools.subagent_parent",
-    "mindroom.preload_cap",
+    "mindroom.prompt_rendering.preload",
     "mindroom.knowledge.search",
     "mindroom.agent_cli.cli_shell_window",
     "mindroom.delegation.personas",
@@ -1214,7 +1214,7 @@ depends_on = [
     "mindroom.egress_broker.env",
     "mindroom.entity_resolution",
     "mindroom.mcp.toolkit",
-    "mindroom.prompt_templates",
+    "mindroom.prompt_rendering.templates",
     "mindroom.runtime_resolution",
     "mindroom.approval.tool_approval",
     "mindroom.tool_jobs.execution",
@@ -1253,7 +1253,7 @@ depends_on = [
     "mindroom.error_handling",
     "mindroom.logging_config",
     "mindroom.shared_directories.paths",
-    "mindroom.system_prompt",
+    "mindroom.prompt_rendering.session_context",
     "mindroom.timing",
     "mindroom.workspaces",
     "mindroom.tool_system.context_scope",
@@ -5858,7 +5858,7 @@ depends_on = [
     "mindroom.llm",
     "mindroom.matrix.client_visible_messages",
     "mindroom.matrix.event_types",
-    "mindroom.prompt_message_tags",
+    "mindroom.prompt_rendering.message_tags",
     "mindroom.timestamp_formatting",
     "mindroom.tool_system.events",
     "mindroom.token_counting.requests",
@@ -6350,7 +6350,7 @@ depends_on = ["mindroom.run_metadata_keys", "mindroom.history.tool_pruning"]
 path = "mindroom.history.redacted_messages"
 depends_on = [
     "mindroom.history.interrupted_replay",
-    "mindroom.prompt_message_tags",
+    "mindroom.prompt_rendering.message_tags",
     "mindroom.session_storage.codec",
     "mindroom.session_storage.lanes",
     "mindroom.session_storage.summary_rows",
@@ -6364,7 +6364,7 @@ depends_on = [
     "mindroom.run_metadata_keys",
     "mindroom.history.storage",
     "mindroom.history.summary_message",
-    "mindroom.prompt_message_tags",
+    "mindroom.prompt_rendering.message_tags",
     "mindroom.tool_system.events",
     "mindroom.llm",
     "mindroom.redaction",
@@ -7375,7 +7375,7 @@ depends_on = [
     "mindroom.loop_hooks",
     "mindroom.metadata_merge",
     "mindroom.model_usage",
-    "mindroom.prompt_templates",
+    "mindroom.prompt_rendering.templates",
     "mindroom.providers.registry",
     "mindroom.response_turn",
     "mindroom.run_storage",
@@ -7399,7 +7399,7 @@ depends_on = [
     "mindroom.background_tasks",
     "mindroom.error_handling",
     "mindroom.logging_config",
-    "mindroom.system_prompt",
+    "mindroom.prompt_rendering.session_context",
     "mindroom.timing",
     "mindroom.history.tool_output_lookup",
     "mindroom.hooks.enrichment",
@@ -7572,7 +7572,7 @@ depends_on = [
     "mindroom.entity_resolution",
     "mindroom.git_urls",
     "mindroom.matrix_identifiers",
-    "mindroom.prompt_templates",
+    "mindroom.prompt_rendering.templates",
     "mindroom.prompts",
     "mindroom.room_settings",
     "mindroom.tool_system.worker_routing",
@@ -7699,7 +7699,7 @@ visibility = [
 ]
 
 [[modules]]
-path = "mindroom.prompt_message_tags"
+path = "mindroom.prompt_rendering.message_tags"
 depends_on = []
 visibility = [
     "mindroom.history.redacted_messages",
@@ -7845,7 +7845,7 @@ depends_on = [
     "mindroom.tool_system.runtime_context",
     "mindroom.ai_policy",
     "mindroom.background_tasks",
-    "mindroom.preload_cap",
+    "mindroom.prompt_rendering.preload",
     "mindroom.memory._backend",
     "mindroom.memory._policy",
     "mindroom.memory.contracts",
@@ -7853,7 +7853,7 @@ depends_on = [
     "mindroom.memory.file_backend",
     "mindroom.memory.prompting",
     "mindroom.memory.shared",
-    "mindroom.prompt_templates",
+    "mindroom.prompt_rendering.templates",
     "mindroom.logging_config",
     "mindroom.timing",
 ]
@@ -7977,7 +7977,7 @@ visibility = ["mindroom.memory._backend"]
 
 [[modules]]
 path = "mindroom.memory.prompting"
-depends_on = ["mindroom.prompt_templates", "mindroom.tool_system.events", "mindroom.redaction"]
+depends_on = ["mindroom.prompt_rendering.templates", "mindroom.tool_system.events", "mindroom.redaction"]
 visibility = [
     "mindroom.memory.auto_flush",
     "mindroom.memory.functions",
@@ -7990,7 +7990,7 @@ visibility = [
 ]
 
 [[modules]]
-path = "mindroom.preload_cap"
+path = "mindroom.prompt_rendering.preload"
 depends_on = []
 visibility = [
     "mindroom.agents",
@@ -7999,7 +7999,7 @@ visibility = [
 ]
 
 [[modules]]
-path = "mindroom.prompt_templates"
+path = "mindroom.prompt_rendering.templates"
 depends_on = ["mindroom.prompts"]
 visibility = [
     "mindroom.agents",
@@ -8007,7 +8007,7 @@ visibility = [
     "mindroom.memory.prompting",
     "mindroom.memory.functions",
     "mindroom.teams",
-    "mindroom.system_prompt",
+    "mindroom.prompt_rendering.session_context",
 ]
 
 [[modules]]
@@ -8016,7 +8016,7 @@ depends_on = []
 visibility = [
     "mindroom.config.main",
     "mindroom.history.summarizer",
-    "mindroom.prompt_templates",
+    "mindroom.prompt_rendering.templates",
 ]
 
 [[interfaces]]
@@ -12225,7 +12225,7 @@ depends_on = [
     "mindroom.matrix.event_info",
     "mindroom.mid_turn",
     "mindroom.model_selection",
-    "mindroom.prompt_message_tags",
+    "mindroom.prompt_rendering.message_tags",
     "mindroom.timestamp_formatting",
     "mindroom.turn_record",
     "mindroom.matrix.member_display_names",
@@ -15338,7 +15338,7 @@ depends_on = [
     "mindroom.history.summary_message",
     "mindroom.hooks.enrichment",
     "mindroom.llm",
-    "mindroom.prompt_message_tags",
+    "mindroom.prompt_rendering.message_tags",
     "mindroom.turn_origin",
     "mindroom.turn_restrictions",
 ]
@@ -18181,7 +18181,7 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.automations.prompt_curation"
 depends_on = [
-    "mindroom.preload_cap",
+    "mindroom.prompt_rendering.preload",
     "mindroom.automations.registry",
     "mindroom.automations.steps",
     "mindroom.config.automations",
@@ -18219,7 +18219,7 @@ depends_on = [
     "mindroom.ai",
     "mindroom.config.resolution",
     "mindroom.delegation.personas",
-    "mindroom.prompt_message_tags",
+    "mindroom.prompt_rendering.message_tags",
     "mindroom.providers.registry",
     "mindroom.response_turn",
     "mindroom.timestamp_formatting",
@@ -23176,8 +23176,8 @@ depends_on = [
 ]
 
 [[modules]]
-path = "mindroom.system_prompt"
-depends_on = ["mindroom.prompt_templates"]
+path = "mindroom.prompt_rendering.session_context"
+depends_on = ["mindroom.prompt_rendering.templates"]
 
 [[modules]]
 path = "mindroom.terminal.lines"

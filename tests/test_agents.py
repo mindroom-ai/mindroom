@@ -56,7 +56,7 @@ from mindroom.private_storage.private_instance_identity_store import (
     load_private_instance_identity,
     private_instances_for_agent,
 )
-from mindroom.prompt_templates import render_prompt_template
+from mindroom.prompt_rendering.templates import render_prompt_template
 from mindroom.prompts import (
     HIDDEN_TOOL_CALLS_PROMPT,
     OPENAI_COMPAT_HISTORY_GUIDANCE,

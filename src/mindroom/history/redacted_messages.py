@@ -12,7 +12,7 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 from mindroom.history.interrupted_replay import stored_turn_input
-from mindroom.prompt_message_tags import DELETED_MESSAGE_NOTE, blank_msg_tags, parse_msg_tags
+from mindroom.prompt_rendering.message_tags import DELETED_MESSAGE_NOTE, blank_msg_tags, parse_msg_tags
 from mindroom.session_storage.codec import source_event_ids
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.session_storage.summary_rows import redaction_candidates

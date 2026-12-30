@@ -27,7 +27,7 @@ from mindroom.hooks.decorators import hook
 from mindroom.hooks.types import EVENT_MESSAGE_RECEIVED
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.orchestration.config_warnings import warn_about_config_risks
-from mindroom.prompt_message_tags import render_msg_tag
+from mindroom.prompt_rendering.message_tags import render_msg_tag
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.scheduling import runtime as scheduling_runtime
 from mindroom.scheduling.slots import migrated_slot_id

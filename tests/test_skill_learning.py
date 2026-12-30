@@ -50,7 +50,7 @@ from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.matrix import client_delivery
 from mindroom.matrix.large_messages import calculate_event_size
 from mindroom.path_confinement import open_directory_within_root
-from mindroom.prompt_message_tags import render_msg_tag
+from mindroom.prompt_rendering.message_tags import render_msg_tag
 from mindroom.providers import registry as provider_registry
 from mindroom.providers.assistant_turn import _stamp_model
 from mindroom.providers.registry import build_model_provider

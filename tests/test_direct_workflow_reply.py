@@ -28,7 +28,7 @@ from mindroom.hooks.types import (
     TurnOutcome,
 )
 from mindroom.llm.runs import RunRecord, RunStatus
-from mindroom.prompt_message_tags import render_msg_tag
+from mindroom.prompt_rendering.message_tags import render_msg_tag
 from mindroom.reply_lifecycle import ReplyState, SpanKind
 from mindroom.run_metadata_keys import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
 from mindroom.script_runs.manager import ScriptRuntimeNotReadyError

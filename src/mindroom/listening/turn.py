@@ -20,7 +20,7 @@ from mindroom.ai import ai_response
 from mindroom.config.resolution import entity_timezone
 from mindroom.delegation.personas import persona_allows
 from mindroom.message_target import MessageTarget
-from mindroom.prompt_message_tags import render_msg_tag
+from mindroom.prompt_rendering.message_tags import render_msg_tag
 from mindroom.providers.registry import model_token_counter
 from mindroom.response_turn import ResponseTurnContext, TurnSinks
 from mindroom.timestamp_formatting import format_timestamp_ms

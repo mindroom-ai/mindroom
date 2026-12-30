@@ -38,7 +38,7 @@ from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunStatus, TeamRunRecord
 from mindroom.message_target import MessageTarget
 from mindroom.post_response_effects import apply_post_response_effects
-from mindroom.prompt_message_tags import render_msg_tag
+from mindroom.prompt_rendering.message_tags import render_msg_tag
 from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.response_sources import Owned
 from mindroom.response_turn import (

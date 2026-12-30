@@ -18,6 +18,7 @@ PACKAGES_BY_LAYER = {
         agent_activity attachments budgets callbacks config contacts credentials embeddings event_journal llm matrix
         mcp oauth previews private_storage providers session_storage shared_directories token_counting
         usage workspace_files
+        prompt_rendering
     """,
     "execution_runtime": """
         agent_cli agent_loop approval automations browser delegation egress egress_broker history hooks
@@ -60,14 +61,14 @@ model_selection_scope model_usage monty_runtime native_compaction nested_callabi
 owner_run_options path_confinement path_globs path_safety pending_event_worker personal_agents
 personal_room_lifecycle plugin_api plugin_context plugin_http plugin_lifecycle
 plugin_loop_hooks plugin_testing plugin_worker_relay plugin_worker_services post_response_effects postgres_utils
-pre_model_preparation preload_cap prompt_message_tags prompt_templates prompts public_fetch reaction_dispatch
+pre_model_preparation prompts public_fetch reaction_dispatch
 redaction reply_ai_run_progress reply_lifecycle reply_presentation reply_scope requester_identity
 responder_availability response_activity response_admission response_lifecycle response_payload_preparation
 response_runner response_shutdown_diagnostics response_sources response_turn room_agent_access room_settings
 room_steward run_metadata_keys run_storage run_telemetry runtime_env_policy runtime_protocols runtime_resolution
 runtime_shutdown runtime_state script_sdk secret_request_cards secret_requests server_fetch_httpx2 server_fetch_url
 session_ids sqlite_utils startup_errors startup_pinned_settings steward_duties stop
-storage_format streaming streaming_warmup system_prompt thread_auto_reopen thread_models thread_snooze thread_tags
+storage_format streaming streaming_warmup thread_auto_reopen thread_models thread_snooze thread_tags
 thread_utils thread_workflow timestamp_formatting timing tls_trust tool_approval_grants topic_generator
 trafilatura_call_limit turn_continuation turn_model turn_origin turn_plan turn_policy turn_record turn_rerun
 turn_restrictions turn_store user_stop_reconciliation user_turn_time vendor_telemetry

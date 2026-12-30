@@ -21,7 +21,7 @@ from mindroom.llm.messages import (
     wake_prompt_event,
 )
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
-from mindroom.prompt_message_tags import render_msg_tag
+from mindroom.prompt_rendering.message_tags import render_msg_tag
 from mindroom.redaction import redact_sensitive_text
 from mindroom.run_metadata_keys import MATRIX_EVENT_ID_METADATA_KEY, MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
 from mindroom.tool_system.events import ToolTraceEntry, format_tool_completed_event, format_tool_started_event

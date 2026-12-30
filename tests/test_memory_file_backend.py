@@ -48,7 +48,7 @@ from mindroom.memory.functions import search_agent_memories as public_search_age
 from mindroom.memory.functions import store_conversation_memory as public_store_conversation_memory
 from mindroom.memory.functions import update_agent_memory as public_update_agent_memory
 from mindroom.memory.shared import FILE_MEMORY_ENTRY_PATTERN, MemoryNotFoundError
-from mindroom.prompt_templates import render_prompt_template
+from mindroom.prompt_rendering.templates import render_prompt_template
 from mindroom.prompts import PROMPT_DEFAULTS
 from mindroom.timing import timing_scope
 from mindroom.token_counting.families import load_o200k

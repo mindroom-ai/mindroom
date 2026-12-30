@@ -20,7 +20,7 @@ from mindroom.history.summary_message import is_compaction_summary
 from mindroom.hooks.enrichment import strip_enrichment_blocks
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message, is_consumable_runtime_event, is_media_follow_up, is_queued_notice_message
-from mindroom.prompt_message_tags import parse_msg_tags
+from mindroom.prompt_rendering.message_tags import parse_msg_tags
 from mindroom.run_metadata_keys import HOOK_SOURCE_RUN_METADATA_KEY, TURN_INTENT_RUN_METADATA_KEY
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_restrictions import extract_derived_turn_restrictions
