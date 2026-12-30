@@ -248,10 +248,10 @@ async def test_running_child_can_switch_only_to_allowed_models(
     config.agents["worker"].tools = ["thread_model"]
     live = config
     ids = entity_ids(config, paths)
-    room = None
+    leader = ids["leader"].full_id
+    still_joined = (ids["worker"].full_id,) if caller_removed else ()
+    room = _matrix_room(identity.room_id, leader, user_ids=(leader, identity.requester_id, *still_joined))
     if worker_restricted:
-        leader = ids["leader"].full_id
-        room = _matrix_room(identity.room_id, leader, user_ids=(leader, identity.requester_id))
         for name in ("fast", "plain"):
             config.models[name].tags = ["local"]
     context = replace(
@@ -338,10 +338,11 @@ async def test_a_child_of_a_resumed_team_reply_continues_on_the_model_it_switche
     config, paths, identity = restricted_config, _runtime_paths(tmp_path), _identity()
     config.agents["leader"].allowed_subagent_models = ["fast", "plain"]
     config.agents["worker"].tools = ["thread_model"]
-    entity_ids(config, paths)
+    leader = entity_ids(config, paths)["leader"].full_id
     context = replace(
         _delegate_runtime_context(config, paths, execution_identity=identity),
         _resumed_team_reply=True,
+        room=_matrix_room(identity.room_id, leader, user_ids=(leader, identity.requester_id)),
     )
     switch = tool_call("thread_model", "switch", action="switch", model_name="fast", when="after-toolcall")
     providers = ScriptedAgents({"worker": ScriptedModel([calls(switch), answer("Switched")])})
