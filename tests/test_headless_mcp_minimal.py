@@ -21,7 +21,7 @@ import httpx
 import nio
 import pytest
 
-from mindroom import ai, logging_config
+from mindroom import ai
 from mindroom.agent_cli.session import (
     ScopedAgentCliEndpoint,
     TurnToolRegistry,
@@ -66,11 +66,6 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ModelRequest
     from mindroom.response_turn import ResponseTurnContext
     from mindroom.tool_system.tool_function import ToolFunction
-
-
-@pytest.fixture(autouse=True)
-def _restore_logging(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(logging_config, "_library_logging", False)
 
 
 def _config(*tools: str, model: str = "default", **agent: object) -> dict[str, Any]:

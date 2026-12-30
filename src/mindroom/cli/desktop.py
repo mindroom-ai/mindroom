@@ -701,6 +701,7 @@ async def _pair_desktop(
 ) -> str:
     from mindroom.desktop.pairing_client import send_desktop_pairing_claim  # noqa: PLC0415
     from mindroom.desktop.session import open_desktop_client  # noqa: PLC0415
+    from mindroom.logging_config import install_nio_log_filter  # noqa: PLC0415
     from mindroom.matrix.device_identity import PinnedMatrixDevice  # noqa: PLC0415
 
     controller = PinnedMatrixDevice(
@@ -708,6 +709,7 @@ async def _pair_desktop(
         device_id=controller_device_id,
         ed25519=controller_ed25519,
     )
+    install_nio_log_filter()
     owner = await open_desktop_client(session, runtime_paths=runtime_paths, http_headers=http_headers)
     try:
         return await send_desktop_pairing_claim(

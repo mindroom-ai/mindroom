@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hmac
-import logging
 import math
 import re
 import threading
@@ -14,6 +13,7 @@ from typing import TYPE_CHECKING, Literal, cast
 
 from mindroom.config.worker_backend import WorkerBackendError, WorkerBackendKind
 from mindroom.credentials.manager import get_runtime_credentials_manager, sync_shared_credentials_to_worker
+from mindroom.logging_config import get_logger
 from mindroom.path_confinement import open_directory_within_root
 from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
 from mindroom.tool_system.worker_routing import (
@@ -124,7 +124,7 @@ _RESTART_RUNTIME_HINT = (
 
 _SCRATCH_KEY_PATTERN = re.compile(r"v1:scratch:user_agent:[0-9a-f]{64}:(?:named|subagent)=[0-9a-f]{32}:scratch")
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def _reported_setup(health: httpx.Response) -> object:

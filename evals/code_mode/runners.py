@@ -558,7 +558,6 @@ async def _mindroom_turn(spec: RunSpec, state_file: Path, result: RunResult) -> 
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
     from mindroom.config.runtime import validate_config_with_runtime
     from mindroom.entity_resolution import persist_offline_entity_accounts
-    from mindroom.logging_config import use_library_logging
     from mindroom.mcp.manager import MCPServerManager
     from mindroom.mcp.toolkit import mcp_server_manager_scope
     from mindroom.message_target import MessageTarget
@@ -568,7 +567,6 @@ async def _mindroom_turn(spec: RunSpec, state_file: Path, result: RunResult) -> 
     from mindroom.tool_system.plugins import config_plugins
     from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 
-    use_library_logging()
     cli = spec.arm in CLI_ARMS
     paths, cli_log = _mindroom_paths(state_file.parent, cli=cli)
     minimal = spec.arm == "mindroom_minimal"

@@ -3346,6 +3346,7 @@ async def test_direct_capture_requires_both_preflights_without_requesting_permis
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("library_logging")
 @pytest.mark.parametrize(
     ("failure", "code"),
     [

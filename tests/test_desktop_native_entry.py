@@ -1,7 +1,8 @@
-"""TLS trust configuration for the packaged desktop helper."""
+"""Startup behavior of the packaged desktop helper."""
 
 from __future__ import annotations
 
+import logging
 import os
 import sys
 from typing import TYPE_CHECKING
@@ -9,10 +10,12 @@ from typing import TYPE_CHECKING
 import certifi
 import pytest
 
+from mindroom.constants import resolve_runtime_paths
 from mindroom.desktop import native_entry, native_host
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from typing import BinaryIO
 
 
 @pytest.mark.parametrize("frozen", [False, True])
@@ -46,3 +49,29 @@ def test_entry_configures_bundled_trust_only_for_frozen_default(
         "SSL_CERT_FILE": expected_file,
         "SSL_CERT_DIR": "custom-trust" if override == "SSL_CERT_DIR" else None,
     }
+
+
+@pytest.mark.asyncio
+async def test_native_stdio_scrubs_nio_logs_before_serving(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Matrix diagnostics are scrubbed on stderr before the helper can start syncing."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path)
+    nio_logger = logging.getLogger("nio.crypto.log")
+    monkeypatch.setattr(nio_logger, "handlers", [logging.StreamHandler(sys.stderr)])
+
+    async def serve(_host: native_host._NativeDesktopHost, *, input_stream: BinaryIO, output_stream: BinaryIO) -> None:
+        assert input_stream is sys.stdin.buffer
+        nio_logger.error("Error validating decrypted Olm event: %s", "synthetic canary")
+        output_stream.write(b'{"type":"status"}\n')
+
+    monkeypatch.setattr(native_host, "_serve_native_stream", serve)
+    with monkeypatch.context() as streams:
+        streams.setattr(sys, "stdout", sys.stdout)
+        await native_host.run_native_stdio(paths, helper_version="test")
+
+    captured = capsys.readouterr()
+    assert captured.out == '{"type":"status"}\n'
+    assert captured.err == "Invalid decrypted Olm payload\n"

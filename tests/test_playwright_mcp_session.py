@@ -258,6 +258,7 @@ async def test_cancellation_during_close_propagates_after_cleanup_and_settlement
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["cancel", "timeout"])
+@pytest.mark.usefixtures("library_logging")
 async def test_cleanup_failure_cannot_strand_queued_calls_or_replace_abandonment(
     transport: list[str],
     caplog: pytest.LogCaptureFixture,
@@ -305,9 +306,9 @@ async def test_cleanup_failure_cannot_strand_queued_calls_or_replace_abandonment
         assert transport.count("cleanup") == 1
         errors = [record for record in caplog.records if record.name == "mindroom.browser.playwright_mcp_session"]
         assert len(errors) == 1
-        assert errors[0].getMessage() == "Playwright MCP cancelled-call cleanup failed for stuck"
-        assert errors[0].exc_info is not None
-        assert errors[0].exc_info[1] is cleanup_error
+        assert "Playwright MCP cancelled-call cleanup failed for stuck" in errors[0].getMessage()
+        assert f"PermissionError: {cleanup_error}" in errors[0].getMessage()
+        assert errors[0].exc_info is None
     finally:
         with contextlib.suppress(PermissionError):
             await actor.close()

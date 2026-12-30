@@ -2165,6 +2165,7 @@ async def test_startup_converts_docker_worker_disk_records_without_a_daemon(tmp_
 
 
 @pytest.mark.parametrize("invalid", ["workers-link", "control-link", "control-file"])
+@pytest.mark.usefixtures("library_logging")
 async def test_startup_warns_once_for_unsafe_docker_worker_directories(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
@@ -2191,7 +2192,7 @@ async def test_startup_warns_once_for_unsafe_docker_worker_directories(
     warnings = [record for record in caplog.records if record.name.endswith(".legacy_docker_worker_metadata")]
     [warning] = warnings
     assert warning.levelname == "WARNING"
-    assert warning.getMessage().startswith("Skipping legacy Docker worker metadata:")
+    assert "Skipping legacy Docker worker metadata:" in warning.getMessage()
     assert not list(outside.iterdir())
 
 

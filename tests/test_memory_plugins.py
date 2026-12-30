@@ -10,7 +10,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 from typer.testing import CliRunner
 
-from mindroom import logging_config
 from mindroom.agents import ensure_default_agent_workspaces
 from mindroom.automations.registry import AutomationDefinition
 from mindroom.automations.runner import _Chain, _check
@@ -132,9 +131,8 @@ def test_memory_factory_failure_skips_whole_plugin(tmp_path: Path, source: str) 
 
 
 @pytest.mark.asyncio
-async def test_headless_reports_broken_memory_provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_headless_reports_broken_memory_provider(tmp_path: Path) -> None:
     """A successful manifest check does not hide an actual load failure from the caller."""
-    monkeypatch.setattr(logging_config, "_library_logging", False)
     root = write_memory_plugin(tmp_path / "notes", "")
     data = {**_config(memory_backend="plugin:notes"), "plugins": [str(root)]}
     with pytest.raises(HeadlessConfigError, match=r"agents.coder.memory_backend.*plugin:notes"):

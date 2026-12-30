@@ -1045,6 +1045,7 @@ async def test_startup_ignores_noise_in_state_scanners(tmp_path: Path, layout: s
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("library_logging")
 async def test_startup_does_not_read_worker_metadata_inside_os_noise(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,

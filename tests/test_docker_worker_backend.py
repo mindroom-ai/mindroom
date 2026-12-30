@@ -3885,6 +3885,7 @@ async def test_startup_adopts_docker_records_but_not_local_worker_records(tmp_pa
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("library_logging")
 async def test_startup_skips_corrupt_docker_records_and_adopts_healthy_peers(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,

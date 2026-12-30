@@ -20,7 +20,6 @@ from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.constants import resolve_runtime_paths
 from mindroom.headless_runtime.workflow import workflow_problems
 from mindroom.hooks.decorators import get_hook_metadata
-from mindroom.logging_config import use_library_logging
 from mindroom.matrix.state import has_real_matrix_accounts
 from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV
 from mindroom.tool_system.agent_tools import resolve_agent_tools
@@ -375,8 +374,6 @@ def validated_config(
     """
     if minimal and workflow:
         raise HeadlessConfigError(["workflow=True cannot be combined with minimal=True; select minimal on agent nodes"])
-    # The calling program owns the process's output, so MindRoom logs through its logging setup instead of stdout.
-    use_library_logging()
     storage_path = Path(storage).expanduser()
     storage = storage_path if storage_path.is_symlink() and not storage_path.exists() else storage_path.resolve()
     config_dir = None if config_dir is None else Path(config_dir).expanduser().resolve()

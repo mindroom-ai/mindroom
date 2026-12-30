@@ -21,7 +21,7 @@ import nio
 import pytest
 import pytest_asyncio
 
-from mindroom import headless, logging_config
+from mindroom import headless
 from mindroom.agent_loop.spec import RunContext
 from mindroom.budgets.run_budget import (
     current_run_cost_budget,
@@ -160,7 +160,6 @@ def _unread_reviewer_mail(storage: Path, result: WorkflowRun) -> list[str]:
 @pytest.fixture(autouse=True)
 def _roomless(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(nio.AsyncClient, "__init__", _forbidden)
-    monkeypatch.setattr(logging_config, "_library_logging", False)
     monkeypatch.setenv("MINDROOM_SANDBOX_EXECUTION_MODE", "local")
 
 

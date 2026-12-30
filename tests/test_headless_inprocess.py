@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom import logging_config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.headless import HeadlessConfigError, run_turn, run_workflow, validate_config
 from mindroom.hooks.decorators import hook
@@ -38,11 +37,6 @@ if TYPE_CHECKING:
         ToolResultTransformContext,
     )
     from mindroom.llm.provider import ModelRequest, StreamEvent
-
-
-@pytest.fixture(autouse=True)
-def _restore_logging(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(logging_config, "_library_logging", False)
 
 
 def test_configured_hook_snapshots_are_interned_only_while_live(tmp_path: Path) -> None:

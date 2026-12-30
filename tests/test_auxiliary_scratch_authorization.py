@@ -428,7 +428,7 @@ async def test_standard_reply_runs_named_worker_through_cli(
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("agent_cli_api", "enforce_turn_authorization")
+@pytest.mark.usefixtures("agent_cli_api", "enforce_turn_authorization", "library_logging")
 @pytest.mark.parametrize("mode", ["standard", "plain-cli", "export-cli"])
 @pytest.mark.parametrize("author_becomes_bot", [False, True])
 async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # noqa: PLR0915 - native and CLI share the same paused/rebuilt fleet assertions

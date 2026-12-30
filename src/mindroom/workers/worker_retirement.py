@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import errno
 import json
-import logging
 import os
 import shutil
 import stat
@@ -31,8 +30,6 @@ _DIRECTORY_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _IDENTITY_FILE_OPEN_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 _MAX_IDENTITY_METADATA_BYTES = 4 * 1024 * 1024
 _RETIREMENT_MARKER_SUFFIX = ".retiring"
-
-logger = logging.getLogger(__name__)
 
 
 def _validate_segment(segment: str) -> None:
@@ -239,8 +236,11 @@ class _BoundWorkerStateRoot:
             except OSError as exc:
                 if exc.errno not in (errno.ENOSPC, errno.EDQUOT):
                     raise
+                # Keep the descriptor-bound filesystem helpers independent of the logging stack on import.
+                from mindroom.logging_config import get_logger  # noqa: PLC0415
+
                 # Removing the cache frees space; only recovery from an interruption needs the marker.
-                logger.warning("worker_retirement_marker_allocation_failed", extra={"errno": exc.errno})
+                get_logger(__name__).warning("worker_retirement_marker_allocation_failed", errno=exc.errno)
         self.remove()
         if self.workers_fd is not None:
             with suppress(FileNotFoundError):

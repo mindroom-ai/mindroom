@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import json
-import logging
 import os
 import stat
 from typing import TYPE_CHECKING
 
 from mindroom.durable_write import write_json_file_durable
+from mindroom.logging_config import get_logger
 from mindroom.path_confinement import OS_NOISE_ENTRY_NAMES
 from mindroom.tool_system.worker_routing import worker_dir_name
 from mindroom.workers.worker_retirement import open_worker_state_root, read_worker_identity_record
@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
 __all__ = ["discard_retired_control_record_keys", "migrate_legacy_docker_worker_records"]
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 _RECORD_PATH = ("metadata", "worker.json")
 

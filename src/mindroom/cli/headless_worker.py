@@ -29,7 +29,6 @@ from mindroom.cli.headless_runs import (
 )
 from mindroom.cli.headless_turn import Request, execute_turn
 from mindroom.file_locks import try_exclusive_file_lock
-from mindroom.logging_config import use_library_logging
 
 if TYPE_CHECKING:
     from typing import TextIO
@@ -186,7 +185,6 @@ def _main() -> int:
         request_path.unlink()
         launch = Launch(**read_json(args.directory / "session.json"))
         run = read_json(args.directory / "run.json")
-        use_library_logging()
         logging.basicConfig(level=request.log_level)
 
         def emit(record: Run) -> None:

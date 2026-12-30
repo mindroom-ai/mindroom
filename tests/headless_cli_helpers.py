@@ -10,7 +10,6 @@ import pytest
 import yaml
 from typer.testing import CliRunner
 
-from mindroom import logging_config
 from mindroom.cli.main import app
 from tests.budget_helpers import priced_model
 
@@ -47,13 +46,12 @@ class Cli:
 
 
 @pytest.fixture(name="cli")
-def cli_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Cli:
+def cli_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, library_logging: None) -> Cli:  # noqa: ARG001
     """No discovery from the developer's cwd, home or runtime storage."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("MINDROOM_CONFIG_PATH", raising=False)
     monkeypatch.delenv("MINDROOM_HEADLESS_STORAGE_PATH", raising=False)
-    monkeypatch.setattr(logging_config, "_library_logging", False)
     return Cli(tmp_path)
 
 

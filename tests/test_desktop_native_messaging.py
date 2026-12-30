@@ -913,6 +913,7 @@ async def test_cold_native_stdio_inspection_does_not_refresh_extension(
         ("1.3.0", "copy-failure", False),
     ],
 )
+@pytest.mark.usefixtures("library_logging")
 async def test_browser_session_start_autosyncs_only_outdated_installed_extension(
     tmp_path: Path,
     short_sock_dir: Path,

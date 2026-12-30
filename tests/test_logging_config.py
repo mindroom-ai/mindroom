@@ -32,10 +32,10 @@ from mindroom import logging_config
 from mindroom.constants import RuntimePaths
 from mindroom.logging_config import (
     bound_log_context,
-    configure_default_logging,
     current_log_file,
     get_logger,
     setup_logging,
+    setup_stdout_logging,
     setup_subprocess_logging,
     subprocess_logging_env,
 )
@@ -44,7 +44,7 @@ from mindroom.redaction import REDACTED
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Iterator
     from pathlib import Path
     from typing import TextIO
 
@@ -580,8 +580,8 @@ def test_setup_logging_json_mode_renders_exception_field_for_exc_info_tuple(
 
 @pytest.mark.parametrize(
     ("renderer", "is_terminal"),
-    [("json", False), ("text", False), ("text", True), ("default", False)],
-    ids=["json", "text", "colored", "default"],
+    [("json", False), ("text", False), ("text", True), ("stdout", False)],
+    ids=["json", "text", "colored", "stdout"],
 )
 def test_logged_tracebacks_omit_frame_locals(
     tmp_path: Path,
@@ -594,8 +594,8 @@ def test_logged_tracebacks_omit_frame_locals(
     monkeypatch.setenv("MINDROOM_LOG_FORMAT", renderer)
     monkeypatch.delenv("NO_COLOR", raising=False)
     monkeypatch.setattr(sys.stderr, "isatty", lambda: is_terminal)
-    if renderer == "default":
-        configure_default_logging()
+    if renderer == "stdout":
+        setup_stdout_logging()
     else:
         setup_logging(level="INFO", runtime_paths=_runtime_paths(tmp_path))
     capsys.readouterr()
@@ -606,7 +606,7 @@ def test_logged_tracebacks_omit_frame_locals(
         get_logger("tests.logging").exception("test_exception")
 
     captured = capsys.readouterr()
-    output = captured.out if renderer == "default" else captured.err
+    output = captured.out if renderer == "stdout" else captured.err
 
     assert "_raise_with_credential_in_frame" in output
     assert "git failed with GIT_CONFIG_VALUE_0 configured" in output
@@ -623,7 +623,7 @@ def test_logs_an_exceptions_traceback_once_through_stdlib_loggers(
     wrapper_class: type[structlog.BoundLoggerBase],
 ) -> None:
     """A program that hands MindRoom's records to stdlib loggers gets each traceback once."""
-    configure_default_logging()
+    setup_stdout_logging()
     logging.getLogger().addHandler(logging.StreamHandler(sys.stderr))
     structlog.configure(wrapper_class=wrapper_class, logger_factory=structlog.stdlib.LoggerFactory())
 
@@ -639,49 +639,101 @@ def test_logs_an_exceptions_traceback_once_through_stdlib_loggers(
     assert "api-secret" not in output
 
 
-@pytest.mark.parametrize(
-    "structlog_setup",
-    [
-        pytest.param(structlog.reset_defaults, id="structlog-defaults"),
-        pytest.param(lambda: structlog.configure(wrapper_class=structlog.stdlib.BoundLogger), id="stdlib-wrapper"),
-        pytest.param(lambda: structlog.configure(wrapper_class=structlog.BoundLogger), id="generic-wrapper"),
-        pytest.param(
-            lambda: structlog.configure(
-                wrapper_class=structlog.stdlib.BoundLogger,
-                logger_factory=lambda *args: logging.LoggerAdapter(logging.getLogger(*args)),
-            ),
-            id="logger-adapter",
-        ),
-        pytest.param(
-            lambda: structlog.configure(
-                processors=[structlog.processors.dict_tracebacks, structlog.processors.JSONRenderer()],
-            ),
-            id="own-processors",
-        ),
-    ],
-)
-def test_library_logging_keeps_mindroom_records_redacted_whatever_structlog_does(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    structlog_setup: Callable[[], None],
-) -> None:
-    """A program's structlog setup neither undoes the redaction of MindRoom's records nor adds a raw traceback."""
-    monkeypatch.setattr(logging_config, "_library_logging", False)
-    logging_config.use_library_logging()
-    structlog_setup()
-    logging.getLogger().addHandler(logging.StreamHandler(sys.stderr))
+_IMPORTING_PROGRAM = """
+import asyncio
+import logging
+import sys
 
-    try:
-        _raise_with_credential_in_frame(_FRAME_LOCAL_CREDENTIAL)
-    except ValueError:
-        get_logger("tests.library").exception("test_exception", api_key="api-secret")
+import structlog
 
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert captured.err.count("Traceback (most recent call last):") == 1
-    assert "git failed with GIT_CONFIG_VALUE_0 configured" in captured.err
-    assert _FRAME_LOCAL_CREDENTIAL not in captured.err
-    assert "api-secret" not in captured.err
+
+def configure_host():
+    structlog.configure(
+        processors=[structlog.processors.dict_tracebacks, structlog.processors.JSONRenderer()],
+        wrapper_class=structlog.stdlib.BoundLogger,
+        logger_factory=lambda name: logging.LoggerAdapter(logging.getLogger(name)),
+        cache_logger_on_first_use=True,
+    )
+
+
+class HostHandler(logging.StreamHandler):
+    def emit(self, record):
+        if record.name.startswith("mindroom."):
+            assert not record.exc_info
+        super().emit(record)
+
+
+root = logging.getLogger()
+handler = HostHandler()
+handler.setFormatter(logging.Formatter("%(name)s %(levelname)s %(message)s"))
+root.addHandler(handler)
+root.setLevel(logging.ERROR)
+logging.getLogger("mindroom").setLevel(logging.WARNING)
+watched = [logging.getLogger(name) for name in ("uvicorn.access", "uvicorn.error", "nio.crypto.log")]
+filters = [logger.filters[:] for logger in watched]
+if sys.argv[1] == "before":
+    configure_host()
+
+configured = structlog.is_configured()
+config = structlog.get_config()
+from mindroom.logging_config import get_logger
+from mindroom.shell.background_scope import ShellBackgroundScope
+
+logger = get_logger("mindroom.example")
+assert structlog.is_configured() == configured
+assert structlog.get_config() == config
+assert root.handlers == [handler] and root.level == logging.ERROR
+assert [logger.filters for logger in watched] == filters
+
+if sys.argv[1] == "after":
+    configure_host()
+if structlog.is_configured():
+    structlog.get_logger("host").error("host event", source="host processor")
+logging.getLogger("host").error("host stdlib event")
+
+
+def fail():
+    private_local = "local-" + "canary"
+    raise ValueError("api_key=" + "synthetic-" + "canary")
+
+
+try:
+    fail()
+except ValueError:
+    logger.exception("library %s", "failure", api_key="structured-canary")
+logger.warning("library %s", "warning")
+logger.info("filtered library info")
+scope = ShellBackgroundScope()
+scope.track_remote_start("synthetic", fail)
+asyncio.run(scope.close())
+"""
+
+
+@pytest.mark.parametrize("host_setup", ["none", "before", "after"])
+def test_imported_library_uses_its_own_processors_without_changing_the_hosts(host_setup: str) -> None:
+    """Before a headless call, only MindRoom logs are processed by MindRoom and the host controls their output."""
+    completed = subprocess.run(
+        [sys.executable, "-c", _IMPORTING_PROGRAM, host_setup],
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=60,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout == ""
+    assert "host ERROR host stdlib event" in completed.stderr
+    if host_setup != "none":
+        assert 'host ERROR {"source": "host processor", "event": "host event"}' in completed.stderr
+    assert "mindroom.example WARNING" in completed.stderr
+    assert "library warning" in completed.stderr
+    assert "library failure" in completed.stderr
+    assert "filtered library info" not in completed.stderr
+    assert "Remote shell background scope cleanup failed" in completed.stderr
+    assert completed.stderr.count("Traceback (most recent call last):") == 2
+    assert completed.stderr.count(f"ValueError: api_key={REDACTED}") == 2
+    for canary in ("local-canary", "synthetic-canary", "structured-canary"):
+        assert canary not in completed.stderr
 
 
 @pytest.mark.parametrize(
@@ -691,15 +743,13 @@ def test_library_logging_keeps_mindroom_records_redacted_whatever_structlog_does
         (logging.WARNING, ["mindroom_warning"]),
     ],
 )
+@pytest.mark.usefixtures("library_logging")
 def test_library_logging_follows_the_programs_logging_level(
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     level: int,
     expected: list[str],
 ) -> None:
     """MindRoom's records, `%`-style arguments filled in, reach the program's own handlers at its root level."""
-    monkeypatch.setattr(logging_config, "_library_logging", False)
-    logging_config.use_library_logging()
     logging.getLogger().addHandler(logging.StreamHandler(sys.stderr))
     logging.getLogger().setLevel(level)
 
@@ -720,10 +770,9 @@ def test_a_logger_survives_pickling_and_copying() -> None:
         clone.info("copied")
 
 
-def test_library_logging_renders_no_record_below_the_level(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.usefixtures("library_logging")
+def test_library_logging_renders_no_record_below_the_level() -> None:
     """A debug record that nothing shows, such as one holding a full prompt, is never rendered or redacted."""
-    monkeypatch.setattr(logging_config, "_library_logging", False)
-    logging_config.use_library_logging()
     rendered: list[str] = []
 
     class _Prompt:
@@ -773,8 +822,8 @@ def test_subprocess_logging_matches_parent_format_and_level(
 import logging
 from mindroom.logging_config import get_logger, setup_subprocess_logging
 
-setup_subprocess_logging()
 logger = get_logger("tests.child")
+setup_subprocess_logging()
 logger.debug("child_debug")
 logger.info("child_info")
 logger.warning("child_warning")
@@ -1239,9 +1288,27 @@ def test_log_file_writer_survives_a_failed_reopen(
     assert events == ["Logging initialized", "logged_after_failed_reopen"]
 
 
+def test_nio_olm_validation_logs_hold_only_generic_failure(tmp_path: Path) -> None:
+    """Runtime logging keeps nio's payload fragments out of its diagnostics."""
+    setup_logging(runtime_paths=_runtime_paths(tmp_path))
+    logger = logging.getLogger("nio.crypto.log")
+    record = logger.makeRecord(
+        logger.name,
+        logging.ERROR,
+        __file__,
+        0,
+        "Error validating decrypted Olm event: %s",
+        ("synthetic canary",),
+        None,
+    )
+    assert logger.filter(record)
+    assert record.getMessage() == "Invalid decrypted Olm payload"
+
+
 @pytest.mark.parametrize("rendered", [False, True], ids=["uvicorn-args", "rendered-message"])
-def test_access_logs_scrub_only_the_report_view_link(*, rendered: bool) -> None:
+def test_access_logs_scrub_only_the_report_view_link(tmp_path: Path, *, rendered: bool) -> None:
     """Access logs retain the slug, asset, and status but not the signed segment or query."""
+    setup_logging(runtime_paths=_runtime_paths(tmp_path))
     segment = "~1700000000." + "a" * 64
     report = "/mount/reports/public/pub_" + "b" * 32
     line = '%s - "%s %s HTTP/%s" %d'

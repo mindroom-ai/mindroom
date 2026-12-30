@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from pydantic import ValidationError
 
-from mindroom import logging_config
 from mindroom.config.main import ConfigRuntimeValidationError
 from mindroom.config.personal_agents import personal_agent_roster_path
 from mindroom.config.runtime import validate_config_with_runtime
@@ -50,11 +49,6 @@ _COORDINATOR = {"display_name": "Coordinator", "delegate_to": ["mind_alice"]}
 
 def _egress(*agents: str) -> dict[str, Any]:
     return {"services": {"svc": {"preset": "openai", "agents": list(agents)}}}
-
-
-@pytest.fixture(autouse=True)
-def _restore_library_logging(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(logging_config, "_library_logging", False)
 
 
 @pytest.mark.parametrize("mode", ["absent", "empty", "production"])

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import functools
 import json
-import logging
 import math
 import threading
 import time
@@ -23,6 +22,7 @@ from mindroom.config.worker_backend import (
     worker_backend_kind,
 )
 from mindroom.config.worker_projection import worker_config_data
+from mindroom.logging_config import get_logger
 from mindroom.tool_system.placement import sandbox_proxy_config
 from mindroom.workers.backend import begin_worker_backend_shutdown
 from mindroom.workers.backends.docker import configure_docker_worker_backend
@@ -59,7 +59,7 @@ __all__ = [
 
 _PRIMARY_WORKER_MANAGER_LOCK = threading.Lock()
 _PRIMARY_WORKER_MANAGER_CONDITION = threading.Condition(_PRIMARY_WORKER_MANAGER_LOCK)
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 _DEFAULT_PRIMARY_WORKER_SHUTDOWN_TIMEOUT_SECONDS = 5.0
 _WORKER_CLEANUP_INTERVAL_ENV = "MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS"
 _IDLE_WORKER_CLEANUP_LOCK = threading.Lock()

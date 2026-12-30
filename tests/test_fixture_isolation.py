@@ -51,7 +51,7 @@ def test_named_logger_state_does_not_leak(
     pytestconfig: pytest.Config,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Restore named logging state without removing import-time filters or handlers."""
+    """Restore named logging state and runtime filters without removing unrelated filters or handlers."""
     _assert_probe_passes(
         tmp_path,
         pytestconfig,
@@ -63,9 +63,20 @@ def test_named_logger_state_does_not_leak(
             httpx_logger.setLevel(logging.INFO)
             logging.disable(logging.DEBUG)
             handler = logging.NullHandler()
+            persistent_filter = logging.Filter()
+            runtime_loggers = [
+                logging.getLogger(name) for name in ("uvicorn.access", "uvicorn.error", "nio.crypto.log")
+            ]
+            runtime_filters = [logger.filters[:] for logger in runtime_loggers]
 
             def test_mutate_logging():
-                from mindroom import logging_config  # Registers the uvicorn.access filter once.
+                from mindroom.logging_config import setup_stdout_logging
+
+                setup_stdout_logging()
+                assert all(
+                    logger.filters != previous
+                    for logger, previous in zip(runtime_loggers, runtime_filters, strict=True)
+                )
 
                 httpx_logger.setLevel(logging.WARNING)
                 httpx_logger.propagate = False
@@ -78,8 +89,9 @@ def test_named_logger_state_does_not_leak(
                 new_logger.disabled = True
                 new_logger.propagate = False
                 new_logger.addHandler(handler)
+                new_logger.addFilter(persistent_filter)
 
-            def test_logging_restored(caplog):
+            def test_logging_restored():
                 assert (httpx_logger.level, httpx_logger.disabled, httpx_logger.propagate) == (logging.INFO, False, True)
                 assert logging.root.manager.disable == logging.DEBUG
                 assert httpx_logger.isEnabledFor(logging.INFO)
@@ -87,10 +99,8 @@ def test_named_logger_state_does_not_leak(
                 new_logger = logging.getLogger("mindroom.test_new_logger")
                 assert (new_logger.level, new_logger.disabled, new_logger.propagate) == (logging.NOTSET, False, True)
                 assert handler in new_logger.handlers
-
-                with caplog.at_level(logging.INFO):
-                    logging.getLogger("uvicorn.access").info('client - "GET /health?probe=1 HTTP/1.1" 200')
-                assert 'client - "GET /health HTTP/1.1" 200' in caplog.messages
+                assert persistent_filter in new_logger.filters
+                assert [logger.filters for logger in runtime_loggers] == runtime_filters
             """,
     )
 

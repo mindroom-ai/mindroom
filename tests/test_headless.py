@@ -22,7 +22,7 @@ import pytest
 import structlog
 from httpx2 import _utils as model_proxy
 
-from mindroom import headless, logging_config
+from mindroom import headless
 from mindroom.budgets.run_budget import current_run_cost_budget, current_wall_time_budget
 from mindroom.constants import resolve_runtime_paths
 from mindroom.headless import (
@@ -122,12 +122,6 @@ def _processes_running(marker: str) -> list[int]:
         if marker in command:
             pids.append(int(proc.name))
     return pids
-
-
-@pytest.fixture(autouse=True)
-def _structlog_logging_after_the_test(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A headless call switches the process to library logging; later tests on this worker log through structlog."""
-    monkeypatch.setattr(logging_config, "_library_logging", False)
 
 
 @pytest.fixture
@@ -692,6 +686,7 @@ def test_a_library_program_gets_warnings_on_stderr_and_nothing_on_stdout(tmp_pat
     assert "Prompt sent" not in completed.stderr
 
 
+@pytest.mark.usefixtures("library_logging")
 def test_the_programs_own_structlog_loggers_keep_its_setup_after_a_headless_call(tmp_path: Path) -> None:
     """MindRoom leaves structlog configured as the program set it, so the program's own loggers render through it."""
     with structlog.testing.capture_logs() as program_records:
@@ -1688,6 +1683,7 @@ async def test_send_fraction_applies_under_the_session_cap(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("library_logging")
 async def test_unpriced_model_warns_and_reports_unknown_spend(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
