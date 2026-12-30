@@ -300,6 +300,14 @@ class VideoBudget:
     result_bytes: int = 0
     overflowed: bool = False
 
+    def merged(self, other: VideoBudget) -> VideoBudget:
+        """Keep the high-water marks from two cumulative snapshots of the same reply."""
+        return VideoBudget(
+            calls=max(self.calls, other.calls),
+            result_bytes=max(self.result_bytes, other.result_bytes),
+            overflowed=self.overflowed or other.overflowed,
+        )
+
 
 @dataclass(kw_only=True)
 class _RunRecordCommon:

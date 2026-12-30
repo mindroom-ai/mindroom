@@ -50,6 +50,7 @@ from mindroom.llm.runs import (
     PROVIDER_CALLS_INCOMPLETE,
     RunRecord,
     RunStatus,
+    VideoBudget,
     decode_provider_calls,
     provider_calls_from_dicts,
 )
@@ -1491,9 +1492,28 @@ async def test_a_fresh_attempt_after_an_approved_run_sends_its_resume_s_system_e
     """The attempt a model switch starts after the approved run holds the resume's system enrichment in its prompt."""
     paths, config = _usage_config(tmp_path)
     identity = _identity("enrich-session")
-    model = _CheckedModel([_add("approved", 10, 1), _continue_call("continue"), answer("Done.")])
+
+    async def spend_video() -> None:
+        budget = model.requests[-1].video_budget
+        assert budget is not None
+        budget.calls, budget.result_bytes = 8, 27
+
+    async def check_video() -> None:
+        saved = storage.get_run(paused.run_id)
+        assert saved is not None
+        assert saved.video_budget == VideoBudget(calls=8, result_bytes=27)
+
+    model = _CheckedModel(
+        [
+            _add("approved", 10, 1),
+            [Await(spend_video), TurnCompleted(message=Message(role="assistant"), stop_reason="output_limit")],
+            [Await(check_video), *_continue_call("continue")],
+            answer("Done."),
+        ],
+    )
     install_model_providers(monkeypatch, {"default": model})
     paused = await _paused_turn(config, paths, identity, "Add them.", show_tool_calls=False)
+    storage = create_session_storage("general", config, paths, execution_identity=identity)
     instruction = EnrichmentItem(key="plugin", text="Answer in one sentence.")
 
     result = await _approve_add(tmp_path, config, paths, identity, paused, "approved", (instruction,))

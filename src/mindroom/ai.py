@@ -1419,7 +1419,7 @@ async def _prepare_paused_agent_run(
         replay_plan=history.replay_plan,
         history_settings=build.history_settings,
     )
-    template = with_native_history(build.request_template, native)
+    template = with_native_history(replace(build.request_template, video_budget=run.video_budget), native)
     if build.spec.model.capabilities.system_updates:
         template = replace(
             template,

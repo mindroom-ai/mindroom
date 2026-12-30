@@ -46,6 +46,7 @@ from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, CallKey, approval_arguments_digest
 from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT, GOAL_INSTRUCTIONS
 from mindroom.history.conversation_text import is_draft_run
+from mindroom.history.run_checkpoint import link_response_event, recover_interrupted_turn
 from mindroom.history.storage import read_fold_basis, update_pruned_tool_outputs
 from mindroom.history.summary_message import compaction_summary_message, is_scope_summary, summary_follows
 from mindroom.history.turn_recorder import TurnRecorder
@@ -82,7 +83,7 @@ from mindroom.response_turn import (
     ResponsePausedForApproval,
     apply_exact_approval_decisions,
 )
-from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY, MATRIX_SOURCE_EVENT_IDS_METADATA_KEY
 from mindroom.run_storage import RunStorage
 from mindroom.run_telemetry import TurnTelemetry
 from mindroom.session_storage.agent_storage import create_agent_state_storage, create_session_storage
@@ -1722,6 +1723,12 @@ async def test_cli_recovery_rechecks_saved_videos_and_keeps_the_checkpoint_budge
         video_budget=budget,
     )
     assert persisted.video_budget == budget
+    source = "$video-reply-source"
+    assert store.patch_run_metadata(
+        session.session_id,
+        persisted.run_id,
+        {MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [source]},
+    )
     arguments = {"action": "get", "attachment_id": local.id, "view": True}
     requirement = RunRequirement(
         ToolExecution(tool_call_id="hidden", tool_name="attachment", tool_args=arguments, requires_confirmation=True),
@@ -1764,6 +1771,16 @@ async def test_cli_recovery_rechecks_saved_videos_and_keeps_the_checkpoint_budge
     def respond(request: httpx.Request) -> httpx.Response:
         sent.append(body := json.loads(request.content))
         index = len(sent)
+        if index == 1:
+            # The approved Bash has been replaced, but its reporting attempt has no checkpoint yet.
+            recovered = recover_interrupted_turn(
+                store,
+                session.session_id,
+                HistoryScope("agent", "helper"),
+                {source},
+                natively=True,
+            )
+            assert recovered.video_budget == budget
         if index in {1, 4}:
             output = [video_metadata_call(offered_video_ids(body)[-1], f"vmc_{index}", f"call_meta_{index}")]
         elif index == 2:
@@ -1805,6 +1822,9 @@ async def test_cli_recovery_rechecks_saved_videos_and_keeps_the_checkpoint_budge
     completed = store.list_runs(runtime.session_id)[-1]
     expected = replace(budget, overflowed=True) if budget_limit == "calls" else replace(budget, calls=2)
     assert completed.video_budget == expected
+    link_response_event(store, session.session_id, completed.run_id, "$response")
+    scope = HistoryScope("agent", "helper")
+    assert recover_interrupted_turn(store, session.session_id, scope, {source}, natively=True).video_budget is None
 
     with tool_runtime_context(runtime):
         result = await ai.ai_response(

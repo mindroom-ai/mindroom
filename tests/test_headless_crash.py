@@ -16,6 +16,7 @@ from pydantic import BaseModel
 from mindroom.headless import HeadlessSession, run_agent, run_turn
 from mindroom.llm.errors import ProviderError, ProviderUnavailable
 from mindroom.llm.provider import ModelIdentity
+from mindroom.llm.runs import VideoBudget
 from mindroom.tool_system.authoring import Toolkit, tool
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.support.crash_process import await_barrier, finish_script, hold_for_kill, launch_script, stop_at_barrier
@@ -217,6 +218,17 @@ async def _child(root: Path, mode: str, stage: str) -> None:
     _AppendTool.root = root
     _AppendTool.hold_second = starting and mode == "during"
     model = ScriptedModel(_script(mode, restarting=not starting), identity=_IDENTITY)
+
+    async def video_spend() -> None:
+        budget = model.requests[0].video_budget
+        assert budget is not None
+        if starting:
+            budget.calls, budget.result_bytes, budget.overflowed = 8, 27, True
+        else:
+            assert budget == VideoBudget(calls=8, result_bytes=27, overflowed=True)
+
+    if mode == "between":
+        model.turns[0] = [Await(video_spend), *model.turns[0]]
     with pytest.MonkeyPatch.context() as patch:
         install_model_providers(patch, {"default": model})
         try:

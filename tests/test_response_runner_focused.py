@@ -106,7 +106,7 @@ from mindroom.llm.media import Image, Video
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, TextDelta
-from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, TeamRunRecord, ToolExecution
+from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, TeamRunRecord, ToolExecution, VideoBudget
 from mindroom.logging_config import get_logger
 from mindroom.matrix import typing as typing_module
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
@@ -1862,6 +1862,7 @@ async def test_a_regeneration_a_restart_cut_short_continues_from_its_recovered_r
         agent_id=scope.scope_id,
         messages=[Message(role="user", content="hello"), Message(role="assistant", tool_calls=[call])],
         metadata=build_matrix_run_metadata("$source", []),
+        video_budget=VideoBudget(calls=8, result_bytes=27, overflowed=True),
     )
     await save_run_checkpoint(storage, new_scope_session(session_id="session-1", scope=scope), checkpoint)
     handle = SimpleNamespace(
@@ -1889,6 +1890,7 @@ async def test_a_regeneration_a_restart_cut_short_continues_from_its_recovered_r
     assert stored is not None
     assert stored.status is (RunStatus.completed if recovers else RunStatus.cancelled)
     assert (regenerated.matrix_run_metadata or {}).get(CONTINUED_RUNS_METADATA_KEY) == (["run-1"] if recovers else None)
+    assert regenerated.recovered_video_budget == (checkpoint.video_budget if recovers else None)
 
 
 @pytest.mark.asyncio

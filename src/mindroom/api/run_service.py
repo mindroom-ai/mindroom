@@ -60,6 +60,7 @@ if TYPE_CHECKING:
     from mindroom.delegation.cost import SubagentCost
     from mindroom.event_journal.api_runs import ApiRun, ApiRunStore, ApprovalAnswer, EndState
     from mindroom.event_journal.approval_calls import DecisionStatus
+    from mindroom.llm.runs import VideoBudget
     from mindroom.tool_system.runtime_context import DetachedRequesterContext
 
 __all__ = ["LiveRun", "RunService"]
@@ -211,6 +212,7 @@ class _Resumed(NamedTuple):
     unknown: bool = False
     model_calls: int = 0
     paused: RunRecord | None = None
+    video_budget: VideoBudget | None = None
 
 
 def _ending(result: TurnResult, attempt: _Resumed) -> _Ending:
@@ -420,6 +422,7 @@ class RunService:
                     turn,
                     matrix_run_metadata=paused.metadata if paused else attempt.metadata,
                     recovered_model_calls=attempt.model_calls,
+                    recovered_video_budget=attempt.video_budget,
                     show_tool_calls=False,
                     run_id=paused.run_id if paused else None,
                     supports_native_tool_approval=authority is not None,
@@ -493,8 +496,17 @@ class RunService:
                 return _Ending("completed", cost=recovered.cost, budget_cost=recovered.model_cost or 0.0)
         if row.idle_restarts > 5:
             return _Ending("failed", error="Stopped after 5 restarts in which no call finished", cost=recovered.cost)
+        checkpoint = recovered.run.attempt
         if paused:
-            return _Resumed(prompt, metadata, recovered.cost, recovered.unknown, paused=paused)
+            return _Resumed(
+                prompt,
+                metadata,
+                recovered.cost,
+                recovered.unknown,
+                checkpoint.model_calls,
+                paused,
+                checkpoint.video_budget,
+            )
         identity = api_execution_identity(row.agent, row.requester_id, row.session_id, self.paths)
         prompt, carry = await detached_run.continuation(
             recovered.run,
@@ -505,4 +517,11 @@ class RunService:
             self.paths,
         )
         metadata.update(carry)
-        return _Resumed(prompt, metadata, recovered.cost, recovered.unknown, recovered.run.attempt.model_calls)
+        return _Resumed(
+            prompt,
+            metadata,
+            recovered.cost,
+            recovered.unknown,
+            checkpoint.model_calls,
+            video_budget=checkpoint.video_budget,
+        )

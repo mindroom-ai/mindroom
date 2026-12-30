@@ -285,6 +285,11 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
         or await wake_was_folded(store, session.session_id, owner_scope(session), continuation.source_event_ids)
     )
     turn = turn_with_stored_prompt(turn, turn_input, folded=wake_folded)
+    count = continuation.continuation_count
+    decision = continuation_decision_from_tools(controls, continuation_count=count)
+    # A config reload that refused a call of the command, here or before the restart, ends the reply.
+    stopped = reload_stop_text(controls)
+    ending = stopped or (persisted.metadata or {}).get(CONFIG_RELOAD_CALL) or decision.limit_message
     snapshot = build_interrupted_replay_snapshot(
         user_message=turn.prompt,
         user_message_is_structured=turn.current_prompt_is_structured,
@@ -293,6 +298,8 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
         interrupted_tools=interrupted_trace,
         run_metadata=owner_run_metadata(persisted.metadata, turn.owner_run),
         response_event_id=continuation.response_event_id,
+        # The reporting attempt still owes the same reply. Its terminal save will link this predecessor.
+        link_response=ending is not None,
         # The paused run's metadata marks the thread messages its turn read seen, so the replay run keeps its input.
         turn_input=turn_input,
         prompt_folded=wake_folded,
@@ -309,12 +316,6 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
             state=state,
         ),
     )
-    count = continuation.continuation_count
-    decision = continuation_decision_from_tools(controls, continuation_count=count)
-    # A config reload that refused a call of the command, in this recovery or before the restart as the saved run
-    # records, ends the turn, as it ends a live minimal turn.
-    stopped = reload_stop_text(controls)
-    ending = stopped or (persisted.metadata or {}).get(CONFIG_RELOAD_CALL) or decision.limit_message
     if ending is not None:
         presentation.append_text(ending)
         return CompletedApprovalRun(
@@ -329,7 +330,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
     return ApprovalTurn(
         ctx=replace(
             turn,
-            matrix_run_metadata=deepcopy(persisted.metadata),
+            matrix_run_metadata=snapshot.run_metadata,
             active_model_name=active_model_name if switch is None else switch.model_name,
             runtime_context_messages=(
                 *turn.runtime_context_messages,

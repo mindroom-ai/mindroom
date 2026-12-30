@@ -354,6 +354,7 @@ class ResponseTurnContext:
     requester_id: str | None
     matrix_run_metadata: dict[str, Any] | None
     recovered_model_calls: int = 0
+    recovered_video_budget: VideoBudget | None = None
     # The current message's author when it is not the requester: an entity's reply written for that human.
     current_sender_id: str | None = None
     # Interactive selections reply to the question but consume history through the selecting source.
@@ -1368,6 +1369,9 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
         prior_usage = merge_usage(prior_usage, carry_usage(predecessor))
         prior_calls = carry_provider_calls(predecessor)
     retained = resume.paused.record if resume.paused is not None else predecessor
+    video_budget = ctx.recovered_video_budget
+    if retained is not None:
+        video_budget = retained.video_budget if video_budget is None else video_budget.merged(retained.video_budget)
     if sinks.model_call_budget is not None:
         sinks.model_call_budget.started = max(
             sinks.model_call_budget.started,
@@ -1379,7 +1383,7 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
         prior_usage=prior_usage,
         prior_provider_calls=prior_calls,
         model_call_budget=sinks.model_call_budget,
-        video_budget=retained.video_budget if retained is not None else None,
+        video_budget=video_budget,
         turn_input=TurnInput(prompt_runtime_event=wake_prompt_event(ctx.prompt_meta)),
         paused=resume.paused,
     )

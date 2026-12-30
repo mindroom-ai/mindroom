@@ -1380,6 +1380,7 @@ class ResponseRunner:
             requester_id=requester_id,
             matrix_run_metadata=_turn_run_metadata(request),
             recovered_model_calls=request.recovered_model_calls,
+            recovered_video_budget=request.recovered_video_budget,
             owner_run=request.owner_run,
             current_sender_id=request.response_envelope.origin.speaker_id,
             history_boundary_event_id=request.history_boundary_event_id,
@@ -1624,6 +1625,7 @@ class ResponseRunner:
                     request,
                     matrix_run_metadata={**(request.matrix_run_metadata or {}), **carried},
                     recovered_model_calls=turn.model_calls,
+                    recovered_video_budget=turn.video_budget,
                 )
         return self._with_recorded_interrupted_attempt(request, handle, recorded)
 

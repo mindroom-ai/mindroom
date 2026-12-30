@@ -388,7 +388,7 @@ def _loop_hooks(  # noqa: C901 - composes independent optional hooks
             child_limits=_child_meter_limits,
         ),
     )
-    checkpoint = checkpoint_hooks(turn.storage, on_saved=acknowledge_saved_run) if turn.checkpoints else None
+    checkpoint = checkpoint_hooks(turn.storage, on_saved=acknowledge_saved_run, video_only=not turn.checkpoints)
     if checkpoint is not None:
         before_request.append(checkpoint.before_request)
     storage = turn.storage
@@ -470,8 +470,10 @@ def _loop_hooks(  # noqa: C901 - composes independent optional hooks
         retry_empty_output=retry_empty_output,
         rewrite_tool_calls=resolve_call_tool_calls if deferred_tools.portable else None,
         plan_tool_batch=_tool_batch_planner(turn, scope.scope_id, tool_hook_registry, agent_name=hook_agent_name),
-        before_dispatch=checkpoint.before_dispatch if checkpoint is not None else None,
-        after_partial_dispatch=checkpoint.after_partial_dispatch if checkpoint is not None else None,
+        before_dispatch=checkpoint.before_dispatch if turn.checkpoints and checkpoint is not None else None,
+        after_partial_dispatch=checkpoint.after_partial_dispatch
+        if turn.checkpoints and checkpoint is not None
+        else None,
         tool_middleware=tool_middleware,
         after_tool_batch=(
             *((ai_runtime.queued_notice_after_tool_batch(notice_text, steering=steering),) if queued_notices else ()),
