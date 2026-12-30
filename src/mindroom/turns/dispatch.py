@@ -44,6 +44,7 @@ from mindroom.logging_config import bound_log_context
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.media import is_matrix_media_msgtype
 from mindroom.matrix.member_display_names import room_member_display_names
+from mindroom.matrix.room_membership import ensure_room_membership_synced
 from mindroom.matrix.thread_diagnostics import (
     THREAD_HISTORY_ROOM_RECOVERY_TRUNCATED_DIAGNOSTIC,
     is_thread_history_degraded,
@@ -260,7 +261,7 @@ def _split_opening_prompt_summary_inputs(
     return (prompt, all_prompt_event_ids) if prompt.strip() else None
 
 
-def _apply_root_thread_model(
+async def _apply_root_thread_model(
     deps: TurnDispatchDeps,
     turn: PreparedTurn,
     thread_id: str | None,
@@ -269,6 +270,15 @@ def _apply_root_thread_model(
     """Seed the opening pick before inheriting any remaining fork models."""
     choice = turn.thread_model_choice
     if choice is None:
+        return
+    requester_id = turn.facts.run_requester_id
+    dispatch_client = deps.runtime.client
+    if dispatch_client is None or not await ensure_room_membership_synced(
+        dispatch_client,
+        turn.room,
+        sender_id=requester_id,
+    ):
+        deps.logger.info("Ignoring root thread model choice", thread_id=thread_id, reason="membership_unavailable")
         return
     config, paths = deps.runtime.config, deps.runtime_paths
     entity = entity_identity_registry(config, paths).current_entity_name_for_user_id(choice.runtime_user_id)
@@ -285,7 +295,6 @@ def _apply_root_thread_model(
     if reason is not None or thread_id is None or thread_id not in turn.handled_turn.source_event_ids:
         deps.logger.info("Ignoring root thread model choice", thread_id=thread_id, reason=reason or "not_opening_turn")
         return
-    requester_id = turn.facts.run_requester_id
     membership_index = deps.runtime.agent_reply_memberships
     names = tuple(
         name for name, _ in joined_model_picker_entities(turn.room, requester_id, config, paths, membership_index)
@@ -1401,7 +1410,7 @@ class TurnDispatcher:
             path=context_path,
         )
         try:
-            _apply_root_thread_model(self.deps, turn, target.resolved_thread_id, context.thread_history)
+            await _apply_root_thread_model(self.deps, turn, target.resolved_thread_id, context.thread_history)
         except OSError:
             self.deps.logger.warning("Opening model storage failed", thread_id=target.resolved_thread_id, exc_info=True)
         _inherit_fork_thread_models(self.deps, turn, target.resolved_thread_id, context.thread_history)

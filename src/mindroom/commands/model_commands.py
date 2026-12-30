@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from mindroom.ai_policy import selectable_models
 from mindroom.authorization import addressable_responder_names
 from mindroom.config.models import split_model_reference, unsupported_level_message
+from mindroom.matrix.room_membership import room_membership_is_complete
 from mindroom.model_selection import ModelSelectionRequest, model_selection_result, parse_model_selection
 from mindroom.model_selection_scope import (
     ModelPickerScope,
@@ -277,6 +278,8 @@ def handle_model_command(
         for name, _ in joined_model_picker_entities(room, requester_user_id, config, runtime_paths, membership_index)
     )
     if not named_model and (not requested or requested.lower() in _LIST_ARGUMENTS):
+        if not room_membership_is_complete(room):
+            return "❌ Room membership is unavailable for model selection.", None
         return _show_thread_model(config, runtime_paths, thread_id, entity_names), None
     if thread_id is None:
         return _THREAD_REQUIRED_MESSAGE, None

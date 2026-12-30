@@ -5748,6 +5748,7 @@ depends_on = [
     "mindroom.config.models",
     "mindroom.custom_tools.tool_payloads",
     "mindroom.delegation.lifecycle",
+    "mindroom.matrix.room_membership",
     "mindroom.thread_models",
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.tool_function",
@@ -10514,6 +10515,7 @@ path = "mindroom.commands.model_commands"
 depends_on = [
     "mindroom.ai_policy",
     "mindroom.config.models",
+    "mindroom.matrix.room_membership",
     "mindroom.model_selection_scope",
     "mindroom.model_selection",
     "mindroom.thread_models",
@@ -12493,6 +12495,7 @@ depends_on = [
     "mindroom.reply_turn.request",
     "mindroom.matrix.media",
     "mindroom.matrix.member_display_names",
+    "mindroom.matrix.room_membership",
     "mindroom.matrix.thread_diagnostics",
     "mindroom.matrix.thread_forks",
     "mindroom.attachments.storage",

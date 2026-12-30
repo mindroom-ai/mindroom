@@ -27,6 +27,7 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.custom_tools.sleep import SleepTools
 from mindroom.delegation.cost import receive_subagent_cost
+from mindroom.entity_resolution import entity_identity_registry
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
 from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT, GOAL_INSTRUCTIONS
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
@@ -92,6 +93,7 @@ from tests.approval_continuation_helpers import (
     carries_approval_receipt,
     request_call_ids,
 )
+from tests.bot_helpers import _matrix_room
 from tests.delegation_helpers import turn_tool_context
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
@@ -693,7 +695,14 @@ async def test_approved_run_continues_after_a_same_turn_continuation(  # noqa: C
         active_model_name="default",
     )
     assert context is not None
-    tool_context = replace(context, config=config, config_provider=None, runtime_paths=paths)
+    account = entity_identity_registry(config, paths).current_id("general").full_id
+    tool_context = replace(
+        context,
+        config=config,
+        config_provider=None,
+        runtime_paths=paths,
+        room=_matrix_room(identity.room_id, account, user_ids=(account, identity.requester_id)),
+    )
     run_ids: list[str] = []
 
     def stream_noting_attempts(

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 
@@ -12,6 +11,7 @@ from mindroom.budgets.monitor import budget_model
 from mindroom.config.models import split_model_reference, unsupported_level_message
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
 from mindroom.delegation.lifecycle import running_child_run
+from mindroom.matrix.room_membership import ensure_room_membership_synced
 from mindroom.model_selection_scope import joined_model_picker_entities, model_selection_targets
 from mindroom.thread_models import (
     THREAD_MODEL_STORAGE_ERROR,
@@ -25,6 +25,8 @@ from mindroom.tools.native_helpers import validate_action_params
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    import nio
 
     from mindroom.config.main import Config
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
@@ -72,22 +74,19 @@ class ThreadModelTools(Toolkit):
             return cls._payload("error", message="Thread model switching requires an active thread context.")
         return context, context.resolved_thread_id
 
+    @classmethod
+    async def _selection_room(cls, context: ToolRuntimeContext, action: _Action) -> nio.MatrixRoom | str:
+        room = context.room or context.client.rooms.get(context.room_id)
+        if room is None or not await ensure_room_membership_synced(
+            context.client,
+            room,
+            sender_id=context.requester_id,
+        ):
+            return cls._payload("error", action=action, message="Room membership is unavailable for model selection.")
+        return room
+
     @staticmethod
-    def _selection_entities(context: ToolRuntimeContext, config: Config) -> tuple[str, ...]:
-        room = context.room
-        if room is None and isinstance(context.client.rooms, Mapping):
-            room = context.client.rooms.get(context.room_id)
-        membership = context.require_agent_reply_memberships()
-        if room is None:
-            # A detached turn may have responder grants but no Matrix roster.
-            names = addressable_responder_names(
-                context.requester_id,
-                context.room_id,
-                config,
-                context.runtime_paths,
-                membership,
-            )
-            return tuple(name for name in names if name in config.agents or name in config.teams)
+    def _selection_entities(context: ToolRuntimeContext, room: nio.MatrixRoom, config: Config) -> tuple[str, ...]:
         return tuple(
             name
             for name, _ in joined_model_picker_entities(
@@ -95,7 +94,7 @@ class ThreadModelTools(Toolkit):
                 context.requester_id,
                 config,
                 context.runtime_paths,
-                membership,
+                context.require_agent_reply_memberships(),
             )
         )
 
@@ -173,8 +172,10 @@ class ThreadModelTools(Toolkit):
     async def _list_models(self) -> str:
         if isinstance(context := tool_context_or_error(self._payload, "Thread model"), str):
             return context
+        if isinstance(room := await self._selection_room(context, "list"), str):
+            return room
         config = context.current_config
-        entities = self._selection_entities(context, config)
+        entities = self._selection_entities(context, room, config)
         allowed = self._available_models(context, config, entities, self._child_allowed_models(context))
         return self._payload(
             "ok",
@@ -196,8 +197,10 @@ class ThreadModelTools(Toolkit):
         if isinstance(resolved, str):
             return resolved
         context, thread_id = resolved
+        if isinstance(room := await self._selection_room(context, "get"), str):
+            return room
         config = context.current_config
-        entities = self._selection_entities(context, config)
+        entities = self._selection_entities(context, room, config)
         override = resolve_thread_model_override(context.runtime_paths, thread_id, config=config)
         allowed = self._available_models(context, config, entities, self._child_allowed_models(context))
         stale = {name: model for name, model in override.stale.items() if name in entities}
@@ -227,13 +230,15 @@ class ThreadModelTools(Toolkit):
         if isinstance(resolved, str):
             return resolved
         context, thread_id = resolved
+        if isinstance(room := await self._selection_room(context, "switch"), str):
+            return room
         child_run = running_child_run()
         fixed_model = when == "after-toolcall" and context._resumed_team_reply and child_run is None
         if fixed_model:
             when = "next-turn"
         immediate = when == "after-toolcall"
         current = context.current_config
-        entities = self._selection_entities(context, current)
+        entities = self._selection_entities(context, room, current)
         if not entities:
             return self._payload("error", action="switch", message="This thread is unavailable for model selection.")
         child = self._child_allowed_models(context, immediate=immediate)

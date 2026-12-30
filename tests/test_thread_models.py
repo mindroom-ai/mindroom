@@ -7,7 +7,7 @@ import os
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from unittest.mock import AsyncMock, MagicMock
 
 import nio
@@ -77,7 +77,7 @@ from tests.support.turn_inputs import drain_coalescing
 from tests.support.turn_mocks import install_model_providers, make_visible_message
 from tests.test_hook_sender import _agent_bot, _dispatch_context
 from tests.test_model_selection_commands import OTHER, resolved_thread_models, restricted_config
-from tests.test_model_selection_scope import ROOM, USER
+from tests.test_model_selection_scope import ROOM, USER, joined_response
 from tests.threading_helpers import seed_hydrated_conversation
 from tests.turn_dispatch_helpers import dispatch_test_turn, make_test_turn
 
@@ -437,6 +437,7 @@ async def _dispatch_fork_turn(
     *,
     pick: str | None = None,
     source_room_id: str | None = None,
+    refresh_membership: bool | None = None,
 ) -> PreparedDispatch | None:
     """Prepare one turn of the fork ``_FORK_ID`` of ``THREAD_ID`` whose sources are ``source_event_ids``."""
     room = _matrix_room(ROOM_ID, bot.matrix_id.full_id, user_ids=(bot.matrix_id.full_id, "@user:localhost"))
@@ -449,7 +450,12 @@ async def _dispatch_fork_turn(
         },
     )
     if pick is not None:
-        _join_model_test_bot(bot, room)
+        client = _join_model_test_bot(bot, room)
+        if refresh_membership is not None:
+            if refresh_membership:
+                client.joined_members.return_value = joined_response(*room.users)
+            else:
+                client.joined_members.side_effect = TimeoutError
         event.source["content"][THREAD_MODEL_CONTENT_KEY] = {
             "version": 1,
             "runtime_user_id": bot.matrix_id.full_id,
@@ -464,7 +470,13 @@ async def _dispatch_fork_turn(
         content={"body": "carry on", FORK_CONTENT_KEY: fork_ref},
     )
     context = replace(_dispatch_context(bot), is_thread=True, thread_id=_FORK_ID, thread_history=[fork_root])
-    bot._conversation_resolver.extract_dispatch_context = AsyncMock(return_value=context)
+
+    async def hydrate(*_args: object, **_kwargs: object) -> object:
+        if refresh_membership is not None:
+            room.members_synced = False  # Membership can be invalidated after ingress.
+        return context
+
+    bot._conversation_resolver.extract_dispatch_context = AsyncMock(side_effect=hydrate)
     turn = make_test_turn(
         room,
         event,
@@ -525,19 +537,23 @@ async def test_a_forks_first_turn_inherits_the_parent_thread_model_before_dispat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("pick", [None, "default"])
+@pytest.mark.parametrize(
+    ("pick", "refresh_membership"),
+    [(None, None), ("default", None), ("default", True), ("default", False)],
+)
 @pytest.mark.usefixtures("enforce_turn_authorization")
 async def test_fork_model_is_ready_before_a_hook_suppresses_the_opener(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     pick: str | None,
+    refresh_membership: bool | None,
 ) -> None:
     """A hook can suppress the reply without making parent inheritance beat an opening pick."""
     bot = _fork_bot(tmp_path)
     bot.config.agents["code"].access = ResponderAccessConfig(users=["@user:localhost"])
     paths = runtime_paths_for(bot.config)
     set_thread_model_override(paths, thread_id=THREAD_ID, model_name="large", entity_names=("code",), config=bot.config)
-    expected = pick or "large"
+    expected = (pick or "large") if refresh_membership is not False else "large"
 
     async def suppress(**_kwargs: object) -> bool:
         assert resolve_thread_model_override(paths, _FORK_ID, config=bot.config).active["code"] == expected
@@ -545,7 +561,12 @@ async def test_fork_model_is_ready_before_a_hook_suppresses_the_opener(
 
     hooks = AsyncMock(side_effect=suppress)
     monkeypatch.setattr(bot._turn_dispatcher.deps.ingress_hook_runner, "emit_message_received_hooks", hooks)
-    assert await _dispatch_fork_turn(bot, pick=pick) is None
+    assert await _dispatch_fork_turn(bot, pick=pick, refresh_membership=refresh_membership) is None
+    if pick is not None:
+        if refresh_membership is None:
+            bot.client.joined_members.assert_not_awaited()
+        else:
+            bot.client.joined_members.assert_awaited_once_with(ROOM_ID)
     hooks.assert_awaited_once()
     hooks.side_effect = None
     hooks.return_value = False
@@ -1314,6 +1335,22 @@ def test_model_command_show(tmp_path: Path) -> None:
     )
     assert "- `large` (openai large-model) for `test_agent`" in response
 
+    room = _model_test_room(config, "@user:localhost")
+    room.members_synced = False
+    response, _ = handle_model_command(
+        "list",
+        config=config,
+        runtime_paths=runtime_paths,
+        membership_index=isolated_membership_index(),
+        room=room,
+        thread_id=THREAD_ID,
+        requester_user_id="@user:localhost",
+        client=_ROUTER_CLIENT,
+        command_event_id="$command",
+    )
+    assert "membership is unavailable" in response
+    assert "No thread model override" not in response
+
 
 @pytest.mark.parametrize("write_args", ["reset", "default"])
 def test_model_command_ignores_overrides_of_removed_entities(tmp_path: Path, write_args: str) -> None:
@@ -1636,8 +1673,12 @@ async def test_thread_model_tool_switch_get_and_reset(tmp_path: Path) -> None:
         get_payload = json.loads(await tool.thread_model("get"))
         assert context.room is not None
         context.room.members_synced = False
-        assert json.loads(await tool.thread_model("list"))["models"] == []
-        assert json.loads(await tool.thread_model("get"))["available_models"] == []
+        context.client.joined_members.side_effect = TimeoutError
+        for action, choices in (("list", "models"), ("get", "available_models")):
+            payload = json.loads(await tool.thread_model(action))
+            assert payload["status"] == "error"
+            assert "membership is unavailable" in payload["message"]
+            assert choices not in payload
         assert json.loads(await tool.thread_model("switch", "default"))["status"] == "error"
         assert _stored_model(context.runtime_paths, THREAD_ID) == "large"
         reset_payload = json.loads(await tool.thread_model("reset"))
@@ -1649,6 +1690,55 @@ async def test_thread_model_tool_switch_get_and_reset(tmp_path: Path) -> None:
     assert reset_payload["status"] == "ok"
     assert reset_payload["cleared"] is True
     assert _stored_model(context.runtime_paths, THREAD_ID) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["list", "get", "switch"])
+async def test_thread_model_tool_refreshes_a_cold_roster_before_reading_config(
+    tmp_path: Path,
+    action: Literal["list", "get", "switch"],
+) -> None:
+    """An approval or job continuation may start with an empty roster and reload during the lookup."""
+    context = _make_tool_context(tmp_path)
+    client = make_matrix_client_mock(user_id="@mindroom_test_agent:localhost")
+    room = nio.MatrixRoom(ROOM_ID, client.user_id)
+    client.rooms[ROOM_ID] = room
+    current = context.config
+
+    async def joined(_room_id: str) -> nio.JoinedMembersResponse:
+        nonlocal current
+        current = current.model_copy(deep=True)
+        current.models["fresh"] = current.models.pop("large")
+        return joined_response(client.user_id, context.requester_id)
+
+    client.joined_members.side_effect = joined
+    context = replace(context, client=client, room=None, config_provider=lambda: current)
+    with tool_runtime_context(context):
+        payload = json.loads(await ThreadModelTools().thread_model(action, "fresh" if action == "switch" else None))
+
+    assert payload["status"] == "ok"
+    if action == "list":
+        assert [model["name"] for model in payload["models"]] == ["default", "fresh"]
+    elif action == "get":
+        assert payload["available_models"] == ["default", "fresh"]
+    else:
+        assert _stored_model(context.runtime_paths, THREAD_ID) == "fresh"
+    client.joined_members.assert_awaited_once_with(ROOM_ID)
+
+
+@pytest.mark.asyncio
+async def test_thread_model_tool_cannot_switch_when_room_is_missing(tmp_path: Path) -> None:
+    """Requester grants alone do not stand in for a Matrix roster."""
+    context = _make_tool_context(tmp_path)
+    client = make_matrix_client_mock(user_id="@mindroom_test_agent:localhost")
+    client.rooms = {}
+    with tool_runtime_context(replace(context, client=client, room=None, membership_turn_id="$source")):
+        payload = json.loads(await ThreadModelTools().thread_model("switch", "large"))
+
+    assert payload["status"] == "error"
+    assert "membership is unavailable" in payload["message"]
+    assert _stored_model(context.runtime_paths, THREAD_ID) is None
+    client.joined_members.assert_not_awaited()
 
 
 @pytest.mark.asyncio

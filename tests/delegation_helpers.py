@@ -33,6 +33,7 @@ from mindroom.delegation.cost import (
 )
 from mindroom.delegation.execution import delegation_call_job
 from mindroom.delegation.state import DelegationExecutor
+from mindroom.entity_resolution import entity_identity_registry
 from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
 from mindroom.history.session_context import create_scope_session_storage
 from mindroom.history.storage import new_scope_session
@@ -62,6 +63,7 @@ from mindroom.tool_system.tool_function import ToolOutcome
 from tests.ai_user_id_helpers import team_orchestrator
 from tests.approval_continuation_helpers import approval_continuation, decided_calls
 from tests.authorization_helpers import make_test_tool_runtime_context
+from tests.bot_helpers import _matrix_room
 from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
 from tests.scripted_agent_helpers import registered_toolkit
 from tests.support.session_continuation import SessionContinuation
@@ -161,9 +163,12 @@ def _delegate_runtime_context(
     resolved_thread_id = execution_identity.resolved_thread_id if execution_identity is not None else None
     session_id = execution_identity.session_id if execution_identity is not None else room_id
     requester_id = execution_identity.requester_id if execution_identity is not None else "@alice:example.org"
+    recipient = agent_name if execution_identity is None else execution_identity.recipient
+    registry = entity_identity_registry(config, runtime_paths)
+    account = registry.current_id(recipient).full_id
     context = make_test_tool_runtime_context(
         agent_name=agent_name,
-        transport_agent_name=agent_name if execution_identity is None else execution_identity.recipient,
+        transport_agent_name=recipient,
         target=MessageTarget(
             room_id=room_id,
             source_thread_id=source_thread_id,
@@ -173,6 +178,7 @@ def _delegate_runtime_context(
         ),
         requester_id=requester_id,
         client=MagicMock(),
+        room=_matrix_room(room_id, account, user_ids=(account, requester_id)),
         config=config,
         runtime_paths=runtime_paths,
         relations=make_relation_lookup(),
