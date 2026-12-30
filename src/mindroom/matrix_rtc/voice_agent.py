@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
@@ -839,6 +840,8 @@ class RealtimeVoiceBridge(VoiceSession):
         self._roster_vacated = False
         self._own_key_index: int | None = None
         self._own_key: bytes | None = None
+        self._on_own_key_failure: Callable[[], None] | None = None
+        self._failed_disconnect: asyncio.Task[None] | None = None
         self._installed: set[str] = set()
         self._decrypted: set[str] = set()
 
@@ -891,9 +894,10 @@ class RealtimeVoiceBridge(VoiceSession):
             # set_frame_key keeps our slot 0 on the active key, so frames sent before the event
             # cannot use a retired key that a departed device still holds. A track first published
             # during a full reconnect gets no publish event, so reconnecting re-applies the index too.
-            room.on("local_track_published", self._apply_own_key_index)
-            room.on("local_track_republished", self._apply_own_key_index)
-            room.on("reconnected", self._apply_own_key_index)
+            reapply = partial(self._reapply_own_key_index, room)
+            room.on("local_track_published", reapply)
+            room.on("local_track_republished", reapply)
+            room.on("reconnected", reapply)
         connect_task = asyncio.create_task(
             room.connect(grant.url, grant.jwt, options),
             name="matrix_rtc_livekit_connect",
@@ -923,22 +927,31 @@ class RealtimeVoiceBridge(VoiceSession):
         )
         logger.info("call_output_permissions_applied", participants=sorted(self._participant_identities))
 
+    def set_own_key_failure_handler(self, handler: Callable[[], None]) -> None:
+        """Report a fatal own-key failure from a LiveKit room event."""
+        self._on_own_key_failure = handler
+
     def set_frame_key(self, participant_identity: str, key: bytes, key_index: int) -> None:
         """Install a media frame key for one participant (or ourselves)."""
-        if self._room is None or not self._e2ee_enabled:
+        room = self._room
+        if room is None or not self._e2ee_enabled or self._failed_disconnect is not None:
             return
-        key_provider = self._room.e2ee_manager.key_provider
-        own_key = participant_identity == self._local_identity
-        if own_key and key_index != 0:
-            # New senders start on slot 0: give it the active key, never the retired one.
-            key_provider.set_key(participant_identity, key, 0)
-        key_provider.set_key(participant_identity, key, key_index)
-        if own_key:
-            # set_key only stores the key: our senders keep encrypting with their old index until told.
-            self._own_key_index = key_index
-            self._own_key = key
-            self._apply_own_key_index()
+        if participant_identity == self._local_identity:
+            try:
+                key_provider = room.e2ee_manager.key_provider
+                if key_index != 0:
+                    # New senders start on slot 0: give it the active key, never the retired one.
+                    key_provider.set_key(participant_identity, key, 0)
+                key_provider.set_key(participant_identity, key, key_index)
+                # set_key only stores the key: senders keep their old index until told.
+                self._own_key_index = key_index
+                self._own_key = key
+                self._apply_own_key_index(room)
+            except Exception:
+                self._stop_publication(room)
+                raise
         else:
+            room.e2ee_manager.key_provider.set_key(participant_identity, key, key_index)
             self._installed.add(participant_identity)
             # In LiveKit 1.2.0 even a remote key install changes the data sender's slot.
             self._restore_data_key()
@@ -959,13 +972,42 @@ class RealtimeVoiceBridge(VoiceSession):
             return False
         return False
 
-    def _apply_own_key_index(self, *_event_args: object) -> None:
+    def _apply_own_key_index(self, room: rtc.Room) -> None:
         """Encrypt our outgoing tracks with the own key index the call session last activated."""
-        if self._room is None or self._own_key_index is None:
+        if self._own_key_index is None:
             return
-        for cryptor in self._room.e2ee_manager.frame_cryptors():
+        for cryptor in room.e2ee_manager.frame_cryptors():
             if cryptor.participant_identity == self._local_identity:
                 cryptor.set_key_index(self._own_key_index)
+
+    def _reapply_own_key_index(self, room: rtc.Room, *_event_args: object) -> None:
+        if self._failed_disconnect is not None:
+            # LiveKit can still report a new or republished track while disconnecting.
+            self._mute_local_tracks(room)
+        elif self._room is room:
+            try:
+                self._apply_own_key_index(room)
+            except Exception:
+                self._stop_publication(room)
+                logger.exception("call_own_key_index_restore_failed")
+                if self._on_own_key_failure is not None:
+                    self._on_own_key_failure()
+
+    def _stop_publication(self, room: rtc.Room) -> None:
+        """Mute the native publishers now and disconnect without waiting for the agent to drain."""
+        self._failed_disconnect = asyncio.create_task(room.disconnect(), name="matrix_rtc_failed_media_disconnect")
+        self._own_key = self._own_key_index = None
+        self._mute_local_tracks(room)
+
+    @staticmethod
+    def _mute_local_tracks(room: rtc.Room) -> None:
+        for publication in room.local_participant.track_publications.values():
+            track = publication.track
+            if track is not None:
+                try:
+                    track.mute()
+                except Exception:
+                    logger.warning("call_failed_media_mute_failed", exc_info=True)
 
     async def start_agent(self, options: CallVoiceAgentOptions) -> None:
         """Start the realtime agent session on the connected room."""
@@ -1174,7 +1216,10 @@ class RealtimeVoiceBridge(VoiceSession):
                     await audio_input.aclose()
             finally:
                 if room is not None:
-                    await room.disconnect()
+                    if self._failed_disconnect is not None:
+                        await self._failed_disconnect
+                    else:
+                        await room.disconnect()
 
     async def _settle_connect_task(self, connect_task: asyncio.Task[None]) -> None:
         """Wait for or cancel an in-flight native SFU connection deterministically."""

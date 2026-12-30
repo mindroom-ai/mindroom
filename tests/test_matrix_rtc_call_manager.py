@@ -167,12 +167,13 @@ from tests.support.delivery import delivered_matrix_event
 from tests.test_matrix_rtc_audio_process import FakeLiveBridge, _until, proxy_bridge
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+    from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator
     from collections.abc import Set as AbstractSet
 
     from starlette.types import Message
 
     from mindroom.constants import RuntimePaths
+    from mindroom.matrix_rtc.call_session import VoiceBridgeLike
     from mindroom.matrix_rtc.call_tools import _CallAuthorizationGuard
 
 BOT_USER = "@helper:example.org"
@@ -201,6 +202,7 @@ class FakeBridge:
         self.closed = False
         self.close_count = 0
         self.roster_vacated = False
+        self.on_own_key_failure: Callable[[], None] | None = None
 
     def set_participant_identities(self, participant_identities: frozenset[str]) -> None:
         """Record the authoritative media roster."""
@@ -218,6 +220,10 @@ class FakeBridge:
     def set_frame_key(self, participant_identity: str, key: bytes, key_index: int) -> None:
         """Record the key."""
         self.frame_keys.append((participant_identity, key, key_index))
+
+    def set_own_key_failure_handler(self, handler: Callable[[], None]) -> None:
+        """Record the early fatal media callback."""
+        self.on_own_key_failure = handler
 
     async def start_agent(self, options: CallVoiceAgentOptions) -> None:
         """Record the agent options."""
@@ -554,7 +560,7 @@ def _bridge_per_session(bridges: list[FakeBridge]) -> Callable[[str, bool], Fake
 
 def _manager(
     client: AsyncMock,
-    bridge: FakeBridge,
+    bridge: VoiceBridgeLike,
     tmp_path: Path,
     config: Config | None = None,
     tool_support: object = object(),
@@ -565,7 +571,7 @@ def _manager(
     response_admission_gate: ResponseAdmissionGate | None = None,
     wait_for_admission_or_shutdown: Callable[[], Awaitable[bool]] | None = None,
     is_accepting_work: Callable[[], bool] = lambda: True,
-    bridge_factory: Callable[[str, bool], FakeBridge] | None = None,
+    bridge_factory: Callable[[str, bool], VoiceBridgeLike] | None = None,
     agent_name: str = "helper",
     policy_config_provider: Callable[[], Config] | None = None,
     retitle_thread: Callable[[str, str, str, str], None] | None = None,
@@ -5351,13 +5357,9 @@ async def test_session_reports_when_agents_encryption_key_cannot_be_delivered(
     """A caller who cannot decrypt the agent receives a directional diagnosis."""
     monkeypatch.setattr("mindroom.matrix_rtc.call_session._KEY_DISTRIBUTION_RETRY_DELAYS_S", (0.0,))
     notices: list[str] = []
-
-    async def on_failure(message: str) -> None:
-        notices.append(message)
-
     transport = RecoveringKeyTransport()
     session = _session(_client(), FakeBridge(), transport, [1_000])
-    session.deps.on_failure = on_failure
+    session.deps.on_failure = notices.append
     await session.start([_member("@alice:example.org", "ALICEDEV")])
     for _ in range(40):
         if notices:
@@ -5379,9 +5381,6 @@ async def test_session_reports_only_device_with_undelivered_outbound_key(
     monkeypatch.setattr("mindroom.matrix_rtc.call_session._KEY_DISTRIBUTION_RETRY_DELAYS_S", (0.0,))
     notices: list[str] = []
 
-    async def on_failure(message: str) -> None:
-        notices.append(message)
-
     class PhoneOnlyKeyTransport(FakeKeyTransport):
         async def send_key(self, **kwargs: object) -> list[CallMember]:
             await super().send_key(**kwargs)  # type: ignore[arg-type]
@@ -5391,7 +5390,7 @@ async def test_session_reports_only_device_with_undelivered_outbound_key(
     alice_phone = _member("@alice:example.org", "ALICEPHONE")
     alice_tablet = _member("@alice:example.org", "ALICETABLET")
     session = _session(_client(), FakeBridge(), PhoneOnlyKeyTransport(), [1_000])
-    session.deps.on_failure = on_failure
+    session.deps.on_failure = notices.append
     await session.start([alice_phone, alice_tablet])
     for _ in range(40):
         if notices:
@@ -6638,6 +6637,11 @@ async def _fail_active_session(manager: CallManager, bridge: FakeBridge, notice:
     assert options.on_session_terminated is not None
     options.on_session_error(notice)
     options.on_session_terminated(True)
+    await _settle_call_recovery(manager)
+
+
+async def _settle_call_recovery(manager: CallManager) -> None:
+    """Wait for failure reporting, termination and any scheduled rejoin."""
     while tasks := [task for task in (*manager._background_tasks, _call_state(manager).retry_task) if task is not None]:
         await asyncio.gather(*tasks)
 
@@ -7791,11 +7795,11 @@ async def test_own_key_install_failure_ends_the_session_closed(monkeypatch: pyte
     session = _session(_client(), bridge, FakeKeyTransport(), [0])
     errors: list[str] = []
     terminated: list[bool] = []
+    session.deps.on_failure = errors.append
     session._agent_options = VoiceAgentOptions(
         instructions="hi",
         model="gpt-realtime-2.1",
         api_key="sk-test",
-        on_session_error=errors.append,
         on_session_terminated=terminated.append,
     )
     alice = _member("@alice:example.org", "ALICEDEV")
@@ -7821,6 +7825,160 @@ async def test_own_key_install_failure_ends_the_session_closed(monkeypatch: pyte
     assert len(errors) == 1
     assert terminated == [True]
     await session.stop()
+
+
+class _FailingOwnKeyBridge(FakeBridge):
+    def __init__(self, failing_index: int) -> None:
+        super().__init__()
+        self.failing_index = failing_index
+
+    def set_frame_key(self, participant_identity: str, key: bytes, key_index: int) -> None:
+        if key_index == self.failing_index:
+            msg = "synthetic key install failure"
+            raise RuntimeError(msg)
+        super().set_frame_key(participant_identity, key, key_index)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("deliver_frame_keys")
+async def test_first_own_key_failure_notifies_and_rejoins(tmp_path: Path) -> None:
+    """A failure in the real start path never starts speech on the failed bridge."""
+    client = _client()
+    room = _room(encrypted=True)
+    client.rooms = {ROOM_ID: room}
+    client.room_send.return_value = nio.RoomSendResponse("$notice", ROOM_ID)
+    failed, fresh = _FailingOwnKeyBridge(0), FakeBridge()
+    bridges = iter((failed, fresh))
+    manager = _manager(client, failed, tmp_path, bridge_factory=lambda *_: next(bridges))
+    delays = _record_retry_delays(manager)
+
+    try:
+        await _reconcile_roster(manager, client, room, _remote_member_event())
+        await _settle_call_recovery(manager)
+
+        assert failed.close_count == 1
+        assert failed.agent_options is None
+        assert fresh.agent_options is not None
+        assert _own_indices(fresh) == [0]
+        assert delays == [1.0]
+        assert client.room_send.await_count == 1
+        assert "could not switch keys" in client.room_send.await_args.kwargs["content"]["body"]
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("deliver_frame_keys")
+async def test_audio_child_own_key_failure_retries_while_agent_preparation_is_pending(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The audio child may fail its first install before the parent has any agent options."""
+    client = _client()
+    room = _room(encrypted=True)
+    client.rooms = {ROOM_ID: room}
+    client.room_send.return_value = nio.RoomSendResponse("$notice", ROOM_ID)
+    original_install = FakeLiveBridge.set_frame_key
+    identity = f"{BOT_USER}:{BOT_DEVICE}"
+
+    def fail_own_install(bridge: FakeLiveBridge, participant: str, key: bytes, index: int) -> None:
+        if participant == identity:
+            msg = "synthetic child install failure"
+            raise RuntimeError(msg)
+        original_install(bridge, participant, key, index)
+
+    monkeypatch.setattr(FakeLiveBridge, "set_frame_key", fail_own_install)
+    async with proxy_bridge(local_identity=identity) as (failed, media, _children):
+        fresh = FakeBridge()
+        bridges: Iterator[VoiceBridgeLike] = iter((failed, fresh))
+        manager = _manager(client, failed, tmp_path, _live_config(), bridge_factory=lambda *_: next(bridges))
+        delays = _record_retry_delays(manager)
+        resolve_origin = manager._resolve_origin_context
+        preparation_cancelled = asyncio.Event()
+
+        async def hold_first_origin(
+            room_id: str,
+            requester_id: str,
+            agent_call_events: tuple[dict[str, Any], ...],
+        ) -> CallOriginContext | None:
+            if not preparation_cancelled.is_set():
+                try:
+                    await asyncio.Future()
+                finally:
+                    preparation_cancelled.set()
+            return await resolve_origin(room_id, requester_id, agent_call_events)
+
+        monkeypatch.setattr(manager, "_resolve_origin_context", hold_first_origin)
+        try:
+            await asyncio.wait_for(_reconcile_roster(manager, client, room, _remote_member_event()), 5)
+            await _settle_call_recovery(manager)
+
+            assert preparation_cancelled.is_set()
+            assert media[0].closed
+            assert media[0].options is None
+            assert fresh.agent_options is not None
+            assert delays == [1.0]
+            assert client.room_send.await_count == 1
+            assert "could not switch keys" in client.room_send.await_args.kwargs["content"]["body"]
+        finally:
+            await manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("deliver_frame_keys")
+async def test_own_key_rotation_failure_stops_media_before_remote_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The existing stop runs even before the manager can take the room lock or clear membership."""
+    monkeypatch.setattr("mindroom.matrix_rtc.call_session.USE_KEY_DELAY_MS", 0)
+    client = _client()
+    room = _room(encrypted=True)
+    client.rooms = {ROOM_ID: room}
+    client.room_send.return_value = nio.RoomSendResponse("$notice", ROOM_ID)
+    release = asyncio.Event()
+    clearing = asyncio.Event()
+
+    async def write_membership(_room_id: str, _event_type: str, content: dict, **_kwargs: object) -> None:
+        if not content:
+            clearing.set()
+            await release.wait()
+
+    client.room_put_state.side_effect = write_membership
+    failed, fresh = _FailingOwnKeyBridge(1), FakeBridge()
+    bridges = iter((failed, fresh))
+    manager = _manager(client, failed, tmp_path, bridge_factory=lambda *_: next(bridges))
+    delays = _record_retry_delays(manager)
+    try:
+        alice = _remote_member_event()
+        await _reconcile_roster(manager, client, room, alice, _remote_member_event(device="ALICESECOND"))
+        session = _call_state(manager).session
+        assert session is not None
+        member = parse_membership_event(alice)
+        assert member is not None
+        client.room_get_state.return_value = _state_response(
+            alice,
+            {"type": "m.room.encryption", "state_key": "", "content": {"algorithm": "m.megolm.v1.aes-sha2"}},
+        )
+        async with manager._locks.setdefault(ROOM_ID, asyncio.Lock()):
+            await session.on_members_changed([member])
+            await _wait_until(lambda: clearing.is_set() and failed.closed)
+            assert fresh.agent_options is None
+            assert failed.on_own_key_failure is not None
+            failed.on_own_key_failure()  # A late media callback cannot schedule a second retry or notice.
+
+        release.set()
+        await _settle_call_recovery(manager)
+        assert failed.close_count == 1
+        assert fresh.agent_options is not None
+        assert _own_indices(fresh) == [0]
+        assert fresh.frame_keys[0][1] != failed.frame_keys[0][1]
+        assert delays == [1.0]
+        assert client.room_send.await_count == 1
+        assert "could not switch keys" in client.room_send.await_args.kwargs["content"]["body"]
+    finally:
+        release.set()
+        await manager.shutdown()
 
 
 @pytest.mark.asyncio

@@ -2073,7 +2073,7 @@ class CallManager:
                     ),
                     on_stop_started=lambda task: self._track_session_stop(room_id, task),
                     on_stopped=finish_call,
-                    on_failure=lambda message: self._send_call_failure_notice(
+                    on_failure=lambda message: self._schedule_call_failure_notice(
                         room_id,
                         logical_call,
                         message,
