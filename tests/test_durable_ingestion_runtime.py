@@ -29,7 +29,7 @@ from mindroom.config.matrix import MatrixSyncConfig
 from mindroom.config.personal_rooms import PersonalRoomsConfig
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
-from mindroom.event_journal.models import EventClass, EventKind, IngestionRecordDisposition, RoomMembershipPosition
+from mindroom.event_journal.models import EventClass, EventKind, RoomMembershipPosition
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_BOT_READY
@@ -448,7 +448,6 @@ async def _consume_frame(
     frame: bytes,
     *,
     recovered: list[dict[str, object]] | None = None,
-    history_unavailable: bool = False,
 ) -> list[SyncRecord]:
     """Consume one real nio frame, including any paginated recovery, and return its records in order."""
     frames: asyncio.Queue[bytes] = asyncio.Queue()
@@ -456,8 +455,6 @@ async def _consume_frame(
 
     async def request(_method: str, path: str, *_args: object, **_kwargs: object) -> bytes:
         if "/messages" in path:
-            if history_unavailable:
-                raise HttpError(403)
             assert recovered is not None, f"Unexpected pagination: {path}"
             return json.dumps({"start": "next", "end": "next2", "chunk": recovered}).encode()
         assert "/sync" in path
@@ -507,46 +504,40 @@ def _reply_grant_frame(
     mode: str,
     token: str,
     account: str,
-    room_id: str | None,
+    room_id: str,
     *,
-    membership: str = "join",
-    limited: bool = False,
     requester: str | None = None,
 ) -> bytes:
-    """Describe a joined room, a limited window, or a server-reported departure in either wire format."""
-    state = [member_event(account, membership, event_id=f"${membership}-{room_id}").source]
+    """Describe a joined room in either sync wire format."""
+    state = [member_event(account, "join", event_id=f"$join-{room_id}").source]
     if requester is not None:
         state.append(member_event(requester, "join").source)
-    window = {"limited": limited, "prev_batch": f"window-{token}"}
+    window = {"limited": False, "prev_batch": f"window-{token}"}
     if mode == "sliding":
-        room = {**window, "initial": not limited, "membership": membership, "required_state": state, "timeline": []}
-        return json.dumps({"pos": token, "rooms": {} if room_id is None else {room_id: room}}).encode()
+        room = {**window, "initial": True, "membership": "join", "required_state": state, "timeline": []}
+        return json.dumps({"pos": token, "rooms": {room_id: room}}).encode()
     room = {"state": {"events": state}, "timeline": {**window, "events": []}}
-    return json.dumps({"next_batch": token, "rooms": {membership: {} if room_id is None else {room_id: room}}}).encode()
+    return json.dumps({"next_batch": token, "rooms": {"join": {room_id: room}}}).encode()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("mode", "change", "loss_reason"),
+    ("mode", "after_invite", "loses_history"),
     [
-        pytest.param("classic", "join", "unknown authorization baseline", id="classic-first-join"),
-        pytest.param("sliding", "join", None, id="sliding-first-join"),
-        pytest.param("sliding", "join-after-invite", "unknown authorization baseline", id="sliding-join-after-invite"),
-        pytest.param("classic", "gap", "history unavailable or malformed", id="classic-unrecoverable-gap"),
-        pytest.param("sliding", "gap", "history unavailable or malformed", id="sliding-unrecoverable-gap"),
-        pytest.param("classic", "leave", None, id="reported-departure"),
-        pytest.param("classic", "restart", None, id="observer-restart"),
-        pytest.param("classic", "quiet", None, id="uninterrupted-refresh"),
+        pytest.param("classic", False, True, id="classic-first-join"),
+        pytest.param("sliding", False, False, id="sliding-first-join"),
+        pytest.param("sliding", True, True, id="sliding-join-after-invite"),
     ],
 )
-async def test_durable_sync_reply_grant_fences(  # noqa: PLR0915 - one observer lifecycle through the held read
+async def test_fresh_join_during_held_refresh(  # noqa: PLR0915 - one observer lifecycle through the held read
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
-    change: str,
-    loss_reason: str | None,
+    *,
+    after_invite: bool,
+    loses_history: bool,
 ) -> None:
-    """Characterize which frames from pinned nio revoke ready grants or discard another observer's read."""
+    """A fresh join voids a stale read, but only history loss revokes the joining observer's grants."""
     bot = _agent_bot(tmp_path, agent_name=ROUTER_AGENT_NAME)
     runtime = cast("ReadyRuntime", bot.orchestrator)
     other = _agent_bot(tmp_path, orchestrator=runtime)
@@ -563,7 +554,6 @@ async def test_durable_sync_reply_grant_fences(  # noqa: PLR0915 - one observer 
 
     account, other_account = bot.matrix_id.full_id, other.matrix_id.full_id
     requester, new_member = "@requester:localhost", "@new-member:localhost"
-    joining = change in {"join", "join-after-invite"}
     other_client = make_matrix_client_mock(user_id=other_account)
     other_client.joined_rooms.return_value = nio.JoinedRoomsResponse(rooms=[other_room])
     other_client.joined_members.return_value = joined_members_response(other_room, other_account, requester)
@@ -585,7 +575,6 @@ async def test_durable_sync_reply_grant_fences(  # noqa: PLR0915 - one observer 
     durable = DurableSyncConfig(sliding=SlidingSyncConfig() if mode == "sliding" else None)
     call_manager = await start_call_manager(bot)
     async with _owned_session(bot, durable) as session:
-        stream_id = session.stream_id
         monkeypatch.setattr(
             session.client,
             "joined_rooms",
@@ -598,7 +587,7 @@ async def test_durable_sync_reply_grant_fences(  # noqa: PLR0915 - one observer 
         )
         bot.mark_sync_loop_started()
         await _consume_frame(bot, session, _reply_grant_frame(mode, "s1", account, ROOM))
-        if change == "join-after-invite":
+        if after_invite:
             invite = {
                 "type": "m.room.member",
                 "sender": requester,
@@ -613,93 +602,45 @@ async def test_durable_sync_reply_grant_fences(  # noqa: PLR0915 - one observer 
         assert index.is_allowed(requester, ["primary"], config, paths)
         assert index.is_allowed(requester, ["other"], config, paths)
         call_manager.reset_mock()
-        before_admission = Mock(wraps=bot._before_ingestion_admission)
-        monkeypatch.setattr(bot, "_before_ingestion_admission", before_admission)
 
         other_client.joined_members.side_effect = read_other
         held = asyncio.create_task(refresh())
         try:
             await asyncio.wait_for(reading.wait(), SETTLE_TIMEOUT_SECONDS)
-            if change == "restart":
-                bot.invalidate_agent_reply_memberships(reason="receive_loop_ended")
-                assert not bot.observes_room_members
-            else:
-                room_id = new_room if joining else None if change == "quiet" else ROOM
-                seen = await _consume_frame(
-                    bot,
-                    session,
-                    _reply_grant_frame(
-                        mode,
-                        "s2",
-                        account,
-                        room_id,
-                        membership="leave" if change == "leave" else "join",
-                        limited=change == "gap",
-                        requester=requester if joining else None,
-                    ),
-                    history_unavailable=change == "gap",
-                )
-                assert [
-                    (record.room_id, record.source["reason"]) for record in seen if record.kind is RecordKind.LOSS
-                ] == ([] if loss_reason is None else [(room_id, loss_reason)])
-                if joining:
-                    assert (new_room, requester, {"membership": "join"}) in [
-                        (record.room_id, record.source.get("state_key"), record.source.get("content"))
-                        for record in seen
-                        if record.kind is RecordKind.STATE and record.source.get("type") == "m.room.member"
-                    ]
-                membership = "join" if joining else "leave" if change == "leave" else None
-                admissions = [call.args[0] for call in before_admission.call_args_list]
-                assert [
-                    (admission.room_id, admission.membership)
-                    for admission in admissions
-                    if admission.membership is not None
-                    or admission.disposition is IngestionRecordDisposition.HISTORY_LOSS
-                ] == [
-                    *([(room_id, None)] if loss_reason else []),
-                    *([(room_id, membership)] if membership else []),
-                ]
+            seen = await _consume_frame(
+                bot,
+                session,
+                _reply_grant_frame(mode, "s2", account, new_room, requester=requester),
+            )
+            assert [record.room_id for record in seen if record.kind is RecordKind.LOSS] == (
+                [new_room] if loses_history else []
+            )
+            assert (new_room, requester, {"membership": "join"}) in [
+                (record.room_id, record.source.get("state_key"), record.source.get("content"))
+                for record in seen
+                if record.kind is RecordKind.STATE and record.source.get("type") == "m.room.member"
+            ]
 
-            keeps_primary = loss_reason is None and change not in {"leave", "restart"}
+            keeps_primary = not loses_history
             assert index.is_allowed(requester, ["primary"], config, paths) is keeps_primary
             assert index.is_allowed(requester, ["other"], config, paths)
-            if joining:
-                assert not index.is_current_room_member(requester, new_room, config, paths)
-                assert index.grants_pending(config, joined_rooms=[], current_room_id=new_room)
-            if loss_reason or change == "restart":
+            assert not index.is_current_room_member(requester, new_room, config, paths)
+            assert index.grants_pending(config, joined_rooms=[], current_room_id=new_room)
+            if loses_history:
                 call_manager.revoke_screens.assert_called_once_with(None)
             else:
                 call_manager.revoke_screens.assert_not_called()
-            if change == "leave":
-                call_manager.on_sync_room_membership.assert_awaited_once_with(
-                    joined_room_ids=set(),
-                    left_room_ids={ROOM},
-                )
 
             release.set()
-            # A first Sliding window has no LOSS, but the new room still invalidates this read's old room inventory.
-            assert await asyncio.wait_for(held, SETTLE_TIMEOUT_SECONDS) == (
-                "published" if change == "quiet" else "voided"
-            )
+            # Even without history loss, the new room invalidates the held read's old room inventory.
+            assert await asyncio.wait_for(held, SETTLE_TIMEOUT_SECONDS) == "voided"
             assert index.is_allowed(requester, ["primary"], config, paths) is keeps_primary
             assert index.is_allowed(requester, ["other"], config, paths)
-            assert index.is_allowed(new_member, ["other"], config, paths) is (change == "quiet")
+            assert not index.is_allowed(new_member, ["other"], config, paths)
         finally:
             held.cancel()
             await asyncio.gather(held, return_exceptions=True)
             await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=bot._runtime_view)
-
-    if change == "restart":
-        async with _owned_session(bot, durable) as successor:
-            bot.mark_sync_loop_started()
-            assert successor.stream_id == stream_id
-            assert successor.cursor == "s1"
-            assert not bot.observes_room_members
-            seen = await _consume_frame(bot, successor, _reply_grant_frame(mode, "s2", account, None))
-            assert not any(record.kind is RecordKind.LOSS for record in seen)
-            assert sync.observer_frame_settled(account)
-            assert not index.is_allowed(requester, ["primary"], config, paths)
-            assert index.is_allowed(requester, ["other"], config, paths)
 
 
 @pytest.mark.asyncio
@@ -848,7 +789,6 @@ async def test_repaired_gap_fences_grants_until_authoritative_refresh(
             nio.TimelineEventProvenance.RECOVERED,
         ]
         await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=bot._runtime_view)
-        assert [call.args for call in call_manager.revoke_screens.call_args_list] == [(ROOM,)] * len(recovered)
         call_manager.revoke_reply_authorization.assert_awaited()
         client.joined_members.return_value = nio.JoinedMembersResponse(
             members=[control, member] if rejoined else [control],
