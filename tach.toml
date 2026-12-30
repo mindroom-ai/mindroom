@@ -6656,8 +6656,6 @@ depends_on = [
 [[modules]]
 path = "mindroom.orchestration.config_lifecycle"
 depends_on = [
-    "mindroom.background_tasks",
-    "mindroom.config.commit",
     "mindroom.database_runtime",
     "mindroom.api.config_lifecycle",
     "mindroom.api.main",
@@ -13382,7 +13380,6 @@ from = ["mindroom.matrix.client_room_admin"]
 
 [[interfaces]]
 expose = [
-    "MatrixSyncModeMismatchError",
     "PermanentMatrixStartupError",
     "create_matrix_http_client",
     "login_flows",

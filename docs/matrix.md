@@ -192,8 +192,8 @@ matrix_sync:
 | `max_pending_bytes` | integer ≥ 1 | `67108864` (64 MiB) | Maximum size of received events waiting to be processed per bot |
 
 Choose `mode` before first startup, because each bot's stored sync state stays bound to the mode it first used.
-A reload that changes `mode` to one incompatible with a retained bot’s storage is refused without stopping bots or applying other edits.
-Restore the storage’s original `mode` to recover a bot that could not start or to apply other edits.
+A Matrix-enabled process refuses live changes to `mode`, even when no bots are running.
+If bots fail to start after a mode change, restore the storage’s original `mode` in YAML and restart MindRoom.
 Reloading changes to the sync limits restarts running bots.
 
 If a large initial sync exceeds the response limit, raise `max_response_bytes` enough to fit it.

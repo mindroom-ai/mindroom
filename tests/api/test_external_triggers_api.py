@@ -53,6 +53,7 @@ from mindroom.external_triggers.store import (
 )
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.state import MatrixState, resolve_room_id
+from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.response_admission import ResponseAdmissionGate, admitted_response_decision
 from mindroom.thread_tags import ThreadTagsError, ThreadTagsPermissionError
 from tests.access_schema_support import refresh_memberships
@@ -69,7 +70,6 @@ if TYPE_CHECKING:
     from httpx import Response
 
     from mindroom.bot import AgentBot
-    from mindroom.orchestrator import _MultiAgentOrchestrator
 
 _OWNER = "@owner:example.org"
 # The trigger room by its Matrix ID, and by its config key, which it resolves to while a test records no Matrix ID.
@@ -828,33 +828,9 @@ def guarded_trigger_runtime(trigger_api: TriggerApiContext, monkeypatch: pytest.
     assert binding is not None
     bot = binding.target_bot("research")
     assert bot is not None
-    bot.stored_sync_mode = "classic"
     install_bots(runtime, {"research": bot})
     _bind_config_runtime(runtime, monkeypatch)
     return runtime
-
-
-def test_sync_mode_writers_refuse_before_publish(
-    trigger_api: TriggerApiContext,
-    guarded_trigger_runtime: _MultiAgentOrchestrator,
-) -> None:
-    """Dashboard and tool writes reject incompatible modes without changing bytes or generation."""
-    paths, client = trigger_api.runtime_paths, trigger_api.client
-    startup = guarded_trigger_runtime.config
-    header = config_lifecycle.CONFIG_GENERATION_HEADER
-    generation = client.post("/api/config/load").headers[header]
-    original = paths.config_path.read_bytes()
-    rejected = {**startup.authored_model_dump(), "matrix_sync": {"mode": "sliding"}}
-    for endpoint, payload in [("save", rejected), ("raw", {"source": yaml.safe_dump(rejected)})]:
-        response = client.put(f"/api/config/{endpoint}", json=payload, headers={header: generation})
-        assert response.status_code == 422
-        assert "research" in response.text
-        assert "matrix_sync.mode: classic" in response.text
-    with pytest.raises(ConfigRuntimeValidationError, match=r"research.*matrix_sync\.mode: classic"):
-        commit_tool_change(rejected, paths, loaded=startup)
-    assert paths.config_path.read_bytes() == original
-    assert client.post("/api/config/load").headers[header] == generation
-    assert not guarded_trigger_runtime.response_admission_gate.closed
 
 
 @pytest.mark.asyncio
@@ -930,24 +906,47 @@ def _bind_config_runtime(runtime: _MultiAgentOrchestrator, monkeypatch: pytest.M
 
 
 @pytest.mark.asyncio
-async def test_mode_edit_before_fleet_exists_cannot_preempt_startup(
+async def test_empty_matrix_runtime_refuses_mode_changes(
     trigger_api: TriggerApiContext,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An API save cannot switch a retained bot's mode while startup still waits for Matrix."""
+    """Mode belongs to the Matrix process, not to the current roster."""
+    paths, client = trigger_api.runtime_paths, trigger_api.client
+    paths.config_path.write_text("matrix_sync: {mode: classic}\n")
+    startup = config_lifecycle.load_config_into_app(paths, api_main.app).loaded_config()
+    runtime = ready_runtime(startup, paths)
+    _bind_config_runtime(runtime, monkeypatch)
+    original = paths.config_path.read_bytes()
+    header = config_lifecycle.CONFIG_GENERATION_HEADER
+    generation = client.post("/api/config/load").headers[header]
+    edit = {"matrix_sync": {"mode": "sliding"}}
+    for endpoint, payload in [("save", edit), ("raw", {"source": yaml.safe_dump(edit)})]:
+        response = client.put(f"/api/config/{endpoint}", json=payload, headers={header: generation})
+        assert response.status_code == 422
+        assert "matrix_sync.mode: classic" in response.text
+    with pytest.raises(ConfigRuntimeValidationError, match=r"Restore matrix_sync\.mode: classic"):
+        commit_tool_change(edit, paths, loaded=startup)
+    assert paths.config_path.read_bytes() == original
+    assert client.post("/api/config/load").headers[header] == generation
+    paths.config_path.write_text("matrix_sync: {mode: sliding}\n")
+    await runtime.config_reload._apply_queued_config_reload()
+    assert runtime.config_reload.status.status == "failed"
+    assert runtime.config.matrix_sync.mode == "classic"
+
+
+@pytest.mark.asyncio
+async def test_no_matrix_accepts_mode_edit(trigger_api: TriggerApiContext, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only explicitly Matrix-free runtimes can change the inactive transport setting."""
     paths, client = trigger_api.runtime_paths, trigger_api.client
     startup = config_lifecycle.require_api_state(api_main.app).snapshot.runtime_config
     assert startup is not None
-    runtime = ready_runtime(startup, paths)
-    runtime.running = False
+    runtime = _MultiAgentOrchestrator(runtime_paths=paths, config=startup, no_matrix=True)
     _bind_config_runtime(runtime, monkeypatch)
-    original = paths.config_path.read_bytes()
     edit = {**startup.authored_model_dump(), "matrix_sync": {"mode": "sliding"}}
-    response = client.put("/api/config/save", json=edit)
-    assert response.status_code == 422
-    assert "research" in response.text
-    assert "matrix_sync.mode: classic" in response.text
-    assert paths.config_path.read_bytes() == original
+    assert client.put("/api/config/save", json=edit).status_code == 200
+    await runtime.config_reload._apply_queued_config_reload()
+    assert runtime.config_reload.status.status == "applied"
+    assert runtime.config.matrix_sync.mode == "sliding"
 
 
 def test_saved_knowledge_base_is_readable_before_reload(

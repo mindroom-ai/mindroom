@@ -371,17 +371,14 @@ def _commit(
                     raise current.load_error
                 refused_source = current.source_fingerprint
         targets = [state for state in states.values() if state.snapshot.runtime_paths == runtime_paths]
-
+        for state, embedded in registered:
+            if state.snapshot.runtime_paths == runtime_paths and embedded and embedded.validate_config_change:
+                embedded.validate_config_change(commit.config)
         write_config_commit(
             runtime_paths,
             commit,
             loaded=loaded,
             committed_uses_includes=any(state.snapshot.uses_includes for state in targets),
-            validators=(
-                embedded.validate_config_change
-                for state, embedded in registered
-                if state.snapshot.runtime_paths == runtime_paths and embedded and embedded.validate_config_change
-            ),
             expected_source_fingerprint=refused_source,
         )
         for state in targets:
@@ -450,10 +447,8 @@ def load_config_into_app(
 
 def _loaded_runtime_config(snapshot: ApiSnapshot, *, editor: bool = False) -> tuple[Config, constants.RuntimePaths]:
     """Return the snapshot's validated runtime config and runtime, or raise its load failure or the missing-config error."""
-    error = snapshot.load_error
-    if not editor and isinstance(error, SyncModeChangeError):
-        # The rejected source is visible to the editor, not to API runtime consumers.
-        error = None
+    # The refused source is visible only to the editor; runtime consumers keep the applied config.
+    error = None if not editor and isinstance(snapshot.load_error, SyncModeChangeError) else snapshot.load_error
     if isinstance(error, CONFIG_LOAD_USER_ERROR_TYPES):
         raise HTTPException(status_code=422, detail=config_error_detail(error))
     if error is not None or snapshot.runtime_config is None:

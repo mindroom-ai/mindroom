@@ -99,7 +99,7 @@ from .knowledge.utils import KnowledgeAccessSupport
 from .logging_config import get_logger
 from .managed_avatars import ensure_entity_avatar
 from .matrix.client_room_admin import get_joined_rooms
-from .matrix.client_session import MatrixSyncModeMismatchError, PermanentMatrixStartupError
+from .matrix.client_session import PermanentMatrixStartupError
 from .matrix.conversation_hydration import ConversationHydrator
 from .matrix.conversation_reads import ConversationReader
 from .matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
@@ -145,7 +145,6 @@ if TYPE_CHECKING:
     from nio.durable.transport import HttpError
 
     from mindroom.config.main import Config
-    from mindroom.config.matrix import MatrixSyncMode
     from mindroom.event_journal.approval_signals import EndedApproval
     from mindroom.event_journal.models import AdmissionFacts, IngestionRecordAdmission
     from mindroom.event_journal.replies import AppliedTransition
@@ -285,9 +284,6 @@ class AgentBot:
     _initial_handled_turn_cleanup_done: bool
     _next_handled_turn_cleanup_at: float
     _ingestion_session: DurableSync | None
-    # Keep the store's mode even if startup fails later or a transport restart closes the session.
-    stored_sync_mode: MatrixSyncMode | None = None
-    opening_sync_store: bool = False
 
     # Shared runtime state and extracted collaborators
     _hook_registry_state: HookRegistryLifetime
@@ -2054,29 +2050,20 @@ class AgentBot:
 
     async def _open_owned_matrix_client(self) -> MindRoomAsyncClient:
         """Acquire and retain the bot's exclusive ingestion/client ownership."""
-        config = self.config
-        self.opening_sync_store = True
-        try:
-            opened = await login_agent_owned_session(
-                constants.runtime_matrix_homeserver(runtime_paths=self.runtime_paths),
-                self.agent_user,
-                runtime_paths=self.runtime_paths,
-                consumer_store=self.journal_principal(),
-                new_consumer_generation=uuid4(),
-                config=bot_ingestion_config(
-                    config,
-                    agent_name=self.agent_name,
-                    room_ids=self.rooms,
-                    timeout_ms=_SYNC_TIMEOUT_MS,
-                    sync_filter=_SYNC_FILTER,
-                ),
-            )
-        except MatrixSyncModeMismatchError as exc:
-            self.stored_sync_mode = exc.bound_mode
-            raise
-        finally:
-            self.opening_sync_store = False
-        self.stored_sync_mode = config.matrix_sync.mode
+        opened = await login_agent_owned_session(
+            constants.runtime_matrix_homeserver(runtime_paths=self.runtime_paths),
+            self.agent_user,
+            runtime_paths=self.runtime_paths,
+            consumer_store=self.journal_principal(),
+            new_consumer_generation=uuid4(),
+            config=bot_ingestion_config(
+                self.config,
+                agent_name=self.agent_name,
+                room_ids=self.rooms,
+                timeout_ms=_SYNC_TIMEOUT_MS,
+                sync_filter=_SYNC_FILTER,
+            ),
+        )
         self.client = opened.client
         self._ingestion_session = opened.session
         self._sliding_room_demand.clear()

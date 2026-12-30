@@ -15,7 +15,6 @@ from mindroom.event_journal.models import IngestionConsumer
 from mindroom.event_journal.offloading import settled
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_session import (
-    MatrixSyncModeMismatchError,
     MindRoomAsyncClient,
     create_matrix_http_client,
     matrix_client_config,
@@ -264,7 +263,9 @@ async def open_owned_matrix_session(  # noqa: C901 - ordered store adoption, bin
         except BaseException:
             logger.exception("owned_matrix_http_cleanup_failed")
         if isinstance(error, nio.LocalProtocolError):
-            if str(error) == "durable store transport cannot be changed":
-                raise MatrixSyncModeMismatchError("sliding" if config.sliding is None else "classic") from error
-            raise matrix_startup_error(str(error), permanent=True) from error
+            msg = str(error)
+            if msg == "durable store transport cannot be changed":
+                original = "sliding" if config.sliding is None else "classic"
+                msg = f"{msg}; restore matrix_sync.mode: {original} in YAML, then restart MindRoom"
+            raise matrix_startup_error(msg, permanent=True) from error
         raise

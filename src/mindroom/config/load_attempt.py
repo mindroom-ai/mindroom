@@ -35,7 +35,7 @@ logger = get_logger(__name__)
 
 
 class SyncModeChangeError(ConfigRuntimeValidationError):
-    """The requested transport is not safe for a retained bot's durable store."""
+    """A config edit tries to change the Matrix process's startup transport."""
 
 
 @dataclass(frozen=True)
