@@ -9,6 +9,8 @@ from contextvars import Context
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from mindroom.background_tasks import run_blocking_until_complete
+from mindroom.config.commit import config_write_lock
 from mindroom.config.load_attempt import ConfigLoad, SyncModeChangeError, load_config_attempt
 from mindroom.config.reload_status import ConfigReloadStatus
 from mindroom.config.yaml_includes import source_files_fingerprint
@@ -170,6 +172,8 @@ class ConfigReloadLifecycle:
     _fully_applied_config: Config | None = field(default=None, init=False, repr=False)
     # A transition target that may have published only part of its runtime state.
     _incomplete_config: Config | None = field(default=None, init=False, repr=False)
+    # Saves must not promise a conflicting mode while this roster is entering service.
+    _admitted_config: Config | None = field(default=None, init=False, repr=False)
     status: ConfigReloadStatus = field(default_factory=ConfigReloadStatus, init=False)
 
     @property
@@ -293,15 +297,33 @@ class ConfigReloadLifecycle:
     def validate_matrix_sync_mode(self, config: Config) -> None:
         """Require storage evidence before switching the transport of any retained Matrix bot."""
         current = self.current_config()
-        if not self.matrix_enabled or config.matrix_sync.mode == current.matrix_sync.mode:
+        requested = config.matrix_sync.mode
+        if not self.matrix_enabled:
             return
-        bots = self.agent_bots()
+        names = set(configured_entity_names(config))
+        if (
+            (admitted := self._admitted_config) is not None
+            and requested != admitted.matrix_sync.mode
+            and (entering := names.intersection(configured_entity_names(admitted)))
+        ):
+            msg = (
+                f"Cannot switch Matrix sync mode for {min(entering)}: a {admitted.matrix_sync.mode} reload is applying."
+            )
+            raise SyncModeChangeError(msg)
+        if requested == current.matrix_sync.mode:
+            return
         # The configured roster also covers startup before the fleet is built.
-        retained = bots.keys() | set(configured_entity_names(current))
-        for name in sorted(retained.intersection(configured_entity_names(config))):
-            bot = bots.get(name)
+        bots = self.agent_bots()
+        retained = {name: bots.get(name) for name in names}
+        configured = set(configured_entity_names(current))
+        proven = any(bot is not None and bot.stored_sync_mode == requested for bot in retained.values())
+        for name, bot in sorted(retained.items()):
+            if bot is None and name not in configured:
+                continue
             mode = bot.stored_sync_mode if bot is not None else None
-            if mode != config.matrix_sync.mode:
+            if mode is None and proven and bot is not None and not (bot.running or bot.opening_sync_store):
+                continue  # Recovery can restart a deferred bot on the restored config.
+            if mode != requested:
                 reason = f"storage is bound to {mode}" if mode is not None else "storage mode is not yet known"
                 msg = (
                     f"Cannot switch Matrix sync mode for {name}: {reason}. "
@@ -354,7 +376,7 @@ class ConfigReloadLifecycle:
                 # so this plan is still exact when the apply runs after any drain.
                 requested_plan = self._plan_config_transition(current_config, new_config)
 
-            updated = False
+            updated: bool | None = None
 
             async def apply_update_steps() -> None:
                 nonlocal updated
@@ -371,10 +393,24 @@ class ConfigReloadLifecycle:
                 request_is_current=self._reload_publication_is_current,
                 wait_for_idle=requested_plan is None or requested_plan.requires_response_drain,
             )
-            if not applied or self.shutting_down:
+            if not applied or updated is None or self.shutting_down:
                 return None
             await self.after_reload()
             return updated
+
+    def _admit_config_apply(self, config: Config) -> bool:
+        """Reserve the incoming roster before account prep, or yield to a write that won first."""
+        with config_write_lock(self.runtime_paths):
+            if _source_fingerprint_on_disk(config, self.runtime_paths) != config.source_fingerprint:
+                return False
+            self._admitted_config = config
+            return True
+
+    @property
+    def changing_sync_mode(self) -> bool:
+        """Whether a reload has been admitted but not yet published its new transport."""
+        admitted = self._admitted_config
+        return admitted is not None and admitted.matrix_sync.mode != self.current_config().matrix_sync.mode
 
     async def _apply_config_update_steps(
         self,
@@ -383,13 +419,17 @@ class ConfigReloadLifecycle:
         requested_config: Config,
         repair_config: Config | None,
         requested_plan: ConfigUpdatePlan | None,
-    ) -> bool:
+    ) -> bool | None:
         """Restore the last-good state when needed, then apply the requested config."""
         updated = False
         async with self.config_update_lock:
-            if self.shutting_down:
-                return False
             try:
+                if (
+                    not await run_blocking_until_complete(self._admit_config_apply, requested_config)
+                    or self.shutting_down
+                ):
+                    return None
+                self.validate_matrix_sync_mode(requested_config)
                 if repair_config is not None:
                     self._incomplete_config = repair_config
                     repair_plan = self._plan_config_transition(repair_config, fully_applied_config)
@@ -405,6 +445,7 @@ class ConfigReloadLifecycle:
                     self._incomplete_config = None
                 self._fully_applied_config = requested_config
             finally:
+                self._admitted_config = None
                 # New script launches read the applied config, so the reload's launch fence ends only once it is
                 # published or the reload failed, and still under the lock, so a plugin reload waiting for it never
                 # shares a fence this reload then ends.

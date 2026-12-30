@@ -30,10 +30,13 @@ from mindroom.config.yaml_includes import (
 from mindroom.file_locks import advisory_file_lock
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable
+    from contextlib import AbstractContextManager
+
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
-__all__ = ["ConfigCommit", "ConfigComposedFromIncludesError", "write_config_commit"]
+__all__ = ["ConfigCommit", "ConfigComposedFromIncludesError", "config_write_lock", "write_config_commit"]
 
 
 class ConfigComposedFromIncludesError(ConfigRuntimeValidationError):
@@ -81,12 +84,18 @@ class ConfigCommit:
         return cls(source=source, config=config, structured=False)
 
 
+def config_write_lock(runtime_paths: RuntimePaths) -> AbstractContextManager[None]:
+    """Order config writes, roster edits and config apply admission."""
+    return advisory_file_lock(personal_agent_roster_lock_path(runtime_paths))
+
+
 def write_config_commit(
     runtime_paths: RuntimePaths,
     commit: ConfigCommit,
     *,
     loaded: Config | None,
     committed_uses_includes: bool,
+    validators: Iterable[Callable[[Config], None]],
     expected_source_fingerprint: str | None = None,
 ) -> None:
     """Replace the config file with `commit`, refusing a write that would lose another one.
@@ -98,7 +107,7 @@ def write_config_commit(
     Provisioning reserves personal-agent names under the same lock, so a commit validated before a reservation
     cannot take a name it reserved.
     """
-    with advisory_file_lock(personal_agent_roster_lock_path(runtime_paths)):
+    with config_write_lock(runtime_paths):
         if expected_source_fingerprint is not None:
             try:
                 _, digests, _ = load_yaml_config_source_with_digests(runtime_paths.config_path)
@@ -111,6 +120,8 @@ def write_config_commit(
         _raise_when_roster_names_collide(runtime_paths, commit.config.authored_model_dump())
         if loaded is not None and _current_file_fingerprint(runtime_paths) != loaded.source_fingerprint:
             raise ConfigFileChangedError
+        for validate in validators:
+            validate(commit.config)
         yaml_io.write_text_atomic(runtime_paths.config_path, commit.source, copy_when_rename_fails=True)
 
 

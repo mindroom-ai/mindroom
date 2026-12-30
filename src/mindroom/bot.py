@@ -287,6 +287,7 @@ class AgentBot:
     _ingestion_session: DurableSync | None
     # Keep the store's mode even if startup fails later or a transport restart closes the session.
     stored_sync_mode: MatrixSyncMode | None = None
+    opening_sync_store: bool = False
 
     # Shared runtime state and extracted collaborators
     _hook_registry_state: HookRegistryLifetime
@@ -2054,6 +2055,7 @@ class AgentBot:
     async def _open_owned_matrix_client(self) -> MindRoomAsyncClient:
         """Acquire and retain the bot's exclusive ingestion/client ownership."""
         config = self.config
+        self.opening_sync_store = True
         try:
             opened = await login_agent_owned_session(
                 constants.runtime_matrix_homeserver(runtime_paths=self.runtime_paths),
@@ -2072,6 +2074,8 @@ class AgentBot:
         except MatrixSyncModeMismatchError as exc:
             self.stored_sync_mode = exc.bound_mode
             raise
+        finally:
+            self.opening_sync_store = False
         self.stored_sync_mode = config.matrix_sync.mode
         self.client = opened.client
         self._ingestion_session = opened.session

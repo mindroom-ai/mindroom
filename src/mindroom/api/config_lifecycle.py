@@ -371,14 +371,17 @@ def _commit(
                     raise current.load_error
                 refused_source = current.source_fingerprint
         targets = [state for state in states.values() if state.snapshot.runtime_paths == runtime_paths]
-        for state, embedded in registered:
-            if state.snapshot.runtime_paths == runtime_paths and embedded and embedded.validate_config_change:
-                embedded.validate_config_change(commit.config)
+
         write_config_commit(
             runtime_paths,
             commit,
             loaded=loaded,
             committed_uses_includes=any(state.snapshot.uses_includes for state in targets),
+            validators=(
+                embedded.validate_config_change
+                for state, embedded in registered
+                if state.snapshot.runtime_paths == runtime_paths and embedded and embedded.validate_config_change
+            ),
             expected_source_fingerprint=refused_source,
         )
         for state in targets:

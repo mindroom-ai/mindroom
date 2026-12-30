@@ -6656,6 +6656,8 @@ depends_on = [
 [[modules]]
 path = "mindroom.orchestration.config_lifecycle"
 depends_on = [
+    "mindroom.background_tasks",
+    "mindroom.config.commit",
     "mindroom.database_runtime",
     "mindroom.api.config_lifecycle",
     "mindroom.api.main",

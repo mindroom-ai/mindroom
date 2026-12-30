@@ -451,7 +451,7 @@ class _MultiAgentOrchestrator:
         self.fleet = EntityFleet(
             EntityFleetHooks(
                 create_bots=self._create_bots,
-                before_start=self._prepare_owner_account,
+                before_start=self._prepare_bot_start,
                 start_blocked=self._entities_blocked_by_failed_mcp_servers,
                 entities_changing=self._entities_changing,
                 entities_started=self._entities_started,
@@ -1014,6 +1014,13 @@ class _MultiAgentOrchestrator:
             entity_name: self._create_managed_bot(entity_name, entity_users[entity_name])
             for entity_name in sorted(entity_names)
         }
+
+    async def _prepare_bot_start(self, bot: AgentBot) -> AgentBot:
+        bot = await self._prepare_owner_account(bot)
+        if bot.stored_sync_mode is None and self.config_reload.changing_sync_mode:
+            msg = "Matrix sync mode is changing; retry startup after config publication"
+            raise RuntimeError(msg)
+        return bot
 
     async def _prepare_owner_account(self, bot: AgentBot) -> AgentBot:
         """Build the optional owner's bot from the account its start prepares, so its failure blocks no agent's start."""
