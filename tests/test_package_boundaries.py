@@ -32,7 +32,7 @@ PACKAGES_BY_LAYER = {
     "orchestration": """
         coalescing commands orchestration reply_turn router services turns
     """,
-    "entrypoints": "api cli",
+    "entrypoints": "api cli headless_runtime",
 }
 LAYER_NAMES = tuple(PACKAGES_BY_LAYER)
 PACKAGE_LAYERS: dict[str, int] = {
