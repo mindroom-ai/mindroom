@@ -10,7 +10,7 @@ from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -593,14 +593,8 @@ async def test_tool_jobs_upgrades_session_indexed_hot_nodes_once(
     await initial.backend.write(old_write)
     await initial.close()
 
-    extracted = []
-    extract = event_journal_tool_jobs._extract_metadata
-
-    def record_extract(job_id: str, job_json: str) -> tuple[object, ...]:
-        extracted.append(job_json)
-        return extract(job_id, job_json)
-
-    monkeypatch.setattr(event_journal_tool_jobs, "_extract_metadata", record_extract)
+    extract = Mock(wraps=event_journal_tool_jobs._extract_metadata)
+    monkeypatch.setattr(event_journal_tool_jobs, "_extract_metadata", extract)
     for _ in range(2):
         upgraded = journal_database()
         reader = upgraded.tool_jobs("reader")
@@ -615,7 +609,7 @@ async def test_tool_jobs_upgrades_session_indexed_hot_nodes_once(
             assert await reader.load_listable(recipient="code", room_id="!node:test", session_id="session") == ()
         finally:
             await upgraded.close()
-        assert extracted == [snapshot]
+        extract.assert_called_once_with(job_id, snapshot)
 
 
 @pytest.mark.asyncio

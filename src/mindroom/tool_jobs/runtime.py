@@ -1030,13 +1030,11 @@ class ToolJobRuntime:
         """Return jobs named by a reply's delegation or workflow receipts without hydrating cold rows."""
         delegations, workflows = _partition_receipt_ids(receipt_ids)
         jobs = list(await self.delegation_jobs(delegations))
-        jobs.extend(
-            [
-                job
-                for job_id in workflows
-                if (job := await self.read_saved_job(job_id)) is not None and job.kind == "workflow"
-            ],
-        )
+        for job_id in workflows:
+            job = await self.read_saved_job(job_id)
+            if job is None or job.kind != "workflow":
+                continue
+            jobs.append(job)
         return tuple(jobs)
 
     def follow_up_candidate_revisions(self) -> dict[ConversationKey, int]:

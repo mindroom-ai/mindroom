@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, get_args
 
 from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload
 
@@ -58,8 +58,8 @@ __all__ = [
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 # Statuses after which execution has ended for good, with an outcome a reply can retrieve.
-TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled", "denied", "interrupted"})
 type ToolJobOutcomeStatus = Literal["completed", "failed", "cancelled", "denied", "interrupted"]
+TERMINAL_STATUSES: frozenset[str] = frozenset(get_args(ToolJobOutcomeStatus.__value__))
 # A running job that waits for a human decision is `awaiting_approval`.
 type _BackgroundStatus = Literal["running", "awaiting_approval", "cancel_requested"] | ToolJobOutcomeStatus
 SOURCE_TURN_KEY = "source_turn"
@@ -90,7 +90,7 @@ _OBSOLETE_INDEXES = (
 # tests/test_event_journal_tool_jobs.py::test_tool_jobs_reupgrade_backfills_rows_written_after_rollback,
 # tests/test_event_journal_tool_jobs.py::test_recover_ignores_cold_legacy_job_with_unindexable_session.
 _METADATA_COLUMN_NAMES = tuple(name for name, _ddl in TOOL_JOB_METADATA_COLUMNS)
-_METADATA_COLUMNS = frozenset(_METADATA_COLUMN_NAMES)
+_COLD_NODE_COLUMN_INDEX = _METADATA_COLUMN_NAMES.index("cold_node")
 _METADATA_SET_SQL = ", ".join(f"{name} = ?" for name in _METADATA_COLUMN_NAMES)
 _ACCEPT_COLUMNS_SQL = ", ".join(("job_id", "job_json", *_METADATA_COLUMN_NAMES))
 _ACCEPT_PLACEHOLDERS_SQL = ", ".join("?" for _ in range(2 + len(_METADATA_COLUMN_NAMES)))
@@ -201,13 +201,13 @@ def validate_source_turn(payload: object, *, allow_missing: bool = False) -> dic
 
     fields: dict[str, Any] = {}
     for name in _SOURCE_TURN_TEXT:
-        value = payload.get(name) if allow_missing else payload[name]
+        value = payload.get(name)
         if not isinstance(value, str | None):
             msg = f"Saved source turn {name} must be a string or null"
             raise ValueError(msg)  # noqa: TRY004 - malformed saved fields share one error contract.
         fields[name] = value
 
-    depth = payload.get("message_received_depth", 0) if allow_missing else payload["message_received_depth"]
+    depth = payload.get("message_received_depth", 0)
     if isinstance(depth, bool) or not isinstance(depth, int) or depth < 0:
         msg = "Saved source turn message_received_depth must be a non-negative integer"
         raise ValueError(msg)
@@ -230,10 +230,14 @@ def _delegation_child(kind: object, adapter: object) -> dict[object, object] | N
     return child if isinstance(child, dict) else None
 
 
+def _workflow_run_id(kind: object, adapter: object) -> object:
+    child = _delegation_child(kind, adapter)
+    return None if child is None else child.get("workflow_run_id")
+
+
 def is_workflow_node_payload(kind: object, adapter: object) -> bool:
     """Return whether a tool-job payload represents one call of a workflow run."""
-    child = _delegation_child(kind, adapter)
-    return child is not None and bool(child.get("workflow_run_id"))
+    return bool(_workflow_run_id(kind, adapter))
 
 
 def job_delegation_id_from_payload(kind: object, adapter: object) -> str | None:
@@ -308,17 +312,14 @@ def _extract_metadata(job_id: str, job_json: str) -> tuple[object, ...]:
         and raw.get("consumed") is True
         and kind != "workflow"
     )
-    node = is_workflow_node_payload(kind, adapter)
+    run_id = _workflow_run_id(kind, adapter)
+    node = bool(run_id)
     cold_node = False
-    if cold and node and ok_session:
-        child = _delegation_child(kind, adapter)
-        assert child is not None
-        workflow_run_id, _ = _safe_text(child["workflow_run_id"])
-        if workflow_run_id is not None:
-            # Do not hide a node that startup's snapshot validation would reject.
-            with suppress(ValueError):
-                parse_tool_job_snapshot(SavedToolJob(job_id, job_json), ToolJobSnapshot, raw=raw)
-                cold_node = True
+    if cold and node and ok_session and _safe_text(run_id)[0] is not None:
+        # Do not hide a node that startup's snapshot validation would reject.
+        with suppress(ValueError):
+            parse_tool_job_snapshot(SavedToolJob(job_id, job_json), ToolJobSnapshot, raw=raw)
+            cold_node = True
     return (
         cold and not node,
         raw.get("returned_inline") is True,
@@ -345,12 +346,6 @@ def _backfill_rows(transaction: Transaction, predicate: str, key: str) -> Iterat
         rows = transaction.fetchall(next_page, (str(rows[-1]["job_id"]), _BACKFILL_BATCH_SIZE))
 
 
-def _backfill_cold_nodes(transaction: Transaction) -> None:
-    for job_id, job_json in _backfill_rows(transaction, TOOL_JOB_HOT, "job_id/*bytes*/"):
-        if _extract_metadata(job_id, job_json)[-1]:
-            transaction.execute("UPDATE tool_jobs SET cold_node = TRUE WHERE job_id = ?", (job_id,))
-
-
 # LEGACY_COMPAT: consumed terminal workflow nodes indexed as hot.
 # Legacy format: the startup index includes every workflow node, even consumed and terminal.
 # Last legacy release: v2026.12.792 (pinned base); the cold_node projection is unreleased.
@@ -363,30 +358,27 @@ def upgrade_tool_jobs_metadata(transaction: Transaction, inspector: SchemaInspec
     if not columns:
         return
     index_query = (
-        "SELECT name FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'tool_jobs' AND name"
+        "SELECT name FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'tool_jobs'"
         if inspector.dialect is SQLITE_DIALECT
-        else "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'tool_jobs' "
-        "AND indexname"
+        else "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'tool_jobs'"
     )
-    placeholders = ", ".join("?" for _ in _OBSOLETE_INDEXES)
-    indexes = transaction.fetchset(f"{index_query} IN ({placeholders})", _OBSOLETE_INDEXES)
-    if columns >= _METADATA_COLUMNS and not indexes:
-        return
+    indexes = {str(name) for (name,) in transaction.fetchset(index_query)}
     for name, ddl in TOOL_JOB_METADATA_COLUMNS:
         if name not in columns:
             transaction.execute(f"ALTER TABLE tool_jobs ADD COLUMN {name} {ddl}")
-    if "session_id" not in columns or ("tool_jobs_list",) in indexes:
+    if "session_id" not in columns or "tool_jobs_list" in indexes:
         for job_id, job_json in _backfill_rows(transaction, "session_id IS NULL", "job_id"):
             transaction.execute(
                 f"UPDATE tool_jobs SET {_METADATA_SET_SQL} WHERE job_id = ?",  # noqa: S608 - fixed columns
                 (*_extract_metadata(job_id, job_json), job_id),
             )
-    if "session_id" in columns and ("cold_node" not in columns or ("tool_jobs_startup",) in indexes):
-        _backfill_cold_nodes(transaction)
+    if "session_id" in columns and ("cold_node" not in columns or "tool_jobs_startup" in indexes):
+        for job_id, job_json in _backfill_rows(transaction, TOOL_JOB_HOT, "job_id/*bytes*/"):
+            if _extract_metadata(job_id, job_json)[_COLD_NODE_COLUMN_INDEX]:
+                transaction.execute("UPDATE tool_jobs SET cold_node = TRUE WHERE job_id = ?", (job_id,))
     # An unqualified PostgreSQL name can otherwise resolve to an index in a fallback schema.
-    for name in _OBSOLETE_INDEXES:
-        if (name,) in indexes:
-            transaction.execute(f"DROP INDEX {name}")
+    for name in sorted(indexes.intersection(_OBSOLETE_INDEXES)):
+        transaction.execute(f"DROP INDEX {name}")
 
 
 def take_ownership(transaction: Transaction, runtime_generation: str) -> None:
