@@ -12,9 +12,7 @@ import queue
 import re
 import sys
 import traceback
-from contextlib import contextmanager
 from datetime import UTC, datetime
-from inspect import iscoroutinefunction
 from io import StringIO
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -24,10 +22,10 @@ import structlog
 from mindroom.redaction import REDACTED, REPORT_VIEW_LINK_SEGMENT, redact_log_event, redact_sensitive_text
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable
     from contextlib import AbstractContextManager
     from types import TracebackType
-    from typing import Literal, TextIO
+    from typing import TextIO
 
     from structlog.typing import ExceptionRenderer, ExcInfo, Processor
 
@@ -38,14 +36,10 @@ __all__ = [
     "configure_default_logging",
     "current_log_file",
     "exception_frames",
-    "failure_log_fields",
     "get_logger",
-    "log_explicit_tool_result",
     "setup_logging",
     "setup_subprocess_logging",
     "subprocess_logging_env",
-    "tool_log_details",
-    "tool_payload_log_guard",
     "use_library_logging",
     "uses_default_logging",
 ]
@@ -53,43 +47,6 @@ __all__ = [
 _LOG_LEVEL_ENV = "LOG_LEVEL"
 _LOG_FORMAT_ENV = "MINDROOM_LOG_FORMAT"
 _LOGGER_LEVELS_ENV = "MINDROOM_LOGGER_LEVELS"
-
-_TOOL_LOG_VETO: contextvars.ContextVar[Callable[[], bool] | None] = contextvars.ContextVar(
-    "mindroom_tool_log_veto",
-    default=None,
-)
-
-
-@contextmanager
-def tool_payload_log_guard(vetoed: Callable[[], bool]) -> Iterator[None]:
-    """Check the caller's policy at emission, including in copied sync tool contexts."""
-    token = _TOOL_LOG_VETO.set(vetoed)
-    try:
-        yield
-    finally:
-        _TOOL_LOG_VETO.reset(token)
-
-
-def _tool_payload_logging_vetoed() -> bool:
-    vetoed = _TOOL_LOG_VETO.get()
-    return vetoed is not None and vetoed()
-
-
-def tool_log_details(**fields: str | bool | Callable[[], str]) -> dict[str, str | bool]:
-    """Keep explicitly supplied log details only when tool payload logging is not vetoed."""
-    if _tool_payload_logging_vetoed():
-        return {}
-    return {name: value if isinstance(value, (str, bool)) else value() for name, value in fields.items()}
-
-
-def _filter_httpx_request_log(record: logging.LogRecord) -> bool:
-    """Omit HTTPX's outgoing URL line during protected tool execution."""
-    return not (
-        record.levelno == logging.INFO
-        and isinstance(record.msg, str)
-        and record.msg.startswith("HTTP Request: ")
-        and _tool_payload_logging_vetoed()
-    )
 
 
 _DEFAULT_LOGGER_LEVELS = {
@@ -642,69 +599,23 @@ def exception_frames(error: BaseException) -> list[str]:
     ]
 
 
-def failure_log_fields(
-    error: BaseException,
-    *,
-    vetoed: bool,
-    detail: bool = False,
-    traceback: Literal["implicit", "explicit"] | None = None,
-) -> dict[str, str | bool]:
-    """Shape a diagnostic without rendering a protected failure or enabling its implicit traceback."""
-    fields: dict[str, str | bool] = {}
-    if vetoed:
-        fields["error_type"] = type(error).__name__
-    elif detail:
-        fields["error"] = str(error)
-    if traceback == "explicit" or (traceback == "implicit" and vetoed):
-        fields["exc_info"] = not vetoed
-    return fields
-
-
-_TOOL_LOG_METHODS = {"debug", "info", "warning", "warn", "error", "exception", "critical", "fatal", "log", "msg"}
-
-
 class _Logger:
     """A logger that follows structlog's configuration, or after `use_library_logging` MindRoom's own processors."""
 
-    def __init__(self, name: str, backend: structlog.stdlib.BoundLogger | None = None) -> None:
+    def __init__(self, name: str) -> None:
         self._name = name
-        self._bound_backend = backend
-        self._configured_logger = structlog.get_logger(name) if backend is None else None
+        self._configured_logger = structlog.get_logger(name)
 
-    def __reduce__(self) -> tuple[type[_Logger], tuple[str, structlog.stdlib.BoundLogger | None]]:
-        """Reconstruct the proxy without fetching attributes before initialization."""
-        return _Logger, (self._name, self._bound_backend)
-
-    def _backend(self) -> structlog.stdlib.BoundLogger:
-        if self._bound_backend is not None:
-            return self._bound_backend
-        if _library_logging:
-            # Built here rather than from structlog's configuration, which the program owns and may set to anything.
-            return structlog.stdlib.BoundLogger(logging.getLogger(self._name), _LIBRARY_PROCESSORS, {})
-        return cast("structlog.stdlib.BoundLogger", self._configured_logger)
+    def __reduce__(self) -> tuple[type[_Logger], tuple[str]]:
+        """Pickle and copy by name, since `__getattr__` cannot serve a copy whose attributes are not set yet."""
+        return _Logger, (self._name,)
 
     def __getattr__(self, attribute: str) -> object:
-        method = getattr(self._backend(), attribute)
-        if not self._name.startswith(("mindroom.tools.", "mindroom.custom_tools.")):
-            return method
-        if attribute in {"bind", "new", "unbind", "try_unbind"}:
-            return lambda *args, **kwargs: _Logger(self._name, method(*args, **kwargs))
-        # Even an already rendered event or an implicit exception traceback can contain the payload.
-        if attribute.removeprefix("a") not in _TOOL_LOG_METHODS:
-            return method
-        if iscoroutinefunction(method):
-
-            async def emit(*args: object, **kwargs: object) -> None:
-                if not _tool_payload_logging_vetoed():
-                    await method(*args, **kwargs)
-
-            return emit
-        return lambda *args, **kwargs: None if _tool_payload_logging_vetoed() else method(*args, **kwargs)
-
-
-def log_explicit_tool_result(name: str, event: str, *, results: str) -> None:
-    """Emit one result event expressly enabled in the tool's settings, not its request diagnostics."""
-    _Logger(name)._backend().info(event, results=results)
+        if _library_logging:
+            # Built here rather than from structlog's configuration, which the program owns and may set to anything.
+            logger = structlog.stdlib.BoundLogger(logging.getLogger(self._name), _LIBRARY_PROCESSORS, {})
+            return getattr(logger, attribute)
+        return getattr(self._configured_logger, attribute)
 
 
 def get_logger(name: str = __name__) -> structlog.stdlib.BoundLogger:
@@ -732,4 +643,3 @@ if not structlog.is_configured():
 logging.getLogger("uvicorn.access").addFilter(_scrub_request_record)
 logging.getLogger("uvicorn.error").addFilter(_scrub_request_record)
 logging.getLogger("nio.crypto.log").addFilter(_scrub_olm_validation_record)
-logging.getLogger("httpx").addFilter(_filter_httpx_request_log)

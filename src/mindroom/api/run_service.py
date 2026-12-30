@@ -46,7 +46,7 @@ from mindroom.shell.background_scope import ShellBackgroundScope, bind_shell_bac
 from mindroom.tool_system.call_record import format_recorded_tool_call, recording_tool_calls
 from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.events import ToolTraceEntry
-from mindroom.tool_system.runtime_context import detached_tool_scope, live_config_context, payload_logging_vetoed
+from mindroom.tool_system.runtime_context import detached_tool_scope, live_config_context
 from mindroom.usage.settlement import price_run_usage
 
 if TYPE_CHECKING:
@@ -346,18 +346,10 @@ class RunService:
                     ending = await self._resume(live, saved, current_config(self.app, self.paths))
                     assert isinstance(ending, _Ending)
             elif (error := live.turn.exception()) is not None:
-                config = None
-                with suppress(Exception):
-                    config = current_config(self.app, self.paths)
-                vetoed = config is None or payload_logging_vetoed(
-                    config,
-                    row.agent,
-                    known_principal=row.agent,
-                    logging_config_provider=lambda: config,
-                )
-                logger.error("API run failed", run_id=row.id, exc_info=False if vetoed else error)
+                logger.error("API run failed", run_id=row.id, exc_info=error)
                 cost = None
                 with suppress(Exception):
+                    config = current_config(self.app, self.paths)
                     cost = (await _recover(row, config, self.paths)).cost if config else None
                 ending = _Ending("failed", redact_sensitive_text(failure_text(error)), cost)
             else:

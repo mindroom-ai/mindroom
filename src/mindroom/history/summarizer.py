@@ -55,7 +55,6 @@ from mindroom.prompts import COMPACTION_SUMMARY_PROMPT
 from mindroom.providers import registry as provider_registry
 from mindroom.timing import timed
 from mindroom.token_counting.counts import count, utf8_byte_bound
-from mindroom.tool_system.runtime_context import payload_logging_vetoed
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
@@ -85,7 +84,6 @@ _FORK_FALLBACK_REASONS: tuple[tuple[type[Exception], str], ...] = (
     (ProviderError, "provider_error"),
 )
 _FOCUS_BUDGET_ERROR = "Not enough summary input budget; shorten focus and try again."
-_warning_payload_vetoed = partial(payload_logging_vetoed, provider_warnings=True)
 _SUMMARY_STRUCTURE_CORRECTION = (
     "\n\nThe previous response missed the requested format. Return only the summary, "
     "with text under each Markdown heading."
@@ -139,7 +137,6 @@ class Summarizer:
     focus_tokens: int = 0
     focus_directive: str = ""
     allow_warm_fork: bool = True
-    payload_vetoed: Callable[[], bool] = _warning_payload_vetoed
 
     @property
     def _request_prompt(self) -> str:
@@ -220,23 +217,14 @@ def _load_compaction_model(
         )
 
 
-def _warn_model_load_failure(
-    session_id: str,
-    scope: HistoryScope,
-    primary: str,
-    name: str,
-    error: Exception,
-    *,
-    payload_vetoed: Callable[[], bool],
-) -> None:
+def _warn_model_load_failure(session_id: str, scope: HistoryScope, primary: str, name: str, error: Exception) -> None:
     logger.warning(
         "Compaction model failed to load; trying any remaining candidates",
         session_id=session_id,
         scope=scope.key,
         compaction_model=primary,
         model_name=name,
-        error_type=type(error).__name__,
-        error=None if payload_vetoed() else failure_text(error),
+        error=failure_text(error),
     )
 
 
@@ -283,12 +271,6 @@ def load_summarizer(  # noqa: C901 - Keep route planning and initial provider pr
     primary = plan.compaction_model_name
     active_config = active_config or config
     active_route = active_config.models.get(plan.active_model_name)
-    agent_name = execution_identity.agent_name if execution_identity is not None else scope.scope_id
-    bound_scope = current_ai_policy_scope()
-
-    def payload_vetoed() -> bool:
-        return _warning_payload_vetoed(config, agent_name, bound_scope=bound_scope)
-
     models: list[SummaryModel] = []
     primary_error: Exception | None = None
     with refresh_active_ai_policy_scope(config):
@@ -343,7 +325,7 @@ def load_summarizer(  # noqa: C901 - Keep route planning and initial provider pr
                         if isinstance(exc, AIPolicyError):
                             raise
                         primary_error = exc
-                    _warn_model_load_failure(session_id, scope, primary, name, exc, payload_vetoed=payload_vetoed)
+                    _warn_model_load_failure(session_id, scope, primary, name, exc)
                     continue
             models.append(candidate)
     if not models:
@@ -368,7 +350,6 @@ def load_summarizer(  # noqa: C901 - Keep route planning and initial provider pr
         allow_warm_fork=(
             plan.can_summarize_on_active_connection and (primary_error is None or first.model is active_model)
         ),
-        payload_vetoed=payload_vetoed,
     )
 
 
@@ -535,22 +516,16 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
             and (state.fork_only or not any(fb.eligible is None or fb.eligible() for fb in state.fallbacks))
         ):
             raise
-        error = None if summarizer.payload_vetoed() else failure_text(exc)
         if state.fork_only:
-            log_outcome(
-                "Compaction fork failed",
-                compaction_strategy="fork",
-                error_type=type(exc).__name__,
-                error=error,
-            )
+            log_outcome("Compaction fork failed", compaction_strategy="fork", error=failure_text(exc))
             raise
         state.warm_failure = exc
+        fork_fallback_reason = _fork_fallback_reason(exc)
         log_outcome(
             "Compaction fork failed; falling back to XML summary",
             compaction_strategy="xml",
-            fork_fallback_reason=_fork_fallback_reason(exc),
-            error_type=type(exc).__name__,
-            error=error,
+            fork_fallback_reason=fork_fallback_reason,
+            error=failure_text(exc),
         )
         return None
 
@@ -653,14 +628,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
         try:
             candidate = await asyncio.to_thread(route.load) if route.loader is not None else route
         except Exception as exc:
-            _warn_model_load_failure(
-                summarizer.session_id,
-                summarizer.scope,
-                summarizer.model.name,
-                route.name,
-                exc,
-                payload_vetoed=summarizer.payload_vetoed,
-            )
+            _warn_model_load_failure(summarizer.session_id, summarizer.scope, summarizer.model.name, route.name, exc)
             continue
         provider = candidate.model
         assert provider is not None
@@ -758,12 +726,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                 if committed_work.is_set():
                     raise
                 fields["duration_ms"] = _elapsed_ms(started)
-                logger.warning(
-                    "Compaction summary chunk failed",
-                    **fields,
-                    error_type=type(exc).__name__,
-                    error=None if summarizer.payload_vetoed() else failure_text(exc),
-                )
+                logger.warning("Compaction summary chunk failed", **fields, error=failure_text(exc))
                 correct_structure = isinstance(exc, _CompactionSummaryStructureError)
                 if isinstance(exc, AIPolicyError) and candidate.eligible is not None:
                     break

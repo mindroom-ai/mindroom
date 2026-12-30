@@ -44,7 +44,6 @@ from mindroom.knowledge_graph.store import StaleGraphScopeError, record_knowledg
 from mindroom.knowledge_graph.usage import UsageTarget
 from mindroom.logging_config import get_logger
 from mindroom.session_storage.agent_storage import create_session_storage
-from mindroom.tool_system.runtime_context import payload_logging_vetoed
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -169,11 +168,10 @@ def _back_off(entry: IngestionSessionState, now: float) -> None:
     back_off(entry, now, first_seconds=_FIRST_RETRY_SECONDS, max_seconds=_MAX_RETRY_SECONDS)
 
 
-def _report_failure(message: str, exc: Exception, *, payload_vetoed: bool = False, **context: str) -> None:
-    kind = type(exc).__name__
-    logger.warning(message, error=kind if payload_vetoed else f"{kind}: {str(exc)[:200]}", **context)
+def _report_failure(message: str, exc: Exception, **context: str) -> None:
+    logger.warning(message, error=f"{type(exc).__name__}: {str(exc)[:200]}", **context)
     # Health is unauthenticated and error text can quote conversation content, so it gets only the failure's kind.
-    record_knowledge_graph_failure(f"{message}: {kind}")
+    record_knowledge_graph_failure(f"{message}: {type(exc).__name__}")
 
 
 @dataclass
@@ -264,17 +262,10 @@ class KnowledgeGraphIngestionWorker:
         self._clean = {name: clean for name, clean in self._clean.items() if name in self._listed}
         return scopes
 
-    def _payload_vetoed(self, scope: GraphScope) -> bool:
-        return payload_logging_vetoed(
-            agent_name=scope.agent_name,
-            known_principal=scope.agent_name,
-            logging_config_provider=self.config_provider,
-        )
-
     def _hold_failure(self, scope: GraphScope, message: str, exc: Exception) -> None:
         """Report a graph's failure and keep health failing until its next clean pass, however others' passes end."""
         self._clean[scope.graph_name] = False
-        _report_failure(message, exc, agent=scope.agent_name, payload_vetoed=self._payload_vetoed(scope))
+        _report_failure(message, exc, agent=scope.agent_name)
 
     async def _ingest_graph(self, config: Config, scope: GraphScope, *, now: float) -> bool:
         """Ingest up to ``max_sessions_per_cycle`` of one graph's idle conversations with new turns, in a held place.
@@ -506,7 +497,6 @@ class KnowledgeGraphIngestionWorker:
                 "Knowledge graph dropped an episode it could not extract",
                 agent=scope.agent_name,
                 episode=rendered.episode.name,
-                exc_info=not self._payload_vetoed(scope),
             )
             dropped = True
         # Every piece records its progress, added or dropped, so a retry never repeats it.

@@ -47,7 +47,7 @@ from mindroom.background_tasks import create_background_task
 from mindroom.llm.media import canonical_mime_type, is_text_mime_type
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest
-from mindroom.logging_config import bound_log_context, tool_payload_log_guard
+from mindroom.logging_config import bound_log_context
 from mindroom.prompt_message_tags import parse_msg_tags
 from tests.providers.anthropic_family_support import claude_turn, route_provider, sse_reply
 from tests.providers.golden_support import Wire
@@ -671,33 +671,20 @@ def test_register_local_attachment_does_not_follow_links_below_source_root(tmp_p
     assert not (tmp_path / "attachments").exists()
 
 
-@pytest.mark.parametrize("protected", [False, True], ids=["inherited", "protected"])
-@pytest.mark.parametrize("source_exists", [True, False], ids=["over-limit", "missing-source"])
 def test_register_local_attachment_rejects_sources_over_the_media_limit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    protected: bool,
-    source_exists: bool,
 ) -> None:
-    """Retain neither oversized nor missing files, and protect the path even in an OS error."""
+    """Retaining a copy must not let an oversized or sparse source consume primary storage."""
     monkeypatch.setattr(media_module, "RETAINED_MEDIA_MAX_BYTES", 5)
-    source = tmp_path / "synthetic-retention-input.bin"
-    if source_exists:
-        source.write_bytes(b"123456")
+    source = tmp_path / "large.bin"
+    source.write_bytes(b"123456")
 
-    with tool_payload_log_guard(lambda: protected), structlog.testing.capture_logs() as logs:
-        record = register_local_attachment(tmp_path, source, kind="file", attachment_id="att_large")
+    record = register_local_attachment(tmp_path, source, kind="file", attachment_id="att_large")
 
     assert record is None
     assert not any((tmp_path / "incoming_media").iterdir())
     assert load_attachment(tmp_path, "att_large") is None
-    [failure] = [event for event in logs if event["event"] == "Attachment file cannot be retained"]
-    assert failure["kind"] == "file"
-    if protected:
-        assert source.name not in str(logs)
-    else:
-        assert failure["path"] == str(source)
-        assert ("retained media size limit" if source_exists else source.name) in failure["error"]
 
 
 def test_load_attachment_rejects_records_outside_retained_media(tmp_path: Path) -> None:

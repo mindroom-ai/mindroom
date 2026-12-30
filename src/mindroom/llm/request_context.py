@@ -10,13 +10,11 @@ from __future__ import annotations
 import base64
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import asdict, dataclass, fields, is_dataclass, replace
+from dataclasses import asdict, dataclass, fields, is_dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
-
-    from mindroom.config.main import Config
 
 __all__ = [
     "REQUEST_ATTRIBUTION_FIELDS",
@@ -24,10 +22,8 @@ __all__ = [
     "RequestAttribution",
     "apply_request_headers",
     "bind_llm_request_log_context",
-    "bind_logging_config",
     "bind_request_headers",
     "current_llm_request_log_context",
-    "current_logging_config_provider",
     "has_bound_request_headers",
     "json_safe",
 ]
@@ -35,15 +31,7 @@ __all__ = [
 type _JSONScalar = str | int | float | bool | None
 type JSONValue = _JSONScalar | list["JSONValue"] | dict[str, "JSONValue"]
 
-
-@dataclass(frozen=True, slots=True)
-class _RequestContext:
-    attribution: dict[str, JSONValue] | None = None
-    logging_config_provider: Callable[[], Config | None] | None = None
-
-
-_EMPTY_REQUEST_CONTEXT = _RequestContext()
-_REQUEST_CONTEXT = ContextVar("mindroom_llm_request_log_context", default=_EMPTY_REQUEST_CONTEXT)
+_REQUEST_CONTEXT = ContextVar[dict[str, JSONValue] | None]("mindroom_llm_request_log_context", default=None)
 _REQUEST_HEADERS: ContextVar[Callable[[], Mapping[str, str]] | None] = ContextVar(
     "mindroom_llm_request_headers",
     default=None,
@@ -92,30 +80,14 @@ def json_safe(value: object) -> JSONValue:
 
 def current_llm_request_log_context() -> dict[str, JSONValue]:
     """Return a detached copy of the request-log context bound to the current task."""
-    return cast("dict[str, JSONValue]", json_safe(_REQUEST_CONTEXT.get().attribution or {}))
+    return cast("dict[str, JSONValue]", json_safe(_REQUEST_CONTEXT.get() or {}))
 
 
 @contextmanager
 def bind_llm_request_log_context(**context: object) -> Iterator[None]:
     """Bind per-run request metadata so log entries can be attributed later; None values are left out."""
     bound = {key: json_safe(value) for key, value in context.items() if value is not None}
-    current = _REQUEST_CONTEXT.get()
-    token = _REQUEST_CONTEXT.set(replace(current, attribution={**(current.attribution or {}), **bound}))
-    try:
-        yield
-    finally:
-        _REQUEST_CONTEXT.reset(token)
-
-
-def current_logging_config_provider() -> Callable[[], Config | None] | None:
-    """Return the logging-only live source without reading or serializing its value."""
-    return _REQUEST_CONTEXT.get().logging_config_provider
-
-
-@contextmanager
-def bind_logging_config(provider: Callable[[], Config | None] | None) -> Iterator[None]:
-    """Bind a live config source only for debug and diagnostic logging decisions."""
-    token = _REQUEST_CONTEXT.set(replace(_REQUEST_CONTEXT.get(), logging_config_provider=provider))
+    token = _REQUEST_CONTEXT.set({**(_REQUEST_CONTEXT.get() or {}), **bound} or None)
     try:
         yield
     finally:

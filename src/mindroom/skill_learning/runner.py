@@ -19,7 +19,7 @@ from mindroom.background_tasks import create_background_task, retry_delay_second
 from mindroom.constants import DEFAULT_COMPACTION_TIMEOUT_SECONDS, SKIP_MENTIONS_KEY
 from mindroom.entity_resolution import persisted_bot_user_ids
 from mindroom.history.run_visibility import is_model_history_visible_run
-from mindroom.llm.request_context import bind_llm_request_log_context, bind_logging_config
+from mindroom.llm.request_context import bind_llm_request_log_context
 from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.matrix.client_delivery import send_message_result
 from mindroom.matrix.message_builder import build_message_content
@@ -45,7 +45,6 @@ from mindroom.skill_learning.transcript import (
     turn_p3_evidence,
     unreviewed_runs,
 )
-from mindroom.tool_system.runtime_context import payload_logging_vetoed
 from mindroom.tool_system.skills import agent_workspace_skills_root
 
 if TYPE_CHECKING:
@@ -166,7 +165,6 @@ class SkillReviewRunner:
 
     runtime_paths: RuntimePaths
     bot_provider: Callable[[str], _NoticeBot | None]
-    logging_config_provider: Callable[[], Config | None] | None = None
     _watermarks: OrderedDict[str, str] = field(default_factory=OrderedDict, init=False)
     _last_attempt_at: OrderedDict[str, float] = field(default_factory=OrderedDict, init=False)
     _pending: OrderedDict[str, P3Evidence] = field(default_factory=OrderedDict, init=False)
@@ -366,11 +364,7 @@ class SkillReviewRunner:
         progress = ReviewProgress()
         log_context = _review_log_context(scope, correlation_id)
         try:
-            with (
-                bind_logging_config(self.logging_config_provider),
-                bound_log_context(**log_context),
-                bind_llm_request_log_context(**log_context),
-            ):
+            with bound_log_context(**log_context), bind_llm_request_log_context(**log_context):
                 skills_root = await self._run_review(config, scope, transcript, lifetime, progress)
         except asyncio.CancelledError:
             if not progress.changes and self._last_attempt_at.get(key) == attempt_at:
@@ -442,14 +436,10 @@ class SkillReviewRunner:
                 before=outcome.before,
                 after=outcome.after,
                 backup_path=outcome.backup_path,
-                summary=None if payload_logging_vetoed(config, scope.agent) else outcome.summary,
+                summary=outcome.summary,
             )
 
-        with (
-            bind_logging_config(self.logging_config_provider),
-            bound_log_context(**log_context),
-            bind_llm_request_log_context(**log_context),
-        ):
+        with bound_log_context(**log_context), bind_llm_request_log_context(**log_context):
             try:
                 settings = config.agents[scope.agent].skill_learning
                 model_name = editor_model_name(config, self.runtime_paths, scope.agent, scope.identity)
@@ -511,7 +501,7 @@ class SkillReviewRunner:
                 logger.warning(
                     "Automatic skill compaction failed",
                     skill=outcome.name,
-                    error=None if payload_logging_vetoed(config, scope.agent) else outcome.error,
+                    error=outcome.error,
                     backoff=backoff,
                 )
 
@@ -555,10 +545,7 @@ class SkillReviewRunner:
             logger.info("Skill review reached its timeout")
             return None
         except Exception:
-            logger.exception(
-                "Skill review failed",
-                exc_info=not payload_logging_vetoed(config, scope.agent),
-            )
+            logger.exception("Skill review failed")
             return None
         finally:
             # The notice runs on its own, so a new response that stops the review after its writes landed cannot stop

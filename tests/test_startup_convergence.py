@@ -1506,13 +1506,7 @@ async def test_background_passes_preserve_ambiguous_legacy_cursors_across_restar
     now = max(updated_at for _, updated_at in active.list_updated_sessions(since=0)) + 300
     redacted = AsyncMock(return_value=frozenset())
     plan = _FlushPlan.build(config)
-    flush_worker = _MemoryAutoFlushWorker(
-        paths,
-        redacted,
-        lambda: plan,
-        logging_config_provider=lambda: config,
-        clock=lambda: now,
-    )
+    flush_worker = _MemoryAutoFlushWorker(paths, redacted, lambda: plan, clock=lambda: now)
     graph_worker = KnowledgeGraphIngestionWorker(paths, lambda: config, Mock(spec=GraphStore), redacted)
     with (
         patch("mindroom.memory.auto_flush._extract_memory_summary", return_value=None) as extract,
@@ -1573,13 +1567,7 @@ async def test_postgres_workers_leave_ambiguous_sqlite_progress_for_startup(
     now = max(updated_at for _, updated_at in postgres.list_updated_sessions(since=0)) + 300
     redacted = AsyncMock(return_value=frozenset())
     plan = _FlushPlan.build(config)
-    flush_worker = _MemoryAutoFlushWorker(
-        paths,
-        redacted,
-        lambda: plan,
-        logging_config_provider=lambda: config,
-        clock=lambda: now,
-    )
+    flush_worker = _MemoryAutoFlushWorker(paths, redacted, lambda: plan, clock=lambda: now)
     graph_worker = KnowledgeGraphIngestionWorker(paths, lambda: config, Mock(spec=GraphStore), redacted)
     with patch("mindroom.memory.auto_flush._extract_memory_summary", return_value=None) as extract:
         try:

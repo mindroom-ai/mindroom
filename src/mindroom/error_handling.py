@@ -31,12 +31,11 @@ from mindroom.origins import configured_public_url
 from mindroom.providers.login_notices import connections_model_accounts_url
 from mindroom.providers.names import display_provider_name
 from mindroom.redaction import REDACTED, redact_sensitive_text
-from mindroom.tool_system.runtime_context import current_execution_identity, payload_logging_vetoed
+from mindroom.tool_system.runtime_context import current_execution_identity
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
 __all__ = [
@@ -490,7 +489,6 @@ def log_reply_error(
     error: Exception,
     agent_name: str | None = None,
     *,
-    config: Config | None = None,
     runtime_paths: RuntimePaths | None = None,
     model_label: str | None = None,
     provider: str | None = None,
@@ -500,13 +498,12 @@ def log_reply_error(
         return describe_reply_error(error)  # The gate already logged the block.
     provider_error = error if isinstance(error, ProviderError) else None
     log = logger.warning if isinstance(error, ModelSafeguardRefusal) else logger.error
-    vetoed = payload_logging_vetoed(config, agent_name)
 
     log(
         "agent_error",
         agent=agent_name or "agent",
         error_type=type(error).__name__,
-        error=None if vetoed else repr(error),
+        error=repr(error),
         error_code=provider_error.code if provider_error else None,
         status_code=provider_error.status_code if provider_error else None,
         provider=provider_error.provider if provider_error else None,

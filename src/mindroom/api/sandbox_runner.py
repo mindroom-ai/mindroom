@@ -56,7 +56,7 @@ from mindroom.config.yaml_includes import load_yaml_config_source
 from mindroom.constants import EXECUTION_ENV_TOOL_NAMES
 from mindroom.credentials.manager import CredentialsManager, get_runtime_credentials_manager, load_scoped_credentials
 from mindroom.file_access import agent_file_access
-from mindroom.logging_config import get_logger, tool_payload_log_guard
+from mindroom.logging_config import get_logger
 from mindroom.media_delivery import view_agent_image
 from mindroom.oauth.providers import OAuthConnectionRequired, oauth_connection_required_payload
 from mindroom.runtime_env_policy import (
@@ -1051,8 +1051,7 @@ def _worker_failure(error: Exception) -> WorkerFailure:
         return WorkerFailure(error=str(error.detail), failure_kind="tool")
     if isinstance(error, sandbox_worker_prep.WorkerRequestPreparationError):
         return WorkerFailure(error=str(error), failure_kind=error.failure_kind)
-    # Worker processes do not own the caller's live debug policy.
-    logger.warning("sandbox_execute_failed", error_type=type(error).__name__)
+    logger.exception("sandbox_execute_failed")
     return WorkerFailure(error=f"Sandbox execution failed: {type(error).__name__}: {error}", failure_kind="worker")
 
 
@@ -1117,18 +1116,16 @@ async def _run_toolkit_entrypoint(
     args: list[Any],
     kwargs: dict[str, Any],
 ) -> object:
-    # No worker body, including a retained browser call, has the caller's live logging policy.
-    with tool_payload_log_guard(lambda: True):
-        if not requires_connect(toolkit):
-            return await _call_entrypoint(entrypoint, args, kwargs)
+    if not requires_connect(toolkit):
+        return await _call_entrypoint(entrypoint, args, kwargs)
 
-        # Connect and close can block on a slow database like any tool function. A connect that failed or was
-        # cancelled partway may still hold a connection, so close runs on every path.
-        try:
-            await _call_entrypoint(toolkit.connect, [], {})
-            return await _call_entrypoint(entrypoint, args, kwargs)
-        finally:
-            await _call_entrypoint(toolkit.close, [], {})
+    # Connect and close can block on a slow database like any tool function. A connect that failed or was
+    # cancelled partway may still hold a connection, so close runs on every path.
+    try:
+        await _call_entrypoint(toolkit.connect, [], {})
+        return await _call_entrypoint(entrypoint, args, kwargs)
+    finally:
+        await _call_entrypoint(toolkit.close, [], {})
 
 
 def _runtime_paths_for_runner_agent_paths(runtime_paths: RuntimePaths) -> RuntimePaths:
@@ -1505,7 +1502,7 @@ async def _invoke_resolved_entrypoint(
                 "sandbox_tool_execution_failed",
                 tool_name=prepared.tool_name,
                 function_name=prepared.function_name,
-                error_type=type(exc).__name__,
+                exc_info=True,
             )
             return ExecuteResponse(
                 ok=False,

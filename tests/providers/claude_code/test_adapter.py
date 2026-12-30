@@ -1647,12 +1647,7 @@ async def test_a_call_to_a_tool_mindroom_did_not_offer_is_left_to_claude_code(
     events: list[StreamEvent] = []
     request = ModelRequest(messages=[user("Look up the markers.")], tools=[LOOKUP])
 
-    with capture_logs() as logs:
-        await asyncio.wait_for(drain_into(events, cli.provider(), request), 10)
-
-    [warning] = [entry for entry in logs if entry["event"] == "claude_code_unoffered_tool_called"]
-    assert warning["log_level"] == "warning"
-    assert expected not in str(warning)
+    await asyncio.wait_for(drain_into(events, cli.provider(), request), 10)
 
     assert not any(isinstance(event, ToolCallReady) for event in events)
     completed = [event for event in events if isinstance(event, TurnCompleted)]
@@ -1931,30 +1926,6 @@ async def test_a_conversation_that_starts_over_gives_the_slot_of_its_idle_proces
 
     assert [session.answer.text for session in SESSIONS.resting.values() if session.answer] == ["Two."]
     assert len(cli.events("exit")) == 1
-
-
-async def test_a_reused_cli_logs_stderr_length_without_echoing_text(
-    tmp_path: Path,
-    capfd: pytest.CaptureFixture[str],
-) -> None:
-    echo = "invented stderr echo of a tool result"
-    cli = fake_cli(tmp_path, {"turns": [text_turn("One."), text_turn("Two.", stderr=echo)]})
-    provider = cli.provider(execution_identity=CONVERSATION)
-    messages = [user("Hi")]
-    first = await complete(provider, ModelRequest(messages=messages))
-
-    with capture_logs() as logs:
-        second = await complete(provider, ModelRequest(messages=[*messages, first.message, user("More?")]))
-        # The SDK's stderr reader runs independently of its reply reader.
-        async with asyncio.timeout(5):
-            while not any(entry["event"] == "claude_code_stderr" for entry in logs):  # noqa: ASYNC110
-                await asyncio.sleep(0.01)
-
-    assert (first.content, second.content) == ("One.", "Two.")
-    assert len(cli.events("spawn")) == 1
-    assert echo not in capfd.readouterr().err
-    assert echo not in str(logs)
-    assert [entry["length"] for entry in logs if entry["event"] == "claude_code_stderr"] == [len(echo)]
 
 
 @pytest.mark.parametrize(

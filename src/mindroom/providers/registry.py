@@ -27,7 +27,6 @@ from mindroom.config.models import (
 )
 from mindroom.llm.errors import AuthenticationFailed, ModelStageError, ProviderError
 from mindroom.llm.provider import ModelRequest
-from mindroom.llm.request_context import current_logging_config_provider
 from mindroom.logging_config import get_logger
 from mindroom.providers.anthropic.settings import ACCEPTED_KEYS as CLAUDE_ACCEPTED_KEYS
 from mindroom.providers.anthropic.settings import ENDPOINT_VARIABLES as CLAUDE_ENDPOINT_VARIABLES
@@ -54,7 +53,6 @@ from mindroom.providers.openai.build import (
 from mindroom.providers.openai.build import accepted_extra_kwargs as openai_accepted_extra_kwargs
 from mindroom.providers.openai.build import build_provider as build_openai_provider
 from mindroom.providers.openai.build import supports_tool_free_requests as openai_supports_tool_free_requests
-from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.providers.openai.codex_auth import (
     SHARED_CODEX_COOLDOWN_SCOPE,
     is_user_scoped_codex_model,
@@ -75,7 +73,7 @@ from mindroom.requester_identity import canonical_human_requester_id
 from mindroom.token_counting.families import counter_for_model
 from mindroom.tool_system.context_scope import current_budget_monitor, current_requester_id
 from mindroom.tool_system.plugins import model_stage_binding
-from mindroom.tool_system.runtime_context import live_runtime_config, logging_runtime_config, payload_logging_vetoed
+from mindroom.tool_system.runtime_context import live_runtime_config
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Mapping, Sequence
@@ -84,7 +82,7 @@ if TYPE_CHECKING:
     from mindroom.budgets.monitor import BudgetMonitor
     from mindroom.config.ai_policy import AIPurpose
     from mindroom.config.main import Config
-    from mindroom.config.models import DebugConfig, ModelConfig
+    from mindroom.config.models import ModelConfig
     from mindroom.constants import RuntimePaths
     from mindroom.llm.provider import ModelIdentity, ModelProvider, StreamEvent, TokenCounter
     from mindroom.providers.pipeline.fallback import FallbackEligibility
@@ -396,49 +394,29 @@ def _build_model_provider(
         msg = "The configured model stage does not match the publication"
         raise ModelStageError(msg)
     bound_scope = current_ai_policy_scope()
-    logging_config_provider = current_logging_config_provider()
-    agent_name = execution_identity.agent_name if execution_identity is not None else None
-
-    def payload_vetoed(*, provider_warnings: bool = False, snapshot: Config | None = None) -> bool:
-        return payload_logging_vetoed(
-            config,
-            agent_name,
-            bound_scope=bound_scope,
-            logging_config_provider=(lambda: snapshot) if snapshot is not None else logging_config_provider,
-            provider_warnings=provider_warnings,
-        )
-
-    def request_log_debug() -> DebugConfig | None:
-        live = logging_runtime_config(config, logging_config_provider=logging_config_provider) or config
-        return None if payload_vetoed(snapshot=live) else live.debug
-
-    warning_payload_vetoed = partial(payload_vetoed, provider_warnings=True)
-    build = partial(
-        _build_single_provider,
+    provider = _build_single_provider(
         config,
         runtime_paths,
+        model_name,
         execution_identity=execution_identity,
         purpose=purpose,
         bound_scope=bound_scope,
         binding=binding,
-        request_log_debug=request_log_debug,
-        warning_payload_vetoed=warning_payload_vetoed,
     )
-    provider = build(model_name)
     chain = _fallback_chain(
         config,
         runtime_paths,
         model_name,
         execution_identity=execution_identity,
+        purpose=purpose,
         references=fallback_models,
-        build_fallback=partial(build, fallback=True),
+        binding=binding,
     )
     if chain:
         stage = partial(
             fallback_stream,
             model_name=model_name,
             chain=chain,
-            payload_vetoed=warning_payload_vetoed,
             cooldown_key=_cooldown_key(
                 config,
                 model_name,
@@ -533,21 +511,37 @@ def _fallback_chain(
     model_name: str,
     *,
     execution_identity: ToolExecutionIdentity | None = None,
+    purpose: AIPurpose = "chat",
     references: Sequence[str] | None = None,
-    build_fallback: Callable[[str], ModelProvider],
+    binding: StageBinding | None,
 ) -> tuple[ChainModel, ...]:
     """Return the models ``model_name`` falls back to, in configured order, each built only when first tried.
 
     A fallback runs at the reasoning level of a ``name@level`` reference when it offers that level, else at its default.
     """
+    bound_scope = current_ai_policy_scope()
     chain: list[ChainModel] = []
     for reference in fallback_references(config.models, model_name) if references is None else references:
         candidate = config.models[reference]
+        # Built once per chain, on its first failover, and logged at debug since that happens per request.
+        build = cache(
+            partial(
+                _build_single_provider,
+                config,
+                runtime_paths,
+                reference,
+                execution_identity=execution_identity,
+                fallback=True,
+                purpose=purpose,
+                bound_scope=bound_scope,
+                binding=binding,
+            ),
+        )
         chain.append(
             ChainModel(
                 reference,
                 candidate.context_window,
-                cache(partial(build_fallback, reference)),
+                build,
                 cooldown_key=_cooldown_key(
                     config,
                     reference,
@@ -629,8 +623,6 @@ def _build_single_provider(
     purpose: AIPurpose,
     bound_scope: AIPolicyScope | None,
     binding: StageBinding | None,
-    request_log_debug: Callable[[], DebugConfig | None],
-    warning_payload_vetoed: Callable[[], bool],
     fallback: bool = False,
 ) -> ModelProvider:
     """Return the provider of the model configured as ``model_name`` alone, without its fallback chain."""
@@ -652,8 +644,6 @@ def _build_single_provider(
     model_stage = _stage(binding, model_name, adapter.identity) if binding else None
     if model_stage is not None and isinstance(adapter, ResponsesAdapter) and adapter.wire.store is None:
         adapter = replace(adapter, wire=replace(adapter.wire, store=False))
-    if isinstance(adapter, ChatAdapter):
-        adapter = replace(adapter, warning_payload_vetoed=warning_payload_vetoed)
     # A reference ``configured_model`` left in place has no value, so it must not be sent as the key.
     if variable := api_key_env_reference(model_config):
         adapter = WrappedProvider(adapter, partial(_unset_key_stage, variable=variable))
@@ -667,8 +657,7 @@ def _build_single_provider(
     request_log = RequestLog(
         model_name=model_name,
         configured_provider=model_config.provider,
-        debug=request_log_debug,
-        warning_payload_veto=warning_payload_vetoed,
+        debug=config.debug,
         storage_root=runtime_paths.storage_root,
         codex_usage_scope=user_codex_usage_scope(codex_owner, model_config.codex_connection) if codex_owner else None,
         claude_explicit_profile=(

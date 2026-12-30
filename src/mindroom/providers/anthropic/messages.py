@@ -159,13 +159,6 @@ _STRUCTURED_OUTPUTS_BETA = "structured-outputs-2025-11-13"
 # rejects a beta it does not take, so not on Bedrock; a request without a binding leaves out earlier turns' thinking
 # instead (``_replays_earlier_thinking``).
 _THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
-# The SDK's BetaThinkingDroppedInputTransformation.reason literals; wire responses can contain unchecked values.
-_THINKING_DROP_REASONS = (
-    "end_user_binding_mismatch",
-    "model_binding_mismatch",
-    "organization_binding_mismatch",
-    "prefix_binding_mismatch",
-)
 _VERTEX_ENDPOINTS = {
     "global": "https://aiplatform.googleapis.com/v1",
     "us": "https://aiplatform.us.rep.googleapis.com/v1",
@@ -448,11 +441,13 @@ class ClaudeProvider:
         transformations = response.input_transformations if isinstance(response, BetaMessage) else None
         dropped = [entry for entry in transformations or () if entry.type == "thinking_dropped"]
         if dropped:
+            # The model answered without that earlier reasoning; ``reasons`` says why: the context before it changed, or
+            # another model, organization, or end user produced it.
             logger.info(
                 "claude_replayed_thinking_dropped",
                 model_id=self.identity.id,
                 blocks=len(dropped),
-                reasons=sorted({entry.reason for entry in dropped if entry.reason in _THINKING_DROP_REASONS}),
+                reasons=sorted({entry.reason for entry in dropped}),
             )
         return turn_end(
             message,

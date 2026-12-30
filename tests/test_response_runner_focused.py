@@ -25,7 +25,6 @@ from unittest.mock import AsyncMock, MagicMock, Mock, create_autospec, patch
 
 import nio
 import pytest
-from structlog.testing import capture_logs
 
 from mindroom import interactive, response_runner
 from mindroom import reply_lifecycle as rl
@@ -98,7 +97,7 @@ from mindroom.hooks.types import (
     EVENT_MESSAGE_BEFORE_RESPONSE,
     EVENT_MESSAGE_FINAL_RESPONSE_TRANSFORM,
 )
-from mindroom.llm.errors import STREAM_STALLED, ProviderUnavailable
+from mindroom.llm.errors import ProviderUnavailable
 from mindroom.llm.media import Image
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
@@ -197,7 +196,7 @@ from mindroom.tool_system.events import (
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
 from mindroom.tool_system.output_files import ToolOutputFilePolicy
 from mindroom.tool_system.plugins import publish_plugins
-from mindroom.tool_system.runtime_context import member_tool_scope, payload_logging_vetoed, tool_runtime_context
+from mindroom.tool_system.runtime_context import member_tool_scope, tool_runtime_context
 from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.toolkits import adapt_callable
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -4170,53 +4169,6 @@ async def test_team_approval_continuation_streams_into_its_reply(tmp_path: Path)
 
 
 @pytest.mark.asyncio
-async def test_team_approval_resume_failure_logs_respect_reload(tmp_path: Path) -> None:
-    """A logging-only reload while paused protects resume diagnostics, not the reply's error."""
-    bot = _bot(tmp_path)
-    runner = unwrap_extracted_collaborator(bot._response_runner)
-    detail = "Synthetic resumed provider failure"
-
-    async def fail_resume(**kwargs: object) -> CompletedApprovalRun:
-        inspect.signature(continue_paused_team_run).bind(**kwargs)
-        raise ProviderUnavailable(
-            detail,
-            provider="openai",
-            status_code=503,
-            code=STREAM_STALLED,
-            provider_code="Synthetic upstream code",
-        ) from RuntimeError("Synthetic upstream failure")
-
-    async with _resumed_streamable_approval(bot, requester_online=False, entity_kind="team") as claimed:
-        live = bot.config.model_copy(deep=True)
-        live.agents["general"].log_llm_requests = False
-        bot.orchestrator.config = live
-        with (
-            patch("mindroom.approval.continuation_runner.continue_paused_team_run", new=fail_resume),
-            patch("mindroom.reply_turn.request.typing_indicator", _noop_typing),
-            capture_logs() as logs,
-        ):
-            ending = await runner.approvals._run_claimed_approval_lifecycle(
-                claimed,
-                target=_target(thread_id="$thread", reply_to_event_id="$source"),
-            )
-
-    assert isinstance(ending, Failed)
-    assert ending.error_info is not None
-    assert ending.error_info["detail"] == detail
-    settled = await runner.deps.approval_store.approval_continuation(claimed.approval_id)
-    assert settled is None or settled.state == "failing"
-    for event in ("Error during response generation", "Error in response delivery", "agent_error"):
-        [entry] = [log for log in logs if log["event"] == event]
-        assert entry["error_type"] == "ProviderUnavailable"
-        assert entry.get("error") is None
-        assert entry.get("failure_reason") is None
-        assert not entry.get("exc_info")
-        assert "Synthetic upstream code" not in str(entry)
-        if event == "agent_error":
-            assert entry["error_code"] == STREAM_STALLED
-
-
-@pytest.mark.asyncio
 async def test_streamed_approval_continuation_that_pauses_again_ends_on_its_new_approval(tmp_path: Path) -> None:
     """Live progress yields to the next approval, leaving the reply approval-pending."""
     bot = _bot(tmp_path)
@@ -7756,7 +7708,6 @@ async def _cold_cache_reply_model(
     cold_cache_enabled: bool = True,
     thread_id: str | None = "$event",
     replies: int = 1,
-    observe_selection: Callable[[AgentBot, Config], Awaitable[None]] | None = None,
 ) -> tuple[list[str | None], list[dict[str, object]]]:
     """Run replies for a cold-cache agent and return the models they used and the selector calls."""
     bot = _bot(tmp_path)
@@ -7787,8 +7738,6 @@ async def _cold_cache_reply_model(
 
     async def fake_select(settings: ColdCacheConfig, *, cheap_model: str, **kwargs: object) -> str:
         selector_calls.append({"cheap_model": cheap_model, "threshold": settings.threshold, **kwargs})
-        if observe_selection is not None:
-            await observe_selection(bot, config)
         return cheap_model
 
     async def fake_ai_response(ctx: ResponseTurnContext, *_args: object, **_kwargs: object) -> str:
@@ -7833,34 +7782,6 @@ async def test_cold_cache_model_used_for_reply(tmp_path: Path) -> None:
     assert call["idle_seconds"] is None
     assert call["context"] == ()
     assert call["prompt"] == "hello"
-
-
-@pytest.mark.asyncio
-async def test_cold_cache_selection_uses_the_live_logging_veto(tmp_path: Path) -> None:
-    """A held selection uses the same live veto as provider warnings and request logs, not its pinned config."""
-    entered = asyncio.Event()
-    release = asyncio.Event()
-    decisions: list[bool] = []
-    owners: list[AgentBot] = []
-
-    async def observe(bot: AgentBot, pinned: Config) -> None:
-        decisions.append(payload_logging_vetoed(pinned))
-        owners.append(bot)
-        entered.set()
-        await release.wait()
-        decisions.append(payload_logging_vetoed(pinned))
-
-    async with asyncio.TaskGroup() as tasks:
-        reply = tasks.create_task(_cold_cache_reply_model(tmp_path, observe_selection=observe))
-        await asyncio.wait_for(entered.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
-        [bot] = owners
-        live = bot.config.model_copy(deep=True)
-        live.agents["general"].log_llm_requests = False
-        bot.orchestrator.config = live
-        release.set()
-
-    assert decisions == [False, True]
-    assert reply.result()[0] == ["cheap"]
 
 
 @pytest.mark.asyncio

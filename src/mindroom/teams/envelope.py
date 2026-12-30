@@ -768,11 +768,7 @@ class _TeamTurn:
                         shown = chunk.content
                         yield chunk
         except Exception as error:
-            logger.error(  # noqa: TRY400
-                "team_response_failed",
-                agents=attempt.members.display_names,
-                error_type=type(error).__name__,
-            )
+            logger.exception("team_response_failed", agents=attempt.members.display_names)
             text, error_info = self.failure_reply(error, attempt=attempt)
             yield AttemptResolved(
                 HandledAttempt(
@@ -955,7 +951,6 @@ class _TeamTurn:
         info = log_reply_error(
             error,
             agent_name=self.ctx.entity_label,
-            config=self.config,
             runtime_paths=self.runtime_paths,
             model_label=model_label,
             provider=provider,

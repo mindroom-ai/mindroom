@@ -16,8 +16,6 @@ import nio
 import pytest
 import yaml
 from pydantic import ValidationError
-from structlog.processors import format_exc_info
-from structlog.testing import capture_logs
 
 from mindroom import redaction
 from mindroom.agents import _apply_tool_approval_capability, _generated_function_visible
@@ -73,7 +71,6 @@ from mindroom.event_journal.models import (
     UnreadableMatrixDelivery,
 )
 from mindroom.event_journal.store import EventJournalStore
-from mindroom.llm.request_context import bind_logging_config
 from mindroom.llm.runs import ToolExecution
 from mindroom.matrix.large_messages import (
     _MATRIX_EVENT_HARD_LIMIT,
@@ -2354,13 +2351,11 @@ async def test_tool_approval_rule_matching_falls_back_to_default_for_listing(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("vetoed", [False, True])
-async def test_evaluate_tool_approval_script_error_is_sanitized(tmp_path: Path, vetoed: bool) -> None:
+async def test_evaluate_tool_approval_script_error_is_sanitized(tmp_path: Path) -> None:
     runtime_paths = test_runtime_paths(tmp_path)
     script_path = tmp_path / "approval.py"
-    payload = "synthetic-script-argument"
     script_path.write_text(
-        "def check(tool_name, arguments, agent_name):\n    raise ValueError(arguments['path'])\n",
+        "def check(tool_name, arguments, agent_name):\n    raise ValueError('boom')\n",
         encoding="utf-8",
     )
     config = bind_runtime_paths(
@@ -2371,26 +2366,9 @@ async def test_evaluate_tool_approval_script_error_is_sanitized(tmp_path: Path, 
         ),
         runtime_paths,
     )
-    live = config.model_copy(deep=True)
-    live.agents["code"].log_llm_requests = False if vetoed else None
 
-    with (
-        bind_logging_config(lambda: live),
-        capture_logs(processors=[format_exc_info]) as logs,
-        pytest.raises(ToolApprovalScriptError, match="failed with ValueError") as raised,
-    ):
-        await evaluate_tool_approval(config, runtime_paths, "read_file", {"path": payload}, "code", None)
-
-    assert payload not in str(raised.value)
-    assert isinstance(raised.value.__cause__, ValueError)
-    assert str(raised.value.__cause__) == payload
-    [warning] = [entry for entry in logs if entry["event"] == "Approval script raised"]
-    assert (warning["log_level"], warning["script_path"]) == ("warning", str(script_path))
-    if vetoed:
-        assert "exception" not in warning
-        assert warning["error_type"] == "ValueError"
-    else:
-        assert f"ValueError: {payload}" in warning["exception"]
+    with pytest.raises(ToolApprovalScriptError, match="failed with ValueError"):
+        await evaluate_tool_approval(config, runtime_paths, "read_file", {"path": "notes.txt"}, "code", None)
 
 
 def test_get_approval_store_returns_initialized_store(tmp_path: Path) -> None:

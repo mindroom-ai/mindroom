@@ -22,7 +22,7 @@ from mindroom.live_frames.publisher import LivePublisher
 from mindroom.live_frames.transport import homeserver_relays_live_frames
 from mindroom.llm.events import ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.provider import ReasoningDelta, ReasoningReset, TextDelta
-from mindroom.logging_config import failure_log_fields, get_logger
+from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import build_edit_event_content, edit_message_result
 from mindroom.matrix.large_messages import should_send_oversized_nonterminal_streaming_edit
 from mindroom.matrix.mentions import format_message_with_mentions, visible_markdown
@@ -71,7 +71,7 @@ from mindroom.tool_system.events import (
 from mindroom.tool_system.events import tool_entry_live_started_at as _tool_entry_live_started_at
 from mindroom.tool_system.events import tool_trace_identity as _tool_trace_identity
 from mindroom.tool_system.events import tool_traces_match as _tool_traces_match
-from mindroom.tool_system.runtime_context import payload_logging_vetoed, worker_progress_pump_scope
+from mindroom.tool_system.runtime_context import worker_progress_pump_scope
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
@@ -1330,13 +1330,12 @@ class _StreamingResponse:
             prepared = await self._prepare_delivery_async(allow_empty_progress=False)
             if prepared is not None:
                 await self.progress_write_ahead(_progress_state(prepared), shown_live=True)
-        except Exception as error:
-            vetoed = payload_logging_vetoed(self.config, provider_warnings=True)
+        except Exception:
             logger.warning(
                 "live_presentation_not_recorded",
                 event_id=self.event_id,
                 room_id=self.room_id,
-                **failure_log_fields(error, vetoed=vetoed, traceback="explicit"),
+                exc_info=True,
             )
 
     def require_committed_presentation(self) -> None:
@@ -1794,9 +1793,10 @@ async def _stop_progress_tasks(
     delivery_task: asyncio.Task[None],
     progress_task: asyncio.Task[None],
     pump: WorkerProgressPump,
-    streaming: _StreamingResponse,
     *,
     live_task: asyncio.Task[None] | None,
+    event_id: str | None,
+    room_id: str,
 ) -> tuple[Exception | None, Exception | None]:
     """End both progress tasks before the caller's next write, and return the progress drain's and delivery's errors.
 
@@ -1818,13 +1818,7 @@ async def _stop_progress_tasks(
         live_task.cancel()
         cancelled = await _await_task_exit(live_task)
         if (live_error := _task_error(live_task)) is not None:
-            vetoed = payload_logging_vetoed(streaming.config, provider_warnings=True)
-            logger.warning(
-                "Live frames failed",
-                event_id=streaming.event_id,
-                room_id=streaming.room_id,
-                **failure_log_fields(live_error, vetoed=vetoed, detail=True),
-            )
+            logger.warning("Live frames failed", event_id=event_id, room_id=room_id, error=str(live_error))
     pump.shutdown.set()
     progress_task.cancel()
     cancelled = await _await_task_exit(progress_task) or cancelled
@@ -1837,33 +1831,33 @@ async def _stop_progress_tasks(
         if cancelled is None and not delivery_task.done():
             logger.warning(
                 "Progress edits did not drain before terminal delivery; cancelling them",
-                event_id=streaming.event_id,
-                room_id=streaming.room_id,
+                event_id=event_id,
+                room_id=room_id,
             )
     delivery_task.cancel()
     cancelled = await _await_task_exit(delivery_task) or cancelled
     errors = (_task_error(progress_task), _task_error(delivery_task))
     if cancelled is not None:
-        _log_progress_task_errors(errors, streaming)
+        _log_progress_task_errors(errors, event_id=event_id, room_id=room_id)
         raise cancelled
     return errors
 
 
 def _log_progress_task_errors(
     errors: tuple[Exception | None, Exception | None],
-    streaming: _StreamingResponse,
     *,
+    event_id: str | None,
+    room_id: str,
     reported: Exception | None = None,
 ) -> None:
     """Log each progress task's error except the one the caller ``reported`` itself."""
     for error in errors:
         if error is not None and error is not reported:
-            vetoed = payload_logging_vetoed(streaming.config, provider_warnings=True)
             logger.warning(
                 "Progress edits stopped before terminal delivery",
-                event_id=streaming.event_id,
-                room_id=streaming.room_id,
-                **failure_log_fields(error, vetoed=vetoed, detail=True),
+                event_id=event_id,
+                room_id=room_id,
+                error=str(error),
             )
 
 
@@ -2139,8 +2133,9 @@ async def send_streaming_response(  # noqa: C901, PLR0912, PLR0915
                     delivery_task,
                     progress_task,
                     pump,
-                    streaming,
                     live_task=live_task,
+                    event_id=streaming.event_id,
+                    room_id=target.room_id,
                 )
             progress_error, delivery_error = task_errors
             if progress_error is not None:
@@ -2148,7 +2143,7 @@ async def send_streaming_response(  # noqa: C901, PLR0912, PLR0915
             if delivery_error is not None:
                 _raise_nonterminal_delivery_error(delivery_error)
         except asyncio.CancelledError as exc:
-            _log_progress_task_errors(task_errors, streaming)
+            _log_progress_task_errors(task_errors, event_id=streaming.event_id, room_id=target.room_id)
             log_cancelled_response(
                 logger,
                 exc=exc,
@@ -2162,7 +2157,7 @@ async def send_streaming_response(  # noqa: C901, PLR0912, PLR0915
             await streaming.record_live_presentation()
             raise
         except StreamingLifecycleSuspensionError as exc:
-            _log_progress_task_errors(task_errors, streaming)
+            _log_progress_task_errors(task_errors, event_id=streaming.event_id, room_id=target.room_id)
             if (delivery_error := task_errors[1]) is not None:
                 raise PausePresentationError(delivery_error) from delivery_error
             if streaming.has_uncommitted_presentation():
@@ -2180,12 +2175,8 @@ async def send_streaming_response(  # noqa: C901, PLR0912, PLR0915
             raise
         except Exception as exc:
             error = exc.error if isinstance(exc, _NonTerminalDeliveryError) else exc
-            vetoed = payload_logging_vetoed(config, provider_warnings=True)
-            logger.exception(
-                "Streaming response failed",
-                **failure_log_fields(error, vetoed=vetoed, detail=True, traceback="implicit"),
-            )
-            _log_progress_task_errors(task_errors, streaming, reported=error)
+            logger.exception("Streaming response failed", error=str(error))
+            _log_progress_task_errors(task_errors, event_id=streaming.event_id, room_id=target.room_id, reported=error)
             # The stream writes no ending of its own: the reply's span exit notes the failure.
             await streaming.record_live_presentation()
             raise StreamingDeliveryError(error) from error
@@ -2322,10 +2313,11 @@ async def stream_progress_edits(  # noqa: C901 - Keep the publisher in the scope
                 delivery_task,
                 progress_task,
                 pump,
-                streaming,
                 live_task=live_task,
+                event_id=event_id,
+                room_id=target.room_id,
             )
             stream.live_checkpoint = streaming.live.checkpoint() if streaming.live is not None else None
-            _log_progress_task_errors(task_errors, streaming)
+            _log_progress_task_errors(task_errors, event_id=event_id, room_id=target.room_id)
             if ended_early:
                 await streaming.record_live_presentation()

@@ -426,6 +426,7 @@ class BrowserDestinationProxy:
             except UpstreamTunnelRefusedError as refused:
                 logger.warning(
                     "browser_egress_proxy_refused_tunnel",
+                    destination=f"{target}:{port}",
                     status=refused.status,
                     requirement=_RUNNER_TUNNEL_REQUIREMENT if self._egress.by_hostname else _PRIMARY_TUNNEL_REQUIREMENT,
                 )

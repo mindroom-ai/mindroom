@@ -19,7 +19,6 @@ from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.database import StoreDatabaseConfig
 from mindroom.config.main import Config
-from mindroom.config.models import ModelConfig
 from mindroom.config.resolution import memory_backend
 from mindroom.constants import TURN_RESTRICTIONS_KEY, resolve_runtime_paths
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
@@ -30,15 +29,13 @@ from mindroom.hooks.types import EnrichmentItem
 from mindroom.knowledge import refresh_scheduler
 from mindroom.llm.errors import ModelSafeguardRefusal, ProviderError
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import UsageReported
 from mindroom.llm.runs import RunRecord, RunStatus
-from mindroom.llm.usage import MessageMetrics, TokenCounts
+from mindroom.llm.usage import MessageMetrics
 from mindroom.memory import auto_flush, legacy_auto_flush
 from mindroom.memory.auto_flush import MemoryAutoFlushService, _MemoryAutoFlushWorker
 from mindroom.memory.functions import add_agent_memory, append_agent_daily_memory, list_all_agent_memories
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.prompt_message_tags import render_msg_tag
-from mindroom.providers import registry
 from mindroom.run_metadata_keys import HOOK_SOURCE_RUN_METADATA_KEY, MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -225,7 +222,6 @@ def _worker(
         runtime_paths=runtime_paths_for(config),
         redacted_event_ids=redacted_event_ids,
         plan_provider=lambda: plan,
-        logging_config_provider=lambda: config,
         clock=clock,
     )
 
@@ -234,7 +230,6 @@ def _publish_worker_config(worker: _MemoryAutoFlushWorker, config: Config) -> No
     """Publish a new plan like the service does on config sync."""
     plan = auto_flush._FlushPlan.build(config)
     worker.plan_provider = lambda: plan
-    worker.logging_config_provider = lambda: config
 
 
 def _notes(root: Path) -> list[str]:
@@ -1561,37 +1556,6 @@ async def test_a_policy_reload_leaves_the_flush_pass_due(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("opt_out", [False, True], ids=["inherits", "opted-out"])
-async def test_a_logging_reload_during_extraction_protects_the_failure(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    opt_out: bool,
-) -> None:
-    """The active extraction keeps its policy but its failure logs use the new plan."""
-    config = _config(tmp_path)
-    worker = await _started(config)
-    session = _thread("t1")
-    _seed(config, session, [_run("r1", session, T0 + 10)])
-
-    async def extract_and_fail(**_kwargs: object) -> None:
-        live = config.model_copy(deep=True)
-        live.agents["general"].log_llm_requests = False if opt_out else None
-        _publish_worker_config(worker, live)
-        msg = "invented extraction detail"
-        raise RuntimeError(msg)
-
-    monkeypatch.setattr(auto_flush, "_extract_memory_summary", extract_and_fail)
-    with capture_logs() as logs:
-        await worker._run_cycle()
-
-    [entry] = [log for log in logs if log["event"] == "Memory auto-flush failed"]
-    assert bool(entry.get("exc_info")) is not opt_out
-    assert _entry(tmp_path, session)["failures"] == 1
-    assert _general_notes(tmp_path) == []
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("agent_zone", [False, True], ids=["global-policy", "agent-zone"])
 async def test_a_standing_memory_policy_denial_leaves_turns_pending(
     tmp_path: Path,
@@ -2184,64 +2148,6 @@ async def test_service_runs_one_worker_while_auto_flush_is_enabled(tmp_path: Pat
     _seed(config, second, [_run("r2", second, T0 + 10)])
     assert not worker._pending  # The stopped service unsubscribed while the test still owns the worker.
     assert worker.redacted_event_ids is _no_redactions
-    assert not service._loop.running
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("opt_out", [False, True], ids=["inherits", "opted-out"])
-async def test_disabling_auto_flush_uses_published_logging_during_cancellation(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    opt_out: bool,
-) -> None:
-    """A simultaneous logging opt-out suppresses a pending response record, not the received usage."""
-    config, clock = _config(tmp_path), _Clock()
-    config.models["default"] = ModelConfig(provider="openai", id="test-model", api_key="test-key")
-    config.debug.log_llm_requests = True
-    live = config
-    service = MemoryAutoFlushService(runtime_paths_for(config), lambda: live, _no_redactions)
-    waiting = asyncio.Event()
-
-    async def after_usage() -> None:
-        waiting.set()
-        await asyncio.Event().wait()
-
-    pending = UsageReported(MessageMetrics(tokens=TokenCounts(input_tokens=12, output_tokens=3)), final=False)
-    model = ScriptedModel([[pending, Await(after_usage)]])
-    monkeypatch.setattr(registry, "_build_adapter", lambda *_args, **_kwargs: model)
-
-    async def run_passes(worker: _MemoryAutoFlushWorker) -> None:
-        worker.clock = clock
-        await worker._run_cycle()
-        session = _thread("pending-extraction")
-        _seed(config, session, [_run("r1", session, T0 + 10)])
-        clock.now = T0 + 1000
-        await worker._run_cycle()
-
-    with patch.object(_MemoryAutoFlushWorker, "run", run_passes), capture_logs() as logs:
-        await service.sync(config)
-        try:
-            await asyncio.wait_for(waiting.wait(), timeout=5)
-            [path] = (tmp_path / "logs" / "llm_requests").glob("*.jsonl")
-            [request] = [json.loads(line) for line in path.read_text().splitlines()]
-            live = config.model_copy(deep=True)
-            live.memory.auto_flush.enabled = False
-            if opt_out:
-                live.agents["general"].log_llm_requests = False
-            await asyncio.wait_for(service.sync(live), timeout=5)
-        finally:
-            await service.stop()
-
-    [usage] = [entry for entry in logs if entry["event"] == "LLM usage"]
-    assert usage["input_tokens"] == 12
-    records = [json.loads(line) for line in path.read_text().splitlines()]
-    if opt_out:
-        assert records == [request]
-    else:
-        _, response = records
-        assert response["record"] == "response"
-        assert response["request_log_id"] == request["request_log_id"]
     assert not service._loop.running
 
 

@@ -23,7 +23,6 @@ from mindroom.background_tasks import SupervisedLoop, run_blocking_until_complet
 from mindroom.event_journal.models import ConversationCursor
 from mindroom.event_sources import EventSourceDeliveryReceipts, EventSourceReceiptReadError, EventSourceRegistry
 from mindroom.hooks.execution import judgment_observation
-from mindroom.llm.request_context import bind_logging_config
 from mindroom.logging_config import get_logger
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.conversation_reads import projected_visible_messages
@@ -1768,17 +1767,14 @@ class ReactiveTriggerService:
 
         triage_reason: str | None = None
         if rule.triage is not None:
-            with (
-                bind_logging_config(self.config_provider),
-                judgment_observation(
-                    self._hook_bindings() if self._hook_bindings is not None else None,
-                    live_config,
-                    self.runtime_paths,
-                    owner=self,
-                    agent_name=rule.target.agent,
-                    room_id=rule.target.room_id,
-                    thread_id=rule.target.thread_id,
-                ),
+            with judgment_observation(
+                self._hook_bindings() if self._hook_bindings is not None else None,
+                live_config,
+                self.runtime_paths,
+                owner=self,
+                agent_name=rule.target.agent,
+                room_id=rule.target.room_id,
+                thread_id=rule.target.thread_id,
             ):
                 outcome = await evaluate_triage(
                     rule,

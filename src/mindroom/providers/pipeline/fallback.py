@@ -50,7 +50,6 @@ from mindroom.llm.provider import (
     json_output_prompt,
 )
 from mindroom.logging_config import get_logger
-from mindroom.providers.pipeline.wrapped import no_payload_veto, provider_error_log_text
 from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 
@@ -213,28 +212,20 @@ def _cooling(key: str, now: float) -> bool:
     return _COOLDOWN_UNTIL.get(key, 0.0) > now
 
 
-def _log_fallback(
-    failure: tuple[str, ProviderError] | None,
-    *,
-    to_model: str,
-    payload_vetoed: Callable[[], bool],
-) -> None:
+def _log_fallback(failure: tuple[str, ProviderError] | None, *, to_model: str) -> None:
     if failure is None:
         return
     from_model, error = failure
-    vetoed = payload_vetoed()
     logger.warning(
         "model_fallback_used",
         from_model=from_model,
         to_model=to_model,
         error_type=type(error).__name__,
         error_code=error.code,
-        provider_code=redact_sensitive_text(error.provider_code, max_length=120)
-        if error.provider_code and not vetoed
-        else None,
+        provider_code=redact_sensitive_text(error.provider_code, max_length=120) if error.provider_code else None,
         status_code=error.status_code,
         provider=error.provider,
-        error=provider_error_log_text(error, omit=vetoed),
+        error=redact_sensitive_text(str(error), max_length=500),
     )
 
 
@@ -247,7 +238,6 @@ async def _sendable(
     request: ModelRequest,
     *,
     primary_structured_output: StructuredOutput,
-    payload_vetoed: Callable[[], bool],
 ) -> tuple[ModelProvider, ModelRequest] | Literal["context_window"] | None:
     """Return a fallback's provider and compatible request, or None when it cannot take the request.
 
@@ -280,7 +270,7 @@ async def _sendable(
             model=member.name,
             reason="unavailable",
             error_type=type(error).__name__,
-            error=provider_error_log_text(error, omit=payload_vetoed()),
+            error=redact_sensitive_text(str(error), max_length=500),
         )
         return None
     if not fits:
@@ -339,7 +329,6 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
     cooldown_key: str,
     connection: str | None = None,
     allow_fallback: FallbackEligibility | None = None,
-    payload_vetoed: Callable[[], bool] = no_payload_veto,
 ) -> AsyncIterator[StreamEvent]:
     """Stream ``request`` on ``inner`` for ``model_name``, then on eligible ``chain`` members while models fail over.
 
@@ -373,12 +362,7 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
         if is_fallback and allow_fallback is not None and not allow_fallback(member.name):
             continue
         target = (
-            await _sendable(
-                member,
-                request,
-                primary_structured_output=inner.capabilities.structured_output,
-                payload_vetoed=payload_vetoed,
-            )
+            await _sendable(member, request, primary_structured_output=inner.capabilities.structured_output)
             if is_fallback
             else (inner, _primary_request(request))
         )
@@ -401,7 +385,7 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
             async with closing_async_stream(events):
                 async for event in events:
                     if selection:
-                        _log_fallback(failure, to_model=member.name, payload_vetoed=payload_vetoed)
+                        _log_fallback(failure, to_model=member.name)
                         for transition in selection:
                             yield transition
                         selection = ()
@@ -447,7 +431,7 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
                     saw_reasoning = False
                 continue
             if selection:
-                _log_fallback(failure, to_model=member.name, payload_vetoed=payload_vetoed)
+                _log_fallback(failure, to_model=member.name)
                 for transition in selection:
                     yield transition
                 saw_reasoning = False

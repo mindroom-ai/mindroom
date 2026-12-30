@@ -19,19 +19,15 @@ from unittest.mock import patch
 
 import nio
 import pytest
-from structlog.testing import capture_logs
 
 from mindroom import interactive
 from mindroom import streaming as streaming_mod
-from mindroom.ai_policy import entity_ai_policy_scope
 from mindroom.cancellation import _SYNC_RESTART_CANCEL_MSG, USER_STOP_CANCEL_MSG, request_task_cancel
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, RouterConfig
-from mindroom.live_frames.publisher import LivePublisher
 from mindroom.llm.events import ReportedCall, RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.provider import TextDelta
-from mindroom.llm.request_context import bind_logging_config
 from mindroom.llm.runs import RunRecord, ToolExecution
 from mindroom.matrix import message_builder
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
@@ -43,7 +39,6 @@ from mindroom.message_target import MessageTarget
 from mindroom.reply_presentation import (
     _RESTART_INTERRUPTED_RESPONSE_NOTE,
     Presentation,
-    ProgressPermission,
     Segment,
     after_restart,
     render_body,
@@ -1064,71 +1059,6 @@ async def test_a_stream_cut_short_writes_no_ending_of_its_own(
     else:
         assert raised.value.args == (_SYNC_RESTART_CANCEL_MSG if terminal == "restart" else USER_STOP_CANCEL_MSG,)
     assert gateway.ops == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("vetoed", [False, True], ids=["allowed", "reloaded"])
-async def test_stream_failure_diagnostics_follow_live_logging_config(config: Config, *, vetoed: bool) -> None:
-    """A running stream's terminal, frame and presentation diagnostics use the current logging policy."""
-    gateway = _FakeGateway()
-    live = config
-    frames_ready = asyncio.Event()
-    frames_failed = asyncio.Event()
-    error = RuntimeError("synthetic-stream-failure")
-
-    async def fail_frames(
-        client: nio.AsyncClient,
-        streaming: _StreamingResponse,
-        _queue: object,
-    ) -> None:
-        streaming.live = LivePublisher(client=client, room_id=streaming.room_id)
-        await frames_ready.wait()
-        streaming.live.seq = 0
-        frames_failed.set()
-        raise error
-
-    async def failing_stream() -> AsyncIterator[object]:
-        nonlocal live
-        yield TextDelta("First.")
-        await gateway.wait_for_ops(1)
-        if vetoed:
-            helper = config.agents["helper"].model_copy(update={"log_llm_requests": False})
-            live = config.model_copy(update={"agents": {"helper": helper}})
-        frames_ready.set()
-        await frames_failed.wait()
-        yield TextDelta(" Still visible live.")
-        raise error
-
-    async def fail_recording(_state: object, *, shown_live: bool = False) -> ProgressPermission:
-        if shown_live:
-            raise error
-        return ProgressPermission.SEND
-
-    with (
-        capture_logs() as logs,
-        bind_logging_config(lambda: live),
-        entity_ai_policy_scope(config, "helper"),
-        patch("mindroom.streaming._run_live_frames", new=fail_frames),
-        pytest.raises(StreamingDeliveryError) as raised,
-    ):
-        await _run_stream(config, failing_stream(), hooks={**gateway.hooks(), "progress_write_ahead": fail_recording})
-
-    assert raised.value.error is error
-    for event, has_detail, has_traceback in (
-        ("Streaming response failed", True, True),
-        ("Live frames failed", True, False),
-        ("live_presentation_not_recorded", False, True),
-    ):
-        [entry] = [entry for entry in logs if entry["event"] == event]
-        if vetoed:
-            assert "synthetic-stream-failure" not in repr(entry)
-            assert not entry.get("exc_info")
-            assert error not in entry.values()
-            assert entry["error_type"] == "RuntimeError"
-        else:
-            assert (entry.get("error") == str(error)) is has_detail
-            assert bool(entry.get("exc_info")) is has_traceback
-            assert "error_type" not in entry
 
 
 @pytest.mark.asyncio

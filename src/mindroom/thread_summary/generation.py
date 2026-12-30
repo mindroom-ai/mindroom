@@ -157,11 +157,7 @@ def _to_generated_summary(content: _ThreadSummary) -> GeneratedSummary:
     return GeneratedSummary(summary=content.title, tags=tuple(tags), keep_current=content.keep_current)
 
 
-def _summary_provider(
-    config: Config,
-    runtime_paths: RuntimePaths,
-    model_name: str,
-) -> ModelProvider:
+def _summary_provider(config: Config, runtime_paths: RuntimePaths, model_name: str) -> ModelProvider:
     """Return the summary model's provider without the temperature its config authors.
 
     Summaries send ``defaults.thread_summary_temperature`` instead, and no temperature at all when that is None or
@@ -177,12 +173,7 @@ def _summary_provider(
             {**config.models, base_name: model_config.model_copy(update={"extra_kwargs": extra_kwargs})},
         )
         config = config.model_copy(update={"models": models})
-    return provider_registry.build_model_provider(
-        config,
-        runtime_paths,
-        model_name,
-        purpose="summary",
-    )
+    return provider_registry.build_model_provider(config, runtime_paths, model_name, purpose="summary")
 
 
 def resolve_thread_summary_model_name(

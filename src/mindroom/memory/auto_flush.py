@@ -40,7 +40,6 @@ from mindroom.history.session_runs import (
 )
 from mindroom.llm.errors import ModelSafeguardRefusal
 from mindroom.llm.provider import RequestOverrides
-from mindroom.llm.request_context import bind_logging_config
 from mindroom.logging_config import get_logger
 from mindroom.memory.functions import append_agent_daily_memory, list_all_agent_memories
 from mindroom.memory.legacy_auto_flush import (
@@ -58,7 +57,6 @@ from mindroom.requester_identity import discover_agent_instances, is_private_ins
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.activity import PrivateOwnerBackfill, subscribe_session_activity
 from mindroom.session_storage.agent_storage import create_session_storage, session_database_settings
-from mindroom.tool_system.runtime_context import payload_logging_vetoed
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 
 if TYPE_CHECKING:
@@ -407,12 +405,7 @@ async def _extract_memory_summary(
     )
 
     model_name = extractor.model or entity_model_name(config, agent_name)
-    provider = await provider_registry.abuild_model_provider(
-        config,
-        runtime_paths,
-        model_name,
-        purpose="memory",
-    )
+    provider = await provider_registry.abuild_model_provider(config, runtime_paths, model_name, purpose="memory")
     response = await complete_prompt(
         provider,
         prompt,
@@ -467,7 +460,6 @@ class _MemoryAutoFlushWorker:
     runtime_paths: RuntimePaths
     redacted_event_ids: RedactedEventIds
     plan_provider: Callable[[], _FlushPlan | None]
-    logging_config_provider: Callable[[], Config | None]
     clock: Callable[[], float] = time.time
     _wake_event: asyncio.Event = field(default_factory=asyncio.Event, kw_only=True)
     _storage_root: Path = field(init=False)
@@ -549,8 +541,7 @@ class _MemoryAutoFlushWorker:
             if budget <= 0 or self._superseded(plan):
                 break
             limit = min(budget, settings.batch.max_sessions_per_agent_per_cycle)
-            with bind_logging_config(lambda: self.logging_config_provider()):
-                budget -= await self._process_target(plan, target, state, now, limit)
+            budget -= await self._process_target(plan, target, state, now, limit)
 
     async def _load_pass_state(self, plan: _FlushPlan, now: float) -> _FlushState:
         # The load can reset and write progress, so shutdown must drain it just like a checkpoint.
@@ -771,13 +762,7 @@ class _MemoryAutoFlushWorker:
                     timeout_seconds=settings.extractor.max_extraction_seconds,
                 )
             else:
-                vetoed = payload_logging_vetoed(config, scope.agent_name)
-                logger.exception(
-                    "Memory auto-flush failed",
-                    agent=scope.agent_name,
-                    session_id=session_id,
-                    exc_info=not vetoed,
-                )
+                logger.exception("Memory auto-flush failed", agent=scope.agent_name, session_id=session_id)
             if not _record_failure(entry, settings, self.clock()):
                 await self._persist(state)
                 return 1
@@ -902,7 +887,6 @@ class MemoryAutoFlushService:
             runtime_paths=self.runtime_paths,
             redacted_event_ids=self.redacted_event_ids,
             plan_provider=self._current_plan,
-            logging_config_provider=self.config_provider,
             _wake_event=self._wake_event,
         )
         try:

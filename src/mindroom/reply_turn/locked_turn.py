@@ -79,7 +79,6 @@ from mindroom.response_turn import ResponsePausedForApproval
 from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY
 from mindroom.streaming import PausePresentationError, StreamingDeliveryError
 from mindroom.thread_summary.schedule import thread_summary_message_count_hint
-from mindroom.tool_system.runtime_context import payload_logging_vetoed
 from mindroom.turn_origin import TurnIntent
 
 if TYPE_CHECKING:
@@ -263,26 +262,12 @@ class LockedTurns:
 
         return notify
 
-    def _payload_vetoed(self) -> bool:
-        return payload_logging_vetoed(self.deps.runtime.config, self.deps.agent_name)
-
-    def _log_attempt_exception(self, event: str, error: Exception) -> None:
-        """Keep an attempt's exception class even when the agent vetoes payloads and tracebacks."""
-        vetoed = self._payload_vetoed()
-        self.deps.logger.error(
-            event,
-            error_type=type(error).__name__,
-            error=None if vetoed else str(error),
-            exc_info=False if vetoed else error,
-        )
-
     def _log_delivery_failure(self, *, response_kind: str, error: Exception) -> None:
-        """Log one response delivery failure, omitting raw details for opted-out agents."""
-        vetoed = self._payload_vetoed()
+        """Log one response delivery failure with its raw error text; the attempt runner logged its traceback."""
         self.deps.logger.error(
             "Error in response delivery",
             response_kind=response_kind,
-            failure_reason=None if vetoed else str(error),
+            failure_reason=str(error),
             error_type=error.__class__.__name__,
         )
 
@@ -595,7 +580,7 @@ class LockedTurns:
             try:
                 return await approval_suspension_handler(error)
             except Exception as suspension_error:
-                self._log_attempt_exception("approval_suspension_failed", suspension_error)
+                self.deps.logger.exception("approval_suspension_failed", error=str(suspension_error))
                 # The span's exit shows the failure unless the pause already committed, which hands the reply to its
                 # approval's failure settlement.
                 return FinalDeliveryOutcome(
@@ -607,7 +592,7 @@ class LockedTurns:
                 raise
             if participation is not None and participation.decline("run_failed_before_decision"):
                 # A failure before the participation decision stays quiet.
-                self._log_attempt_exception("Response skipped before participation", error)
+                self.deps.logger.exception("Response skipped before participation", error=str(error))
                 return participation_silence(participation)
             self._log_delivery_failure(response_kind=response_kind, error=error)
             if isinstance(error, PausePresentationError):
@@ -632,7 +617,6 @@ class LockedTurns:
         info = log_reply_error(
             shown,
             self.deps.agent_name,
-            config=self.deps.runtime.config,
             runtime_paths=self.deps.runtime_paths,
             model_label=model_label,
             provider=provider,
@@ -871,12 +855,7 @@ class LockedTurns:
         handle = current_span()
         if handle is None:
             return await coroutine
-        result = await run_cancellable_span_work(
-            register=handle.register,
-            coroutine=coroutine,
-            logger=self.deps.logger,
-            payload_vetoed=self._payload_vetoed,
-        )
+        result = await run_cancellable_span_work(register=handle.register, coroutine=coroutine, logger=self.deps.logger)
         if not isinstance(result, Cancelled):
             return result
         outcome = FinalDeliveryOutcome(ending=result)
@@ -947,7 +926,6 @@ class LockedTurns:
                     and handle.reply.stop_button_event_id is None
                     and self.deps.runtime.config.defaults.show_stop_button
                 ),
-                payload_vetoed=self._payload_vetoed,
             ),
         ).run(
             ResponseAttemptRequest[FinalDeliveryOutcome](

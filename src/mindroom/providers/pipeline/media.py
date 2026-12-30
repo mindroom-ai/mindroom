@@ -46,22 +46,17 @@ from mindroom.llm.provider import TurnCompleted
 from mindroom.llm.request_context import has_bound_request_headers
 from mindroom.logging_config import get_logger
 from mindroom.providers.pipeline import webp
-from mindroom.providers.pipeline.wrapped import (
-    RequestProjection,
-    Retry,
-    attempts,
-    no_payload_veto,
-    provider_error_log_text,
-)
+from mindroom.providers.pipeline.wrapped import RequestProjection, Retry, attempts
+from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Sequence
+    from collections.abc import AsyncIterator, Sequence
 
     from mindroom.llm.errors import InlineFileRejection
     from mindroom.llm.media import Audio, Image, Video
     from mindroom.llm.messages import Message
-    from mindroom.llm.provider import MediaKind, ModelIdentity, ModelProvider, ModelRequest, StreamEvent
+    from mindroom.llm.provider import MediaKind, ModelProvider, ModelRequest, StreamEvent
 
     type _Media = Image | Audio | Video | File
 
@@ -391,30 +386,11 @@ async def _wait_for_rejected_session(error: ProviderError) -> None:
         await asyncio.gather(retirement, return_exceptions=True)
 
 
-def _log_media_retry(
-    event: str,
-    *,
-    identity: ModelIdentity,
-    error: ProviderError,
-    payload_vetoed: Callable[[], bool],
-    **fields: object,
-) -> None:
-    logger.warning(
-        event,
-        provider=identity.provider,
-        model_id=identity.id,
-        status_code=error.status_code,
-        error=provider_error_log_text(error, omit=payload_vetoed()),
-        **fields,
-    )
-
-
 async def media_fallback_stream(
     inner: ModelProvider,
     request: ModelRequest,
     *,
     fallback_prompt: str,
-    payload_vetoed: Callable[[], bool] = no_payload_veto,
 ) -> AsyncIterator[StreamEvent]:
     """Stream ``request`` with unsupported media replaced, transcoding WebP on format rejection, then stripping."""
     identity = inner.identity
@@ -446,7 +422,13 @@ async def media_fallback_stream(
             return None
         await _wait_for_rejected_session(error)
         remaining = frozenset(sent.values())
-        log = partial(_log_media_retry, identity=identity, error=error, payload_vetoed=payload_vetoed)
+        log = partial(
+            logger.warning,
+            provider=identity.provider,
+            model_id=identity.id,
+            status_code=error.status_code,
+            error=redact_sensitive_text(str(error), max_length=500),
+        )
         remaining_local_images = local_images.intersection(sent)
         if not checked_webp and webp.is_webp_transcode_candidate(
             error,

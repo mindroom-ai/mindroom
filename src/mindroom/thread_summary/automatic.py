@@ -64,7 +64,6 @@ from mindroom.thread_tags import (
     parse_thread_tag_record,
     set_thread_tags_if_empty,
 )
-from mindroom.tool_system.runtime_context import payload_logging_vetoed
 from mindroom.turn_restrictions import DENY_ALL, TurnRestrictions, extract_derived_turn_restrictions
 
 if TYPE_CHECKING:
@@ -591,23 +590,6 @@ def _summary_ai_policy_scope(
     return entity_ai_policy_scope(config, entity_name, member_names=members)
 
 
-def _log_summary_exception(
-    event: str,
-    error: Exception,
-    config: Config,
-    room_id: str,
-    thread_id: str,
-) -> None:
-    vetoed = payload_logging_vetoed(config, provider_warnings=True)
-    logger.error(
-        event,
-        room_id=room_id,
-        thread_id=thread_id,
-        error_type=type(error).__name__,
-        exc_info=False if vetoed else error,
-    )
-
-
 @with_ai_policy_scope(_summary_ai_policy_scope)
 async def maybe_generate_prompt_summary(  # noqa: PLR0911
     client: nio.AsyncClient,
@@ -734,8 +716,8 @@ async def maybe_generate_prompt_summary(  # noqa: PLR0911
             )
             if delivered is not None:
                 baselines.supersede_provisional_title(room_id, thread_id)
-    except Exception as error:
-        _log_summary_exception("Prompt thread summary failed", error, config, room_id, thread_id)
+    except Exception:
+        logger.exception("Prompt thread summary failed", room_id=room_id, thread_id=thread_id)
 
 
 def _record_generation_failure(room_id: str, thread_id: str, state: SummaryState) -> None:
@@ -875,7 +857,7 @@ async def maybe_generate_thread_summary(  # noqa: C901, PLR0911
             )
         except Exception as exc:
             if not isinstance(exc, AIPolicyError):
-                _log_summary_exception("Thread summary generation failed", exc, config, room_id, thread_id)
+                logger.exception("Thread summary generation failed", room_id=room_id, thread_id=thread_id)
             _record_generation_failure(room_id, thread_id, state)
             return
 

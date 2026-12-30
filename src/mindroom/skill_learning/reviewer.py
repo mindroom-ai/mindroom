@@ -31,7 +31,6 @@ from mindroom.redaction import redact_sensitive_text
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.skill_learning.tools import SkillTools, load_skill_catalog
 from mindroom.skill_learning.transcript import build_standing_context_index
-from mindroom.tool_system.runtime_context import payload_logging_vetoed
 from mindroom.tool_system.skills import SkillsToolkit
 from mindroom.tool_system.tool_schema import validated_entrypoint
 from mindroom.tool_system.toolkits import adapt_toolkit
@@ -200,10 +199,7 @@ async def _triage(
             requester_id=identity.requester_id if identity is not None else None,
         )
     except Exception:
-        logger.exception(
-            "Skill review triage failed",
-            exc_info=not payload_logging_vetoed(config),
-        )
+        logger.exception("Skill review triage failed")
         return None
     decision = result.content
     return decision if isinstance(decision, _TriageDecision) else None
@@ -286,15 +282,7 @@ async def review_conversation(
     owner = HelperUsageOwner(storage_factory=storage, session_id=session_id)
     if (triage_model := settings.triage_model) is not None:
         triage_limit = _input_limit(config, triage_model, settings.max_input_tokens)
-        hypothesis = await _triage(
-            config,
-            runtime_paths,
-            triage_model,
-            identity,
-            owner,
-            triage_limit,
-            sections,
-        )
+        hypothesis = await _triage(config, runtime_paths, triage_model, identity, owner, triage_limit, sections)
         if hypothesis is None:
             return False
         if hypothesis.decision == "NO_OP":

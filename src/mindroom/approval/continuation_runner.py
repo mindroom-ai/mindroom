@@ -96,7 +96,6 @@ from mindroom.hooks.types import (
     TurnOutcome,
 )
 from mindroom.interactive import InteractiveMetadata
-from mindroom.llm.request_context import bind_logging_config
 from mindroom.llm.runs import RunRecord, TeamRunRecord, denial_note_for
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.presence import should_use_streaming
@@ -147,7 +146,7 @@ from mindroom.teams.resume import continue_paused_team_run, hydrate_team_member_
 from mindroom.teams.spec import TeamMode
 from mindroom.tool_system.events import body_without_tool_markers, tool_markers_match_trace, without_terminal_no_report
 from mindroom.tool_system.plugins import config_plugins
-from mindroom.tool_system.runtime_context import payload_logging_vetoed, tool_runtime_context
+from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.usage.turn_storage import prior_approval_provider_calls
 
 if TYPE_CHECKING:
@@ -1049,17 +1048,16 @@ class ApprovalContinuationRunner:
             )
             else nullcontext()
         )
-        with bind_logging_config(lambda: self.deps.runtime.config):
-            async with progress_scope as progress:
-                result = await self._continue_entity_call(
-                    claimed,
-                    request=request,
-                    target=target,
-                    memory_exposures=identity._memory_exposures,
-                    on_tool_context=resume_memory.capture,
-                    recorder=recorder,
-                    progress=progress,
-                )
+        async with progress_scope as progress:
+            result = await self._continue_entity_call(
+                claimed,
+                request=request,
+                target=target,
+                memory_exposures=identity._memory_exposures,
+                on_tool_context=resume_memory.capture,
+                recorder=recorder,
+                progress=progress,
+            )
         if isinstance(result, CompletedApprovalRun):
             current = await self.checkpoint_final_exposures(
                 claimed.approval_id,
@@ -1794,25 +1792,21 @@ class ApprovalContinuationRunner:
         recover: bool = True,
     ) -> Step:
         """Read (and optionally recover) the resume's FINAL, or fence its observed claim; return the step run."""
-
-        def log_failure(event: str) -> None:
-            config = self.deps.runtime.config
-            with entity_ai_policy_scope(config, claimed.entity_name, claimed.team_member_names):
-                vetoed = payload_logging_vetoed(config, claimed.entity_name)
-            self.deps.logger.error(event, approval_id=claimed.approval_id, exc_info=not vetoed)
-
         try:
             step = next_step(await self._facts(claimed, recover=recover), trigger)
             if isinstance(step, Finish):
                 await self._run_step(claimed, step, target=target)
                 return step
         except Exception:
-            log_failure("approval_final_recovery_failed_before_failure_fence")
+            self.deps.logger.exception(
+                "approval_final_recovery_failed_before_failure_fence",
+                approval_id=claimed.approval_id,
+            )
             step = next_step(self._observed_facts(claimed), trigger)
         if not isinstance(step, Settle):
             await self._run_step(claimed, step, target=target)
             return step
-        log_failure("approval_continuation_failed")
+        self.deps.logger.exception("approval_continuation_failed", approval_id=claimed.approval_id)
         # The fence names the claim the resume observed before its settlement reads anything more.
         failing = await self._request_failure(claimed, step.failure)
         if failing is not None:

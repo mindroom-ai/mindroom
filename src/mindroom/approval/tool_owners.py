@@ -122,7 +122,6 @@ _NON_CATALOG_AGENT_FIELDS = frozenset(
         "desktop_pairing_users",
         "display_name",
         "instructions",
-        "log_llm_requests",
         "markdown",
         "max_tool_calls_from_history",
         "mid_turn",

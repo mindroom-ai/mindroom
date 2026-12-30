@@ -8,11 +8,10 @@ Requests that never reach dispatch have no id, sink entry, or JSONL records.
 from __future__ import annotations
 
 import json
-from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from time import monotonic, time
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from mindroom.background_tasks import run_blocking_until_complete
@@ -30,16 +29,15 @@ from mindroom.llm.provider import (
 )
 from mindroom.llm.request_context import REQUEST_ATTRIBUTION_FIELDS, current_llm_request_log_context, json_safe
 from mindroom.llm.usage import ProviderCall
-from mindroom.logging_config import failure_log_fields, get_logger
+from mindroom.logging_config import get_logger
 from mindroom.model_usage import metrics_context_tokens
 from mindroom.providers.extra_kwargs import strip_sensitive_tool_maps
 from mindroom.providers.names import ROUTE_PROVIDERS, is_openrouter_gemini_model
-from mindroom.providers.pipeline.wrapped import no_payload_veto
 from mindroom.redaction import redact_sensitive_data
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+    from collections.abc import AsyncIterator, Mapping, Sequence
     from pathlib import Path
 
     from mindroom.config.models import DebugConfig
@@ -60,38 +58,14 @@ logger = get_logger(__name__)
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class RequestLog:
-    """Log settings for a model config key, with a live callback returning debug settings or None on veto."""
+    """Log settings for a model config key and its authored provider."""
 
     model_name: str
     configured_provider: str
-    debug: DebugConfig | Callable[[], DebugConfig | None]
+    debug: DebugConfig
     storage_root: Path
     codex_usage_scope: str | None = None
     claude_explicit_profile: bool = False
-    warning_payload_veto: Callable[[], bool] = no_payload_veto
-
-    def warning_payload_vetoed(self) -> bool:
-        """Check the diagnostic policy, which can be stricter than the full request log's policy."""
-        return self.warning_payload_veto()
-
-    def _log_failure(self, event: str, error: Exception, *, inner: ModelProvider | None = None, **context: str) -> None:
-        # Neither the policy callback nor a logging processor may replace the provider's outcome.
-        with suppress(Exception):
-            fields = failure_log_fields(error, vetoed=self.warning_payload_vetoed(), traceback="implicit")
-            if inner is not None:
-                context.update(model_name=self.model_name, model_id=inner.identity.id)
-            logger.exception(event, **context, **fields)
-
-    def _enabled_debug(self) -> DebugConfig | None:
-        """Return the current logging settings unless either the global switch or an agent veto forbids writes."""
-        source = self.debug
-        debug = cast("Callable[[], DebugConfig | None]", source)() if callable(source) else source
-        return debug if debug is not None and debug.log_llm_requests else None
-
-    def _write_if_enabled(self, write: Callable[[DebugConfig], None]) -> None:
-        """Recheck live settings when the executor starts, before the writer does any work."""
-        if (debug := self._enabled_debug()) is not None:
-            write(debug)
 
 
 def _attribution(context: Mapping[str, Any]) -> dict[str, Any]:
@@ -286,13 +260,12 @@ def _log_usage(
     }
     if provider_attempt_id is not None:
         payload["provider_attempt_id"] = provider_attempt_id
+    if served_provider is not None:
+        payload["served_provider"] = served_provider
     if stop_reason is not None:
         payload["stop_reason"] = stop_reason
-    if (served_provider is not None or raw_stop_reason is not None) and not log.warning_payload_vetoed():
-        if served_provider is not None:
-            payload["served_provider"] = served_provider
-        if raw_stop_reason is not None:
-            payload["raw_stop_reason"] = raw_stop_reason
+    if raw_stop_reason is not None:
+        payload["raw_stop_reason"] = raw_stop_reason
     payload |= _attribution(context)
     if usage is not None:
         counts = usage.tokens
@@ -457,9 +430,8 @@ class _RequestAttempt:
             if sink is not None and call is not None:
                 try:
                     sink.record(call)
-                except Exception as error:
-                    attempt_id = call.provider_attempt_id
-                    log._log_failure("Failed to record provider call", error, provider_attempt_id=attempt_id)
+                except Exception:
+                    logger.exception("Failed to record provider call", provider_attempt_id=call.provider_attempt_id)
             # Preserve the request log's historical no-usage marker for all-zero reports.
             usage = received if received is not None and received.reported else None
             _log_usage(
@@ -472,7 +444,7 @@ class _RequestAttempt:
                 context,
                 self.provider_attempt_id,
             )
-            if active_log_path is not None and usage is not None and log._enabled_debug() is not None:
+            if active_log_path is not None and usage is not None:
                 response: dict[str, Any] = {
                     "timestamp": datetime.now().astimezone().isoformat(),
                     "record": "response",
@@ -487,13 +459,13 @@ class _RequestAttempt:
                         "cache_write_tokens": usage.tokens.cache_write_tokens,
                     },
                 }
-
-                def write_response(_debug: DebugConfig) -> None:
-                    _write_line(active_log_path, response)
-
-                await run_blocking_until_complete(log._write_if_enabled, write_response)
-        except Exception as error:
-            log._log_failure("Failed to emit LLM response telemetry", error, inner=inner)
+                await run_blocking_until_complete(_write_line, active_log_path, response)
+        except Exception:
+            logger.exception(
+                "Failed to emit LLM response telemetry",
+                model_name=log.model_name,
+                model_id=inner.identity.id,
+            )
         finally:
             if active_log_path is not None:
                 try:
@@ -517,11 +489,11 @@ async def logged_stream(inner: ModelProvider, request: ModelRequest, *, log: Req
         attempt.provider_attempt_id = request_log_id = uuid4().hex
         attempt.started_at = time()
         attempt.started_monotonic = monotonic()
-        if log._enabled_debug() is None:
+        if not log.debug.log_llm_requests:
             return
         current_attempt = attempt
 
-        def write(debug: DebugConfig) -> None:
+        def write() -> None:
             # Keep Zstandard out of the provider import path until request logging is used.
             from mindroom.providers.pipeline.request_log_retention import (  # noqa: PLC0415
                 acquire_active_log_path,
@@ -529,7 +501,7 @@ async def logged_stream(inner: ModelProvider, request: ModelRequest, *, log: Req
             )
 
             now = datetime.now().astimezone()
-            log_path = _daily_log_path(debug.llm_request_log_dir, log.storage_root, now)
+            log_path = _daily_log_path(log.debug.llm_request_log_dir, log.storage_root, now)
             # A symlinked directory is fine, but a leaf symlink must not redirect writes or retention elsewhere.
             if log_path.is_symlink():
                 logger.warning("Skipping symlinked LLM request log", path=str(log_path))
@@ -540,8 +512,8 @@ async def logged_stream(inner: ModelProvider, request: ModelRequest, *, log: Req
                 schedule_request_log_maintenance(
                     canonical_path.parent,
                     today=now.date(),
-                    retention_days=debug.llm_request_log_retention_days,
-                    policy_generation=debug.llm_request_log_policy_generation,
+                    retention_days=log.debug.llm_request_log_retention_days,
+                    policy_generation=log.debug.llm_request_log_policy_generation,
                 )
                 _write_request_record(
                     canonical_path,
@@ -560,9 +532,9 @@ async def logged_stream(inner: ModelProvider, request: ModelRequest, *, log: Req
             current_attempt.active_log_path = canonical_path
 
         try:
-            await run_blocking_until_complete(log._write_if_enabled, write)
-        except Exception as error:
-            log._log_failure("Failed to persist LLM request log", error, inner=inner)
+            await run_blocking_until_complete(write)
+        except Exception:
+            logger.exception("Failed to persist LLM request log", model_name=log.model_name, model_id=inner.identity.id)
 
     try:
         events = inner.stream(replace(request, on_send=on_send))

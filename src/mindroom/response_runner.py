@@ -60,7 +60,6 @@ from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.hooks.execution import bot_judgment_observation
 from mindroom.judgment.cold_cache import idle_seconds_before_turn, select_cold_cache_model
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
-from mindroom.llm.request_context import bind_logging_config
 from mindroom.matrix.conversation_hydration import ConversationReadError
 from mindroom.matrix.guarded_rooms import allowed_send, guarded_room
 from mindroom.matrix.presence import should_use_streaming
@@ -160,7 +159,7 @@ from mindroom.tool_jobs.runtime import saved_jobs
 from mindroom.tool_system.agent_tools import room_turn_offers
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation
-from mindroom.tool_system.runtime_context import live_config_context, payload_logging_vetoed, tool_runtime_context
+from mindroom.tool_system.runtime_context import live_config_context, tool_runtime_context
 from mindroom.turn_model import (
     ModelScope,
     TeamTurnModelSelection,
@@ -707,7 +706,6 @@ class ResponseRunner:
                 # A contact turn reaches its contact room only through sends its message policy approved.
                 with (
                     entity_ai_policy_scope(self.deps.runtime.config, self.deps.agent_name, member_names),
-                    bind_logging_config(lambda: self.deps.runtime.config),
                     bot_judgment_observation(
                         self.deps.tool_runtime.hook_context,
                         correlation_id=correlation_id_for_request(request),
@@ -851,13 +849,7 @@ class ResponseRunner:
             cause = error.__cause__ if isinstance(error.__cause__, Exception) else error
             if contact_turn:
                 # A contact turn shows nothing in its contact room, not even its failure.
-                vetoed = payload_logging_vetoed(self.deps.runtime.config, self.deps.agent_name)
-                self.deps.logger.warning(
-                    "contact_turn_preparation_failed",
-                    error_type=type(cause).__name__,
-                    error=None if vetoed else str(cause),
-                    **target.log_context,
-                )
+                self.deps.logger.warning("contact_turn_preparation_failed", error=str(cause), **target.log_context)
                 await gateway.end_reply_span(handle, suppress_decision(handle))
                 return
             confirms = handle.unconfirmed_progress
@@ -866,7 +858,6 @@ class ResponseRunner:
             info = log_reply_error(
                 cause,
                 self.deps.agent_name,
-                config=self.deps.runtime.config,
                 runtime_paths=self.deps.runtime_paths,
                 model_label=model_label,
                 provider=provider,
@@ -1060,11 +1051,7 @@ class ResponseRunner:
             raise  # Replacement must replay the pending source.
         except Exception as error:
             if not isinstance(error, ReplyMembershipPendingError | DegradedThreadHistoryError):
-                self.deps.logger.exception(
-                    "manual_compaction_preparation_failed",
-                    source=event.event_id,
-                    exc_info=not payload_logging_vetoed(self.deps.runtime.config, self.deps.agent_name),
-                )
+                self.deps.logger.exception("manual_compaction_preparation_failed", source=event.event_id)
             notice = _COMPACTION_DEFERRED
         if notice:
             with suppress(Exception):  # Best-effort notice only; transport failure must not retry this row.
@@ -3064,13 +3051,7 @@ class ResponseRunner:
         participation: ParticipationGate,
     ) -> SourceFate:
         """Quietly end a turn whose preparation failed before its participation decision, as its failed check."""
-        vetoed = payload_logging_vetoed(self.deps.runtime.config, self.deps.agent_name)
-        self.deps.logger.error(
-            "Response preparation skipped before participation",
-            error_type=type(error).__name__,
-            error=None if vetoed else str(error),
-            exc_info=False if vetoed else error,
-        )
+        self.deps.logger.error("Response preparation skipped before participation", error=str(error), exc_info=error)
         claimed = await self._end_unanswered(
             request,
             participation_silence(participation),

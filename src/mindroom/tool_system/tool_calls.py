@@ -546,14 +546,9 @@ def _persist_tool_call_record(
         return record
     try:
         _append_tool_call_record(record, runtime_paths)
-    except Exception as error:
+    except Exception:
         event = f"Failed to persist tool {outcome} record"
-        logger.error(  # noqa: TRY400 - the traceback may include the tool exception this write is handling
-            event,
-            tool_name=record.tool_name,
-            correlation_id=record.correlation_id,
-            error_type=type(error).__name__,
-        )
+        logger.exception(event, tool_name=record.tool_name, correlation_id=record.correlation_id)
     return record
 
 

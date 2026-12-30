@@ -14,7 +14,6 @@ from unittest.mock import AsyncMock, MagicMock, Mock
 
 import nio
 import pytest
-from structlog.testing import capture_logs
 
 from mindroom import pending_event_worker
 from mindroom import response_runner as runner_module
@@ -1261,37 +1260,6 @@ async def test_compaction_over_cap_edits_notice_to_failure(tmp_path: Path, monke
     assert not _queued(config, paths, "code")
     assert "Compaction failed" in str(target.client.room_send.await_args_list)
     assert "exceeds the history budget" in str(target.client.room_send.await_args_list)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("opt_out", [True, False], ids=["member-opt-out", "inherited-logging"])
-async def test_configured_team_manual_compaction_preparation_failure_respects_member_opt_out(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    opt_out: bool,
-) -> None:
-    config, paths = _config(tmp_path)
-    if opt_out:
-        config.agents["docs"].log_llm_requests = False
-    runtime = ready_runtime(config, paths)
-    target = _live_bot(runtime, "squad")
-    room = _room_with_members(ALICE, target.matrix_id.full_id, room_id=ROOM)
-    room.members_synced = True
-    target.client.rooms[ROOM] = room
-    _seed_history(config, paths, "squad")
-    await _hydrate(target)
-    await _dispatch_message(target, room, _addressed(target, "/compact squad", "$command"))
-
-    fail = Mock(side_effect=RuntimeError("synthetic storage failure"))
-    monkeypatch.setattr(runner_module, "has_queued_force_compaction", fail)
-    with capture_logs() as logs:
-        await asyncio.wait_for(await _start_fold(target), 30)
-
-    fail.assert_called_once()
-    [warning] = [entry for entry in logs if entry["event"] == "manual_compaction_preparation_failed"]
-    assert warning.get("exc_info") is (not opt_out)
-    _assert_deferred(target)
-    assert "compact:$command:squad" not in await target.journal_principal().unsettled_event_ids()
 
 
 @pytest.mark.asyncio

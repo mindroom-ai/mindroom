@@ -437,8 +437,11 @@ class InteractiveSelections:
         and own the notice until it is delivered. Otherwise nothing durable owns
         the notice, so it is sent directly and the turn records it as its answer.
         """
-        config = self.deps.response_runner.deps.runtime.config
-        info = log_reply_error(error, self.deps.agent_name, config=config, runtime_paths=self.deps.runtime_paths)
+        info = log_reply_error(
+            error,
+            self.deps.agent_name,
+            runtime_paths=self.deps.runtime_paths,
+        )
         error_info = info.to_wire()
         error_text = info.plain_text
         if await self.deps.delivery_gateway.fail_reply_dispatch(

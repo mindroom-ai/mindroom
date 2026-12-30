@@ -13,7 +13,6 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import httpx
 import nio
 import pytest
 from structlog.testing import capture_logs
@@ -87,10 +86,8 @@ from mindroom.tool_system.tool_environment import ToolEnvironment, current_tool_
 from mindroom.tool_system.tool_function import ToolFunction, ToolOutcome
 from mindroom.tool_system.toolkits import adapt_callable, adapt_toolkit
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-from mindroom.tools import exa as exa_module
-from mindroom.tools.jina import jina_tools
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions
-from tests.agent_tool_helpers import detached_policy, tool_policy, toolkit_offers
+from tests.agent_tool_helpers import detached_policy, tool_policy
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
@@ -1241,154 +1238,6 @@ async def test_a_tool_that_answers_with_a_failed_outcome_reaches_its_observers_a
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("global_logging", "mode"),
-    [(True, "opt-out"), (False, "opt-out"), (True, "removed"), (True, "inherited")],
-)
-async def test_live_agent_opt_out_keeps_tool_diagnostics_and_unmodified_results(
-    tmp_path: Path,
-    global_logging: bool,
-    mode: str,
-) -> None:
-    """Only the operator diagnostics lose payloads; the caller and the normal recorder still see them."""
-    runtime = _tool_runtime_context(tmp_path, log_llm_requests=global_logging)
-    live = runtime.config.model_copy(deep=True)
-    if mode == "removed":
-        del live.agents["code"]
-    elif mode == "opt-out":
-        live.agents["code"].log_llm_requests = False
-    bridge = tool_policy(HookRegistry.empty())
-    finished: list[object] = []
-
-    class _Recorder:
-        async def started(self, tool_name: str, args: Mapping[str, object]) -> str:
-            assert args == {"path": "payload argument"}
-            return tool_name
-
-        async def finished(self, _call_id: str, _tool_name: str, _args: Mapping[str, object], result: object) -> None:
-            finished.append(result)
-
-    refusal = ToolOutcome(content="payload outcome", is_error=True)
-    error = ValueError("payload exception")
-
-    async def succeed(**_kwargs: object) -> str:
-        return "payload result"
-
-    async def refuse(**_kwargs: object) -> ToolOutcome:
-        return refusal
-
-    async def fail(**_kwargs: object) -> None:
-        cause = RuntimeError("payload cause")
-        raise error from cause
-
-    args = {"path": "payload argument"}
-    with (
-        tool_runtime_context(replace(runtime, config_provider=lambda: live)),
-        recording_tool_calls(_Recorder()),
-        capture_logs() as logs,
-    ):
-        assert await bridge("read_file", succeed, args) == "payload result"
-        assert await bridge("read_file", refuse, args) is refusal
-        with pytest.raises(ValueError, match="payload exception"):
-            await bridge("read_file", fail, args)
-    assert finished == ["payload result", refusal, error]
-    [warning] = [record for record in logs if record["event"] == "tool_call_failed"]
-    assert warning["error_type"] == "ValueError"
-    assert ("payload" in str(warning)) == (mode == "inherited")
-    assert not warning.get("exc_info")
-
-    flush_tool_call_logs()
-    log_path = runtime.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
-    raw = log_path.read_text()
-    records = [json.loads(line) for line in raw.splitlines()]
-    assert ("payload" in raw) == (mode == "inherited")
-    assert [record["success"] for record in records] == ([True] if global_logging else []) + [False, False]
-    assert all(
-        record["arguments"] == (args if mode == "inherited" else {}) and record["duration_ms"] >= 0
-        for record in records
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("opt_out", [False, True], ids=["inherited", "live-veto"])
-async def test_jina_failure_diagnostics_follow_live_agent_logging(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    opt_out: bool,
-) -> None:
-    """A reload during the synchronous request protects both the HTTP URL and the caught exception log."""
-    runtime = _tool_runtime_context(tmp_path)
-    live = runtime.config
-    reloaded = live.model_copy(deep=True)
-    reloaded.agents["code"].log_llm_requests = False
-    url = "https://example.test/synthetic-jina-input"
-
-    def respond(_request: httpx.Request) -> httpx.Response:
-        nonlocal live
-        if opt_out:
-            live = reloaded
-        return httpx.Response(404)
-
-    function = toolkit_offers(jina_tools()(), "jina_read_url")
-    with (
-        httpx.Client(transport=httpx.MockTransport(respond), trust_env=False) as client,
-        tool_runtime_context(replace(runtime, config_provider=lambda: live)),
-        caplog.at_level("INFO", logger="httpx"),
-        capture_logs() as logs,
-    ):
-        monkeypatch.setattr(httpx, "get", client.get)
-        result = await execute_tool_call(
-            function,
-            {"url": url},
-            ToolCallContext(run_id="run", session_id=_SESSION_ID, user_id=None),
-            middleware=(detached_policy(HookRegistry.empty()),),
-        )
-
-    assert result.content.startswith("Error reading URL:")
-    assert url in result.content
-    assert (url in caplog.text) is not opt_out
-    failures = [record for record in logs if record["event"] == "jina_read_url_failed"]
-    if opt_out:
-        assert url not in str(logs)
-        assert all(not record.get("exc_info") for record in failures)
-    else:
-        [failure] = failures
-        assert failure["url"] == url
-        assert failure["exc_info"] is True
-
-
-@pytest.mark.asyncio
-async def test_exa_explicit_result_logging_does_not_expose_the_request(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The explicit Exa result setting remains independent of the agent's request logging veto."""
-    runtime = _tool_runtime_context(tmp_path)
-    runtime.config.agents["code"].log_llm_requests = False
-    query, answer_text = "synthetic-exa-input", "synthetic-exa-result"
-    client = SimpleNamespace(answer=MagicMock(return_value=SimpleNamespace(answer=answer_text, citations=[])))
-    monkeypatch.setattr(
-        exa_module,
-        "_require_exa",
-        lambda: exa_module._ExaImports(exa_cls=lambda *_args, **_kwargs: client, timeout_error_cls=TimeoutError),
-    )
-    function = toolkit_offers(exa_module.exa_tools()(api_key="test", show_results=True), "exa_lookup")
-    with tool_runtime_context(runtime), capture_logs() as logs:
-        result = await execute_tool_call(
-            function,
-            {"action": "answer", "query": query},
-            ToolCallContext(run_id="run", session_id=_SESSION_ID, user_id=None),
-            middleware=(detached_policy(HookRegistry.empty()),),
-        )
-
-    assert json.loads(result.content)["answer"] == answer_text
-    [logged_result] = [record for record in logs if record["event"] == "exa_answer_results"]
-    assert logged_result["results"] == result.content
-    assert query not in str(logs)
-
-
-@pytest.mark.asyncio
 async def test_oauth_required_tool_result_is_recorded_when_debug_enabled(tmp_path: Path) -> None:
     """OAuth-required structured returns should be logged like other successful tool results."""
     runtime_context = _tool_runtime_context(tmp_path, log_llm_requests=True)
@@ -1417,42 +1266,23 @@ async def test_oauth_required_tool_result_is_recorded_when_debug_enabled(tmp_pat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mixed", [False, True], ids=["globally-disabled", "mixed-snapshots"])
-async def test_tool_success_logging_follows_live_debug_flag(tmp_path: Path, *, mixed: bool) -> None:
-    """Use one publication for the global success-record switch and the agent's payload veto."""
+async def test_tool_success_logging_follows_live_debug_flag(tmp_path: Path) -> None:
+    """Disabling debug.log_llm_requests on a live reload immediately stops logging successful tool calls."""
     runtime_context = _tool_runtime_context(tmp_path, log_llm_requests=True)
-    live = runtime_context.config
-    global_disabled = live.model_copy(deep=True)
-    global_disabled.debug.log_llm_requests = False
-    agent_disabled = live.model_copy(deep=True)
-    agent_disabled.agents["code"].log_llm_requests = False
-
-    def read_live() -> Config:
-        nonlocal live
-        snapshot = live
-        if snapshot is agent_disabled:
-            live = global_disabled
-        return snapshot
-
-    runtime_context = replace(runtime_context, config_provider=read_live)
+    reloaded = runtime_context.config.model_copy(deep=True)
+    reloaded.debug.log_llm_requests = False
+    runtime_context = replace(runtime_context, config_provider=lambda: reloaded)
     bridge = tool_policy(HookRegistry.empty())
 
     async def next_func(**_kwargs: object) -> str:
-        nonlocal live
-        live = agent_disabled if mixed else global_disabled
-        return "synthetic-success-result"
+        return "ok"
 
     with tool_runtime_context(runtime_context):
-        assert await bridge("echo", next_func, {}) == "synthetic-success-result"
+        assert await bridge("echo", next_func, {}) == "ok"
 
     flush_tool_call_logs()
     log_path = runtime_context.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
-    if mixed:
-        [record] = [json.loads(line) for line in log_path.read_text().splitlines()]
-        assert record["success"] is True
-        assert "synthetic-success-result" not in repr(record)
-    else:
-        assert not log_path.exists()
+    assert not log_path.exists()
 
 
 @pytest.mark.asyncio

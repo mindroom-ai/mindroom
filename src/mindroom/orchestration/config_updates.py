@@ -92,7 +92,6 @@ _AGENT_LIVE_FIELDS = frozenset(
         "knowledge_graph",
         "knowledge_graph_edits",
         "listen",
-        "log_llm_requests",
         "markdown",
         "max_tool_calls_from_history",
         "max_tool_calls_per_turn",

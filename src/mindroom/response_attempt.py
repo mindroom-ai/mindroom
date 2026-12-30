@@ -13,11 +13,10 @@ from mindroom.cancellation import (
     task_cancel_source_from_message,
 )
 from mindroom.final_delivery import Cancelled
-from mindroom.logging_config import bound_log_context, failure_log_fields
+from mindroom.logging_config import bound_log_context
 from mindroom.matrix.presence import is_user_online
 from mindroom.orchestration.runtime import log_cancelled_response
 from mindroom.tool_system.events import StreamingLifecycleSuspensionError
-from mindroom.tool_system.runtime_context import payload_logging_vetoed
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Coroutine
@@ -30,12 +29,7 @@ if TYPE_CHECKING:
 _FORWARDED_CANCEL_WAIT_SECONDS = 10.0
 
 
-def _log_attempt_unwind_failure(
-    task: asyncio.Task[Any],
-    *,
-    logger: structlog.stdlib.BoundLogger,
-    payload_vetoed: Callable[[], bool],
-) -> None:
+def _log_attempt_unwind_failure(task: asyncio.Task[Any], *, logger: structlog.stdlib.BoundLogger) -> None:
     """Consume one finished attempt task's outcome, reporting unwind failures.
 
     Without this, a task that errors while unwinding from the forced cancel
@@ -46,12 +40,11 @@ def _log_attempt_unwind_failure(
         logger.error(
             "Response attempt task failed while unwinding forwarded cancellation",
             task_name=task.get_name(),
-            error_type=type(error).__name__,
-            error=None if payload_vetoed() else str(error),
+            error=str(error),
         )
 
 
-async def _wait_for_process_shutdown_child(task: asyncio.Task[Any]) -> None:
+async def _wait_for_process_shutdown_child(task: asyncio.Task[Any], *, logger: structlog.stdlib.BoundLogger) -> None:
     """Keep the awaiting owner alive until its process-tagged child finishes."""
     while not task.done():
         try:
@@ -61,6 +54,7 @@ async def _wait_for_process_shutdown_child(task: asyncio.Task[Any]) -> None:
                 request_task_cancel(task, process_shutdown=True)
         except Exception:
             break
+    _log_attempt_unwind_failure(task, logger=logger)
 
 
 async def _forward_cancel_to_attempt_task(
@@ -68,7 +62,6 @@ async def _forward_cancel_to_attempt_task(
     exc: asyncio.CancelledError,
     *,
     logger: structlog.stdlib.BoundLogger,
-    payload_vetoed: Callable[[], bool] = payload_logging_vetoed,
 ) -> None:
     """Cancel the attempt task when the awaiting chain was cancelled instead, and own it until it exits.
 
@@ -80,7 +73,7 @@ async def _forward_cancel_to_attempt_task(
     forwarded too and raised once the attempt exited.
     """
     if task.done():
-        _log_attempt_unwind_failure(task, logger=logger, payload_vetoed=payload_vetoed)
+        _log_attempt_unwind_failure(task, logger=logger)
         return
     request_task_cancel(
         task,
@@ -94,8 +87,7 @@ async def _forward_cancel_to_attempt_task(
             # A process stop can upgrade a generic cancellation already in flight.
             # Retag and retain the same child under the process-shutdown wait.
             request_task_cancel(task, process_shutdown=True)
-            await _wait_for_process_shutdown_child(task)
-            _log_attempt_unwind_failure(task, logger=logger, payload_vetoed=payload_vetoed)
+            await _wait_for_process_shutdown_child(task, logger=logger)
             return
         try:
             await asyncio.wait({task}, timeout=None if warned else _FORWARDED_CANCEL_WAIT_SECONDS)
@@ -109,7 +101,7 @@ async def _forward_cancel_to_attempt_task(
                 "Response attempt task did not finish after forwarded cancellation; waiting for it to exit",
                 task_name=task.get_name(),
             )
-    _log_attempt_unwind_failure(task, logger=logger, payload_vetoed=payload_vetoed)
+    _log_attempt_unwind_failure(task, logger=logger)
     if cancelled is not None:
         raise cancelled
 
@@ -119,7 +111,6 @@ async def run_cancellable_span_work[T](
     register: Callable[[asyncio.Task[Any]], None],
     coroutine: Coroutine[Any, Any, T],
     logger: structlog.stdlib.BoundLogger,
-    payload_vetoed: Callable[[], bool] = payload_logging_vetoed,
 ) -> T | Cancelled:
     """Run one span-owned coroutine in a registered task; return its result or span cancellation.
 
@@ -132,7 +123,7 @@ async def run_cancellable_span_work[T](
     try:
         await asyncio.wait({task})
     except asyncio.CancelledError as caught_cancellation:
-        await _forward_cancel_to_attempt_task(task, caught_cancellation, logger=logger, payload_vetoed=payload_vetoed)
+        await _forward_cancel_to_attempt_task(task, caught_cancellation, logger=logger)
         raise
     try:
         return task.result()
@@ -175,7 +166,6 @@ class ResponseAttemptDeps:
     client: nio.AsyncClient
     logger: structlog.stdlib.BoundLogger
     show_stop_button: Callable[[], bool]
-    payload_vetoed: Callable[[], bool] = payload_logging_vetoed
 
 
 @dataclass(frozen=True)
@@ -221,7 +211,6 @@ class ResponseAttemptRunner:
 
         A process shutdown's cancellation raises instead: the successor runtime replays the turn.
         """
-        logger, payload_vetoed = self.deps.logger, self.deps.payload_vetoed
         with bound_log_context(**request.target.log_context):
             message_id = request.existing_event_id
             task: asyncio.Task[T] = asyncio.create_task(request.response_function(message_id))
@@ -251,7 +240,7 @@ class ResponseAttemptRunner:
                         task.result()
                     except asyncio.CancelledError as child_cancellation:
                         cancellation = child_cancellation
-                await _forward_cancel_to_attempt_task(task, cancellation, logger=logger, payload_vetoed=payload_vetoed)
+                await _forward_cancel_to_attempt_task(task, cancellation, logger=self.deps.logger)
                 log_cancelled_response(
                     self.deps.logger,
                     exc=cancellation,
@@ -269,19 +258,11 @@ class ResponseAttemptRunner:
             except StreamingLifecycleSuspensionError:
                 raise
             except Exception as error:
-                logger.exception(
-                    "Error during response generation",
-                    **failure_log_fields(error, vetoed=payload_vetoed(), detail=True, traceback="implicit"),
-                )
+                self.deps.logger.exception("Error during response generation", error=str(error))
                 # What failed around the attempt, such as recording its Stop button, must not leave the attempt
                 # running after its span ends, where a Stop no longer reaches it.
                 if not task.done():
-                    await _forward_cancel_to_attempt_task(
-                        task,
-                        asyncio.CancelledError(),
-                        logger=logger,
-                        payload_vetoed=payload_vetoed,
-                    )
+                    await _forward_cancel_to_attempt_task(task, asyncio.CancelledError(), logger=self.deps.logger)
                 raise
 
     async def _reply_event_while_running(

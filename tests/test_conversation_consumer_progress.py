@@ -112,13 +112,7 @@ async def test_durable_readers_follow_each_ledger_across_back_and_forth_switches
 
     def memory_worker(config: Config) -> _MemoryAutoFlushWorker:
         plan = _FlushPlan.build(config)
-        return _MemoryAutoFlushWorker(
-            paths,
-            redactions,
-            lambda: plan,
-            logging_config_provider=lambda: config,
-            clock=lambda: now,
-        )
+        return _MemoryAutoFlushWorker(paths, redactions, lambda: plan, clock=lambda: now)
 
     await memory_worker(sqlite)._run_cycle()
 

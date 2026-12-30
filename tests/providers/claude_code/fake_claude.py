@@ -17,7 +17,7 @@ sends no such message. ``later_init`` does the same for the turns after the firs
     {"thinking": "...", "text": "...", "tools": [{"id": "toolu_a", "name": "lookup", "input": {...}}],
      "usage": {...}, "stop_reason": "end_turn", "call_before_stop": false, "result_before_stop": false,
      "omit_tool_use_id": false, "error": "rate_limit", "start_text": false, "complete_only": false,
-     "abandon": false, "cancel": false, "repeat": "toolu_a", "stderr": "..."}
+     "abandon": false, "cancel": false, "repeat": "toolu_a"}
 
 whose text may hold ``{toolu_a}`` for the text an earlier tool call returned and whose first tool call can start,
 or also finish, before the message ends, or one of ``{"rate_limit": {...}}``,
@@ -257,9 +257,6 @@ class FakeClaude:
 
     def model_message(self, step: dict[str, Any]) -> str:
         """Stream one scripted model message, run its tool calls, and return its text."""
-        if stderr := step.get("stderr"):
-            sys.stderr.write(f"{stderr}\n")
-            sys.stderr.flush()
         self.messages += 1
         usage = {**DEFAULT_USAGE, **step.get("usage", {})}
         for key, value in usage.items():

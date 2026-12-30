@@ -29,8 +29,7 @@ from mindroom.constants import (
     VOICE_SOURCE_EVENT_ID_KEY,
 )
 from mindroom.interactive import parse_and_format_interactive
-from mindroom.logging_config import tool_payload_log_guard
-from mindroom.matrix.client_delivery import edit_message_result, send_message_result
+from mindroom.matrix.client_delivery import edit_message_result
 from mindroom.matrix.client_session import MindRoomAsyncClient, _MatrixTransportShutdownError
 from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
 from mindroom.matrix.large_messages import (
@@ -510,59 +509,14 @@ async def test_prepare_large_message_truncation() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("vetoed", [False, True], ids=["allowed", "protected"])
-@pytest.mark.parametrize(
-    ("failure", "status", "event", "level"),
-    [
-        ("refused", 403, "large_message_sidecar_upload_failed", "error"),
-        ("retryable", 503, "large_message_sidecar_upload_failed", "warning"),
-        ("upload", None, "Failed to upload text", "error"),
-        ("prepare", None, "Failed to encrypt attachment", "error"),
-    ],
-)
-async def test_large_message_upload_failure_delivers_text_with_safe_logs(
-    failure: str,
-    status: int | None,
-    event: str,
-    level: str,
-    *,
-    vetoed: bool,
-) -> None:
-    """Send the same fallback text under both policies, keeping only safe diagnostics for protected tools."""
-    room = "!room:server"
-    marker = "synthetic-sidecar-failure"
-    client = make_matrix_client_mock()
-    client.room_send.return_value = nio.RoomSendResponse("$sent", room)
+async def test_prepare_large_message_upload_failure_falls_back_to_text() -> None:
+    """Failed JSON sidecar uploads should not create m.file events without media references."""
+    client = _UploadClient(RuntimeError("upload failed"))
     content = _large_text_content("upload failure ")
-    error = RuntimeError(marker)
-    if status is None:
-        client.upload.side_effect = error
-    else:
-        client.upload.return_value = (nio.UploadError(marker, http_status=status), None)
 
-    with capture_logs() as logs, tool_payload_log_guard(lambda: vetoed):
-        if failure == "prepare":
-            with patch("mindroom.matrix.large_messages.prepare_media_upload", side_effect=error):
-                result = await send_message_result(client, room, content, provenance=SYSTEM_OUTPUT)
-            client.upload.assert_not_awaited()
-        else:
-            result = await send_message_result(client, room, content, provenance=SYSTEM_OUTPUT)
-            client.upload.assert_awaited_once()
+    result = await prepare_large_message(client, "!room:server", content, room_encrypted=False)
 
-    assert result is not None
-    assert result.event_id == "$sent"
-    _assert_text_sidecar_fallback(result.content_sent, "upload failure ")
-    [entry] = [log for log in logs if log["event"] == event]
-    assert entry["log_level"] == level
-    assert bool(entry.get("exc_info")) is (status is None and not vetoed), entry
-    if status is not None:
-        assert entry["room_id"] == room
-        assert entry["http_status"] == status
-    if vetoed:
-        assert marker not in repr(entry)
-        assert "error" not in entry
-    elif status is not None:
-        assert marker in entry["error"]
+    _assert_text_sidecar_fallback(result, "upload failure ")
 
 
 @pytest.mark.asyncio

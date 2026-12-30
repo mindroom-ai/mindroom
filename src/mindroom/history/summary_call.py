@@ -44,7 +44,6 @@ from mindroom.providers.names import serving_model_key
 from mindroom.timing import timed
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.context_scope import turn_disallows_tools
-from mindroom.tool_system.runtime_context import payload_logging_vetoed
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable
@@ -229,17 +228,13 @@ def build_summary_request_messages(*, summary_prompt: str, summary_input: str) -
 
 
 def _consume_detached_compaction_request_result(response_task: asyncio.Task[ModelTurn]) -> None:
-    """Consume a detached request result in the context that registered this callback."""
+    """Consume a detached request result so late failures do not surface unhandled."""
     try:
         response_task.result()
     except asyncio.CancelledError:
         pass
-    except Exception as error:
-        logger.warning(
-            "Detached compaction request raised after caller moved on",
-            error_type=type(error).__name__,
-            exc_info=not payload_logging_vetoed(provider_warnings=True),
-        )
+    except Exception:
+        logger.warning("Detached compaction request raised after caller moved on", exc_info=True)
 
 
 def _cancel_and_detach(response_task: asyncio.Task[ModelTurn], *, reason: str) -> None:

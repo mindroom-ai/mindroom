@@ -17,7 +17,7 @@ from nio.api import Api
 from nio.exceptions import OlmTrustError
 
 from mindroom.llm.media import named_mime_type
-from mindroom.logging_config import get_logger, tool_log_details
+from mindroom.logging_config import get_logger
 from mindroom.matrix.client_session import MatrixRoomSendAbortedError, MindRoomAsyncClient
 from mindroom.matrix.guarded_rooms import send_refused
 from mindroom.matrix.inline_media import attach_inline_media
@@ -653,7 +653,7 @@ async def _deliver_prepared_message(
         )
         return DeliveredMatrixEvent(event_id=str(response.event_id), content_sent=content_sent)
     failure_kind = MatrixDeliveryFailureKind.UNEXPECTED_RESPONSE
-    failure_detail = None
+    failure_detail = str(response)
     status = response_http_status(response)
     if isinstance(response, nio.RoomSendError):
         if response.status_code == "M_TOO_LARGE":
@@ -669,17 +669,17 @@ async def _deliver_prepared_message(
         message_type=message_type,
         cache_bypass=cache_bypass,
         outcome="error",
-        **tool_log_details(error=lambda: str(response)),
+        error=str(response),
     )
     log = logger.warning if transient_failure_recoverable and is_transient_homeserver_status(status) else logger.error
     log(
         "matrix_message_send_failed",
         room_id=room_id,
+        error=str(response),
         http_status=status,
         cache_bypass=cache_bypass,
-        **tool_log_details(error=lambda: str(response)),
     )
-    return MatrixDeliveryFailure(failure_kind, str(response) if failure_detail is None else failure_detail, status)
+    return MatrixDeliveryFailure(failure_kind, failure_detail, status)
 
 
 async def send_message_result(
@@ -751,18 +751,19 @@ def _too_large_failure(
         logger.warning(
             "matrix_media_upload_exceeds_limit",
             room_id=room_id,
+            filename=filename,
             size_bytes=file_size,
             max_upload_size=max_upload_size,
-            **tool_log_details(filename=filename),
         )
     else:
         logger.error(
             "matrix_media_upload_too_large",
             room_id=room_id,
+            filename=filename,
             size_bytes=file_size,
             max_upload_size=max_upload_size,
             http_status=http_status,
-            **tool_log_details(filename=filename, response=lambda: str(response)),
+            response=str(response),
         )
     return MatrixDeliveryFailure(MatrixDeliveryFailureKind.PAYLOAD_TOO_LARGE, detail, status=413)
 
@@ -808,10 +809,7 @@ async def _upload_checked_media_bytes(  # noqa: PLR0911
         prepared = prepare_media_upload(media_bytes, filename=filename, mimetype=mimetype, encrypt=room_encrypted)
         info = prepared.info()
     except Exception:
-        logger.error(  # noqa: TRY400 - tracebacks can expose protected payloads
-            "Failed to encrypt Matrix media upload",
-            **tool_log_details(filename=filename, exc_info=True),
-        )
+        logger.exception("Failed to encrypt Matrix media upload", filename=filename)
         return MatrixDeliveryFailure(MatrixDeliveryFailureKind.SEND_EXCEPTION, "Failed to encrypt Matrix media upload")
     encrypted_file_payload = prepared.encrypted_file_content(url="")
 
@@ -823,10 +821,7 @@ async def _upload_checked_media_bytes(  # noqa: PLR0911
             filename=prepared.filename,
         )
     except Exception:
-        logger.error(  # noqa: TRY400 - tracebacks can expose protected payloads
-            "Failed uploading Matrix media",
-            **tool_log_details(filename=filename, exc_info=True),
-        )
+        logger.exception("Failed uploading Matrix media", filename=filename)
         return MatrixDeliveryFailure(MatrixDeliveryFailureKind.SEND_EXCEPTION, "Failed uploading Matrix media")
 
     mxc_uri = upload_content_uri(upload_response)
@@ -845,11 +840,7 @@ async def _upload_checked_media_bytes(  # noqa: PLR0911
                 http_status=http_status,
                 response=upload_response,
             )
-        logger.error(
-            "Failed Matrix media upload response",
-            http_status=http_status,
-            **tool_log_details(filename=filename, response=lambda: str(upload_response)),
-        )
+        logger.error("Failed Matrix media upload response", filename=filename, response=str(upload_response))
         return MatrixDeliveryFailure(
             MatrixDeliveryFailureKind.UNEXPECTED_RESPONSE,
             str(raw_response),
@@ -862,11 +853,7 @@ async def _upload_checked_media_bytes(  # noqa: PLR0911
     if not room_encrypted:
         post_upload = await resolve_room_encryption_outcome(client, room_id, operation="upload_media_bytes")
         if post_upload is not False:
-            logger.error(
-                "matrix_room_encrypted_during_plaintext_upload",
-                room_id=room_id,
-                **tool_log_details(filename=filename),
-            )
+            logger.error("matrix_room_encrypted_during_plaintext_upload", room_id=room_id, filename=filename)
             if isinstance(post_upload, MatrixDeliveryFailure):
                 return post_upload
             return MatrixDeliveryFailure(
@@ -893,13 +880,10 @@ async def _upload_file_as_mxc_outcome(
     try:
         file_stat = await asyncio.to_thread(file_path.stat)
     except OSError:
-        logger.error(  # noqa: TRY400 - tracebacks can expose protected payloads
-            "Failed to stat file before upload",
-            **tool_log_details(path=str(file_path), exc_info=True),
-        )
+        logger.exception("Failed to stat file before upload", path=str(file_path))
         return MatrixDeliveryFailure(MatrixDeliveryFailureKind.SEND_EXCEPTION, "Failed to read file before upload")
     if not stat.S_ISREG(file_stat.st_mode):
-        logger.error("Cannot send non-file attachment", **tool_log_details(path=str(file_path)))
+        logger.error("Cannot send non-file attachment", path=str(file_path))
         return MatrixDeliveryFailure(MatrixDeliveryFailureKind.SEND_EXCEPTION, "Cannot send non-file attachment")
     file_size = file_stat.st_size
 
@@ -911,10 +895,7 @@ async def _upload_file_as_mxc_outcome(
     try:
         file_bytes = await asyncio.to_thread(file_path.read_bytes)
     except OSError:
-        logger.error(  # noqa: TRY400 - tracebacks can expose protected payloads
-            "Failed to read file before upload",
-            **tool_log_details(path=str(file_path), exc_info=True),
-        )
+        logger.exception("Failed to read file before upload", path=str(file_path))
         return MatrixDeliveryFailure(MatrixDeliveryFailureKind.SEND_EXCEPTION, "Failed to read file before upload")
 
     if (

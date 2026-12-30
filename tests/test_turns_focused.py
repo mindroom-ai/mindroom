@@ -338,11 +338,6 @@ class _RecordingResponseRunner:
     lifecycle_coordinator: _RecordingConversations = field(default_factory=_RecordingConversations)
 
     @property
-    def deps(self) -> _RecordingResponseRunner:
-        """Expose the existing runtime through the runner's dependency seam."""
-        return self
-
-    @property
     def inbox(self) -> _RecordingResponseRunner:
         """Stand in for the runner's inbox ownership too, which ``track_inbox_response`` records."""
         return self

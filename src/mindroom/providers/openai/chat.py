@@ -60,7 +60,7 @@ from mindroom.token_counting.families import counter_for_model
 from mindroom.token_counting.requests import RequestParts, route_request_tokens
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Mapping
+    from collections.abc import AsyncIterator, Mapping
 
     from mindroom.llm.errors import ProviderError
     from mindroom.llm.provider import Capabilities, ModelIdentity, ModelRequest, StopReason, StreamEvent, TokenCounter
@@ -133,7 +133,6 @@ class ChatAdapter:
     wire: ChatWire
     settings: ChatSettings
     clients: SDKClients
-    warning_payload_vetoed: Callable[[], bool] | None = None
     # Chat Completions keeps no history of its own.
     native_history_route: ClassVar[None] = None
 
@@ -412,17 +411,13 @@ class ChatAdapter:
         stop_reason = chat_stop_reason(parts.finish_reason, parts.native_finish_reason, refused=parts.refused)
         turn_error = chat_turn_error(parts, provider=self.identity.provider)
         if turn_error is not None or parts.finish_reason == "error" or stop_reason in ABNORMAL_STOP_REASONS:
-            reasons = (
-                {}
-                if self.warning_payload_vetoed is not None and self.warning_payload_vetoed()
-                else {"finish_reason": parts.finish_reason, "native_finish_reason": parts.native_finish_reason}
-            )
             logger.warning(
                 "chat_abnormal_finish",
                 provider=self.identity.provider,
                 model_id=self.identity.id,
+                finish_reason=parts.finish_reason,
+                native_finish_reason=parts.native_finish_reason,
                 stop_reason=stop_reason,
-                **reasons,
             )
         if turn_error is not None:
             raise turn_error

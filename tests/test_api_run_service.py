@@ -9,7 +9,6 @@ from shlex import quote
 from typing import TYPE_CHECKING
 
 import pytest
-from structlog.testing import capture_logs
 
 from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE
 from mindroom.api import run_approvals, run_service
@@ -359,41 +358,6 @@ async def test_a_refused_final_write_settles_the_run_as_failed(tmp_path: Path, m
     finally:
         await service.close()
         await store.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("removed", [False, True], ids=["inherited", "removed"])
-async def test_run_failure_logging_remembers_an_agent_removed_during_execution(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    removed: bool,
-) -> None:
-    """A reloaded config cannot erase the failing run's principal from the logging decision."""
-    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
-    entered, release = asyncio.Event(), asyncio.Event()
-    detail = "synthetic run failure"
-
-    async def fail(*_args: object) -> None:
-        entered.set()
-        await release.wait()
-        raise RuntimeError(detail)
-
-    monkeypatch.setattr(run_service, "prepare_agent_turn", fail)
-    async with api_run_runtime(tmp_path, paths) as (app, store, service):
-        with capture_logs() as logs:
-            await service.start()
-            row, _ = await service.submit("caller", None, None, "general", "Work")
-            await asyncio.wait_for(entered.wait(), 5)
-            if removed:
-                config = run_config()
-                del config.agents["general"]
-                publish_api_config(app, config)
-            release.set()
-            ended = await wait_ended(store.api_runs, row)
-        assert (ended.state, ended.error) == ("failed", detail)
-    [failure] = [entry for entry in logs if entry["event"] == "API run failed"]
-    assert bool(failure.get("exc_info")) is not removed
 
 
 @pytest.mark.asyncio
@@ -933,13 +897,7 @@ async def test_tool_can_ask_for_its_own_confirmation(tmp_path: Path, monkeypatch
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("opt_out", [False, True], ids=["inherits", "opted-out"])
-async def test_failed_cost_read_preserves_turn_error(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    opt_out: bool,
-) -> None:
+async def test_failed_cost_read_preserves_turn_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """An unreadable session does not replace the failure that actually ended the turn."""
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
     model = ScriptedModel([calls(tool_call("read_file", "a", path="note"))])
@@ -953,24 +911,16 @@ async def test_failed_cost_read_preserves_turn_error(
         msg = "Unreadable session"
         raise OSError(msg)
 
-    config = gated_run_config()
-    async with api_run_runtime(tmp_path, paths, config=config) as (app, _, service):
+    async with api_run_runtime(tmp_path, paths, config=gated_run_config()) as (_, _, service):
         with registered_probe_tools():
             await service.start()
             row, _ = await service.submit(PERSON, PERSON, None, "general", "Read the note")
             (call,) = await wait_approvals(service.store, row)
             monkeypatch.setattr(run_service, "resume_approved_turn", fail_ask)
             monkeypatch.setattr(run_service, "_recover", fail_read)
-            if opt_out:
-                live = config.model_copy(deep=True)
-                live.agents["general"].log_llm_requests = False
-                publish_api_config(app, live)
-            with capture_logs() as logs:
-                assert await service.decide(row, call["approval_id"], "approved", None) == "accepted"
-                ended = await wait_ended(service.store, row)
+            assert await service.decide(row, call["approval_id"], "approved", None) == "accepted"
+            ended = await wait_ended(service.store, row)
             assert (ended.state, ended.error, ended.cost_usd) == ("failed", "Original approval failure", None)
-            [entry] = [log for log in logs if log["event"] == "API run failed"]
-            assert ("Original approval failure" in repr(entry)) is not opt_out
 
 
 @pytest.mark.asyncio

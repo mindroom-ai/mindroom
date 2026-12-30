@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING
 from mindroom import interactive
 from mindroom.background_tasks import create_background_task
 from mindroom.final_delivery import FinalDeliveryOutcome, Owed
-from mindroom.llm.request_context import bind_logging_config
 from mindroom.matrix.conversation_reads import DeliveredResponse
 from mindroom.runtime_protocols import SupportsClientConfigMemberships  # noqa: TC001
 from mindroom.thread_summary import schedule
@@ -109,8 +108,7 @@ class PostResponseEffectsSupport:
         summary_coro: Awaitable[None],
     ) -> None:
         """Run thread-summary generation with duration logging."""
-        with bind_logging_config(lambda: self.runtime.config):
-            await summary_coro
+        await summary_coro
 
     def _queue_thread_summary(
         self,

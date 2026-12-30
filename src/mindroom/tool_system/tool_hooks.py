@@ -55,7 +55,7 @@ from mindroom.hooks.types import (
 )
 from mindroom.llm.request_context import current_llm_request_log_context
 from mindroom.llm.runs import denial_note_for
-from mindroom.logging_config import get_logger, tool_payload_log_guard
+from mindroom.logging_config import get_logger
 from mindroom.oauth.providers import OAuthConnectionRequired, oauth_connection_required_payload
 from mindroom.redaction import REDACTED, redact_issued_tokens
 from mindroom.secret_requests import secret_holder, temporary_secrets
@@ -73,8 +73,6 @@ from mindroom.tool_system.runtime_context import (
     current_plugins,
     custom_event_scope,
     live_runtime_config,
-    logging_runtime_config,
-    payload_logging_vetoed,
 )
 from mindroom.tool_system.sync_entrypoint import (
     SyncToolCompletionTracker,
@@ -705,15 +703,6 @@ def _record_activity_answer(
     )
 
 
-def _debug_summary(config: Config, agent_name: str | None, *, failed: bool, live: Config | None = None) -> str | None:
-    """Keep nested-call summaries and summarize opted-out payloads only in operator diagnostics."""
-    if tool_call_summary_only():
-        return tool_call_summary(failed=failed)
-    if payload_logging_vetoed(config, agent_name, logging_config_provider=(lambda: live) if live is not None else None):
-        return tool_call_summary(failed=failed, label="Summary-only")
-    return None
-
-
 def _record_answer(
     tool_name: str,
     args: dict[str, Any],
@@ -722,26 +711,23 @@ def _record_answer(
     resolved_context: _ResolvedToolContext,
 ) -> None:
     """Record a call that answered: a failed outcome always, as a failure; a success when LLM requests are logged."""
-    config = resolved_context.config
-    failed = _answered_failure(result)
-    live = None if failed else logging_runtime_config(config) or config
-    if live is not None and not live.debug.log_llm_requests:
-        return
-    summary = _debug_summary(config, resolved_context.agent_name, failed=failed, live=live)
-    arguments = {} if summary is not None else args
-    if failed:
+    summary_only = tool_call_summary_only()
+    arguments = {} if summary_only else args
+    if _answered_failure(result):
         record_tool_failure(
             tool_name=tool_name,
             arguments=arguments,
-            error=summary if summary is not None else result.content,
+            error=tool_call_summary(failed=True) if summary_only else result.content,
             timing=timing,
             **resolved_context.record_kwargs(),
         )
         return
+    if not resolved_context.current_config.debug.log_llm_requests:
+        return
     record_tool_success(
         tool_name=tool_name,
         arguments=arguments,
-        result=summary if summary is not None else result,
+        result=tool_call_summary(failed=False) if summary_only else result,
         timing=timing,
         **resolved_context.record_kwargs(),
     )
@@ -757,18 +743,18 @@ def _record_failure(
     text_mask: Callable[[str], str],
 ) -> None:
     """Record and log a failed call; a record that cannot be written never masks the tool's own error."""
-    summary = _debug_summary(resolved_context.config, resolved_context.agent_name, failed=True)
+    summary_only = tool_call_summary_only()
     try:
         failure_record = record_tool_failure(
             tool_name=tool_name,
-            arguments={} if summary is not None else args,
-            error=summary if summary is not None else error,
+            arguments={} if summary_only else args,
+            error=tool_call_summary(failed=True) if summary_only else error,
             timing=timing,
             text_mask=text_mask,
             **resolved_context.record_kwargs(),
         )
     except Exception:
-        (logger.exception if summary is None else logger.error)(
+        logger.exception(
             "Failed to record tool failure",
             tool_name=tool_name,
             correlation_id=resolved_context.correlation_id,
@@ -778,7 +764,7 @@ def _record_failure(
         "tool_call_failed",
         tool_name=tool_name,
         agent_name=resolved_context.agent_name,
-        error_type=type(error).__name__ if summary is not None else failure_record.error_type,
+        error_type=type(error).__name__ if summary_only else failure_record.error_type,
         error_message=failure_record.error_message,
         duration_ms=failure_record.duration_ms,
         correlation_id=resolved_context.correlation_id,
@@ -1040,10 +1026,7 @@ async def _execute_bridge(  # noqa: C901, PLR0915
                 _require_live_ai_tool_policy(resolved_context, registered_toolkit, config, live)
             if (refusal := restriction_refusal(kwargs)) is not None:
                 return refusal
-            with (
-                tool_payload_log_guard(lambda: payload_logging_vetoed(resolved_context.config, agent_name)),
-                observe_raw_tool_result(observe_activity if track_activity else None),
-            ):
+            with observe_raw_tool_result(observe_activity if track_activity else None):
                 return await masked(**kwargs)
 
     # The result-transform hooks check the masked result outside the call's environment, and the record gets what

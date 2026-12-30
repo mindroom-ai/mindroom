@@ -70,6 +70,8 @@ MAX_CONSECUTIVE_TOOL_FAILURES = 8
 # A failing tool keeps this much of its last error, redacted, for the refusal the model reads and the line that ends a
 # reply in the room: enough to say what failed.
 _MAX_QUOTED_ERROR = 500
+# The model writes the name of a tool it was not offered, so the log keeps only this much of it.
+_MAX_LOGGED_TOOL_NAME = 100
 # Live frames go out ten times a second; reports a call makes between two of them would never be seen.
 _PROGRESS_FLUSH_SECONDS = 0.1
 
@@ -351,7 +353,7 @@ def plan_tool_batch(
         name = function_data.get("name")
         function = functions.get(name) if isinstance(name, str) else None
         if function is None:
-            logger.warning("tool_not_offered", entity=entity)
+            logger.warning("tool_not_offered", entity=entity, tool_name=str(name)[:_MAX_LOGGED_TOOL_NAME])
             calls.append(_refused(call_id, str(name), MISSING_TOOL_ERROR_TEXT, None, counts=False))
             continue
         arguments = parse_tool_arguments(function_data.get("arguments"), function)

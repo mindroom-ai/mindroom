@@ -21,9 +21,7 @@ from structlog.testing import capture_logs
 from mindroom.agent_loop.model_loop import LoopHooks
 from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import AgentSpec, RunContext, UnstoredSession
-from mindroom.ai_policy import AIPolicyError, agent_ai_policy_scope
-from mindroom.config.agent import AgentConfig
-from mindroom.config.main import Config
+from mindroom.ai_policy import AIPolicyError
 from mindroom.config.models import CompactionConfig, ModelConfig
 from mindroom.history.compaction import compact_scope_history
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
@@ -110,7 +108,6 @@ from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.store import persist_to
-from mindroom.tool_system.runtime_context import live_config_context
 from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
@@ -2081,20 +2078,6 @@ async def test_warm_fork_rejects_invalid_completion_without_fallback_after_commi
     assert len(fork_model.requests) == 1
     assert not xml_primary.requests
     assert not xml_fallback.requests
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("opt_out", [False, True])
-async def test_warm_fork_failure_logging_keeps_the_reason_but_only_logs_inherited_detail(opt_out: bool) -> None:
-    config = Config(agents={"agent": AgentConfig(display_name="Agent", log_llm_requests=False if opt_out else None)})
-    refusal = ModelSafeguardRefusal(provider="anthropic", message="Synthetic provider detail")
-    primary = summary_model("XML summary", model_id=_ID.id, provider=_ID.provider)
-    _, summarizer, fork, runs = _fork_case([_raise_step(refusal)], primary)
-    with agent_ai_policy_scope(config, "agent"), live_config_context(lambda: config), capture_logs() as logs:
-        summary, _ = await summarize_runs(summarizer, None, runs, fork=fork)
-    assert summary == "XML summary"
-    [failure] = [entry for entry in logs if entry.get("fork_fallback_reason") == "safeguard_refusal"]
-    assert failure.get("error") == (None if opt_out else "Synthetic provider detail")
 
 
 @pytest.mark.asyncio

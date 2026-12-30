@@ -89,7 +89,7 @@ from mindroom.session_storage.types import ConversationSession
 from mindroom.shell.background_scope import ShellBackgroundScope, bind_shell_background_scope
 from mindroom.tool_jobs.execution import agent_tool_middleware
 from mindroom.tool_system.invocation import CallResult, ToolCallContext, client_tool_result, run_tool_call
-from mindroom.tool_system.runtime_context import payload_logging_vetoed, tool_runtime_context
+from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import (
     AdaptedToolkit,
     ToolFunction,
@@ -1428,9 +1428,8 @@ def _wrap_tool_function(
             if not authorized:
                 return "Call access was revoked before this tool could run."
             logger.info("call_tool_executing", tool=function.name, agent=agent_name, room_id=context.room_id)
-            config = context.current_config
-            with agent_ai_policy_scope(config, agent_name):
-                try:
+            try:
+                with agent_ai_policy_scope(context.current_config, agent_name):
                     await connect()
                     with (
                         tool_runtime_context(context),
@@ -1438,17 +1437,10 @@ def _wrap_tool_function(
                         bind_shell_background_scope(shell_scope),
                     ):
                         result = await run_tool_call(function, raw_arguments, call_context, middleware=middleware)
-                except Exception as error:
-                    result = CallResult("failed", error=error)
-                if (error := result.error) is not None:
-                    vetoed = payload_logging_vetoed(
-                        config,
-                        agent_name,
-                        logging_config_provider=lambda: context.current_config,
-                    )
-                    detail = {"error_type": type(error).__name__} if vetoed else {"error": str(error)}
-                    logger.warning("call_tool_failed", tool=function.name, agent=agent_name, **detail)
+            except Exception as error:
+                result = CallResult("failed", error=error)
             if result.error is not None:
+                logger.warning("call_tool_failed", tool=function.name, agent=agent_name, error=str(result.error))
                 return f"Tool {function.name} failed: {result.failure_text}"
         return _normalize_tool_result(client_tool_result(result.value, structured=False), function)
 

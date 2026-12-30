@@ -85,7 +85,6 @@ from mindroom.redaction import redact_sensitive_text
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.timing import mark_pipeline_timing, start_first_model_preparation, timed
-from mindroom.tool_system.runtime_context import payload_logging_vetoed
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator, Sequence
@@ -511,7 +510,6 @@ def _record_pending_idle_compaction(
 
 async def _maybe_run_on_demand_native_compaction(
     *,
-    config: Config,
     scope_context: ScopeSessionContext,
     sizer: RequestSizer,
     frame: RequestFrame,
@@ -563,7 +561,6 @@ async def _maybe_run_on_demand_native_compaction(
         runs_before=len(visible_runs),
         compaction_lifecycle=compaction_lifecycle,
         compact=compact,
-        config=config,
     )
     updated_runs = scope_visible_runs(session)
     updated_native = configure_native(session=session, runs=updated_runs)
@@ -669,7 +666,6 @@ async def prepare_scope_history(
     )
     sized = await size_replay(visible_runs=visible_runs, native_history=native_history)
     visible_runs, sized, compaction_reply_outcome = await _maybe_run_on_demand_native_compaction(
-        config=config,
         scope_context=scope_context,
         sizer=sizer,
         frame=frame,
@@ -929,7 +925,6 @@ async def run_scope_compaction_with_lifecycle(
     runs_before: int,
     compaction_lifecycle: CompactionLifecycle | None,
     compact: _ScopeCompactor,
-    config: Config | None = None,
 ) -> _ScopeCompactionLifecycleResult:
     """Run ``compact`` while reporting start, progress, completion, and failure through ``compaction_lifecycle``.
 
@@ -999,13 +994,11 @@ async def run_scope_compaction_with_lifecycle(
         status: CompactionLifecycleStatus = "timeout" if is_summary_timeout(error) else "failed"
         reason = compaction_failure_reason(error)
         await _fail(status, reason)
-        logger.error(  # noqa: TRY400 - the traceback is optional
+        logger.exception(
             "Compaction failed; continuing without compaction",
             session_id=session_id,
             scope=scope.key,
             mode=mode,
-            error_type=type(error).__name__,
-            exc_info=not payload_logging_vetoed(config, scope.scope_id, provider_warnings=True),
         )
         return _ScopeCompactionLifecycleResult(outcome=None, reply_outcome=status, failure_reason=reason)
 
@@ -1118,7 +1111,6 @@ async def _compact_stored_scope(
         runs_before=runs_before,
         compaction_lifecycle=lifecycle,
         compact=compact,
-        config=config,
     )
 
 

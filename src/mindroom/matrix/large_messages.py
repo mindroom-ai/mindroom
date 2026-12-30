@@ -32,7 +32,7 @@ from mindroom.constants import (
     VOICE_SOURCE_EVENT_ID_KEY,
     VOICE_TRANSCRIPT_KEY,
 )
-from mindroom.logging_config import get_logger, tool_log_details
+from mindroom.logging_config import get_logger
 from mindroom.matrix.client_session import single_attempt_transport
 from mindroom.matrix.encrypted_event_metadata import encryption_visible_metadata
 from mindroom.matrix.inline_media import copy_referenced_inline_media
@@ -843,7 +843,7 @@ async def upload_json_sidecar(
         )
         file_info = prepared.encrypted_file_content(url="") or prepared.info()
     except Exception:
-        logger.error("Failed to encrypt attachment", **tool_log_details(exc_info=True))  # noqa: TRY400 - guarded traceback
+        logger.exception("Failed to encrypt attachment")
         return None, None
 
     # nio's inner retry loop would delay unrelated rooms in an outbox recovery pass.
@@ -862,10 +862,8 @@ async def upload_json_sidecar(
         recovering_outage = (
             raise_on_failure and not durable and isinstance(error, (ClientConnectionError, TimeoutError))
         )
-        if recovering_outage or transport_closed_for_shutdown(client):
-            logger.warning("Failed to upload text")
-        else:
-            logger.error("Failed to upload text", **tool_log_details(exc_info=True))  # noqa: TRY400 - guarded traceback
+        log = logger.warning if recovering_outage or transport_closed_for_shutdown(client) else logger.exception
+        log("Failed to upload text")
         if raise_on_failure:
             raise MatrixSidecarUploadError from error
         return None, None
@@ -876,8 +874,8 @@ async def upload_json_sidecar(
         log(
             "large_message_sidecar_upload_failed",
             room_id=room_id,
+            error=str(upload_result),
             http_status=upload_http_status(upload_result),
-            **tool_log_details(error=lambda: str(upload_result)),
         )
         if raise_on_failure and retryable:
             raise MatrixSidecarUploadError

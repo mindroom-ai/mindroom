@@ -264,7 +264,7 @@ async def test_coordinator_dispatch_rechecks_policy_after_pipeline_wait(
     revoked = config.model_copy(deep=True)
     revoked.agents["checker"].allow_ai_tags = []
 
-    async def download(*_args: object, **_kwargs: object) -> tuple[bytes, str]:
+    async def download(*_args: object) -> tuple[bytes, str]:
         nonlocal live
         await asyncio.sleep(0)
         live = revoked

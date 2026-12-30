@@ -21,7 +21,6 @@ from mindroom.config.models import ModelConfig
 from mindroom.config.triggers import TriggersConfig
 from mindroom.judgment.execution import SHARED_CAPACITY
 from mindroom.llm.errors import AuthenticationFailed, ModelSafeguardRefusal, ProviderUnavailable, RateLimited
-from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.reactive_triggers import service as drainer
 from mindroom.reactive_triggers.dispatch import DispatchResult
 from mindroom.reactive_triggers.models import (
@@ -33,7 +32,6 @@ from mindroom.reactive_triggers.models import (
 )
 from tests.agent_activity.helpers import recording
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
-from tests.providers.golden_support import Wire, streamed_reply
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.support.turn_mocks import install_model_providers
 
@@ -142,67 +140,6 @@ async def test_triage_recovery_clears_retry_state(
     await service._process_firing(_due_retry(store, deferred))
     saved = _saved(store, firing)
     assert (saved.status, saved.error_message, saved.next_retry_at) == (status, None, None)
-
-
-@pytest.mark.parametrize("opt_out", [False, True], ids=["inherited", "reload-opt-out"])
-async def test_triage_logging_observes_reload_during_source_access(
-    pending: _Pending,
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    opt_out: bool,
-) -> None:
-    """The target's live log preference changes neither the judgment's inputs nor its disposition."""
-    service, store, firing = pending
-    live = service.config_provider()
-    live.debug.log_llm_requests = True
-    live.models["default"] = ModelConfig(provider="openai", api="chat_completions", id="test-model", api_key="sk-test")
-    monkeypatch.setattr(service, "config_provider", lambda: live)
-    wire = Wire(
-        lambda _: streamed_reply(
-            {
-                "id": "chatcmpl-test",
-                "model": "test-model",
-                "created": 1,
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {"role": "assistant", "content": '{"decision": true}'},
-                        "finish_reason": "stop",
-                    },
-                ],
-                "usage": {"prompt_tokens": 15, "completion_tokens": 4, "total_tokens": 19},
-            },
-        ),
-    )
-    monkeypatch.setattr(MODEL_HTTP_CLIENT, "send", wire.client.send)
-    entered, release = asyncio.Event(), asyncio.Event()
-
-    async def check_source(**_kwargs: object) -> None:
-        entered.set()
-        await release.wait()
-
-    monkeypatch.setattr(drainer, "check_reactive_source_access", check_source)
-    send = AsyncMock(return_value=DispatchResult("delivered", matrix_event_id="$sent"))
-    monkeypatch.setattr(drainer, "dispatch_reactive_trigger", send)
-    with capture_logs() as logs:
-        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
-            group.create_task(service._drain_due_firings_once())
-            await entered.wait()
-            if opt_out:
-                live = live.model_copy(deep=True)
-                live.agents["research"].log_llm_requests = False
-            release.set()
-    send.assert_awaited_once()
-    assert _saved(store, firing).status == "delivered"
-    assert len(wire.requests) == 1
-    assert "Service is down" in str(wire.body())
-    assert any(entry["event"] == "LLM usage" and entry.get("input_tokens") == 15 for entry in logs)
-    records = [
-        json.loads(line)
-        for path in (service.runtime_paths.storage_root / "logs" / "llm_requests").glob("*.jsonl")
-        for line in path.read_text().splitlines()
-    ]
-    assert sorted(record.get("record", "request") for record in records) == ([] if opt_out else ["request", "response"])
 
 
 def _publish_reactive_disabled(service: drainer.ReactiveTriggerService, monkeypatch: pytest.MonkeyPatch) -> None:

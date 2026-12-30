@@ -18,7 +18,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import nio
 import pytest
-from structlog.testing import capture_logs
 
 from mindroom.attachments.media import attachment_records_to_media
 from mindroom.attachments.storage import format_attachments_prompt, load_attachment, register_local_attachment
@@ -37,7 +36,6 @@ from mindroom.message_target import MessageTarget
 from mindroom.session_ids import create_session_id
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.context_scope import get_tool_runtime_context
-from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -50,7 +48,7 @@ from mindroom.tool_system.runtime_context import (
 from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_target
 from tests.access_schema_support import with_current_room_member_access
-from tests.agent_tool_helpers import detached_policy, toolkit_offers
+from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
@@ -2134,14 +2132,13 @@ def _configure_upload_limit(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("protected", [False, True], ids=["inherited", "protected"])
 @pytest.mark.parametrize(
     ("config_limit", "upload_error", "expected_limit_fragment"),
     [
         (1024, None, "exceeds the homeserver upload limit of 1.0 KiB (M_TOO_LARGE)"),
         (
             None,
-            nio.UploadError("synthetic-matrix-upload-response", status_code="M_TOO_LARGE", http_status=413),
+            nio.UploadError("Too large", status_code="M_TOO_LARGE", http_status=413),
             "was rejected by the homeserver as too large (M_TOO_LARGE)",
         ),
     ],
@@ -2152,46 +2149,31 @@ async def test_matrix_message_attachments_surfaces_payload_too_large(
     config_limit: int | None,
     upload_error: nio.UploadError | None,
     expected_limit_fragment: str,
-    protected: bool,
 ) -> None:
-    """Keep actionable upload errors for the caller without logging protected file names or responses."""
-    oversized = tmp_path / "synthetic-upload-input.log"
+    """matrix_message(action="send", attachments=...) reports size, limit, M_TOO_LARGE, and compress/split guidance."""
+    oversized = tmp_path / "report.log"
     oversized.write_bytes(b"a" * 2048)
     record = register_local_attachment(tmp_path, oversized, kind="file", attachment_id="att_big")
     assert record is not None
 
     context = _tool_context(tmp_path, attachment_ids=(record.attachment_id,))
-    context.config.agents[context.agent_name].log_llm_requests = False if protected else None
     _configure_upload_limit(context, config_limit=config_limit, upload_error=upload_error)
     context.client.room_send = AsyncMock()
 
-    with tool_runtime_context(context), capture_logs() as logs:
-        outcome = await execute_tool_call(
-            toolkit_offers(MatrixMessageTools(), "matrix_message"),
-            {"action": "send", "attachments": [record.attachment_id]},
-            ToolCallContext(run_id="run", session_id=context.session_id, user_id=None),
-            middleware=(detached_policy(context.hooks.registry),),
+    with tool_runtime_context(context):
+        result = json.loads(
+            await MatrixMessageTools().matrix_message(action="send", attachments=[record.attachment_id]),
         )
-    result = json.loads(outcome.content)
 
     assert result["status"] == "error"
-    assert oversized.name in result["message"]
+    assert "report.log" in result["message"]
     assert "2.0 KiB" in result["message"]
     assert expected_limit_fragment in result["message"]
     assert "Compress it" in result["message"]
     assert "split it" in result["message"]
     if config_limit is not None:
         context.client.upload.assert_not_awaited()
-        [limit_log] = [event for event in logs if event["event"] == "matrix_media_upload_exceeds_limit"]
-        assert limit_log["max_upload_size"] == config_limit
-    else:
-        [limit_log] = [event for event in logs if event["event"] == "matrix_media_upload_too_large"]
-        assert limit_log["http_status"] == 413
     context.client.room_send.assert_not_awaited()
-    assert limit_log["size_bytes"] == 2048
-    assert (oversized.name in str(logs)) is not protected
-    if upload_error is not None:
-        assert ("synthetic-matrix-upload-response" in str(logs)) is not protected
 
 
 @pytest.mark.asyncio

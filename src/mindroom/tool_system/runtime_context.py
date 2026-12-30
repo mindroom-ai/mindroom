@@ -11,13 +11,11 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, TypeVar
 from uuid import uuid4
 
-from mindroom.ai_policy import AIPolicyScope, current_ai_policy_scope
 from mindroom.attachments.ids import unique_attachment_ids
 from mindroom.hooks.context import CustomEventContext, HookBindings, HookContextSupport, MessageEnvelope
 from mindroom.hooks.execution import emit, judgment_observation
 from mindroom.hooks.types import validate_event_name
 from mindroom.judgment.observation import bind_judgment_observer
-from mindroom.llm.request_context import current_llm_request_log_context, current_logging_config_provider
 from mindroom.logging_config import get_logger
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.context_bound_streams import context_bound_async_stream
@@ -100,11 +98,9 @@ __all__ = [
     "live_config_context",
     "live_plugins",
     "live_runtime_config",
-    "logging_runtime_config",
     "member_tool_scope",
     "note_call_cancelled_never_ran",
     "note_call_refusal",
-    "payload_logging_vetoed",
     "register_tool_runtime_media_attachment",
     "require_tool_runtime_context",
     "retained_runtime_attachment_ids",
@@ -785,58 +781,6 @@ def live_runtime_config() -> Config | None:
         return detached.config_provider()
     provider = _LIVE_CONFIG_PROVIDER.get()
     return provider() if provider is not None else None
-
-
-def logging_runtime_config(
-    config: Config | None,
-    *,
-    logging_config_provider: Callable[[], Config | None] | None = None,
-) -> Config | None:
-    """Resolve the live logging source without making it available to policy or tool authorization."""
-    provider = logging_config_provider or current_logging_config_provider() or live_runtime_config
-    return provider() or config
-
-
-def payload_logging_vetoed(
-    config: Config | None = None,
-    agent_name: str | None = None,
-    *,
-    bound_scope: AIPolicyScope | None = None,
-    known_principal: str | None = None,
-    logging_config_provider: Callable[[], Config | None] | None = None,
-    provider_warnings: bool = False,
-) -> bool:
-    """Check live opt-outs for scoped principals, falling back to the named entity, identity, or attribution.
-
-    Attribution can still name the parent of a distinct target, or one member of a team.
-    Provider-bound principals also apply when a helper's stream is pulled outside its construction scope.
-    A configured principal that disappeared from live config vetoes payloads; synthetic names do not.
-    Provider warnings omit payloads for team scopes independently of the request log's settings.
-    """
-    scope = current_ai_policy_scope()
-    team_scoped = bool((scope and scope.team) or (bound_scope and bound_scope.team))
-    if provider_warnings and team_scoped:
-        return True
-    live = logging_runtime_config(config, logging_config_provider=logging_config_provider)
-    if live is None:
-        return False
-    principals = (*(scope.principals if scope else ()), *(bound_scope.principals if bound_scope else ()))
-    if not principals:
-        identity = current_execution_identity()
-        name = agent_name or (identity.agent_name if identity else None)
-        if not name:
-            attributed = current_llm_request_log_context().get("agent_id")
-            name = attributed if isinstance(attributed, str) else None
-        team = ((config or live).teams.get(name) or live.teams.get(name)) if name and not team_scoped else None
-        if provider_warnings and team is not None:
-            return True
-        principals = tuple(team.agents) if team is not None else (name,) if name else ()
-    return any(
-        agent.log_llm_requests is False
-        if (agent := live.agents.get(name)) is not None
-        else name == known_principal or (config is not None and name in config.agents)
-        for name in principals
-    )
 
 
 def require_tool_runtime_context() -> ToolRuntimeContext:
