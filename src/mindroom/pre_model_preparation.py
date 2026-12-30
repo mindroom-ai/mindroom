@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.logging_config import get_logger
 from mindroom.response_shutdown_diagnostics import ResponseShutdownPhase, response_shutdown_phase
+from mindroom.timing import mark_pipeline_timing
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -34,11 +35,6 @@ _AGENT_BUILD_EXECUTOR = ThreadPoolExecutor(
     max_workers=4,
     thread_name_prefix="mindroom_agent_build",
 )
-
-
-def _mark_pipeline_timing(pipeline_timing: DispatchPipelineTiming | None, label: str) -> None:
-    if pipeline_timing is not None:
-        pipeline_timing.mark(label)
 
 
 def _log_secondary_agent_error(agent_name: str, error: Exception) -> None:
@@ -116,19 +112,19 @@ async def prepare_prompt_branches(
     """Overlap memory preparation with agent construction and join both, letting a cancelled build finish first."""
 
     async def _memory_branch() -> MemoryPromptParts | Exception:
-        _mark_pipeline_timing(pipeline_timing, "memory_prepare_start")
+        mark_pipeline_timing(pipeline_timing, "memory_prepare_start")
         try:
             return await prepare_memory()
         except Exception as error:
             return error
         finally:
-            _mark_pipeline_timing(pipeline_timing, "memory_prepare_ready")
+            mark_pipeline_timing(pipeline_timing, "memory_prepare_ready")
 
     with response_shutdown_phase(ResponseShutdownPhase.AGENT_PREPARATION):
-        _mark_pipeline_timing(pipeline_timing, "agent_build_start")
+        mark_pipeline_timing(pipeline_timing, "agent_build_start")
         build_call, build_future = _start_agent_build(build_agent)
         build_future.add_done_callback(
-            lambda _future: _mark_pipeline_timing(pipeline_timing, "agent_build_ready"),
+            lambda _future: mark_pipeline_timing(pipeline_timing, "agent_build_ready"),
         )
 
         async def _agent_branch() -> _BuiltAgent | Exception:

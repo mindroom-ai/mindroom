@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import replace
 from itertools import count
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import Mock
 
@@ -174,7 +174,7 @@ async def test_stream_agent_response_retries_once_after_empty_completed_stream(
     install_model_providers(monkeypatch, {"default": model})
     timing = DispatchPipelineTiming(source_event_id="$event", room_id="!room")
     ticks = count(1)
-    monkeypatch.setattr(timing_module, "time", SimpleNamespace(perf_counter=lambda: float(next(ticks))))
+    monkeypatch.setattr(timing_module, "time", Mock(wraps=time, perf_counter=lambda: float(next(ticks))))
     timing.marks["placeholder_sent"] = 0.0
 
     chunks = await _stream(

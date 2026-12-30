@@ -1727,8 +1727,7 @@ class ResponseRunner:
         if handle.reply_model is not None:
             extra_content.update(streaming_ai_run_content(handle.reply_model))
         timing = request.pipeline_timing
-        if timing is not None:
-            timing.mark("placeholder_send_start")
+        mark_pipeline_timing(timing, "placeholder_send_start")
         try:
             placeholder_event_id = await self.deps.delivery_gateway.send_text(
                 SendTextRequest(
@@ -2217,8 +2216,7 @@ class ResponseRunner:
         async def prepare_turn() -> _LockedTurn | SourceFate | _TerminalClaimedSource:
             timing = request.pipeline_timing
             try:
-                if timing is not None:
-                    timing.mark("claimed_prepare_start")
+                mark_pipeline_timing(timing, "claimed_prepare_start")
                 prepared = await self._prepare_claimed_request(
                     request,
                     placeholder_event_id=new_placeholder_event_id,
@@ -2241,14 +2239,12 @@ class ResponseRunner:
                     if notice is not None:
                         await self._settle_fixed_reply(prepared, notice, response_kind=response_kind)
                         return Owned()
-                if timing is not None:
-                    timing.mark("system_enrichment_start")
+                mark_pipeline_timing(timing, "system_enrichment_start")
                 prepared = await self.deps.request_preparer.with_system_enrichment(
                     prepared,
                     target_member_names=member_names or None,
                 )
-                if timing is not None:
-                    timing.mark("system_enrichment_ready")
+                mark_pipeline_timing(timing, "system_enrichment_ready")
                 if team is None:
                     assert runtime_model is not None
                     return await self._prepare_agent_turn(
@@ -3256,8 +3252,7 @@ class ResponseRunner:
                 transient_enrichment_items=await with_room_tree(ctx.transient_enrichment_items, runtime.tool_context),
             )
             ctx = await self._with_room_activity(ctx)
-            if pipeline_timing is not None:
-                pipeline_timing.mark("room_context_ready")
+            mark_pipeline_timing(pipeline_timing, "room_context_ready")
             response_stream = stream_agent_response(ctx, self.deps.runtime_paths, self.deps.runtime.config, sinks=sinks)
             async with closing_async_stream(response_stream):
                 async for chunk in response_stream:
