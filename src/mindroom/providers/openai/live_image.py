@@ -156,29 +156,33 @@ class LiveImageClient(httpx2.AsyncClient):
     ) -> None:
         super().__init__(transport=httpx2.AsyncBaseTransport(), trust_env=False)
         self._inner = inner
-        self._current = current
+        self._current: Callable[[], Image | None] | None = current
         self._provider = provider
         self._client_video = client_video
         self.attempted = False
         self.sent = False
 
     async def _wire_request(self, request: httpx2.Request) -> httpx2.Request | None:
-        if self.attempted or request.method != "POST" or str(request.url) != f"{_ENDPOINTS[self._provider]}/responses":
+        if request.method != "POST" or (read_image := self._current) is None:
             return None
-        image = self._current()
+        # Spend the screen opportunity on the first POST, even if no frame is ready.
+        self._current = None
+        if str(request.url) != f"{_ENDPOINTS[self._provider]}/responses":
+            return None
+        image = read_image()
         if not image or image.mime_type != "image/jpeg" or not (jpeg := image.content):
             return None
         if len(jpeg) > 256 * 1024 or not jpeg.startswith(b"\xff\xd8\xff") or not jpeg.endswith(b"\xff\xd9"):
             return None
         body = await asyncio.to_thread(_with_screen, request, jpeg)
         # Stop, a roster change or expiry can race serialization of a long conversation.
-        latest = self._current()
+        latest = read_image()
         if body is None or latest is None or latest.content != jpeg:
             return None
 
         async def guarded() -> AsyncIterator[bytes]:
             # Pool admission, DNS and TLS can stall after send(). Recheck at the transport's first read.
-            current = self._current()
+            current = read_image()
             if current is None or current.content != jpeg:
                 # A local revocation is not a connectivity failure or a reason to retry the send.
                 msg = "Live screen expired before upload"

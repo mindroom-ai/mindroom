@@ -196,11 +196,11 @@ async def test_sample_post_cannot_bypass_route_admission(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("screen", [False, True])
+@pytest.mark.parametrize("screen", ["absent", "ready", "late"])
 async def test_mixed_video_batch_is_deferred_before_normal_handoff(  # noqa: PLR0915 - check all three POSTs together
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    screen: bool,
+    screen: str,
 ) -> None:
     """Defer every function by call ID while keeping the exact mixed output inside one dispatch."""
     bodies: list[dict[str, Any]] = []
@@ -267,6 +267,8 @@ async def test_mixed_video_batch_is_deferred_before_normal_handoff(  # noqa: PLR
     monkeypatch.setattr(responses_wire, "media_items", lambda _: pytest.fail("video must not hash a stored prefix"))
     video = Message(role="user", content="Read and look up", videos=[Video(content=b"original")])
     jpeg = Image(content=b"\xff\xd8\xffscreen\xff\xd9", mime_type="image/jpeg")
+    screen_ready = screen == "ready"
+    live_vision = None if screen == "absent" else LiveVision("turn", lambda: jpeg if screen_ready or bodies else None)
     events = [
         event
         async for event in adapter.stream(
@@ -274,7 +276,7 @@ async def test_mixed_video_batch_is_deferred_before_normal_handoff(  # noqa: PLR
                 messages=[prompt, stored, video],
                 tools=(_LOOKUP,),
                 deferred_tools=deferred_tools,
-                live_vision=LiveVision("turn", lambda: jpeg) if screen else None,
+                live_vision=live_vision,
                 on_send=on_send,
                 check_dispatch=lambda: admissions.append(True),
             ),
@@ -292,10 +294,10 @@ async def test_mixed_video_batch_is_deferred_before_normal_handoff(  # noqa: PLR
     assert tool["strict"]
     assert video_tool == {"type": "video_read", "execution": "client"}
     assert bodies[1]["tools"] == bodies[0]["tools"]
-    assert (b"data:image/jpeg;base64" in json.dumps(bodies[0]).encode()) is screen
+    assert ("data:image/jpeg;base64" in json.dumps(bodies[0])) is screen_ready
     assert "data:image/jpeg;base64" not in json.dumps(bodies[1])
     replay = bodies[1]["input"]
-    assert replay[len(bodies[0]["input"]) - int(screen) :][:6] == [
+    assert replay[len(bodies[0]["input"]) - int(screen_ready) :][:6] == [
         reasoning,
         _answer("private intermediate"),
         compression,
@@ -314,7 +316,7 @@ async def test_mixed_video_batch_is_deferred_before_normal_handoff(  # noqa: PLR
     )
     [ready] = [event for event in events if isinstance(event, ToolCallReady)]
     [turn] = [event for event in events if isinstance(event, TurnCompleted)]
-    assert turn.live_image_received is screen
+    assert turn.live_image_received is screen_ready
     assert turn.message.provider_data is None
     [call] = turn.message.tool_calls or []
     assert ready.call == call
