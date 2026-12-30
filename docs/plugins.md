@@ -2002,7 +2002,9 @@ Use a unique filename for your own records within that directory.
 
 Create `ScopedGraph(runtime_paths)` in the memory factory and await `graph.aclose()` when the provider closes, after all graph operations finish.
 It opens nothing until needed and uses separate physical graphs for individual scopes, disjoint from the historical knowledge graph.
-`await graph.ingest(ctx, text)` learns from the text you supply, using `knowledge_graph.model`, the configured `memory.embedder`, and the conversation's usage attribution.
+`await graph.ingest(ctx, text)` learns from the text you supply using the configured `memory.embedder`.
+Ingestion requires a configured `knowledge_graph.model` for extraction and a non-`None` `ctx.session_id` for usage attribution; if either is missing, it raises `MemoryBackendUnavailableError`.
+Graph search and explicit note storage do not require either.
 Graph ingestion treats the text as unattributed and does not infer an author from the requester or the calling agent.
 It extracts relationships between identifiable entities rather than storing the supplied text for exact recall.
 `await graph.search(ctx, query, limit=...)` returns current `(opaque_reference, text)` matches, using the configured embedder.
