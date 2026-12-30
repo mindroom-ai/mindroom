@@ -8,6 +8,7 @@ Selection parity reads the history goldens Agno 3.0.9 produced for each stored s
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -49,6 +50,7 @@ from mindroom.llm.messages import (
     is_continuation_notice,
 )
 from mindroom.llm.runs import AnyRunRecord, RunRecord, RunStatus, TeamRunRecord
+from mindroom.llm.usage import MessageMetrics
 from mindroom.media_inputs import MediaInputs
 from mindroom.run_metadata_keys import MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.session_storage.types import ConversationSession
@@ -640,6 +642,82 @@ def test_each_attempt_request_carries_its_media_on_a_copy_of_the_prompt() -> Non
         assert (request[-1].audio, request[-1].images, request[-1].files, request[-1].videos) == (None,) * 4
     assert _shape(with_media[:-1]) == _shape(history)
     assert not {id(message) for message in with_media} & {id(message) for message in [*history, turn.prompt]}
+
+
+@pytest.mark.parametrize("as_tuple", [False, True])
+def test_request_history_keeps_aliases_and_cycles_only_within_the_attempt(as_tuple: bool) -> None:
+    shared: dict[str, Any] = {}
+    metrics = MessageMetrics()
+    first = Message(
+        role="assistant",
+        content=[shared],
+        tool_args=shared,
+        meta=MessageMeta(native_compaction={"payload": shared}),
+        metrics=metrics,
+    )
+    second = Message(role="tool", tool_args=shared, metrics=metrics)
+    history = (first, second, first) if as_tuple else [first, second, first]
+    shared.update(history=history, second=second, self=shared)
+
+    copied, tool, repeated, _ = build_request(
+        summary=None,
+        history=history,
+        turn=TurnMessages(prompt=Message(role="user")),
+        media=MediaInputs(),
+    )
+
+    assert copied is not first
+    assert tool is not second
+    assert copied is repeated
+    assert copied.metrics is tool.metrics
+    assert copied.metrics is not metrics
+    assert isinstance(copied.content, list)
+    payload = copied.content[0]
+    assert payload is copied.tool_args is tool.tool_args
+    assert payload is not shared
+    stamp = copied.meta.native_compaction
+    assert isinstance(stamp, dict)
+    assert stamp["payload"] is payload
+    assert payload["self"] is payload
+    assert payload["second"] is tool
+    copied_sequence = payload["history"]
+    assert type(copied_sequence) is type(history)
+    assert copied_sequence is not history
+    assert all(actual is expected for actual, expected in zip(copied_sequence, (copied, tool, repeated), strict=True))
+
+
+class _ProviderField(dict[str, Any]):
+    """An unfamiliar provider payload may implement its own copy protocol."""
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> _ProviderField:
+        """Record what the copy protocol exposes while the enclosing message is still being copied."""
+        copied = _ProviderField(parent=deepcopy(self["parent"], memo))
+        copied["parent_populated"] = hasattr(copied["parent"], "content")
+        return copied
+
+
+def test_request_history_honors_custom_copy_protocol() -> None:
+    original = Message(role="assistant", content="prior answer")
+    field = _ProviderField(parent=original)
+    original.provider_data = {"foreign": field}
+    history = (original, Message(role="tool", tool_args=field))
+
+    expected = deepcopy(history)
+    copied, tool, _ = build_request(
+        summary=None,
+        history=history,
+        turn=TurnMessages(prompt=Message(role="user")),
+        media=MediaInputs(),
+    )
+
+    assert expected[0].provider_data is not None
+    assert copied.provider_data is not None
+    foreign = copied.provider_data["foreign"]
+    assert type(foreign) is _ProviderField
+    assert foreign is not field
+    assert foreign is tool.tool_args
+    assert foreign["parent"] is copied
+    assert foreign["parent_populated"] == expected[0].provider_data["foreign"]["parent_populated"]
 
 
 def test_next_request_repeats_the_previous_one_whole() -> None:
