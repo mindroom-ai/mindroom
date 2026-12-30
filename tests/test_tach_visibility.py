@@ -23,6 +23,7 @@ from tests.reexport_ratchet_helpers import (
     mindroom_sources,
     module_definitions,
     module_scope,
+    owning_module,
     source_package,
     statement_nodes,
 )
@@ -189,17 +190,13 @@ def test_bundled_runtime_imports_are_acyclic() -> None:
     config = tomllib.loads(TACH_CONFIG.read_text(encoding="utf-8"))
     declared = {module["path"] for module in config["modules"]}
     sources = mindroom_sources(MINDROOM_SOURCE)
-    for package in sorted(INTENTIONALLY_BUNDLED_PACKAGES):
-        separate = {module for module in declared if module.startswith(f"{package}.")}
-        members = {
-            module
-            for module in sources
-            if module == package
-            or (
-                module.startswith(f"{package}.")
-                and not any(module == owner or module.startswith(f"{owner}.") for owner in separate)
-            )
-        }
+    members_by_package: dict[str, set[str]] = {package: set() for package in INTENTIONALLY_BUNDLED_PACKAGES}
+    for module in sources:
+        owner = owning_module(module, declared)
+        if owner is not None and owner in members_by_package:
+            members_by_package[owner].add(module)
+
+    for package, members in sorted(members_by_package.items()):
         graph = {
             module: sorted(_runtime_dependencies(sources[module], sources) & members) for module in sorted(members)
         }
