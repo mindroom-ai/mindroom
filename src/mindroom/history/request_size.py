@@ -15,7 +15,6 @@ from typing import TYPE_CHECKING
 
 from mindroom.history.native import with_native_history
 from mindroom.history.request_messages import request_layout
-from mindroom.llm.errors import RequestAnchorUnavailableError
 from mindroom.llm.prompt_cache import PromptCacheState, PromptCacheStatus, assess_request_prompt_cache
 from mindroom.llm.request_identity import matching_answer_indices, request_prefixes
 from mindroom.model_usage import message_context_tokens
@@ -98,12 +97,6 @@ class RequestSizer:
         scope = self.model.capabilities.replay_reset_scope
         replay = native_replay(request.messages, route, reset_scope=scope, stripped=request.strip_encrypted_replay)
         anchor = self._anchor(request, prefixes, replay.boundary)
-        if anchor is not None:
-            index, context = anchor
-            try:
-                tokens = context.tokens + self.model.request_tokens(request, start=index)
-            except RequestAnchorUnavailableError:
-                anchor = None
         if anchor is None and not estimate:
             return None
         cache = assess_request_prompt_cache(
@@ -116,6 +109,9 @@ class RequestSizer:
         if anchor is None:
             index, context = None, None
             tokens = self.model.request_tokens(request)
+        else:
+            index, context = anchor
+            tokens = context.tokens + self.model.request_tokens(request, start=index)
         return RequestSize(tokens, reported=anchor is not None, anchor_index=index, anchor_context=context, cache=cache)
 
     def size_after_pruning(self, original: ModelRequest, before: RequestSize, pruned: ModelRequest) -> RequestSize:

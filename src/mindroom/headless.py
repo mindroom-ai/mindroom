@@ -1394,12 +1394,10 @@ class HeadlessSession:
         undelivered: tuple[str, ...] | None = None
         try:
             turn_metadata = None
-            interrupted = None
             if key is not None:
                 digest = sha256(prompt.encode()).hexdigest()
                 read = partial(_recover_send, key=key, digest=digest, identity=identity)
                 recovered, saved = await detached_run.with_agent_store(identity, config, paths, read)
-                interrupted = recovered.attempt
                 control.restore_spend(recovered)
                 if saved is not None:
                     reply = _SAVED_RESULT.validate_python(saved["reply"])
@@ -1474,7 +1472,6 @@ class HeadlessSession:
                                 preserve_raw_prompt=structured is not None,
                                 owner_run=owner_run,
                                 matrix_run_metadata=turn_metadata,
-                                recovered_video_budget=interrupted.video_budget if interrupted is not None else None,
                             ),
                             paths,
                             config,

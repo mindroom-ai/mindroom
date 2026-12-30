@@ -284,6 +284,17 @@ async def test_view_video_retains_original_and_reopens_without_registering_again
     assert follow_up is not None
     assert follow_up.role == "user"
     assert follow_up.videos == list(result.videos)
+    # Resume from persisted input under a fresh context; possession of a handle is not a grant.
+    [original] = result.videos
+    tampered = replace(original, content=b"not the retained original")
+    ungranted = [follow_up]
+    granted = [replace(follow_up, videos=[original, tampered])]
+    with tool_runtime_context(_tool_context(tmp_path)):
+        media_attachments.reauthorize_resumed_videos(ungranted)
+    with tool_runtime_context(_tool_context(tmp_path, attachment_ids=(handle,))):
+        media_attachments.reauthorize_resumed_videos(granted)
+    assert ungranted[0].videos is None
+    assert granted[0].videos == [original]
 
 
 @pytest.mark.asyncio

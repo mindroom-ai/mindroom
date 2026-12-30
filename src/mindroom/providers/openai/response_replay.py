@@ -12,19 +12,11 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.native_compaction import checkpoint_items
 from mindroom.providers.openai.legacy_response_replay import legacy_tool_search_items
-from mindroom.providers.openai.video_protocol import is_client_video_item
 
 if TYPE_CHECKING:
     from mindroom.llm.messages import Message
 
-__all__ = [
-    "RESPONSE_OUTPUT_KEY",
-    "assistant_replay_items",
-    "output_text",
-    "recorded_output",
-    "replay_safe_compaction",
-    "video_history",
-]
+__all__ = ["RESPONSE_OUTPUT_KEY", "assistant_replay_items", "output_text", "recorded_output", "replay_safe_compaction"]
 
 RESPONSE_OUTPUT_KEY = "mindroom_response_output"
 _TOOL_SEARCH_ITEM_TYPES = frozenset({"tool_search_call", "tool_search_output"})
@@ -64,19 +56,9 @@ def assistant_replay_items(
     output = recorded_output(message)
     if output is None:
         return _rebuilt(message, legacy_tool_search_items(message), calls)
-    if (
-        encrypted
-        and not any(map(is_client_video_item, output))
-        and (replayed := _as_recorded(message, output, calls)) is not None
-    ):
+    if encrypted and (replayed := _as_recorded(message, output, calls)) is not None:
         return replayed
     return _rebuilt(message, [item for item in output if item.get("type") in _TOOL_SEARCH_ITEM_TYPES], calls)
-
-
-def video_history(output: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """Keep hosted discovery needed by canonical calls, not client samples or dependent encrypted state."""
-    searches = [item for item in output if item.get("type") in _TOOL_SEARCH_ITEM_TYPES]
-    return {RESPONSE_OUTPUT_KEY: searches} if searches else None
 
 
 def _function_call_items(message: Message) -> list[dict[str, Any]]:
@@ -95,12 +77,12 @@ def _function_call_items(message: Message) -> list[dict[str, Any]]:
 
 
 def output_text(output: list[dict[str, Any]]) -> str:
-    """Read the assistant text represented by the ordered output items."""
+    """Read the assistant text of a canonical Responses output."""
     return "".join(
         part.get("text", "")
         for item in output
         if item.get("type") == "message"
-        for part in item.get("content", ())
+        for part in item.get("content", [])
         if part.get("type") == "output_text"
     )
 
@@ -123,8 +105,7 @@ def _as_recorded(
     if output_text(output) != (message.content or ""):
         return None
     by_call_id = {call["call_id"]: call for call in calls}
-    recorded_calls = {item.get("call_id"): item for item in output if item.get("type") == "function_call"}
-    if not by_call_id.keys() <= recorded_calls.keys():
+    if not by_call_id.keys() <= {item.get("call_id") for item in output if item.get("type") == "function_call"}:
         return None
     return [
         by_call_id[item.get("call_id")] if item.get("type") == "function_call" else item

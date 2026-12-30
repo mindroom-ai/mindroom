@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from contextlib import AsyncExitStack
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -43,7 +42,6 @@ from mindroom.tool_system.agent_tool_calls import AgentToolCallMedia, AgentToolC
 from mindroom.tool_system.cli_events import stream_cli_events
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation
-from mindroom.tool_system.media_attachments import reusable_inline_video_attachment
 from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.tool_environment import worker_env_scope
 from mindroom.turn_continuation import continuation_decision_from_tools
@@ -51,14 +49,13 @@ from mindroom.turn_origin import TurnIntent
 from mindroom.turn_restrictions import NO_TOOLS_DENIAL_MESSAGE, restamp_derived_turn_restrictions
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Awaitable, Callable
 
     from mindroom.agent_cli.approval import CliApprovalCall
     from mindroom.agent_cli.turn import LiveTurnTools
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.event_journal.approval_continuations import ApprovalContinuation
     from mindroom.llm.events import ReportedCall
-    from mindroom.llm.media import Video
     from mindroom.llm.runs import RunRecord
     from mindroom.run_storage import RunStorage
     from mindroom.streaming import ProgressPublisher
@@ -76,21 +73,6 @@ class ApprovalTurn:
     ctx: ResponseTurnContext
     presentation: CollectedStreamPresentation
     resume: TurnResume
-
-
-def _omit_redundant_video_views(
-    context: ToolRuntimeContext,
-    prompt_videos: Sequence[Video],
-    tool_videos: tuple[Video, ...],
-) -> tuple[Video, ...]:
-    """Keep the prompt's retained original rather than flattening a verified inline view alongside it."""
-    paths = {video.id: video.filepath for video in prompt_videos if video.filepath is not None}
-    return tuple(
-        video
-        for video in tool_videos
-        if (path := paths.get(video.id)) is None
-        or reusable_inline_video_attachment(context, video, filepath=path) is None
-    )
 
 
 async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed recovery attempt
@@ -303,11 +285,6 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
         or await wake_was_folded(store, session.session_id, owner_scope(session), continuation.source_event_ids)
     )
     turn = turn_with_stored_prompt(turn, turn_input, folded=wake_folded)
-    count = continuation.continuation_count
-    decision = continuation_decision_from_tools(controls, continuation_count=count)
-    # A config reload that refused a call of the command, here or before the restart, ends the reply.
-    stopped = reload_stop_text(controls)
-    ending = stopped or (persisted.metadata or {}).get(CONFIG_RELOAD_CALL) or decision.limit_message
     snapshot = build_interrupted_replay_snapshot(
         user_message=turn.prompt,
         user_message_is_structured=turn.current_prompt_is_structured,
@@ -316,8 +293,6 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
         interrupted_tools=interrupted_trace,
         run_metadata=owner_run_metadata(persisted.metadata, turn.owner_run),
         response_event_id=continuation.response_event_id,
-        # The reporting attempt still owes the same reply. Its terminal save will link this predecessor.
-        link_response=ending is not None,
         # The paused run's metadata marks the thread messages its turn read seen, so the replay run keeps its input.
         turn_input=turn_input,
         prompt_folded=wake_folded,
@@ -334,6 +309,12 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
             state=state,
         ),
     )
+    count = continuation.continuation_count
+    decision = continuation_decision_from_tools(controls, continuation_count=count)
+    # A config reload that refused a call of the command, in this recovery or before the restart as the saved run
+    # records, ends the turn, as it ends a live minimal turn.
+    stopped = reload_stop_text(controls)
+    ending = stopped or (persisted.metadata or {}).get(CONFIG_RELOAD_CALL) or decision.limit_message
     if ending is not None:
         presentation.append_text(ending)
         return CompletedApprovalRun(
@@ -342,25 +323,13 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
             tool_trace=tuple(presentation.tool_trace),
         )
     switch = decision.continuation
-    prompt_media = turn.media or MediaInputs()
-    sources = (prompt_media, *completed_messages)
-    tool_videos = (
-        *(item for message in completed_messages for item in message.videos or ()),
-        *(item for media in media_results for item in media.videos),
-    )
-    if prompt_media.videos and tool_videos:
-        tool_videos = await asyncio.to_thread(
-            _omit_redundant_video_views,
-            runtime_context,
-            prompt_media.videos,
-            tool_videos,
-        )
+    sources = (turn.media or MediaInputs(), *completed_messages)
     # Denied, outer-Bash and delegated outcomes changed the presentation without a live event.
     await presentation.publish(progress)
     return ApprovalTurn(
         ctx=replace(
             turn,
-            matrix_run_metadata=snapshot.run_metadata,
+            matrix_run_metadata=deepcopy(persisted.metadata),
             active_model_name=active_model_name if switch is None else switch.model_name,
             runtime_context_messages=(
                 *turn.runtime_context_messages,
@@ -381,7 +350,10 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
                     *(item for source in sources for item in source.audio or ()),
                     *(item for media in media_results for item in media.audios),
                 ),
-                videos=(*prompt_media.videos, *tool_videos),
+                videos=(
+                    *(item for source in sources for item in source.videos or ()),
+                    *(item for media in media_results for item in media.videos),
+                ),
                 files=(
                     *(item for source in sources for item in source.files or ()),
                     *(item for media in media_results for item in media.files),

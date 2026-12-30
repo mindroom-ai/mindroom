@@ -17,7 +17,7 @@ from mindroom.attachments.storage import (
     load_attachment,
     register_local_attachment,
 )
-from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contract introspection
+from mindroom.config.main import Config  # noqa: TC001 - resolved by tool contract introspection
 from mindroom.constants import SKIP_MENTIONS_KEY
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.file_access import resolve_agent_file

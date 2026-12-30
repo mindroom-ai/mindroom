@@ -20,7 +20,6 @@ from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from mindroom.agent_loop.output_limit import cut_off_tool_answers
-from mindroom.agent_loop.provider_exchange import restore_provider_exchange, save_provider_exchange
 from mindroom.agent_loop.tools import (
     PlannedCall,
     PreparedTools,
@@ -63,6 +62,7 @@ from mindroom.llm.provider import (
     TextDelta,
     TurnCompleted,
     UsageReported,
+    VideoReadBudget,
     answering_identity,
     commits_attempt,
 )
@@ -444,7 +444,7 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
         request_template=replace(
             request_template,
             rejected_inline_files={},
-            _video_budget=record.video_budget,
+            _video_budget=VideoReadBudget(),
             provider_call_sink=ProviderCallSink(
                 record=record.provider_calls.append,
                 run_id=record.run_id,
@@ -467,11 +467,6 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
     completed = False
     try:
         if resumed is not None:
-            if any(message.videos for message in messages):
-                from mindroom.tool_system.media_attachments import reauthorize_resumed_videos  # noqa: PLC0415
-
-                await asyncio.to_thread(reauthorize_resumed_videos, messages)
-            restore_provider_exchange(record.run_id, messages)
             async for event in _answer_resumed(resumed, state, progress, hooks, nested_host):
                 yield event
         while not (progress.stopped or progress.paused):
@@ -575,8 +570,6 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                 break
             calls_at_last_answer = record.model_calls
             if not message.tool_calls:
-                if message.provider_continuation_pending:
-                    continue
                 if turn.stop_reason in ("output_limit", "incomplete", "content_filter", "refusal"):
                     record.metadata = {**(record.metadata or {}), RUN_LOOP_STOP_REASON: turn.stop_reason}
                 elif (
@@ -628,8 +621,6 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                 interrupted=not completed or stop_reason == "interrupted",
                 results_unsent=results_unsent,
             )
-    if progress.paused:
-        save_provider_exchange(record.run_id, messages)
     yield LoopEnded(paused=progress.paused, stop_reason=stop_reason)
 
 
@@ -827,9 +818,7 @@ def _in_flight_state(
 
 async def _after_turn(hooks: LoopHooks, state: LoopState, request: ModelRequest, message: Message) -> None:
     """Run the post-turn hooks in order after one completed model turn has been accepted."""
-    if request.optional_tail_id is not None and (
-        message.tool_calls or message.provider_continuation_pending or message.get_content_string().strip()
-    ):
+    if request.optional_tail_id is not None and (message.tool_calls or message.get_content_string().strip()):
         state.messages.insert(-1, request.messages[-1])
     for hook in hooks.after_turn:
         await hook(state, request, message)
@@ -855,7 +844,7 @@ def _accept_turn(
         _add_text(message.get_content_string(), state, progress)
 
 
-async def _run_tool_batch(  # noqa: C901
+async def _run_tool_batch(
     turn: TurnCompleted,
     state: LoopState,
     progress: _Progress,
@@ -879,9 +868,7 @@ async def _run_tool_batch(  # noqa: C901
         batch = answered_tool_batch(answers)
     else:
         if hooks.rewrite_tool_calls is not None:
-            rewritten = hooks.rewrite_tool_calls(message.tool_calls, state.offered.functions)
-            message._provider_exchange = message.project_tool_calls(rewritten)._provider_exchange
-            message.tool_calls = rewritten
+            message.tool_calls = hooks.rewrite_tool_calls(message.tool_calls, state.offered.functions)
         batch = plan_tool_batch(
             message.tool_calls,
             state.offered.functions,
@@ -891,13 +878,12 @@ async def _run_tool_batch(  # noqa: C901
             failing_tools=record.failing_tools,
             definitions=request.tools,
         )
-        if malformed := {
-            i for i, call in enumerate(batch.calls) if isinstance(call, RefusedCall) and call.malformed_arguments
-        }:
-            message.tool_calls = [
-                clear_tool_call_arguments(call) if i in malformed else call for i, call in enumerate(message.tool_calls)
-            ]
-            message._provider_exchange = None  # Its wire output still carries the original arguments.
+        message.tool_calls = [
+            clear_tool_call_arguments(call)
+            if isinstance(planned_call, RefusedCall) and planned_call.malformed_arguments
+            else call
+            for call, planned_call in zip(message.tool_calls, batch.calls, strict=True)
+        ]
         if hooks.plan_tool_batch is not None and batch.planned:
             batch = await _plan_with_hook(hooks.plan_tool_batch, state, batch)
     _record_batch(record, batch)
@@ -1272,7 +1258,9 @@ async def _request_events(  # noqa: C901, PLR0912
                     raise item
                 if isinstance(item, _StoppedBeforeOutput):
                     break
-                if waiter is not None and (isinstance(item, TurnCompleted) or commits_attempt(item)):
+                private_work = isinstance(item, StreamProgress) and item.produced_work and not item.hosted_tool
+                visible_commit = commits_attempt(item) and not private_work
+                if waiter is not None and (isinstance(item, TurnCompleted) or visible_commit):
                     await _cancel_stream_tasks(waiter)
                     waiter = None
                 yield item
@@ -1325,7 +1313,7 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
     handed_off = False
     stamped_model = False
     committed = False
-    committed_hosted_work = False
+    committed_work = False
     shown: list[str] = []
     try:
         interrupted = control.is_interrupted if control is not None else None
@@ -1349,9 +1337,9 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
                 elif isinstance(event, ModelSelected):
                     # A new route can follow reasoning that a refused attempt rolled back.
                     committed = False
-                    committed_hosted_work = False
+                    committed_work = False
                 elif isinstance(event, StreamProgress) and event.commits:
-                    committed_hosted_work = True
+                    committed_work = True
                 elif isinstance(event, TurnCompleted):
                     turn = event
         if steered is not None:
@@ -1370,7 +1358,7 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
         except ModelOutputLimitError:
             state.request_index += 1
             if (
-                committed_hosted_work
+                committed_work
                 or not state.can_request
                 or hooks.retry_empty_output is None
                 or (notice := hooks.retry_empty_output(state.messages)) is None
@@ -1482,7 +1470,7 @@ def _validate_completed_turn(turn: TurnCompleted | None, *, provider: str) -> Tu
     stop = turn.stop_reason
     msg = turn.message
     has_text = bool(msg.get_content_string().strip())
-    has_calls = bool(msg.tool_calls) or msg.provider_continuation_pending
+    has_calls = bool(msg.tool_calls)
     if not has_calls and has_text:
         return turn
     if turn.context_window_exceeded:

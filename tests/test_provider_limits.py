@@ -44,7 +44,7 @@ from mindroom.providers.openai.codex_auth import (
     write_codex_auth,
 )
 from mindroom.providers.openai.responses import CodexClientAuth, ResponsesAdapter
-from mindroom.providers.openai.responses_replay_plan import ResponsesWire
+from mindroom.providers.openai.responses_wire import ResponsesWire
 from mindroom.providers.openai.settings import ResponsesSettings
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession

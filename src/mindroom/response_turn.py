@@ -75,14 +75,7 @@ from mindroom.tool_system.events import (
 from mindroom.tool_system.runtime_context import retained_runtime_attachment_ids
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT, continuation_decision_from_tools, stopped_calls
 from mindroom.usage.storage import carry_request_usage
-from mindroom.usage.turn import (
-    attempt_metrics,
-    carry_provider_calls,
-    carry_usage,
-    merge_usage,
-    prior_usage_by_run,
-    with_prior_usage,
-)
+from mindroom.usage.turn import attempt_metrics, carry_provider_calls, carry_usage, merge_usage, prior_usage_by_run
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
@@ -103,7 +96,7 @@ if TYPE_CHECKING:
     from mindroom.llm.live_vision import LiveVision
     from mindroom.llm.messages import Message
     from mindroom.llm.request_context import RequestAttribution
-    from mindroom.llm.runs import AnyRunRecord, ProviderCalls, RunRecord, VideoBudget
+    from mindroom.llm.runs import AnyRunRecord, ProviderCalls, RunRecord
     from mindroom.llm.usage import Decoded, RunMetrics
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.memory.contracts import MemoryExposure
@@ -361,7 +354,6 @@ class ResponseTurnContext:
     requester_id: str | None
     matrix_run_metadata: dict[str, Any] | None
     recovered_model_calls: int = 0
-    recovered_video_budget: VideoBudget | None = None
     # The current message's author when it is not the requester: an entity's reply written for that human.
     current_sender_id: str | None = None
     # Interactive selections reply to the question but consume history through the selecting source.
@@ -622,7 +614,6 @@ class TurnRunState:
     prior_usage: dict[str, RunMetrics] = field(default_factory=dict)
     prior_provider_calls: Decoded[ProviderCalls] = EMPTY_PROVIDER_CALLS
     model_call_budget: ModelCallBudget | None = None
-    video_budget: VideoBudget | None = None
     continuation_count: int = 0
     empty_response_retried: bool = False
     # Input already seen by a request whose empty attempt is discarded. It belongs to the retry, not the mailbox.
@@ -899,7 +890,7 @@ async def _record_interrupted(
         # Between two attempts, such as a continuation's or an empty run's retry, the attempt about to start names the
         # turn, so the record does not replace a run an earlier attempt stored.
         run_id=snapshot.attempt_run_id or continuation.active_run_id or ctx.run_id,
-        run_metadata=with_prior_usage(_interrupted_run_metadata(ctx, run), run.prior_usage),
+        run_metadata=_interrupted_run_metadata(ctx, run),
         assistant_text=snapshot.assistant_text,
         completed_tools=(*run.prior_completed_tools, *snapshot.completed_tools),
         interrupted_tools=snapshot.interrupted_tools,
@@ -1067,7 +1058,6 @@ def _drop_spent_attempt(ctx: ResponseTurnContext, run: TurnRunState, resolution:
         run.turn_input = TurnInput(prompt_runtime_event=event)
     if (record := resolution.record) is not None:
         run.prior_provider_calls = carry_provider_calls(record)
-        run.video_budget = record.video_budget
         run.prior_usage = merge_usage(run.prior_usage, carry_usage(record))
     run.attempt = None
 
@@ -1376,9 +1366,6 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
         prior_usage = merge_usage(prior_usage, carry_usage(predecessor))
         prior_calls = carry_provider_calls(predecessor)
     retained = resume.paused.record if resume.paused is not None else predecessor
-    video_budget = ctx.recovered_video_budget
-    if retained is not None:
-        video_budget = retained.video_budget if video_budget is None else video_budget.merged(retained.video_budget)
     if sinks.model_call_budget is not None:
         sinks.model_call_budget.started = max(
             sinks.model_call_budget.started,
@@ -1390,7 +1377,6 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
         prior_usage=prior_usage,
         prior_provider_calls=prior_calls,
         model_call_budget=sinks.model_call_budget,
-        video_budget=video_budget,
         turn_input=TurnInput(prompt_runtime_event=wake_prompt_event(ctx.prompt_meta)),
         paused=resume.paused,
     )

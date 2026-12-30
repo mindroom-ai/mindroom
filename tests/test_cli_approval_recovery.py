@@ -7,7 +7,6 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-import sys
 import time
 from dataclasses import replace
 from datetime import datetime
@@ -16,7 +15,6 @@ from typing import TYPE_CHECKING, Literal
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
-import httpx
 import nio
 import pytest
 
@@ -39,7 +37,6 @@ from mindroom.approval import tool_owners as approval_tools
 from mindroom.approval.placement import approval_card_arguments
 from mindroom.approval.receipt_readers import add_approval_receipt_reader, approval_receipt_context
 from mindroom.approval.response import identify_approval_tools, plan_approval_calls
-from mindroom.attachments.storage import register_bytes_attachment
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.models import CompactionConfig, ModelConfig, ModelPricing, ModelPricingTier
@@ -48,23 +45,20 @@ from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, CallKey, approval_arguments_digest
 from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT, GOAL_INSTRUCTIONS
 from mindroom.history.conversation_text import is_draft_run
-from mindroom.history.run_checkpoint import link_response_event, recover_interrupted_turn
-from mindroom.history.storage import read_fold_basis, remove_history_of_redacted_events, update_pruned_tool_outputs
+from mindroom.history.storage import read_fold_basis, update_pruned_tool_outputs
 from mindroom.history.summary_message import compaction_summary_message, is_scope_summary, summary_follows
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import HistoryScope
 from mindroom.hooks.types import EnrichmentItem
 from mindroom.knowledge.read_protocol import SearchHit
 from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
-from mindroom.llm.errors import InvalidRequest
 from mindroom.llm.events import ToolCallOrigin
-from mindroom.llm.media import Audio, Image, Video
+from mindroom.llm.media import Audio, Image
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message, is_continuation_notice, render_transient_context, system_text
-from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, ToolExecution, VideoBudget
+from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, ToolExecution
 from mindroom.llm.usage import ProviderCall, RunMetrics
 from mindroom.matrix.users import AgentMatrixUser
-from mindroom.media_inputs import MediaInputs
 from mindroom.message_target import MessageTarget
 from mindroom.owner_run_options import (
     OwnerRun,
@@ -76,7 +70,6 @@ from mindroom.owner_run_options import (
 )
 from mindroom.prompts import BACKGROUND_JOBS_FOLLOW_UP_PROMPT
 from mindroom.providers.identity import model_identity
-from mindroom.providers.openai.client_video import MAX_VIDEO_RESULT_BYTES, read_video
 from mindroom.reply_scope import current_span
 from mindroom.response_sources import ResponseSources
 from mindroom.response_turn import (
@@ -86,11 +79,7 @@ from mindroom.response_turn import (
     ResponsePausedForApproval,
     apply_exact_approval_decisions,
 )
-from mindroom.run_metadata_keys import (
-    AI_RUN_METADATA_KEY,
-    MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
-    MATRIX_SOURCE_EVENT_IDS_METADATA_KEY,
-)
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.run_storage import RunStorage
 from mindroom.run_telemetry import TurnTelemetry
 from mindroom.session_storage.agent_storage import create_agent_state_storage, create_session_storage
@@ -143,8 +132,7 @@ from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a py
     settled_receipt,
     shell_cli_owner,
 )
-from tests.providers.golden_support import pipeline_provider, streamed_reply
-from tests.providers.openai_family_support import offered_video_ids, video_adapter, video_metadata_call
+from tests.providers.golden_support import pipeline_provider
 from tests.reply_span_helpers import reply_span, response_span
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import _bot
@@ -154,7 +142,6 @@ from tests.support.sessions import stored_session_state
 from tests.support.turn_deps import install_runtime_journal_support, unwrap_extracted_collaborator
 from tests.support.turn_inputs import message_origin
 from tests.support.turn_mocks import install_model_providers
-from tests.support.video import clip_bytes
 from tests.test_agent_cli_authority import _runtime_context, _turn_context
 from tests.test_agent_cli_shell_access import running_api  # noqa: F401 - pytest fixture
 from tests.test_agent_cli_standard_mode import _call_and_wait
@@ -163,7 +150,6 @@ from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
     from pathlib import Path
-    from typing import Any
 
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.config.main import Config
@@ -1535,9 +1521,6 @@ async def _checkpointed_batch(
     sibling_image: Image,
     *,
     goal: Literal["active", "completed"] | None = None,
-    sibling_video: Video | None = None,
-    prompt_videos: list[Video] | None = None,
-    video_budget: VideoBudget | None = None,
 ) -> tuple[RunRecord, ConversationSession]:
     """Checkpoint the waiting Bash with a finished Bash sibling and optionally a native goal receipt."""
     owner = None
@@ -1551,7 +1534,6 @@ async def _checkpointed_batch(
         agent_id="helper",
         status=RunStatus.running,
         metadata=owner_run_metadata({"agent_mode": "minimal"}, owner),
-        video_budget=video_budget or VideoBudget(),
     )
     catalog = PreparedAgentToolCatalog(
         run=RunContext(
@@ -1593,19 +1575,11 @@ async def _checkpointed_batch(
         role="user",
         content="recover actual request",
         images=[Image(url="https://example.test/request.png")],
-        videos=prompt_videos,
     )
     date = Message(role="user", content=_SAVED_SESSION_DATE_WITH_ENRICHMENT, is_turn_context=True)
     state = checkpoint_loop_state([prompt, date, assistant], catalog.run, record)
     await checkpoint.capture(state, planned)
-    checkpoint.complete(
-        "call_completed",
-        ToolOutcome(
-            content="completed sibling result",
-            images=(sibling_image,),
-            videos=(sibling_video,) if sibling_video else (),
-        ),
-    )
+    checkpoint.complete("call_completed", ToolOutcome(content="completed sibling result", images=(sibling_image,)))
     completed_receipt = None
     if completion is not None:
         [(_, result)] = [item async for item in dispatch_tool_calls([completion], run=catalog.run, middleware=())]
@@ -1671,317 +1645,6 @@ async def test_bash_approval_checkpoint_keeps_finished_direct_sibling_and_its_re
     assert isinstance(result, Message)
     assert saved.messages[-1].to_dict() == result.to_dict()
     assert saved.messages[-1].images == [image]
-
-
-def _claimed_attachment_view(
-    runtime: ToolRuntimeContext,
-    persisted: RunRecord,
-    attachment_id: str,
-) -> ApprovalContinuation:
-    """Approve the exact hidden attachment view inside the checkpointed Bash call."""
-    arguments = {"action": "get", "attachment_id": attachment_id, "view": True}
-    requirement = RunRequirement(
-        ToolExecution(tool_call_id="hidden", tool_name="attachment", tool_args=arguments, requires_confirmation=True),
-    )
-    payload = CliApprovalCall(
-        toolkit="attachments",
-        function="attachment",
-        arguments=arguments,
-        call_id="hidden",
-        parent_bash_call_id="old-bash",
-        requirements=(requirement,),
-        delegation_depth=0,
-    )
-    return approval_continuation(
-        run_id=persisted.run_id,
-        session_id=runtime.session_id,
-        entity_name="helper",
-        room_id=runtime.room_id,
-        thread_id=runtime.resolved_thread_id,
-        requester_id=runtime.requester_id,
-        response_event_id="$response",
-        state="claimed",
-        calls=(
-            ApprovalCall(
-                "hidden",
-                "attachment",
-                "helper",
-                100,
-                decision=ApprovalDecision.APPROVED,
-                toolkit_name="attachments",
-                arguments_digest=approval_arguments_digest(arguments),
-            ),
-        ),
-        cli_call=payload.to_dict(),
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("agent_cli_api")
-@pytest.mark.parametrize(
-    ("parent_granted", "budget_limit", "overlap"),
-    [
-        (False, "calls", None),
-        (True, "bytes", None),
-        *(
-            pytest.param(
-                True,
-                None,
-                overlap,
-                marks=pytest.mark.skipif(sys.platform != "linux", reason="The video decoder requires Linux"),
-            )
-            for overlap in ("completed", "approved", "mismatch")
-        ),
-    ],
-)
-async def test_cli_recovery_rechecks_saved_videos_and_keeps_the_checkpoint_budget(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    parent_granted: bool,
-    budget_limit: Literal["calls", "bytes"] | None,
-    overlap: Literal["completed", "approved", "mismatch"] | None,
-) -> None:
-    """Only vetted prompt and sibling videos reach the reporting attempt, with the reply's remaining budget."""
-    parent = ("!parent:test", "$parent")
-    payload_bytes = clip_bytes() if overlap else b"local video"
-    clip = Video(id="att_parent", content=b"parent video", mime_type="video/mp4")
-    sibling = replace(clip, id="att_sibling", content=payload_bytes if overlap else clip.content)
-    local = replace(clip, id="att_local", content=payload_bytes)
-    overlap_id = local.id if overlap == "approved" else sibling.id if overlap else None
-    inline = Video(content=payload_bytes if overlap else b"inline video")
-    prompt_videos = [clip, inline]
-    storage = tmp_path / "attachments"
-    runtime = replace(
-        _helper_runtime(tmp_path, cli_registry=TurnToolRegistry(), tools=["shell", "attachments"]),
-        storage_path=storage,
-        attachment_ids=(local.id, *((clip.id, sibling.id) if parent_granted else ())),
-        fork_parent_scopes=frozenset({parent}),
-    )
-    persist_entity_accounts(runtime.config, runtime.runtime_paths)
-    for video, (room, thread) in (
-        (clip, parent),
-        (sibling, parent),
-        (local, (runtime.room_id, runtime.resolved_thread_id)),
-    ):
-        assert isinstance(video.content, bytes)
-        record = register_bytes_attachment(
-            storage,
-            video.content,
-            kind="video",
-            attachment_id=video.id,
-            filename=f"{video.id}.mp4",
-            mime_type=video.mime_type,
-            room_id=room,
-            thread_id=thread,
-            sender=runtime.requester_id,
-        )
-        assert record is not None
-        if video.id == overlap_id:
-            prompt_videos.insert(0, replace(video, filepath=str(record.local_path), content=None))
-    store = create_session_storage("helper", runtime.config, runtime.runtime_paths, runtime.execution_identity)
-    budget = VideoBudget(
-        calls={"calls": 8, "bytes": 1}.get(budget_limit or "", 0),
-        result_bytes=MAX_VIDEO_RESULT_BYTES if budget_limit == "bytes" else 0,
-    )
-    if overlap == "mismatch":
-        sibling = replace(sibling, content=b"different sibling bytes")
-    persisted, session = await _checkpointed_batch(
-        runtime,
-        store,
-        Image(url="https://example.test/completed-sibling.png"),
-        sibling_video=sibling,
-        prompt_videos=prompt_videos,
-        video_budget=budget,
-    )
-    assert persisted.video_budget == budget
-    source = "$video-reply-source"
-    assert store.patch_run_metadata(
-        session.session_id,
-        persisted.run_id,
-        {MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [source]},
-    )
-    continuation = _claimed_attachment_view(runtime, persisted, local.id)
-    sent: list[dict[str, Any]] = []
-    decoder = AsyncMock(wraps=read_video) if overlap else AsyncMock(return_value={"duration_seconds": 1.0})
-    monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", decoder)
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        sent.append(body := json.loads(request.content))
-        index = len(sent)
-        if index == 1:
-            # The approved Bash has been replaced, but its reporting attempt has no checkpoint yet.
-            recovered = recover_interrupted_turn(
-                store,
-                session.session_id,
-                HistoryScope("agent", "helper"),
-                {source},
-                natively=True,
-            )
-            assert recovered.video_budget == budget
-            refs = offered_video_ids(body)
-            assert len(refs) == (4 if parent_granted else 2) - int(overlap == "mismatch")
-            assert "https://example.test/completed-sibling.png" in json.dumps(body)
-            # A verified pair leaves the original prompt slot readable; an ambiguous pair is not offered.
-            ref = refs[0] if overlap in {"completed", "approved"} else refs[-1]
-            output = [video_metadata_call(ref, "vmc_1", "call_meta_1")]
-        elif index == 4:
-            output = [video_metadata_call(offered_video_ids(body)[-1], f"vmc_{index}", f"call_meta_{index}")]
-        elif index == 2:
-            output = []  # The resumed reply must retry its empty answer without resetting the budget.
-        else:
-            output = [
-                {
-                    "type": "message",
-                    "id": f"msg_{index}",
-                    "role": "assistant",
-                    "status": "completed",
-                    "content": [{"type": "output_text", "text": "Done", "annotations": []}],
-                },
-            ]
-        return streamed_reply({"object": "response", "status": "completed", "id": f"resp_{index}", "output": output})
-
-    model = video_adapter(tmp_path, respond, "video-recovery", store=False)
-    install_model_providers(monkeypatch, {"default": model})
-    execution = _approval_execution(tmp_path, runtime, monkeypatch, None)
-    with approval_receipt_context(RECEIPT_CALLS, run_id=continuation.run_id):
-        result = await execution.continue_run(
-            continuation,
-            paused_answer=PausedAnswer(),
-            tool_context=runtime,
-            quiet=False,
-            progress=None,
-            system_enrichment_items=(),
-        )
-    assert isinstance(result, CompletedApprovalRun)
-    assert result.response_text.endswith("Done")
-    assert len(sent) == 3
-    [receipt] = [item for item in sent[1]["input"] if item.get("type") == "video_metadata_call_output"]
-    if overlap:
-        assert receipt["output"] == {
-            "duration_seconds": 2,
-            "width": 64,
-            "height": 32,
-            "source_fps": 4,
-            "has_audio": False,
-        }
-        decoder.assert_awaited_once_with(payload_bytes, None, limit=MAX_VIDEO_RESULT_BYTES)
-        decoder.reset_mock()
-    else:
-        assert "exhausted" in receipt["output"]
-        decoder.assert_not_awaited()
-    saved = store.get_run(persisted.run_id)
-    assert saved is not None
-    assert saved.video_budget == budget
-    completed = store.list_runs(runtime.session_id)[-1]
-    if overlap:
-        assert completed.video_budget.calls == 1
-        assert completed.video_budget.result_bytes > 0
-    else:
-        expected = replace(budget, overflowed=True) if budget_limit == "calls" else replace(budget, calls=2)
-        assert completed.video_budget == expected
-    link_response_event(store, session.session_id, completed.run_id, "$response")
-    scope = HistoryScope("agent", "helper")
-    assert recover_interrupted_turn(store, session.session_id, scope, {source}, natively=True).video_budget is None
-
-    with tool_runtime_context(runtime):
-        result = await ai.ai_response(
-            replace(
-                _turn_context(),
-                run_id="next-reply",
-                prompt="Inspect another clip",
-                media=MediaInputs(videos=[inline]),
-            ),
-            runtime.runtime_paths,
-            runtime.config,
-        )
-    assert result.text == "Done"
-    decoder.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("agent_cli_api")
-@pytest.mark.parametrize("ending", ["provider_400", "stop"])
-async def test_redacting_an_interrupted_cli_approval_reply_removes_its_earlier_partial_text(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    journal_store: EventJournalStore,
-    ending: Literal["provider_400", "stop"],
-) -> None:
-    """A reporting attempt cut short before text still names the earlier run of its Matrix reply."""
-    runtime = replace(
-        _helper_runtime(tmp_path, cli_registry=TurnToolRegistry(), tools=["shell", "attachments"]),
-        storage_path=tmp_path / "attachments",
-    )
-    persist_entity_accounts(runtime.config, runtime.runtime_paths)
-    store = create_session_storage("helper", runtime.config, runtime.runtime_paths, runtime.execution_identity)
-    persisted, session = await _checkpointed_batch(runtime, store, Image(content=b"sibling image"))
-    continuation = _claimed_attachment_view(runtime, persisted, "att_missing")
-    response_id = "$response"
-    partial_text = "Text sent before the approval"
-    provider_started = asyncio.Event()
-
-    def reject(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(400, json={"error": {"message": "Bad request", "type": "invalid_request_error"}})
-
-    async def wait_for_stop() -> None:
-        provider_started.set()
-        await asyncio.Event().wait()
-
-    model = (
-        video_adapter(tmp_path, reject, "recovery-400", store=False)
-        if ending == "provider_400"
-        else ScriptedModel(turns=[[Await(wait_for_stop)]])
-    )
-    install_model_providers(monkeypatch, {"default": model})
-    execution = _approval_execution(tmp_path, runtime, monkeypatch, None)
-
-    async def resume() -> CompletedApprovalRun | PausedAttempt:
-        return await execution.continue_run(
-            continuation,
-            paused_answer=PausedAnswer(text=partial_text),
-            tool_context=runtime,
-            quiet=False,
-            progress=None,
-            system_enrichment_items=(),
-        )
-
-    assert runtime.reply_to_event_id is not None
-    with approval_receipt_context(RECEIPT_CALLS, run_id=continuation.run_id):
-        async with reply_span(
-            journal_store.principal("helper"),
-            source_event_id=runtime.reply_to_event_id,
-            room_id=runtime.room_id,
-            thread_id=runtime.thread_id,
-            entity_name="helper",
-            placeholder_event_id=response_id,
-        ) as span:
-            if ending == "provider_400":
-                with pytest.raises(InvalidRequest) as failure:
-                    await resume()
-                assert failure.value.status_code == 400
-            else:
-                async with asyncio.TaskGroup() as tasks:
-                    task = tasks.create_task(resume())
-                    span.register(task)
-                    async with asyncio.timeout(5):
-                        await provider_started.wait()
-                    span.runtime.spans.stop(span.span_id)
-                    assert span.runtime.spans.cancel(span.span_id, cancel_source="user_stop")
-                assert task.cancelled()
-
-    before, reporting = store.list_runs(session.session_id)
-    assert before.run_id == persisted.run_id
-    assert (before.metadata or {}).get(MATRIX_RESPONSE_EVENT_ID_METADATA_KEY) is None
-    assert (reporting.metadata or {}).get(MATRIX_RESPONSE_EVENT_ID_METADATA_KEY) == response_id
-    assert any(partial_text in message.get_content_string() for message in before.messages)
-
-    async def redacted(event_ids: tuple[str, ...]) -> dict[str, str | None]:
-        return {response_id: None} if response_id in event_ids else {}
-
-    reloaded = store.load_session(session.session_id)
-    assert reloaded is not None
-    assert await remove_history_of_redacted_events(store, reloaded, redacted) == [response_id]
-    assert store.get_run(persisted.run_id) is None
 
 
 @pytest.mark.asyncio

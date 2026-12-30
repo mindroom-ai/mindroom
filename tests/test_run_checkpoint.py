@@ -11,7 +11,6 @@ import threading
 from contextlib import suppress
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock
 
 import pytest
 
@@ -62,7 +61,7 @@ from mindroom.llm.errors import (
     ProviderUnavailable,
     RateLimited,
 )
-from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Image, Video
+from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Image
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import (
     CONTEXT_GAUGE_KEY,
@@ -73,15 +72,13 @@ from mindroom.llm.messages import (
 )
 from mindroom.llm.provider import TextDelta, ToolCallReady, TurnCompleted, UsageReported
 from mindroom.llm.request_identity import request_prefixes
-from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution, VideoBudget
+from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import MessageMetrics, ProviderCall, RunMetrics
-from mindroom.media_inputs import MediaInputs
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption, restore_owner_run
 from mindroom.providers.anthropic.wire import format_claude_messages
 from mindroom.providers.claude_wire_blocks import CLAUDE_BLOCKS_KEY
 from mindroom.providers.gemini.wire import MediaRoute, format_contents
-from mindroom.providers.openai.responses_replay_plan import ResponsesWire
-from mindroom.providers.openai.responses_wire import responses_request_kwargs
+from mindroom.providers.openai.responses_wire import ResponsesWire, responses_request_kwargs
 from mindroom.providers.openai.settings import ResponsesSettings
 from mindroom.reply_turn.enrichment import interrupted_attempt_model_prompt
 from mindroom.response_turn import TurnSinks, build_matrix_run_metadata
@@ -104,8 +101,6 @@ from tests.delegation_helpers import ScriptedAgents, _runtime_paths, inline_dele
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.history_helpers import compact_runs
 from tests.identity_helpers import entity_ids
-from tests.providers.golden_support import streamed_reply
-from tests.providers.openai_family_support import offered_video_ids, video_adapter, video_metadata_call
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
 from tests.scripted_agent_helpers import PROBE_TOOL, ProbeTools, registered_probe_tools, stored_runs
 from tests.support.plugins import publish_hook_plugin
@@ -115,10 +110,7 @@ if TYPE_CHECKING:
     from collections.abc import Collection, Iterator, Sequence
     from pathlib import Path
 
-    import httpx
-
     from mindroom.agent_loop.model_loop import LoopState, TextContinuation
-    from mindroom.history.run_checkpoint import InterruptedTurn
     from mindroom.hooks.context import ToolBeforeBatchContext
     from mindroom.llm.provider import ModelRequest
     from mindroom.llm.runs import AnyRunRecord
@@ -158,8 +150,6 @@ async def _respond(
     sinks: TurnSinks | None = None,
     owner_run: OwnerRun | None = None,
     recovered_model_calls: int = 0,
-    interrupted: InterruptedTurn | None = None,
-    media: MediaInputs | None = None,
 ) -> TurnResult:
     ctx = replace(
         make_turn_context(
@@ -172,8 +162,6 @@ async def _respond(
         model_prompt=model_prompt,
         owner_run=owner_run,
         recovered_model_calls=recovered_model_calls,
-        recovered_video_budget=interrupted.video_budget if interrupted is not None else None,
-        media=media,
     )
     return await ai_response(ctx, runtime_paths_for(config), config, sinks=sinks)
 
@@ -1078,80 +1066,6 @@ def _stored_attempt(run_id: str, status: RunStatus, continued: Sequence[str] = (
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("empty_retry", [False, True], ids=["terminal save", "crash between attempts"])
-async def test_restarting_an_exhausted_video_reply_cannot_read_again(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    empty_retry: bool,
-) -> None:
-    """A restart uses the saved video spend even with no replayable work; a new reply can read the same video."""
-    config = _config(tmp_path)
-    store = _store(config)
-    session = new_scope_session(session_id=_SESSION, scope=_SCOPE)
-    checkpoint = _stored_attempt("crashed", RunStatus.cancelled)
-    checkpoint.messages = checkpoint.messages[:1]
-    checkpoint.video_budget = VideoBudget(calls=8, result_bytes=27)
-    await save_run_checkpoint(store, session, checkpoint)
-    recovered = recover_interrupted_turn(store, _SESSION, _SCOPE, {_EVENT}, natively=True)
-    assert [run.status for run in store.list_runs(_SESSION)] == [RunStatus.cancelled]
-    decoder = AsyncMock(return_value={"duration_seconds": 1.0})
-    monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", decoder)
-    sent: list[dict[str, Any]] = []
-    retry = asyncio.Event()
-
-    async def wait_in_retry(_run_id: str, _model_name: str) -> None:
-        if sent:
-            retry.set()
-            await asyncio.Event().wait()
-
-    def respond_video(request: httpx.Request) -> httpx.Response:
-        sent.append(body := json.loads(request.content))
-        index = len(sent)
-        output = (
-            [video_metadata_call(offered_video_ids(body)[-1], f"vmc_{index}", f"call_meta_{index}")]
-            if index % 2
-            else []
-            if empty_retry and index == 2
-            else [
-                {
-                    "type": "message",
-                    "id": f"msg_{index}",
-                    "role": "assistant",
-                    "status": "completed",
-                    "content": [{"type": "output_text", "text": "Done", "annotations": []}],
-                },
-            ]
-        )
-        return streamed_reply({"object": "response", "status": "completed", "id": f"resp_{index}", "output": output})
-
-    install_model_providers(monkeypatch, {"default": video_adapter(tmp_path, respond_video, "video", store=False)})
-    media = MediaInputs(videos=[Video(content=b"inline video")])
-    if empty_retry:
-        turn = asyncio.create_task(
-            _respond(config, interrupted=recovered, media=media, sinks=TurnSinks(on_attempt_start=wait_in_retry)),
-        )
-        try:
-            await asyncio.wait_for(retry.wait(), 10)
-            # Before the retry makes its first request, the rejected empty attempt has already been saved.
-            restarted = recover_interrupted_turn(store, _SESSION, _SCOPE, {_EVENT}, natively=True)
-            assert restarted.video_budget == VideoBudget(calls=8, result_bytes=27, overflowed=True)
-            assert not any(run.status is RunStatus.completed for run in store.list_runs(_SESSION))
-        finally:
-            request_task_cancel(turn, process_shutdown=True)
-            with suppress(asyncio.CancelledError):
-                await turn
-    else:
-        resumed = await _respond(config, interrupted=recovered, media=media)
-        assert resumed.text == "Done"
-        assert store.list_runs(_SESSION)[-1].video_budget == VideoBudget(calls=8, result_bytes=27, overflowed=True)
-    decoder.assert_not_awaited()
-    [receipt] = [item for item in sent[1]["input"] if item.get("type") == "video_metadata_call_output"]
-    assert "exhausted" in receipt["output"]
-    assert (await _respond(config, event_id="$next", media=media)).text == "Done"
-    decoder.assert_awaited_once()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("second_attempt_stored", [True, False], ids=["second attempt stored", "second attempt lost"])
 @pytest.mark.parametrize("natively", [True, False], ids=["recovered again", "past the recovery limit"])
 async def test_redacting_a_reply_removes_the_recovered_attempt_a_compaction_folded(
@@ -1163,31 +1077,22 @@ async def test_redacting_a_reply_removes_the_recovered_attempt_a_compaction_fold
     config = _config(tmp_path)
     store = _store(config)
     session = new_scope_session(session_id=_SESSION, scope=_SCOPE)
-    first = _stored_attempt("attempt-1", RunStatus.cancelled)
-    first.video_budget = VideoBudget(calls=7, result_bytes=37, overflowed=True)
-    store.save_run(session, first, record_usage=False)
+    store.save_run(session, _stored_attempt("attempt-1", RunStatus.cancelled), record_usage=False)
     assert _recover(config) == ["attempt-1"]
     # The second attempt's compaction folds the first before it is cut short too, with or without a checkpoint.
     session = store.load_session(_SESSION)
     assert session is not None
     compact_runs(store, session, ["attempt-1"], "The first attempt read PRIVATE_RESULT")
     if second_attempt_stored:
-        second = _stored_attempt("attempt-2", RunStatus.completed, ["attempt-1"])
-        second.video_budget = VideoBudget(calls=8, result_bytes=23)
-        store.save_run(session, second, record_usage=False)
+        store.save_run(session, _stored_attempt("attempt-2", RunStatus.cancelled, ["attempt-1"]), record_usage=False)
 
-    recovered = recover_interrupted_turn(store, _SESSION, _SCOPE, {_EVENT}, natively=natively)
-    continued = recovered.attempts
+    continued = _recover(config, natively=natively)
 
     assert continued == ["attempt-1", *(["attempt-2"] if second_attempt_stored else [])]
-    expected = VideoBudget(calls=8 if second_attempt_stored else 7, result_bytes=37, overflowed=True)
-    assert recovered.video_budget == expected
-    assert recover_interrupted_turn(store, _SESSION, _SCOPE, {_EVENT}, natively=natively).video_budget == expected
     session = store.load_session(_SESSION)
     assert session is not None
     store.save_run(session, _stored_attempt("final", RunStatus.completed, continued), record_usage=False)
     link_response_event(store, _SESSION, "final", "$reply")
-    assert not recover_interrupted_turn(store, _SESSION, _SCOPE, {_EVENT}, natively=natively).attempts
 
     async def redacted(event_ids: Collection[str]) -> dict[str, None]:
         return {"$reply": None} if "$reply" in event_ids else {}

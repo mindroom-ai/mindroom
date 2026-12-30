@@ -329,11 +329,7 @@ def peer_mail_hooks(  # noqa: C901 - Counts branches across the independent hook
         has_text = bool(text.strip())
         if metadata is not None and metadata.get(WORKFLOW_PEER_CONTINUED) and has_text:
             metadata[WORKFLOW_PEER_CONTINUED_ANSWER] = text
-        if (
-            staged is not None
-            and request.optional_tail_id == staged.message.id
-            and (answer.tool_calls or has_text or answer.provider_continuation_pending)
-        ):
+        if staged is not None and request.optional_tail_id == staged.message.id and (answer.tool_calls or has_text):
             await run_coroutine_until_complete(_commit_delivery(state, staged, transcript, session))
 
     async def continue_for_mail(state: LoopState, turn: TurnCompleted) -> TextContinuation:

@@ -13,15 +13,17 @@ A turn ends only when ``response.completed`` or ``response.incomplete`` arrives.
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 import time
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.llm.errors import ModelSafeguardRefusal
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
-from mindroom.llm.messages import tool_result_view
+from mindroom.llm.messages import media_items, tool_result_view
 from mindroom.llm.provider import (
     ReasoningDelta,
     StopReason,
@@ -31,8 +33,9 @@ from mindroom.llm.provider import (
     UsageReported,
     hosted_tool_started,
 )
+from mindroom.llm.request_identity import is_v2_stamp
 from mindroom.llm.usage import MessageMetrics, TokenCounts
-from mindroom.native_compaction import native_checkpoint_state
+from mindroom.native_compaction import checkpoint_items, native_checkpoint_state, native_replay
 from mindroom.prompts import INLINE_MEDIA_FALLBACK_PROMPT
 from mindroom.providers.errors import classify_provider_error
 from mindroom.providers.openai.adapter_common import stream_int
@@ -50,24 +53,15 @@ from mindroom.providers.openai.response_replay import (
     assistant_replay_items,
     replay_safe_compaction,
 )
-from mindroom.providers.openai.responses_replay_plan import (
-    CONVERSATION_DIGEST_KEY,
-    ENCRYPTED_OWNER_KEY,
-    batch_suffix,
-    function_call,
-    matches_encrypted_owner,
-    request_replay,
-    request_store,
-)
 from mindroom.providers.openai.schema import strict_response_schema
 from mindroom.providers.openai.settings import CODEX_REJECTED_FIELDS
 from mindroom.providers.openai.tool_ids import reformat_tool_call_ids
 from mindroom.providers.openai.tool_search import request_params_with_deferred_tool_search
 from mindroom.providers.openai.video_protocol import (
-    VIDEO_CALL_TYPES,
     VIDEO_TOOL,
-    awaits_local_result,
+    client_video_protocol_error,
     is_client_video_item,
+    video_sources,
 )
 from mindroom.providers.pipeline.media import with_media_omission
 from mindroom.providers.tool_policy import disable_tool_selection
@@ -80,15 +74,20 @@ if TYPE_CHECKING:
     from mindroom.llm.media import Video
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import MediaKind, ModelRequest, NativeCompactionReplay, StreamEvent, ToolSpec
-    from mindroom.providers.openai.responses_replay_plan import ResponsesReplay, ResponsesWire, VideoExchange
     from mindroom.providers.openai.settings import ResponsesSettings
+    from mindroom.providers.openai.video_protocol import VideoSource
 
 __all__ = [
     "ResponsesEvent",
+    "ResponsesReplay",
     "ResponsesStream",
     "ResponsesTurnParts",
+    "ResponsesWire",
+    "conversation_digest",
     "is_heartbeat_event",
     "replays_encrypted_state",
+    "request_replay",
+    "request_store",
     "responses_request_kwargs",
     "responses_stop_reason",
     "usage_report",
@@ -102,15 +101,213 @@ _TERMINAL_EVENT_TYPES = _ENDED_EVENT_TYPES | {"response.failed"}
 # The output items the model writes itself; every other item is a hosted tool's call or output.
 _MODEL_ITEM_TYPES = frozenset({"message", "reasoning", "function_call"})
 _STORED_KEY = "mindroom_response_stored"
+_ENCRYPTED_OWNER_KEY = "mindroom_codex_account"
+_CONVERSATION_DIGEST_KEY = "mindroom_conversation_sha256"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ResponsesWire:
+    """How one Responses route shapes requests: its storage setting, prompt-cache behavior, and Codex instructions."""
+
+    route: Literal["openai", "codex"]
+    store: bool | None
+    explicit_breakpoint: bool
+    # Only Codex requests read it, as their instructions; the openai route carries the same prompt unused.
+    default_instructions: str
+    # Route scope for persisted sticky-replay reset boundaries (OpenRouter Responses only).
+    reset_scope: str | None = None
+    client_video: bool = False
+    media_fallback_prompt: str = INLINE_MEDIA_FALLBACK_PROMPT
+
+
+def request_store(wire: ResponsesWire, request: ModelRequest) -> bool | None:
+    """Return the request's storage setting; native compaction replays self-contained history, never stored."""
+    return False if request.native_compaction is not None or request.live_vision is not None else wire.store
+
+
+# --- Input ----------------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ResponsesReplay:
+    """How one request continues its history, decided once for both its parameters and its input.
+
+    A request chaining to ``previous_response_id`` sends only ``history[sent_from:]``, the messages after that
+    response; any other request sends all of ``history``. ``history`` is already projected to the latest checkpoint
+    on ``native_route``.
+    """
+
+    history: list[Message]
+    sent_from: int
+    previous_response_id: str | None
+    native_route: str | None
+    # Messages before this index in ``history`` rebuild from canonical text and calls without encrypted state.
+    encrypted_from: int = 0
+    encrypted_owner: str | None = None
+    # Maps the in-memory wire parts to canonical File IDs without embedding those IDs in the request body.
+    inline_file_ids: dict[int, str] | None = field(default=None, compare=False, repr=False)
+    videos: dict[str, VideoSource] | None = field(default=None, compare=False, repr=False)
+    media_fallback_prompt: str = INLINE_MEDIA_FALLBACK_PROMPT
+
+
+def _latest_response(messages: Sequence[Message]) -> tuple[int, Message, str] | None:
+    """Return the index, message, and response id of the latest assistant message that records one."""
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if (
+            message.role == "assistant"
+            and message.provider_data
+            and isinstance(response_id := message.provider_data.get("response_id"), str)
+            and response_id
+        ):
+            return index, message, response_id
+    return None
+
+
+def conversation_digest(messages: Sequence[Message]) -> str:
+    """Return the digest of the conversation ``messages`` hold, which each stored response records for its request.
+
+    It covers what a request sends of each message, the system text and the turn context (``is_turn_context=True``)
+    included, and leaves out what only storage reads: ids, replay flags, usage, a reply's provider data and reasoning,
+    and inline media bytes, which a media item's id and source stand for. Each message is encoded alone, which gives
+    the digest of the list encoded in one call, so a worker thread computing it lets the event loop take the GIL
+    between messages.
+    """
+    digest = hashlib.sha256(b"[")
+    for index, message in enumerate(messages):
+        sent = {
+            "role": message.role,
+            "content": message.content,
+            "tool_call_id": message.tool_call_id,
+            "tool_call_error": message.tool_call_error,
+            "tool_calls": message.tool_calls,
+            "media": [item.to_dict(include_content=False) for _, item in media_items(message)],
+        }
+        encoded = json.dumps(sent, ensure_ascii=False, sort_keys=True, default=str)
+        digest.update(f"{', ' if index else ''}{encoded}".encode())
+    digest.update(b"]")
+    return digest.hexdigest()
+
+
+def _continuable(message: Message, before: Sequence[Message], cache_route_key: str | None) -> bool:
+    """Return whether a request can continue the response ``message`` recorded, after the messages ``before``.
+
+    The provider keeps a stored response's context, the conversation its request sent or continued, and a continuing
+    request never resends it, so the response continues only when that conversation is what the request replays
+    before the response. A resumed run sends its paused request again, and a later turn replays a finished turn's
+    context where it was sent, so both continue; a later turn whose replay left out what that conversation held, such
+    as a changed system text or history a replay limit or compaction dropped, replays the history instead. Only a
+    stored response records its digest, so an unstored one never continues.
+    Sending the system text as ``instructions``, which a chain does not carry over, would keep the chain across a
+    changed system text, but ``instructions`` cannot hold the explicit prompt-cache breakpoint of the stable system
+    message.
+    """
+    # LEGACY_COMPAT: Stored Responses replies without the digest of their conversation.
+    # Legacy format: a stored Responses reply, an assistant message whose ``provider_data`` records a ``response_id``
+    # but no ``mindroom_conversation_sha256`` and whose ``mindroom_response_stored`` is not false: replies through
+    # v2026.10.525 recorded no digest, and replies from v2026.10.526 recorded only ``mindroom_system_sha256``, the
+    # digest of their system text. An unstored reply records no digest by design and is not legacy.
+    # Last legacy release: v2026.10.611, which recorded only the system-text digest; replacement: the first release
+    # after it, which records the conversation digest on every stored response.
+    # Handling: the missing digest never equals the request's, so the next request replays the history explicitly
+    # once and continues the response it stores from then on; ``mindroom_system_sha256`` is ignored.
+    # Coverage: tests/providers/test_openai_family_requests.py::test_a_reply_stored_without_a_conversation_digest_replays_once
+    if message.meta.fallback_model is not None:
+        return False
+    stamped_route = message.meta.cache_routing
+    if cache_route_key is not None and is_v2_stamp(stamped_route) and stamped_route != cache_route_key:
+        return False
+    return (message.provider_data or {}).get(_CONVERSATION_DIGEST_KEY) == conversation_digest(before)
+
+
+def _matches_encrypted_owner(message: Message, encrypted_owner: str | None) -> bool:
+    stored = (message.provider_data or {}).get(_ENCRYPTED_OWNER_KEY)
+    return (stored if isinstance(stored, str) else None) == encrypted_owner
+
+
+def _responses_replay(
+    messages: Sequence[Message],
+    *,
+    store: bool | None,
+    portable_replay: bool,
+    native_compaction: NativeCompactionReplay | None,
+    reset_scope: str | None = None,
+    strip_encrypted: bool = False,
+    cache_route_key: str | None = None,
+    encrypted_owner: str | None = None,
+) -> ResponsesReplay:
+    """Decide whether a request with storage setting ``store`` continues the latest stored response in ``messages``.
+
+    Portable replay, an unstored request, a history without a stored response, and one whose latest response was not
+    stored or holds another conversation send the history explicitly. A mismatch with the encrypted owner or a
+    known mismatch with the stored cache route also rules out chaining. The history is ``native_replay``'s projection,
+    which a reset on ``reset_scope`` or a request that sends no encrypted state (``strip_encrypted``) starts over.
+    """
+    route = native_compaction.route if native_compaction is not None else None
+    if route is not None and not strip_encrypted:
+        latest_checkpoint = next((message for message in reversed(messages) if checkpoint_items(message, route)), None)
+        if latest_checkpoint is not None and not _matches_encrypted_owner(latest_checkpoint, encrypted_owner):
+            # Rebuilding the checkpoint's message cannot recover the prefix it replaced.
+            route = None
+    projected = native_replay(messages, route, reset_scope=reset_scope, stripped=strip_encrypted)
+    history, encrypted_from = projected.messages, projected.encrypted_from
+    latest = _latest_response(history)
+    continues = (
+        latest is not None
+        and latest[0] >= encrypted_from
+        and _matches_encrypted_owner(latest[1], encrypted_owner)
+        and not portable_replay
+        and store is not False
+        and _continuable(latest[1], history[: latest[0]], cache_route_key)
+    )
+    chained = latest if continues else None
+    return ResponsesReplay(
+        history=history,
+        sent_from=0 if chained is None else chained[0] + 1,
+        previous_response_id=None if chained is None else chained[2],
+        native_route=projected.route,
+        encrypted_from=encrypted_from,
+        encrypted_owner=encrypted_owner,
+    )
+
+
+def request_replay(
+    wire: ResponsesWire,
+    request: ModelRequest,
+    *,
+    cache_route_key: str | None = None,
+    encrypted_owner: str | None = None,
+) -> ResponsesReplay:
+    """Return how ``request`` continues its history on ``wire`` (``_responses_replay``)."""
+    replay = _responses_replay(
+        request.messages,
+        store=request_store(wire, request),
+        portable_replay=request.portable_replay,
+        native_compaction=request.native_compaction,
+        reset_scope=wire.reset_scope,
+        strip_encrypted=request.strip_encrypted_replay,
+        cache_route_key=cache_route_key,
+        encrypted_owner=encrypted_owner,
+    )
+    if not wire.client_video:
+        return replay
+    eligible = (
+        not (request._reject_client_video_calls or request.overrides.warm_cache_only or request.compact_on_demand)
+        and not request.tool_free_text
+        and request.tool_choice in (None, "auto")
+    )
+    sources = video_sources(replay.history) if eligible else {}
+    if sources:
+        replay = replace(replay, sent_from=0, previous_response_id=None)
+    return replace(replay, videos=sources, media_fallback_prompt=wire.media_fallback_prompt)
 
 
 def _prompt_item(
     message: Message,
     provider: str,
     inline_file_ids: dict[int, str] | None,
-    *,
-    video_refs: Mapping[int, str] | None = None,
-    fallback_prompt: str = INLINE_MEDIA_FALLBACK_PROMPT,
+    video_refs: dict[int, str] | None,
+    fallback_prompt: str,
 ) -> dict[str, Any]:
     """Return a system or user message as a Responses input message with its inline media."""
     item: dict[str, Any] = {"role": "developer" if message.role == "system" else "user"}
@@ -169,45 +366,11 @@ def _call_ids(messages: Sequence[Message]) -> dict[str, str]:
 
 
 def _assistant_items(message: Message, index: int, replay: ResponsesReplay) -> list[dict[str, Any]]:
-    encrypted = index >= replay.encrypted_from and matches_encrypted_owner(message, replay.encrypted_owner)
+    encrypted = index >= replay.encrypted_from and _matches_encrypted_owner(message, replay.encrypted_owner)
     return assistant_replay_items(message, replay.native_route, encrypted=encrypted)
 
 
-def _function_result(message: Message, call_ids: dict[str, str]) -> dict[str, Any] | None:
-    result = tool_result_view(message)
-    if not result.call_id:
-        return None
-    return {
-        "type": "function_call_output",
-        "call_id": call_ids.get(result.call_id, result.call_id),
-        "output": result.content,
-    }
-
-
-def _frame_results(
-    frame: VideoExchange,
-    history: list[Message],
-    start: int,
-    call_ids: dict[str, str],
-    moved: set[int],
-) -> list[dict[str, Any]]:
-    """Pair native and ordinary results in provider output order, including a resumed batch's earlier answers."""
-    if not frame.results:
-        return []
-    results = {result["call_id"]: result for result in frame.results}
-    order = [
-        call_id
-        for item in frame.output
-        if awaits_local_result(item) and isinstance(call_id := item.get("call_id"), str)
-    ]
-    for index, message in enumerate(batch_suffix(history[start:]), start=start):
-        if message.role == "tool" and (result := _function_result(message, call_ids)) and result["call_id"] in order:
-            results[result["call_id"]] = result
-            moved.add(index)
-    return [results.pop(call_id) for call_id in order if call_id in results]
-
-
-def _input_items(replay: ResponsesReplay, provider: str, fallback_prompt: str) -> list[Any]:
+def _input_items(replay: ResponsesReplay, provider: str) -> list[Any]:
     """Convert the messages a request sends to Responses input items, under the tool-call ids the request sends.
 
     Another provider's calls carry ids outside the Responses rule, so every message converts after the ids are
@@ -216,12 +379,9 @@ def _input_items(replay: ResponsesReplay, provider: str, fallback_prompt: str) -
     canonical = reformat_tool_call_ids(replay.history, "responses")
     call_ids = _call_ids(canonical)
     items: list[Any] = []
-    moved: set[int] = set()
-    refs: defaultdict[int, dict[int, str]] = defaultdict(dict)
-    for ref, source in replay.videos.items():
+    refs: dict[int, dict[int, str]] = defaultdict(dict)
+    for ref, source in (replay.videos or {}).items():
         refs[source.message_index][source.slot] = ref
-    if replay.previous_response_id and (previous := replay.video_frames.get(replay.sent_from - 1)):
-        items.extend(_frame_results(previous, canonical, replay.sent_from, call_ids, moved))
     for index, message in enumerate(canonical[replay.sent_from :], start=replay.sent_from):
         if message.role in {"user", "system"}:
             items.append(
@@ -229,16 +389,15 @@ def _input_items(replay: ResponsesReplay, provider: str, fallback_prompt: str) -
                     message,
                     provider,
                     replay.inline_file_ids,
-                    video_refs=refs[index] if replay.client_video else None,
-                    fallback_prompt=fallback_prompt,
+                    None if replay.videos is None else refs[index],
+                    replay.media_fallback_prompt,
                 ),
             )
         elif message.role == "tool":
-            if index not in moved and (result := _function_result(message, call_ids)) is not None:
-                items.append(result)
-        elif frame := replay.video_frames.get(index):
-            items.extend(frame.output)
-            items.extend(_frame_results(frame, canonical, index + 1, call_ids, moved))
+            result = tool_result_view(message)
+            if result.call_id:
+                call_id = call_ids.get(result.call_id, result.call_id)
+                items.append({"type": "function_call_output", "call_id": call_id, "output": result.content})
         else:
             items.extend(_assistant_items(message, index, replay))
     return items
@@ -276,13 +435,12 @@ def _responses_input(
     cache_system_prompt: bool,
     explicit_breakpoint: bool,
     provider: str,
-    fallback_prompt: str = INLINE_MEDIA_FALLBACK_PROMPT,
 ) -> list[Any]:
     """Return the ``input`` items for one request.
 
     ``provider`` names the adapter in the error for an attachment file that cannot be read.
     """
-    formatted = _input_items(replay, provider, fallback_prompt)
+    formatted = _input_items(replay, provider)
     if cache_system_prompt and explicit_breakpoint:
         formatted = _with_system_prefix_breakpoint(formatted)
     return formatted
@@ -322,17 +480,11 @@ def _tool_dicts(tools: Sequence[ToolSpec]) -> list[dict[str, Any]]:
     return sorted(functions, key=lambda tool: tool["name"])
 
 
-def _with_encrypted_reasoning(params: dict[str, Any], *, effective: bool = False) -> None:
-    # The SDK's extra body wins over its named arguments. For client video, own the effective include.
-    body = params.get("extra_body")
-    if effective and isinstance(body, Mapping) and "include" in body:
-        params["extra_body"] = updated = dict(body)
-    else:
-        updated = params
-    include = list(updated.get("include") or [])
+def _with_encrypted_reasoning(params: dict[str, Any]) -> None:
+    include = list(params.get("include") or [])
     if _ENCRYPTED_REASONING not in include:
         include.append(_ENCRYPTED_REASONING)
-    updated["include"] = include
+    params["include"] = include
 
 
 def _codex_params(
@@ -438,13 +590,10 @@ def responses_request_kwargs(
 
     Fields the SDK names are its keywords and the rest travel in ``extra_body`` (``sdk_call_kwargs``).
     """
-    store = request_store(wire, request)
     replay = replay or request_replay(wire, request)
+    store = False if replay.videos else request_store(wire, request)
     params = _base_params(settings, request)
-    tools = _tool_dicts(request.tools)
-    if replay.videos:
-        tools.append(VIDEO_TOOL)
-    if tools:
+    if tools := _tool_dicts(request.tools):
         params["tools"] = tools
     if request.tool_choice is not None:
         params["tool_choice"] = request.tool_choice
@@ -452,14 +601,18 @@ def responses_request_kwargs(
     # ``store`` in request_params already became the route's storage setting.
     params.update({key: value for key, value in (settings.request_params or {}).items() if key != "store"})
     _add_replay_policy(params, request)
-    if replay.videos:
-        # Never create a durable encrypted checkpoint of an active native exchange.
-        params.pop("context_management", None)
-        _with_encrypted_reasoning(params, effective=True)
     params = disable_tool_selection(
         request_params_with_deferred_tool_search(params, request.deferred_tools.names),
         request.tool_choice,
     )
+    if replay.videos:
+        params.pop("context_management", None)
+        params["tools"] = [*(params.get("tools") or ()), VIDEO_TOOL]
+        if isinstance(extra_body := params.get("extra_body"), Mapping):
+            params["extra_body"] = {key: value for key, value in extra_body.items() if key not in {"include", "store"}}
+            if "include" in extra_body:
+                params["include"] = extra_body["include"]
+        _with_encrypted_reasoning(params)
     if wire.route == "codex":
         _codex_params(params, settings, wire, codex_home=codex_home)
     if request.overrides.plain_text:
@@ -471,7 +624,6 @@ def responses_request_kwargs(
         cache_system_prompt=settings.cache_system_prompt and request.overrides.prompt_cache,
         explicit_breakpoint=wire.explicit_breakpoint,
         provider=provider,
-        fallback_prompt=wire.media_fallback_prompt,
     )
     if request.compact_on_demand:
         formatted_input.append({"type": "compaction_trigger"})
@@ -516,6 +668,22 @@ class ResponsesTurnParts:
     status: str | None = None
     incomplete_reason: str | None = None
     refused: bool = False
+
+
+def _function_call(item: Mapping[str, Any], arguments: str) -> dict[str, Any]:
+    """Return a function-call output item as the turn's tool call, with the ``call_`` id its result references.
+
+    A call to a tool that a hosted search loaded under a namespace keeps its ``namespace``, which its replay must name.
+    """
+    call: dict[str, Any] = {
+        "id": item.get("id"),
+        "call_id": item.get("call_id") or item.get("id"),
+        "type": "function",
+        "function": {"name": item.get("name"), "arguments": arguments},
+    }
+    if namespace := item.get("namespace"):
+        call["namespace"] = namespace
+    return call
 
 
 def responses_stop_reason(parts: ResponsesTurnParts) -> StopReason | None:
@@ -571,7 +739,9 @@ class ResponsesStream:
     encrypted_replay_reset: str | None = None
     encrypted_owner: str | None = None
     compact_on_demand: bool = False
-    client_video: bool = False
+    capture_video: bool = False
+    reject_client_video: bool = False
+    video_output: list[dict[str, Any]] = field(default_factory=list, init=False)
     parts: ResponsesTurnParts = field(default_factory=ResponsesTurnParts)
     # Whether the response ended, completed or incomplete; a stream that stops before then did not finish the turn.
     ended: bool = False
@@ -580,6 +750,7 @@ class ResponsesStream:
     _pending_calls: dict[int, tuple[Mapping[str, Any], list[str]]] = field(default_factory=dict)
     _completed_calls: dict[int, dict[str, Any]] = field(default_factory=dict)
     _items: dict[int, dict[str, Any]] = field(default_factory=dict)
+    _video_items: dict[int, tuple[str, object]] = field(default_factory=dict)
     _reasoning_started_at: float | None = None
     _summary_part: tuple[str | None, int | None] | None = None
 
@@ -628,15 +799,22 @@ class ResponsesStream:
             case str(kind) if kind in _ENDED_EVENT_TYPES and isinstance(response := event.get("response"), Mapping):
                 # The ended response can include calls whose individual done events never arrived.
                 events = self._ready_calls(sorted(self._pending_calls))
-                self._end(response if kind == "response.completed" else {**response, "status": "incomplete"})
+                self._end(response)
                 return events
         return []
 
-    def _output_item(self, event: ResponsesEvent, *, done: bool) -> list[StreamEvent]:
+    def _output_item(self, event: ResponsesEvent, *, done: bool) -> list[StreamEvent]:  # noqa: PLR0911
         """Track an output item as it starts, or buffer the raw item at completion for possible replay."""
         if not isinstance(item := event.get("item"), Mapping):
             return []
         kind, index = item.get("type"), stream_int(event.get("output_index"))
+        if (self.capture_video or self.reject_client_video) and is_client_video_item(item):
+            if not self.capture_video or index is None or index < 0:
+                raise client_video_protocol_error(self.provider)
+            key = (kind, item.get("id"))
+            if self._video_items.setdefault(index, key) != key:
+                raise client_video_protocol_error(self.provider)
+            return [StreamProgress(produced_work=True)]
         if done:
             if index is None:
                 return []
@@ -652,11 +830,7 @@ class ResponsesStream:
             key = (item.get("id") or index) if arguments else None
             return [StreamProgress(produced_work=True, tool_args=arguments, tool_call_key=key)]
         elif isinstance(kind, str) and kind not in _MODEL_ITEM_TYPES:
-            return [
-                StreamProgress(produced_work=True)
-                if self.client_video and kind in VIDEO_CALL_TYPES
-                else hosted_tool_started(kind),
-            ]
+            return [hosted_tool_started(kind)]
         return []
 
     def _call_delta(self, event: ResponsesEvent) -> list[StreamEvent]:
@@ -673,7 +847,7 @@ class ResponsesStream:
         for index in indexes:
             if (pending := self._pending_calls.pop(index, None)) is not None:
                 item, fragments = pending
-                call = function_call(item, "".join(fragments))
+                call = _function_call(item, "".join(fragments))
                 self._completed_calls[index] = call
                 ready.append(ToolCallReady(call))
         return ready
@@ -697,34 +871,50 @@ class ResponsesStream:
             parts.provider_data["response_id"] = response_id
         parts.provider_data[_STORED_KEY] = self.store is not False
         if self.encrypted_owner is not None:
-            parts.provider_data[ENCRYPTED_OWNER_KEY] = self.encrypted_owner
+            parts.provider_data[_ENCRYPTED_OWNER_KEY] = self.encrypted_owner
         if self.store is not False:
-            parts.provider_data[CONVERSATION_DIGEST_KEY] = self.conversation_digest
+            parts.provider_data[_CONVERSATION_DIGEST_KEY] = self.conversation_digest
         if self.encrypted_replay_reset is not None:
             parts.meta = replace(parts.meta, encrypted_replay_reset=self.encrypted_replay_reset)
         final_output = response.get("output")
         selected = (
             [item for item in final_output if isinstance(item, Mapping)] if isinstance(final_output, list) else []
         )
+        if self.capture_video:
+            if (
+                not isinstance(final_output, list)
+                or len(selected) != len(final_output)
+                or any(
+                    index >= len(selected) or (selected[index].get("type"), selected[index].get("id")) != key
+                    for index, key in self._video_items.items()
+                )
+            ):
+                raise client_video_protocol_error(self.provider)
+            self.video_output = [dict(item) for item in selected]
+            self._completed_calls = {
+                index: _function_call(item, arguments)
+                for index, item in enumerate(selected)
+                if parts.status == "completed"
+                and item.get("type") == "function_call"
+                and isinstance(arguments := item.get("arguments"), str)
+            }
+            parts.refused |= any(
+                isinstance(part, Mapping) and part.get("type") == "refusal"
+                for item in selected
+                if item.get("type") == "message" and isinstance(content := item.get("content"), list)
+                for part in content
+            )
+            return
         items = [_replay_item(item) for item in selected or [self._items[index] for index in sorted(self._items)]]
+        if self.reject_client_video and any(map(is_client_video_item, items)):
+            raise client_video_protocol_error(self.provider)
         # A checkpoint is native-compaction state, which only a completed response records.
         output = [item for item in items if item.get("type") != "compaction"]
-        has_client_video = any(map(is_client_video_item, output))
-        if parts.status != "completed" or (has_client_video and not self.client_video):
+        if parts.status != "completed":
             # An incomplete response's reasoning may lack the item that must follow it, so the turn replays rebuilt
             # from its text and calls, after the searches it ran.
-            if has_client_video:
-                parts.provider_data.clear()
-            parts.provider_data[RESPONSE_OUTPUT_KEY] = [
-                item for item in output if item.get("type") != "reasoning" and not is_client_video_item(item)
-            ]
+            parts.provider_data[RESPONSE_OUTPUT_KEY] = [item for item in output if item.get("type") != "reasoning"]
             return
-        if self.client_video and has_client_video:
-            self._completed_calls = {
-                index: function_call(item, item["arguments"])
-                for index, item in enumerate(output)
-                if item.get("type") == "function_call" and isinstance(item.get("arguments"), str)
-            }
         message_parts = [
             part
             for item in output

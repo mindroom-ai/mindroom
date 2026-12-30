@@ -109,7 +109,7 @@ if TYPE_CHECKING:
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.knowledge.utils import KnowledgeAvailabilityDetail
     from mindroom.llm.provider import ModelSelected
-    from mindroom.llm.runs import AnyRunRecord, VideoBudget
+    from mindroom.llm.runs import AnyRunRecord
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.owner_run_options import OwnerRun, OwnerRunEffects
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
@@ -217,7 +217,6 @@ def _leader_run(
     on_login_fallback: Callable[[ModelSelected], None] | None = None,
     continue_after_text: tuple[ContinueAfterTextHook, ...] = (),
     model_call_budget: ModelCallBudget | None = None,
-    video_budget: VideoBudget | None = None,
 ) -> LeaderRun:
     """Return how the leader of one prepared turn runs; a fold lands in the scope only when this request replays it."""
     history = prepared.prepared_history
@@ -248,7 +247,6 @@ def _leader_run(
             ModelRequest(
                 messages=(),
                 overrides=RequestOverrides(wait_for_connectivity=execution_channel(execution_identity) == "matrix"),
-                _video_budget=video_budget,
             ),
             history.native_history,
         ),
@@ -723,7 +721,6 @@ class _TeamTurn:
             continue_after_text=owner_effects.continue_after_text,
             on_login_fallback=attempt.login_fallback.note,
             model_call_budget=run.model_call_budget,
-            video_budget=run.video_budget,
         )
         request_context = self.request_log_context(
             prompt=ctx.prompt,

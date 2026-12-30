@@ -20,7 +20,7 @@ from mindroom.agent_loop.tools import media_follow_up, tool_result_message
 from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.history.run_visibility import is_model_history_visible_run, run_in_scope
 from mindroom.llm.messages import Message
-from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution, VideoBudget, joined_texts
+from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution, joined_texts
 from mindroom.logging_config import get_logger
 from mindroom.owner_run_options import restore_owner_run
 from mindroom.run_metadata_keys import (
@@ -32,7 +32,7 @@ from mindroom.session_storage.codec import source_event_ids
 from mindroom.session_storage.store import write_with_session_state
 from mindroom.session_storage.summary_rows import folded_tool_call_ids, has_folded_wake
 from mindroom.usage.storage import carry_request_usage
-from mindroom.usage.turn import merge_usage, predecessor_run_ids, turn_metrics_by_run, with_prior_usage
+from mindroom.usage.turn import merge_usage, turn_metrics_by_run, with_prior_usage
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
@@ -93,23 +93,10 @@ async def save_run_checkpoint(store: ConversationStore, session: ConversationSes
     )
 
 
-def _checkpoint_before_request(state: LoopState, *, video_only: bool) -> bool:
-    """When ordinary checkpoints are disabled, retain only work spent before a follow-up request."""
-    if video_only:
-        return state.request_index > 0 and state.record.video_budget != VideoBudget()
-    return (
-        state.request_index > 0
-        or bool(state.record.tools)
-        or bool((state.record.content or "").strip())
-        or (isinstance(state.record, RunRecord) and state.record.child_budget_stop is not None)
-    )
-
-
 def checkpoint_hooks(
     storage: RunStorage | None,
     *,
     on_saved: Callable[[AnyRunRecord], Awaitable[None]] | None = None,
-    video_only: bool = False,
 ) -> CheckpointHooks | None:
     """Return the hooks that checkpoint a run stored in ``storage``, or None for a run that stores no turn.
 
@@ -117,7 +104,6 @@ def checkpoint_hooks(
     of a batch finish, and before each further request, so it holds settled usage, accepted prose and tool results,
     including a subagent's answer the run paused for. A failed save is logged and the reply can continue.
     ``on_saved``, when given, runs after each checkpoint whose row is written.
-    ``video_only`` limits request checkpoints to continuations after video spend, including during an exact resume.
     """
     if storage is None or storage.store is None or storage.usage_kind is not None:
         return None
@@ -143,7 +129,12 @@ def checkpoint_hooks(
             await on_saved(run)
 
     async def before_request(state: LoopState) -> RequestDecision:
-        if _checkpoint_before_request(state, video_only=video_only):
+        if (
+            state.request_index > 0
+            or state.record.tools
+            or (state.record.content or "").strip()
+            or (isinstance(state.record, RunRecord) and state.record.child_budget_stop is not None)
+        ):
             await checkpoint(state)
         return SendRequest()
 
@@ -313,7 +304,6 @@ class InterruptedTurn(NamedTuple):
     prompt_folded: bool = False
     owner_run: OwnerRun | None = None
     model_calls: int = 0
-    video_budget: VideoBudget | None = None
 
     def continuation_metadata(self, receipts: SubagentCost) -> dict[str, Any]:
         """Link the attempts the next run continues and carry their receipts and usage into it."""
@@ -370,7 +360,7 @@ def recover_interrupted_turn(
     usage: list[Mapping[str, RunMetrics]] = []
     ran: dict[str, dict[str, Any] | None] = {}
     owner_run = None
-    model_calls, video_budget = 0, VideoBudget()
+    model_calls = 0
     prompt_folded = has_folded_wake(store, session_id=session_id, scope_key=scope.key, event_ids=event_ids)
     # The loaded session leaves out the runs a summary covers, so the turn's attempts are read from every stored run.
     runs = store.list_runs(session_id)
@@ -400,8 +390,6 @@ def recover_interrupted_turn(
             store.save_interrupted_record(session, replace(run, status=RunStatus.error, error=_CRASH_LOOP_ERROR))
         if MATRIX_RESPONSE_EVENT_ID_METADATA_KEY not in (run.metadata or {}):
             attempts.append(run.run_id)
-            # Completed handoffs spend this reply's budget too, even when no later attempt reached a checkpoint.
-            video_budget = video_budget.merged(run.video_budget)
             # An unfinished attempt spends its requests even if it left nothing to recover into history. A goal's
             # stopped proposal is completed, but that invocation still spends its requests before its next attempt.
             if matches_invocation or recovered or was_recovered or run.status is not RunStatus.completed:
@@ -417,29 +405,20 @@ def recover_interrupted_turn(
             usage.append(turn_metrics_by_run(run, member_overrides=members))
             ran.update({record.run_id: record.metadata for record in (run, *members)})
     spent = {run_id: used for run_id, used in merge_usage(*usage).items() if run_id != LEGACY_COST_ID}
-    return InterruptedTurn(
-        attempts,
-        spent,
-        ran,
-        prompt_folded,
-        owner_run,
-        model_calls,
-        video_budget if attempts else None,
-    )
+    return InterruptedTurn(attempts, spent, ran, prompt_folded, owner_run, model_calls)
 
 
 def link_response_event(store: ConversationStore, session_id: str, run_id: str, response_event_id: str) -> None:
     """Link run ``run_id`` to the Matrix message that shows its answer, and the recovered runs it continued with it.
 
-    The run's metadata names those runs and its in-process predecessors. Redacting the message then removes the
+    The run's metadata names those runs (``CONTINUED_RUNS_METADATA_KEY``). Redacting the message then removes the
     interrupted attempts together with the answer that finished their turn.
     """
     link = {MATRIX_RESPONSE_EVENT_ID_METADATA_KEY: response_event_id}
     store.patch_run_metadata(session_id, run_id, link)
     run = store.get_run(run_id)
-    if run is not None:
-        for continued in predecessor_run_ids(run.metadata):
-            store.patch_run_metadata(session_id, continued, link)
+    for continued in (run.metadata or {}).get(CONTINUED_RUNS_METADATA_KEY, ()) if run is not None else ():
+        store.patch_run_metadata(session_id, continued, link)
 
 
 __all__ = [

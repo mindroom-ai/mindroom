@@ -11961,13 +11961,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.tool_system.media_attachments"
-depends_on = [
-    "mindroom.path_confinement",
-    "mindroom.tool_system.runtime_context",
-    "mindroom.attachments.storage",
-    "mindroom.tool_system.context_scope",
-    "mindroom.llm",
-]
+depends_on = ["mindroom.llm", "mindroom.path_confinement", "mindroom.tool_system.runtime_context", "mindroom.attachments.storage", "mindroom.tool_system.context_scope"]
 
 [[modules]]
 path = "mindroom.tool_system.media_transport"
@@ -12610,6 +12604,7 @@ depends_on = ["mindroom.logging_config", "mindroom.redaction"]
 [[modules]]
 path = "mindroom.providers.openai"
 depends_on = [
+    "mindroom.prompts",
     "mindroom.background_tasks",
     "mindroom.config.models",
     "mindroom.providers.model_families",
@@ -12617,7 +12612,6 @@ depends_on = [
     "mindroom.providers.pipeline",
     "mindroom.runtime_shutdown",
     "mindroom.providers.prompt_cache_policy",
-    "mindroom.prompts",
     "mindroom.constants",
     "mindroom.llm",
     "mindroom.native_compaction",
@@ -12684,7 +12678,6 @@ depends_on = [
     "mindroom.llm",
     "mindroom.tool_system.context_bound_streams",
     "mindroom.tool_system.invocation",
-    "mindroom.tool_system.media_attachments",
     "mindroom.tool_system.tool_function",
     "mindroom.failure_text",
     "mindroom.background_tasks",
@@ -17191,7 +17184,6 @@ depends_on = [
 [[modules]]
 path = "mindroom.agent_cli.cli_approval_recovery"
 depends_on = [
-    "mindroom.tool_system.media_attachments",
     "mindroom.owner_run_options",
     "mindroom.turn_origin",
     "mindroom.turn_restrictions",

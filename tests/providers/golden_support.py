@@ -511,13 +511,8 @@ def golden_request(case_input: dict[str, Any], *, native: NativeHistoryRoute | N
     assert tool_choice in (None, "none"), "the owned loop sends tool_choice only as None or 'none'"
     stored = [sorted(set(message) & STORAGE_ONLY_MESSAGE_KEYS) for message in case_input["messages"]]
     assert not any(stored), f"golden input messages are turns, without the storage-only keys {stored}"
-    messages = [Message.from_dict(deepcopy(message)) for message in case_input["messages"]]
-    for index, message in enumerate(messages):
-        # Goldens omit storage IDs, but Responses derives its video references from the message ID.
-        if message.videos:
-            message.id = f"golden-video-message-{index}"
     return ModelRequest(
-        messages=messages,
+        messages=[Message.from_dict(deepcopy(message)) for message in case_input["messages"]],
         tools=tools,
         tool_choice=tool_choice,
         output_schema=output_schema_from_golden(case_input["output_schema"]),

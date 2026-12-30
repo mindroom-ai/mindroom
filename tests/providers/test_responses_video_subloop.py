@@ -1,0 +1,478 @@
+"""The local-video Responses wire keeps hidden batches inside one adapter dispatch."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import TYPE_CHECKING, Any
+
+import httpx
+import pytest
+
+from mindroom.agent_loop.model_loop import NO_HOOKS
+from mindroom.agent_loop.run import resume_agent, run_agent
+from mindroom.agent_loop.spec import AgentSpec
+from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
+from mindroom.history.request_messages import build_resume_request
+from mindroom.history.summary_fork import compaction_fork_request
+from mindroom.llm.errors import ProviderError
+from mindroom.llm.media import Video
+from mindroom.llm.messages import Message
+from mindroom.llm.provider import (
+    ModelRequest,
+    TextDelta,
+    ToolCallReady,
+    ToolSpec,
+    TurnCompleted,
+    UsageReported,
+    complete,
+)
+from mindroom.llm.runs import RunRecord
+from tests.agent_loop.helpers import collect, context, gated, toolkit
+from tests.providers.golden_support import pipeline_provider, streamed_reply
+from tests.providers.openai_family_support import offered_video_ids, video_adapter, video_metadata_call
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from tests.providers.golden_support import SentRequest
+
+
+def _reply(output: list[dict[str, Any]], index: int) -> httpx.Response:
+    return streamed_reply(
+        {
+            "id": f"resp_{index}",
+            "object": "response",
+            "status": "completed",
+            "output": output,
+            "usage": {"input_tokens": index * 10, "output_tokens": index},
+        },
+    )
+
+
+def _function() -> dict[str, Any]:
+    return {
+        "type": "function_call",
+        "id": "fc_lookup",
+        "call_id": "call_lookup",
+        "name": "lookup",
+        "namespace": "orders",
+        "arguments": "{}",
+        "status": "completed",
+    }
+
+
+def _answer(text: str) -> dict[str, Any]:
+    return {
+        "type": "message",
+        "id": "msg_answer",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": text, "annotations": []}],
+    }
+
+
+@pytest.mark.asyncio
+async def test_mixed_video_batch_is_deferred_before_normal_handoff(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defer every function by call ID while keeping the exact mixed output inside one dispatch."""
+    bodies: list[dict[str, Any]] = []
+    reads: list[bytes] = []
+    dispatches: list[dict[str, Any]] = []
+    admissions: list[bool] = []
+    reasoning = {"type": "reasoning", "id": "rs_private", "summary": [], "encrypted_content": "opaque-video"}
+    compression = {"type": "compaction", "id": "cmp_private", "encrypted_content": "compressed-video"}
+
+    async def read(data: bytes, *_args: object, **_kwargs: object) -> dict[str, float]:
+        reads.append(data)
+        return {"duration_seconds": 1.0}
+
+    async def on_send(body: dict[str, Any]) -> None:
+        dispatches.append(body)
+
+    def respond(request: SentRequest) -> httpx.Response:
+        bodies.append(body := json.loads(request.content))
+        if len(bodies) == 1:
+            (ref,) = offered_video_ids(body)
+            return _reply(
+                [
+                    reasoning,
+                    _answer("private intermediate"),
+                    compression,
+                    video_metadata_call(ref, "vmc_one", "call_video"),
+                    _function(),
+                ],
+                1,
+            )
+        return _reply([dict(_function(), id="fc_reissued", call_id="call_reissued")], 2)
+
+    monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", read)
+    adapter = video_adapter(tmp_path, respond, "video-subloop", store=True)
+    events = [
+        event
+        async for event in adapter.stream(
+            ModelRequest(
+                messages=[Message(role="user", content="Read and look up", videos=[Video(content=b"original")])],
+                tools=(ToolSpec(name="lookup", description="Look up", strict=False, parameters={"type": "object"}),),
+                on_send=on_send,
+                check_dispatch=lambda: admissions.append(True),
+            ),
+        )
+    ]
+    assert len(bodies) == 2, "the mixed batch belongs to the adapter, not the ordinary tool loop"
+    assert len(dispatches) == len(admissions) == 1
+    assert reads == [b"original"]
+    assert all(body["store"] is False and "previous_response_id" not in body for body in bodies)
+    assert bodies[1]["tools"] == bodies[0]["tools"]
+    replay = bodies[1]["input"]
+    assert replay[len(bodies[0]["input"]) :][:5] == [
+        reasoning,
+        _answer("private intermediate"),
+        compression,
+        video_metadata_call("vid_0_0", "vmc_one", "call_video"),
+        _function(),
+    ]
+    assert [(item["call_id"], item["output"]) for item in replay if item.get("type", "").endswith("_output")] == [
+        ("call_video", {"duration_seconds": 1.0}),
+        ("call_lookup", "Deferred, not run; call again separately without any video calls."),
+    ]
+    assert not any(isinstance(event, TextDelta) for event in events)
+    [ready] = [event for event in events if isinstance(event, ToolCallReady)]
+    [turn] = [event for event in events if isinstance(event, TurnCompleted)]
+    [call] = turn.message.tool_calls or []
+    assert ready.call == call
+    assert (call["id"], call["call_id"], call["namespace"]) == ("fc_reissued", "call_reissued", "orders")
+    assert "opaque-video" not in json.dumps(turn.message.to_dict())
+    assert "call_video" not in json.dumps(turn.message.to_dict())
+    [usage] = [event for event in events if isinstance(event, UsageReported) and event.final]
+    assert [tokens.input_tokens for tokens in usage.request_tokens or ()] == [10, 20]
+    assert usage.usage.tokens.input_tokens == 30
+    assert usage.usage.context_unavailable
+
+
+@pytest.mark.asyncio
+async def test_mixed_batch_waits_for_reissued_approval_then_can_reread(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the reissued ordinary call needs approval, with no video exchange to recover."""
+    bodies: list[dict[str, Any]] = []
+    reads: list[bytes] = []
+    executed: list[str] = []
+
+    def lookup() -> str:
+        """Find the requested test value."""
+        executed.append("lookup")
+        return "found-value"
+
+    async def read(source: bytes, *_args: object, **_kwargs: object) -> dict[str, float]:
+        reads.append(source)
+        return {"duration_seconds": 1.0}
+
+    def respond(request: SentRequest) -> httpx.Response:
+        bodies.append(body := json.loads(request.content))
+        post = len(bodies)
+        (ref,) = offered_video_ids(body)
+        function = _function()
+        function.pop("namespace")
+        if post == 1:
+            return _reply([function, video_metadata_call(ref, "vmc_first", "call_first")], post)
+        if post == 2:
+            return _reply([dict(function, id="fc_approved", call_id="call_approved")], post)
+        if post == 3:
+            assert "found-value" in json.dumps(body)
+            assert "call_first" not in json.dumps(body)
+            assert "Deferred, not run" not in json.dumps(body)
+            return _reply([video_metadata_call(ref, "vmc_second", "call_second")], post)
+        return _reply([_answer("Ready")], post)
+
+    monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", read)
+    adapter = video_adapter(tmp_path, respond, "video-approval")
+    model = pipeline_provider(adapter, log_dir=tmp_path / "logs")
+    spec = AgentSpec(id="code", name="Code", model=model, system_messages=(), toolkits=(gated(lookup),))
+    template = ModelRequest(messages=())
+    prompt = Message(
+        role="user",
+        content="Inspect the video and look up the value.",
+        videos=[Video(content=b"original")],
+    )
+    _, paused = await collect(run_agent(spec, [prompt], ctx=context(), persist=None, request_template=template))
+    assert paused.model_calls == 1
+    assert executed == []
+    [requirement] = paused.requirements
+    assert requirement.tool_execution.call.tool_call_id == "fc_approved"
+    saved = paused.to_dict()
+    assert all(secret not in json.dumps(saved) for secret in ("call_first", "vmc_first", "Deferred, not run"))
+    stored = RunRecord.from_dict(saved)
+    approval = ApprovalCall(
+        tool_call_id="fc_approved",
+        tool_name="lookup",
+        invoking_agent="code",
+        expires_at_ns=1,
+        decision=ApprovalDecision.APPROVED,
+        human_approval_required=True,
+        toolkit_name="gated",
+        arguments_digest=approval_arguments_digest({}),
+    )
+    _, finished = await collect(
+        resume_agent(
+            spec,
+            stored,
+            build_resume_request(paused=stored.messages, summary=None, history=[]),
+            approved=[approval],
+            denied={},
+            context=context,
+            hooks=NO_HOOKS,
+            persist=None,
+            request_template=template,
+        ),
+    )
+    assert finished.content == "Ready"
+    assert len(bodies) == 4
+    assert reads == [b"original", b"original"]
+    assert executed == ["lookup"]
+    assert all("previous_response_id" not in body for body in bodies)
+
+
+@pytest.mark.asyncio
+async def test_wrong_reference_invalidates_the_whole_video_batch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A valid first call cannot start decoding before all of its siblings have been validated."""
+
+    async def unexpected_read(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("A malformed batch read a source")
+
+    def respond(request: SentRequest) -> httpx.Response:
+        (ref,) = offered_video_ids(json.loads(request.content))
+        return _reply(
+            [
+                video_metadata_call(ref, "vmc_good", "call_good"),
+                video_metadata_call("unsupported-locator", "vmc_wrong", "call_wrong"),
+                _function(),
+            ],
+            1,
+        )
+
+    monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", unexpected_read)
+    model = video_adapter(tmp_path, respond, "invalid-video")
+    request = ModelRequest(messages=[Message(role="user", videos=[Video(content=b"original")])])
+    observed = []
+
+    async def consume() -> None:
+        async for event in model.stream(request):
+            observed.append(event)  # noqa: PERF401 - inspect events even though the stream raises
+
+    with pytest.raises(ProviderError, match="invalid client video batch") as caught:
+        await consume()
+    assert not any(isinstance(event, ToolCallReady | TurnCompleted) for event in observed)
+    assert "unsupported-locator" not in str(caught.value)
+
+
+@pytest.mark.asyncio
+async def test_cancellation_settles_prior_video_usage_and_stops_the_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The received POST is reported before decode, and cancelling never leaves a follow-up or read running."""
+    started, closed = asyncio.Event(), asyncio.Event()
+    reports: list[UsageReported] = []
+    posts = 0
+
+    async def blocked(*_args: object, **_kwargs: object) -> None:
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            closed.set()
+
+    def respond(request: SentRequest) -> httpx.Response:
+        nonlocal posts
+        posts += 1
+        (ref,) = offered_video_ids(json.loads(request.content))
+        return _reply([video_metadata_call(ref, "vmc_cancel", "call_cancel")], 1)
+
+    monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", blocked)
+    model = video_adapter(tmp_path, respond, "cancel-video")
+
+    async def consume() -> None:
+        request = ModelRequest(messages=[Message(role="user", videos=[Video(content=b"original")])])
+        async for event in model.stream(request):
+            if isinstance(event, UsageReported):
+                reports.append(event)  # noqa: PERF401 - observe usage before cancellation
+
+    task = asyncio.create_task(consume())
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+    finally:
+        task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert closed.is_set()
+    assert posts == 1
+    [partial] = reports
+    assert not partial.final
+    assert partial.usage.tokens.input_tokens == 10
+    assert partial.request_tokens == (partial.usage.tokens,)
+
+
+@pytest.mark.asyncio
+async def test_video_budget_survives_an_ordinary_function_handoff(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A turn with eight reads can hand off a function, but receives only one final grace batch."""
+    bodies: list[dict[str, Any]] = []
+    reads: list[bytes] = []
+    executed: list[str] = []
+
+    def lookup() -> str:
+        """Return a value after the first batch is done."""
+        executed.append("lookup")
+        return "found-value"
+
+    async def read(data: bytes, *_args: object, **_kwargs: object) -> str:
+        reads.append(data)
+        return "Unavailable test metadata"
+
+    def respond(request: SentRequest) -> httpx.Response:
+        bodies.append(body := json.loads(request.content))
+        post = len(bodies)
+        (ref,) = offered_video_ids(body)
+        if post == 1:
+            return _reply([video_metadata_call(ref, f"vmc_{i}", f"call_{i}") for i in range(8)], post)
+        if post == 2:
+            return _reply([{key: value for key, value in _function().items() if key != "namespace"}], post)
+        assert "found-value" in json.dumps(body)
+        return _reply([video_metadata_call(ref, f"vmc_retry_{post}", f"call_retry_{post}")], post)
+
+    monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", read)
+    model = pipeline_provider(video_adapter(tmp_path, respond, "video-budget"))
+    agent = AgentSpec(id="code", name="Code", model=model, system_messages=(), toolkits=(toolkit(lookup),))
+    with pytest.raises(ProviderError, match="did not finish within the client video budget"):
+        await collect(
+            run_agent(
+                agent,
+                [Message(role="user", content="Inspect", videos=[Video(content=b"original")])],
+                ctx=context(),
+                persist=None,
+                request_template=ModelRequest(messages=()),
+            ),
+        )
+    assert len(bodies) == 4
+    assert executed == ["lookup"]
+    assert reads == [b"original"] * 8
+    assert "Unavailable test metadata" not in json.dumps(bodies[2])
+    assert "client video budget is exhausted" in json.dumps(bodies[3])
+
+
+@pytest.mark.asyncio
+async def test_followup_error_cannot_echo_samples_or_restart_committed_work(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A followup failure preserves billed usage and cannot put its request body in saved diagnostics."""
+    sample = "data:image/jpeg;base64,c2FtcGxlLW9ubHk="
+    posts = 0
+    saved: list[dict[str, Any]] = []
+
+    async def read(*_args: object, **_kwargs: object) -> dict[str, Any]:
+        return {"frames": [{"timestamp_seconds": 0.0, "image_url": sample}]}
+
+    async def persist(record: RunRecord) -> None:
+        saved.append(record.to_dict())
+
+    def respond(request: SentRequest) -> httpx.Response:
+        nonlocal posts
+        posts += 1
+        if posts == 1:
+            (ref,) = offered_video_ids(json.loads(request.content))
+            return _reply(
+                [
+                    {
+                        "type": "video_read_call",
+                        "id": "vrc_sample",
+                        "call_id": "call_sample",
+                        "status": "completed",
+                        "video_id": ref,
+                        "start_seconds": 0,
+                        "end_seconds": 1,
+                        "modalities": ["frames"],
+                        "frames": {"fps": 1},
+                    },
+                ],
+                1,
+            )
+        assert sample.encode() in request.content
+        return httpx.Response(503, json={"error": {"message": f"Unexpected value: {sample}"}})
+
+    source = tmp_path / "source-locator.mp4"
+    source.write_bytes(b"original")
+    logs = tmp_path / "logs"
+    monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", read)
+    model = pipeline_provider(video_adapter(tmp_path, respond, "video-echo"), log_dir=logs)
+    with pytest.raises(ProviderError, match="The client video request failed") as caught:
+        await collect(
+            run_agent(
+                AgentSpec(id="code", name="Code", model=model, system_messages=(), toolkits=()),
+                [Message(role="user", content="Inspect", videos=[Video(filepath=str(source))])],
+                ctx=context(),
+                persist=persist,
+                request_template=ModelRequest(messages=()),
+            ),
+        )
+    assert posts == 2
+    assert caught.value.__cause__ is caught.value.__context__ is None
+    [record] = saved
+    assert record["error"] == str(caught.value)
+    assert record["metrics"]["input_tokens"] == 10
+    [log] = logs.glob("llm-requests-*.jsonl")
+    logged = log.read_text(encoding="utf-8")
+    assert sum("body" in json.loads(line) for line in logged.splitlines()) == 1
+    assert all(private not in logged for private in (sample, str(source), "call_sample"))
+    assert all(private not in json.dumps(record) for private in (sample, "call_sample"))
+
+
+@pytest.mark.asyncio
+async def test_summary_fork_cannot_read_the_live_requests_video(tmp_path: Path) -> None:
+    """The summary can preserve the tool prefix but cannot acquire the live adapter's authority."""
+
+    def respond(request: SentRequest) -> httpx.Response:
+        body = json.loads(request.content)
+        assert offered_video_ids(body) == []
+        assert all(tool["type"] != "video_read" for tool in body.get("tools", []))
+        return _reply([video_metadata_call("vid_0_0", "vmc_fork", "call_fork")], 1)
+
+    request = compaction_fork_request(
+        ModelRequest(messages=[Message(role="user", videos=[Video(content=b"original")])]),
+        warm_only=False,
+    )
+    model = video_adapter(tmp_path, respond, "video-fork")
+    with pytest.raises(ProviderError, match="invalid client video batch"):
+        await complete(model, request)
+
+
+@pytest.mark.asyncio
+async def test_video_path_changed_after_dispatch_is_not_read(tmp_path: Path) -> None:
+    """The path must still name the stamped source when its first call settles."""
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"original")
+    calls: list[dict[str, Any]] = []
+
+    def respond(request: SentRequest) -> httpx.Response:
+        body = json.loads(request.content)
+        if not calls:
+            source.write_bytes(b"replacement with different size")
+            (ref,) = offered_video_ids(body)
+            calls.append(video_metadata_call(ref, "vmc_changed", "call_changed"))
+            return _reply(calls, 1)
+        [result] = [item for item in body["input"] if item.get("type") == "video_metadata_call_output"]
+        assert result["output"] == "This video source is no longer available."
+        return _reply([_answer("Source missing")], 2)
+
+    model = video_adapter(tmp_path, respond, "video-stamp")
+    request = ModelRequest(messages=[Message(role="user", videos=[Video(filepath=str(source))])])
+    assert (await complete(model, request)).message.content == "Source missing"

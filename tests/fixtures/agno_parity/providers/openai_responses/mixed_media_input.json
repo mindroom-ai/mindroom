@@ -94,16 +94,16 @@
     "message": {
       "content": "Pack a light rain jacket and comfortable shoes.",
       "provider_data": {
+        "mindroom_attempt_rewritten": true,
         "mindroom_model": {
           "id": "gpt-6-astra",
           "provider": "OpenAI"
-        },
-        "mindroom_native_compaction": null,
-        "mindroom_portable_replay": false
+        }
       },
       "role": "assistant"
     },
     "metrics": {
+      "context_unavailable": true,
       "input_tokens": 42,
       "output_tokens": 12,
       "total_tokens": 54
@@ -156,7 +156,7 @@
             {
               "type": "input_video_reference",
               "execution": "client",
-              "video_id": "vid_414d2632d387cfb65ab06b80c6a1b95a"
+              "video_id": "vid_1_0"
             },
             {
               "type": "input_file",
@@ -186,7 +186,7 @@
         }
       ],
       "reasoning": {},
-      "store": true,
+      "store": false,
       "tools": [
         {
           "type": "video_read",

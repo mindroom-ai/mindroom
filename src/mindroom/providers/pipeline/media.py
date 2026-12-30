@@ -46,7 +46,6 @@ from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, File, rendered_label
 from mindroom.llm.messages import media_items
 from mindroom.llm.provider import TurnCompleted
 from mindroom.llm.request_context import has_bound_request_headers
-from mindroom.llm.request_identity import audio_omission_boundary
 from mindroom.logging_config import get_logger
 from mindroom.providers.pipeline import webp
 from mindroom.providers.pipeline.wrapped import RequestProjection, Retry, attempts
@@ -139,8 +138,9 @@ def _note(
     return f"{marker}\nNot sent: {labels}.\n{prompt}"
 
 
-def _without_answered_audio(messages: Sequence[Message], boundary: int) -> list[Message]:
-    """Omit answered audio before the replay's omission boundary."""
+def _without_answered_audio(messages: Sequence[Message]) -> list[Message]:
+    """Replace audio in history or before an assistant message with a stable note."""
+    last_assistant = max((index for index, message in enumerate(messages) if message.role == "assistant"), default=-1)
     return [
         replace(
             message,
@@ -154,7 +154,7 @@ def _without_answered_audio(messages: Sequence[Message], boundary: int) -> list[
                 ),
             ),
         )
-        if message.audio and (message.from_history or index < boundary)
+        if message.audio and (message.from_history or index < last_assistant)
         else message
         for index, message in enumerate(messages)
     ]
@@ -167,11 +167,7 @@ def _prepared_messages(
 ) -> tuple[Sequence[Message], frozenset[MediaKind], frozenset[MediaKind]]:
     """Return ``(base, present, known)`` after dropping answered audio and excluding previously rejected files."""
     unsupported = _unsupported_kinds(inner)
-    base = (
-        messages
-        if "audio" in unsupported
-        else _without_answered_audio(messages, audio_omission_boundary(inner, messages))
-    )
+    base = messages if "audio" in unsupported else _without_answered_audio(messages)
     present = _media_kinds(base, ids)
     return base, present, unsupported & present
 

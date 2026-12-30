@@ -231,23 +231,14 @@ def assess_request_prompt_cache(
     if newest_index is None:
         return PromptCacheState(status=PromptCacheStatus.UNKNOWN, reason="no_history", policy=policy)
     # Importing the provider protocol must not load message serialization in slim entry points.
-    from mindroom.llm.request_identity import (  # noqa: PLC0415
-        audio_omission_boundary,
-        carried_answered_audio,
-        is_v2_stamp,
-        request_prefixes,
-    )
+    from mindroom.llm.request_identity import carried_answered_audio, is_v2_stamp, request_prefixes  # noqa: PLC0415
 
     routing = model.cache_route_key
     prefixes = request_prefixes(model, request) if prefixes is None else prefixes
     prefix = prefixes[newest_index]
     newest = messages[newest_index]
     meta = newest.meta
-    answered_audio = "audio" not in model.capabilities.omitted_media and carried_answered_audio(
-        messages,
-        newest_index,
-        audio_omission_boundary(model, messages),
-    )
+    answered_audio = "audio" not in model.capabilities.omitted_media and carried_answered_audio(messages, newest_index)
     if (
         is_v2_stamp(meta.request_identity)
         and prefix == meta.request_identity

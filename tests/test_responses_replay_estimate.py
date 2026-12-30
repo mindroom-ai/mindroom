@@ -41,8 +41,7 @@ from mindroom.llm.messages import Message, stable_serialize
 from mindroom.llm.provider import ModelRequest, NativeCompactionReplay
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.providers.openai.replay_estimate import responses_visual_patch_version
-from mindroom.providers.openai.responses_replay_plan import _responses_replay, conversation_digest, request_replay
-from mindroom.providers.openai.responses_wire import _responses_input
+from mindroom.providers.openai.responses_wire import _responses_input, _responses_replay, conversation_digest
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.token_counting.counts import count, opaque_tokens
 from mindroom.token_counting.requests import MEDIA_ALLOWANCE_TOKENS
@@ -522,7 +521,12 @@ def test_a_chained_request_charges_the_reasoning_of_the_runs_own_answers(
     )
     follow_up = Message(role="user", content="Book it.")
     request = ModelRequest(messages=(question, answer, follow_up))
-    assert request_replay(adapter.wire, request).previous_response_id
+    assert _responses_replay(
+        request.messages,
+        store=True,
+        portable_replay=False,
+        native_compaction=None,
+    ).previous_response_id
 
     unreasoned = replace(answer, metrics=MessageMetrics())
     assert adapter.request_tokens(request) - _sized(adapter, question, unreasoned, follow_up) == charged

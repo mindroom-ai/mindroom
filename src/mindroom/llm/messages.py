@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field, replace
 from time import time
-from typing import TYPE_CHECKING, Any, Literal, Protocol, Self, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
 
 from mindroom.llm.media import Audio, File, Image, Video
@@ -165,25 +165,6 @@ def is_own_model_message(message: Message) -> bool:
     return message.role == "assistant" and not message.from_history and message.meta.model is not None
 
 
-class ProviderExchange(Protocol):
-    """Transient adapter state required to continue a completed provider turn."""
-
-    @property
-    def identity(self) -> str:
-        """Opaque per-exchange identity, retained across trusted projections but never written to history."""
-
-    @property
-    def pending(self) -> bool:
-        """Whether this assistant turn still needs to send native results."""
-
-    @property
-    def retains_prefix(self) -> bool:
-        """Whether a live native exchange depends on the already-sent conversation."""
-
-    def project_turn(self, before: Message, after: Message) -> Self | None:
-        """Carry a verified binding through a trusted tool-call projection, not a history edit."""
-
-
 @dataclass(slots=True, kw_only=True)
 class Message:
     """One message in a model conversation.
@@ -224,8 +205,6 @@ class Message:
     reasoning_content: str | None = None
     redacted_reasoning_content: str | None = None
     provider_data: dict[str, Any] | None = None
-    # In-flight adapter continuation only; never serialized or copied to the history snapshot.
-    _provider_exchange: ProviderExchange | None = field(default=None, repr=False, compare=False)
     meta: MessageMeta = EMPTY_META
     metrics: MessageMetrics = field(default_factory=MessageMetrics)
     created_at: int = field(default_factory=_now)
@@ -233,25 +212,11 @@ class Message:
     is_turn_context: bool = False
     # Standing owner instructions are reconstructed from journal authority, never serialized or replayed.
     ephemeral: bool = False
-    # A process-only unread-tool-results packet, set by the fold owner before optional admission.
-    _unread_results: bool = field(default=False, repr=False, compare=False)
     # An otherwise model-only prompt augmentation should not enter the next turn's history.
     history_content: str | None = field(default=None, repr=False)
     # Only the live batch's hooks need the typed file receipt; the stored message has its presentation text.
     saved_tool_output: dict[str, object] | None = field(default=None, repr=False, compare=False)
     _tool_notice_text: tuple[str, str] | None = field(default=None, repr=False, compare=False)
-
-    @property
-    def provider_continuation_pending(self) -> bool:
-        """Whether the provider's native results must go out before the turn can end or fold."""
-        return self._provider_exchange is not None and self._provider_exchange.pending
-
-    def project_tool_calls(self, calls: list[dict[str, Any]]) -> Message:
-        """Apply a trusted tool-call projection, letting the adapter verify the turn it started from."""
-        projected = replace(self, tool_calls=calls)
-        if self._provider_exchange is not None:
-            projected._provider_exchange = self._provider_exchange.project_turn(self, projected)
-        return projected
 
     @property
     def tool_text_for_recall(self) -> str | None:
@@ -269,14 +234,9 @@ class Message:
 
     def for_history(self) -> Message:
         """Snapshot the caller's message without its optional model-only augmentation."""
-        if self.history_content is None and self._provider_exchange is None:
+        if self.history_content is None:
             return self
-        return replace(
-            self,
-            content=self.content if self.history_content is None else self.history_content,
-            history_content=None,
-            _provider_exchange=None,
-        )
+        return replace(self, content=self.history_content, history_content=None)
 
     def get_content_string(self) -> str:
         """Return the text of ``content``: the first text block of a block list, else its JSON."""
@@ -543,7 +503,6 @@ __all__ = [
     "MEDIA_FOLLOW_UP_TEXT",
     "PRUNED_MEDIA_FOLLOW_UP_TEXT",
     "Message",
-    "ProviderExchange",
     "ToolResultView",
     "included_in_summary_input",
     "is_compaction_status_message",

@@ -276,9 +276,10 @@ With the default workspace names that is not exploitable in the hosted layout, b
 
 A background job's saved result keeps the bytes a tool returned with a media file instead of reopening its path, and reads a media file the tool returned only by path as a regular file, opened non-blocking without following a final link.
 A worker's video view supplies bounded bytes, never a path or attachment grant to the primary.
-A direct OpenAI Responses client read selects only a reference already offered in that request, including its verified stored prefix, and never resolves a model-supplied attachment ID, path or URL.
+A direct OpenAI Responses client read selects only a reference already offered in that request and never resolves a model-supplied attachment ID, path or URL.
 The Linux decoder processes only those bytes in a short-lived child with no credentials, filesystem or network access, subject to CPU, memory, elapsed time and output caps.
-Sampled media is not written to run history or debug request logs; an approval can reuse it from bounded process memory only while the same route, history and source still match.
+Sampled media stays inside one logical model request and is not written to run history or debug logs.
+A resumed approval can request new reads only from sources still authorized for that conversation.
 
 Git commands the primary runs in a workspace, for knowledge checkouts and the `filesystem` tool's ignore check, use the hardened Git command and environment, so programs named in workspace Git config never run.
 

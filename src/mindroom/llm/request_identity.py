@@ -80,26 +80,18 @@ def plain_context_key(cache_route_key: str, request: ModelRequest, *, flags: Seq
 
 
 def audio_omission_boundary(model: ModelProvider, messages: Sequence[Message]) -> int:
-    """Omit answered audio only before the last assistant that preceded the first live native exchange."""
+    """Return the index before which media fallback replaces audio with a note, apart from replayed audio."""
     if "audio" in model.capabilities.omitted_media:
         return len(messages)
-    native_video = model.capabilities.native_client_video
-    limit = -1
-    for index, message in enumerate(messages):
-        if native_video and message._provider_exchange is not None:
-            break
-        if message.role == "assistant":
-            limit = index
-    return limit
+    return max((index for index, message in enumerate(messages) if message.role == "assistant"), default=-1)
 
 
-def carried_answered_audio(messages: Sequence[Message], answer_index: int, omission_boundary: int) -> bool:
+def carried_answered_audio(messages: Sequence[Message], answer_index: int) -> bool:
     """Return whether ``messages[:answer_index]`` sent inline audio that a request containing ``answer_index`` drops."""
-    for index in range(answer_index - 1, -1, -1):
-        message = messages[index]
+    for message in reversed(messages[:answer_index]):
         if message.role == "assistant":
             return False
-        if index < omission_boundary and message.audio:
+        if message.audio:
             return True
     return False
 
@@ -141,7 +133,7 @@ def matching_answer_indices(
 ) -> Iterator[int]:
     """Yield newest first the replayed answers whose recorded requests match this request's prefix."""
     messages = request.messages
-    audio_boundary = audio_omission_boundary(model, messages) if "audio" not in model.capabilities.omitted_media else -1
+    sends_audio = "audio" not in model.capabilities.omitted_media
     for index in range(len(messages) - 1, boundary, -1):
         message = messages[index]
         recorded = message.meta.request_identity
@@ -149,7 +141,7 @@ def matching_answer_indices(
             message.role != "assistant"
             or recorded is None
             or recorded != prefixes[index]
-            or carried_answered_audio(messages, index, audio_boundary)
+            or (sends_audio and carried_answered_audio(messages, index))
         ):
             continue
         routing = message.meta.cache_routing
@@ -168,8 +160,6 @@ def message_digest(message: Message, *, count_queued_notices: bool = False, omit
             return b""
         message = replace(message, provider_data=None, meta=EMPTY_META)
     fields = message.to_dict(for_identity=True)
-    if message._provider_exchange is not None:
-        fields["provider_exchange"] = message._provider_exchange.identity
     media: list[object] = []
     for kind, item in media_items(message):
         identity = item.id if kind == "audio" and (message.from_history or omit_audio) else _media_identity(item)

@@ -1313,8 +1313,8 @@ def persist_to(
     """Return the callback a run hands its terminal record to: save it to ``store`` with its usage, in the database's lane.
 
     A record saves as ``ConversationStore.save_run`` saves it with ``record_usage``, a turn later loads replay, unless
-    ``replays`` rejects it: such a record is no turn, and only its usage is recorded (``_save_usage``), unless it
-    carries video spend that a reply retry needs. ``usage_kind`` records usage as the helper it names.
+    ``replays`` rejects it: such a record is no turn, and only its usage is recorded (``_save_usage``). ``usage_kind``
+    records that usage as the helper it names (``run_usage_snapshot``).
     The record, with its usage snapshot, and ``session.session_state``, which the run's tools change in place, are
     copied on the caller's task before the lane is awaited, so what lands is what was handed over. The state is written
     back, in the record's own transaction, when it differs from ``session.stored_session_state``, which every write of
@@ -1327,17 +1327,10 @@ def persist_to(
     async def persist(record: AnyRunRecord) -> None:
         data, kind, usage = _stored_dict(record), run_kind(record), run_usage_snapshot(record, kind=usage_kind)
         turn = replays is None or replays(record)
-        spent = None
-        if not turn and usage_kind is None and record.parent_run_id is None and data.get("video_budget"):
-            # An empty attempt can spend video budget. Keep its checkpoint, not its rejected transcript.
-            spent = _stored_dict(replace(record, status=RunStatus.cancelled, messages=[], tools=None, content=None))
 
         def save(opened: ConversationStore, state: dict[str, Any]) -> SaveOutcome | None:
             if turn:
                 return opened._save(session, data, kind, usage=usage, state=state)
-            if spent is not None:
-                opened._save(session, spent, kind, usage=usage, state=state)
-                return None
             opened._save_usage(session, data, usage, state=state)
             return None
 
@@ -1692,11 +1685,9 @@ def _prepare_run(
         # A top-level run saved visible over its paused, cancelled, or errored row finished after the turns it awaited.
         moved = parent_run_id is None and stored.status in _NON_VISIBLE and data["status"] not in _NON_VISIBLE
         created_at = stored.created_at
-        # An interrupted replay replaces the presentation, not the same run's provider attempts or video spend.
-        previous = decoded_mapping(stored.interrupted_record) or {}
-        for key in ("provider_calls", "video_budget"):
-            if key not in data and (value := previous.get(key)):
-                data[key] = value
+        # An interrupted replay replaces the presentation, not the same run's provider attempts.
+        calls = (decoded_mapping(stored.interrupted_record) or {}).get("provider_calls")
+        data = {"provider_calls": calls, **data} if calls else data
     # Every save of a run stores what its turn's subagents cost so far: the record's, its stored row's, the context's.
     kept = decoded_mapping(stored.metadata) if stored is not None else None
     if cost := subagent_cost_metadata(data.get("metadata"), kept):

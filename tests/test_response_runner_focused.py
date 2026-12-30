@@ -20,7 +20,7 @@ from datetime import timedelta
 from functools import partial
 from itertools import count
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, create_autospec, patch
 
 import nio
@@ -31,10 +31,6 @@ from mindroom import reply_lifecycle as rl
 from mindroom.agent_cli import cli_approval_waits
 from mindroom.agent_cli.lifetime import current_cli_lifetime, response_cli_lifetime
 from mindroom.agent_cli.session import CliAuthenticationError, CliTurnOwner, TurnToolRegistry
-from mindroom.agent_loop.model_loop import LoopHooks
-from mindroom.agent_loop.provider_exchange import restore_provider_exchange
-from mindroom.agent_loop.run import resume_agent, run_agent
-from mindroom.agent_loop.spec import AgentSpec
 from mindroom.ai_runtime import queued_message_signal_context
 from mindroom.approval import receipt_readers as approval_receipt
 from mindroom.approval import response as approval_response
@@ -102,11 +98,11 @@ from mindroom.hooks.types import (
     EVENT_MESSAGE_FINAL_RESPONSE_TRANSFORM,
 )
 from mindroom.llm.errors import ProviderUnavailable
-from mindroom.llm.media import Image, Video
+from mindroom.llm.media import Image
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import ModelRequest, TextDelta
-from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, TeamRunRecord, ToolExecution, VideoBudget
+from mindroom.llm.provider import TextDelta
+from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.logging_config import get_logger
 from mindroom.matrix import typing as typing_module
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
@@ -211,7 +207,6 @@ from mindroom.turn_record import TurnRecord
 from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.turn_store import SourcePreparation
 from tests.access_schema_support import OBSERVER_USER_ID, refresh_memberships
-from tests.agent_loop.helpers import collect, context, gated
 from tests.approval_card_helpers import resolve_card_event
 from tests.approval_continuation_helpers import (
     advance_continuation,
@@ -227,8 +222,6 @@ from tests.fakes.scripted_model import Await, ScriptedModel, answer
 from tests.identity_helpers import persist_entity_accounts
 from tests.matrix_state_helpers import make_room_get_state_mock, save_matrix_state
 from tests.memory_plugin_support import memory_provider, memory_turn, note_state, record_reply_hooks
-from tests.providers.golden_support import streamed_reply
-from tests.providers.openai_family_support import video_adapter
 from tests.reply_span_helpers import paused_for_approval, response_span
 from tests.reply_turn_helpers import runner_for
 from tests.response_runner_helpers import (
@@ -269,8 +262,8 @@ from tests.tool_approval_helpers import gated_functions
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
     from pathlib import Path
+    from typing import Literal
 
-    import httpx
     from nio import AsyncClient
 
     from mindroom.bot import AgentBot
@@ -1862,7 +1855,6 @@ async def test_a_regeneration_a_restart_cut_short_continues_from_its_recovered_r
         agent_id=scope.scope_id,
         messages=[Message(role="user", content="hello"), Message(role="assistant", tool_calls=[call])],
         metadata=build_matrix_run_metadata("$source", []),
-        video_budget=VideoBudget(calls=8, result_bytes=27, overflowed=True),
     )
     await save_run_checkpoint(storage, new_scope_session(session_id="session-1", scope=scope), checkpoint)
     handle = SimpleNamespace(
@@ -1890,7 +1882,6 @@ async def test_a_regeneration_a_restart_cut_short_continues_from_its_recovered_r
     assert stored is not None
     assert stored.status is (RunStatus.completed if recovers else RunStatus.cancelled)
     assert (regenerated.matrix_run_metadata or {}).get(CONTINUED_RUNS_METADATA_KEY) == (["run-1"] if recovers else None)
-    assert regenerated.recovered_video_budget == (checkpoint.video_budget if recovers else None)
 
 
 @pytest.mark.asyncio
@@ -9538,192 +9529,6 @@ async def test_approval_resume_restores_vetted_cross_room_fork_parent_scopes_for
     else:
         assert "not available in this context" in str(results["parent"])
     assert "not available in this context" in str(results["other"])
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("entity_kind", ["agent", "team"])
-@pytest.mark.parametrize("loss", ["live", "restart", "none"])
-async def test_approval_resume_vets_video_prefix_before_rendering(  # noqa: C901, PLR0915
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    entity_kind: Literal["agent", "team"],
-    loss: str,
-) -> None:
-    """An outsider joining a fork revokes the parent's stored reference and samples, but not inline media."""
-    from mindroom.attachments.storage import register_local_attachment  # noqa: PLC0415
-
-    bot = _bot(tmp_path)
-    runner = unwrap_extracted_collaborator(bot._response_runner)
-    await _admit_approval_source(runner.deps.replies.store)
-    source, room = await _seed_cross_room_fork_with_attachments(
-        bot,
-        tmp_path,
-        authorized=True,
-        parent_attachment_ids=("att_parent_video",),
-    )
-    clip = tmp_path / "parent.mp4"
-    clip.write_bytes(b"synthetic parent clip")
-    attachment = register_local_attachment(
-        bot.storage_path,
-        clip,
-        kind="video",
-        attachment_id="att_parent_video",
-        room_id=source,
-        thread_id="$parent",
-    )
-    assert attachment is not None
-    sent: list[dict[str, Any]] = []
-    refs = []
-    sample = "data:image/jpeg;base64,cHJpdmF0ZQ=="
-    inline = Video(content=b"inline clip")
-
-    async def read(data: bytes, *_args: object, **_kwargs: object) -> dict[str, Any]:
-        assert data == b"synthetic parent clip"
-        return {"frames": [{"timestamp_seconds": 0.0, "image_url": sample}]}
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        sent.append(body := json.loads(request.content))
-        if len(sent) == 1:
-            refs.extend(
-                part["video_id"] for part in body["input"][-1]["content"] if part["type"] == "input_video_reference"
-            )
-            output = [
-                {
-                    "type": "video_read_call",
-                    "execution": "client",
-                    "id": "vrc_parent",
-                    "call_id": "call_parent",
-                    "video_id": refs[0],
-                    "status": "completed",
-                    "start_seconds": 0.0,
-                    "end_seconds": 0.5,
-                    "modalities": ["frames"],
-                    "frames": {"fps": 2, "size": {"width": 32, "height": 32}},
-                },
-                {
-                    "type": "function_call",
-                    "id": "fc_wait",
-                    "call_id": "call_wait",
-                    "name": "lookup",
-                    "arguments": "{}",
-                    "status": "completed",
-                },
-            ]
-        else:
-            output = [
-                {
-                    "type": "message",
-                    "id": "msg_done",
-                    "role": "assistant",
-                    "status": "completed",
-                    "content": [{"type": "output_text", "text": "Done", "annotations": []}],
-                },
-            ]
-        return streamed_reply(
-            {"object": "response", "id": f"resp_{len(sent)}", "status": "completed", "output": output},
-        )
-
-    def lookup() -> str:
-        """Look up a test value."""
-        return "found"
-
-    monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", read)
-    model = video_adapter(tmp_path, respond, "video-fork-model")
-    spec = AgentSpec(id="general", name="General", model=model, system_messages=(), toolkits=(gated(lookup),))
-    _, paused = await collect(
-        run_agent(
-            spec,
-            [
-                Message(
-                    role="user",
-                    content="Inspect",
-                    videos=[
-                        Video(id=attachment.attachment_id, filepath=str(attachment.local_path)),
-                        inline,
-                        inline,
-                    ],
-                ),
-            ],
-            ctx=context(),
-            persist=None,
-            request_template=ModelRequest(messages=()),
-        ),
-    )
-    assert paused.status is RunStatus.paused
-    saved = RunRecord.from_dict(paused.to_dict())
-    if loss != "none":
-        bot.client.rooms[room].add_member("@outsider:localhost", "Outsider", None)
-    if loss == "restart":
-        restore_provider_exchange(paused.run_id, ())
-    target = _target(thread_id="$fork")
-    identity = runner.deps.tool_runtime.build_execution_identity(target=target, user_id="@user:localhost")
-    continuation = approval_continuation(
-        approval_id="approval-fork-video",
-        run_id=paused.run_id,
-        entity_kind=entity_kind,
-        room_id=room,
-        thread_id="$fork",
-        attachment_ids=(attachment.attachment_id,),
-        execution_identity=identity,
-        team_member_names=("general",) if entity_kind == "team" else (),
-    )
-    assert await paused_for_approval(runner.deps.replies.store, continuation) is not None
-
-    async def resume_loop() -> CompletedApprovalRun:
-        active = get_tool_runtime_context()
-        assert active is not None
-        assert (attachment.attachment_id in active.attachment_ids) == (loss == "none")
-        _, finished = await collect(
-            resume_agent(
-                spec,
-                saved,
-                saved.messages,
-                approved=(),
-                denied={"fc_wait": "Denied"},
-                context=lambda run_id: context(run_id=run_id),
-                hooks=LoopHooks(),
-                persist=None,
-                request_template=ModelRequest(messages=()),
-            ),
-        )
-        return CompletedApprovalRun(response_text=finished.content or "", metadata_content={})
-
-    async def resume_agent_service(
-        *_args: object,
-        tool_context: ToolRuntimeContext,
-        **_kwargs: object,
-    ) -> CompletedApprovalRun:
-        with tool_runtime_context(tool_context):
-            return await resume_loop()
-
-    async def resume_team_service(**_kwargs: object) -> CompletedApprovalRun:
-        return await resume_loop()
-
-    seam, service = (
-        ("mindroom.approval.execution.AgentApprovalExecution.continue_run", resume_agent_service)
-        if entity_kind == "agent"
-        else ("mindroom.approval.continuation_runner.continue_paused_team_run", resume_team_service)
-    )
-    with patch(seam, new=service):
-        async with resumed_approval(bot, continuation) as claimed:
-            result = await runner.approvals._continue_entity_call(
-                claimed,
-                request=_plain_request(target, source_event_id="$source"),
-                target=target,
-                progress=None,
-            )
-    assert result.response_text == "Done"
-    assert len(sent) == 2
-    after = json.dumps(sent[1])
-    assert (sample in after) == (loss == "none")
-    assert sent[1].get("previous_response_id") == ("resp_1" if loss == "none" else None)
-    if loss != "none":
-        assert refs[0] not in after
-        assert after.count("input_video_reference") == 2
-        assert len(set(refs)) == 3
-        assert all(ref in after for ref in refs[1:])
-    assert "function_call_output" in after
 
 
 def _register_test_pdfs(

@@ -23,7 +23,6 @@ if TYPE_CHECKING:
     from mindroom.llm.errors import ProviderError
     from mindroom.llm.live_vision import LiveVision
     from mindroom.llm.messages import Message
-    from mindroom.llm.runs import VideoBudget
     from mindroom.llm.usage import MessageMetrics, ProviderCall, RunMetrics, TokenCounts
 
 type MediaKind = Literal["audio", "image", "file", "video"]
@@ -227,6 +226,15 @@ async def _unobserved(body: Mapping[str, Any]) -> None:
     del body
 
 
+@dataclass(slots=True)
+class VideoReadBudget:
+    """Local video work shared by requests in one live run, never written to history."""
+
+    calls: int = 0
+    result_bytes: int = 0
+    exhausted: bool = False
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ProviderCallSink:
     """Record a finished provider attempt and attribute it to the run that sent it, if any."""
@@ -298,7 +306,7 @@ class ModelRequest:
         repr=False,
     )
     # Non-wire handle shared by this run's requests, not derived from the messages sent.
-    _video_budget: VideoBudget | None = field(default=None, compare=False, repr=False)
+    _video_budget: VideoReadBudget | None = field(default=None, compare=False, repr=False)
     # Summary forks keep the tool declarations for cache reuse but cannot run the returned client video calls.
     _reject_client_video_calls: bool = field(default=False, compare=False, repr=False)
     # A targeted media retry needs its unchanged dispatch route stamped on success.
@@ -401,8 +409,8 @@ class StreamProgress:
     """Provider stream data that carried no other event, such as tool-call arguments or hosted-tool progress.
 
     It shows that the provider is still sending: idle limits count it as activity, and output consumers skip it.
-    ``commits`` marks the start of a hosted tool whose rerun would repeat work or cost (``hosted_tool_started``):
-    once an attempt yields it, a retry could run the tool twice, so any later failure of the attempt is final.
+    ``commits`` marks local or hosted work whose rerun would repeat work or cost, so a later failure is final.
+    Local adapter work remains steerable until visible output or committing hosted work.
     ``produced_work`` marks model output still buffered by the adapter; it can incur spend but does not block retries.
     ``hosted_tool`` marks any hosted tool start, even if it does not block retries.
     ``tool_args`` carries only the new argument text, keyed by the provider's call ID or index when available.
@@ -750,6 +758,7 @@ __all__ = [
     "TransientRetries",
     "TurnCompleted",
     "UsageReported",
+    "VideoReadBudget",
     "answering_identity",
     "commits_attempt",
     "complete",

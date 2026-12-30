@@ -198,20 +198,6 @@ def _write_request_record(
     Serializing the whole conversation and tool schemas takes long enough to stall the event loop, so the record is
     built in the writer thread; the adapter sends the body only after the write, so nothing edits it meanwhile.
     """
-    if isinstance(items := body.get("input"), list) and any(
-        isinstance(item, dict) and item.get("type") == "video_read_call_output" for item in items
-    ):
-        body = {
-            **body,
-            "input": [
-                {**item, "output": "[Client video samples omitted]"}
-                if isinstance(item, dict)
-                and item.get("type") == "video_read_call_output"
-                and isinstance(item.get("output"), dict)
-                else item
-                for item in items
-            ],
-        }
     safe_body = json_safe(strip_sensitive_tool_maps(body))
     wrapped_positions = (
         _unwrap_tool_results_for_redaction(safe_body) if _is_openrouter_gemini_request(provider, body, model_id) else []

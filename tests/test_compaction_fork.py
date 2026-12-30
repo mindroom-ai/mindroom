@@ -96,7 +96,7 @@ from mindroom.llm.provider import (
     complete,
 )
 from mindroom.llm.request_identity import request_prefixes
-from mindroom.llm.runs import RunRecord, VideoBudget
+from mindroom.llm.runs import RunRecord
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.media_inputs import MediaInputs
 from mindroom.prompts import CODEX_DEFAULT_INSTRUCTIONS, COMPACTION_SUMMARY_PROMPT
@@ -552,13 +552,7 @@ def test_provider_capabilities_prompt_cache_policy(
 
 def test_prepare_fork_request_happy_path_preserves_prefix_and_pins_hold(tmp_path: Path) -> None:
     hold_path = tmp_path / "hold.json"
-    budget = VideoBudget(calls=2)
-    model, fork = _warm_fork(
-        prompt_hold=hold_path,
-        retry_budget=object(),
-        refused_routes={"primary"},
-        _video_budget=budget,
-    )
+    model, fork = _warm_fork(prompt_hold=hold_path, retry_budget=object(), refused_routes={"primary"})
     fork_req, reason = prepare_fork_request(
         fork,
         summary_prompt="CUSTOM PROMPT",
@@ -571,8 +565,6 @@ def test_prepare_fork_request_happy_path_preserves_prefix_and_pins_hold(tmp_path
     assert (fork_req.overrides.transient_retries, fork_req.overrides.prompt_cache) == ("caller", True)
     assert (fork_req.prompt_hold, fork_req.prompt_hold_pin, fork_req.retry_budget) == (hold_path, [], None)
     assert fork_req.refused_routes is None
-    assert fork_req._video_budget is None
-    assert fork.request._video_budget is budget
     prompt_text = str(fork_req.messages[-1].content)
     assert fork_req.messages[-1].role == "user"
     assert is_transient_context(fork_req.messages[-1].content)
@@ -737,7 +729,6 @@ def test_fork_frame_lru_isolation_sanitization_and_eviction(tmp_path: Path) -> N
         on_send=custom_on_send,
         prompt_hold_pin=[{"h": 1}],
         refused_routes={"primary"},
-        _video_budget=VideoBudget(calls=2),
     )
     key_a = (tmp_path / "a.db", "agent:code", "sess-1")
     remember_fork_frame(key_a, tpl, _SYS)
@@ -747,7 +738,6 @@ def test_fork_frame_lru_isolation_sanitization_and_eviction(tmp_path: Path) -> N
     stored_tpl, stored_sys = found
     assert (stored_tpl.messages, stored_tpl.retry_budget, stored_tpl.prompt_hold_pin) == ((), None, None)
     assert stored_tpl.refused_routes is None
-    assert stored_tpl._video_budget is None
     assert stored_tpl.on_send is not custom_on_send
     assert (stored_tpl.tools, stored_sys) == (tpl.tools, _SYS)
     assert lookup_fork_frame((tmp_path / "b.db", "agent:code", "sess-1")) is None

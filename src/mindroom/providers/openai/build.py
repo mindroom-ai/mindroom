@@ -73,7 +73,7 @@ from mindroom.providers.openai.codex_auth import (
 from mindroom.providers.openai.kimi_auth import KIMI_BASE_URL, KimiAuthError, borrow_kimi_token
 from mindroom.providers.openai.live_image import supports_live_image
 from mindroom.providers.openai.responses import CodexClientAuth, ResponsesAdapter, recover_sticky_replay
-from mindroom.providers.openai.responses_replay_plan import ResponsesWire
+from mindroom.providers.openai.responses_wire import ResponsesWire
 from mindroom.providers.openai.settings import (
     CEREBRAS_FIELDS,
     CHAT_FIELDS,

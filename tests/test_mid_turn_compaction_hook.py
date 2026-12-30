@@ -43,8 +43,7 @@ from mindroom.llm.usage import Decoded, MessageMetrics, ProviderCall, RunMetrics
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.providers import registry as provider_registry
 from mindroom.providers.identity import model_identity
-from mindroom.providers.openai.responses_replay_plan import ResponsesWire, request_replay
-from mindroom.providers.openai.responses_wire import responses_request_kwargs
+from mindroom.providers.openai.responses_wire import ResponsesWire, request_replay, responses_request_kwargs
 from mindroom.providers.openai.settings import ResponsesSettings
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY

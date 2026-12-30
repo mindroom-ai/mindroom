@@ -535,7 +535,6 @@ def build_interrupted_replay_snapshot(
     interrupted_tools: Sequence[ToolTraceEntry],
     run_metadata: Mapping[str, object] | None,
     response_event_id: str | None = None,
-    link_response: bool = True,
     original_status: RunStatus = RunStatus.cancelled,
     folded_tool_call_ids: Collection[str] = (),
     turn_input: TurnInput = NO_TURN_INPUT,
@@ -550,9 +549,7 @@ def build_interrupted_replay_snapshot(
         user_message = turn_input.prompt_text
         user_message_is_structured |= user_message is not None
     metadata = dict(run_metadata or {})
-    raw_response_event_id = (
-        (response_event_id or metadata.get(MATRIX_RESPONSE_EVENT_ID_METADATA_KEY)) if link_response else None
-    )
+    raw_response_event_id = response_event_id or metadata.get(MATRIX_RESPONSE_EVENT_ID_METADATA_KEY)
     if isinstance(raw_response_event_id, str) and raw_response_event_id:
         metadata[MATRIX_RESPONSE_EVENT_ID_METADATA_KEY] = raw_response_event_id
     else:

@@ -2057,8 +2057,8 @@ async def test_only_keyed_official_responses_offers_client_video_alongside_audio
 
     result = Message(role="tool", tool_call_id=returned["id"], content="Video saved.")
     await _turn(built, replace(request, messages=[message, answer.message, result]))
-    assert (_ANSWERED_AUDIO_MARKER in built.body(1)["input"][0]["content"][0]["text"]) is not native
-    assert ("input_audio" in json.dumps(built.body(1))) is native
+    assert _ANSWERED_AUDIO_MARKER in built.body(1)["input"][0]["content"][0]["text"]
+    assert "input_audio" not in json.dumps(built.body(1))
 
 
 @pytest.mark.asyncio
