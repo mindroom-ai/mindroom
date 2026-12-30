@@ -421,7 +421,8 @@ def _isolate_structlog_configuration(
     }
     # Keep capture_logs and the quiet test defaults working even for modules first imported during the test.
     with ExitStack() as subscriptions:
-        request.config.stash[_IMPORT_WATCH].when_loaded(
+        watch = request.config.stash[_IMPORT_WATCH]
+        watch.when_loaded(
             subscriptions,
             "mindroom.logging_config",
             lambda module: monkeypatch.setattr(module, "_library_logging", "library_logging" in request.fixturenames),
