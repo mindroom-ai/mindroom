@@ -9,9 +9,9 @@ from typing import TYPE_CHECKING, Any, LiteralString
 
 from mindroom.tool_system.declarations import ConfigField, SetupType, ToolCategory, ToolFileAccess, ToolStatus
 from mindroom.tool_system.libpq_env import reject_ambient_libpq_env
+from mindroom.tool_system.native_helpers import require_non_empty
 from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tools._sql_cursor import SqlCursorToolkit, SqlInspectAction
-from mindroom.tools.native_helpers import require_non_empty
 
 if TYPE_CHECKING:
     from collections.abc import Iterator

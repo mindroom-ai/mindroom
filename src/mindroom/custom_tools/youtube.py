@@ -13,7 +13,7 @@ from youtube_transcript_api.proxies import GenericProxyConfig
 
 from mindroom.logging_config import get_logger
 from mindroom.tool_system.authoring import Toolkit
-from mindroom.tools.native_helpers import reject_unexpected_args, require_enabled_action, restrict_actions
+from mindroom.tool_system.native_helpers import reject_unexpected_args, require_enabled_action, restrict_actions
 
 if TYPE_CHECKING:
     from youtube_transcript_api import FetchedTranscript
