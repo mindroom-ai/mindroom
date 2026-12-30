@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.budgets.monitor import BudgetMonitor
     from mindroom.call_transcripts.service import AgentCallRoom, CallTranscriptService
+    from mindroom.config.main import Config
     from mindroom.config.reload_status import ConfigReloadStatus
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.matrix.history_visibility import RoomHistory
@@ -95,6 +96,8 @@ class EmbeddedRuntime:
     agent_call_room: Callable[[str], AgentCallRoom | None]
     reactive_triggers: ReactiveTriggerService
     reminders: ReminderRuntimeService
+    # The orchestrator's published config can differ from the API's last parsed file.
+    active_config: Callable[[], Config] | None = None
     owner_client: Callable[[], nio.AsyncClient | None] | None = None
     activity_store: ActivityStore | None = None
     redacted_event_ids: RedactionReader | None = None

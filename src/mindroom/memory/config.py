@@ -15,6 +15,7 @@ from mindroom.credentials.environment import get_secret_from_env
 from mindroom.credentials.sync import get_api_key_for_provider, get_ollama_host, get_openai_base_url
 from mindroom.embeddings.errors import EmbedderRequestError, embedder_request_error, openai_embedder_error
 from mindroom.embeddings.factory import resolve_embedder_settings
+from mindroom.embeddings.health_state import capture_embedder_health_recorder
 from mindroom.embeddings.signatures import effective_mem0_embedder_signature, ensure_sentence_transformers_dependencies
 from mindroom.logging_config import get_logger
 from mindroom.memory._mem0_usage import install_mem0_usage_capture
@@ -356,6 +357,7 @@ async def create_memory_instance(
     require_embedder_allowed(config)
     if needs_llm:
         require_mem0_llm_allowed(config)
+    health_recorder = capture_embedder_health_recorder(config)
     config_dict = _get_memory_config(store_root, config, runtime_paths, needs_llm=needs_llm)
     store_path = config_dict["vector_store"]["config"]["path"]
     store_lock = _STORE_LOCKS.setdefault(store_path, threading.Lock())
@@ -399,7 +401,9 @@ async def create_memory_instance(
         # and can expose raw provider errors. Reuse MindRoom's strict boundary.
         from mindroom.embeddings.factory import create_configured_embedder  # noqa: PLC0415
 
-        mem0_embedder = _Mem0StrictOpenAIEmbedder(create_configured_embedder(config, runtime_paths))
+        mem0_embedder = _Mem0StrictOpenAIEmbedder(
+            create_configured_embedder(config, runtime_paths, health_recorder=health_recorder),
+        )
     else:
         mem0_embedder = memory.embedding_model
     # Mem0's Ollama embedder fails through the Ollama SDK, and the embedders only Mem0 provides mostly use the OpenAI SDK;

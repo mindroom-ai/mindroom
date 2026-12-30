@@ -25,6 +25,7 @@ from mindroom.ai_policy import (
 )
 from mindroom.background_tasks import retry_delay_seconds, run_coroutine_until_complete
 from mindroom.embeddings.factory import create_configured_embedder, embedder_client_signature
+from mindroom.embeddings.health_state import capture_embedder_health_recorder
 from mindroom.entity_resolution import prepared_entity_names_by_user_id
 from mindroom.event_loop_stall import event_loop_stall_stack_threshold_seconds
 from mindroom.knowledge_graph.async_support import run_on_loop
@@ -47,6 +48,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.embeddings.base import Embedder
+    from mindroom.embeddings.health_state import EmbedderHealthRecorder
     from mindroom.knowledge_graph.clients import MindRoomEmbedder, MindRoomRelateDriver
     from mindroom.knowledge_graph.names import KnownEntity
     from mindroom.knowledge_graph.scope import GraphScope
@@ -372,7 +374,7 @@ class GraphitiStore:
         self._released: asyncio.Event | None = None
         self._graphs: OrderedDict[str, _OpenGraph] = OrderedDict()
         self._embedder: MindRoomEmbedder | None = None
-        self._signature: str | None = None
+        self._signature: tuple[str, EmbedderHealthRecorder] | None = None
         self._startup_backoff_until: float
         self._startup_failures: int
         self._last_startup_error: str
@@ -425,7 +427,8 @@ class GraphitiStore:
             msg = f"Knowledge graph scope {scope.graph_name!r} no longer matches the configured embedder"
             raise StaleGraphScopeError(msg)
         name = scope.graph_name
-        signature = embedder_client_signature(config, self._runtime_paths)
+        health_recorder = capture_embedder_health_recorder(config)
+        signature = embedder_client_signature(config, self._runtime_paths), health_recorder
         if self._signature != signature:
             self._signature = signature
             self._embedder = None
@@ -433,7 +436,7 @@ class GraphitiStore:
             for key in [key for key, handle in self._graphs.items() if not handle.in_flight]:
                 await self._evict(key)
         if self._embedder is None:
-            self._embedder = await self._prepare_embedder(config)
+            self._embedder = await self._prepare_embedder(config, health_recorder)
         entry = self._graphs.get(name)
         if entry is not None:
             if not entry.driver.failed and entry.graphiti.embedder is self._embedder:
@@ -456,7 +459,7 @@ class GraphitiStore:
         del self._graphs[name]
         await entry.graphiti.close()
 
-    async def _prepare_embedder(self, config: Config) -> MindRoomEmbedder:
+    async def _prepare_embedder(self, config: Config, health_recorder: EmbedderHealthRecorder) -> MindRoomEmbedder:
         # Dependency startup is shared; a failure opening one scope's files does not back off other scopes.
         remaining = self._startup_backoff_until - monotonic()
         if remaining > 0:
@@ -480,14 +483,14 @@ class GraphitiStore:
             self._last_startup_error = str(exc) or type(exc).__name__
             raise
         self._reset_startup_backoff()
-        return self._new_embedder(config)
+        return self._new_embedder(config, health_recorder)
 
     def _reset_startup_backoff(self) -> None:
         self._startup_backoff_until = 0.0
         self._startup_failures = 0
         self._last_startup_error = ""
 
-    def _new_embedder(self, config: Config) -> MindRoomEmbedder:
+    def _new_embedder(self, config: Config, health_recorder: EmbedderHealthRecorder) -> MindRoomEmbedder:
         from mindroom.knowledge_graph.clients import MindRoomEmbedder  # noqa: PLC0415
 
         def check_embedder() -> None:
@@ -503,7 +506,12 @@ class GraphitiStore:
 
         # Loading an embedder is only needed for AI operations, not database edits or exact lookups.
         async def load_embedder() -> Embedder:
-            return await asyncio.to_thread(create_configured_embedder, config, self._runtime_paths)
+            return await asyncio.to_thread(
+                create_configured_embedder,
+                config,
+                self._runtime_paths,
+                health_recorder=health_recorder,
+            )
 
         return MindRoomEmbedder(load_embedder, check_policy=check_embedder)
 

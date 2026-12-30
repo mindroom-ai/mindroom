@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
 from mindroom.api import config_lifecycle
+from mindroom.api.app_state import app_state
 from mindroom.api.credential_responses import filter_credentials_for_response, filter_oauth_client_config_for_response
 from mindroom.api.credentials_oauth_policy import (
     OAuthCredentialServices,
@@ -118,11 +119,17 @@ def _active_embedder_runtime(request: Request, access: _DashboardCredentialAcces
     """Resolve the concrete embedder client identity for the primary runtime."""
     if access.target.worker_scope is not None:
         return None
-    # The last config that loaded built the running embedder, even while the current file is broken.
-    config = config_lifecycle.last_good_runtime_config(request)
+    runtime_paths = access.target.runtime_paths
+    embedded = app_state(request.app).embedded
+    if embedded is not None and embedded.active_config is not None:
+        # Diagnose the serving config even if this request pinned an older or not-yet-adopted config.
+        if config_lifecycle.require_api_state(request.app).snapshot.runtime_paths != runtime_paths:
+            return None
+        config = embedded.active_config()
+    else:
+        config = config_lifecycle.last_good_runtime_config(request)
     if config is None:
         return None
-    runtime_paths = access.target.runtime_paths
     return _ActiveEmbedderRuntime(
         config=config,
         runtime_paths=runtime_paths,
@@ -133,7 +140,7 @@ def _active_embedder_runtime(request: Request, access: _DashboardCredentialAcces
 def _handle_runtime_credential_change(previous_runtime: _ActiveEmbedderRuntime | None) -> None:
     """Invalidate and re-probe only when the credential change altered the resolved embedder client.
 
-    The request keeps its bound config snapshot, so only the credentials under that config can have changed.
+    The signature reads bracket a synchronous write, with no yield for config publication.
     """
     if previous_runtime is None:
         return

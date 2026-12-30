@@ -109,15 +109,20 @@ depends_on = [
     "mindroom.embeddings.health_state",
     "mindroom.embeddings.openai_embedder",
     "mindroom.embeddings.vertex_ai_embedder",
-    "mindroom.config.resolution",
     "mindroom.background_tasks",
     "mindroom.logging_config",
 ]
 
 [[modules]]
 path = "mindroom.embeddings.health_state"
-depends_on = []
+depends_on = ["mindroom.ai_policy", "mindroom.config.resolution"]
 visibility = [
+    "mindroom.ai_policy_audit",
+    "mindroom.cli.doctor",
+    "mindroom.knowledge.registry",
+    "mindroom.knowledge_graph.store",
+    "mindroom.memory.config",
+    "mindroom.orchestrator",
     "mindroom.embeddings.embedder_health",
     "mindroom.embeddings.factory",
     "mindroom.knowledge.refresh_runner",
@@ -4050,6 +4055,7 @@ depends_on = ["mindroom.path_confinement", "mindroom.workspace_files.operations"
 [[modules]]
 path = "mindroom.api.credentials"
 depends_on = [
+    "mindroom.api.app_state",
     "mindroom.api.config_lifecycle",
     "mindroom.api.credential_responses",
     "mindroom.api.credentials_oauth_policy",
@@ -5912,6 +5918,7 @@ visibility = [
 path = "mindroom.history.tool_pruning"
 depends_on = ["mindroom.llm", "mindroom.logging_config"]
 visibility = [
+    "mindroom.history.replay",
     "mindroom.history.idle_compaction",
     "mindroom.history.mid_turn_compaction",
     "mindroom.history.native",
@@ -5973,6 +5980,7 @@ depends_on = [
     "mindroom.prompts",
     "mindroom.providers.registry",
     "mindroom.token_counting.counts",
+    "mindroom.token_counting.families",
     "mindroom.logging_config",
     "mindroom.timing",
     "mindroom.history.summary_focus",
@@ -6854,6 +6862,7 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.orchestrator"
 depends_on = [
+    "mindroom.embeddings.health_state",
     "mindroom.matrix.owner_devices",
     "mindroom.agent_activity.approvals",
     "mindroom.agent_activity.recorder",
@@ -7872,6 +7881,7 @@ visibility = [
 [[modules]]
 path = "mindroom.memory.config"
 depends_on = [
+    "mindroom.embeddings.health_state",
     "mindroom.ai_policy",
     "mindroom.credentials.environment",
     "mindroom.credentials.sync",
@@ -10228,6 +10238,7 @@ visibility = ["mindroom.cli.config", "mindroom.cli.main"]
 [[modules]]
 path = "mindroom.cli.doctor"
 depends_on = [
+    "mindroom.embeddings.health_state",
     "mindroom.tool_system.plugin_imports",
     "mindroom.storage_format",
     "mindroom.ai_policy",
@@ -12834,6 +12845,7 @@ visibility = [
 [[modules]]
 path = "mindroom.knowledge.registry"
 depends_on = [
+    "mindroom.embeddings.health_state",
     "mindroom.ai_policy",
     "mindroom.embeddings.factory",
     "mindroom.knowledge.availability",
@@ -14871,7 +14883,7 @@ depends_on = [
     "mindroom.config.judgment_resolution",
     "mindroom.config.knowledge",
     "mindroom.config.resolution",
-    "mindroom.embeddings.embedder_health",
+    "mindroom.embeddings.health_state",
     "mindroom.history.policy",
     "mindroom.matrix_identifiers",
     "mindroom.tool_system.declarations",
@@ -15247,6 +15259,7 @@ visibility = [
 [[modules]]
 path = "mindroom.history.replay"
 depends_on = [
+    "mindroom.history.tool_pruning",
     "mindroom.llm",
     "mindroom.history.summary_message",
     "mindroom.history.types",
@@ -17616,7 +17629,7 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.token_counting.families"
-depends_on = ["mindroom.llm", "mindroom.logging_config"]
+depends_on = ["mindroom.llm", "mindroom.logging_config", "mindroom.token_counting.counts"]
 
 [[modules]]
 path = "mindroom.token_counting.requests"
@@ -18522,6 +18535,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.knowledge_graph.store"
 depends_on = [
+    "mindroom.embeddings.health_state",
     "mindroom.ai_policy",
     "mindroom.background_tasks",
     "mindroom.embeddings.factory",
