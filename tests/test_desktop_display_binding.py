@@ -26,7 +26,7 @@ from mindroom.desktop.bridge import DesktopBridge, DesktopBridgePolicy
 from mindroom.desktop.displays import DisplayGeometry, compute_overview_layout, macos_displays
 from mindroom.desktop.macos_input_monitor import PhysicalInputMonitor
 from mindroom.desktop.observations import DesktopObservations
-from mindroom.desktop.os_safety import DesktopGUIError
+from mindroom.desktop.os_safety import DesktopGUIError, EscapeInterruptMonitor
 from mindroom.desktop.protocol import DESKTOP_COMMAND_EVENT_TYPE, DesktopProtocolError, DesktopResponse
 from mindroom.desktop.provider import DesktopProviderError, LocalDesktopProvider, normalized_point
 from mindroom.matrix.device_identity import PinnedMatrixDevice
@@ -340,39 +340,47 @@ def screen_bridge(mac: LocalDesktopProvider, monkeypatch: pytest.MonkeyPatch) ->
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stall_seconds", [0.0, 10.0])
 async def test_screen_bridge_click_ignores_monotonic_stalls_without_starting_tap_threads(
     screen_bridge: ScreenBridge,
-    monkeypatch: pytest.MonkeyPatch,
-    stall_seconds: float,
 ) -> None:
     """A synthetic click keeps its deadline and needs no native tap thread."""
     bridge, run, click, _ = screen_bridge
+    monitor = bridge._escape_monitor
+    assert bridge.monotonic_clock is monitor._monotonic_clock
+    assert bridge.monotonic_clock is not time.monotonic
     bridge.grant_local_control(60)
-    state_id = (await run("get_app_state", 1, app=_SCREEN, observation="tree")).result["state"]["state_id"]
+    initial = await run("get_app_state", 1, app=_SCREEN, observation="tree")
+    assert initial.ok, initial.error
+    state_id = initial.result["state"]["state_id"]
     now = bridge.monotonic_clock()
     admit = bridge.on_to_device_event
+    real_monotonic = time.monotonic
+    offset = 0.0
 
     async def admit_then_stall(event: AuthenticatedToDeviceEvent) -> None:
-        nonlocal now
+        nonlocal offset
         await admit(event)
-        now += stall_seconds
+        offset = 10.0
+        assert bridge.monotonic_clock() == now
 
-    # Replace only captured real-time defaults; leave injected clocks and asyncio alone.
-    if bridge.monotonic_clock is time.monotonic:
-        monkeypatch.setattr(bridge, "monotonic_clock", lambda: now)
-    monitor = bridge._escape_monitor
-    if monitor._monotonic_clock is time.monotonic:
-        monkeypatch.setattr(monitor, "_monotonic_clock", lambda: now)
-    monkeypatch.setattr(bridge, "on_to_device_event", admit_then_stall)
-
-    with patch.object(threading.Thread, "start", autospec=True, side_effect=threading.Thread.start) as start:
+    with (
+        patch.object(bridge, "on_to_device_event", admit_then_stall),
+        patch.object(time, "monotonic", lambda: real_monotonic() + offset),
+        patch.object(
+            EscapeInterruptMonitor,
+            "_run_tap_loop",
+            autospec=True,
+            side_effect=EscapeInterruptMonitor._run_tap_loop,
+        ) as tap_loop,
+        patch.object(threading.Thread, "start", autospec=True, side_effect=threading.Thread.start) as start,
+    ):
         response = await run("click", 2, app=_SCREEN, x=500, y=500, state_id=state_id, observation="tree")
 
+    tap_loop.assert_not_called()
+    assert "escape-monitor" not in [call.args[0].name for call in start.call_args_list]
     assert response.ok, response.error
     assert "state" in response.result
     click.assert_called_once()
-    assert "escape-monitor" not in [call.args[0].name for call in start.call_args_list]
 
 
 @pytest.mark.asyncio
@@ -388,10 +396,13 @@ async def test_implicit_primary_survives_tree_follow_up_and_saved_scope(
     monkeypatch.setattr(macos_imageio, "encode_cgimage_to_jpeg", Mock(return_value=encoded))
     bridge.grant_local_control(computer=True)
     initial = await run("get_app_state", 1, app=_SCREEN, observation="tree")
+    assert initial.ok, initial.error
     point = {"app": _SCREEN, "x": 500, "y": 500}
     tree = await run("click", 2, **point, state_id=initial.result["state"]["state_id"], observation="tree")
+    assert tree.ok, tree.error
     capture.assert_not_called()
     captured = await run("click", 3, **point, state_id=tree.result["state"]["state_id"])
+    assert captured.ok, captured.error
     assert captured.screenshot == MEDIA
     assert click.call_count == 2
     bridge.grant_local_control(60)
