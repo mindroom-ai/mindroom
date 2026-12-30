@@ -397,13 +397,17 @@ def _build_model_provider(
         raise ModelStageError(msg)
     bound_scope = current_ai_policy_scope()
     logging_config_provider = current_logging_config_provider()
-    payload_vetoed = partial(
-        payload_logging_vetoed,
-        config,
-        execution_identity.agent_name if execution_identity is not None else None,
-        bound_scope=bound_scope,
-        logging_config_provider=logging_config_provider,
-    )
+    agent_name = execution_identity.agent_name if execution_identity is not None else None
+
+    def payload_vetoed(*, provider_warnings: bool = False) -> bool:
+        return payload_logging_vetoed(
+            config,
+            agent_name,
+            bound_scope=bound_scope,
+            logging_config_provider=logging_config_provider,
+            provider_warnings=provider_warnings,
+        )
+
     warning_payload_vetoed = partial(payload_vetoed, provider_warnings=True)
     build = partial(
         _build_single_provider,

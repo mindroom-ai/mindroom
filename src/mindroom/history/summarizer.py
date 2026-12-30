@@ -266,7 +266,11 @@ def load_summarizer(  # noqa: C901 - Keep route planning and initial provider pr
     active_config = active_config or config
     active_route = active_config.models.get(plan.active_model_name)
     agent_name = execution_identity.agent_name if execution_identity is not None else scope.scope_id
-    payload_vetoed = partial(_warning_payload_vetoed, config, agent_name, bound_scope=current_ai_policy_scope())
+    bound_scope = current_ai_policy_scope()
+
+    def payload_vetoed() -> bool:
+        return _warning_payload_vetoed(config, agent_name, bound_scope=bound_scope)
+
     models: list[SummaryModel] = []
     primary_error: Exception | None = None
     with refresh_active_ai_policy_scope(config):
