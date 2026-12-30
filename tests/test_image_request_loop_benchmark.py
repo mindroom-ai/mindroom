@@ -8,11 +8,19 @@ import json
 from typing import TYPE_CHECKING
 
 import pytest
+from openai import AsyncAzureOpenAI
 
 from scripts.testing import benchmark_image_request_loop as benchmark
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
+
+    from httpx2 import Request
+    from openai._models import FinalRequestOptions
+
+    from mindroom.config.models import DebugConfig
+    from mindroom.providers.pipeline.request_log import RequestLog
 
 
 def test_grouped_and_split_histories_have_the_same_ordered_image_bytes() -> None:
@@ -68,8 +76,51 @@ async def test_heartbeat_counts_a_missed_tick_when_work_ends_without_yielding(mo
     now = loop.time()
     with monkeypatch.context() as patch:
         patch.setattr(loop, "time", lambda: now)
-        with benchmark._heartbeat() as checkpoint:
+        with benchmark._heartbeat() as heartbeat:
             now += 0.020
-            sample = checkpoint()
+            _, sample = heartbeat.finish()
     assert sample.elapsed_ms == pytest.approx(20)
     assert sample.peak_lag_ms == pytest.approx(19)
+
+
+@pytest.mark.asyncio
+async def test_dispatch_heartbeat_carries_a_late_log_tick_into_azure_preparation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without a tick between phases, a 10 ms log and 20 ms SDK stall miss one deadline by 29 ms."""
+    loop = asyncio.get_running_loop()
+    now = loop.time()
+    build_request = AsyncAzureOpenAI._build_request
+
+    async def delay_log(log: RequestLog, _write: Callable[[DebugConfig], None]) -> None:
+        nonlocal now
+        assert log.debug_config() is not None
+        now += 0.010
+
+    def delay_encoding(client: AsyncAzureOpenAI, options: FinalRequestOptions, *, retries_taken: int = 0) -> Request:
+        nonlocal now
+        now += 0.020
+        return build_request(client, options, retries_taken=retries_taken)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(loop, "time", lambda: now)
+        patch.setattr(benchmark, "_write_when_enabled", delay_log)
+        patch.setattr(AsyncAzureOpenAI, "_build_request", delay_encoding)
+        result = await benchmark._run_case(
+            tmp_path,
+            provider="azure",
+            history="grouped",
+            messages=benchmark.synthetic_histories(64)["grouped"],
+            logging=True,
+            iterations=1,
+            warmup=0,
+        )
+
+    assert result.to_dispatch.peak_lag_ms.max == pytest.approx(29)
+    assert result.to_dispatch.elapsed_ms.max == pytest.approx(30)
+    assert result.log_write is not None
+    assert result.log_write.elapsed_ms.max == pytest.approx(10)
+    assert result.log_write.peak_lag_ms.max == pytest.approx(9)
+    assert result.sdk_prepare.elapsed_ms.max == pytest.approx(20)
+    assert result.sdk_prepare.peak_lag_ms.max == pytest.approx(20)

@@ -8,6 +8,7 @@ The text-only request is a small baseline, not a byte-matched payload.
 The logger phase runs the real opt-in request-record write (including redaction and JSONL I/O), without retention.
 The SDK phase includes request construction and encoding up to entry into the in-memory HTTP mock.
 No sockets or TLS run; the separate async timer is a wait control, not a measurement of TLS writes or handshake cost.
+One heartbeat spans logging through mock dispatch; each phase reports only the lateness it adds.
 The peak-lag percentiles summarize the worst heartbeat lateness per trial, rather than pooling individual ticks.
 Compare repeated runs on the same host; these results do not estimate production stalls or other SDKs.
 """
@@ -65,30 +66,57 @@ class _Sample:
     peak_lag_ms: float
 
 
+@dataclass(frozen=True, slots=True)
+class _Heartbeat:
+    """Mark a phase boundary or finish with samples for the last phase and the whole trial."""
+
+    split: Callable[[], _Sample]
+    finish: Callable[[], tuple[_Sample, _Sample]]
+
+
 @contextmanager
-def _heartbeat() -> Iterator[Callable[[], _Sample]]:
-    """Sample timer lateness, counting a missed deadline even if work ends before the timer can run."""
+def _heartbeat() -> Iterator[_Heartbeat]:
+    """Sample timer lateness without restarting the deadline at a phase boundary."""
     loop = asyncio.get_running_loop()
-    started = loop.time()
+    started = phase_started = loop.time()
     deadline = started + _HEARTBEAT_S
-    peak = 0.0
+    peak = phase_peak = 0.0
+
+    def observe(now: float) -> None:
+        nonlocal peak, phase_peak
+        peak = max(peak, now - deadline)
+        phase_peak = max(phase_peak, now - max(deadline, phase_started))
 
     def tick() -> None:
-        nonlocal deadline, peak, timer
+        nonlocal deadline, timer
         now = loop.time()
-        peak = max(peak, now - deadline)
+        observe(now)
         # Start a fresh interval rather than counting the same stall at each skipped tick.
         deadline = now + _HEARTBEAT_S
         timer = loop.call_at(deadline, tick)
 
-    def sample() -> _Sample:
+    def phase_sample(now: float) -> _Sample:
+        # The callback may still be pending when synchronous work reaches a boundary.
+        observe(now)
+        return _Sample((now - phase_started) * 1000, phase_peak * 1000)
+
+    def split() -> _Sample:
+        nonlocal phase_started, phase_peak
+        now = loop.time()
+        sample = phase_sample(now)
+        phase_started = now
+        phase_peak = 0.0
+        return sample
+
+    def finish() -> tuple[_Sample, _Sample]:
         timer.cancel()
         now = loop.time()
-        return _Sample((now - started) * 1000, max(peak, now - deadline) * 1000)
+        last = phase_sample(now)
+        return last, _Sample((now - started) * 1000, peak * 1000)
 
     timer = loop.call_at(deadline, tick)
     try:
-        yield sample
+        yield _Heartbeat(split, finish)
     finally:
         timer.cancel()
 
@@ -152,15 +180,13 @@ async def _run_case(
         storage_root=root,
     )
     expected_path = "/v1/chat/completions" if provider == "openai" else f"/openai/deployments/{_MODEL}/chat/completions"
-    dispatches: list[tuple[_Sample, float, int]] = []
-    loop = asyncio.get_running_loop()
+    dispatches: list[tuple[_Sample, _Sample, int]] = []
 
     def respond(request: httpx2.Request) -> httpx2.Response:
-        sdk = sdk_checkpoint()
-        total_ms = (loop.time() - started) * 1000
+        sdk, total = heartbeat.finish()
         assert request.method == "POST"
         assert request.url.path == expected_path
-        dispatches.append((sdk, total_ms, len(request.content)))
+        dispatches.append((sdk, total, len(request.content)))
         return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=b"data: [DONE]\n\n")
 
     http = httpx2.AsyncClient(transport=httpx2.MockTransport(respond), trust_env=False)
@@ -176,7 +202,6 @@ async def _run_case(
         )
     )
     log_samples: list[_Sample] = []
-    total_samples: list[_Sample] = []
     async with client:
         for index in range(warmup + iterations):
             write = partial(
@@ -191,17 +216,12 @@ async def _run_case(
                 request_log_id=str(index),
                 context={},
             )
-            started = loop.time()
-            with _heartbeat() as log_checkpoint:
+            with _heartbeat() as heartbeat:
                 await _write_when_enabled(log, lambda _debug, write=write: write())
-                log_sample = log_checkpoint()
-            with _heartbeat() as sdk_checkpoint:
+                log_samples.append(heartbeat.split())
                 stream = await client.chat.completions.create(**kwargs)
             await stream.close()  # Mock dispatch ended the phase; response decoding is intentionally excluded.
             assert len(dispatches) == index + 1
-            sdk, total_ms, _ = dispatches[-1]
-            log_samples.append(log_sample)
-            total_samples.append(_Sample(total_ms, max(log_sample.peak_lag_ms, sdk.peak_lag_ms)))
 
     return _Case(
         provider=provider,
@@ -210,7 +230,7 @@ async def _run_case(
         wire_bytes=dispatches[-1][2],
         log_write=_Phase.from_samples(log_samples[warmup:]) if logging else None,
         sdk_prepare=_Phase.from_samples([sdk for sdk, _, _ in dispatches[warmup:]]),
-        to_dispatch=_Phase.from_samples(total_samples[warmup:]),
+        to_dispatch=_Phase.from_samples([total for _, total, _ in dispatches[warmup:]]),
     )
 
 
@@ -251,9 +271,10 @@ async def run_benchmark(root: Path, *, image_bytes: int, iterations: int, warmup
     ]
     wait_samples = []
     for _ in range(warmup + iterations):
-        with _heartbeat() as sample:
+        with _heartbeat() as heartbeat:
             await asyncio.sleep(_ASYNC_WAIT_S)
-            wait_samples.append(sample())
+            _, total = heartbeat.finish()
+            wait_samples.append(total)
     return _Report(
         image_bytes_each=image_bytes,
         image_count=_IMAGE_COUNT,
