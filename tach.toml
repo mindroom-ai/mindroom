@@ -673,6 +673,7 @@ visibility = [
     "mindroom.tool_jobs.follow_ups",
     "mindroom.thread_auto_reopen",
     "mindroom.tool_jobs.runtime",
+    "mindroom.tool_jobs.conversation",
     "mindroom.turn_policy",
     "mindroom.turn_rerun",
     "mindroom.turn_store",
@@ -16699,7 +16700,6 @@ depends_on = [
     "mindroom.event_journal",
     "mindroom.tool_jobs.control",
     "mindroom.tool_jobs.conversation_key",
-    "mindroom.tool_system.worker_routing",
     "mindroom.tool_jobs.instances",
     "mindroom.tool_jobs.resources",
     "mindroom.tool_jobs.wait_note",
@@ -17474,6 +17474,7 @@ path = "mindroom.tool_jobs.conversation"
 depends_on = [
     "mindroom.delegation.lifecycle",
     "mindroom.delegation.state",
+    "mindroom.event_journal",
     "mindroom.reply_lifecycle",
     "mindroom.reply_scope",
     "mindroom.tool_jobs.control",

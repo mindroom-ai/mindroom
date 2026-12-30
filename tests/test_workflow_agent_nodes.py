@@ -835,16 +835,20 @@ async def test_veto_before_a_workflow_child_starts_records_no_spend(
 
 
 @pytest.mark.asyncio
-async def test_job_that_was_started_and_is_gone_leaves_its_call_indeterminate(
-    stack: WorkflowStack,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_job_that_was_started_and_is_gone_leaves_its_call_indeterminate(stack: WorkflowStack) -> None:
     """A job that started and that the job runtime no longer holds may have done anything: it is not run again."""
     _hanging(stack)
     await stack.submit("@0", "agent", _PROMPT)
-    assert _node(stack).handle == DispatchHandle("job", stack.node_job("@0").job_id, dispatched=True)
+    job_id = stack.node_job("@0").job_id
+    assert _node(stack).handle == DispatchHandle("job", job_id, dispatched=True)
     await _replayed(stack)
-    monkeypatch.setattr(stack.jobs, "retained_job", lambda _job_id: None)
+    async with stack.jobs._lock:
+        task = stack.jobs._entries[job_id].task
+        assert task is not None
+        task.cancel()
+        await stack.jobs._store.delete(job_id)
+        stack.jobs._remove_entry(job_id)
+    await asyncio.gather(task, return_exceptions=True)
 
     receipt = await stack.submit("@0", "agent", _PROMPT)
 
@@ -1803,9 +1807,13 @@ async def test_job_of_a_call_is_deleted_after_its_retention_once_the_call_has_it
     assert await stack.maintain() == [stack.run_id]
     assert (await stack.submit("@0", "agent", _PROMPT)).result == "kept until read"
     await stack.until(lambda: stack.node_job("@0").consumed)
+    await stack.restart()
+    assert stack.jobs.retained_job(job_id) is None
+    assert await stack.jobs.has_job(job_id)
+
     await stack.coordinator._expire_ended_jobs()
 
-    assert _node_jobs(stack) == []
+    assert not await stack.jobs.has_job(job_id)
 
 
 @pytest.mark.asyncio
