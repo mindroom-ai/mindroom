@@ -83,7 +83,9 @@ agents:
   Stored recurring schedules without this setting allow overlaps.
   This setting does not block unrelated schedules or a first wake behind other work.
   Only work admitted for processing counts, not a wake or responder handoff still in transit through Matrix.
-  Selected or approval-paused work counts, as does a queued wake for a clear responder or an ordinary posting agent's own unmentioned wake.
+  Selected or approval-paused work counts regardless of bot readiness.
+  A queued wake counts for a clear, ready responder or for an ordinary posting agent's own unmentioned wake when that agent is ready.
+  A queued handoff requires a ready, joined recipient and a sender that is still managed, even if the room's steward changed.
   This is best effort: a wake with several possible responders and no selected turn may overlap.
   Retries of an already-prepared Matrix transaction do not check for overlap again.
 - `silent=True` turns on [silent delivery](#silent-delivery); defaults to `False`.
@@ -270,7 +272,8 @@ scheduler_catch_up_grace_seconds: 3600  # default; 0 disables catch-up
 
 Recurring progress is kept in `tracking/recurring_schedules/` under the storage directory, which must persist across restarts.
 Without it, MindRoom resumes from the next future occurrence without replaying past ones.
-Schedule edits also reset progress, except that changing only `skip_if_running` preserves progress and any already-prepared delivery.
+Schedule edits reset progress, including when a different editor takes over as creator.
+Changing only `skip_if_running` with the same creator preserves progress and any already-prepared delivery.
 Restarts do not post the same trigger twice.
 For `schedule:fired` hooks that run more than once for the same occurrence, see [Hooks](hooks.md#event-notes).
 

@@ -149,11 +149,11 @@ class SchedulerTools(Toolkit):
                 skip_if_running=skip_if_running,
             )
 
-        if action == "list":
+        if action in ("list", "cancel"):
             _reject_disallowed(
-                "list",
+                action,
                 {
-                    "task_id": task_id is not None,
+                    "task_id": action == "list" and task_id is not None,
                     "message": message is not None,
                     "new_thread": new_thread is not None,
                     "execute_at": execute_at is not None,
@@ -168,6 +168,16 @@ class SchedulerTools(Toolkit):
                     "skip_if_running": skip_if_running is not None,
                 },
             )
+            if action == "cancel":
+                validated_task_id = _require_non_empty(task_id, name="task_id", action="cancel")
+                context = _scheduling_context(needs_room=False)
+                return await cancel_scheduled_task(
+                    client=context.client,
+                    room_id=context.room_id,
+                    task_id=validated_task_id,
+                    runtime_paths=context.runtime_paths,
+                    task_runtime=context.orchestrator.scheduled_tasks if context.orchestrator is not None else None,
+                )
             context = _scheduling_context(needs_room=False)
             return await list_scheduled_tasks(
                 client=context.client,
@@ -175,34 +185,6 @@ class SchedulerTools(Toolkit):
                 runtime_paths=context.runtime_paths,
                 thread_id=context.resolved_thread_id,
                 config=context.current_config,
-            )
-
-        if action == "cancel":
-            _reject_disallowed(
-                "cancel",
-                {
-                    "message": message is not None,
-                    "new_thread": new_thread is not None,
-                    "execute_at": execute_at is not None,
-                    "delay_seconds": delay_seconds is not None,
-                    "cron": cron is not None,
-                    "description": description is not None,
-                    "timezone": timezone is not None,
-                    "history_limit": history_limit is not None,
-                    "clear_history_limit": clear_history_limit,
-                    "silent": silent is not None,
-                    "model": model is not None,
-                    "skip_if_running": skip_if_running is not None,
-                },
-            )
-            validated_task_id = _require_non_empty(task_id, name="task_id", action="cancel")
-            context = _scheduling_context(needs_room=False)
-            return await cancel_scheduled_task(
-                client=context.client,
-                room_id=context.room_id,
-                task_id=validated_task_id,
-                runtime_paths=context.runtime_paths,
-                task_runtime=context.orchestrator.scheduled_tasks if context.orchestrator is not None else None,
             )
 
         msg = f"Unsupported scheduler action: {action!r}. Expected one of: create, edit, list, cancel."

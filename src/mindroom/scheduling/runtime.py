@@ -22,15 +22,16 @@ import nio
 from aiohttp import ClientError
 
 from mindroom.approval import manager as approval_manager
-from mindroom.authorization import get_available_responders_in_room
+from mindroom.authorization import discover_responders_from_cached_room
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.entity_resolution import entity_identity_registry, owner_matrix_id
 from mindroom.event_journal.identity import agent_of_principal, journal_principal_id, matrix_user_of_principal
+from mindroom.event_journal.models import EventKind
 from mindroom.failure_text import failure_text
 from mindroom.legacy_thread_tags import prepare_thread_tag_upgrade
 from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.matrix.mentions import parse_mentions_in_text
-from mindroom.matrix.room_membership import cached_joined_member_ids, room_membership_is_complete
+from mindroom.matrix.room_membership import cached_joined_member_ids
 from mindroom.matrix_content_keys import (
     SCHEDULED_SLOT_EVENT_TYPE,
     SCHEDULED_TASK_EVENT_TYPE,
@@ -71,6 +72,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.entity_resolution import EntityIdentityRegistry
+    from mindroom.event_journal.journal_rows import QueuedScheduledWake
     from mindroom.event_journal.models import RoomMembershipPosition
     from mindroom.event_journal.scheduled_approvals import ScheduledApprovalArmState
     from mindroom.event_journal.store import EventJournalStore
@@ -925,51 +927,39 @@ class _TaskRunner:
             principal_ids=tuple(journal_principal_id(name, user.full_id) for name, user in current_ids.items()),
             owner_sender=owner_sender,
         )
-        return evidence.owned or (
-            owner_sender is not None
-            and any(
-                self._has_clear_queued_recipient(principal, source, owner_sender, config)
-                for principal, source in evidence.direct_copies
-            )
-        )
+        return evidence.owned or any(self._has_clear_queued_recipient(wake, config) for wake in evidence.queued)
 
-    def _has_clear_queued_recipient(
-        self,
-        principal: str,
-        source: dict[str, object],
-        sender: str,
-        config: Config,
-    ) -> bool:
-        name, user_id = agent_of_principal(principal), matrix_user_of_principal(principal)
+    def _has_clear_queued_recipient(self, wake: QueuedScheduledWake, config: Config) -> bool:
+        name, user_id = agent_of_principal(wake.principal_id), matrix_user_of_principal(wake.principal_id)
         recipient = self.runtime._ready_bot(name)
-        client = recipient.client if recipient is not None else None
-        room = client.rooms.get(self.room_id) if client is not None and client.user_id == user_id else None
-        if (
-            recipient is None
-            or name == ROUTER_AGENT_NAME
-            or room is None
-            or user_id not in cached_joined_member_ids(room)
-        ):
+        if recipient is None or name == ROUTER_AGENT_NAME:
             return False
+        client = recipient.client
+        if client is None or client.user_id != user_id:
+            return False
+        room = client.rooms.get(self.room_id)
+        if room is None or user_id not in cached_joined_member_ids(room):
+            return False
+        ingress = recipient.ingress_validator
+        if wake.kind == EventKind.ROUTE:
+            # As on replay, trust the managed sender, not the sender's current steward role.
+            return ingress.sender_is_trusted_for_ingress_metadata(wake.sender)
         paths = self.runtime.runtime_paths
-        mentions = analyze_message_mentions(source, None, config, paths, room=room, trust_skip_mentions=True)
+        mentions = analyze_message_mentions(wake.source, None, config, paths, room=room, trust_skip_mentions=True)
         if mentions.raw_mentioned_agents:
-            clear = len(mentions.raw_mentioned_agents) == 1 and mentions.raw_mentioned_agents[0].full_id == user_id
+            clear = [agent.full_id for agent in mentions.raw_mentioned_agents] == [user_id]
+        elif mentions.has_non_agent_mentions:
+            clear = False
+        elif name in config.agents and wake.sender == user_id:
+            clear = True
         else:
-            clear = not mentions.has_non_agent_mentions and (
-                (name in config.agents and sender == user_id)
-                or (
-                    room_membership_is_complete(room)
-                    and [member.full_id for member in get_available_responders_in_room(room, config, paths)]
-                    == [user_id]
-                )
-            )
+            responders, discovery_complete = discover_responders_from_cached_room(room, config, paths)
+            clear = discovery_complete and [responder.full_id for responder in responders] == [user_id]
+        if not clear:
+            return False
         # A bot posting a human's schedule is not a self-echo. Use the admitted requester's lane identity.
-        return (
-            clear
-            and recipient.ingress_validator.classify_source(sender, source, room_id=self.room_id).lane_requester_id
-            != user_id
-        )
+        facts = ingress.classify_source(wake.sender, wake.source, room_id=self.room_id)
+        return not facts.contact_refused and facts.lane_requester_id != user_id
 
     async def _execute(
         self,

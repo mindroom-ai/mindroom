@@ -6,6 +6,7 @@ import asyncio
 import json
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from sqlite3 import OperationalError
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -16,15 +17,19 @@ import nio
 import pytest
 from structlog.testing import capture_logs
 
+from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import AUTOMATION_ORIGIN_KEY, ROUTER_AGENT_NAME, SOURCE_KIND_KEY
+from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
+from mindroom.custom_tools.scheduler import SchedulerTools
 from mindroom.dispatch_source import (
     SCHEDULED_SOURCE_KIND,
     SILENT_SCHEDULE_SOURCE_KIND,
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
 )
 from mindroom.entity_resolution import entity_identity_registry
+from mindroom.event_journal import turn_rows
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.journal_rows import ScheduledWakeEvidence
 from mindroom.event_journal.store import EventJournalStore
@@ -37,14 +42,18 @@ from mindroom.matrix.large_messages import MatrixEventTooLargeError
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE, SCHEDULED_TASK_ID_KEY, SILENT_SCHEDULE_RUN_CONTENT_KEY
 from mindroom.message_target import MessageTarget
-from mindroom.requester_identity import INTERNAL_USER_ENTITY_NAME
+from mindroom.room_steward import room_steward
 from mindroom.scheduling import executor as scheduling_executor
 from mindroom.scheduling import recurring_schedule
 from mindroom.scheduling import runtime as scheduling
 from mindroom.scheduling.slots import schedule_address
 from mindroom.scheduling.tasks import CronSchedule, ScheduledWorkflow, scheduled_cron_timezone
+from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.turn_record import TurnRecord
+from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.bot_helpers import make_test_agent_bot
 from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
 from tests.runtime_fixture_helpers import test_runtime_paths as runtime_paths
 from tests.scheduling_helpers import (
     NATIVE_SLOT_ID,
@@ -61,12 +70,14 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from pathlib import Path
 
+    from mindroom.bot import AgentBot
     from mindroom.event_journal.models import InboundEvent
     from mindroom.event_journal.projection import ProjectedEvent
     from mindroom.hooks.context import ScheduleFiredContext
     from mindroom.hooks.registry import HookRegistryLifetime
     from mindroom.hooks.types import HookCallback
     from mindroom.scheduling.recurring_schedule import RecurringOccurrence
+    from tests.runtime_fakes import ReadyRuntime
 
 
 def schedule_hooks(callback: HookCallback) -> HookRegistryLifetime:
@@ -237,51 +248,56 @@ def controlled_clock(monkeypatch: pytest.MonkeyPatch) -> Clock:
     return clock
 
 
+def _joined_schedule_responder(orchestrator: ReadyRuntime, room: nio.MatrixRoom, name: str, user_id: str) -> AgentBot:
+    persist_schedule_writer(orchestrator.runtime_paths, user_id, entity_name=name)
+    room.add_member(user_id, name, None)
+    bot = make_test_agent_bot(AgentMatrixUser(name, user_id, name, None), orchestrator=orchestrator)
+    bot.client = AsyncMock(user_id=user_id, rooms={room.room_id: room})
+    bot.running = bot._first_sync_done = True
+    return bot
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("skip_if_running", "silent"), [(False, False), (True, False), (True, True)])
-async def test_cron_overlap_uses_pending_responder_handoff(
+async def test_cron_overlap_uses_pending_responder_handoff(  # noqa: PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     controlled_clock: Clock,
+    journal_store: EventJournalStore,
     skip_if_running: bool,
     silent: bool,
 ) -> None:
-    """An admitted handoff outlives its steward, but only on the addressed responder."""
+    """A queued route needs a live recipient and trusted sender; selected work needs neither."""
     task = workflow().model_copy(update={"skip_if_running": skip_if_running, "silent": silent})
     client = client_for(task)
     paths = runtime_paths(tmp_path)
     persist_schedule_writer(paths, client.user_id)
+    assert task.room_id is not None
+    config = Config(agents={name: AgentConfig(display_name=name) for name in ("steward", "worker", "observer")})
+    steward, worker, observer = "@steward:example.org", "@worker:example.org", "@observer:example.org"
+    persist_schedule_writer(paths, observer, entity_name="observer")
+    orchestrator = ready_runtime(config, paths, journal_store=journal_store)
+    room = client.rooms[task.room_id]
+    router = scheduling_bot(client)
+    author = _joined_schedule_responder(orchestrator, room, "steward", steward)
+    recipient = _joined_schedule_responder(orchestrator, room, "worker", worker)
+    bots = {bot.agent_name: bot for bot in (router, author, recipient)}
+    room.power_levels.users[steward] = 50
     fires: list[str] = []
 
     @hook(EVENT_SCHEDULE_FIRED)
     async def record_fire(ctx: ScheduleFiredContext) -> None:
         fires.append(ctx.correlation_id)
 
-    assert task.room_id is not None
-    config = Config.model_validate(
-        {
-            "agents": {name: {"display_name": name.title()} for name in ("steward", "worker", "observer")},
-            "mindroom_user": {"username": "human"},
-        },
-    )
-    human = "@human:example.org"
-    steward, worker, observer = "@steward:example.org", "@worker:example.org", "@observer:example.org"
-    for name, user_id in (
-        (INTERNAL_USER_ENTITY_NAME, human),
-        ("steward", steward),
-        ("worker", worker),
-        ("observer", observer),
-    ):
-        persist_schedule_writer(paths, user_id, entity_name=name)
-    runner = task_runner(
-        client,
-        "daily",
-        task.room_id,
-        config,
+    runtime = scheduled_task_runtime(
         paths,
-        config_provider=lambda: config,
+        *bots.values(),
+        config_provider=lambda: orchestrator.config,
         hooks=schedule_hooks(record_fire),
     )
+    runtime.event_journal = lambda: journal_store
+    runner = scheduling._TaskRunner(runtime, "router", task.room_id, "daily")
+    pending = partial(runner._has_pending_wake, journal_store, sender=router)
     sent = AsyncMock(return_value=delivered_matrix_event("$trigger"))
     monkeypatch.setattr(client_delivery, "send_frozen_outcome", sent)
 
@@ -289,10 +305,8 @@ async def test_cron_overlap_uses_pending_responder_handoff(
         with suppress(asyncio.CancelledError):
             await runner.run_cron(task)
 
-    journal = EventJournalStore.open_sqlite(tmp_path / "overlap.db")
-    runner.runtime.event_journal = lambda: journal
-    principal = journal.principal(journal_principal_id("worker", worker))
-    watching = journal.principal(journal_principal_id("observer", observer))
+    principal = journal_store.principal(journal_principal_id("worker", worker))
+    watching = journal_store.principal(journal_principal_id("observer", observer))
 
     def route_source(sender: str) -> tuple[InboundEvent, ProjectedEvent | None] | None:
         return ingestion_timeline_views(
@@ -317,42 +331,63 @@ async def test_cron_overlap_uses_pending_responder_handoff(
             SCHEDULED_TASK_ID_KEY: "daily",
         }
     )
-    try:
-        assert route_source(human) is None
-        handoff = route_source(steward)
-        assert handoff is not None
-        await run()
-        controlled_clock.now = datetime(2026, 1, 15, 7, 0, tzinfo=UTC)
-        await run()
-        assert sent.await_count == len(fires) == 1
+    assert route_source("@human:example.org") is None
+    handoff = route_source(steward)
+    assert handoff is not None
+    await run()
+    controlled_clock.now = datetime(2026, 1, 15, 7, 0, tzinfo=UTC)
+    await run()
+    assert sent.await_count == len(fires) == 1
 
-        await principal.admit(*handoff)
-        await watching.admit(*handoff)
-        config = config.model_copy(update={"agents": {name: config.agents[name] for name in ("worker", "observer")}})
-        controlled_clock.now += timedelta(days=1)
-        await run()
-        assert sent.await_count == len(fires) == (1 if skip_if_running else 2)
+    await watching.admit(*handoff)
+    wrong_recipient = await pending()
+    await principal.admit(*handoff)
+    recipient.running = False
+    offline = await pending()
+    recipient.running = True
+    room.remove_member(worker)
+    left = await pending()
+    room.add_member(worker, "worker", None)
+    assert room_steward(bots, task.room_id) is bots["steward"]
+    room.power_levels.users[worker] = 100
+    assert room_steward(bots, task.room_id) is recipient
+    recovered = await pending()
 
-        await principal.settle_many(("$handoff",))
-        controlled_clock.now += timedelta(days=1)
-        await run()
-        assert sent.await_count == len(fires) == (2 if skip_if_running else 3)
-    finally:
-        await journal.close()
+    controlled_clock.now += timedelta(days=1)
+    await run()
+    assert sent.await_count == len(fires) == (1 if skip_if_running else 2)
+
+    managed_agents = dict(config.agents)
+    del managed_agents["steward"]
+    orchestrator.config = config.model_copy(update={"agents": managed_agents})
+    unmanaged_sender = await pending()
+    await journal_store.turn_records("worker").write(
+        turn_rows.record_pending_turn,
+        TurnRecord.create(["$handoff"], completed=False),
+        room_id=task.room_id,
+    )
+    recipient.running = False
+    assert await pending()
+    assert (wrong_recipient, offline, left, recovered, unmanaged_sender) == (False, False, False, True, False)
+    await principal.settle_many(("$handoff",))
+    controlled_clock.now += timedelta(days=1)
+    await run()
+    assert sent.await_count == len(fires) == (2 if skip_if_running else 3)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("poster", "mentions", "requester", "expected"),
+    ("poster", "mentions", "requester", "expected", "configured", "refused"),
     [
-        ("lead", (), "human", {"lead"}),
-        ("lead", ("peer",), "human", {"peer"}),
-        ("lead", (), "lead", set()),
-        ("lead", ("peer",), "peer", set()),
-        ("router", (), "human", set()),
-        ("router", ("lead", "peer"), "human", set()),
+        pytest.param("lead", (), "human", {"lead"}, False, False, id="poster-only"),
+        pytest.param("lead", ("peer",), "human", {"peer"}, False, False, id="direct-tag"),
+        pytest.param("lead", (), "lead", set(), False, False, id="self-echo"),
+        pytest.param("lead", ("peer",), "peer", set(), False, False, id="tagged-self-echo"),
+        pytest.param("router", (), "human", set(), False, False, id="router-ambient"),
+        pytest.param("router", ("lead", "peer"), "human", set(), False, False, id="multi-tag"),
+        pytest.param("router", (), "human", {"lead"}, True, False, id="configured-singleton"),
+        pytest.param("lead", ("peer",), "human", set(), False, True, id="contact-refused"),
     ],
-    ids=["poster-only", "direct-tag", "self-echo", "tagged-self-echo", "router-ambient", "multi-tag"],
 )
 async def test_cron_queued_wake_uses_only_clear_local_copies(
     tmp_path: Path,
@@ -362,26 +397,26 @@ async def test_cron_queued_wake_uses_only_clear_local_copies(
     mentions: tuple[str, ...],
     requester: str,
     expected: set[str],
+    configured: bool,
+    refused: bool,
 ) -> None:
     """Before selection, a copy is evidence only for its clear local recipient."""
     task, paths = workflow(), runtime_paths(tmp_path)
-    config = Config.model_validate({"agents": {name: {"display_name": name} for name in ("lead", "peer")}})
-    client = client_for(task)
     assert task.room_id is not None
+    config = Config(
+        agents={
+            "lead": AgentConfig(display_name="Lead", rooms=[task.room_id] if configured else []),
+            "peer": AgentConfig(display_name="Peer"),
+        },
+    )
+    client = client_for(task)
     room = client.rooms[task.room_id]
     room.members_synced = True
     users = {name: f"@{name}:example.org" for name in (*config.agents, "router", "human")}
-    bots = {}
     orchestrator = ready_runtime(config, paths, journal_store=journal_store)
-    for name in (*config.agents, "router"):
-        persist_schedule_writer(paths, users[name], entity_name=name)
-        room.add_member(users[name], name, None)
-        bot = make_test_agent_bot(AgentMatrixUser(name, users[name], name, None), orchestrator=orchestrator)
-        bot.client = client_for(task)
-        bot.client.user_id = users[name]
-        bot.client.rooms[task.room_id] = room
-        bot.running = bot._first_sync_done = True
-        bots[name] = bot
+    bots = {
+        name: _joined_schedule_responder(orchestrator, room, name, users[name]) for name in (*config.agents, "router")
+    }
     room.add_member(users["human"], "Human", None)
     runner = scheduling._TaskRunner(
         scheduled_task_runtime(paths, *bots.values(), config=config),
@@ -408,6 +443,20 @@ async def test_cron_queued_wake_uses_only_clear_local_copies(
         "fire",
     )
     assert content is not None
+    if refused:
+        contact = ContactRecord(
+            id="former-contact",
+            status="removed",
+            requester=ContactParty(kind="person", id=users["human"], owner=users["human"]),
+            target=ContactParty(kind="agent", id="peer", owner="@owner:example.org"),
+            reason="Test a known refused room",
+            requester_side=ContactSide(),
+            target_side=ContactSide(),
+            origin_room_id="!origin:example.org",
+            origin_thread_id=None,
+            room_id=room.room_id,
+        )
+        update_contacts(paths, lambda book: book.contacts.append(contact))
     for recipient in config.agents:
         principal = journal_store.principal(journal_principal_id(recipient, users[recipient]))
         wake = ingestion_timeline_views(
@@ -599,13 +648,21 @@ async def test_crash_after_send_before_checkpoint_does_not_duplicate(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("edit", ["same-creator", "legacy", "new-creator"])
 async def test_policy_edit_preserves_frozen_transaction_and_device_hold(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     controlled_clock: Clock,
+    edit: str,
 ) -> None:
-    """Editing just the overlap policy must not discard a prepared delivery or its device hold."""
+    """A same-creator tool edit preserves the frozen send; another creator must not inherit it."""
     task = workflow()
+    if edit == "legacy":
+        task.message = f"  {task.message}  "
+        task.description = ""
+    else:
+        task.timezone = task.cron_timezone = "Europe/London"
+        task.history_limit = 3
     client = client_for(task)
     sent = AsyncMock(side_effect=asyncio.CancelledError)
     monkeypatch.setattr(client_delivery, "send_frozen_outcome", sent)
@@ -613,11 +670,36 @@ async def test_policy_edit_preserves_frozen_transaction_and_device_hold(
     controlled_clock.now = datetime(2026, 1, 15, 7, 1, tzinfo=UTC)
     await run_until_wait(task, client, tmp_path)
     assert sent.await_count == 1
-    updated_task = task.model_copy(update={"skip_if_running": True})
+
+    assert task.room_id is not None
+    paths = runtime_paths(tmp_path)
+    config = Config.model_validate({"agents": {"help": {"display_name": "Help"}}})
+    persist_schedule_writer(paths, "@help:example.org", entity_name="help")
+    room = client.rooms[task.room_id]
+    room.add_member("@help:example.org", "Help", None)
+    room.members_synced = True
+    editor = "@other:example.org" if edit == "new-creator" else task.created_by
+    room.add_member(editor, "Editor", None)
+    context = make_test_tool_runtime_context(
+        agent_name="help",
+        config=config,
+        runtime_paths=paths,
+        client=client,
+        target=MessageTarget.resolve(task.room_id, None, None),
+        requester_id=editor,
+        conversation_reader=make_conversation_reader_mock(),
+        relations=make_relation_lookup(),
+        room=room,
+    )
+    client.room_put_state.return_value = nio.RoomPutStateResponse("$edited", task.room_id)
+    with tool_runtime_context(context):
+        await SchedulerTools().scheduler(action="edit", task_id="daily", skip_if_running=True)
+    edited_content = client.room_put_state.await_args.kwargs["content"]
+    updated_task = ScheduledWorkflow.model_validate_json(edited_content["workflow"])
+    assert updated_task == task.model_copy(update={"skip_if_running": True, "created_by": editor})
     edited = client_for(updated_task)
-    edited.room_get_state_event.return_value.content["revision"] = "edited"
-    assert updated_task.room_id is not None
-    runner = task_runner(edited, "daily", updated_task.room_id, Config(), runtime_paths(tmp_path))
+    edited.room_get_state_event.return_value.content = edited_content
+    runner = task_runner(edited, "daily", task.room_id, config, paths)
     journal = Mock(spec=EventJournalStore)
     runner.runtime.event_journal = lambda: journal
     edited.device_id = "REPLACEMENT_DEVICE"
@@ -628,6 +710,9 @@ async def test_policy_edit_preserves_frozen_transaction_and_device_hold(
     with suppress(asyncio.CancelledError):
         await runner.run_cron(updated_task)
     journal.scheduled_wake_evidence.assert_not_awaited()
+    if edit == "new-creator":
+        sent.assert_awaited_once()
+        return
     assert sent.await_count == 2
     first, retry = sent.await_args_list
     assert first.kwargs["transaction_id"] == retry.kwargs["transaction_id"]

@@ -699,7 +699,8 @@ async def test_pending_schedule_identity(
     assert await overlap(task_id=task_id) == journal_rows.ScheduledWakeEvidence()
     await admit(store, "$fresh-thread", kind=kind, sender=BOB, thread_id=None, content=content | identity)
     evidence = await overlap(task_id=task_id)
-    assert (evidence.owned or bool(evidence.direct_copies)) is matches
+    assert not evidence.owned
+    assert bool(evidence.queued) is matches
     assert await overlap(task_id="unrelated") == journal_rows.ScheduledWakeEvidence()
     await store.settle_many(("$fresh-thread",))
     assert await overlap(task_id=task_id) == journal_rows.ScheduledWakeEvidence()
@@ -757,9 +758,7 @@ async def test_pending_schedule_counts_selected_turn_before_reply(
         discovery_event_ids=(wake,) if is_alias else (),
         completed=False,
     )
-    await journal_store.backend.write(
-        partial(turn_rows.record_pending_turn, agent_name="worker", record=candidate, room_id=ROOM),
-    )
+    await journal_store.turn_records("worker").write(turn_rows.record_pending_turn, candidate, room_id=ROOM)
     assert (await journal_store.scheduled_wake_evidence(**scope)).owned
     await store.settle_many((wake,))
     assert not (await journal_store.scheduled_wake_evidence(**scope)).owned
@@ -784,7 +783,7 @@ async def test_pending_schedule_ignores_fenced_membership(journal_store: EventJo
         principal_ids=(principal_id,),
         owner_sender=BOB,
     )
-    assert (await overlap()).direct_copies
+    assert (await overlap()).queued
     store = journal_store.principal(principal_id)
     await admit_room_membership(store, ROOM, "leave")
     assert await overlap() == journal_rows.ScheduledWakeEvidence()
@@ -796,7 +795,7 @@ async def test_pending_schedule_ignores_fenced_membership(journal_store: EventJo
         sender=BOB,
         content={SOURCE_KIND_KEY: SCHEDULED_SOURCE_KIND, SCHEDULED_TASK_ID_KEY: "daily"},
     )
-    assert (await overlap()).direct_copies
+    assert (await overlap()).queued
 
 
 async def bodies(store: PrincipalStore, *, thread_id: str | None = None, limit: int = 50) -> list[str]:

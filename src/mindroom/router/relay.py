@@ -349,11 +349,12 @@ def _router_handoff_extra_content(
     if (automation_origin := automation_origin_from_content(event_content)) is not None:
         routed_extra_content[AUTOMATION_ORIGIN_KEY] = automation_origin
     task_id = event_content.get(SCHEDULED_TASK_ID_KEY)
-    if isinstance(task_id, str) and task_id and source_kind_from_content(event_content) == SCHEDULED_SOURCE_KIND:
+    source_kind = source_kind_from_content(event_content)
+    if isinstance(task_id, str) and task_id and source_kind == SCHEDULED_SOURCE_KIND:
         routed_extra_content[SCHEDULED_TASK_ID_KEY] = task_id
     if is_silent_wake_content(event_content):
         # The responder runs the same automation, quietly and without replying to the hidden wake.
-        routed_extra_content[SOURCE_KIND_KEY] = source_kind_from_content(event_content)
+        routed_extra_content[SOURCE_KIND_KEY] = source_kind
         routed_extra_content[SILENT_SCHEDULE_CLEARTEXT_KEY] = True
         routed_extra_content[SUPPRESS_PUSH_KEY] = True
         if SILENT_SCHEDULE_RUN_CONTENT_KEY in event_content:

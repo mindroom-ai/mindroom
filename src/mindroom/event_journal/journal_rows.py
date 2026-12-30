@@ -41,6 +41,7 @@ if TYPE_CHECKING:
 __all__ = [
     "TURN_BACKED_KIND_PLACEHOLDERS",
     "TURN_BACKED_KIND_VALUES",
+    "QueuedScheduledWake",
     "ScheduledWakeEvidence",
     "admitted_membership_owner",
     "admitted_thread_id",
@@ -571,11 +572,21 @@ def _journal_event(row: Row) -> JournalEvent:
 
 
 @dataclass(frozen=True, slots=True)
+class QueuedScheduledWake:
+    """One unsettled admission with no durable turn, reply, or approval owner yet."""
+
+    principal_id: str
+    sender: str
+    kind: EventKind
+    source: dict[str, object]
+
+
+@dataclass(frozen=True, slots=True)
 class ScheduledWakeEvidence:
-    """Owned work and local direct copies that have not been selected."""
+    """Owned work and, if nothing is owned, copies that have not been selected."""
 
     owned: bool = False
-    direct_copies: tuple[tuple[str, dict[str, object]], ...] = ()
+    queued: tuple[QueuedScheduledWake, ...] = ()
 
 
 def scheduled_wake_evidence(
@@ -596,7 +607,7 @@ def scheduled_wake_evidence(
     rows = transaction.fetchall(
         f"""
         WITH principals (principal_id, agent_name) AS (VALUES {principals})
-        SELECT events.event_id, events.principal_id, events.kind, events.source_json,
+        SELECT events.event_id, events.principal_id, events.kind, events.sender, events.source_json,
           (EXISTS (
               SELECT 1 FROM turns AS turn
               WHERE turn.agent_name = p.agent_name AND turn.room_id = events.room_id AND NOT turn.completed
@@ -627,17 +638,18 @@ def scheduled_wake_evidence(
         """,  # noqa: S608 - generated parameter markers and a fixed join
         (*bindings, room_id, owner_sender),
     )
-    direct = []
+    queued = []
     for row in rows:
-        if (source := _scheduled_task_wake_source(row, task_id)) is None:
+        kind = EventKind(row["kind"])
+        if (source := _scheduled_task_wake_source(row, kind, task_id)) is None:
             continue
-        if row["owned"] or row["kind"] == EventKind.ROUTE:
+        if row["owned"]:
             return ScheduledWakeEvidence(owned=True)
-        direct.append((str(row["principal_id"]), source))
-    return ScheduledWakeEvidence(direct_copies=tuple(direct))
+        queued.append(QueuedScheduledWake(row["principal_id"], row["sender"], kind, source))
+    return ScheduledWakeEvidence(queued=tuple(queued))
 
 
-def _scheduled_task_wake_source(row: Row, task_id: str) -> dict[str, object] | None:
+def _scheduled_task_wake_source(row: Row, kind: EventKind, task_id: str) -> dict[str, object] | None:
     try:
         source = json.loads(row["source_json"])
     except (TypeError, ValueError):
@@ -646,23 +658,17 @@ def _scheduled_task_wake_source(row: Row, task_id: str) -> dict[str, object] | N
     content = source.get("content") if isinstance(source, dict) else None
     if not isinstance(content, dict):
         return None
-    kind = row["kind"]
     if kind == EventKind.ROUTE:
-        # Only managed senders enter the journal as routes. Their admission survives a steward change.
+        # Only managed senders enter the journal as routes; this copy must also be addressed here.
         route = content.get(ROUTE_EVENT_TYPE)
         if not isinstance(route, dict) or route.get("entity") != matrix_user_of_principal(row["principal_id"]):
             return None
     origin = source_kind_from_content(content)
-    if origin == SILENT_SCHEDULE_SOURCE_KIND:
+    if kind == EventKind.SCHEDULE_TRIGGER or (kind == EventKind.ROUTE and origin == SILENT_SCHEDULE_SOURCE_KIND):
         run = content.get(SILENT_SCHEDULE_RUN_CONTENT_KEY)
-        matches = (
-            kind in (EventKind.SCHEDULE_TRIGGER, EventKind.ROUTE)
-            and isinstance(run, dict)
-            and run.get("task_id") == task_id
-        )
+        matches = origin == SILENT_SCHEDULE_SOURCE_KIND and isinstance(run, dict) and run.get("task_id") == task_id
     else:
-        matches = content.get(SCHEDULED_TASK_ID_KEY) == task_id and (
-            (kind == EventKind.ROUTE and automation_origin_from_content(content) == SCHEDULED_SOURCE_KIND)
-            or (kind in (EventKind.MESSAGE, EventKind.MEDIA) and origin == SCHEDULED_SOURCE_KIND)
-        )
+        if kind == EventKind.ROUTE:
+            origin = automation_origin_from_content(content)
+        matches = origin == SCHEDULED_SOURCE_KIND and content.get(SCHEDULED_TASK_ID_KEY) == task_id
     return source if matches else None

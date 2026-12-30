@@ -512,16 +512,17 @@ def build_edited_scheduled_workflow(
             _raise_schedule_edit_error("cron_expression is required for cron schedules")
         resolved_execute_at = None
 
-    message_value = (message if message is not None else existing_workflow.message).strip()
-    if not message_value:
+    message_value = existing_workflow.message if message is None else message.strip()
+    if not message_value.strip():
         _raise_schedule_edit_error("message cannot be empty")
-    description_value = (description if description is not None else existing_workflow.description).strip()
     return existing_workflow.model_copy(
         update={
             "execute_at": resolved_execute_at,
             "cron_schedule": cron_schedule,
             "message": message_value,
-            "description": description_value or message_value,
+            "description": existing_workflow.description
+            if description is None
+            else (description.strip() or message_value),
             "room_id": room_id,
             "silent": existing_workflow.silent if silent is None else silent,
             "skip_if_running": _validate_skip_if_running(
