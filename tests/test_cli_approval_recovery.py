@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import sys
 import time
 from dataclasses import replace
 from datetime import datetime
@@ -73,7 +74,7 @@ from mindroom.owner_run_options import (
 )
 from mindroom.prompts import BACKGROUND_JOBS_FOLLOW_UP_PROMPT
 from mindroom.providers.identity import model_identity
-from mindroom.providers.openai.client_video import MAX_VIDEO_RESULT_BYTES
+from mindroom.providers.openai.client_video import MAX_VIDEO_RESULT_BYTES, read_video
 from mindroom.reply_scope import current_span
 from mindroom.response_sources import ResponseSources
 from mindroom.response_turn import (
@@ -147,6 +148,7 @@ from tests.support.sessions import stored_session_state
 from tests.support.turn_deps import install_runtime_journal_support, unwrap_extracted_collaborator
 from tests.support.turn_inputs import message_origin
 from tests.support.turn_mocks import install_model_providers
+from tests.support.video import clip_bytes
 from tests.test_agent_cli_authority import _runtime_context, _turn_context
 from tests.test_agent_cli_shell_access import running_api  # noqa: F401 - pytest fixture
 from tests.test_agent_cli_standard_mode import _call_and_wait
@@ -1669,18 +1671,38 @@ async def test_bash_approval_checkpoint_keeps_finished_direct_sibling_and_its_re
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
-@pytest.mark.parametrize(("parent_granted", "budget_limit"), [(False, "calls"), (True, "bytes")])
+@pytest.mark.parametrize(
+    ("parent_granted", "budget_limit", "overlap"),
+    [
+        (False, "calls", None),
+        (True, "bytes", None),
+        *(
+            pytest.param(
+                True,
+                None,
+                overlap,
+                marks=pytest.mark.skipif(sys.platform != "linux", reason="The video decoder requires Linux"),
+            )
+            for overlap in ("completed", "approved", "mismatch")
+        ),
+    ],
+)
 async def test_cli_recovery_rechecks_saved_videos_and_keeps_the_checkpoint_budget(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     parent_granted: bool,
-    budget_limit: Literal["calls", "bytes"],
+    budget_limit: Literal["calls", "bytes"] | None,
+    overlap: Literal["completed", "approved", "mismatch"] | None,
 ) -> None:
     """Only vetted prompt and sibling videos reach the reporting attempt, with the reply's remaining budget."""
     parent = ("!parent:test", "$parent")
+    payload_bytes = clip_bytes() if overlap else b"local video"
     clip = Video(id="att_parent", content=b"parent video", mime_type="video/mp4")
-    sibling = replace(clip, id="att_sibling")
-    local = replace(clip, id="att_local", content=b"local video")
+    sibling = replace(clip, id="att_sibling", content=payload_bytes if overlap else clip.content)
+    local = replace(clip, id="att_local", content=payload_bytes)
+    overlap_id = local.id if overlap == "approved" else sibling.id if overlap else None
+    inline = Video(content=payload_bytes if overlap else b"inline video")
+    prompt_videos = [clip, inline]
     storage = tmp_path / "attachments"
     runtime = replace(
         _helper_runtime(tmp_path, cli_registry=TurnToolRegistry(), tools=["shell", "attachments"]),
@@ -1695,31 +1717,33 @@ async def test_cli_recovery_rechecks_saved_videos_and_keeps_the_checkpoint_budge
         (local, (runtime.room_id, runtime.resolved_thread_id)),
     ):
         assert isinstance(video.content, bytes)
-        assert (
-            register_bytes_attachment(
-                storage,
-                video.content,
-                kind="video",
-                attachment_id=video.id,
-                filename=f"{video.id}.mp4",
-                mime_type=video.mime_type,
-                room_id=room,
-                thread_id=thread,
-                sender=runtime.requester_id,
-            )
-            is not None
+        record = register_bytes_attachment(
+            storage,
+            video.content,
+            kind="video",
+            attachment_id=video.id,
+            filename=f"{video.id}.mp4",
+            mime_type=video.mime_type,
+            room_id=room,
+            thread_id=thread,
+            sender=runtime.requester_id,
         )
+        assert record is not None
+        if video.id == overlap_id:
+            prompt_videos.insert(0, replace(video, filepath=str(record.local_path), content=None))
     store = create_session_storage("helper", runtime.config, runtime.runtime_paths, runtime.execution_identity)
-    budget = (
-        VideoBudget(calls=8) if budget_limit == "calls" else VideoBudget(calls=1, result_bytes=MAX_VIDEO_RESULT_BYTES)
+    budget = VideoBudget(
+        calls={"calls": 8, "bytes": 1}.get(budget_limit or "", 0),
+        result_bytes=MAX_VIDEO_RESULT_BYTES if budget_limit == "bytes" else 0,
     )
-    inline = Video(content=b"inline video")
+    if overlap == "mismatch":
+        sibling = replace(sibling, content=b"different sibling bytes")
     persisted, session = await _checkpointed_batch(
         runtime,
         store,
-        Image(content=b"sibling image"),
+        Image(url="https://example.test/completed-sibling.png"),
         sibling_video=sibling,
-        prompt_videos=[clip, inline],
+        prompt_videos=prompt_videos,
         video_budget=budget,
     )
     assert persisted.video_budget == budget
@@ -1765,7 +1789,7 @@ async def test_cli_recovery_rechecks_saved_videos_and_keeps_the_checkpoint_budge
         cli_call=payload.to_dict(),
     )
     sent: list[dict[str, Any]] = []
-    decoder = AsyncMock(return_value={"duration_seconds": 1.0})
+    decoder = AsyncMock(wraps=read_video) if overlap else AsyncMock(return_value={"duration_seconds": 1.0})
     monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", decoder)
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -1781,7 +1805,13 @@ async def test_cli_recovery_rechecks_saved_videos_and_keeps_the_checkpoint_budge
                 natively=True,
             )
             assert recovered.video_budget == budget
-        if index in {1, 4}:
+            refs = offered_video_ids(body)
+            assert len(refs) == (4 if parent_granted else 2) - int(overlap == "mismatch")
+            assert "https://example.test/completed-sibling.png" in json.dumps(body)
+            # A verified pair leaves the original prompt slot readable; an ambiguous pair is not offered.
+            ref = refs[0] if overlap in {"completed", "approved"} else refs[-1]
+            output = [video_metadata_call(ref, "vmc_1", "call_meta_1")]
+        elif index == 4:
             output = [video_metadata_call(offered_video_ids(body)[-1], f"vmc_{index}", f"call_meta_{index}")]
         elif index == 2:
             output = []  # The resumed reply must retry its empty answer without resetting the budget.
@@ -1812,16 +1842,30 @@ async def test_cli_recovery_rechecks_saved_videos_and_keeps_the_checkpoint_budge
     assert isinstance(result, CompletedApprovalRun)
     assert result.response_text.endswith("Done")
     assert len(sent) == 3
-    assert len(offered_video_ids(sent[0])) == (4 if parent_granted else 2)
     [receipt] = [item for item in sent[1]["input"] if item.get("type") == "video_metadata_call_output"]
-    assert "exhausted" in receipt["output"]
-    decoder.assert_not_awaited()
+    if overlap:
+        assert receipt["output"] == {
+            "duration_seconds": 2,
+            "width": 64,
+            "height": 32,
+            "source_fps": 4,
+            "has_audio": False,
+        }
+        decoder.assert_awaited_once_with(payload_bytes, None, limit=MAX_VIDEO_RESULT_BYTES)
+        decoder.reset_mock()
+    else:
+        assert "exhausted" in receipt["output"]
+        decoder.assert_not_awaited()
     saved = store.get_run(persisted.run_id)
     assert saved is not None
     assert saved.video_budget == budget
     completed = store.list_runs(runtime.session_id)[-1]
-    expected = replace(budget, overflowed=True) if budget_limit == "calls" else replace(budget, calls=2)
-    assert completed.video_budget == expected
+    if overlap:
+        assert completed.video_budget.calls == 1
+        assert completed.video_budget.result_bytes > 0
+    else:
+        expected = replace(budget, overflowed=True) if budget_limit == "calls" else replace(budget, calls=2)
+        assert completed.video_budget == expected
     link_response_event(store, session.session_id, completed.run_id, "$response")
     scope = HistoryScope("agent", "helper")
     assert recover_interrupted_turn(store, session.session_id, scope, {source}, natively=True).video_budget is None

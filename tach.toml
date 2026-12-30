@@ -17191,6 +17191,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.agent_cli.cli_approval_recovery"
 depends_on = [
+    "mindroom.tool_system.media_attachments",
     "mindroom.owner_run_options",
     "mindroom.turn_origin",
     "mindroom.turn_restrictions",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import AsyncExitStack
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -42,6 +43,7 @@ from mindroom.tool_system.agent_tool_calls import AgentToolCallMedia, AgentToolC
 from mindroom.tool_system.cli_events import stream_cli_events
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation
+from mindroom.tool_system.media_attachments import reusable_inline_video_attachment
 from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.tool_environment import worker_env_scope
 from mindroom.turn_continuation import continuation_decision_from_tools
@@ -49,13 +51,14 @@ from mindroom.turn_origin import TurnIntent
 from mindroom.turn_restrictions import NO_TOOLS_DENIAL_MESSAGE, restamp_derived_turn_restrictions
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Sequence
 
     from mindroom.agent_cli.approval import CliApprovalCall
     from mindroom.agent_cli.turn import LiveTurnTools
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.event_journal.approval_continuations import ApprovalContinuation
     from mindroom.llm.events import ReportedCall
+    from mindroom.llm.media import Video
     from mindroom.llm.runs import RunRecord
     from mindroom.run_storage import RunStorage
     from mindroom.streaming import ProgressPublisher
@@ -73,6 +76,21 @@ class ApprovalTurn:
     ctx: ResponseTurnContext
     presentation: CollectedStreamPresentation
     resume: TurnResume
+
+
+def _omit_redundant_video_views(
+    context: ToolRuntimeContext,
+    prompt_videos: Sequence[Video],
+    tool_videos: tuple[Video, ...],
+) -> tuple[Video, ...]:
+    """Keep the prompt's retained original rather than flattening a verified inline view alongside it."""
+    paths = {video.id: video.filepath for video in prompt_videos if video.filepath is not None}
+    return tuple(
+        video
+        for video in tool_videos
+        if (path := paths.get(video.id)) is None
+        or reusable_inline_video_attachment(context, video, filepath=path) is None
+    )
 
 
 async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed recovery attempt
@@ -324,7 +342,19 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
             tool_trace=tuple(presentation.tool_trace),
         )
     switch = decision.continuation
-    sources = (turn.media or MediaInputs(), *completed_messages)
+    prompt_media = turn.media or MediaInputs()
+    sources = (prompt_media, *completed_messages)
+    tool_videos = (
+        *(item for message in completed_messages for item in message.videos or ()),
+        *(item for media in media_results for item in media.videos),
+    )
+    if prompt_media.videos and tool_videos:
+        tool_videos = await asyncio.to_thread(
+            _omit_redundant_video_views,
+            runtime_context,
+            prompt_media.videos,
+            tool_videos,
+        )
     # Denied, outer-Bash and delegated outcomes changed the presentation without a live event.
     await presentation.publish(progress)
     return ApprovalTurn(
@@ -351,10 +381,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
                     *(item for source in sources for item in source.audio or ()),
                     *(item for media in media_results for item in media.audios),
                 ),
-                videos=(
-                    *(item for source in sources for item in source.videos or ()),
-                    *(item for media in media_results for item in media.videos),
-                ),
+                videos=(*prompt_media.videos, *tool_videos),
                 files=(
                     *(item for source in sources for item in source.files or ()),
                     *(item for media in media_results for item in media.files),

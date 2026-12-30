@@ -95,12 +95,18 @@ def _scoped_video_record(
     return allowed[0] if allowed else None
 
 
-def reusable_inline_video_attachment(context: ToolRuntimeContext, video: Video) -> str | None:
-    """Return the existing retained handle only when it authorizes these exact inline bytes."""
+def reusable_inline_video_attachment(
+    context: ToolRuntimeContext,
+    video: Video,
+    *,
+    filepath: str | None = None,
+) -> str | None:
+    """Return the granted retained handle for these exact bytes and, if supplied, filepath."""
     if (
         not isinstance(video.content, bytes)
         or video.id in context.runtime_media_attachments
         or (record := _scoped_video_record(context, video.id, require_grant=True)) is None
+        or (filepath is not None and filepath != str(record.local_path))
         or record.content_sha256 != sha256(video.content).hexdigest()
     ):
         return None
