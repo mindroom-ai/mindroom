@@ -7837,23 +7837,40 @@ class _FailingOwnKeyBridge(FakeBridge):
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("deliver_frame_keys")
-async def test_first_own_key_failure_notifies_and_rejoins(tmp_path: Path) -> None:
-    """A failure in the real start path never starts speech on the failed bridge."""
+@pytest.mark.parametrize("disconnect_fails", [False, True], ids=["clean-stop", "failed-disconnect"])
+async def test_first_own_key_failure_notifies_and_rejoins(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    disconnect_fails: bool,
+) -> None:
+    """A failed first key install must retry even when disconnect fails during cleanup."""
     client = _client()
     room = _room(encrypted=True)
     client.rooms = {ROOM_ID: room}
     client.room_send.return_value = nio.RoomSendResponse("$notice", ROOM_ID)
-    failed, fresh = _FailingOwnKeyBridge(0), FakeBridge()
+    media = _FakeE2EERoom()
+    install = Mock(side_effect=RuntimeError("synthetic first key install failure"))
+    monkeypatch.setattr(media.e2ee_manager.key_provider, "set_key", install)
+    if disconnect_fails:
+        media.disconnect.side_effect = RuntimeError("synthetic SDK disconnect failure")
+    monkeypatch.setattr("livekit.rtc.Room", lambda: media)
+    failed = RealtimeVoiceBridge(local_identity=f"{BOT_USER}:{BOT_DEVICE}", e2ee_enabled=True)
+    start_agent = AsyncMock()
+    monkeypatch.setattr(failed, "start_agent", start_agent)
+    fresh = FakeBridge()
     bridges = iter((failed, fresh))
     manager = _manager(client, failed, tmp_path, bridge_factory=lambda *_: next(bridges))
     delays = _record_retry_delays(manager)
 
     try:
-        await _reconcile_roster(manager, client, room, _remote_member_event())
-        await _settle_call_recovery(manager)
+        with capture_logs() as logs:
+            await _reconcile_roster(manager, client, room, _remote_member_event())
+            await _settle_call_recovery(manager)
 
-        assert failed.close_count == 1
-        assert failed.agent_options is None
+        media.disconnect.assert_awaited_once()
+        start_agent.assert_not_called()
+        cleanup_errors = [log["error"] for log in logs if log["event"] == "call_session_cleanup_failed"]
+        assert cleanup_errors == (["synthetic SDK disconnect failure"] if disconnect_fails else [])
         assert fresh.agent_options is not None
         assert _own_indices(fresh) == [0]
         assert delays == [1.0]

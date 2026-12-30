@@ -321,6 +321,10 @@ class CallSession:
             preparing.cancel()
         try:
             await self.stop()
+        except Exception:
+            # The manager logs the tracked stop failure separately; preserve the startup outcome.
+            if self.deps.on_stop_started is None:
+                raise
         finally:
             if preparing is not None:
                 # The real agent build finishes before it takes a cancellation, and none may outlive the start.
