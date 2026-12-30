@@ -36,7 +36,7 @@ from mindroom.history.summary_call import (
 from mindroom.history.summary_focus import focused_summary_budget, format_compaction_focus, format_summary_body_budget
 from mindroom.history.summary_fork import prepare_fork_request
 from mindroom.history.summary_input import build_summary_input, minimum_summary_input_tokens, whole_run_input_tokens
-from mindroom.history.types import COMPACTION_SUMMARY_MIN_INPUT_TOKENS
+from mindroom.history.types import COMPACTION_SUMMARY_MIN_INPUT_TOKENS, replayed_summary_text
 from mindroom.llm.errors import (
     NOT_REROUTABLE_CODES,
     AuthenticationFailed,
@@ -776,8 +776,19 @@ async def summarize_runs(
             raise RuntimeError(msg)
         summary, serving_name = chunk.summary, chunk.model_name
         remaining = remaining[len(chunk.included_runs) :]
-        if remaining and on_intermediate_chunk is not None and not await on_intermediate_chunk(chunk):
-            on_intermediate_chunk = None
+        if remaining and on_intermediate_chunk is not None:
+            # A saved summary must leave room for fresh history after XML escaping.
+            route = state.current_model
+            next_input = await asyncio.to_thread(
+                build_summary_input,
+                previous_summary=replayed_summary_text(summary),
+                compacted_runs=remaining[:1],
+                max_input_tokens=route.input_budget_tokens,
+                history_settings=summarizer.history_settings,
+                token_estimator=route.estimate,
+            )
+            if not next_input.included_runs or not await on_intermediate_chunk(chunk):
+                on_intermediate_chunk = None
     assert summary is not None
     return summary, serving_name
 
