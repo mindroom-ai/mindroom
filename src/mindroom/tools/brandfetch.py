@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from mindroom.logging_config import omit_httpx_request_path
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.declarations import (
     ConfigField,
@@ -108,7 +109,9 @@ class _BrandfetchTools(Toolkit):
         try:
             url, headers, params = self._request_spec(action, query)
             with httpx.Client(timeout=self.timeout) as client:
-                response = client.get(url, headers=headers, params=params)
+                request = client.build_request("GET", url, headers=headers, params=params)
+                with omit_httpx_request_path(request.url):
+                    response = client.send(request)
                 response.raise_for_status()
                 return json_dumps(response.json())
         except httpx.HTTPStatusError as exc:

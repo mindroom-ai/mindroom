@@ -19752,6 +19752,7 @@ depends_on = [
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
     "mindroom.tools.native_helpers",
+    "mindroom.logging_config",
 ]
 
 [[modules]]

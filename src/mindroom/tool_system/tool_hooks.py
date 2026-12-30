@@ -778,20 +778,19 @@ def _record_failure(
             correlation_id=resolved_context.correlation_id,
         )
         return
-    error_label = None if summary else exception_log_label(error)
-    if (
-        summary is None
-        and error_label is None
-        and any(isinstance(value, str) and value for value in (args.get("query"), args.get("search_query")))
-    ):
-        # Workers can return query-bearing errors as plain RuntimeErrors, without their original type.
-        error_label = type(error).__name__
+    error_message = failure_record.error_message
+    if summary is None:
+        if label := exception_log_label(error):
+            error_message = label
+        elif any(isinstance(value, str) and value for value in (args.get("query"), args.get("search_query"))):
+            # Workers can return query-bearing errors as plain RuntimeErrors, without their original type.
+            error_message = type(error).__name__
     logger.warning(
         "tool_call_failed",
         tool_name=tool_name,
         agent_name=resolved_context.agent_name,
         error_type=type(error).__name__ if summary else failure_record.error_type,
-        error_message=error_label or failure_record.error_message,
+        error_message=error_message,
         duration_ms=failure_record.duration_ms,
         correlation_id=resolved_context.correlation_id,
         channel=resolved_context.channel,

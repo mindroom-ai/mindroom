@@ -1119,7 +1119,12 @@ async def test_detached_team_events_load_off_loop_and_close_under_run_context(
 
     def observe_run_context() -> None:
         assert getattr(get_helper_usage_owner(), "session_id", None) == "detached-session"
-        assert current_ai_policy_scope() == AIPolicyScope(frozenset({"local"}), "teams.squad", ("writer",))
+        assert current_ai_policy_scope() == AIPolicyScope(
+            frozenset({"local"}),
+            "teams.squad",
+            ("writer",),
+            team_rosters=(("squad", ("writer",)),),
+        )
         scope = current_shell_background_scope()
         assert current_execution_identity() == identity
         assert current_llm_request_log_context()["agent_id"] == "team/squad"

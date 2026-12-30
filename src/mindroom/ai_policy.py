@@ -159,10 +159,10 @@ def agent_ai_policy_scope(config: Config, agent_name: str) -> Iterator[None]:
     """Bind the agent's allowlist from the supplied live configuration."""
     if (agent := config.agents.get(agent_name)) is None:
         outer = current_ai_policy_scope()
-        with rebind_ai_policy_scope(replace(outer, logging_attribution_incomplete=True) if outer else None):
-            yield
-        return
-    with _narrow_ai_policy_scope(agent.allow_ai_tags, label=f"agents.{agent_name}", principals=(agent_name,)):
+        scope = rebind_ai_policy_scope(replace(outer, logging_attribution_incomplete=True) if outer else None)
+    else:
+        scope = _narrow_ai_policy_scope(agent.allow_ai_tags, label=f"agents.{agent_name}", principals=(agent_name,))
+    with scope:
         yield
 
 
@@ -204,12 +204,13 @@ def subagent_widens_ai_policy_scope(config: Config, caller_name: str, agent_name
 
 def team_ai_policy_scope(config: Config, member_names: Sequence[str], *, team_name: str | None = None) -> _Scope:
     """Bind the intersection of the participating members' live allowlists."""
-    label = f"teams.{team_name}" if team_name else ", ".join(member_names)
+    roster = tuple(member_names)
+    label = f"teams.{team_name}" if team_name else ", ".join(roster)
     return _narrow_ai_policy_scope(
-        _principal_allowlist(config, member_names),
+        _principal_allowlist(config, roster),
         label=label,
-        principals=tuple(member_names),
-        team_rosters=((team_name, tuple(member_names)),),
+        principals=roster,
+        team_rosters=((team_name, roster),),
     )
 
 

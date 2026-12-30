@@ -13,6 +13,7 @@ import re
 import sys
 import traceback
 from collections.abc import Mapping
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
@@ -23,11 +24,12 @@ import structlog
 from mindroom.redaction import REDACTED, REPORT_VIEW_LINK_SEGMENT, redact_log_event, redact_sensitive_text
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
     from contextlib import AbstractContextManager
     from types import TracebackType
     from typing import TextIO
 
+    import httpx
     from structlog.typing import ExceptionRenderer, ExcInfo, Processor
 
     from mindroom.constants import RuntimePaths
@@ -40,6 +42,7 @@ __all__ = [
     "exception_log_fields",
     "exception_log_label",
     "get_logger",
+    "omit_httpx_request_path",
     "setup_logging",
     "setup_subprocess_logging",
     "subprocess_logging_env",
@@ -147,8 +150,21 @@ def _scrub_request_record(record: logging.LogRecord) -> bool:
     return True
 
 
+_PRIVATE_HTTPX_URL: contextvars.ContextVar[httpx.URL | None] = contextvars.ContextVar("private_httpx_url", default=None)
+
+
+@contextmanager
+def omit_httpx_request_path(url: httpx.URL) -> Iterator[None]:
+    """Mark this request's URL object as carrying a private path until the request finishes."""
+    token = _PRIVATE_HTTPX_URL.set(url)
+    try:
+        yield
+    finally:
+        _PRIVATE_HTTPX_URL.reset(token)
+
+
 def _scrub_httpx_request_record(record: logging.LogRecord) -> bool:
-    """Remove the query without changing the URL type used by existing path-token filters."""
+    """Copy typed URL arguments without queries or source-marked private paths."""
     if not isinstance(record.args, tuple) or not record.args:
         return True
     if record.name == "httpx":
@@ -156,7 +172,13 @@ def _scrub_httpx_request_record(record: logging.LogRecord) -> bool:
     else:
         from httpx2 import URL  # noqa: PLC0415 - keep clients out of logging startup
 
-    record.args = tuple(arg.copy_with(query=None) if isinstance(arg, URL) else arg for arg in record.args)
+    private_url = _PRIVATE_HTTPX_URL.get()
+    record.args = tuple(
+        (arg.copy_with(raw_path=b"/") if arg is private_url else arg.copy_with(query=None))
+        if isinstance(arg, URL)
+        else arg
+        for arg in record.args
+    )
     return True
 
 
@@ -688,9 +710,13 @@ def exception_frames(error: BaseException) -> list[str]:
 
 def exception_log_fields(error: BaseException) -> dict[str, object]:
     """Describe an exception for ordinary logs without retaining its text or traceback object."""
+    try:
+        shape = text_shape(str(error))
+    except Exception:
+        shape = None  # A broken exception formatter must not interrupt failure handling.
     return {
         "error_type": type(error).__name__,
-        "error_shape": text_shape(str(error)),
+        "error_shape": shape,
         "error_frames": exception_frames(error),
     }
 

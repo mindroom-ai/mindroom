@@ -33,11 +33,10 @@ def _ordinary_text_allowed(*, allow_team: bool) -> bool:
         return False
     if live is None or not live.debug.log_llm_requests or any(name not in live.agents for name in scope.principals):
         return False
-    if not all(
-        roster and (name is None or ((team := live.teams.get(name)) is not None and set(team.agents) == set(roster)))
-        for name, roster in scope.team_rosters
-    ):
-        return False
+    for name, roster in scope.team_rosters:
+        team = live.teams.get(name) if name is not None else None
+        if not roster or (name is not None and (team is None or set(team.agents) != set(roster))):
+            return False
     identity = current_execution_identity()
     return (
         identity is None
