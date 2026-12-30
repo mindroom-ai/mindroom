@@ -119,10 +119,10 @@ class _DuckDbTools(Toolkit):
 
     def duckdb_run_query(self, query: str) -> str:
         """Run a single DuckDB SQL query and return CSV-formatted output."""
-        formatted_sql = first_sql_statement(query)
-        if not formatted_sql:
-            return "Error: SQL query is empty"
         try:
+            formatted_sql = first_sql_statement(query)
+            if not formatted_sql:
+                return "Error: SQL query is empty"
             return self._execute_sql(formatted_sql)
         except Exception as exc:
             return str(exc)

@@ -179,7 +179,15 @@ def escape_sql_literal(value: str) -> str:
 
 def first_sql_statement(query: str) -> str:
     """Strip backticks and keep only the first semicolon-delimited SQL statement."""
-    return query.replace("`", "").split(";")[0].strip()
+    from duckdb import token_type, tokenize  # noqa: PLC0415 - keep DuckDB optional for non-SQL toolkits
+
+    sql = query.replace("`", "")
+    # DuckDB reports UTF-8 byte offsets, not Python character indices.
+    sql_bytes = sql.encode("utf-8")
+    for offset, token in tokenize(sql):
+        if token == token_type.operator and sql_bytes.startswith(b";", offset):
+            return sql_bytes[:offset].decode("utf-8").strip()
+    return sql.strip()
 
 
 def require_non_empty(value: str | None, field_name: str) -> str:
