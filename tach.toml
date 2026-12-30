@@ -5068,7 +5068,7 @@ expose = [
 path = "mindroom.workflow_runs.view"
 depends_on = [
     "mindroom.live_frames.subagents",
-    "mindroom.live_frames.workflow",
+    "mindroom.workflow_runs.live_publisher",
     "mindroom.matrix.event_types",
     "mindroom.script_runs.faults",
     "mindroom.workflow_runs.answers",
@@ -15107,10 +15107,10 @@ depends_on = [
     "mindroom.background_tasks",
     "mindroom.logging_config",
 ]
-visibility = ["mindroom.delegation.lifecycle", "mindroom.live_frames.workflow", "mindroom.workflow_runs.view"]
+visibility = ["mindroom.delegation.lifecycle", "mindroom.workflow_runs.live_publisher", "mindroom.workflow_runs.view"]
 
 [[modules]]
-path = "mindroom.live_frames.workflow"
+path = "mindroom.workflow_runs.live_publisher"
 depends_on = [
     "mindroom.live_frames.subagents",
     "mindroom.matrix.event_types",
@@ -22996,7 +22996,7 @@ depends_on = [
 path = "mindroom.script_runs.faults"
 depends_on = []
 visibility = [
-    "mindroom.live_frames.workflow",
+    "mindroom.workflow_runs.live_publisher",
     "mindroom.script_runs.broker",
     "mindroom.workflow_runs.nodes",
     "mindroom.workflow_runs.view",

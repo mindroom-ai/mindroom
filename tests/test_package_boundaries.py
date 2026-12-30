@@ -80,7 +80,6 @@ ALLOWED_BIDIRECTIONAL_PACKAGE_PAIRS = frozenset(
         ("history", "usage"),
         ("hooks", "tool_system"),
         ("judgment", "tool_system"),
-        ("live_frames", "workflow_runs"),
         ("matrix", "router"),
         ("mcp", "oauth"),
         ("mcp", "tool_system"),
