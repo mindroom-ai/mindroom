@@ -2911,13 +2911,12 @@ async def test_ineligible_historical_chunks_stay_in_memory_until_the_final_fold(
     record = await _run(agent, "Do the task")
 
     assert len(summary_calls.inputs) > 1
+    assert (oversized in summary_calls.inputs[1]) == (ineligible == "oversize")
     if ineligible == "scheduled limit":
         assert [str(message.content).split()[0] for message in model.requests[0].messages if message.from_history] == [
             "FIRST-HISTORY",
             "SECOND-HISTORY",
         ]
-    elif ineligible == "oversize":
-        assert oversized in summary_calls.inputs[1]
     assert [type(event) for event in lifecycle.events] == [CompactionLifecycleStart, CompactionOutcome]
     assert len(summary_rows_of(storage, TEST_AGENT_SCOPE.key)) == 1
     assert [fold.run_id for fold in folds_of(storage, TEST_AGENT_SCOPE.key)] == [record.run_id]
