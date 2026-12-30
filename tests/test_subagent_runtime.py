@@ -791,7 +791,7 @@ async def test_a_stopped_subagent_job_whose_requesters_access_stays_unresolved_e
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Access that a synced bot's rooms never resolve ends the job after a bounded wait, without running it."""
+    """Access gets a bounded wait in each process, without starting the job or persisting the timer."""
     config = managed_team_config(tmp_path)
     for entity in (config.agents["lead"], config.agents["worker"], config.teams["team"]):
         entity.access = ResponderAccessConfig(current_room_members=True)
@@ -799,39 +799,45 @@ async def test_a_stopped_subagent_job_whose_requesters_access_stays_unresolved_e
     paths = test_runtime_paths(tmp_path)
     bot = MagicMock(running=True, first_sync_complete=True, admit_job_follow_up=AsyncMock())
     bot.client.rooms.__contains__.return_value = True
-    coordinator = ToolJobRuntimeCoordinator(
+    template = ToolJobRuntimeCoordinator(
         runtime_paths=paths,
         config_provider=lambda: config,
         bot_provider=lambda _: bot,
         agent_reply_memberships=ResolvingMembership(),
         journal_provider=partial(tool_job_journal, paths.storage_root),
     )
-    coordinator._publisher = AsyncMock()
+    clock = MagicMock()
+    monkeypatch.setattr(runtime_module, "asyncio", MagicMock(wraps=asyncio, get_running_loop=lambda: clock))
     prepare = AsyncMock()
     monkeypatch.setattr(runtime_module, "continued_subagent_job", prepare)
     monkeypatch.setattr(delegation_recovery, "interrupt_child", AsyncMock())
     await write_saved_job(tmp_path, job.job_id, json.dumps(asdict(job)))
-    coordinator._runtime = runtime = await tool_job_runtime(
-        tmp_path,
-        grant=coordinator._grant,
-        cancel=coordinator._interrupt,
-        continues=runtime_module._is_subagent_job,
-    )
-    try:
-        await runtime.recover()
-        coordinator._recovered = True
-        await coordinator._reconcile()
-        assert [waiting.job_id for waiting in runtime.awaiting_continuation()] == [job.job_id]
-        monkeypatch.setattr(runtime_module, "_ACCESS_WAIT_SECONDS", 0)
-        with capture_logs() as logs:
+    for start in (0, 600):
+        coordinator = replace(template)
+        coordinator._publisher = AsyncMock()
+        coordinator._runtime = runtime = await tool_job_runtime(
+            tmp_path,
+            grant=coordinator._grant,
+            cancel=coordinator._interrupt,
+            continues=runtime_module._is_subagent_job,
+        )
+        try:
+            clock.time.return_value = start
+            await runtime.recover()
+            coordinator._recovered = True
             await coordinator._reconcile()
-        assert runtime._entries[job.job_id].job.status == "interrupted"
-        assert [log["reason"] for log in logs if "reason" in log] == [
-            "its requester's access stayed unresolved after the bot's first sync",
-        ]
-        prepare.assert_not_awaited()
-    finally:
-        await runtime.shutdown()
+            assert [waiting.job_id for waiting in runtime.awaiting_continuation()] == [job.job_id]
+            if start:
+                clock.time.return_value = start + 600
+                with capture_logs() as logs:
+                    await coordinator._reconcile()
+                assert runtime._entries[job.job_id].job.status == "interrupted"
+                assert [log["reason"] for log in logs if "reason" in log] == [
+                    "its requester's access stayed unresolved after the bot's first sync",
+                ]
+        finally:
+            await runtime.shutdown()
+    prepare.assert_not_awaited()
 
 
 @pytest.mark.asyncio

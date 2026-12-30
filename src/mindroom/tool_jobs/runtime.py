@@ -2524,9 +2524,9 @@ class ToolJobRuntime:
     async def cancel_stopped_reply(self, reply_id: str) -> None:
         """Refuse a stopped reply's jobs every later approval, and cancel those waiting on cards, which denies them.
 
-        A job whose approved call already runs keeps running; any other is cancelled when it next asks or is answered.
-        A job a restart continued is such a job again. One that still waits to be continued ends when its turn to
-        continue comes (`continue_stopped`), and no later restart continues a stopped reply's job (`_keeps`).
+        A working job, including one already continued by a restart, keeps running until its next approval. A job
+        still waiting to continue ends without waiting for room or access readiness, and no later restart continues
+        it (`_keeps`).
         """
         stopped = [entry for entry in self._entries.values() if entry.job.reply_id == reply_id]
         # Marked before the lock, so a decision already waiting for the lock is refused too.
@@ -2534,8 +2534,12 @@ class ToolJobRuntime:
             entry.control.reply_stopped = True
         async with self._lock:
             for entry in stopped:
-                if entry.job.status == "awaiting_approval" and not self._shutting_down:
+                if self._shutting_down:
+                    break
+                if entry.job.status == "awaiting_approval":
                     await self._request_cancel(entry)
+                elif entry.interruption is not None and self._awaits_continuation(entry):
+                    await self._publish_outcome(entry, entry.interruption)
 
     async def _request_cancel(
         self,

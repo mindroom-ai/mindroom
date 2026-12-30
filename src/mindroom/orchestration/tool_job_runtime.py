@@ -109,7 +109,7 @@ logger = get_logger(__name__)
 # How long the worker sleeps between passes without a change, which also sets how soon a running job past its grace is listed.
 _RETRY_SECONDS = 5.0
 _SHUTDOWN_PUBLICATION_TIMEOUT_SECONDS = 2.0
-# How long a stopped subagent job waits for its requester's access to resolve once its bot has synced.
+# How long a stopped subagent job waits for its requester's access once its bot and room are ready.
 _ACCESS_WAIT_SECONDS = 600.0
 _REFUSED_NOT_AUTHORIZED = "Tool execution is no longer authorized for this caller."
 _REFUSED_RUNTIME_UNAVAILABLE = "This tool is currently unavailable in the current runtime."
@@ -709,7 +709,7 @@ class ToolJobRuntimeCoordinator:
 
     async def _continue_stopped_job(self, runtime: ToolJobRuntime, job: BackgroundJob) -> None:
         """Continue one stopped job, end it, or leave it for a later pass while its bot or its access is not ready."""
-        bot = self._ready_bot(job)
+        bot = await self._ready_bot(job)
         if bot is None:
             return
         if isinstance(bot, str):
@@ -738,29 +738,71 @@ class ToolJobRuntimeCoordinator:
                 spec = None
             await runtime.continue_stopped(job.job_id, spec)
 
-    def _ready_bot(self, job: BackgroundJob) -> AgentBot | str | None:
+    async def _ready_bot(self, job: BackgroundJob) -> AgentBot | str | None:
         """Return the bot a stopped job continues under, why the job ends instead, or None while the job waits.
 
-        A bot is ready once it has completed its first sync: by then its client holds the rooms it is in, and
-        room-backed reply grants can resolve, which the first pass runs too early for. A bot that is only late keeps
-        its job waiting; one whose start failed for good, or that is no longer in the job's room, ends it. Access
-        that stays unresolved under a synced bot, as a grant room its control client left does, ends the job after a
-        bounded wait; access proven gone is revocation's to cancel.
+        Wait for the bot and the job's room before checking access. Classic sync supplies the joined rooms on first
+        sync; Sliding Sync can omit them and must observe this room on the current session. Access that stays
+        unresolved under a ready bot ends the job after a bounded wait; access proven gone is revocation's to cancel.
         """
         recipient = job.owner.recipient
         if self.entity_unavailable(recipient):
             return f"the bot of {recipient!r} could not start"
         bot = self.bot_provider(recipient)
-        if bot is None or not bot.running or not bot.first_sync_complete or bot.client is None:
+        if bot is None or not bot.running or not bot.first_sync_complete or (client := bot.client) is None:
             return None
-        if job.owner.room_id not in bot.client.rooms:
-            return f"the bot of {recipient!r} is no longer in the job's room"
+        room_id = job.owner.room_id
+        config = self.config_provider()
+        ready = (
+            await self._sliding_room_ready(recipient, bot, client, room_id, config)
+            if room_id is not None and config.matrix_sync.mode == "sliding"
+            else room_id in client.rooms
+        )
+        if ready is not True:
+            return None if ready is None else f"the bot of {recipient!r} is no longer in the job's room"
         grant = self._grant(job)
         if grant == "allowed":
             return bot
         now = asyncio.get_running_loop().time()
         if grant == "pending" and now - self._unresolved_since.setdefault(job.job_id, now) >= _ACCESS_WAIT_SECONDS:
             return "its requester's access stayed unresolved after the bot's first sync"
+        return None
+
+    async def _sliding_room_ready(
+        self,
+        recipient: str,
+        bot: AgentBot,
+        client: nio.AsyncClient,
+        room_id: str,
+        config: Config,
+    ) -> bool | None:
+        """True for a ready room, False for a confirmed departure, or None while room state is unresolved."""
+
+        def current() -> bool:
+            return (
+                bot.running
+                and bot.accepting_work
+                and bot.first_sync_complete
+                and bot.client is client
+                and self.bot_provider(recipient) is bot
+                and self.config_provider() is config
+            )
+
+        if not current():
+            return None
+        # Neither an omitted room nor a restored nio room proves this session's membership.
+        room = client.rooms.get(room_id)
+        if room is not None and await bot.has_initial_room_state(room_id):
+            if await bot.is_room_retained(room_id) and current() and client.rooms.get(room_id) is room:
+                return True
+            return None
+        joined = await bot.current_joined_room_ids()
+        if joined is None or not current():
+            return None
+        if room_id not in joined:
+            return False
+        if await bot.is_room_retained(room_id) and current():
+            await bot.ensure_sliding_room_subscription(room_id)
         return None
 
     def _conversation_context(self, bot: AgentBot, job: BackgroundJob) -> ToolRuntimeContext | None:
