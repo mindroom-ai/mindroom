@@ -8401,7 +8401,7 @@ visibility = [
     "mindroom.reminders.delivery",
     "mindroom.scheduling.runtime",
     "mindroom.scheduling.tasks",
-    "mindroom.thread_tag_vocabulary",
+    "mindroom.thread_summary.tag_vocabulary",
     "mindroom.thread_tags",
 ]
 
@@ -8412,7 +8412,7 @@ visibility = [
     "mindroom.legacy_thread_tags",
     "mindroom.matrix.client_session",
     "mindroom.thread_tags",
-    "mindroom.thread_tag_vocabulary",
+    "mindroom.thread_summary.tag_vocabulary",
     "mindroom.custom_tools.room_read_history",
     "mindroom.matrix.thread_fork_access",
     "mindroom.orchestration.plugin_http_runtime",
@@ -9529,7 +9529,7 @@ depends_on = [
 ]
 
 [[modules]]
-path = "mindroom.thread_tag_vocabulary"
+path = "mindroom.thread_summary.tag_vocabulary"
 depends_on = [
     "mindroom.matrix.history_visibility",
     "mindroom.constants",
@@ -12000,7 +12000,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.thread_summary.schedule"
-depends_on = ["mindroom.thread_summary.state", "mindroom.thread_tag_vocabulary"]
+depends_on = ["mindroom.thread_summary.state", "mindroom.thread_summary.tag_vocabulary"]
 
 [[modules]]
 path = "mindroom.thread_summary.generation"
@@ -12035,7 +12035,7 @@ depends_on = [
     "mindroom.thread_summary.notices",
     "mindroom.thread_summary.schedule",
     "mindroom.thread_summary.state",
-    "mindroom.thread_tag_vocabulary",
+    "mindroom.thread_summary.tag_vocabulary",
     "mindroom.thread_tags",
     "mindroom.logging_config",
     "mindroom.requester_identity",
