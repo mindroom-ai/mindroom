@@ -62,7 +62,7 @@ class RequestLog:
 
     model_name: str
     configured_provider: str
-    debug_config: Callable[[], DebugConfig | None]
+    debug_config: Callable[[], DebugConfig | None] = field(repr=False)
     storage_root: Path
     codex_usage_scope: str | None = None
     claude_explicit_profile: bool = False
