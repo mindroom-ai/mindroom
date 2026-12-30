@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 from mindroom.delegation.lifecycle import running_child_job_turn
 from mindroom.delegation.state import child_execution_identity
 from mindroom.dispatch_source import is_automation_source_kind
+from mindroom.event_journal.tool_jobs import SOURCE_TURN_FIELDS, SOURCE_TURN_KEY, validate_source_turn
 from mindroom.reply_lifecycle import SOURCES_PENDING_OUTCOMES, ReplyState
 from mindroom.reply_scope import current_span
 from mindroom.tool_jobs.control import job_owns_execution
@@ -17,11 +18,8 @@ from mindroom.tool_jobs.detached import current_detached_job_turn
 from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_jobs.legacy_source_turn import legacy_source_turn
 from mindroom.tool_jobs.runtime import (
-    SOURCE_TURN_FIELDS,
-    SOURCE_TURN_KEY,
     job_turn_restrictions,
     job_visible_to_current_follow_up,
-    validate_source_turn,
 )
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 from mindroom.tool_system.runtime_context import current_execution_identity, with_derived_turn_restrictions

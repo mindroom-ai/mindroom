@@ -306,7 +306,7 @@ class AgentRuntime:
         if handle is None or handle.kind != "job":
             return []
         posted = summary.turn_keys.get((node.key, node.generation), set())
-        job = self.jobs.retained_job(handle.ref)
+        job = await self.jobs.read_saved_job(handle.ref)
         if job is None:
             if handle.dispatched and str(int(node.links.get("turn", 1))) not in posted:
                 return None  # Like await_child, treat a lost dispatched turn as unknown.
@@ -674,7 +674,7 @@ def _turn_job_spec(
 
 
 async def _owning_job(run: WorkflowRun, *, store: WorkflowRunStore, jobs: ToolJobRuntime) -> BackgroundJob | None:
-    """Find the owning job, walking nested runs when needed."""
+    """Find the managed workflow owner (always hot), walking nested runs when needed."""
     current: WorkflowRun | None = run
     seen: set[str] = set()
     while current is not None and current.run_id not in seen:
@@ -761,7 +761,7 @@ async def launch_child(  # noqa: C901, PLR0915 - one ordered dispatch and author
 
     owner = parse_tool_execution_identity_payload(run.execution_identity)
     earlier = node.handle.ref if turn > 1 and node.handle is not None else None
-    known = job_runtime.retained_job(earlier) if earlier is not None else None
+    known = await job_runtime.read_saved_job(earlier) if earlier is not None else None
     previous = None if known is None else delegation_child(known)
     # A further turn whose first child is no longer kept starts an agent that never saw the task.
     prompt = first_prompt(node) if correction is None else correction
@@ -902,7 +902,7 @@ async def skip_agent(
         or not is_direct_agent(node)
         or node.handle.ref != _turn_job_id(run, node.key, node.generation, 1)
         or runtime is None
-        or runtime.jobs.retained_job(node.handle.ref) is None
+        or not await runtime.jobs.has_job(node.handle.ref)
     ):
         raise WorkflowRunStoreError(_SKIP_TARGET)
     if await run_blocking_until_complete(fanout_branch, node, engine.store.get_node) is None:
@@ -959,7 +959,7 @@ async def await_child(
     jobs, job_id = runtime.jobs, node.handle.ref
     owner = parse_tool_execution_identity_payload(run.execution_identity)
     wait = partial(jobs.wait, job_id, owner=owner, depth=run.depth)
-    if jobs.retained_job(job_id) is None:
+    if not await jobs.has_job(job_id):
         # The one place where a handle without the mark proves something, since here the runtime can be read: a
         # job it never admitted did nothing. One it has since deleted may have done anything.
         if may_have_written(None if node.handle.dispatched else False):
