@@ -40,6 +40,7 @@ __all__ = [
     "body_retry_after",
     "client_video_tool_rejection",
     "codex_inline_file_rejection",
+    "is_client_video_tool_rejection",
     "provider_error",
     "rejected_download_media",
     "rejected_media",
@@ -305,7 +306,12 @@ def client_video_tool_rejection(error: Exception) -> bool:
     if not isinstance(error, BadRequestError):
         return False
     message, code, _, _ = _error_fields(error.body)
-    return error.status_code == 400 and (error.param, code, message) == (
+    return is_client_video_tool_rejection(error.status_code, param=error.param, code=code, message=message)
+
+
+def is_client_video_tool_rejection(status: int, *, param: object, code: object, message: object) -> bool:
+    """Match the exact HTTP rejection before a private request's diagnostics are discarded."""
+    return status == 400 and (param, code, message) == (
         "tools",
         "invalid_value",
         "The video tool is not supported by this model.",

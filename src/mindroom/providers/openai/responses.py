@@ -158,7 +158,7 @@ class _RetryCodexLoginError(Exception):
 
 
 class _VideoHttpClient(httpx2.AsyncClient):
-    """Admit each video POST at send time and never follow redirects."""
+    """Admit each video POST at dispatch and again before releasing a private body."""
 
     private_input = False  # Set before handing a body with private replay to the SDK.
 
@@ -169,10 +169,28 @@ class _VideoHttpClient(httpx2.AsyncClient):
 
     @override
     async def send(self, request: httpx2.Request, **kwargs: Any) -> httpx2.Response:
-        if self._check_dispatch is not None:
-            self._check_dispatch()
+        check = self._check_dispatch
+        if check is not None:
+            check()
         kwargs["follow_redirects"] = False
-        return await self._inner.send(request, **kwargs)
+        if not self.private_input or check is None:
+            return await self._inner.send(request, **kwargs)
+
+        async def guarded() -> AsyncIterator[bytes]:
+            # Pool admission and connection setup can stall after the dispatch check.
+            check()
+            yield request.content
+
+        wire = httpx2.Request(
+            request.method,
+            request.url,
+            headers=request.headers,
+            extensions=request.extensions,
+            content=guarded(),
+        )
+        response = await self._inner.send(wire, **kwargs)
+        response.request = request
+        return response
 
 
 async def _handle_codex_rejection(
@@ -890,7 +908,12 @@ class ResponsesAdapter:
             video_client = _VideoHttpClient(client._client, request.check_dispatch) if replay.videos else None
             http_client = video_client or client._client
             if current is not None and self.capabilities.live_screen:
-                live_client = LiveImageClient(http_client, current, self.identity.provider)
+                live_client = LiveImageClient(
+                    http_client,
+                    current,
+                    self.identity.provider,
+                    client_video=video_client is not None,
+                )
                 http_client = live_client
             if http_client is not client._client:
                 # with_options rereads OPENAI_CUSTOM_HEADERS, including a foreign Codex account ID.
@@ -970,6 +993,13 @@ class ResponsesAdapter:
             else:
                 self._record_codex_failure(failure, auth, allowance_scope)
             self._marked(failure, dashboard=managed and not personal)
+            if (
+                isinstance(failure, InvalidRequest)
+                and failure.code == CLIENT_VIDEO_UNSUPPORTED
+                and video_client is not None
+                and not video_client.private_input
+            ):
+                failure.client_video_rejection_route = dispatched
             if not private_input() and failure.code != CLIENT_VIDEO_PROTOCOL_ERROR:
                 raise
             private_failure = failure

@@ -37,6 +37,7 @@ from mindroom.llm.errors import (
     ProviderUnavailable,
     RateLimited,
 )
+from mindroom.llm.live_vision import LiveVision
 from mindroom.llm.media import Audio, File, Image, Video, image_format
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, ToolSpec, complete
@@ -532,15 +533,20 @@ async def test_compatible_proxy_with_authored_routing_does_not_learn_media_limit
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("param", ["tools", "input"])
+@pytest.mark.parametrize(("param", "screen"), [("tools", False), ("input", False), ("tools", True)])
 async def test_client_video_tool_rejection_retries_only_video_and_learns_the_exact_error(
     tmp_path: Path,
     param: str,
+    screen: bool,
 ) -> None:
-    """The targeted resend keeps the ordinary call, ready image receipt and sibling image intact."""
+    """Even with a live screen, an exact rejection keeps healthy siblings and teaches the route."""
     family = replace(
         FAMILIES["openai_responses"],
-        config={**FAMILIES["openai_responses"].config, "id": f"native-video-rejection-{param}", "extra_kwargs": {}},
+        config={
+            **FAMILIES["openai_responses"].config,
+            "id": "gpt-6.3-astra-video-rejection" if screen else f"native-video-rejection-{param}",
+            "extra_kwargs": {},
+        },
     )
     rejection = _rejected(
         {
@@ -573,18 +579,34 @@ async def test_client_video_tool_rejection_retries_only_video_and_learns_the_exa
         )
         for kind in ("image", "video")
     ]
-    media = Message(role="user", content="Opened files", images=[_PHOTO], videos=[Video(content=b"original")])
+    media = Message(
+        role="user",
+        content="Opened files",
+        images=[_PHOTO],
+        videos=[Video(content=b"original")],
+        files=[_REPORT] if screen else None,
+    )
     tool = ToolSpec(name="view_file", description="View a file", parameters={"type": "object"}, strict=False)
-    request = ModelRequest(messages=[prompt, functions, *receipts, media], tools=[tool], portable_replay=True)
+    jpeg = b"\xff\xd8\xffscreen-local\xff\xd9"
+    request = ModelRequest(
+        messages=[prompt, functions, *receipts, media],
+        tools=[tool],
+        portable_replay=True,
+        live_vision=LiveVision("turn", lambda: Image(mime_type="image/jpeg", content=jpeg)) if screen else None,
+    )
 
     await complete(provider, request)
     await complete(provider, request)
 
     first, retry, following = (wire.body(i) for i in range(3))
     assert [item["type"] for item in first["tools"]] == ["function", "video_read"]
+    screen_url = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()
+    assert (screen_url in json.dumps(first)) == screen
     assert retry["tools"] == first["tools"][:1]
     assert "input_video_reference" not in json.dumps(retry)
     assert sends(retry, b"PNG photo")
+    assert sends(retry, b"%PDF-1.4 report") == screen
+    assert screen_url not in json.dumps(retry)
     statuses = {
         item["call_id"]: json.loads(item["output"])["view_status"]
         for item in retry["input"]

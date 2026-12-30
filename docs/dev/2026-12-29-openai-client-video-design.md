@@ -26,7 +26,7 @@ A genuine unsupported-route rejection may retry selectively before committing wo
 ## Bounds and privacy
 
 One adapter stream is one logical model request, with a single dispatch notification and separate admission and usage accounting for each physical POST.
-The native video transport rechecks live route policy immediately before sending each POST and never follows redirects.
+The native video transport rechecks live route policy at dispatch and again when the transport first reads a private body, and never follows redirects.
 Cumulative and interrupted usage reflects completed POSTs even if the next decode or response is interrupted, without implying a reusable cache or context anchor.
 The run retains only numeric in-memory video spend across ordinary handoffs: eight reads and four MiB including metadata and diagnostics, at most sixteen calls per batch, and a bounded chance to finish after exhaustion.
 Resume or restart can start a fresh budget but must recheck source authority and identity.

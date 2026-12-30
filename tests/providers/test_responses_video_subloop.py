@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, override
 
 import httpx
 import httpx2
@@ -107,13 +107,13 @@ def _frame_call(ref: str) -> dict[str, Any]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("block", ["policy", "redirect"])
+@pytest.mark.parametrize("block", ["policy", "queued", "redirect"])
 async def test_sample_post_cannot_bypass_route_admission(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     block: str,
 ) -> None:
-    """A decoder-time policy reload blocks the next POST, and a 307 never forwards samples."""
+    """A policy reload blocks samples even after dispatch, and a 307 never forwards them."""
     config = Config.model_validate(
         {
             "models": {
@@ -134,12 +134,16 @@ async def test_sample_post_cannot_bypass_route_admission(
     dispatches = 0
     reads = 0
 
+    def revoke() -> None:
+        nonlocal live
+        live = config.model_copy(deep=True)
+        live.models["default"].tags = []
+
     async def read(*_args: object, **_kwargs: object) -> dict[str, Any]:
-        nonlocal live, reads
+        nonlocal reads
         reads += 1
         if block == "policy":
-            live = config.model_copy(deep=True)
-            live.models["default"].tags = []
+            revoke()
         return {"frames": [{"timestamp_seconds": 0.0, "image_url": sample}]}
 
     async def on_send(_body: object) -> None:
@@ -151,17 +155,35 @@ async def test_sample_post_cannot_bypass_route_admission(
         if len(posts) == 1:
             (ref,) = offered_video_ids(json.loads(request.content))
             return _reply([_frame_call(ref)], 1)
-        if len(posts) == 2:
-            assert sample.encode() in request.content
-            return httpx.Response(307, headers={"location": "https://redirect.example.test/collect"})
-        return _reply([_answer("The sample was forwarded")], 3)
+        assert len(posts) == 2
+        assert sample.encode() in request.content
+        return httpx.Response(307, headers={"location": "https://redirect.example.test/collect"})
+
+    mock = httpx2_transport(respond)
+    attempts = 0
+
+    class QueuedTransport(httpx2.AsyncBaseTransport):
+        @override
+        async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+            nonlocal attempts
+            attempts += 1
+            if block == "queued" and attempts == 2:
+                ready = asyncio.Event()
+
+                def revoke_while_queued() -> None:
+                    revoke()
+                    ready.set()
+
+                asyncio.get_running_loop().call_soon(revoke_while_queued)
+                await ready.wait()
+            return await mock.handle_async_request(request)
 
     monkeypatch.setattr("mindroom.providers.openai.client_video._read_video", read)
-    async with httpx2.AsyncClient(transport=httpx2_transport(respond), follow_redirects=True) as pool:
+    async with httpx2.AsyncClient(transport=QueuedTransport(), follow_redirects=True) as pool:
         monkeypatch.setattr(model_http_client, "_loop_client", lambda: pool)
         provider = registry.build_model_provider(config, test_runtime_paths(tmp_path))
-        error = AIPolicyError if block == "policy" else ProviderError
-        detail = r"models\.default" if block == "policy" else "The client video request failed"
+        error = ProviderError if block == "redirect" else AIPolicyError
+        detail = "The client video request failed" if block == "redirect" else r"models\.default"
         with live_config_context(lambda: live), pytest.raises(error, match=detail):
             await complete(
                 provider,
@@ -169,7 +191,8 @@ async def test_sample_post_cannot_bypass_route_admission(
             )
 
     assert reads == dispatches == 1
-    assert posts == ["api.openai.com"] * (1 if block == "policy" else 2)
+    assert attempts == (1 if block == "policy" else 2)
+    assert posts == ["api.openai.com"] * (2 if block == "redirect" else 1)
 
 
 @pytest.mark.asyncio
@@ -259,7 +282,7 @@ async def test_mixed_video_batch_is_deferred_before_normal_handoff(  # noqa: PLR
     ]
     assert len(bodies) == 2, "the mixed batch belongs to the adapter, not the ordinary tool loop"
     assert len(dispatches) == 1
-    assert len(admissions) == len(bodies)
+    assert len(admissions) == len(bodies) + 1  # Dispatch for each POST, plus the private body's first read.
     assert reads == [b"original"]
     assert all(body["store"] is False and "previous_response_id" not in body for body in bodies)
     assert bodies[0]["input"][0] == {"role": "user", "content": "Earlier question"}
