@@ -6,9 +6,11 @@ import json
 from itertools import groupby
 from typing import TYPE_CHECKING, Any
 
+from mindroom.llm.errors import InvalidRequest
+from mindroom.llm.media import File
 from mindroom.llm.messages import tool_result_view
 from mindroom.providers import session_prompt
-from mindroom.providers.anthropic.wire import image_block
+from mindroom.providers.anthropic.wire import document_block, image_block
 from mindroom.providers.claude_code.tool_naming import called_name
 
 if TYPE_CHECKING:
@@ -27,12 +29,29 @@ def _text(text: str) -> dict[str, Any]:
     return {"type": "text", "text": text}
 
 
-def _blocks(parts: Sequence[PromptPart], provider: str) -> list[dict[str, Any]]:
-    return [
-        block
-        for part in parts
-        if (block := _text(part) if isinstance(part, str) else image_block(part, provider)) is not None
-    ]
+def _blocks(parts: Sequence[PromptPart], provider: str, rejected: set[str]) -> list[dict[str, Any]]:
+    blocks: list[dict[str, Any]] = []
+    for part in parts:
+        if isinstance(part, str):
+            block = _text(part)
+        elif isinstance(part, File):
+            try:
+                block = document_block(part, provider, strict=True)
+            except InvalidRequest:
+                block = None  # The local reader could not read this document.
+            if block is None:
+                rejected.add(part.id)
+        else:
+            block = image_block(part, provider)
+        if block is not None:
+            blocks.append(block)
+    return blocks
+
+
+def _reject_documents(rejected: set[str], provider: str) -> None:
+    if rejected:
+        error = InvalidRequest("Claude Code requires a readable inline PDF or text document.", provider=provider)
+        raise error.rejecting_files(rejected)
 
 
 def _merged(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -49,12 +68,16 @@ def _merged(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def rebuild_input(messages: Sequence[Message], provider: str) -> tuple[str, list[dict[str, Any]]]:
     """Render the system prompt and one user message that give a new Claude Code process ``messages``."""
     system, history, current = session_prompt.checkpoint_parts(messages, called_name)
-    blocks = _blocks(history, provider) + (_blocks(current, provider) or [_text(session_prompt.CONTINUE_TEXT)])
+    rejected: set[str] = set()
+    blocks = _blocks(history, provider, rejected) + (
+        _blocks(current, provider, rejected) or [_text(session_prompt.CONTINUE_TEXT)]
+    )
+    _reject_documents(rejected, provider)
     return system, _merged(blocks)
 
 
 def _mcp_images(message: Message, provider: str) -> list[dict[str, Any]]:
-    blocks = _blocks(message.images or (), provider)
+    blocks = [block for image in message.images or () if (block := image_block(image, provider)) is not None]
     return [{"type": "image", "data": b["source"]["data"], "mimeType": b["source"]["media_type"]} for b in blocks]
 
 
@@ -78,5 +101,7 @@ def plan_continuation(
         if plan.media is not None:
             results[answer.call_ids[0]]["content"] += _mcp_images(plan.media, provider)
         return results, []
-    blocks = _blocks(session_prompt.user_parts(plan.users), provider)
+    rejected: set[str] = set()
+    blocks = _blocks(session_prompt.user_parts(plan.users), provider, rejected)
+    _reject_documents(rejected, provider)
     return ({}, _merged(blocks)) if blocks else None

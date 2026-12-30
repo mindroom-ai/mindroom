@@ -40,6 +40,7 @@ from mindroom.history.session_runs import (
 )
 from mindroom.llm.errors import ModelSafeguardRefusal
 from mindroom.llm.provider import RequestOverrides
+from mindroom.llm.request_context import bind_logging_config
 from mindroom.logging_config import get_logger
 from mindroom.memory.functions import append_agent_daily_memory, list_all_agent_memories
 from mindroom.memory.legacy_auto_flush import (
@@ -890,6 +891,7 @@ class MemoryAutoFlushService:
             _wake_event=self._wake_event,
         )
         try:
-            await worker.run()
+            with bind_logging_config(self.config_provider):
+                await worker.run()
         finally:
             worker._unsubscribe()

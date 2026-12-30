@@ -115,6 +115,8 @@ tool_approval:
     action: require_approval
   - match: matrix_user_write
     action: require_approval
+  - match: matrix_api_write
+    action: require_approval
   - match: publish_report
     action: require_approval
 defaults:
@@ -170,7 +172,16 @@ personal_agents:
         defer: true
       - name: browser
         defer: true
+      - name: desktop
+        defer: true
       - name: matrix_room
+        defer: true
+      - name: matrix_voice_message
+        defer: true
+        overrides:
+          model: elevenlabs/eleven-v4-turbo
+          voice: sarah
+      - name: matrix_api
         defer: true
       - name: thread_model
         defer: true
@@ -197,6 +208,8 @@ personal_agents:
         overrides:
           enable_show_canvas: true
       - name: usage_stats
+        defer: true
+      - name: code_mode
         defer: true
       - name: report_publishing
         defer: true

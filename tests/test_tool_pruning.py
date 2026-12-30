@@ -17,12 +17,12 @@ from mindroom.agent_cli.json_io import canonical_json
 from mindroom.agent_cli.protocol import ToolCallReceipt
 from mindroom.config.models import CompactionConfig
 from mindroom.history.policy import resolve_history_preparation_inputs
-from mindroom.history.replay import prompt_visible_history, scope_visible_runs
+from mindroom.history.replay import _holds_fold_basis, prompt_visible_history, scope_visible_runs
 from mindroom.history.request_size import RequestSizer
 from mindroom.history.runtime import finalize_history_preparation, prepare_scope_history
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.storage import read_scope_state, set_force_compaction, update_pruned_tool_outputs
-from mindroom.history.summary_fork import build_scope_fork, holds_fold_basis, prepare_fork_request
+from mindroom.history.summary_fork import build_scope_fork, prepare_fork_request
 from mindroom.history.tool_output_lookup import ToolOutputReader
 from mindroom.history.tool_pruning import (
     PRUNED_TOOL_OUTPUT_VERSION,
@@ -512,12 +512,18 @@ async def test_cold_pruning_is_sticky_across_a_sqlite_reload_and_warm_fork(tmp_p
         runs=scope_visible_runs(reloaded),
         pruned_tool_outputs={"a": _VERSION},
     )
-    assert holds_fold_basis(
+    assert _holds_fold_basis(
         fork.request.messages[1:],
         basis_summary=None,
         basis_runs=reloaded.runs,
         scope=TEST_AGENT_SCOPE,
         pruned_tool_outputs={"a": _VERSION},
+    )
+    assert not _holds_fold_basis(
+        fork.request.messages[1:],
+        basis_summary=None,
+        basis_runs=reloaded.runs,
+        scope=TEST_AGENT_SCOPE,
     )
     assert (
         prepare_fork_request(

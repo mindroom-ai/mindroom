@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.logging_config import get_logger
 
-from . import approval_calls, approval_cards, scheduled_approvals
+from . import approval_calls, approval_cards, approval_decisions, scheduled_approvals
 from .approval_calls import JOB_ENDED_REASON, CallKey
 from .identity import encode_thread_id
 from .schema import APPROVAL_TABLES, create_statement
@@ -107,7 +107,7 @@ def upgrade_approval_records(transaction: Transaction, inspector: SchemaInspecto
     converted.insert(transaction)
     _open_ledger_rooms(transaction, tables)
     for call in converted.pending_jobs:
-        approval_calls.resolve_call(transaction, call, requested="denied", reason=JOB_ENDED_REASON, metadata=None)
+        approval_decisions.resolve_call(transaction, call, requested="denied", reason=JOB_ENDED_REASON, metadata=None)
     logger.warning(
         "legacy_approval_records_converted",
         calls=len(converted.calls),

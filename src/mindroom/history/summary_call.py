@@ -13,6 +13,8 @@ import asyncio
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from markdown_it import MarkdownIt
+
 from mindroom.cancellation import request_task_cancel
 from mindroom.history.types import COMPACTION_SUMMARY_RETRY_FLOOR_TOKENS
 from mindroom.llm.errors import (
@@ -91,6 +93,17 @@ class _CompactionSummaryTimeoutError(TimeoutError):
 class SummaryBudgetExceededError(RuntimeError):
     """A compaction summary cannot fit its input, output, or replay budget."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        summary_tokens: int | None = None,
+        available_tokens: int | None = None,
+    ) -> None:
+        self.summary_tokens = summary_tokens
+        self.available_tokens = available_tokens
+        super().__init__(message)
+
 
 class CompactionSummaryOutputLimitError(SummaryBudgetExceededError):
     """Raised when the summary response reaches the configured output-token cap."""
@@ -131,7 +144,8 @@ class _SummaryRetryDecision:
     """One policy-owned retry action for the compaction summary caller."""
 
     budget: int
-    kind: Literal["shrink", "same-budget-transient"]
+    kind: Literal["shrink", "same-budget-transient", "tighter-guidance"]
+    body_tokens: int | None = None
 
 
 @dataclass(frozen=True)
@@ -142,7 +156,8 @@ class SummaryRetryPolicy:
     ``shrink_divisor``, clamped to the shared compaction-summary retry floor
     and to the caller's smallest progress-preserving rebuild, while transient
     provider failures wait ``same_input_retry_delay_seconds`` and retry the
-    same configured budget.
+    same configured budget. A replay fit rejection may retry the same input with
+    a smaller summary body target instead.
     Once ``max_attempts`` is reached or no retry applies, the error propagates.
     """
 
@@ -162,6 +177,7 @@ class SummaryRetryPolicy:
         input_tokens: int,
         minimum_progress_input_tokens: int,
         error: Exception,
+        body_tokens: int | None = None,
     ) -> _SummaryRetryDecision | None:
         """Return the next retry action, or None when retries end.
 
@@ -185,6 +201,16 @@ class SummaryRetryPolicy:
             )
             if smaller_budget < input_tokens:
                 return _SummaryRetryDecision(budget=smaller_budget, kind="shrink")
+        if (
+            isinstance(error, SummaryBudgetExceededError)
+            and not isinstance(error, CompactionSummaryOutputLimitError)
+            and error.summary_tokens is not None
+            and error.available_tokens is not None
+            and error.summary_tokens > error.available_tokens
+            and body_tokens is not None
+            and body_tokens > 1
+        ):
+            return _SummaryRetryDecision(budget=budget, kind="tighter-guidance", body_tokens=body_tokens // 2)
         if _is_transient(error):
             return _SummaryRetryDecision(budget=budget, kind="same-budget-transient")
         return None
@@ -436,7 +462,10 @@ async def generate_compaction_summary(
 def _normalize_compaction_summary_text(raw_text: str) -> str:
     normalized = raw_text.strip()
     if normalized.startswith("```") and normalized.endswith("```"):
-        first_newline = normalized.find("\n")
-        if first_newline != -1:
-            normalized = normalized[first_newline + 1 : -3].strip()
+        tokens = MarkdownIt("commonmark").parse(normalized)
+        if len(tokens) == 1 and tokens[0].type == "fence":
+            lines = normalized.splitlines(keepends=True)
+            # An unclosed fence also produces a fence token, but has only one delimiter line.
+            if len(lines) == len(tokens[0].content.splitlines()) + 2:
+                return "".join(lines[1:-1]).strip()
     return normalized

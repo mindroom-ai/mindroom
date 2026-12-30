@@ -557,7 +557,11 @@ _KEPT_PROMPT = "Plan my packing."
 _READABLE = {
     "image": ("images", Image(id="att_kept", content=b"PNG photo", mime_type="image/png"), b"PNG photo"),
     "file": ("files", File(id="att_kept", content=b"%PDF-1.4 report", filename="kept.pdf"), b"%PDF-1.4 report"),
-    "audio": ("audio", Audio(id="att_kept", content=b"RIFF clip", format="wav"), b"RIFF clip"),
+    "audio": (
+        "audio",
+        Audio(id="att_kept", content=b"RIFF\x00\x00\x00\x00WAVEdata", format="wav"),
+        b"RIFF\x00\x00\x00\x00WAVEdata",
+    ),
 }
 
 
@@ -655,9 +659,9 @@ async def test_every_family_leaves_out_an_empty_attachment_file_with_one_warning
     kind: str,
     tmp_path: Path,
 ) -> None:
-    """An empty attachment file adds no part on any route, and a route that reads it logs one warning.
+    """An empty attachment file adds no part, and a route that reads it warns about the empty file.
 
-    A route that omits the kind replaces it up front with the media fallback's note and never reads it.
+    A route that omits the kind adds a fallback note without reading the file; Ollama also notes rejected empty audio.
     """
     spec = FAMILIES[family]
     wire = Wire(spec.reply())
@@ -671,9 +675,13 @@ async def test_every_family_leaves_out_an_empty_attachment_file_with_one_warning
     sent = json.dumps(wire.body())
     assert not [marker for marker in _MEDIA_PART_MARKERS if marker in sent]
     omitted = kind in adapter.capabilities.omitted_media
-    assert (_FALLBACK_MARKER in sent) is omitted
+    rejects_empty = family == "ollama" and kind == "audio"
+    assert (_FALLBACK_MARKER in sent) is (omitted or rejects_empty)
     warnings = [log["event"] for log in logs if log["log_level"] == "warning"]
-    assert warnings == ([] if omitted else ["media_file_empty"])
+    expected = [] if omitted else ["media_file_empty"]
+    if rejects_empty:
+        expected.append("Retrying model request without inline media")
+    assert warnings == expected
 
 
 # The media kind of each part type a wire's user content holds.

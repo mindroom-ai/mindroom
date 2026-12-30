@@ -191,6 +191,12 @@ def test_bundled_references_cover_the_entire_nav_corpus() -> None:
 @pytest.mark.parametrize(
     ("referrer", "link", "piece", "needle"),
     [
+        (
+            "plugins__plugin-api-structure-manifest",
+            "plugins/#embedding-with-a-configured-model",
+            "write-plugin-tools",
+            "### Embedding with a configured model",
+        ),
         ("oauth-framework__index", "plugins/#oauth-providers", "register-oauth-providers", "## OAuth providers"),
         ("getting-started__index", "cli/#config-init", "config", "### config init"),
         ("configuration__threads__index", "configuration/models/#reasoning-levels", "reasoning", "## Reasoning Levels"),

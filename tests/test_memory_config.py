@@ -28,6 +28,7 @@ from mem0.embeddings.openai import OpenAIEmbedding
 from mem0.llms.openai import OpenAILLM
 from mem0.utils.factory import LlmFactory
 from openai import APIConnectionError
+from openai.types import Embedding
 from pydantic import ValidationError
 
 from mindroom.config.agent import AgentConfig
@@ -1651,8 +1652,10 @@ class TestMemoryConfig:
         """Mem0 names the purpose of each embedding, so stored memories get the document prefix."""
         client = MagicMock()
         client.embeddings.create.side_effect = lambda **kwargs: SimpleNamespace(
-            data=[SimpleNamespace(embedding=[1.0])]
-            * (len(kwargs["input"]) if isinstance(kwargs["input"], list) else 1),
+            data=[
+                Embedding(index=i, embedding=[1.0], object="embedding")
+                for i in range(len(kwargs["input"]) if isinstance(kwargs["input"], list) else 1)
+            ],
             usage=None,
         )
         adapter = _Mem0StrictOpenAIEmbedder(

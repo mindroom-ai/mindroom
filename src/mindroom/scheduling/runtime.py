@@ -22,12 +22,15 @@ import nio
 from aiohttp import ClientError
 
 from mindroom.approval import manager as approval_manager
+from mindroom.authorization import get_available_responders_in_room
+from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.entity_resolution import entity_identity_registry, owner_matrix_id
-from mindroom.event_journal.identity import agent_of_principal, journal_principal_id
+from mindroom.event_journal.identity import agent_of_principal, journal_principal_id, matrix_user_of_principal
 from mindroom.failure_text import failure_text
 from mindroom.legacy_thread_tags import prepare_thread_tag_upgrade
 from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.matrix.mentions import parse_mentions_in_text
+from mindroom.matrix.room_membership import cached_joined_member_ids, room_membership_is_complete
 from mindroom.matrix_content_keys import (
     SCHEDULED_SLOT_EVENT_TYPE,
     SCHEDULED_TASK_EVENT_TYPE,
@@ -58,6 +61,7 @@ from mindroom.scheduling.tasks import (
     task_records,
     withdraw_scheduled_call,
 )
+from mindroom.thread_utils import analyze_message_mentions
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Coroutine, Iterator, Mapping
@@ -907,37 +911,65 @@ class _TaskRunner:
             await asyncio.sleep(_TASK_STATE_POLL_INTERVAL_SECONDS)
 
     async def _has_pending_wake(self, journal: EventJournalStore, *, sender: AgentBot) -> bool:
-        current_ids = entity_identity_registry(self.runtime.config_provider(), self.runtime.runtime_paths).current_ids
+        config, paths = self.runtime.config_provider(), self.runtime.runtime_paths
+        current_ids = entity_identity_registry(config, paths).current_ids
         owner = current_ids.get(self.owner)
+        owner_sender = (
+            owner.full_id
+            if owner is not None and sender.client is not None and sender.client.user_id == owner.full_id
+            else None
+        )
         evidence = await journal.scheduled_wake_evidence(
             room_id=self.room_id,
             task_id=self.execution_id,
             principal_ids=tuple(journal_principal_id(name, user.full_id) for name, user in current_ids.items()),
-            owner_sender=owner.full_id if owner is not None else None,
+            owner_sender=owner_sender,
         )
-        if evidence.owned:
-            return True
-        for copy in evidence.direct_copies:
-            recipient = agent_of_principal(copy.principal_id)
-            bot = self.runtime._ready_bot(recipient)
-            client = bot.client if bot is not None else None
-            room = client.rooms.get(self.room_id) if client is not None else None
-            if bot is not None and room is not None and owner is not None:
-                addressed = bot.scheduled_wake_addressing(room, owner.full_id, copy)
-            else:
-                sender_client = sender.client
-                room = sender_client.rooms.get(self.room_id) if sender_client is not None else None
-                if room is None or owner is None:
-                    return True
-                addressed = sender.scheduled_wake_addressing(
-                    room,
-                    owner.full_id,
-                    copy,
-                    offline_recipient=current_ids[recipient],
+        return evidence.owned or (
+            owner_sender is not None
+            and any(
+                self._has_clear_queued_recipient(principal, source, owner_sender, config)
+                for principal, source in evidence.direct_copies
+            )
+        )
+
+    def _has_clear_queued_recipient(
+        self,
+        principal: str,
+        source: dict[str, object],
+        sender: str,
+        config: Config,
+    ) -> bool:
+        name, user_id = agent_of_principal(principal), matrix_user_of_principal(principal)
+        recipient = self.runtime._ready_bot(name)
+        client = recipient.client if recipient is not None else None
+        room = client.rooms.get(self.room_id) if client is not None and client.user_id == user_id else None
+        if (
+            recipient is None
+            or name == ROUTER_AGENT_NAME
+            or room is None
+            or user_id not in cached_joined_member_ids(room)
+        ):
+            return False
+        paths = self.runtime.runtime_paths
+        mentions = analyze_message_mentions(source, None, config, paths, room=room, trust_skip_mentions=True)
+        if mentions.raw_mentioned_agents:
+            clear = len(mentions.raw_mentioned_agents) == 1 and mentions.raw_mentioned_agents[0].full_id == user_id
+        else:
+            clear = not mentions.has_non_agent_mentions and (
+                (name in config.agents and sender == user_id)
+                or (
+                    room_membership_is_complete(room)
+                    and [member.full_id for member in get_available_responders_in_room(room, config, paths)]
+                    == [user_id]
                 )
-            if addressed is True or (addressed is None and not copy.finished_responders):
-                return True
-        return False
+            )
+        # A bot posting a human's schedule is not a self-echo. Use the admitted requester's lane identity.
+        return (
+            clear
+            and recipient.ingress_validator.classify_source(sender, source, room_id=self.room_id).lane_requester_id
+            != user_id
+        )
 
     async def _execute(
         self,

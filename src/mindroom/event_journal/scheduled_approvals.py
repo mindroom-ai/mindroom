@@ -19,7 +19,14 @@ from typing import TYPE_CHECKING, Literal
 from mindroom.logging_config import get_logger
 from mindroom.tool_approval_grants import ANY_ARGUMENTS, EXACT_ARGUMENTS, ScheduledCallBinding, approval_timestamp
 
-from . import approval_calls, approval_cards, approval_grants, membership_state
+from . import (
+    approval_calls,
+    approval_cards,
+    approval_decisions,
+    approval_grants,
+    approval_reservations,
+    membership_state,
+)
 from .approval_calls import CallKey
 from .identity import decode_thread_id
 
@@ -170,7 +177,7 @@ def reserve(
     if _card_task_id(card.payload) != binding.task_id:
         msg = f"Scheduled approval delivery {card.delivery_id!r} changed exact-call identity"
         raise ValueError(msg)
-    if not approval_cards.reserve_detached_card(
+    if not approval_reservations.reserve_detached_card(
         transaction,
         principal_id,
         call=_call(binding.task_id),
@@ -263,7 +270,7 @@ def withdraw(transaction: Transaction, principal_id: str, *, task_id: str, reaso
     # Serialize with a claim, which runs under this lock, then lock the call's row
     # before the binding, in the same order as a card decision.
     approval_grants.lock(transaction, principal_id)
-    recorded = approval_calls.resolve_call(
+    recorded = approval_decisions.resolve_call(
         transaction,
         _call(task_id),
         requested="denied",

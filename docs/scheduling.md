@@ -77,12 +77,14 @@ agents:
 - `description` sets a short label for listings and defaults to the trimmed `message`.
 - `timezone` accepts an IANA timezone name and defaults to the scheduling agent's configured timezone.
 - `history_limit` caps how many recent messages each run sees: `0` for none, a positive integer for that many, unset for unlimited history; on edits, pass `clear_history_limit=True` to remove an existing limit.
-- `skip_if_running=True` skips a recurring wake while an earlier wake of that same schedule is queued or running; skipped wakes are not replayed.
+- `skip_if_running=True` skips a recurring wake when MindRoom can see still-pending work from an earlier wake of that same schedule.
+  A skipped occurrence advances the schedule without posting or being replayed.
   New recurring schedules skip overlaps by default; pass `skip_if_running=False` on creation or edit to allow overlapping runs.
   Stored recurring schedules without this setting allow overlaps.
   This setting does not block unrelated schedules or a first wake behind other work.
   Only work admitted for processing counts, not a wake or responder handoff still in transit through Matrix.
-  A wake waiting for classification in the room queue can count until it is processed.
+  Selected or approval-paused work counts, as does a queued wake for a clear responder or an ordinary posting agent's own unmentioned wake.
+  This is best effort: a wake with several possible responders and no selected turn may overlap.
   Retries of an already-prepared Matrix transaction do not check for overlap again.
 - `silent=True` turns on [silent delivery](#silent-delivery); defaults to `False`.
 - `model` picks a model alias (or `name@level`) for each run; see [Model selection](#model-selection).

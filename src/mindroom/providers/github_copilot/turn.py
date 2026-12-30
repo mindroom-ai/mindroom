@@ -13,12 +13,16 @@ from copilot.session_events import (
     AssistantReasoningData,
     AssistantReasoningDeltaData,
     AssistantUsageData,
+    AttachmentBlob,
+    AttachmentFile,
     ExternalToolRequestedData,
     SessionErrorData,
     SessionIdleData,
+    UserMessageData,
 )
 
-from mindroom.llm.errors import ProviderError, ProviderUnavailable
+from mindroom.llm.errors import InvalidRequest, ProviderError, ProviderUnavailable
+from mindroom.llm.media import canonical_mime_type
 from mindroom.llm.messages import stored_tool_call
 from mindroom.llm.provider import ReasoningDelta, StreamProgress, TextDelta, ToolCallReady, UsageReported
 from mindroom.llm.usage import MessageMetrics, TokenCounts
@@ -33,6 +37,7 @@ if TYPE_CHECKING:
 
     from mindroom.llm.provider import ModelIdentity, StopReason, StreamEvent
     from mindroom.providers.assistant_turn import TurnTimer
+    from mindroom.providers.github_copilot.prompt import Documents
     from mindroom.providers.github_copilot.session import LiveSession
 
 __all__ = ["read_step"]
@@ -77,6 +82,10 @@ class _Text:
 class _Turn:
     provider: str
     names: dict[str, str]
+    documents: Documents
+    client_turn_id: str | None
+    route: str | None
+    undelivered: frozenset[str] | None = None  # None until a matching user.message event arrives.
     text: _Text = field(default_factory=_Text)
     reasoning: _Text = field(default_factory=_Text)
     expected: dict[str, AssistantMessageToolRequest] = field(default_factory=dict)
@@ -88,6 +97,10 @@ class _Turn:
     finish_reason: str | None = None
     message_ids: set[str] = field(default_factory=set)
     decode_unreliable: bool = False
+
+    @property
+    def documents_ready(self) -> bool:
+        return not self.documents or (self.undelivered is not None and not self.undelivered)
 
     def announce(self, data: AssistantMessageData) -> None:
         requests = data.tool_requests or ()
@@ -154,22 +167,21 @@ class _Turn:
         self.finish_reason = "content_filter" if data.content_filter_triggered else data.finish_reason
         return UsageReported(self.usage, final=False, request_tokens=tuple(self.request_tokens))
 
-    def read(self, event: SessionEvent) -> StreamEvent:
+    def read(self, event: SessionEvent) -> StreamEvent:  # noqa: C901 - one branch per SDK event
         data = event.data
         if isinstance(data, AssistantMessageData | AssistantMessageDeltaData):
             self.message_ids.add(data.message_id)
         match data:
             case SessionErrorData():
                 raise classify_copilot_error(
-                    data.message,
-                    provider=self.provider,
-                    status_code=data.status_code,
-                    code=data.error_code,
-                    error_type=data.error_type,
-                    provider_code=data.provider_error_code,
-                    provider_error_type=data.provider_error_type,
-                    dlp_block=data.dlp_block is not None,
+                    data,
+                    self.provider,
+                    documents=self.documents,
+                    route=self.route,
+                    undelivered=self.undelivered,
                 )
+            case UserMessageData() if self.documents and data.client_turn_id == self.client_turn_id:
+                self.undelivered = _undelivered_documents(data, self.documents)
             case AssistantUsageData():
                 self.decode_unreliable |= self.usage is not None
                 return self.measure(data)
@@ -177,18 +189,20 @@ class _Turn:
                 self.external_request(data)
             case AssistantMessageData():
                 self.announce(data)
-                if chunk := self.text.add(data.message_id, data.content, complete=True):
+                if self.documents_ready and (chunk := self.text.add(data.message_id, data.content, complete=True)):
                     self.decode_unreliable = True
                     return TextDelta(chunk)
-            case AssistantMessageDeltaData() if chunk := self.text.add(data.message_id, data.delta_content):
+            case AssistantMessageDeltaData() if self.documents_ready and (
+                chunk := self.text.add(data.message_id, data.delta_content)
+            ):
                 return TextDelta(chunk)
-            case AssistantReasoningData() if chunk := self.reasoning.add(
-                data.reasoning_id,
-                data.content,
-                complete=True,
+            case AssistantReasoningData() if self.documents_ready and (
+                chunk := self.reasoning.add(data.reasoning_id, data.content, complete=True)
             ):
                 return ReasoningDelta(chunk)
-            case AssistantReasoningDeltaData() if chunk := self.reasoning.add(data.reasoning_id, data.delta_content):
+            case AssistantReasoningDeltaData() if self.documents_ready and (
+                chunk := self.reasoning.add(data.reasoning_id, data.delta_content)
+            ):
                 return ReasoningDelta(chunk)
         return StreamProgress()
 
@@ -196,14 +210,41 @@ class _Turn:
         if data.aborted:
             msg = "Copilot aborted the turn."
             raise ProviderUnavailable(msg, provider=self.provider)
-        if self.expected or self.external or self.unoffered_batch:
+        if self.documents_ready and (self.expected or self.external or self.unoffered_batch):
             msg = "Copilot went idle before handing off a valid tool call batch."
             raise ProviderError(msg, provider=self.provider)
 
 
-async def read_step(session: LiveSession, identity: ModelIdentity, timer: TurnTimer) -> AsyncIterator[StreamEvent]:
+def _undelivered_documents(data: UserMessageData, documents: Documents) -> frozenset[str]:
+    supported = {canonical_mime_type(mime) for mime in data.supported_native_document_mime_types or ()}
+    paths = set(data.native_document_path_fallback_paths or ())
+    rejected_names = set()
+    blobs = set()
+    for item in data.attachments or ():
+        if isinstance(item, AttachmentFile) and item.display_name in documents:
+            rejected_names.add(item.display_name)
+            paths.discard(item.path)
+        elif isinstance(item, AttachmentBlob) and item.omitted_reason is None:
+            blobs.add((item.display_name, canonical_mime_type(item.mime_type)))
+    # An uncorrelated path cannot be assigned to any one blob, and only a document's own echoed blob counts as sent.
+    return frozenset(
+        mid
+        for name, (mid, mime) in documents.items()
+        if paths or name in rejected_names or mime not in supported or (name, mime) not in blobs
+    )
+
+
+async def read_step(  # noqa: C901, PLR0912 - keep the event drain and completion boundary together
+    session: LiveSession,
+    identity: ModelIdentity,
+    timer: TurnTimer,
+    *,
+    documents: Documents | None = None,
+    turn_id: str | None = None,
+    route: str | None = None,
+) -> AsyncIterator[StreamEvent]:
     """Read until idle or until every ordered call is backed by a pending Copilot request."""
-    turn = _Turn(session.provider, session.names)
+    turn = _Turn(session.provider, session.names, documents or {}, turn_id, route)
     loop = asyncio.get_running_loop()
     deadline: float | None = None
     while True:
@@ -230,6 +271,14 @@ async def read_step(session: LiveSession, identity: ModelIdentity, timer: TurnTi
             break
         yield timer.output(turn.read(event))
 
+    # Suppress unverified output, but drain to the normal boundary so usage and policy errors still take precedence.
+    stop = _STOP_REASONS.get(turn.finish_reason or "", "incomplete" if turn.finish_reason else "end")
+    if not turn.documents_ready:
+        if stop not in {"content_filter", "refusal"}:
+            error = InvalidRequest("GitHub Copilot did not accept these native documents.", provider=session.provider)
+            ids = turn.undelivered or frozenset(mid for mid, _ in turn.documents.values())
+            raise error.rejecting_files(ids, route)
+        turn.expected.clear()
     calls = [
         stored_tool_call(
             call_id,
@@ -242,15 +291,10 @@ async def read_step(session: LiveSession, identity: ModelIdentity, timer: TurnTi
     ]
     session.requests = {call_id: turn.external[call_id].request_id for call_id in turn.expected}
     content = "".join(turn.text.parts) or None
-    session.answer = answer_of(content, calls)
+    session.answer = answer_of(content, calls) if turn.documents_ready else None
     for call in calls:
         yield timer.output(ToolCallReady(call))
     timer.decode_unreliable |= turn.decode_unreliable or len(turn.message_ids) > 1
-    stop = (
-        "tool_use"
-        if calls
-        else _STOP_REASONS.get(turn.finish_reason or "", "incomplete" if turn.finish_reason else "end")
-    )
     for event in finished_turn(
         identity,
         timer,
@@ -258,7 +302,7 @@ async def read_step(session: LiveSession, identity: ModelIdentity, timer: TurnTi
         reasoning="".join(turn.reasoning.parts) or None,
         tool_calls=calls,
         usage=turn.usage,
-        stop_reason=stop,
+        stop_reason="tool_use" if calls else stop,
         raw_stop_reason=turn.finish_reason,
         request_tokens=tuple(turn.request_tokens),
     ):

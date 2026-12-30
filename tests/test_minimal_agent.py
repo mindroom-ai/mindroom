@@ -6,12 +6,13 @@ import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Literal
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
 
 from mindroom import agents, ai
+from mindroom import timing as timing_module
 from mindroom.agent_cli import minimal_agent
 from mindroom.agent_cli.bash import minimal_bash_toolkit
 from mindroom.agent_cli.context import minimal_system_message
@@ -58,6 +59,7 @@ from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.store import ConversationStore, persist_to
 from mindroom.session_storage.types import ConversationSession
+from mindroom.timing import DispatchPipelineTiming
 from mindroom.tool_system import agent_tools, toolkit_builder
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
@@ -697,6 +699,67 @@ async def test_tool_free_attempt_does_not_prepare_cli_tools(
     catalog.assert_not_called()
     grant.assert_not_called()
     connect.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("setup_fails", [False, True])
+async def test_first_model_run_timing_waits_for_cli_setup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    setup_fails: bool,
+) -> None:
+    """The first run starts after CLI binding, or remains unset if that first setup failed."""
+    runtime = _runtime_context(tmp_path)
+    runtime.config.agents["helper"] = AgentConfig(display_name="Helper", tools=["shell"], memory_backend="none")
+    provider = ScriptedProvider()
+    provider.install(monkeypatch)
+    monkeypatch.setattr(agents, "standard_cli_eligible", lambda *_args, **_kwargs: True)
+    clock = Mock(return_value=1.0)
+    monkeypatch.setattr(timing_module, "time", Mock(wraps=time, perf_counter=clock))
+    timing = DispatchPipelineTiming(source_event_id="$reply", room_id="!room", marks={"placeholder_sent": 0.0})
+    ctx = replace(
+        _turn_context(),
+        agent_cli_in_shell=True,
+        run_id=None,
+        prompt="Hello",
+        execution_identity=runtime.execution_identity,
+        pipeline_timing=timing,
+    )
+
+    async def bind_cli(_build: object, **_kwargs: object) -> None:
+        assert timing.marks["model_request_sent"] == 1.0
+        assert "first_model_run_start" not in timing.marks
+        assert not provider.requests
+        if setup_fails and binding.await_count == 1:
+            msg = "CLI setup failed"
+            raise RuntimeError(msg)
+        clock.return_value = 6.0
+
+    binding = AsyncMock(side_effect=bind_cli)
+    monkeypatch.setattr(ai, "bind_standard_cli", binding)
+
+    with tool_runtime_context(runtime):
+        if setup_fails:
+            failed = await ai.ai_response(ctx, runtime.runtime_paths, runtime.config)
+            assert failed.stop_reason == "error"
+            assert not provider.requests
+        reply = await ai.ai_response(ctx, runtime.runtime_paths, runtime.config)
+
+    assert reply.text == "done"
+    assert binding.await_count == (2 if setup_fails else 1)
+    assert timing.marks["first_model_request_sent"] == 1.0
+    logger = Mock()
+    timing.emit_summary(logger, outcome="completed")
+    fields = logger.info.call_args.kwargs
+    if setup_fails:
+        assert "first_model_run_start" not in timing.marks
+        assert "diag_placeholder_to_first_model_run_ms" not in fields
+        assert "diag_first_model_request_to_run_ms" not in fields
+    else:
+        assert timing.marks["first_model_run_start"] == 6.0
+        assert fields["diag_placeholder_to_first_model_run_ms"] == 6000.0
+        assert fields["diag_first_model_request_to_run_ms"] == 5000.0
 
 
 @pytest.mark.asyncio

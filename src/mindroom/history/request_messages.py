@@ -72,16 +72,16 @@ def scope_history_messages(
     runs: Sequence[AnyRunRecord],
     *,
     scope: HistoryScope,
-    num_history_runs: int | None,
-    num_history_messages: int | None,
-    max_tool_calls_from_history: int | None,
+    num_history_runs: int | None = None,
+    num_history_messages: int | None = None,
+    max_tool_calls_from_history: int | None = None,
     pruned_tool_outputs: Mapping[str, int] | None = None,
 ) -> list[Message]:
     """Return the stored history one request of ``scope`` replays, oldest first.
 
-    ``runs`` are the session's runs in stored order. The two limits are the request's own, which a replay plan may
-    narrow from the configured policy. The run limit applies before the message limit, which counts only messages that
-    replay; leading tool results cannot replay without their calls, even when a media follow-up precedes them.
+    ``runs`` are the session's runs in stored order. Omitted limits keep the whole scope. The run limit applies before
+    the message limit, which counts only messages that replay; leading tool results cannot replay without their calls,
+    even when a media follow-up precedes them.
     Turn context (``is_turn_context=True``) replays where it was sent, except under a message limit, which counts
     conversation only. Continuation notices, context meters, and compaction status notices stay in place in that window
     without taking a slot, as does the marked stem preceding a scope summary if the window still starts there.
@@ -259,7 +259,7 @@ def with_media(turn: TurnMessages, media: MediaInputs) -> TurnMessages:
 
 def request_layout(
     *,
-    summary: ScopeSummary | None,
+    summary: ScopeSummary | str | None,
     history: Sequence[Message],
     turn: TurnMessages | None = None,
 ) -> list[Message]:
@@ -304,13 +304,14 @@ def build_resume_request(
     return _with_scope_summary(messages, summary)
 
 
-def _with_scope_summary(messages: list[Message], summary: ScopeSummary | None) -> list[Message]:
+def _with_scope_summary(messages: list[Message], summary: ScopeSummary | str | None) -> list[Message]:
     """Insert the scope summary after the leading marked turn-start stem, or before history when none is marked.
 
     A mid-turn scope fold marks its kept prompt and standing context so replay puts the summary before any later
     runtime events. Older rows with only their prompt marked still replay the summary right after that prompt.
     """
-    text = summary.text.strip() if summary is not None else ""
+    text = summary if isinstance(summary, str) else summary.text if summary is not None else ""
+    text = text.strip()
     if not text or any(is_scope_summary(message) for message in messages):
         return messages
     index = next((i for i, message in enumerate(messages) if message.role != "system"), len(messages))

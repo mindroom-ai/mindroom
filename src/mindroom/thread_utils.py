@@ -106,13 +106,6 @@ class RoomMentionAnalysis:
         """Return the facts for a message whose mentions are skipped."""
         return cls([], [], [], False, False)
 
-    def direct_addressing(self, *, steering: bool = False) -> bool | None:
-        """Return explicit addressing for this recipient when no ad hoc team was requested."""
-        mentions_agent = self.raw_mentioned_agents if steering else self.mentioned_agents
-        if self.am_i_mentioned or mentions_agent or self.has_non_agent_mentions:
-            return self.am_i_mentioned
-        return None
-
 
 def merge_mention_analyses(facts: Iterable[RoomMentionAnalysis]) -> RoomMentionAnalysis:
     """Union mention facts in source order, keeping each target only once."""

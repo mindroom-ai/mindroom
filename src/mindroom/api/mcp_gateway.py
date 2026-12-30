@@ -7,6 +7,7 @@ import ipaddress
 import json
 import sqlite3
 from contextlib import asynccontextmanager
+from functools import partial
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, urlencode
 
@@ -35,7 +36,9 @@ from mindroom.api.mcp_clients import client_routes
 from mindroom.api.mcp_identity import resolve_gateway_browser_owner
 from mindroom.api.mcp_scim import scim_routes
 from mindroom.api.mcp_selection import selection_routes
+from mindroom.api.openai_compat import current_config
 from mindroom.config.tool_aliases import canonical_tool_name
+from mindroom.llm.request_context import bind_logging_config
 from mindroom.logging_config import get_logger
 from mindroom.mcp.manager import MCPServerManager
 from mindroom.mcp_gateway.accounts import GatewayAccounts
@@ -388,12 +391,13 @@ class GatewayRuntime:
                 **operation_arguments,
             )
         if name == "invoke_tool":
-            return await invoke_tool(
-                context,
-                manager=self.manager,
-                require_current_config=require_selected_access,
-                **operation_arguments,
-            )
+            with bind_logging_config(partial(current_config, request.app, user.runtime_paths)):
+                return await invoke_tool(
+                    context,
+                    manager=self.manager,
+                    require_current_config=require_selected_access,
+                    **operation_arguments,
+                )
         raise HTTPException(400, "Unknown gateway operation")
 
 

@@ -18,32 +18,32 @@ from structlog.testing import capture_logs
 
 from mindroom.config.main import Config
 from mindroom.config.plugin import PluginEntryConfig
-from mindroom.constants import ORIGINAL_SENDER_KEY, ROUTER_AGENT_NAME, SOURCE_KIND_KEY
+from mindroom.constants import AUTOMATION_ORIGIN_KEY, ROUTER_AGENT_NAME, SOURCE_KIND_KEY
 from mindroom.dispatch_source import (
     SCHEDULED_SOURCE_KIND,
     SILENT_SCHEDULE_SOURCE_KIND,
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
 )
+from mindroom.entity_resolution import entity_identity_registry
 from mindroom.event_journal.identity import journal_principal_id
-from mindroom.event_journal.journal import ScheduledWakeEvidence
-from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
+from mindroom.event_journal.journal_rows import ScheduledWakeEvidence
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.hooks.types import EVENT_SCHEDULE_FIRED
 from mindroom.matrix import client_delivery
+from mindroom.matrix.journal_ingress import ingestion_timeline_views
 from mindroom.matrix.large_messages import MatrixEventTooLargeError
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE, SCHEDULED_TASK_ID_KEY, SILENT_SCHEDULE_RUN_CONTENT_KEY
+from mindroom.message_target import MessageTarget
 from mindroom.requester_identity import INTERNAL_USER_ENTITY_NAME
-from mindroom.response_sources import ResponseSources
 from mindroom.scheduling import executor as scheduling_executor
 from mindroom.scheduling import recurring_schedule
 from mindroom.scheduling import runtime as scheduling
 from mindroom.scheduling.slots import schedule_address
 from mindroom.scheduling.tasks import CronSchedule, ScheduledWorkflow, scheduled_cron_timezone
 from tests.bot_helpers import make_test_agent_bot
-from tests.reply_span_helpers import seed_finished_reply
 from tests.runtime_fakes import ready_runtime
 from tests.runtime_fixture_helpers import test_runtime_paths as runtime_paths
 from tests.scheduling_helpers import (
@@ -61,6 +61,8 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from pathlib import Path
 
+    from mindroom.event_journal.models import InboundEvent
+    from mindroom.event_journal.projection import ProjectedEvent
     from mindroom.hooks.context import ScheduleFiredContext
     from mindroom.hooks.registry import HookRegistryLifetime
     from mindroom.hooks.types import HookCallback
@@ -262,11 +264,10 @@ async def test_cron_overlap_uses_pending_responder_handoff(
             "mindroom_user": {"username": "human"},
         },
     )
-    human, retired = "@human:example.org", "@retired:example.org"
+    human = "@human:example.org"
     steward, worker, observer = "@steward:example.org", "@worker:example.org", "@observer:example.org"
     for name, user_id in (
         (INTERNAL_USER_ENTITY_NAME, human),
-        ("retired", retired),
         ("steward", steward),
         ("worker", worker),
         ("observer", observer),
@@ -293,54 +294,40 @@ async def test_cron_overlap_uses_pending_responder_handoff(
     principal = journal.principal(journal_principal_id("worker", worker))
     watching = journal.principal(journal_principal_id("observer", observer))
 
-    def source(event_id: str, sender: str, kind: EventKind, content: dict[str, object]) -> InboundEvent:
-        return InboundEvent(
-            event_id=event_id,
+    def route_source(sender: str) -> tuple[InboundEvent, ProjectedEvent | None] | None:
+        return ingestion_timeline_views(
             room_id=runner.room_id,
-            thread_id=None,
-            kind=kind,
-            event_class=EventClass.ACTIONABLE,
-            sender=sender,
-            origin_server_ts=1,
-            source={"content": content},
-        )
-
-    def direct(event_id: str, sender: str, task_id: str) -> InboundEvent:
-        return source(
-            event_id,
-            sender,
-            EventKind.MESSAGE,
-            {
-                SOURCE_KIND_KEY: SCHEDULED_SOURCE_KIND,
-                SCHEDULED_TASK_ID_KEY: task_id,
+            provenance=nio.TimelineEventProvenance.LIVE,
+            sender_is_managed=entity_identity_registry(config, paths).is_managed_user_id,
+            source={
+                "type": ROUTE_EVENT_TYPE,
+                "event_id": "$handoff",
+                "sender": sender,
+                "origin_server_ts": 1,
+                "content": identity | {ROUTE_EVENT_TYPE: {"entity": worker, "event_ids": ["$trigger"]}},
             },
         )
 
     identity = (
         {SOURCE_KIND_KEY: SILENT_SCHEDULE_SOURCE_KIND, SILENT_SCHEDULE_RUN_CONTENT_KEY: {"task_id": "daily"}}
         if silent
-        else {SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND, SCHEDULED_TASK_ID_KEY: "daily"}
-    )
-    handoff = source(
-        "$handoff",
-        steward,
-        EventKind.ROUTE,
-        {
-            **identity,
-            ROUTE_EVENT_TYPE: {"entity": worker, "event_ids": ["$trigger"]},
-        },
+        else {
+            SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+            AUTOMATION_ORIGIN_KEY: SCHEDULED_SOURCE_KIND,
+            SCHEDULED_TASK_ID_KEY: "daily",
+        }
     )
     try:
-        await principal.admit(direct("$human", human, "daily"))
-        await principal.admit(direct("$retired", retired, "daily"))
-        await principal.admit(direct("$other-schedule", client.user_id, "other"))
+        assert route_source(human) is None
+        handoff = route_source(steward)
+        assert handoff is not None
         await run()
         controlled_clock.now = datetime(2026, 1, 15, 7, 0, tzinfo=UTC)
         await run()
         assert sent.await_count == len(fires) == 1
 
-        await principal.admit(handoff)
-        await watching.admit(handoff)
+        await principal.admit(*handoff)
+        await watching.admit(*handoff)
         config = config.model_copy(update={"agents": {name: config.agents[name] for name in ("worker", "observer")}})
         controlled_clock.now += timedelta(days=1)
         await run()
@@ -355,247 +342,90 @@ async def test_cron_overlap_uses_pending_responder_handoff(
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("enforce_turn_authorization")
 @pytest.mark.parametrize(
-    ("mentions", "pending", "finished", "overlap", "recipient_state", "peer_visibility", "unavailable"),
+    ("poster", "mentions", "requester", "expected"),
     [
-        pytest.param(("human",), ("peer",), None, False, "ready", "joined", None, id="human-only"),
-        pytest.param(("lead",), ("peer",), None, False, "ready", "joined", None, id="settled-agent"),
-        pytest.param(("lead",), ("lead", "peer"), None, True, "ready", "joined", None, id="pending-agent"),
-        pytest.param((), ("peer",), None, True, "ready", "joined", None, id="ambient-queued"),
-        pytest.param((), ("peer",), "lead", False, "ready", "joined", None, id="ambient-ended"),
-        pytest.param(("lead", "peer"), ("peer",), "lead", False, "ready", "joined", None, id="ad-hoc"),
-        pytest.param(
-            ("lead", "peer", "ops"),
-            ("peer", "ops"),
-            "lead",
-            False,
-            "ready",
-            "joined",
-            None,
-            id="mixed-ad-hoc",
-        ),
-        pytest.param(("lead", "ops"), ("ops",), "lead", True, "ready", "joined", None, id="team-and-agent"),
-        pytest.param(("ops", "dev"), ("ops",), "dev", True, "ready", "joined", None, id="two-teams"),
-        pytest.param(("human",), ("peer",), None, True, "no-room", "joined", None, id="uncached"),
-        pytest.param(("human",), ("peer",), None, False, "absent", "joined", None, id="absent-human-only"),
-        pytest.param(("human",), ("peer",), None, False, "offline", "joined", None, id="offline-human-only"),
-        pytest.param(("lead",), ("peer",), None, False, "fenced", "joined", None, id="fenced-settled-agent"),
-        pytest.param((), ("peer",), "lead", False, "unsynced", "joined", None, id="unsynced-ambient-ended"),
-        pytest.param(
-            ("lead", "ops"),
-            ("peer",),
-            None,
-            False,
-            "no-recipient-room",
-            "joined",
-            None,
-            id="uncached-observer",
-        ),
-        pytest.param(("peer",), ("peer",), None, True, "absent", "joined", None, id="absent-pending-agent"),
-        pytest.param(("lead", "ops"), ("ops",), "lead", True, "fenced", "joined", None, id="fenced-team-and-agent"),
-        pytest.param((), ("peer",), None, True, "absent", "joined", None, id="absent-ambient-queued"),
-        pytest.param(("lead", "peer"), ("peer",), "lead", False, "absent", "joined", None, id="absent-ad-hoc"),
-        pytest.param(
-            ("lead", "peer"),
-            ("peer",),
-            "lead",
-            False,
-            "ready",
-            "joined",
-            "lead",
-            id="ad-hoc-no-reelection",
-        ),
-        pytest.param(
-            ("lead", "peer", "ops"),
-            ("peer", "ops"),
-            "lead",
-            False,
-            "fenced",
-            "joined",
-            None,
-            id="fenced-mixed-ad-hoc",
-        ),
-        pytest.param(
-            ("lead", "peer", "ops"),
-            ("peer",),
-            "ops",
-            True,
-            "absent",
-            "joined",
-            "backup",
-            id="mixed-other-reply",
-        ),
-        pytest.param(
-            ("lead", "peer", "ops"),
-            ("ops",),
-            "lead",
-            True,
-            "ready",
-            "joined",
-            "backup",
-            id="mixed-reject-owed",
-        ),
-        pytest.param(
-            ("lead", "peer", "ops"),
-            ("ops",),
-            "lead",
-            True,
-            "fenced",
-            "joined",
-            "backup",
-            id="mixed-reject-fenced",
-        ),
-        pytest.param(
-            ("lead", "peer"),
-            ("ops",),
-            "backup",
-            False,
-            "absent",
-            "both-offroom",
-            None,
-            id="untagged-fallback",
-        ),
-        pytest.param(
-            ("lead", "peer", "ops"),
-            ("dev",),
-            "ops",
-            False,
-            "absent",
-            "teams-only",
-            "dev",
-            id="tagged-team-fallback",
-        ),
-        pytest.param(("lead", "peer"), ("peer",), None, True, "absent", "joined", None, id="absent-ad-hoc-queued"),
-        pytest.param(("ops", "dev"), ("ops",), "dev", True, "offline", "joined", None, id="offline-two-teams"),
-        pytest.param(
-            ("lead", "peer", "ops"),
-            ("ops",),
-            "lead",
-            False,
-            "fenced",
-            "visible",
-            None,
-            id="visible-offroom-peer",
-        ),
-        pytest.param(
-            ("lead", "peer", "ops"),
-            ("ops",),
-            "lead",
-            True,
-            "fenced",
-            "hidden",
-            None,
-            id="hidden-offroom-peer",
-        ),
+        ("lead", (), "human", {"lead"}),
+        ("lead", ("peer",), "human", {"peer"}),
+        ("lead", (), "lead", set()),
+        ("lead", ("peer",), "peer", set()),
+        ("router", (), "human", set()),
+        ("router", ("lead", "peer"), "human", set()),
     ],
+    ids=["poster-only", "direct-tag", "self-echo", "tagged-self-echo", "router-ambient", "multi-tag"],
 )
-async def test_cron_overlap_ignores_direct_copies_with_no_reply_owed(
+async def test_cron_queued_wake_uses_only_clear_local_copies(
     tmp_path: Path,
     journal_store: EventJournalStore,
+    *,
+    poster: str,
     mentions: tuple[str, ...],
-    pending: tuple[str, ...],
-    finished: str | None,
-    overlap: bool,
-    recipient_state: str,
-    peer_visibility: str,
-    unavailable: str | None,
+    requester: str,
+    expected: set[str],
 ) -> None:
-    """A busy observer does not own a reminder or an addressed wake settled without a reply."""
-    task = workflow()
-    client, paths = client_for(task), runtime_paths(tmp_path)
-    human = task.created_by
-    assert human is not None
-    config = Config.model_validate(
-        {
-            "agents": {
-                "backup": {"display_name": "Backup", "access": {"users": [human]}},
-                "lead": {"display_name": "Lead", "access": {"users": [human]}},
-                "peer": {"display_name": "Peer", "access": {"users": [] if peer_visibility == "hidden" else [human]}},
-            },
-            "teams": {
-                name: {
-                    "display_name": name,
-                    "role": name,
-                    "agents": ["lead", "peer", "backup"],
-                    "access": {"users": [human]},
-                }
-                for name in ("ops", "dev")
-            },
-        },
-    )
-    users = {name: f"@{name}:example.org" for name in (*config.agents, *config.teams)}
-    actors = {ROUTER_AGENT_NAME: client.user_id, **users}
-    for name, user in actors.items():
-        persist_schedule_writer(paths, user, entity_name=name)
+    """Before selection, a copy is evidence only for its clear local recipient."""
+    task, paths = workflow(), runtime_paths(tmp_path)
+    config = Config.model_validate({"agents": {name: {"display_name": name} for name in ("lead", "peer")}})
+    client = client_for(task)
     assert task.room_id is not None
-    runner = task_runner(client, "daily", task.room_id, config, paths)
-    orchestrator = ready_runtime(config, paths, journal_store=journal_store)
-    bots = {}
     room = client.rooms[task.room_id]
-    room.add_member(human, human, None)
     room.members_synced = True
-    for name, user in actors.items():
-        room.add_member(user, name, None)
-        bot = make_test_agent_bot(AgentMatrixUser(name, user, name, None), orchestrator=orchestrator)
-        bot.client = client
+    users = {name: f"@{name}:example.org" for name in (*config.agents, "router", "human")}
+    bots = {}
+    orchestrator = ready_runtime(config, paths, journal_store=journal_store)
+    for name in (*config.agents, "router"):
+        persist_schedule_writer(paths, users[name], entity_name=name)
+        room.add_member(users[name], name, None)
+        bot = make_test_agent_bot(AgentMatrixUser(name, users[name], name, None), orchestrator=orchestrator)
+        bot.client = client_for(task)
+        bot.client.user_id = users[name]
+        bot.client.rooms[task.room_id] = room
         bot.running = bot._first_sync_done = True
         bots[name] = bot
-    offroom = {
-        "both-offroom": ("lead", "peer"),
-        "teams-only": ("lead", "peer", "backup"),
-        "visible": ("peer",),
-        "hidden": ("peer",),
-    }
-    for name in offroom.get(peer_visibility, ()):
-        room.remove_member(users[name])
-    runner.runtime.bots = lambda: bots
-    recipient = bots[pending[-1]]
-    recipient.running = recipient_state != "offline"
-    orchestrator.unavailable.update((unavailable,) if unavailable else ())
-    recipient._first_sync_done = recipient_state != "unsynced"
-    if recipient_state == "absent":
-        del bots[pending[-1]]
-    elif recipient_state == "fenced":
-        runner.runtime._fenced.add(recipient)
-    elif recipient_state in {"no-recipient-room", "no-room"}:
-        recipient.client = client_for(task) if recipient_state == "no-recipient-room" else client
-        recipient.client.rooms.clear()
-
-    wake = InboundEvent(
-        event_id="$wake",
-        room_id=task.room_id,
-        thread_id=None,
-        kind=EventKind.MESSAGE,
-        event_class=EventClass.ACTIONABLE,
-        sender=client.user_id,
-        origin_server_ts=1,
-        source={
-            "content": {
-                SOURCE_KIND_KEY: SCHEDULED_SOURCE_KIND,
-                SCHEDULED_TASK_ID_KEY: "daily",
-                ORIGINAL_SENDER_KEY: human,
-                "m.mentions": {
-                    "user_ids": [human if name == "human" else users[name] for name in mentions],
-                },
-            },
-        },
+    room.add_member(users["human"], "Human", None)
+    runner = scheduling._TaskRunner(
+        scheduled_task_runtime(paths, *bots.values(), config=config),
+        poster,
+        task.room_id,
+        "daily",
     )
-    principals = {name: journal_store.principal(journal_principal_id(name, user)) for name, user in users.items()}
-    for name, store in principals.items():
-        await store.admit(wake)
-        if name not in pending:
-            await store.settle_many((wake.event_id,))
-    if finished is not None:
-        await seed_finished_reply(
-            principals[finished],
-            "$answer",
-            room_id=task.room_id,
-            thread_id=None,
-            sources=ResponseSources((wake.event_id,), (wake.event_id,)),
-            entity_name=finished,
+    task = task.model_copy(update={"created_by": users[requester]})
+
+    @hook(EVENT_SCHEDULE_FIRED)
+    async def address_wake(ctx: ScheduleFiredContext) -> None:
+        ctx.message_text = " ".join([ctx.message_text, *(f"@{name}" for name in mentions)])
+
+    content = await scheduling_executor._prepare_scheduled_trigger(
+        client,
+        task,
+        config,
+        paths,
+        AsyncMock(),
+        schedule_hooks(address_wake),
+        "daily",
+        None,
+        MessageTarget.for_scheduled_task(task),
+        "fire",
+    )
+    assert content is not None
+    for recipient in config.agents:
+        principal = journal_store.principal(journal_principal_id(recipient, users[recipient]))
+        wake = ingestion_timeline_views(
+            room_id=room.room_id,
+            provenance=nio.TimelineEventProvenance.LIVE,
+            sender_is_managed=entity_identity_registry(config, paths).is_managed_user_id,
+            source={
+                "type": "m.room.message",
+                "event_id": f"${recipient}",
+                "sender": users[poster],
+                "origin_server_ts": 1,
+                "content": content,
+            },
         )
-    assert await runner._has_pending_wake(journal_store, sender=bots[ROUTER_AGENT_NAME]) is overlap
+        assert wake is not None
+        await principal.admit(*wake)
+        assert await runner._has_pending_wake(journal_store, sender=bots[poster]) is (recipient in expected)
+        await principal.settle_many((wake[0].event_id,))
 
 
 @pytest.mark.asyncio

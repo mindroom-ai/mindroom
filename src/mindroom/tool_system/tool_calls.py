@@ -538,6 +538,7 @@ def _persist_tool_call_record(
     runtime_paths: RuntimePaths | None,
     *,
     outcome: Literal["failure", "success"],
+    include_exception: bool = True,
 ) -> _ToolCallRecord:
     """Append one record to the tool-call log when runtime paths are available; a failed write is only logged."""
     if runtime_paths is None:
@@ -548,7 +549,12 @@ def _persist_tool_call_record(
         _append_tool_call_record(record, runtime_paths)
     except Exception:
         event = f"Failed to persist tool {outcome} record"
-        logger.exception(event, tool_name=record.tool_name, correlation_id=record.correlation_id)
+        logger.exception(
+            event,
+            tool_name=record.tool_name,
+            correlation_id=record.correlation_id,
+            exc_info=include_exception,
+        )
     return record
 
 
@@ -569,6 +575,7 @@ def record_tool_failure(
     runtime_paths: RuntimePaths | None,
     origin: BackgroundScriptToolOrigin | None = None,
     text_mask: Callable[[str], str] | None = None,
+    include_exception: bool = True,
 ) -> _ToolCallRecord:
     """Persist one sanitized tool failure record when runtime paths are available.
 
@@ -592,7 +599,7 @@ def record_tool_failure(
         **_error_record_fields(error, text_mask),
         **_origin_record_fields(origin),
     )
-    return _persist_tool_call_record(record, runtime_paths, outcome="failure")
+    return _persist_tool_call_record(record, runtime_paths, outcome="failure", include_exception=include_exception)
 
 
 def record_tool_success(
@@ -611,6 +618,7 @@ def record_tool_success(
     correlation_id: str,
     runtime_paths: RuntimePaths | None,
     origin: BackgroundScriptToolOrigin | None = None,
+    include_exception: bool = True,
 ) -> _ToolCallRecord:
     """Persist one sanitized tool success record when runtime paths are available."""
     record = _ToolCallRecord(
@@ -630,4 +638,4 @@ def record_tool_success(
         result=sanitize_failure_value(result),
         **_origin_record_fields(origin),
     )
-    return _persist_tool_call_record(record, runtime_paths, outcome="success")
+    return _persist_tool_call_record(record, runtime_paths, outcome="success", include_exception=include_exception)
