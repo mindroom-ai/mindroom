@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine
+    from collections.abc import Callable, Collection, Coroutine
     from concurrent.futures import Future
 
     from mindroom.config.main import Config
@@ -60,4 +60,12 @@ async def _await_other_loop[T](future: Future[T]) -> T:
         raise RuntimeError(msg) from None
 
 
-__all__ = ["SCOPED_GRAPH_CALL", "GraphCall", "UnusableExtractionError", "run_on_loop"]
+async def cancel_tasks(tasks: Collection[asyncio.Task[Any]]) -> None:
+    """Cancel and join, without interrupting tasks that are already unwinding cancellation."""
+    for task in tasks:
+        if not task.cancelling():
+            task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
+__all__ = ["SCOPED_GRAPH_CALL", "GraphCall", "UnusableExtractionError", "cancel_tasks", "run_on_loop"]

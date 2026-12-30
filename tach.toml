@@ -89,7 +89,7 @@ visibility = ["mindroom.embeddings.factory"]
 
 [[modules]]
 path = "mindroom.embeddings.vertex_ai_embedder"
-depends_on = ["mindroom.embeddings.errors", "mindroom.providers.errors"]
+depends_on = ["mindroom.background_tasks", "mindroom.embeddings.errors", "mindroom.providers.errors"]
 visibility = ["mindroom.embeddings.embedder_health", "mindroom.embeddings.factory"]
 
 [[modules]]

@@ -131,9 +131,9 @@ def create_configured_embedder(
 ) -> Embedder:
     """Create the configured embedding provider used for semantic indexes.
 
-    ``caller_retries`` turns off the OpenAI SDK's internal retries, either to let the caller own its retries or to
-    avoid retrying without rechecking policy. ``check_attempt`` rechecks policy before each async OpenAI or Vertex AI
-    send; Vertex AI's retries are owned by its adapter. The Ollama and local embedders do not retry on their own.
+    ``caller_retries`` turns off the OpenAI SDK's internal retries so the caller can own its retries. ``check_attempt``
+    also turns off SDK retries, and rechecks policy before each async OpenAI or Vertex AI send. Vertex AI's retries
+    are owned by its adapter. The Ollama and local embedders do not retry on their own.
     """
     require_embedder_allowed(config)
     health_recorder = health_recorder or capture_embedder_health_recorder(config)
@@ -205,7 +205,7 @@ def _create_openai_embedder(
         dimensions=settings.dimensions,
         query_prefix=settings.query_prefix,
         document_prefix=settings.document_prefix,
-        max_retries=0 if caller_retries else None,
+        max_retries=0 if caller_retries or check_attempt is not None else None,
         health_recorder=health_recorder,
         pinned_destination=pinned_destination,
         check_attempt=check_attempt,

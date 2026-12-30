@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import subprocess
 import sys
 import threading
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -15,7 +16,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
+from google import genai
 from google.genai.errors import ServerError
+from graphiti_core.helpers import semaphore_gather
 from graphiti_core.prompts.dedupe_edges import EdgeDuplicate
 from graphiti_core.prompts.dedupe_nodes import NodeResolutions
 from graphiti_core.prompts.extract_edges import ExtractedEdges
@@ -29,8 +32,9 @@ from mindroom.bundled_plugins.graph_memory.memory import create_memory_backend
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.custom_tools.memory import MemoryTools
-from mindroom.embeddings import vertex_ai_embedder
+from mindroom.embeddings import ollama_embedder, vertex_ai_embedder
 from mindroom.embeddings.health_state import (
+    INERT_EMBEDDER_HEALTH_RECORDER,
     capture_embedder_health_recorder,
     get_embedder_failure,
     publish_embedder_health_config,
@@ -70,11 +74,13 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
+    from graphiti_core import Graphiti
     from graphiti_core.prompts.models import Message
     from pydantic import BaseModel
 
     from mindroom.constants import RuntimePaths
     from mindroom.embeddings.health_state import EmbedderHealthRecorder
+    from mindroom.knowledge_graph.scope import GraphScope
     from mindroom.llm.provider import ModelProvider
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
@@ -479,7 +485,7 @@ async def test_scoped_search_cannot_change_serving_embedder_health(tmp_path: Pat
         with patch.object(graph_store, "create_configured_embedder", side_effect=build) as create:
             assert await graph.search(ctx, "Atlas", limit=1) == []
         create.assert_called_once()
-        assert create.call_args.kwargs["caller_retries"] is True
+        assert create.call_args.kwargs["health_recorder"] is INERT_EMBEDDER_HEALTH_RECORDER
         assert callable(create.call_args.kwargs["check_attempt"])
         assert get_embedder_failure() == serving_failure
     finally:
@@ -543,6 +549,8 @@ async def test_scoped_vertex_attempts_recheck_policy(
     live = config
     denied = config.model_copy(update={"ai_policy": AIPolicyConfig(default="any", purposes={"embedding": []})})
     send = AsyncMock()
+    aio = SimpleNamespace(aclose=AsyncMock(), models=SimpleNamespace(embed_content=send))
+    client = SimpleNamespace(aio=aio, close=MagicMock())
 
     async def respond(**_kwargs: object) -> SimpleNamespace:
         nonlocal live
@@ -552,15 +560,15 @@ async def test_scoped_vertex_attempts_recheck_policy(
             raise ServerError(503, {"message": "temporary synthetic failure"})
         return SimpleNamespace(embeddings=[SimpleNamespace(values=[0.1])])
 
-    def sdk(_adapter: vertex_ai_embedder.VertexAIEmbedder) -> object:
+    def sdk(**_kwargs: object) -> object:
         nonlocal live
         if revoke_at == "construction":
             live = denied
-        return SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(embed_content=send)))
+        return client
 
     send.side_effect = respond
     monkeypatch.setattr(vertex_ai_embedder, "_RETRY_BASE_SECONDS", 0)
-    monkeypatch.setattr(vertex_ai_embedder.VertexAIEmbedder, "_sdk_client", sdk)
+    monkeypatch.setattr(genai, "Client", sdk)
     graph = ScopedGraph(paths)
     try:
         with live_config_context(lambda: live):
@@ -570,8 +578,148 @@ async def test_scoped_vertex_attempts_recheck_policy(
                 with pytest.raises(MemoryPolicyError):
                     await graph.search(ctx, "Atlas", limit=1)
         assert send.await_count == attempts
+        aio.aclose.assert_awaited_once()
+        client.close.assert_called_once()
     finally:
         await graph.aclose()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_vertex_sdk_construction_closes_owned_transport(tmp_path: Path) -> None:
+    """A client built after cancellation is still closed on the graph loop, before releasing the graph."""
+    config, paths = _config(), test_runtime_paths(tmp_path)
+    config.memory.embedder.provider = "vertex_ai"
+    ctx = _read_context(config, paths)
+    _empty_graph(config, paths)
+    started, release, built = threading.Event(), threading.Event(), threading.Event()
+    runtime_loop = asyncio.get_running_loop()
+
+    async def aclose() -> None:
+        assert asyncio.get_running_loop() is not runtime_loop
+        assert built.is_set()
+
+    aio = SimpleNamespace(aclose=AsyncMock(side_effect=aclose), models=SimpleNamespace(embed_content=AsyncMock()))
+    client = SimpleNamespace(aio=aio, close=MagicMock())
+
+    def sdk(**_kwargs: object) -> object:
+        started.set()
+        assert release.wait(5)
+        built.set()
+        return client
+
+    graph = ScopedGraph(paths)
+    with patch.object(genai, "Client", side_effect=sdk):
+        lookup = asyncio.create_task(graph.search(ctx, "Atlas", limit=1))
+        try:
+            assert await asyncio.to_thread(started.wait, 3)
+            lookup.cancel()
+            # Closing is the final physical owner release and cannot overtake the cancelled lease.
+            close = asyncio.create_task(graph.aclose())
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(asyncio.shield(close), 0.1)
+        finally:
+            release.set()
+            await asyncio.gather(lookup, return_exceptions=True)
+            await graph.aclose()
+    aio.models.embed_content.assert_not_awaited()
+    aio.aclose.assert_awaited_once()
+    client.close.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parallel", ["batch", "graphiti"])
+async def test_scoped_embedding_failure_joins_siblings_before_ollama_close(tmp_path: Path, parallel: str) -> None:
+    """Both per-text workers and Graphiti's parallel batches settle before an owned transport closes."""
+    config, paths = _config(), test_runtime_paths(tmp_path)
+    config.memory.embedder.provider = "ollama"
+    ctx = _read_context(config, paths)
+    _empty_graph(config, paths)
+    started = asyncio.Event()
+    settled = False
+
+    async def embed(*, model: str, input: str) -> object:  # noqa: A002
+        del model
+        nonlocal settled
+        if input == "fail":
+            await started.wait()
+            msg = "synthetic outage"
+            raise OSError(msg)
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0)
+            settled = True
+
+    async def close() -> None:
+        assert settled
+
+    client = SimpleNamespace(embed=AsyncMock(side_effect=embed), close=AsyncMock(side_effect=close))
+    live = config
+
+    async def search_edges(
+        _store: graph_store.GraphitiStore,
+        _query: str,
+        _limit: int,
+        graphiti: Graphiti,
+        *,
+        current: bool,
+    ) -> list[object]:
+        assert current
+        if parallel == "batch":
+            await graphiti.embedder.create_batch(["slow", "fail"])
+        else:
+
+            async def revoke() -> None:
+                nonlocal live
+                await started.wait()
+                live = config.model_copy(
+                    update={"ai_policy": AIPolicyConfig(default="any", purposes={"embedding": []})},
+                )
+                await graphiti.embedder.create_batch(["fail"])
+
+            # Match Graphiti's two parallel batches for resolved and invalidated edges.
+            await semaphore_gather(graphiti.embedder.create_batch(["slow"]), revoke())
+        pytest.fail("Embedding should have failed")
+
+    graph = ScopedGraph(paths)
+    try:
+        with (
+            patch.object(ollama_embedder, "AsyncClient", return_value=client),
+            patch.object(graph_store.GraphitiStore, "_search_edges", new=search_edges),
+            live_config_context(lambda: live),
+            pytest.raises(
+                MemoryBackendUnavailableError if parallel == "batch" else plugin_graph.GraphEmbeddingDeniedError,
+            ),
+        ):
+            await graph.search(ctx, "Atlas", limit=1)
+        client.close.assert_awaited_once()
+        assert settled
+    finally:
+        await graph.aclose()
+
+
+@pytest.mark.asyncio
+async def test_embedder_close_neither_opens_nor_closes_injected_clients() -> None:
+    """The close hooks do not construct clients and only own transports created by the adapter."""
+    ollama = AsyncMock()
+    vertex = SimpleNamespace(aio=AsyncMock(), close=MagicMock())
+    with (
+        patch.object(ollama_embedder, "AsyncClient") as new_ollama,
+        patch.object(genai, "Client") as sdk,
+    ):
+        for async_client, client in ((None, None), (ollama, vertex)):
+            await ollama_embedder.OllamaEmbedder("synthetic", "http://localhost", async_client=async_client).aclose()
+            await vertex_ai_embedder.VertexAIEmbedder(
+                "synthetic",
+                INERT_EMBEDDER_HEALTH_RECORDER,
+                client=client,
+            ).aclose()
+        new_ollama.assert_not_called()
+        sdk.assert_not_called()
+    ollama.close.assert_not_awaited()
+    vertex.aio.aclose.assert_not_awaited()
+    vertex.close.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -721,6 +869,107 @@ async def test_recall_uses_learned_facts_from_the_completed_prompt(
         assert outcome.degraded_reason is None
     await _assert_generation_reuse(config, paths, agent, _ATLAS_FACT)
     assert not (paths.storage_root / "knowledge_graph").exists()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_note_write_keeps_retiring_provider_alive(tmp_path: Path) -> None:
+    """Cancellation cannot release the provider before the SQLite writer settles, even if repeated."""
+    config, paths = _config(), test_runtime_paths(tmp_path)
+    args = ("alpha", config, paths)
+    path = memory_state_root(_read_context(config, paths)) / "graph-memory-notes.sqlite3"
+    entered, finished = threading.Event(), threading.Event()
+    connect = sqlite3.connect
+
+    class ObservedConnection(sqlite3.Connection):
+        def execute(self, sql: str, *args: object) -> sqlite3.Cursor:
+            if sql == "BEGIN IMMEDIATE":
+                entered.set()
+            return super().execute(sql, *args)
+
+        def close(self) -> None:
+            super().close()
+            finished.set()
+
+    async with _turn(config, paths) as turn:
+        await memory.add_agent_memory("existing note", *args)
+        with closing(connect(path)) as lock, patch.object(ScopedGraph, "aclose", autospec=True) as close:
+            lock.execute("BEGIN IMMEDIATE")
+            with patch.object(sqlite3, "connect", side_effect=lambda path: connect(path, factory=ObservedConnection)):
+                write = asyncio.create_task(memory.add_agent_memory("accepted note", *args))
+                try:
+                    assert await asyncio.to_thread(entered.wait, 3)
+                    await retire_memory(turn.plugins.generation)
+                    for _ in range(2):
+                        write.cancel()
+                        await asyncio.sleep(0)
+                    close.assert_not_awaited()
+                    assert not write.done()
+                    assert not finished.is_set()
+                finally:
+                    lock.rollback()
+                    (result,) = await asyncio.gather(write, return_exceptions=True)
+                assert isinstance(result, asyncio.CancelledError)
+            close.assert_awaited_once()
+            assert finished.is_set()
+            assert lock.execute("SELECT content FROM notes ORDER BY rowid").fetchall() == [
+                ("existing note",),
+                ("accepted note",),
+            ]
+
+
+@pytest.mark.asyncio
+async def test_scoped_ingestion_leaves_handles_for_cold_recall(tmp_path: Path, atlas_prompt: AsyncMock) -> None:
+    """Eight blocked writes on distinct graphs cannot consume the entire pool."""
+    config, paths = _config(), test_runtime_paths(tmp_path)
+    names = [f"writer{i}" for i in range(graph_store._MAX_OPEN_GRAPHS)]
+    config.agents.update(dict.fromkeys(names, config.agents["alpha"]))
+    async with _turn(config, paths):
+        await memory.store_conversation_memory(_ATLAS_FACT, "alpha", "session", config, paths)
+    atlas_prompt.assert_awaited_once()
+    graph = ScopedGraph(paths)
+    ctx = _read_context(config, paths)
+    entered: set[str] = set()
+    capacity = len(names) // 2
+    loop = asyncio.get_running_loop()
+    full, admitted_after_cancel = asyncio.Event(), asyncio.Event()
+    hold = asyncio.Event()  # Waited on only on the graph loop.
+
+    async def ingest(_store: graph_store.GraphitiStore, scope: GraphScope, *_: object) -> None:
+        entered.add(scope.agent_name)
+        if len(entered) == capacity:
+            loop.call_soon_threadsafe(full.set)
+        if len(entered) == capacity + 1:
+            loop.call_soon_threadsafe(admitted_after_cancel.set)
+        await hold.wait()
+
+    try:
+        with (
+            patch.object(graph_store.GraphitiStore, "_add_episode", new=ingest),
+            patch.object(graph_store, "create_configured_embedder", return_value=_HashEmbedder()),
+        ):
+            writes = {
+                name: asyncio.create_task(graph.ingest(replace(ctx, caller=name, session_id="session"), "Atlas"))
+                for name in names
+            }
+            try:
+                await asyncio.wait_for(full.wait(), 5)
+                [(_, fact)] = await asyncio.wait_for(graph.search(ctx, "Atlas", limit=1), 5)
+                assert fact == _ATLAS_FACT
+                active = entered.copy()
+                assert len(active) == capacity
+                queued = writes[next(name for name in names if name not in active)]
+                queued.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await queued
+                writes[next(iter(active))].cancel()
+                await asyncio.wait_for(admitted_after_cancel.wait(), 3)
+                assert len(entered) == capacity + 1
+            finally:
+                for write in writes.values():
+                    write.cancel()
+                await asyncio.gather(*writes.values(), return_exceptions=True)
+    finally:
+        await graph.aclose()
 
 
 @pytest.mark.asyncio

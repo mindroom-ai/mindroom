@@ -62,8 +62,18 @@ async def _notes(
     mode: _NoteMode = "read",
     words: frozenset[str] = frozenset(),
 ) -> list[MemoryResult]:
+    worker = asyncio.create_task(asyncio.to_thread(_rows, ctx, statement, parameters, mode=mode, words=words))
     try:
-        return await asyncio.to_thread(_rows, ctx, statement, parameters, mode=mode, words=words)
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        # Keep the host's provider borrow until SQLite has committed or rolled back and closed.
+        while not worker.done():
+            try:
+                await asyncio.wait((worker,))
+            except asyncio.CancelledError:
+                continue
+        worker.exception()  # Cancellation remains the caller's outcome, even if the worker failed.
+        raise
     except (OSError, sqlite3.Error):
         raise MemoryBackendUnavailableError from None
 

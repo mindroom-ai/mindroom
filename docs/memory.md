@@ -105,8 +105,10 @@ A shared agent shares its facts and notes across requesters and conversations; p
 Each exact agent name owns separate records even when two names normalize to the same primary state path, and a private owner is further scoped by its worker key.
 Explicit notes live in a `graph_memory/<opaque owner key>` subdirectory of the owner's primary state directory.
 The learned graphs live separately from historical knowledge graphs under `graph_memory/relate/` in the storage directory.
-Changing settings that affect the stored vectors, such as the embedding model, or changing `knowledge_graph.generation` selects a different learned graph without backfilling; returning to an earlier combination reopens its graph.
-Vector-compatible changes such as credential rotation keep using the same graph.
+The graph key uses the configured embedding settings, including `memory.embedder.config.host` as written, and `knowledge_graph.generation`; changes to the key select a different graph without backfilling, and returning to an earlier key reopens its graph.
+Credential rotation alone keeps the same graph.
+Changing an externally resolved endpoint, for example through `OPENAI_BASE_URL` or external Ollama settings, can also keep the same graph if the config is unchanged.
+Increase `knowledge_graph.generation` if that endpoint change makes its vectors incompatible with the stored ones.
 Explicit notes and their IDs are unchanged.
 
 ## Find Anything Embeddings

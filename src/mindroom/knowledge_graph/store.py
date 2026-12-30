@@ -25,7 +25,7 @@ from mindroom.embeddings.factory import create_configured_embedder, embedder_cli
 from mindroom.embeddings.health_state import INERT_EMBEDDER_HEALTH_RECORDER, capture_embedder_health_recorder
 from mindroom.entity_resolution import prepared_entity_names_by_user_id
 from mindroom.event_loop_stall import event_loop_stall_stack_threshold_seconds
-from mindroom.knowledge_graph.async_support import SCOPED_GRAPH_CALL, run_on_loop
+from mindroom.knowledge_graph.async_support import SCOPED_GRAPH_CALL, cancel_tasks, run_on_loop
 from mindroom.knowledge_graph.extraction import ENTITY_TYPES, EXCLUDED_ENTITY_TYPES, extraction_instructions
 from mindroom.knowledge_graph.names import entity_names
 from mindroom.knowledge_graph.scope import graph_embedder_signature
@@ -316,8 +316,8 @@ class _GraphLoop:
 
         async def shutdown() -> None:
             # Let Relate's native open/close and transaction cleanup finish before cancelling any leftover tasks.
-            await _cancel_tasks(list(self._calls))
-            await _cancel_tasks([task for task in asyncio.all_tasks() if task is not asyncio.current_task()])
+            await cancel_tasks(list(self._calls))
+            await cancel_tasks([task for task in asyncio.all_tasks() if task is not asyncio.current_task()])
             try:
                 await close_client()
             finally:
@@ -329,14 +329,6 @@ class _GraphLoop:
             self.loop.call_soon_threadsafe(self.loop.stop)
             await asyncio.to_thread(self._thread.join)
             self.loop.close()
-
-
-async def _cancel_tasks(tasks: Sequence[asyncio.Task[Any]]) -> None:
-    for task in tasks:
-        # Let a caller that already received cancellation finish cleaning up.
-        if not task.cancelling():
-            task.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
 
 
 @dataclass
@@ -364,6 +356,7 @@ class GraphitiStore:
         # Edits run one at a time: two merges in one batch of tool calls would each move a fact between their
         # duplicates and then delete the other's copy with their own duplicate.
         self._edit_lock: asyncio.Lock | None = None
+        self._episode_slots: asyncio.Semaphore | None = None
         self._released: asyncio.Event | None = None
         self._graphs: OrderedDict[str, _OpenGraph] = OrderedDict()
         self._scoped_ready = False
@@ -385,6 +378,7 @@ class GraphitiStore:
                 self._graph_loop = _GraphLoop()
                 self._lock = asyncio.Lock()
                 self._edit_lock = asyncio.Lock()
+                self._episode_slots = asyncio.Semaphore(_MAX_OPEN_GRAPHS // 2) if self._scoped else None
                 self._released = asyncio.Event()
             # Queue cross-loop calls before a concurrent close can queue shutdown.
             pending = self._graph_loop.submit(coroutine)
@@ -414,10 +408,11 @@ class GraphitiStore:
                     # Only the driver is shared; each call constructs its own AI clients from its binding.
                     call = self._call()
                     call.check_scope()
-                    yield self._new_graphiti(
-                        entry.driver,
-                        self._new_embedder(call.config(), INERT_EMBEDDER_HEALTH_RECORDER),
-                    )
+                    embedder = self._new_embedder(call.config(), INERT_EMBEDDER_HEALTH_RECORDER)
+                    try:
+                        yield self._new_graphiti(entry.driver, embedder)
+                    finally:
+                        await run_coroutine_until_complete(embedder.aclose())
                 else:
                     yield entry.graphiti
         finally:
@@ -527,10 +522,10 @@ class GraphitiStore:
             create = functools.partial(create_configured_embedder, config, call.paths, health_recorder=health_recorder)
             if self._scoped:
                 # Only attempts visible to MindRoom can recheck the current scope and policy.
-                return await asyncio.to_thread(create, caller_retries=True, check_attempt=check_embedder)
+                return await asyncio.to_thread(create, check_attempt=check_embedder)
             return await asyncio.to_thread(create)
 
-        return MindRoomEmbedder(load_embedder, check_policy=check_embedder)
+        return MindRoomEmbedder(load_embedder, check_policy=check_embedder, scoped=self._scoped)
 
     def _new_graphiti(self, driver: MindRoomRelateDriver, embedder: MindRoomEmbedder) -> Graphiti:
         from mindroom.knowledge_graph.clients import (  # noqa: PLC0415
@@ -576,15 +571,13 @@ class GraphitiStore:
         scope: GraphScope,
         operation: Callable[[Graphiti], Coroutine[Any, Any, T]],
         *,
-        edit: bool = False,
-        write: bool = False,
+        mode: Literal["read", "edit", "episode"] = "read",
     ) -> T:
         async def leased() -> T:
             assert self._edit_lock is not None, "the lock is created with the graph loop"
-            async with (
-                self._edit_lock if edit else nullcontext(),
-                self._graphiti_client(scope, write=write) as graphiti,
-            ):
+            # Ingestion can spend a long time on extraction. Reserve handles for cold lookups before borrowing.
+            gate = self._edit_lock if mode == "edit" else self._episode_slots if mode == "episode" else None
+            async with gate or nullcontext(), self._graphiti_client(scope, write=mode == "episode") as graphiti:
                 return await operation(graphiti)
 
         return await self._run(leased())
@@ -599,7 +592,7 @@ class GraphitiStore:
         await self._run_scoped(
             scope,
             functools.partial(self._add_episode, scope, episode, usage),
-            write=True,
+            mode="episode",
         )
 
     async def search_facts(self, scope: GraphScope, query: str, limit: int) -> list[GraphFact]:
@@ -627,22 +620,26 @@ class GraphitiStore:
 
     async def delete_fact(self, scope: GraphScope, fact_id: str) -> str | None:
         """Delete the scope's fact with id ``fact_id`` and return its text, or None when it has none."""
-        return await self._run_scoped(scope, functools.partial(self._delete_fact, fact_id), edit=True)
+        return await self._run_scoped(scope, functools.partial(self._delete_fact, fact_id), mode="edit")
 
     async def delete_entity(self, scope: GraphScope, entity_id: str) -> str | None:
         """Delete the scope's entity with id ``entity_id`` and its facts and return its name, or None when it has none."""
-        return await self._run_scoped(scope, functools.partial(self._delete_entity, entity_id), edit=True)
+        return await self._run_scoped(scope, functools.partial(self._delete_entity, entity_id), mode="edit")
 
     async def merge_entities(self, scope: GraphScope, duplicate_id: str, into_id: str) -> _MergedEntities | None:
         """Move one entity's facts onto another of the scope and delete it, or return None when either is missing."""
-        return await self._run_scoped(scope, functools.partial(self._merge_entities, duplicate_id, into_id), edit=True)
+        return await self._run_scoped(
+            scope,
+            functools.partial(self._merge_entities, duplicate_id, into_id),
+            mode="edit",
+        )
 
     async def update_entity_summary(self, scope: GraphScope, entity_id: str, summary: str) -> str | None:
         """Replace the summary of the scope's entity with id ``entity_id`` and return its name, or None when it has none."""
         return await self._run_scoped(
             scope,
             functools.partial(self._update_entity_summary, entity_id, summary),
-            edit=True,
+            mode="edit",
         )
 
     async def _add_episode(
