@@ -1227,13 +1227,13 @@ async def test_structure_correction_after_tighter_xml_retry_is_optional_and_chun
     fallback = summary_model(summary, summary, token_counter=TokenCounter(estimate=utf8_byte_bound), default=None)
     summarizer = _summarizer(primary, prompt=COMPACTION_SUMMARY_PROMPT)
     runs = [_completed_run("one", padding=600)]
-    xml, _ = build_summary_input(
+    xml = build_summary_input(
         previous_summary=None,
         compacted_runs=runs,
         history_settings=summarizer.history_settings,
         max_input_tokens=16_000,
         token_estimator=utf8_byte_bound,
-    )
+    ).text
     guidance = format_summary_body_budget(256)
     budget = utf8_byte_bound(xml + guidance) + extra_headroom
     state = ChunkState(summarizer.model, (SummaryModel(fallback, "backup", budget),))
