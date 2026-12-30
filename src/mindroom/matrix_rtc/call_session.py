@@ -94,11 +94,11 @@ class VoiceBridgeLike(Protocol):
         ...
 
     def set_frame_key(self, participant_identity: str, key: bytes, key_index: int) -> None:
-        """Install a media frame key for one participant."""
+        """Install a frame key; report fatal local failures through the registered handler."""
         ...
 
     def set_own_key_failure_handler(self, handler: Callable[[], None]) -> None:
-        """Report a fatal own-key failure from the media event loop, even before agent startup."""
+        """Report a fatal local key failure during an install or a media event, even before agent startup."""
         ...
 
     async def start_agent(self, options: CallVoiceAgentOptions) -> None:
@@ -406,6 +406,8 @@ class CallSession:
                 else:
                     self._caller_frame_key = admitted
         self.deps.bridge.set_frame_key(inbound.participant_identity, inbound.key, inbound.key_index)
+        if self._stopped:
+            return True  # The media bridge can fail synchronously while restoring our own key.
         logger.info(
             "call_frame_key_installed",
             room_id=self.room_id,
@@ -577,14 +579,9 @@ class CallSession:
         # Only a newer generation applies, so an older key never takes slot 0 or our senders back.
         if self._stopped or generation <= self._applied_key_generation:
             return
-        try:
-            self.deps.bridge.set_frame_key(self._local_identity, key, key_index)
-        except Exception:
-            # Fail closed: end the call rather than keep sending on a key that should have retired.
-            logger.exception("call_own_key_install_failed", room_id=self.room_id, key_index=key_index)
-            self._fail_own_key()
-            return
-        self._applied_key_generation = generation
+        self.deps.bridge.set_frame_key(self._local_identity, key, key_index)
+        if not self._stopped:
+            self._applied_key_generation = generation
 
     def _fail_own_key(self) -> None:
         """Stop without the room lock, then let the manager retry the join or replace the active session."""

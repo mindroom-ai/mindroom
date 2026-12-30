@@ -292,13 +292,11 @@ async def test_own_key_failure_mutes_publication_before_teardown(
     bridge.set_own_key_failure_handler(report)
 
     if event is None:
-        with pytest.raises(RuntimeError, match="synthetic sender switch failure"):
-            bridge.set_frame_key(_OWN, b"2" * 16, 2)
-        report.assert_not_called()  # The caller of set_frame_key owns the reported exception.
+        bridge.set_frame_key(_OWN, b"2" * 16, 2)
     else:
         room.emit(event)
-        report.assert_called_once_with()
 
+    report.assert_called_once_with()
     assert track.muted
     late_track = room.publish_local_track("TR_LATE")
     room.emit("local_track_published")
@@ -1978,6 +1976,28 @@ async def test_remote_key_never_leaves_data_sender_on_remote_index(monkeypatch: 
         assert bridge.data_encryption_ready()
     room.e2ee_manager.enabled = False
     assert not bridge.data_encryption_ready()
+
+
+@pytest.mark.asyncio
+async def test_failed_data_key_restore_stops_local_publication(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A data send that cannot restore the active slot also stops the call's local tracks."""
+    bridge, room = await _connected_e2ee_bridge(monkeypatch)
+    bridge.set_frame_key(_OWN, b"K" * 16, 1)
+    track = room.publish_local_track("TR_AUDIO")
+    report = Mock()
+    bridge.set_own_key_failure_handler(report)
+    failure = Mock(side_effect=RuntimeError("synthetic data key restore failure"))
+    monkeypatch.setattr(room.e2ee_manager.key_provider, "set_key", failure)
+
+    try:
+        assert not bridge.data_encryption_ready()
+        assert track.muted
+        assert not bridge.data_encryption_ready()
+        report.assert_called_once_with()
+        failure.assert_called_once_with(_OWN, b"K" * 16, 1)
+    finally:
+        await bridge.aclose()
+    room.disconnect.assert_awaited_once()
 
 
 @pytest.mark.asyncio

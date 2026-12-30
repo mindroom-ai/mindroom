@@ -641,14 +641,14 @@ async def test_proxy_queues_roster_before_connect() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("started", "event"),
-    [(False, False), (True, False), (True, True)],
-    ids=["before-options", "rotation", "room-event"],
+    ("started", "identity"),
+    [(False, "@bot:x:DEV"), (True, "@caller:x:DEV"), (True, None)],
+    ids=["before-options", "caller-update", "room-event"],
 )
 async def test_child_own_key_failure_is_delivered_once_over_ipc(
     monkeypatch: pytest.MonkeyPatch,
     started: bool,
-    event: bool,
+    identity: str | None,
 ) -> None:
     """Report the install failure itself, not a generic exit or late termination."""
     main = _main_side()
@@ -667,15 +667,15 @@ async def test_child_own_key_failure_is_delivered_once_over_ipc(
 
             media[0].on_close = report_late_close
         bridge.set_own_key_failure_handler(lambda: failures.append(True))
-        if event:
-            report = media[0].on_own_key_failure
-            assert report is not None
+        report = media[0].on_own_key_failure
+        assert report is not None
+        if identity is None:
             report()
             report()
         else:
-            install = Mock(side_effect=RuntimeError("synthetic install failure"))
-            monkeypatch.setattr(media[0], "set_frame_key", install)
-            bridge.set_frame_key("@bot:x:DEV", b"K" * 16, 1 if started else 0)
+            # An inbound command may fail locally while restoring our own sender.
+            monkeypatch.setattr(media[0], "set_frame_key", lambda *_: report())
+            bridge.set_frame_key(identity, b"K" * 16, 1 if started else 0)
 
         await _until(lambda: bool(failures))
         await asyncio.wait_for(children[0].wait(), 5)

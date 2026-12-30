@@ -928,7 +928,7 @@ class RealtimeVoiceBridge(VoiceSession):
         logger.info("call_output_permissions_applied", participants=sorted(self._participant_identities))
 
     def set_own_key_failure_handler(self, handler: Callable[[], None]) -> None:
-        """Report a fatal own-key failure from a LiveKit room event."""
+        """Report a fatal failure to install or activate the local sender's key."""
         self._on_own_key_failure = handler
 
     def set_frame_key(self, participant_identity: str, key: bytes, key_index: int) -> None:
@@ -936,41 +936,48 @@ class RealtimeVoiceBridge(VoiceSession):
         room = self._room
         if room is None or not self._e2ee_enabled or self._failed_disconnect is not None:
             return
-        if participant_identity == self._local_identity:
-            try:
-                key_provider = room.e2ee_manager.key_provider
-                if key_index != 0:
-                    # New senders start on slot 0: give it the active key, never the retired one.
-                    key_provider.set_key(participant_identity, key, 0)
-                key_provider.set_key(participant_identity, key, key_index)
-                # set_key only stores the key: senders keep their old index until told.
-                self._own_key_index = key_index
-                self._own_key = key
-                self._apply_own_key_index(room)
-            except Exception:
-                self._stop_publication(room)
-                raise
-        else:
+        if participant_identity != self._local_identity:
             room.e2ee_manager.key_provider.set_key(participant_identity, key, key_index)
             self._installed.add(participant_identity)
             # In LiveKit 1.2.0 even a remote key install changes the data sender's slot.
             self._restore_data_key()
+            return
 
-    def _restore_data_key(self) -> None:
-        if self._own_key_index is not None and self._own_key is not None:
-            self._room.e2ee_manager.key_provider.set_key(self._local_identity, self._own_key, self._own_key_index)
+        try:
+            key_provider = room.e2ee_manager.key_provider
+            if key_index != 0:
+                # New senders start on slot 0: give it the active key, never the retired one.
+                key_provider.set_key(participant_identity, key, 0)
+            key_provider.set_key(participant_identity, key, key_index)
+            # set_key only stores the key: senders keep their old index until told.
+            self._own_key_index = key_index
+            self._own_key = key
+            self._apply_own_key_index(room)
+        except Exception:
+            self._fail_own_key(room, key_index)
+
+    def _restore_data_key(self) -> bool:
+        """Restore the local data sender after a native write or stop if the restore fails."""
+        room, key, index = self._room, self._own_key, self._own_key_index
+        if room is None or key is None or index is None:
+            return False
+        try:
+            room.e2ee_manager.key_provider.set_key(self._local_identity, key, index)
+        except Exception:
+            self._fail_own_key(room, index)
+            return False
+        return True
 
     def data_encryption_ready(self) -> bool:
         """Reassert the *active* own slot immediately before sending encrypted data."""
-        if not self._e2ee_enabled or self._room is None or self._own_key is None or self._own_key_index is None:
+        room = self._room
+        if not self._e2ee_enabled or room is None:
             return False
         try:
-            if self._room.e2ee_manager.enabled is True:
-                self._restore_data_key()
-                return True
+            enabled = room.e2ee_manager.enabled is True
         except Exception:
             return False
-        return False
+        return enabled and self._restore_data_key()
 
     def _apply_own_key_index(self, room: rtc.Room) -> None:
         """Encrypt our outgoing tracks with the own key index the call session last activated."""
@@ -988,16 +995,16 @@ class RealtimeVoiceBridge(VoiceSession):
             try:
                 self._apply_own_key_index(room)
             except Exception:
-                self._stop_publication(room)
-                logger.exception("call_own_key_index_restore_failed")
-                if self._on_own_key_failure is not None:
-                    self._on_own_key_failure()
+                self._fail_own_key(room, self._own_key_index)
 
-    def _stop_publication(self, room: rtc.Room) -> None:
-        """Mute the native publishers now and disconnect without waiting for the agent to drain."""
-        self._failed_disconnect = asyncio.create_task(room.disconnect(), name="matrix_rtc_failed_media_disconnect")
+    def _fail_own_key(self, room: rtc.Room, key_index: int | None) -> None:
+        """Mute the native publishers and start disconnecting before requesting call recovery."""
         self._own_key = self._own_key_index = None
         self._mute_local_tracks(room)
+        self._failed_disconnect = asyncio.create_task(room.disconnect(), name="matrix_rtc_failed_media_disconnect")
+        logger.exception("call_own_key_install_failed", key_index=key_index)
+        if self._on_own_key_failure is not None:
+            self._on_own_key_failure()
 
     @staticmethod
     def _mute_local_tracks(room: rtc.Room) -> None:

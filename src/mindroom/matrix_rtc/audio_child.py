@@ -72,7 +72,6 @@ class _AudioChild:
         self._writer = writer
         self._bridge_factory = bridge_factory
         self._bridge: Any = None
-        self._local_identity: str | None = None
         self._own_key_failed = False
         self._desktop: LiveRelay | None = None
         self._requests: set[asyncio.Task[None]] = set()
@@ -95,8 +94,7 @@ class _AudioChild:
         """Apply one message; return whether the child should stop serving."""
         kind = message["type"]
         if kind == "Start":
-            self._local_identity = message["local_identity"]
-            self._bridge = self._bridge_factory(self._local_identity, message["e2ee"])
+            self._bridge = self._bridge_factory(message["local_identity"], message["e2ee"])
             self._bridge.set_own_key_failure_handler(self._report_own_key_failure)
         elif kind == "SetRoster":
             self._bridge.set_participant_identities(frozenset(message["identities"]))
@@ -105,7 +103,7 @@ class _AudioChild:
         elif kind in {"SetScreen", "AdmitScreen", "ClearScreen"}:
             self._handle_screen(message)
         elif kind == "SetFrameKey":
-            self._install_frame_key(message["identity"], decode_key(message["key"]), message["index"])
+            self._bridge.set_frame_key(message["identity"], decode_key(message["key"]), message["index"])
         elif kind == "Connect":
             self._request(message["id"], self._bridge.connect(SfuGrant(url=message["url"], jwt=message["jwt"])))
         elif kind == "StartAgent":
@@ -122,15 +120,6 @@ class _AudioChild:
         else:
             self._handle_desktop(message)
         return False
-
-    def _install_frame_key(self, identity: str, key: bytes, index: int) -> None:
-        try:
-            self._bridge.set_frame_key(identity, key, index)
-        except Exception:
-            if identity != self._local_identity:
-                raise
-            logger.exception("call_own_key_install_failed", key_index=index)
-            self._report_own_key_failure()
 
     def _report_own_key_failure(self) -> None:
         if not self._closed and not self._own_key_failed:

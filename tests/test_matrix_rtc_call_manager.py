@@ -165,6 +165,7 @@ from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.support.common import TEST_PASSWORD
 from tests.support.delivery import delivered_matrix_event
 from tests.test_matrix_rtc_audio_process import FakeLiveBridge, _until, proxy_bridge
+from tests.test_matrix_rtc_voice_agent import _FakeE2EERoom
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator
@@ -7784,15 +7785,9 @@ async def test_own_key_install_failure_ends_the_session_closed(monkeypatch: pyte
 
     monkeypatch.setattr("mindroom.matrix_rtc.call_session.asyncio.sleep", held_sleep)
 
-    class FailingBridge(FakeBridge):
-        def set_frame_key(self, participant_identity: str, key: bytes, key_index: int) -> None:
-            if key_index == 2:
-                msg = "install failed"
-                raise RuntimeError(msg)
-            super().set_frame_key(participant_identity, key, key_index)
-
-    bridge = FailingBridge()
+    bridge = _FailingOwnKeyBridge(2)
     session = _session(_client(), bridge, FakeKeyTransport(), [0])
+    bridge.set_own_key_failure_handler(session._fail_own_key)
     errors: list[str] = []
     terminated: list[bool] = []
     session.deps.on_failure = errors.append
@@ -7834,9 +7829,10 @@ class _FailingOwnKeyBridge(FakeBridge):
 
     def set_frame_key(self, participant_identity: str, key: bytes, key_index: int) -> None:
         if key_index == self.failing_index:
-            msg = "synthetic key install failure"
-            raise RuntimeError(msg)
-        super().set_frame_key(participant_identity, key, key_index)
+            assert self.on_own_key_failure is not None
+            self.on_own_key_failure()
+        else:
+            super().set_frame_key(participant_identity, key, key_index)
 
 
 @pytest.mark.asyncio
@@ -7883,9 +7879,10 @@ async def test_audio_child_own_key_failure_retries_while_agent_preparation_is_pe
 
     def fail_own_install(bridge: FakeLiveBridge, participant: str, key: bytes, index: int) -> None:
         if participant == identity:
-            msg = "synthetic child install failure"
-            raise RuntimeError(msg)
-        original_install(bridge, participant, key, index)
+            assert bridge.on_own_key_failure is not None
+            bridge.on_own_key_failure()
+        else:
+            original_install(bridge, participant, key, index)
 
     monkeypatch.setattr(FakeLiveBridge, "set_frame_key", fail_own_install)
     async with proxy_bridge(local_identity=identity) as (failed, media, _children):
@@ -7978,6 +7975,60 @@ async def test_own_key_rotation_failure_stops_media_before_remote_cleanup(
         assert "could not switch keys" in client.room_send.await_args.kwargs["content"]["body"]
     finally:
         release.set()
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("deliver_frame_keys")
+async def test_inbound_key_update_with_failed_own_restore_stops_media_and_rejoins(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A caller's successful key update can still fail when LiveKit restores the agent's data key."""
+    client = _client()
+    room = _room(encrypted=True)
+    client.rooms = {ROOM_ID: room}
+    client.room_send.return_value = nio.RoomSendResponse("$notice", ROOM_ID)
+    media = _FakeE2EERoom()
+    monkeypatch.setattr("livekit.rtc.Room", lambda: media)
+    identity = f"{BOT_USER}:{BOT_DEVICE}"
+    failed = RealtimeVoiceBridge(local_identity=identity, e2ee_enabled=True)
+    monkeypatch.setattr(failed, "start_agent", AsyncMock())
+    fresh = FakeBridge()
+    bridges = iter((failed, fresh))
+    manager = _manager(client, failed, tmp_path, bridge_factory=lambda *_: next(bridges))
+    delays = _record_retry_delays(manager)
+    try:
+        await _reconcile_roster(manager, client, room, _remote_member_event())
+        first_local_key = media.slots[identity, 0]
+        await _deliver(manager, manager.on_to_device_event(_sdk_45_frame_key_event("ALICEDEV", b"A" * 16, 1)))
+        track = media.publish_local_track("TR_AUDIO")
+        provider = media.e2ee_manager.key_provider
+        install = provider.set_key
+
+        def fail_own_restore(participant: str, key: bytes, index: int) -> None:
+            if participant == identity:
+                msg = "synthetic own data key restore failure"
+                raise RuntimeError(msg)
+            install(participant, key, index)
+
+        monkeypatch.setattr(provider, "set_key", fail_own_restore)
+        async with manager._locks.setdefault(ROOM_ID, asyncio.Lock()):
+            await manager.on_to_device_event(_sdk_45_frame_key_event("ALICEDEV", b"B" * 16, 2))
+            assert media.slots["@alice:example.org:ALICEDEV", 2] == b"B" * 16
+            assert track.muted  # Synchronous, before the room lock releases or cleanup runs.
+            await _wait_until(lambda: media.disconnect.await_count == 1)
+            assert fresh.agent_options is None
+
+        await _settle_call_recovery(manager)
+        media.disconnect.assert_awaited_once()
+        assert fresh.agent_options is not None
+        assert _own_indices(fresh) == [0]
+        assert fresh.frame_keys[0][1] != first_local_key
+        assert delays == [1.0]
+        assert client.room_send.await_count == 1
+        assert "could not switch keys" in client.room_send.await_args.kwargs["content"]["body"]
+    finally:
         await manager.shutdown()
 
 
