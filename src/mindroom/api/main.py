@@ -534,10 +534,8 @@ def bind_external_trigger_runtime(
 ) -> None:
     """Attach Matrix delivery through each trigger's target to one API app while it serves the config the bots run.
 
-    The trigger endpoint authorizes against the API snapshot and the receiving
-    bot enforces its own config, so while a dashboard save the runtime has not
-    applied yet is published, delivery stays unavailable; the reload that
-    applies the save binds again.
+    The trigger endpoint authorizes against the live API snapshot and the receiving
+    bot enforces its own config, so both must agree before delivery binds.
     """
     snapshot = config_lifecycle.require_api_state(api_app).snapshot
     app_state = get_app_state(api_app)

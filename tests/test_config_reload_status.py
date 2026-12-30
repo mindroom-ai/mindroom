@@ -26,6 +26,7 @@ from mindroom.config.yaml_includes import source_files_fingerprint
 from mindroom.constants import resolve_runtime_paths
 from mindroom.matrix._owned_session import MatrixCredentials, open_owned_matrix_session
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.orchestration.config_lifecycle import load_startup_config
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from tests.api.conftest import api_snapshot, commit_tool_change, make_api_app
 from tests.runtime_fakes import ready_runtime
@@ -141,8 +142,7 @@ async def test_comment_only_edit_is_acknowledged(tmp_path: Path) -> None:
     await lifecycle._apply_queued_config_reload()
     assert lifecycle.status.status == "applied"
     assert lifecycle.status.fingerprint != current.source_fingerprint
-    # The dashboard's generation advanced with the new bytes, so trigger delivery rebinds to it.
-    lifecycle.rebind_published_config_consumers.assert_called_once_with()
+    lifecycle.apply_update_plan.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -270,21 +270,87 @@ async def test_sync_mode_reload_without_retained_bots_is_applied(tmp_path: Path)
 
 
 @pytest.mark.asyncio
+async def test_mode_reload_preserves_retry_when_credentials_failed_before_store_open(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unknown mode does not authorize replacing the original bot's retry."""
+    paths = _paths(tmp_path)
+    source = "models: {default: {provider: openai, id: synthetic-model}}\nagents: {helper: {display_name: Helper}}\n"
+    paths.config_path.write_text(source)
+    startup = load_config(paths)
+    runtime = ready_runtime(startup, paths)
+    agent = AgentMatrixUser("helper", "@helper:localhost", "Helper", password=None)
+    bot = AgentBot(agent, rooms=[], orchestrator=runtime)
+    runtime.fleet.add("helper", bot)
+    credentials = MatrixCredentials(agent.user_id, "DEVICE", uuid4().hex)
+    journal = runtime.event_journal_store()
+    try:
+        original = await open_owned_matrix_session(
+            "http://localhost:8008",
+            credentials,
+            paths,
+            consumer_store=bot.journal_principal(),
+            new_consumer_generation=uuid4(),
+            config=DurableSyncConfig(),
+        )
+        await original.session.close()
+        await original.client.close()
+        resolve = AsyncMock(side_effect=[TimeoutError(), (credentials, "test credentials")])
+        monkeypatch.setattr("mindroom.matrix.users._owned_agent_credentials", resolve)
+        assert (await runtime.fleet.try_start(["helper"])).retryable_entities == ["helper"]
+        assert bot.stored_sync_mode is None
+
+        lifecycle = make_config_reload_lifecycle(paths, current_config=startup, agent_bots=runtime.agent_bots)
+        paths.config_path.write_text(f"{source}matrix_sync: {{mode: sliding}}\n")
+        await lifecycle._apply_queued_config_reload()
+        assert lifecycle.status.status == "failed"
+        lifecycle.apply_update_plan.assert_not_awaited()
+        lifecycle.before_runtime_replacement.assert_not_awaited()
+        assert runtime.agent_bots["helper"] is bot
+
+        monkeypatch.setattr("mindroom.matrix.users._sync_profile_display_name", AsyncMock())
+        monkeypatch.setattr("mindroom.matrix.users.ensure_agent_cross_signing", AsyncMock(return_value=False))
+        await bot._open_owned_matrix_client()
+        assert bot.stored_sync_mode == "classic"
+    finally:
+        await bot._close_owned_matrix_after_start_failure()
+        await journal.close()
+
+
+@pytest.mark.asyncio
+async def test_startup_publishes_cold_config_for_an_already_initialized_app(tmp_path: Path) -> None:
+    """Cold startup must seed live config, rather than stage its input for a future reload."""
+    paths = _paths(tmp_path)
+    app = api_main.app
+    paths.config_path.write_text("matrix_sync: {mode: classic}\n")
+    first = await load_startup_config(paths, api_enabled=True)
+    api_main.bind_embedded_runtime(app, ready_runtime(first, paths).embedded_runtime())
+
+    paths.config_path.write_text("matrix_sync: {mode: sliding}\n")
+    startup = await load_startup_config(paths, api_enabled=True)
+
+    assert startup.matrix_sync.mode == "sliding"
+    assert api_config_lifecycle.read_app_committed_runtime_config(app) == (startup, paths)
+
+
+@pytest.mark.asyncio
 async def test_api_only_reload_publishes_an_accepted_sync_mode_edit(tmp_path: Path) -> None:
     """A mode edit stays editor-only until the runtime publishes it and keeps its editor generation on promotion."""
     paths = _paths(tmp_path)
     paths.config_path.write_text("matrix_sync: {mode: classic}\n")
     app = api_main.app
-    api_main.initialize_api_app(app, paths)
-    startup = load_config_into_app(paths, app).loaded_config()
+    startup = await load_startup_config(paths, api_enabled=True)
     runtime = _MultiAgentOrchestrator(runtime_paths=paths, config=startup, no_matrix=True)
     runtime.running = True
     api_main.bind_embedded_runtime(app, runtime.embedded_runtime())
+    before = api_snapshot(app)
     paths.config_path.write_text("matrix_sync: {mode: sliding}\n")
     assert load_config_into_app(paths, app).loaded
     staged = api_snapshot(app)
     assert staged.runtime_config is startup
-    assert staged.editor_generation > staged.generation
+    assert staged.editor_generation == before.editor_generation + 1
+    assert staged.generation == before.generation
 
     await runtime.config_reload._apply_queued_config_reload()
 
@@ -307,8 +373,7 @@ async def test_api_only_mode_rollback_republishes_live_config(
     paths = _paths(tmp_path)
     paths.config_path.write_text("matrix_sync: {mode: classic}\n")
     app = api_main.app
-    api_main.initialize_api_app(app, paths)
-    startup = load_config_into_app(paths, app).loaded_config()
+    startup = await load_startup_config(paths, api_enabled=True)
     runtime = _MultiAgentOrchestrator(runtime_paths=paths, config=startup, no_matrix=True)
     runtime.running = True
     api_main.bind_embedded_runtime(app, runtime.embedded_runtime())

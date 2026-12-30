@@ -95,12 +95,9 @@ def load_published_config(
     *,
     api_enabled: bool,
     shutdown_pending: Callable[[], bool] | None = None,
+    bootstrap_runtime: bool = False,
 ) -> ConfigLoad:
-    """Load the config once, publishing it to the embedded dashboard API when one runs.
-
-    With the API embedded, this load is the dashboard's only one, so the runtime
-    and the dashboard always see the same validated config.
-    """
+    """Load once for the runtime and dashboard, seeding live config only at startup."""
     if shutdown_pending is not None and shutdown_pending():
         return ConfigLoad(config=None, source_fingerprint=None, source_files=None, uses_includes=None, superseded=True)
     if not api_enabled:
@@ -108,7 +105,12 @@ def load_published_config(
     from mindroom.api import main as api_main  # noqa: PLC0415
     from mindroom.api.config_lifecycle import load_config_into_app  # noqa: PLC0415
 
-    return load_config_into_app(runtime_paths, api_main.app, shutdown_pending=shutdown_pending)
+    return load_config_into_app(
+        runtime_paths,
+        api_main.app,
+        shutdown_pending=shutdown_pending,
+        bootstrap_runtime=bootstrap_runtime,
+    )
 
 
 async def load_startup_config(runtime_paths: RuntimePaths, *, api_enabled: bool) -> Config:
@@ -124,7 +126,12 @@ async def load_startup_config(runtime_paths: RuntimePaths, *, api_enabled: bool)
         api_main.initialize_api_app(api_main.app, runtime_paths)
     # Config validation executes plugin modules and walks the filesystem;
     # keep it off the event loop (#1260).
-    published = await asyncio.to_thread(load_published_config, runtime_paths, api_enabled=api_enabled)
+    published = await asyncio.to_thread(
+        load_published_config,
+        runtime_paths,
+        api_enabled=api_enabled,
+        bootstrap_runtime=True,
+    )
     return published.loaded_config()
 
 
@@ -146,11 +153,6 @@ class ConfigReloadLifecycle:
     apply_update_plan: Callable[[Config, ConfigUpdatePlan], Awaitable[bool]]
     response_admission_gate: ResponseAdmissionGate
     before_runtime_replacement: Callable[[], Awaitable[None]]
-    # Acknowledge the editor's source only after the live plan (or a no-op) completes.
-    settle_api_config: Callable[[Config], bool]
-    # Rebinds runtime consumers of the published API config: a load that changes no effective
-    # config, such as a comment edit, still advances the API generation they are bound to.
-    rebind_published_config_consumers: Callable[[], None]
     # Releases the background script launch fence a reload took; launches read the applied config this publishes.
     finish_reload: Callable[[], Awaitable[None]]
     # Presentation writes run after reply admission reopens.
@@ -289,16 +291,16 @@ class ConfigReloadLifecycle:
         self.record_load_sources(published.source_files, loaded=published.config is not None)
         return published
 
-    def _matrix_sync_mode_conflict(self, config: Config) -> MatrixSyncMode | None:
-        """Check a mode edit against the stores of bots the edit retains."""
+    def _matrix_sync_mode_conflict(self, config: Config) -> tuple[str, MatrixSyncMode | None] | None:
+        """Require positive storage evidence for a mode change to a retained bot."""
         requested_mode = config.matrix_sync.mode
         if requested_mode == self.current_config().matrix_sync.mode:
             return None
         bots = self.agent_bots()
         for name in configured_entity_names(config):
             bot = bots.get(name)
-            if bot is not None and (bound_mode := bot.stored_sync_mode) is not None and bound_mode != requested_mode:
-                return bound_mode
+            if bot is not None and bot.stored_sync_mode != requested_mode:
+                return name, bot.stored_sync_mode
         return None
 
     async def _update_config(self) -> bool | None:
@@ -317,14 +319,21 @@ class ConfigReloadLifecycle:
             current_config = self._fully_applied_config or runtime_config
             self._fully_applied_config = current_config
 
-            if (bound_mode := self._matrix_sync_mode_conflict(new_config)) is not None:
+            if (conflict := self._matrix_sync_mode_conflict(new_config)) is not None:
+                name, bound_mode = conflict
                 self.status = ConfigReloadStatus(status="failed", fingerprint=new_config.source_fingerprint)
                 logger.warning(
                     "config_reload_matrix_sync_mode_rejected",
-                    reason="Existing Matrix sync storage is bound to its original mode",
-                    current_mode=bound_mode,
+                    agent_name=name,
+                    reason="Retained Matrix sync storage has not confirmed the requested mode",
+                    current_mode=runtime_config.matrix_sync.mode,
+                    stored_mode=bound_mode,
                     requested_mode=new_config.matrix_sync.mode,
-                    action=f"Restore matrix_sync.mode: {bound_mode} to apply other config edits",
+                    action=(
+                        "Keep the current mode or wait for the retained bot's storage mode to be known"
+                        if bound_mode is None
+                        else f"Restore matrix_sync.mode: {bound_mode} to apply other config edits"
+                    ),
                 )
                 return None
 
@@ -338,8 +347,6 @@ class ConfigReloadLifecycle:
                 and current_effective_config == new_effective_config == runtime_effective_config
             ):
                 logger.info("Configuration content unchanged; skipping replacement")
-                self.settle_api_config(new_config)
-                self.rebind_published_config_consumers()
                 self._record_applied(new_config)
                 return False
             repair_config = self._incomplete_config
@@ -412,8 +419,6 @@ class ConfigReloadLifecycle:
                 # shares a fence this reload then ends.
                 await self.finish_reload()
             if not self.shutting_down:
-                if self.settle_api_config(requested_config):
-                    self.rebind_published_config_consumers()
                 self._record_applied(requested_config)
         return updated
 

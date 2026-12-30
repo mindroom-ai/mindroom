@@ -215,7 +215,7 @@ def test_config_lifecycle_discards_source_only_on_runtime_move(tmp_path: Path) -
         runtime_config=runtime_config,
         load_error=load_error,
         source_fingerprint="old-source",
-        mode_reload_pending=True,
+        runtime_owned=True,
     )
 
     main.initialize_api_app(app, first_runtime)
@@ -224,7 +224,7 @@ def test_config_lifecycle_discards_source_only_on_runtime_move(tmp_path: Path) -
     assert preserved.runtime_config is runtime_config
     assert preserved.load_error is load_error
     assert preserved.source_fingerprint == "old-source"
-    assert preserved.mode_reload_pending
+    assert preserved.runtime_owned
 
     main.initialize_api_app(app, second_runtime)
     cleared = state.snapshot
@@ -235,7 +235,7 @@ def test_config_lifecycle_discards_source_only_on_runtime_move(tmp_path: Path) -
     assert cleared.authored_config is None
     assert cleared.load_error is None
     assert cleared.source_fingerprint is None
-    assert not cleared.mode_reload_pending
+    assert not cleared.runtime_owned
 
 
 def _supabase_settings(url: str | None, anon_key: str | None) -> auth._ApiAuthSettings:

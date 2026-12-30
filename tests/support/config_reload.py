@@ -8,7 +8,7 @@ from collections.abc import (
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
 import yaml
@@ -159,8 +159,6 @@ def make_config_reload_lifecycle(
         apply_update_plan=AsyncMock(return_value=True),
         response_admission_gate=response_admission_gate or ResponseAdmissionGate(),
         before_runtime_replacement=AsyncMock(),
-        settle_api_config=MagicMock(return_value=False),
-        rebind_published_config_consumers=MagicMock(),
         finish_reload=AsyncMock(),
         after_reload=AsyncMock(),
     )
