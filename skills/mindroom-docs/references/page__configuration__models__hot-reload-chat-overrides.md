@@ -40,7 +40,7 @@ Show or switch the model that the agents and teams you may address, and routing,
 ```
 
 `!model` and `!model list` show each thread override with the entities it applies to, plus the available model names.
-The override applies from the next message in the thread to those joined agents and teams, and to routing if your access permits it.
+The override applies from the next message in the thread to the agents, teams, and routing that your access and the chat policy permit, including eligible workers that are not joined to the room.
 During a configured team's turn, the team's thread override also applies to its member agents, because the team's `access` reaches them.
 `!model reset` removes the override only for the entities you may address.
 Other threads and rooms are unaffected.

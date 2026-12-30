@@ -1347,7 +1347,7 @@ def test_model_command_ignores_overrides_of_removed_entities(tmp_path: Path, wri
             config=command_config,
             runtime_paths=runtime_paths,
             membership_index=isolated_membership_index(),
-            room=_model_test_room(config, "@user:localhost"),
+            room=_model_test_room(command_config, "@user:localhost"),
             thread_id=THREAD_ID,
             requester_user_id="@user:localhost",
             client=_ROUTER_CLIENT,
@@ -1650,12 +1650,14 @@ async def test_thread_model_tool_switch_get_and_reset(tmp_path: Path) -> None:
 async def test_thread_model_tool_reports_unavailable_storage(tmp_path: Path, action: str) -> None:
     """A failed mutation returns an error string, not an exception or a model switch."""
     context = _make_tool_context(tmp_path)
+    context.config.models["large"].pricing = ModelPricing(input=5, output=30)
+    context.config.budgets = BudgetsConfig(fallback_model="default", monthly_limit_usd=0)
     store = _store_path(context.runtime_paths)
     store.parent.mkdir(parents=True, exist_ok=True)
     store.write_text("not json", encoding="utf-8")
     tool = ThreadModelTools()
 
-    with tool_runtime_context(context):
+    with tool_runtime_context(context), capture_logs() as logs:
         result = (
             await tool.thread_model("switch", "large", when="after-toolcall")
             if action == "switch"
@@ -1670,6 +1672,7 @@ async def test_thread_model_tool_reports_unavailable_storage(tmp_path: Path, act
         "message": "Thread model storage is unavailable. Please try again.",
     }
     assert store.read_text(encoding="utf-8") == "not json"
+    assert not any(entry["event"] == "budget_fallback_applied" for entry in logs)
 
 
 @pytest.mark.asyncio
@@ -2119,3 +2122,43 @@ async def test_immediate_thread_model_switch_checks_policy_before_saving(tmp_pat
         assert isinstance(future, str)
         assert json.loads(future)["status"] == ("error" if denial == "live" else "ok")
         assert json.loads(await tool.thread_model("reset"))["cleared"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("live_fallback", ["removed", "replaced"])
+@pytest.mark.parametrize("restricted", [False, True])
+async def test_immediate_switch_can_keep_pinned_budget_fallback(
+    tmp_path: Path,
+    live_fallback: str,
+    restricted: bool,
+) -> None:
+    """A budget-only route needn't be savable, but live policy must still attest to it when restricted."""
+    context = _make_tool_context(tmp_path)
+    pinned = context.config
+    pinned.models["large"].pricing = ModelPricing(input=5, output=30)
+    pinned.budgets = BudgetsConfig(fallback_model="default", monthly_limit_usd=0)
+    pinned.models["large"].tags = ["local"]
+    pinned.models["default"].tags = ["local"]
+    live = pinned.model_copy(deep=True)
+    if live_fallback == "removed":
+        del live.models["default"]
+        live.budgets = None
+    else:
+        live.models["default"].id = "replacement-model"
+    if restricted:
+        live.agents["test_agent"].allow_ai_tags = ["local"]
+    context = replace(context, config_provider=lambda: live)
+    with tool_runtime_context(context), capture_logs() as logs:
+        result = await ThreadModelTools().thread_model("switch", "large", when="after-toolcall")
+    if restricted:
+        assert isinstance(result, str)
+        assert json.loads(result)["status"] == "error"
+        assert _stored_model(context.runtime_paths, THREAD_ID) is None
+        assert not any(entry["event"] == "budget_fallback_applied" for entry in logs)
+    else:
+        assert isinstance(result, ToolOutcome)
+        assert result.stop_after_call is True
+        payload = json.loads(result.content)
+        assert payload["model"] == "default"
+        assert payload["model_id"] == pinned.models["default"].id
+        assert _stored_model(context.runtime_paths, THREAD_ID) == "large"

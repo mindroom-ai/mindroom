@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -24,7 +25,7 @@ from mindroom.constants import tracking_dir
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
 from mindroom.message_target import MessageTarget
-from mindroom.room_settings import resolve_room_model_override
+from mindroom.room_settings import MODEL, resolve_room_model_override, write_room_setting
 from mindroom.teams.members import resolve_exact_team_members
 from mindroom.thread_models import set_thread_model_override
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -737,5 +738,66 @@ async def test_room_model_filters_before_writing_even_outside_setters_scope(
     assert homeserver.events[state] == {"value": "default"}
     assert "large-model" not in await _run_room_model_command(context, admin, "list", room=room)
     client.room_put_state.assert_not_awaited()
-    assert (await _run_room_model_command(context, admin, "reset")).startswith("✅")
-    assert (await _run_room_model_command(context, admin, "default")).startswith("✅")
+    assert (await _run_room_model_command(context, admin, "reset", room=room)).startswith("✅")
+    assert (await _run_room_model_command(context, admin, "default", room=room)).startswith("✅")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wait_at", ["power", "write-lock"])
+async def test_room_model_rechecks_config_before_the_state_put(tmp_path: Path, wait_at: str) -> None:
+    """A change while power or the shared write lock is pending must not reach Matrix."""
+    homeserver = _homeserver()
+    client = homeserver.client()
+    context = _room_model_context(tmp_path, client)
+    current = context.config
+    context = replace(context, current_config=lambda: current)
+    newer = current.model_copy(deep=True)
+    newer.ai_policy = AIPolicyConfig(default=[], purposes={})
+    read_power = asyncio.Event()
+    release = asyncio.Event()
+    read_state = client.room_get_state_event.side_effect
+    write_state = client.room_put_state.side_effect
+
+    async def power(*args: object, **kwargs: object) -> object:
+        read_power.set()
+        if wait_at == "power":
+            await release.wait()
+        return await read_state(*args, **kwargs)
+
+    started = asyncio.Event()
+
+    async def earlier_put(*args: object, **kwargs: object) -> object:
+        started.set()
+        await release.wait()
+        return await write_state(*args, **kwargs)
+
+    client.room_get_state_event.side_effect = power
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        if wait_at == "write-lock":
+            tasks.create_task(
+                write_room_setting(MODEL, client, context.runtime_paths, ROOM_ID, "default", put_state=earlier_put),
+            )
+            await started.wait()
+        change = tasks.create_task(_run_room_model_command(context, "@admin:localhost", "large"))
+        await read_power.wait()
+        current = newer
+        release.set()
+    assert change.result().startswith("❌")
+    client.room_put_state.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_room_model_refuses_an_incomplete_roster_but_can_reset(tmp_path: Path) -> None:
+    """A lazy roster may not yet show a joined responder that restricts the room choice."""
+    homeserver = _homeserver()
+    client = homeserver.client()
+    context = _room_model_context(tmp_path, client)
+    context.config.agents["assistant"].allow_ai_tags = ["local"]
+    room = _matrix_room(ROOM_ID, members_synced=False)
+    state = ROOM_SETTINGS_EVENT_TYPE, "model"
+    homeserver.events[state] = {"value": "default"}
+    admin = "@admin:localhost"
+    assert "membership" in await _run_room_model_command(context, admin, "large", room=room)
+    assert homeserver.events[state] == {"value": "default"}
+    client.room_put_state.assert_not_awaited()
+    assert (await _run_room_model_command(context, admin, "reset", room=room)).startswith("✅")

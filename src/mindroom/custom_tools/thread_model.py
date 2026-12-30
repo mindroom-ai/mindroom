@@ -234,11 +234,9 @@ class ThreadModelTools(Toolkit):
         if child is not None:
             switchable &= child
         config = context.config if immediate else current
-        immediate_models = frozenset()
+        entity = context.recipient if child_run is None else context.agent_name
         if immediate:
-            entity = context.recipient if child_run is None else context.agent_name
-            immediate_models = immediate_switch_models(config, current, entity)
-            switchable &= immediate_models
+            switchable = immediate_switch_models(config, current, entity, switchable)
         available = sorted(switchable)
         refusal = _switch_refusal(model_name, config, current, switchable, child)
         if refusal is not None:
@@ -247,14 +245,14 @@ class ThreadModelTools(Toolkit):
             config,
             context.runtime_paths,
             ModelScope(entity=context.agent_name, explicit=model_name),
-            TurnBudget(monitor=context.budget_monitor, requester_id=context.requester_id, log_fallback=immediate),
+            TurnBudget(monitor=context.budget_monitor, requester_id=context.requester_id, log_fallback=False),
         ).model_name
-        # The child grant limits the requested alias, not an automatic budget swap.
-        # Check the actual route for this response without putting today's budget on future choices.
-        if immediate and (
-            budgeted_model_name not in config.models
-            or budgeted_model_name not in current.models
-            or split_model_reference(budgeted_model_name)[0] not in immediate_models
+        # Only the requested alias is saved and subject to the child grant.
+        # The automatic swap needs permission to run on this turn's retained route, not to be saved under live config.
+        if (
+            immediate
+            and budgeted_model_name != model_name
+            and not immediate_switch_models(config, current, entity, (budgeted_model_name,))
         ):
             return self._payload(
                 "error",
@@ -268,7 +266,7 @@ class ThreadModelTools(Toolkit):
                 thread_id=thread_id,
                 model_name=model_name,
                 entity_names=model_selection_targets(
-                    entities,
+                    model_name,
                     context.requester_id,
                     context.room_id,
                     current,
@@ -365,15 +363,15 @@ def _switch_refusal(
     child: frozenset[str] | None,
 ) -> str | None:
     base, _ = split_model_reference(model_name)
-    if (child is not None and base not in child) or (
-        base in pinned.models and base in live.models and base not in switchable
-    ):
-        choices = ", ".join(sorted(switchable))
-        return (
-            f"Model is not allowed. Allowed models: {choices}."
-            if choices
-            else "Model is not allowed. No allowed models are available for this turn."
-        )
+    if base not in switchable:
+        if (child is not None and base not in child) or (base in pinned.models and base in live.models):
+            choices = ", ".join(sorted(switchable))
+            return (
+                f"Model is not allowed. Allowed models: {choices}."
+                if choices
+                else "Model is not allowed. No allowed models are available for this turn."
+            )
+        return f"Unknown model '{model_name}'."
     for config in (live, pinned):
         if model_name not in config.models:
             reason = unsupported_level_message(config.models, model_name) or f"Unknown model '{model_name}'"

@@ -22,7 +22,7 @@ from mindroom.thread_models import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
     import nio
 
@@ -80,7 +80,7 @@ def _apply_model_selection(
             config=config,
             runtime_paths=runtime_paths,
             entity_names=model_selection_targets(
-                entity_names,
+                request.model,
                 requester_user_id,
                 room_id,
                 config,
@@ -143,7 +143,7 @@ async def handle_structured_model_command(
     content: Mapping[str, object],
     *,
     client: nio.AsyncClient,
-    config: Config,
+    get_config: Callable[[], Config],
     runtime_paths: RuntimePaths,
     membership_index: AgentReplyMembershipIndex,
     room_id: str,
@@ -159,6 +159,7 @@ async def handle_structured_model_command(
     assert request is not None
     if request.runtime_user_id != client.user_id or request.runtime_device_id != client.device_id:
         return "", None
+    config = get_config()
     scope = (
         await validate_model_picker_scope(
             client=client,
@@ -172,7 +173,10 @@ async def handle_structured_model_command(
         if thread_id is not None
         else None
     )
-    if not isinstance(scope, ModelPickerScope) or thread_id is None:
+    if get_config() is not config:
+        error = "The configuration changed. Refresh the model picker."
+        text = f"❌ {error}"
+    elif not isinstance(scope, ModelPickerScope) or thread_id is None:
         error = "This thread is unavailable for model selection. Refresh the model picker."
         text = f"❌ {error}"
     else:

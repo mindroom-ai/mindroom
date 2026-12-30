@@ -300,7 +300,14 @@ def _apply_root_thread_model(
         thread_id=thread_id,
         root_timestamp_ms=timestamp_ms if root is None else root.timestamp_ms,
         model_name=choice.model,
-        entity_names=model_selection_targets(names, requester_id, turn.room.room_id, config, paths, membership_index),
+        entity_names=model_selection_targets(
+            choice.model,
+            requester_id,
+            turn.room.room_id,
+            config,
+            paths,
+            membership_index,
+        ),
         parent_thread_id=_same_room_fork_parent_thread_id(thread_history, thread_id, room_id=turn.room.room_id),
     )
 

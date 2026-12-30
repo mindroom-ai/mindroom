@@ -7,8 +7,9 @@ from typing import TYPE_CHECKING
 
 import nio
 
-from mindroom.authorization import is_sender_allowed_for_responder, responder_candidate_entities_from_cached_room
-from mindroom.constants import ROUTER_AGENT_NAME
+from mindroom.ai_policy import selectable_models
+from mindroom.authorization import addressable_responder_names, responder_candidate_entities_from_cached_room
+from mindroom.config.models import split_model_reference
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.matrix.conversation_hydration import readable_event
 from mindroom.matrix.event_info import EventInfo
@@ -116,21 +117,17 @@ def joined_model_picker_entities(
 
 
 def model_selection_targets(
-    entities: tuple[str, ...],
+    model_name: str,
     requester_id: str,
     room_id: str,
     config: Config,
     runtime_paths: RuntimePaths,
     membership_index: AgentReplyMembershipIndex,
 ) -> tuple[str, ...]:
-    """Include the router in storage only when the requester already has its reply grant."""
-    if entities and is_sender_allowed_for_responder(
-        requester_id,
-        ROUTER_AGENT_NAME,
-        room_id,
-        config,
-        runtime_paths,
-        membership_index,
-    ):
-        return (*entities, ROUTER_AGENT_NAME)
-    return entities
+    """Store for allowed, addressable entities, including unjoined workers that can inherit the choice."""
+    base, _ = split_model_reference(model_name)
+    return tuple(
+        name
+        for name in addressable_responder_names(requester_id, room_id, config, runtime_paths, membership_index)
+        if selectable_models(config, (name,), candidates=(base,))
+    )

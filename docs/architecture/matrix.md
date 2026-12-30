@@ -133,7 +133,8 @@ The resolved thread root must be among that turn's source events and no more tha
 A root timestamp more than five minutes in the future is ignored.
 An opening pick uses the same sender rule as `!model`, including reply-authorized bridge accounts.
 At opening, the pick must be allowed for chat by every joined responder the sender may address.
-It applies to those responders without an explicit choice and takes precedence over fork inheritance for them.
+It applies to each responder the sender may address that is allowed to use the model and does not already have an explicit choice, even if that responder is not joined.
+For those responders, the pick takes precedence over fork inheritance.
 The opening pick is stored before `message:received` hooks, so a hook can suppress the reply without discarding the pick.
 A handled `!model` set or reset consumes the opening pick for the entire thread, even if the reset found no override to remove.
 While the thread's bounded record is retained, later handling does not reapply the pick, even after a reset or expanded access.

@@ -407,11 +407,18 @@ def is_model_allowed(
     return accepted is None or not accepted.isdisjoint(_model_tags(models, model_name))
 
 
-def selectable_models(config: Config, entities: Iterable[str]) -> frozenset[str]:
+def selectable_models(
+    config: Config,
+    entities: Iterable[str],
+    *,
+    candidates: Iterable[str] | None = None,
+) -> frozenset[str]:
     """Offer base aliases allowed for chat by every affected entity, independently of the current turn."""
     with _without_active_ai_policy_scope():
         allowed = {
-            name for name in config.models if is_model_allowed(config.ai_policy, config.models, name, purpose="chat")
+            name
+            for name in (config.models if candidates is None else candidates)
+            if is_model_allowed(config.ai_policy, config.models, name, purpose="chat")
         }
         for entity in entities:
             with entity_ai_policy_scope(config, entity):
@@ -421,8 +428,8 @@ def selectable_models(config: Config, entities: Iterable[str]) -> frozenset[str]
     return frozenset(allowed)
 
 
-def immediate_switch_models(pinned: Config, live: Config, entity: str) -> frozenset[str]:
-    """Offer pinned routes still allowed by both configs and the running turn's scope."""
+def immediate_switch_models(pinned: Config, live: Config, entity: str, candidates: Iterable[str]) -> frozenset[str]:
+    """Filter retained routes by both configs and the running turn's scope, not live alias availability."""
     with (
         entity_ai_policy_scope(pinned, entity),
         entity_ai_policy_scope(live, entity),
@@ -431,7 +438,8 @@ def immediate_switch_models(pinned: Config, live: Config, entity: str) -> frozen
         accepted = allowed_tags(live.ai_policy, "chat")
         return frozenset(
             name
-            for name in pinned.models.keys() & live.models.keys()
+            for name in candidates
+            if name in pinned.models
             if is_model_allowed(pinned.ai_policy, pinned.models, name, purpose="chat")
             if accepted is None or not accepted.isdisjoint(retained_model_tags(pinned, live, name))
         )

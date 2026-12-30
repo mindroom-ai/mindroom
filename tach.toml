@@ -16249,7 +16249,8 @@ depends_on = []
 [[modules]]
 path = "mindroom.model_selection_scope"
 depends_on = [
-    "mindroom.constants",
+    "mindroom.ai_policy",
+    "mindroom.config.models",
     "mindroom.matrix.room_membership",
     "mindroom.matrix.event_info",
     "mindroom.entity_resolution",
