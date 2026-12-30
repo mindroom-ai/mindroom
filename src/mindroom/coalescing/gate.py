@@ -52,6 +52,7 @@ from .policy import (
     queue_kind,
     submission_address,
     submission_groups,
+    submission_key,
     submission_marker,
 )
 
@@ -1190,7 +1191,20 @@ class CoalescingGate:
             groups = self._front_run(key, gate)
             tail = groups[0][-1]
             submission = submission_marker(tail.pending_event)
-            if submission is not None and submission.more:
+            # A standalone closer ends the hold without joining the turn.
+            if (
+                submission is not None
+                and submission.more
+                and not any(
+                    item.yields == tail.yields
+                    and item.receipt_time >= tail.receipt_time
+                    and self._queued_kind(item) is QueueKind.BYPASS
+                    and (closer := submission_marker(item.pending_event)) is not None
+                    and not closer.more
+                    and submission_key(item.pending_event, closer) == submission_key(tail.pending_event, submission)
+                    for item in gate.queue
+                )
+            ):
                 quiet_deadline = tail.receipt_time + _SUBMISSION_WAIT_SECONDS
             else:
                 count = self._turn_group_count(groups, backlog=backlog)

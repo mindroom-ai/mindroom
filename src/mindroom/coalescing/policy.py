@@ -32,6 +32,7 @@ __all__ = [
     "queue_kind",
     "submission_address",
     "submission_groups",
+    "submission_key",
     "submission_marker",
     "submission_marker_from_source",
 ]
@@ -89,7 +90,8 @@ def submission_marker(pending_event: PendingEvent) -> SubmissionMarker | None:
     return submission_marker_from_source(pending_event.event.source)
 
 
-def _submission_key(pending: PendingEvent, marker: SubmissionMarker) -> tuple[str, RunIdentity, str]:
+def submission_key(pending: PendingEvent, marker: SubmissionMarker) -> tuple[str, RunIdentity, str]:
+    """Identify one marked send within its sender and run identity."""
     return pending.event.sender, pending.facts.run_identity, marker.submission_id
 
 
@@ -107,7 +109,7 @@ def submission_groups[T](
         if marker is None or queue_kind(pending) is QueueKind.BYPASS:
             groups.append([item])
             continue
-        key = _submission_key(pending, marker)
+        key = submission_key(pending, marker)
         group = open_groups.pop(key, None)
         if group is None:
             group = []
@@ -138,7 +140,7 @@ def pending_events_sent_together(earlier: PendingEvent, later: PendingEvent, *, 
         opened is not None
         and opened.more
         and following is not None
-        and (_submission_key(earlier, opened) == _submission_key(later, following))
+        and (submission_key(earlier, opened) == submission_key(later, following))
     ):
         return True
     earlier_ms = normalize_timestamp_ms(earlier.event.server_timestamp)

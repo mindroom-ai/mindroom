@@ -1962,6 +1962,32 @@ async def test_final_marked_media_dispatches_without_debounce(thread_id: str | N
 
 
 @pytest.mark.asyncio
+async def test_marked_goal_closer_releases_idle_thread_submission() -> None:
+    """A final command ends the photo's hold but dispatches as its own turn."""
+    gate, batches = _recording_gate(60.0)
+    key = requester_coalescing_key("!room:localhost", "$thread:localhost", "@user:localhost")
+    photo, goal = "$photo:localhost", "$goal:localhost"
+    opening = _image_pending(photo, 1_000_000, submission=_open())
+    closing = _pending(_text_event(goal, "/goal Review this photo", 1_000_100, submission=_final()))
+    for pending in (opening, closing):
+        pending.facts = replace(pending.facts, physical_sender_is_human=True)
+
+    try:
+        with capture_logs() as logs:
+            await _admit_ready(gate, key, opening)
+            await _wait_for(lambda: gate._gates[key].deadline is not None)
+            assert not batches
+            await _admit_ready(gate, key, closing)
+            await _wait_for(lambda: len(batches) == 2, deadline_seconds=2.0)
+
+        assert [batch.handled_turn.source_event_ids for batch in batches] == [(photo,), (goal,)]
+        assert batches[1].handled_turn.disposition_for() is SourceDisposition.GOAL
+        assert not any(log["event"] == "coalescing_gate_submission_timed_out" for log in logs)
+    finally:
+        await gate.drain_all()
+
+
+@pytest.mark.asyncio
 async def test_open_submission_dispatches_what_arrived_at_its_bound(monkeypatch: pytest.MonkeyPatch) -> None:
     """A submission whose last event never arrives holds only until the bound, then what came answers, logged."""
     monkeypatch.setattr(gate_module, "_SUBMISSION_WAIT_SECONDS", 0.4)
