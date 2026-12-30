@@ -319,6 +319,7 @@ class TestAgentBot(AgentBotTestBase):
             on_decryption_failure: object,
             on_timeline_record: object,
             sender_is_managed: object,
+            observe_response: object,
         ) -> None:
             assert after_sync == bot._on_ingestion_frame_completion
             assert after_ack == bot._ingestion_admission_progress.set
@@ -328,6 +329,7 @@ class TestAgentBot(AgentBotTestBase):
             assert on_decryption_failure == bot._decryption_diagnostics.schedule
             assert on_timeline_record == bot._observe_timeline_record
             assert sender_is_managed == bot._ingress_validator.sender_is_trusted_for_ingress_metadata
+            assert observe_response == bot._observe_ingestion_response
             pump_calls.append(
                 (
                     session,

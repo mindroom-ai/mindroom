@@ -144,6 +144,8 @@ type _JournalUpgrade = Callable[[Transaction, SchemaInspector], None]
 
 _JOURNAL_UPGRADES: tuple[_JournalUpgrade, ...] = (
     upgrade_legacy_journal,
+    # Legacy approval cancellation settles sources with the current journal writer.
+    _upgrade_response_obligations,
     upgrade_hydration_recovery_revision,
     upgrade_hydration_walk_version,
     upgrade_outbox_reply_rows,
@@ -158,7 +160,6 @@ _JOURNAL_UPGRADES: tuple[_JournalUpgrade, ...] = (
     _upgrade_projected_event_type,
     _upgrade_history_generation,
     _upgrade_goal_wait_receipt,
-    _upgrade_response_obligations,
 )
 
 

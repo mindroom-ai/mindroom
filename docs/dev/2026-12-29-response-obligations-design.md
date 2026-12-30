@@ -15,8 +15,9 @@ An unclassified copy is not proof of an observer.
 The actual authorized response decision takes precedence over provisional addressing, including when a previously unlikely responder takes over.
 A shared answer discharges other candidates for that event, never another selected response or an independent rejection.
 The distinction belongs to the decision, not to the identity of the bot that happened to answer.
-A configured team named alongside two ordinary agents forming an ad-hoc team remains coverable when the only evidence of a separate rejection is member unavailability.
-This holds whether a member failed to start or became unavailable later, until authorized selection records a separately owed rejection.
+A configured team named alongside two ordinary agents forming an ad-hoc team is coverable unless admission sees evidence of a separate rejection after the team's turn callbacks have been released.
+Missing members do not by themselves establish a separate rejection for a team whose callbacks are still parked at startup.
+Changes after admission do not rewrite the classification until authorized selection records the team's actual response decision.
 
 A durable shared outcome must remain discoverable for a late copy even when the replay payload and reply presentation have gone.
 Record it with the existing outcome transaction, without retaining bodies or settling another principal's source.

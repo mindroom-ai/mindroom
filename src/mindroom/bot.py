@@ -1773,7 +1773,12 @@ class AgentBot:
             room_id=event.room_id,
             event_id=event.event_id,
         )
-        return self._turn_policy.response_role_at_admission(room, source, facts.run_requester_id)
+        return self._turn_policy.response_role_at_admission(
+            room,
+            source,
+            facts.run_requester_id,
+            turn_replay_released=self._journal_dispatcher.turn_replay_released,
+        )
 
     def _before_ingestion_admission(
         self,

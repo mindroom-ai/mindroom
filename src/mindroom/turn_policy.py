@@ -495,14 +495,13 @@ class TurnPolicy:
 
     def _explicit_configured_team_rejection_action(
         self,
-        context: MessageContext,
         sender_visible_responders: list[MatrixID],
         availability: _ResponderAvailability,
     ) -> ResponseAction | None:
         """Return the independent rejection a named, sender-visible configured team owes."""
         if self.deps.agent_name not in self.deps.runtime.config.teams:
             return None
-        if not context.am_i_mentioned or self.deps.agent_name not in availability.live_entity_names:
+        if self.deps.agent_name not in availability.live_entity_names:
             return None
 
         registry = entity_identity_registry(self.deps.runtime.config, self.deps.runtime_paths)
@@ -894,6 +893,8 @@ class TurnPolicy:
         room: nio.MatrixRoom,
         source: dict[str, object],
         requester_id: str,
+        *,
+        turn_replay_released: bool = False,
     ) -> ResponseRole | None:
         """Observe explicit schedule addressing without selecting an owner or limiting future dispatch."""
         analyze_mentions = partial(
@@ -919,7 +920,12 @@ class TurnPolicy:
                 candidates = self._classify_candidates(room, requester_id)
                 if self.deps.matrix_id in candidates.pending:
                     return None
-            # Team liveness can change or park replay; only selection records the separate rejection.
+                # A startup-parked team cannot act on a rejection inferred from member liveness.
+                if turn_replay_released and self._explicit_configured_team_rejection_action(
+                    candidates.allowed,
+                    self._responder_availability(),
+                ):
+                    return ResponseRole.INDEPENDENT
             return ResponseRole.INDEPENDENT if _separate_direct_answer(analysis, members) else ResponseRole.CANDIDATE
         candidates = self._classify_candidates(room, requester_id)
         if self.deps.matrix_id in candidates.allowed or (direct is None and self.is_room_steward(room.room_id)):
@@ -1122,7 +1128,11 @@ class TurnPolicy:
         # Pending members remain possible for team intent and definitive rejection.
         # They never authorize execution; the team action validates that below.
         sender_visible_responders_in_room = [*candidates.allowed, *candidates.pending]
-        team_action = self._explicit_configured_team_rejection_action(context, candidates.allowed, availability)
+        team_action = (
+            self._explicit_configured_team_rejection_action(candidates.allowed, availability)
+            if context.am_i_mentioned
+            else None
+        )
         if context.planning_thread_history_unavailable and self._is_unmentioned(context) and explicit_members is None:
             should_continue_active_thread = agent_is_responder_candidate and (
                 self._should_queue_follow_up_in_active_response_thread(

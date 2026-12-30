@@ -141,6 +141,11 @@ class JournalDispatcher:
         """Begin draining everything that does not need the agent fleet."""
         self._worker.start()
 
+    @property
+    def turn_replay_released(self) -> bool:
+        """Return whether this dispatcher has opened its startup gate for turn callbacks."""
+        return self._turn_replay_released
+
     def release_turn_replay(self) -> None:
         """Allow turn-backed events left by a previous process to replay."""
         self._turn_replay_released = True

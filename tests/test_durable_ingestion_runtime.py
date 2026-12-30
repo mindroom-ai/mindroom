@@ -1897,8 +1897,9 @@ async def test_admit_schedule_response_evidence(tmp_path: Path, case: str) -> No
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
-async def test_a_shared_answer_covers_a_team_whose_startup_is_parked(tmp_path: Path) -> None:
-    """A failed team member has not selected a rejection just because the team received the wake."""
+@pytest.mark.parametrize("case", ["parked", "released-healthy", "released-reject", "released-fenced"])
+async def test_shared_answer_coverage_for_a_configured_team(tmp_path: Path, case: str) -> None:
+    """Keep the rejection owed by a released team, not one still parked at startup."""
     lead = _agent_bot(tmp_path)
     runtime = cast("ReadyRuntime", lead.orchestrator)
     config = lead.config
@@ -1911,8 +1912,14 @@ async def test_a_shared_answer_covers_a_team_whose_startup_is_parked(tmp_path: P
     ids = entity_ids(config, lead.runtime_paths)
     panel = _agent_bot(tmp_path, agent_name="panel", orchestrator=runtime)
     assert runtime.turn_recovery._ready_bot("panel", config) is panel
-    runtime.unavailable.add("editor")
-    assert runtime.turn_recovery._ready_bot("panel", config) is None
+    if case != "parked":
+        panel._journal_dispatcher.release_turn_replay()
+    if case != "released-healthy":
+        runtime.unavailable.add("editor")
+        assert runtime.turn_recovery._ready_bot("panel", config) is None
+    if case == "released-fenced":
+        await runtime.scheduled_tasks.release({"panel"})
+        assert panel in runtime.scheduled_tasks._fenced
     event = message("$mixed")
     event_id = event.source["event_id"]
     event = replace(
@@ -1973,4 +1980,4 @@ async def test_a_shared_answer_covers_a_team_whose_startup_is_parked(tmp_path: P
         )
     assert not await lead_principal.is_pending(event_id)
     assert await panel_principal.is_pending(event_id)
-    assert not await outstanding()
+    assert await outstanding() is (case in {"released-reject", "released-fenced"})
