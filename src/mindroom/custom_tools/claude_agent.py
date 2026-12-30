@@ -88,8 +88,9 @@ def _parse_int(value: int | None, *, default: int, minimum: int) -> int:
 
 @dataclass(frozen=True, slots=True)
 class _SessionScope:
-    """The resolved canonical state owner for this agent or private instance."""
+    """The exact agent and its canonical state owner (paths can normalize distinct names alike)."""
 
+    agent_name: str
     state_root: Path
     is_private: bool
 
@@ -383,12 +384,13 @@ class ClaudeAgentTools(Toolkit):
         session_ttl_minutes: int | None = _DEFAULT_SESSION_TTL_MINUTES,
         max_sessions: int | None = _DEFAULT_MAX_SESSIONS,
         *,
+        agent_name: str | None = None,
         agent_state_root: Path | None = None,
         agent_is_private: bool | None = None,
     ) -> None:
         self._scope = (
-            _SessionScope(agent_state_root, agent_is_private)
-            if agent_state_root is not None and agent_is_private is not None
+            _SessionScope(agent_name, agent_state_root, agent_is_private)
+            if agent_name and agent_state_root is not None and agent_is_private is not None
             else None
         )
         self.api_key = api_key

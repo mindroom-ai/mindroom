@@ -68,7 +68,12 @@ if TYPE_CHECKING:
 
 
 _TEST_STATE_ROOT = Path("/synthetic/agent-state")
-_shared_tools = partial(claude_agent_module.ClaudeAgentTools, agent_state_root=_TEST_STATE_ROOT, agent_is_private=False)
+_shared_tools = partial(
+    claude_agent_module.ClaudeAgentTools,
+    agent_name="coder",
+    agent_state_root=_TEST_STATE_ROOT,
+    agent_is_private=False,
+)
 
 
 @contextmanager
@@ -1329,20 +1334,24 @@ async def test_idle_session_closes_on_its_own_after_its_ttl(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("fake_manager")
-async def test_session_limits_are_agent_scoped(tmp_path: Path) -> None:
-    """Opening another label evicts the least recent idle session only within the same agent."""
-    alpha = _build_claude(tmp_path, agent="alpha", max_sessions=1)
-    beta = _build_claude(tmp_path, agent="beta", max_sessions=3)
+async def test_shared_claude_sessions_and_capacity_use_exact_agent_names(tmp_path: Path) -> None:
+    """Even when state paths normalize to the same name, agents reuse and evict only their own sessions."""
+    coder = _build_claude(tmp_path, agent="coder", max_sessions=1)
+    other = _build_claude(tmp_path, agent="coder_", max_sessions=1)
     call = partial(_in_call, _CLAUDE_CALL)
-    await call(alpha.claude_agent_write(action="start", session_label="a"))
-    await call(beta.claude_agent_write(action="start", session_label="a"))
-    await call(alpha.claude_agent_write(action="start", session_label="b"))
-    await call(beta.claude_agent_write(action="start", session_label="b"))
+    for tools, prompt in ((coder, "one"), (other, "two"), (coder, "three"), (other, "four")):
+        reply = await call(tools.claude_agent_write(action="send", prompt=prompt, session_label="work"))
+        assert f"Echo: {prompt}" in reply
+    first, second = _FakeClaudeSDKClient.instances
+    assert first.queries == ["one", "three"]
+    assert second.queries == ["two", "four"]
 
-    assert "No active" in await call(alpha.claude_agent_read(session_label="a"))
-    assert "is active" in await call(alpha.claude_agent_read(session_label="b"))
-    assert "is active" in await call(beta.claude_agent_read(session_label="a"))
-    assert "is active" in await call(beta.claude_agent_read(session_label="b"))
+    assert "Started" in await call(coder.claude_agent_write(action="start", session_label="replacement"))
+    assert "No active" in await call(coder.claude_agent_read(session_label="work"))
+    assert "is active" in await call(coder.claude_agent_read(session_label="replacement"))
+    assert "is active" in await call(other.claude_agent_read(session_label="work"))
+    assert not first.connected
+    assert second.connected
 
 
 @pytest.mark.asyncio

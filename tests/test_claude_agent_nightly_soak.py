@@ -114,6 +114,7 @@ async def test_claude_agent_nightly_soak_loop(monkeypatch: pytest.MonkeyPatch, t
         api_key="sk-test",
         max_sessions=12,
         session_ttl_minutes=5,
+        agent_name="coder",
         agent_state_root=tmp_path / "agent_state",
         agent_is_private=False,
     )
