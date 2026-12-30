@@ -1084,7 +1084,7 @@ async def test_a_second_resume_answers_only_the_calls_it_decided(second_decision
         events, third, _ = await _resume(agent, second, denied={"c2": "no"})
 
     # The call the first resume approved ran once; this resume answered only c2, so the model sees each result once.
-    assert executed == [(1, 2), (3, 4)] if second_decision == "approve" else [(1, 2)]
+    assert executed == ([(1, 2), (3, 4)] if second_decision == "approve" else [(1, 2)])
     assert third.status is RunStatus.completed
     tool_messages = [message for message in model.requests[-1].messages if message.role == "tool"]
     assert [message.tool_call_id for message in tool_messages] == ["c1", "c2"]
