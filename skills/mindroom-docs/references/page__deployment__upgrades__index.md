@@ -25,8 +25,21 @@ Leave self-hosted model IDs such as `whisper-1` and custom aliases unchanged; if
 | Jan 20, 2027 | Transcription | `gpt-4o-mini-transcribe-2025-03-20` | `gpt-transcribe` |
 | Feb 26, 2027 | Transcription | `whisper-1`, `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`, `gpt-4o-mini-transcribe-2025-12-15`, `gpt-4o-transcribe-diarize` | `gpt-transcribe` |
 
-Use [`gpt-transcribe`](https://developers.openai.com/api/docs/models/gpt-transcribe) for these transcription settings rather than `gpt-live-transcribe`, which does not support the `/v1/audio/transcriptions` endpoint they use.
 When moving TTS to Realtime, check the [OpenAI tool's supported formats and voices](https://docs.mindroom.chat/tools/ai-and-generation/#openai), [Matrix voice-note formats, voices, and `ffmpeg`/`ffprobe` requirements](https://docs.mindroom.chat/tools/matrix-and-attachments/#matrix_voice_message), and [cascaded TTS options and speaking-rate limits](https://docs.mindroom.chat/voice-calls/#cascaded-profile-fields).
+
+### Transcription compatibility
+
+The table lists OpenAI's replacement model, not a drop-in configuration change: the [transcription endpoint](https://developers.openai.com/api/reference/resources/audio/subresources/transcriptions/methods/create) documents `json` for `gpt-transcribe`, and `gpt-live-transcribe` does not support that endpoint.
+
+- **OpenAI toolkit:** Changing `transcription_model` or clearing its pin is not enough on MindRoom versions where `openai_transcribe_audio()` always requests the `text` response format.
+  Use a MindRoom version whose toolkit requests and reads JSON for `gpt-transcribe`, or use another transcription tool.
+- **`voice.stt`:** When switching to `gpt-transcribe`, remove any `extra_kwargs.response_format` override (such as `diarized_json` or `verbose_json`) or set it to `json`.
+  Remove legacy options such as `timestamp_granularities`, `known_speaker_names`, and `known_speaker_references`, and omit the old `language` hint to let OpenAI detect the language.
+  If a dictation or call-transcription client supplies its own `language` hint, omit it too unless your MindRoom version sends it as `languages`.
+- **Cascaded call STT:** Use a MindRoom version with a LiveKit OpenAI adapter that requests JSON for `gpt-transcribe` (for example, `livekit-plugins-openai` 1.8.11).
+  Do not copy raw OpenAI request fields such as `response_format` or `known_speaker_names` into `stt.extra_kwargs`; the keys there must be supported by the LiveKit adapter.
+
+`gpt-transcribe` does not return diarized speaker labels or the legacy word and segment timestamps, so use a separate transcription workflow if you need them.
 
 ## Requester-only goal waits
 
