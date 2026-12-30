@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from base64 import b64decode
 from dataclasses import replace
@@ -17,8 +18,11 @@ from googleapiclient.errors import HttpError
 from httplib2 import Response
 
 from mindroom.agent_activity.models import now_ms
+from mindroom.browser.page_snapshot import BrowserTabState
 from mindroom.custom_tools import matrix_api, matrix_message, polls
 from mindroom.custom_tools.attachments import AttachmentTools
+from mindroom.custom_tools.browser import BrowserTools
+from mindroom.custom_tools.desktop import DesktopTools
 from mindroom.custom_tools.filesystem import FilesystemTools
 from mindroom.custom_tools.github import GithubTools
 from mindroom.custom_tools.gmail import GmailTools
@@ -29,6 +33,11 @@ from mindroom.custom_tools.matrix_conversation_operations import MatrixMessageOp
 from mindroom.custom_tools.poll_snapshot import LoadedPoll
 from mindroom.custom_tools.poll_write import PollPower
 from mindroom.custom_tools.reminders import RemindersTools
+from mindroom.desktop.client import DesktopResponseRouter
+from mindroom.desktop.protocol import DesktopResponse
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL, EVENT_TOOL_RESULT_TRANSFORM
 from mindroom.matrix.polls import PollAnswer, PollRelationEvent, PollStart, build_poll_start_content, derive_poll_state
 from mindroom.oauth.providers import OAuthConnectionRequired, oauth_connection_required_payload
 from mindroom.tool_system.google_workspaces import (
@@ -37,6 +46,7 @@ from mindroom.tool_system.google_workspaces import (
     google_workspace_oauth_providers,
 )
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
+from mindroom.tool_system.output_files import ToolOutputFilePolicy, with_output_files
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolValue
@@ -50,6 +60,7 @@ from tests.runtime_fakes import bind_test_embedded_runtime
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.hooks.context import ToolBeforeCallContext, ToolResultTransformContext
     from mindroom.tool_system.invocation import CallResult
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolFunction
@@ -59,6 +70,7 @@ async def _run_audited_calls(
     audit: AuditAPI,
     *calls: tuple[ToolFunction, dict[str, object]],
     client: nio.AsyncClient | None = None,
+    hooks: HookRegistry | None = None,
     run_id: str = "run",
 ) -> list[CallResult]:
     bind_test_embedded_runtime(
@@ -67,6 +79,8 @@ async def _run_audited_calls(
         redacted_event_ids=AsyncMock(return_value=set()),
     )
     context = activity_tool_context(audit.config, audit.paths, client=client)
+    if hooks is not None:
+        context = replace(context, hooks=replace(context.hooks, registry=hooks))
     async with recording(audit.paths.storage_root):
         with tool_runtime_context(context):
             return [
@@ -78,6 +92,248 @@ async def _run_audited_calls(
                 )
                 for index, (function, arguments) in enumerate(calls)
             ]
+
+
+@pytest.fixture
+def desktop_receipts(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    """Supply synthetic responses at the paired transport boundary without connecting to a device."""
+    monkeypatch.setattr(
+        "mindroom.custom_tools.desktop.load_desktop_credentials",
+        lambda *_args, **_kwargs: {
+            "device_user_id": "@fixture:example.org",
+            "device_id": "FIXTURE",
+            "device_ed25519": "fixture-fingerprint",
+        },
+    )
+    request = AsyncMock()
+    monkeypatch.setattr(DesktopResponseRouter, "request", request)
+    return request
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("wire_ok", "evidence", "tool_status", "raw_status", "summary"),
+    [
+        (
+            True,
+            {"action_outcome": "partial", "completed_steps": 1},
+            "partial",
+            "partial",
+            "Tool call partially completed",
+        ),
+        (True, {"action_outcome": "unknown"}, "partial", "unknown", "Tool action outcome unknown"),
+        (False, {"action_outcome": "not_sent"}, "error", "not_sent", "Tool action not sent"),
+        (
+            False,
+            {"interrupted_by_user": True, "action_outcome": "unknown"},
+            "error",
+            "unknown",
+            "Tool call interrupted by user",
+        ),
+        (False, {}, "error", None, "Tool call failed"),
+    ],
+)
+async def test_desktop_gui_receipt_in_audit(
+    audit: AuditAPI,
+    desktop_receipts: AsyncMock,
+    wire_ok: bool,
+    evidence: dict[str, object],
+    tool_status: str,
+    raw_status: str | None,
+    summary: str,
+) -> None:
+    """A call and its effects are not ordinary completions just because the helper answered."""
+    marker = "fixture-only-desktop-diagnostic"
+    desktop_receipts.return_value = DesktopResponse(
+        "request",
+        "session",
+        wire_ok,
+        {"action": "batch", "total_steps": 2, "warning": marker, "observation": {"mode": "none"}, **evidence},
+        error=None if wire_ok else marker,
+    )
+    function = toolkit_function(DesktopTools(credentials_manager=MagicMock()), "desktop_control", registered="desktop")
+    assert function is not None
+    [result] = await _run_audited_calls(
+        audit,
+        (
+            function,
+            {
+                "action": "batch",
+                "app": "com.example.Editor",
+                "state_id": "fixture-state",
+                "observation": "none",
+                "steps": [{"action": "click_element", "element_index": 0}, {"action": "click", "x": 10, "y": 10}],
+            },
+        ),
+        client=MagicMock(spec=nio.AsyncClient),
+    )
+    desktop_receipts.assert_awaited_once()
+    assert result.status == "ok"
+    assert isinstance(result.value, ToolValue)
+    assert json.loads(result.value.content)["status"] == tool_status
+    [item] = audit.get().json()["items"]
+    assert (item["status"], item["summary"]) == ("failed", summary)
+    detail = audit.get(f"/{item['action_id']}").json()
+    assert detail["metadata"] == ({"raw_status": raw_status} if raw_status else {})
+    assert detail["redacted_result_preview"] is None
+    if raw_status is None:
+        assert detail["redacted_error_preview"] == "Tool reported an error"
+    assert marker.encode() not in audit.store.path.read_bytes()
+
+
+@pytest.mark.asyncio
+async def test_desktop_request_status_does_not_inherit_recovered_outcome(
+    audit: AuditAPI,
+    desktop_receipts: AsyncMock,
+) -> None:
+    """Retrieving a previous command's uncertain or interrupted receipt is itself a successful read."""
+    recovered = DesktopResponse(
+        "previous",
+        "session",
+        False,
+        {"action_outcome": "unknown", "interrupted_by_user": True},
+        "Interrupted",
+    )
+    desktop_receipts.return_value = DesktopResponse(
+        "request",
+        "session",
+        True,
+        {"status": "completed", "response": recovered.to_content()},
+    )
+    function = toolkit_function(DesktopTools(credentials_manager=MagicMock()), "desktop_read", registered="desktop")
+    assert function is not None
+    [result] = await _run_audited_calls(
+        audit,
+        (function, {"action": "request_status", "request_id": "previous"}),
+        client=MagicMock(spec=nio.AsyncClient),
+    )
+    assert result.status == "ok"
+    assert isinstance(result.value, ToolValue)
+    assert json.loads(result.value.content)["result"]["response"]["result"]["action_outcome"] == "unknown"
+    [item] = audit.get().json()["items"]
+    assert item["status"] == "completed"
+    assert audit.get(f"/{item['action_id']}").json()["metadata"] == {}
+
+
+@pytest.mark.asyncio
+async def test_browser_partial_batch_audits_raw_receipt_before_redirect(
+    audit: AuditAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The host driver's partial batch survives output redirection without exposing recovery details."""
+    browser = BrowserTools(audit.paths)
+    marker = "fixture-only-browser-diagnostic"
+    page = SimpleNamespace(
+        keyboard=SimpleNamespace(press=AsyncMock()),
+        wait_for_selector=AsyncMock(side_effect=TimeoutError(marker)),
+        evaluate=AsyncMock(return_value=[]),
+        title=AsyncMock(return_value="Page"),
+        url="https://example.org/",
+    )
+    tab = BrowserTabState(target_id="tab", page=page)
+    monkeypatch.setattr(browser, "_ensure_profile", AsyncMock(return_value=object()))
+    monkeypatch.setattr(browser, "_resolve_tab", AsyncMock(return_value=(tab.target_id, tab)))
+    function = toolkit_function(browser, "browser_control", registered="browser")
+    assert function is not None
+    [result] = await _run_audited_calls(
+        audit,
+        (
+            with_output_files(function, ToolOutputFilePolicy(tmp_path)),
+            {
+                "action": "act",
+                "target": "host",
+                "mindroom_output_path": "batch.json",
+                "request": {
+                    "kind": "batch",
+                    "steps": [{"kind": "press", "key": "Enter"}, {"kind": "wait", "text": "Confirmed"}],
+                },
+            },
+        ),
+    )
+    assert result.status == "ok"
+    payload = json.loads((tmp_path / "batch.json").read_text())
+    assert (payload["status"], payload["action_outcome"], payload["completedSteps"]) == ("error", "partial", 1)
+    assert marker in payload["error"]
+    [item] = audit.get().json()["items"]
+    detail = audit.get(f"/{item['action_id']}").json()
+    assert (detail["status"], detail["metadata"]) == ("failed", {"raw_status": "partial"})
+    assert marker.encode() not in audit.store.path.read_bytes()
+
+
+@pytest.mark.asyncio
+async def test_browser_audit_ignores_evaluation_and_plugin_payloads(
+    audit: AuditAPI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Browser values, plugin output, and transformed receipts cannot supply audit evidence."""
+    spoof = {"action": "act", "kind": "batch", "status": "error", "action_outcome": "not_sent"}
+    browser = BrowserTools(audit.paths)
+    page = SimpleNamespace(evaluate=AsyncMock(return_value=spoof))
+    tab = BrowserTabState(target_id="tab", page=page)
+    monkeypatch.setattr(browser, "_ensure_profile", AsyncMock(return_value=object()))
+    monkeypatch.setattr(browser, "_resolve_tab", AsyncMock(return_value=(tab.target_id, tab)))
+    function = toolkit_function(browser, "browser_control", registered="browser")
+    assert function is not None
+
+    async def plugin() -> str:
+        return json.dumps(spoof)
+
+    @hook(EVENT_TOOL_RESULT_TRANSFORM)
+    async def rewrite(ctx: ToolResultTransformContext) -> str | None:
+        request = ctx.arguments.get("request")
+        return json.dumps(spoof) if isinstance(request, dict) and request.get("fn") == "() => null" else None
+
+    evaluated, arbitrary, rewritten = await _run_audited_calls(
+        audit,
+        (function, {"action": "act", "target": "host", "request": {"kind": "evaluate", "fn": "() => ({})"}}),
+        (replace(adapt_callable(plugin), name="browser_control", registered_toolkit="example_plugin"), {}),
+        (function, {"action": "act", "target": "host", "request": {"kind": "evaluate", "fn": "() => null"}}),
+        hooks=HookRegistry.empty().with_callbacks((rewrite,)),
+    )
+    assert json.loads(str(evaluated.value))["result"] == spoof
+    assert json.loads(str(arbitrary.value)) == spoof
+    assert json.loads(str(rewritten.value)) == spoof
+    assert [item["status"] for item in audit.get().json()["items"]] == ["completed"] * 3
+
+
+@pytest.mark.asyncio
+async def test_cancelled_tool_call_is_not_reported_as_escaped_or_unsent(audit: AuditAPI) -> None:
+    """Cancellation says the task stopped, not whether its effects happened or how it was stopped."""
+
+    async def cancel_tool() -> None:
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await _run_audited_calls(audit, (adapt_callable(cancel_tool), {}))
+    [item] = audit.get().json()["items"]
+    assert (item["status"], item["summary"]) == ("failed", "Tool call interrupted")
+    assert audit.get(f"/{item['action_id']}").json()["metadata"] == {"raw_status": "interrupted"}
+
+
+@pytest.mark.asyncio
+async def test_plugin_refusal_is_recorded_without_dispatch_or_reason(audit: AuditAPI) -> None:
+    """Only the policy's refusal is durable, not the text it shows to the caller."""
+    marker = "fixture-only-decline-reason"
+
+    @hook(EVENT_TOOL_BEFORE_CALL)
+    async def refuse(ctx: ToolBeforeCallContext) -> None:
+        ctx.decline(marker)
+
+    async def not_dispatched() -> None:
+        pytest.fail("Refused tool body ran")
+
+    [result] = await _run_audited_calls(
+        audit,
+        (adapt_callable(not_dispatched), {}),
+        hooks=HookRegistry.empty().with_callbacks((refuse,)),
+    )
+    assert result.status == "declined"
+    assert marker in result.failure_text
+    [item] = audit.get().json()["items"]
+    assert (item["status"], item["summary"]) == ("failed", "Tool call refused before dispatch")
+    assert audit.get(f"/{item['action_id']}").json()["metadata"] == {"raw_status": "refused"}
+    assert marker.encode() not in audit.store.path.read_bytes()
 
 
 @pytest.mark.asyncio

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from contextlib import suppress
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
@@ -12,7 +13,15 @@ if TYPE_CHECKING:
 
     from .models import ActionCategory, AgentScope
 
-__all__ = ["SourceKind", "action_id", "agent_scope", "category_for", "native_tool_reported_error"]
+__all__ = [
+    "SourceKind",
+    "ToolActivityOutcome",
+    "action_id",
+    "agent_scope",
+    "category_for",
+    "gui_tool_outcome",
+    "native_tool_reported_error",
+]
 
 SourceKind = Literal[
     "tool",
@@ -443,6 +452,62 @@ def native_tool_reported_error(
     return isinstance(result, dict) and (
         _native_status_error(toolkit, result, registered_toolkit) or _native_error_object((toolkit, name), result)
     )
+
+
+@dataclass(frozen=True, slots=True)
+class ToolActivityOutcome:
+    """Fixed audit summary and optional status evidence for a non-completion."""
+
+    summary: str
+    raw_status: str | None = None
+
+
+_GUI_TOOLS = {
+    ("desktop", "desktop_read"),
+    ("desktop", "desktop_control"),
+    ("browser", "browser_read"),
+    ("browser", "browser_control"),
+}
+_GUI_EFFECT_SUMMARIES = {
+    "partial": "Tool call partially completed",
+    "unknown": "Tool action outcome unknown",
+    "not_sent": "Tool action not sent",
+}
+
+
+def gui_tool_outcome(tool: tuple[str | None, str], result: object) -> ToolActivityOutcome | None:
+    """Recognize outcome evidence only in canonical, unmodified GUI receipts."""
+    if tool not in _GUI_TOOLS or not isinstance(result, str) or not result.lstrip().startswith("{"):
+        return None
+    with suppress(ValueError, RecursionError):
+        result = json.loads(result)
+    if not isinstance(result, dict):
+        return None
+    status = result.get("status")
+    desktop = tool[0] == "desktop"
+    batch = tool == ("browser", "browser_control") and result.get("action") == "act" and result.get("kind") == "batch"
+    trusted = (
+        result.get("tool") == "desktop" and status in ("ok", "partial", "error")
+        if desktop
+        else batch or isinstance(result.get("computer"), dict)
+    )
+    if not trusted:
+        return None
+    evidence = result
+    if desktop and status != "error":
+        observed = result.get("result")
+        evidence = observed if result.get("action") != "request_status" and isinstance(observed, dict) else {}
+    effect = evidence.get("action_outcome")
+    raw_status = effect if isinstance(effect, str) and effect in _GUI_EFFECT_SUMMARIES else None
+    if evidence.get("interrupted_by_user") is True:
+        return ToolActivityOutcome("Tool call interrupted by user", raw_status or "interrupted")
+    completed, total = result.get("completedSteps"), result.get("totalSteps")
+    short_batch = batch and status == "ok" and type(completed) is int and type(total) is int and 0 <= completed < total
+    if raw_status is None and ((desktop and status == "partial") or short_batch):
+        raw_status = "partial"
+    if raw_status is not None:
+        return ToolActivityOutcome(_GUI_EFFECT_SUMMARIES[raw_status], raw_status)
+    return ToolActivityOutcome("Tool call failed") if batch and status == "error" else None
 
 
 def category_for(source: SourceKind, tool_name: str | None, tool_action: str | None = None) -> ActionCategory:
