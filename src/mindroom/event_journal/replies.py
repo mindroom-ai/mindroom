@@ -211,18 +211,21 @@ def _run(
     post_commit: list[PostCommitEffect],
 ) -> None:
     match effect:
-        case SettleSources(span_id=span_id, answered=answered):
+        case SettleSources(span_id=span_id, answered=answered, covers_response=covers_response):
             span = _span_for(transaction, principal_id, transition, span_id)
             reply = transition.reply
             assert reply is not None, "a settlement belongs to a reply's transition"
-            journal_rows.settle_many(transaction, principal_id, span.sources.pending_event_ids)
-            if span.sources.pending_event_ids:
-                post_commit.append(SourcesSettled(span.sources.pending_event_ids))
+            logical, pending = span.sources.logical_source_event_ids, span.sources.pending_event_ids
+            deleted = (
+                turn_rows.deleted_events(transaction, reply.entity_name, reply.room_id, logical) if answered else ()
+            )
             # Nothing answers a turn whose every message the user deleted, whichever rule settles it.
-            logical = span.sources.logical_source_event_ids
-            if answered and not set(logical).issubset(
-                turn_rows.deleted_events(transaction, reply.entity_name, reply.room_id, logical),
-            ):
+            did_answer = answered and not set(logical).issubset(deleted)
+            covered = frozenset(pending).difference(deleted) if covers_response and did_answer else frozenset()
+            journal_rows.settle_many(transaction, principal_id, pending, covered=covered)
+            if pending:
+                post_commit.append(SourcesSettled(pending))
+            if did_answer:
                 turn_rows.complete_turn_of(transaction, reply.entity_name, logical)
         case rl.SettleGoal():
             assert transition.reply is not None

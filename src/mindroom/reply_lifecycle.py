@@ -318,6 +318,8 @@ class SettleSources:
     span_id: str
     # False when nothing answered the sources, deleted or terminal without an answer: their turn stays unanswered.
     answered: bool = True
+    # Unlike turn completion, an interruption or failure is not a shared answer.
+    covers_response: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -463,7 +465,13 @@ def _stop_applied(reply: Reply) -> Reply:
     return replace(reply, stop_applied_receipt_order=reply.stop_receipt_order)
 
 
-def _settle_sources(reply: Reply, span: Span, *, answered: bool = True) -> tuple[Effect, ...]:
+def _settle_sources(
+    reply: Reply,
+    span: Span,
+    *,
+    answered: bool = True,
+    covers_response: bool = False,
+) -> tuple[Effect, ...]:
     """Settle a span's sources when it ends, unless an approval continuation owns them.
 
     A resume's sources are its continuation's, and so are those of a span
@@ -473,7 +481,7 @@ def _settle_sources(reply: Reply, span: Span, *, answered: bool = True) -> tuple
     """
     if reply.approval_id is not None:
         return ()
-    return (SettleSources(span.span_id, answered=answered),)
+    return (SettleSources(span.span_id, answered=answered, covers_response=covers_response),)
 
 
 def _next_sequence(reply: Reply) -> tuple[Reply, int]:
@@ -1073,7 +1081,7 @@ def _terminal_row(
         outcome=Outcome.APPLIED,
         reply=updated,
         spans=(_end(span, outcome),),
-        effects=_settle_sources(reply, span),
+        effects=_settle_sources(reply, span, covers_response=outcome is SpanOutcome.COMPLETED),
         row=row,
     )
 
@@ -1220,7 +1228,7 @@ def suppress(
             return stopped(reply, span, None, now_ns=now_ns)
         outcome = SpanOutcome.CANCELLED
     updated = _clear_current(reply, span.span_id)
-    effects = _settle_sources(reply, span)
+    effects = _settle_sources(reply, span, covers_response=outcome is SpanOutcome.SUPPRESSED)
     ended = (_end(span, outcome),)
     if retire_progress or reply.event_id is None or reply.placeholder_only:
         gone = _gone(updated, now_ns)
@@ -1369,7 +1377,17 @@ def approval_settled(
         decided = _unchanged(Outcome.STALE, reply)
     else:
         decided = _approval_failed(reply, last_span, approval_id=approval_id, failure_kind=failure_kind, now_ns=now_ns)
-    settle = SettleSources(paused_span_id, answered=answers_turn)
+    settle = SettleSources(
+        paused_span_id,
+        answered=answers_turn,
+        covers_response=(
+            owns
+            and answers_turn
+            and failure_kind is None
+            and last_span is not None
+            and last_span.outcome in {SpanOutcome.COMPLETED, SpanOutcome.SUPPRESSED}
+        ),
+    )
     return replace(decided, effects=(settle, *decided.effects))
 
 

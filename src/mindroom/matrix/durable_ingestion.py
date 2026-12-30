@@ -8,11 +8,17 @@ from typing import Literal, Protocol
 import nio
 from nio.durable import RecordKind, SyncBatch, SyncRecord
 
+from mindroom.dispatch_source import (
+    SILENT_SCHEDULE_SOURCE_KIND,
+    scheduled_task_id_from_content,
+    source_kind_from_content,
+)
 from mindroom.event_journal import journal, models
 from mindroom.event_journal.views import IngestionBatchAdmissionView
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
 from mindroom.matrix.room_membership import invalidate_membership_lookups
 from mindroom.matrix.transport_progress import is_transport_progress_source
+from mindroom.router.route_event import parse_route_payload
 
 __all__ = ["run_ingestion_pump"]
 
@@ -36,6 +42,56 @@ type _AfterAdmission = Callable[
     [models.IngestionRecordAdmission, models.AdmissionFacts, nio.TimelineEventProvenance | None],
     Awaitable[None],
 ]
+
+
+type _ObserveResponse = Callable[[models.InboundEvent], models.ResponseRole | None]
+
+
+def _observe_response(
+    record: models.IngestionRecordAdmission,
+    account_id: str,
+    sender_is_managed: Callable[[str], bool],
+    observe: _ObserveResponse | None,
+) -> models.IngestionRecordAdmission:
+    event = record.event
+    if (
+        event is None
+        or event.event_class is not models.EventClass.ACTIONABLE
+        or event.kind
+        not in {
+            models.EventKind.MESSAGE,
+            models.EventKind.MEDIA,
+            models.EventKind.SCHEDULE_TRIGGER,
+            models.EventKind.ROUTE,
+        }
+    ):
+        return record
+    content = event.source.get("content")
+    if not isinstance(content, dict):
+        return record
+    routed = event.kind is models.EventKind.ROUTE
+    work_key = scheduled_task_id_from_content(content, routed=routed)
+    if (
+        work_key is None
+        or not sender_is_managed(event.sender)
+        or (
+            not routed
+            and (event.kind is models.EventKind.SCHEDULE_TRIGGER)
+            != (source_kind_from_content(content) == SILENT_SCHEDULE_SOURCE_KIND)
+        )
+    ):
+        return record
+    if routed:
+        try:
+            route = parse_route_payload(content)
+        except (TypeError, ValueError):
+            return record  # Dispatch still runs its normal handling of invalid routes.
+        if route.owner_id != account_id:
+            return record
+        role = models.ResponseRole.ROUTED
+    else:
+        role = observe(event) if observe is not None else None
+    return replace(record, event=replace(event, work_key=work_key, response_role=role))
 
 
 def _record_admission(
@@ -134,6 +190,7 @@ async def _consume_one_ingestion_batch(
     on_decryption_failure: Callable[[SyncRecord], None] | None = None,
     on_timeline_record: Callable[[SyncRecord], None] | None = None,
     sender_is_managed: Callable[[str], bool] = lambda _sender: False,
+    observe_response: _ObserveResponse | None = None,
     allow_unresolved_prompt_delivery: bool | frozenset[str] = False,
 ) -> models.AdmissionFacts | None:
     """Commit the whole batch, run ordered hooks and callbacks, then acknowledge."""
@@ -150,7 +207,13 @@ async def _consume_one_ingestion_batch(
         for record, converted_record in zip(batch.records, converted.records, strict=True):
             before_admission(converted_record, record.provenance)
     result = await admission.admit_ingestion_batch(
-        converted,
+        replace(
+            converted,
+            records=tuple(
+                _observe_response(record, account_id, sender_is_managed, observe_response)
+                for record in converted.records
+            ),
+        ),
         allow_unresolved_prompt_delivery=allow_unresolved_prompt_delivery,
     )
     for record, converted_record, facts in zip(batch.records, converted.records, result.record_facts, strict=True):
@@ -217,6 +280,7 @@ async def run_ingestion_pump(
     on_decryption_failure: Callable[[SyncRecord], None] | None = None,
     on_timeline_record: Callable[[SyncRecord], None] | None = None,
     sender_is_managed: Callable[[str], bool] = lambda _sender: False,
+    observe_response: _ObserveResponse | None = None,
 ) -> None:
     """Drain batches, giving blocked input one delivery projection pass before admitting it."""
     loop = asyncio.get_running_loop()
@@ -244,6 +308,7 @@ async def run_ingestion_pump(
                 on_decryption_failure=on_decryption_failure,
                 on_timeline_record=on_timeline_record,
                 sender_is_managed=sender_is_managed,
+                observe_response=observe_response,
                 allow_unresolved_prompt_delivery=bypass_rooms,
             )
         except models.DeliveryProjectionPendingError as error:

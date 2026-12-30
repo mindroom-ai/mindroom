@@ -13,7 +13,7 @@ import pytest
 
 from mindroom import reply_lifecycle as rl
 from mindroom import reply_scope, turn_store
-from mindroom.event_journal import replies, reply_messages, reply_spans, turn_rows
+from mindroom.event_journal import journal_rows, replies, reply_messages, reply_spans, turn_rows
 from mindroom.event_journal.approval_continuations import ApprovalFailure
 from mindroom.event_journal.approval_store import ApprovalStore
 from mindroom.event_journal.models import (
@@ -22,6 +22,7 @@ from mindroom.event_journal.models import (
     EventClass,
     EventKind,
     InboundEvent,
+    ResponseRole,
 )
 from mindroom.event_journal.replies import (
     AppliedTransition,
@@ -55,7 +56,7 @@ from tests import test_event_journal_store as journal_tests
 from tests.journal_helpers import PlanRecorder, sqlite_plan_database
 from tests.journal_membership_helpers import admit_room_membership
 from tests.reply_span_helpers import no_reply_jobs, paused_for_approval, reply_shown_for_approval
-from tests.test_event_journal_store import ROOM, admit, text
+from tests.test_event_journal_store import ALICE, ROOM, admit, message, text
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -68,7 +69,13 @@ pytestmark = pytest.mark.asyncio
 PRINCIPAL = "agent@alice"
 
 
-def _request(span_id: str = "span-1", *, reply_id: str = "reply-1", source: str = "$source") -> ClaimRequest:
+def _request(
+    span_id: str = "span-1",
+    *,
+    reply_id: str = "reply-1",
+    source: str = "$source",
+    membership_epoch: int = 3,
+) -> ClaimRequest:
     return ClaimRequest(
         span_id=span_id,
         delivery_id=source,
@@ -83,7 +90,7 @@ def _request(span_id: str = "span-1", *, reply_id: str = "reply-1", source: str 
         entity_name="agent",
         room_id=ROOM,
         thread_id="$thread",
-        membership_epoch=3,
+        membership_epoch=membership_epoch,
         empty_presentation=encode_presentation(Presentation()),
     )
 
@@ -2194,3 +2201,133 @@ async def test_deleting_the_relayed_messages_ends_the_routed_reply(
         assert not await alice.is_pending("$source-1")
         assert not await alice.is_pending("$source-2")
     assert not await _answered(journal_store, "$source-1")
+
+
+@pytest.mark.parametrize("other_role", [ResponseRole.CANDIDATE, ResponseRole.SELECTED_SHARED, ResponseRole.INDEPENDENT])
+@pytest.mark.parametrize("outcome", ["answer", "silent", "failed", "released"])
+async def test_only_shared_discharge_covers_unselected_copies(
+    journal_store: EventJournalStore,
+    other_role: ResponseRole,
+    outcome: str,
+) -> None:
+    """Actual shared outcomes cover candidates, never another owner regardless of reply presentation."""
+    other_id = "peer@other"
+    lead, peer = journal_store.principal(PRINCIPAL), journal_store.principal(other_id)
+    wake, _ = message("$source")
+    await lead.admit(replace(wake, work_key="daily", response_role=ResponseRole.OBSERVER))
+    await peer.admit(replace(wake, work_key="daily", response_role=other_role))
+    await journal_store.backend.write(
+        lambda tx: journal_rows.record_response_role(
+            tx,
+            PRINCIPAL,
+            (wake.event_id,),
+            ResponseRole.SELECTED_SHARED,
+        ),
+    )
+
+    async def outstanding() -> bool:
+        return await journal_store.has_outstanding_response(
+            room_id=ROOM,
+            work_key="daily",
+            principal_ids=(PRINCIPAL, other_id),
+            owner_sender=ALICE,
+        )
+
+    assert await outstanding()
+    started = _first_claim(membership_epoch=0)
+    assert started.reply is not None
+    assert started.claimed is not None
+    reply, span = started.reply, started.claimed
+    await _apply(journal_store, started)
+    match outcome:
+        case "answer":
+            ended = rl.finish(reply, span, rl.TerminalWrite("yes", reply.revision, ReplyState.COMPLETED), now_ns=12)
+        case "silent":
+            ended = rl.suppress(reply, span, reason="suppressed", now_ns=12)
+        case "failed":
+            ended = rl.suppress(reply, span, reason="hook_failed", now_ns=12)
+        case _:
+            ended = rl.release(reply, span, now_ns=12)
+    await _apply(journal_store, ended)
+    assert await outstanding() is (outcome in {"failed", "released"} or other_role is not ResponseRole.CANDIDATE)
+    assert await lead.is_pending(wake.event_id) is (outcome == "released")
+    assert await peer.is_pending(wake.event_id)
+    if outcome == "released":
+        await lead.settle(wake.event_id)
+    await peer.settle(wake.event_id)
+    assert not await outstanding()
+    await peer.admit(replace(wake, event_id="$next", work_key="daily", response_role=ResponseRole.CANDIDATE))
+    assert await outstanding()
+
+
+async def test_a_shared_answer_does_not_release_an_approval_hold(journal_store: EventJournalStore) -> None:
+    """A selected peer still owns the wake after another reply covers the shared candidates."""
+    peer_id = "agent@peer"
+    lead, peer = journal_store.principal(PRINCIPAL), journal_store.principal(peer_id)
+    wake, _ = message("$source-1")
+    wake = replace(wake, work_key="daily", response_role=ResponseRole.SELECTED_SHARED)
+    await lead.admit(wake)
+    await peer.admit(wake)
+    await admit(peer, "$source-2")
+    paused = await paused_for_approval(peer, journal_tests.TestApprovalContinuations.continuation(state="waiting"))
+    assert paused is not None
+    started = _first_claim(membership_epoch=0, source=wake.event_id)
+    assert started.reply is not None
+    assert started.claimed is not None
+    await _apply(journal_store, started)
+    await _apply(journal_store, rl.suppress(started.reply, started.claimed, reason="suppressed", now_ns=12))
+    assert await journal_store.has_outstanding_response(
+        room_id=ROOM,
+        work_key="daily",
+        principal_ids=(peer_id,),
+        owner_sender=ALICE,
+    )
+    await admit_room_membership(peer, ROOM, "leave")
+    assert not await journal_store.has_outstanding_response(
+        room_id=ROOM,
+        work_key="daily",
+        principal_ids=(peer_id,),
+        owner_sender=ALICE,
+    )
+
+
+async def test_late_copies_find_coverage_after_reopen_and_reply_retirement(tmp_path: Path) -> None:
+    """The receipt survives reply retention and covers only the original wake."""
+    path = tmp_path / "journal.db"
+    store = EventJournalStore.open_sqlite(path)
+    wake, _ = message("$source")
+    wake = replace(wake, work_key="daily", response_role=ResponseRole.SELECTED_SHARED)
+    try:
+        await store.principal(PRINCIPAL).admit(wake)
+        await _pending_turn(store, wake.event_id)
+        opened = _first_claim(membership_epoch=0)
+        assert opened.reply is not None
+        assert opened.claimed is not None
+        await _apply(store, opened)
+        await _apply(store, rl.suppress(opened.reply, opened.claimed, reason="suppressed", now_ns=12))
+        assert await store.principal(PRINCIPAL).replies.forget_finished(before_ns=100) == 1
+        assert await store.principal(PRINCIPAL).replies.load("reply-1") is None
+    finally:
+        await store.close()
+
+    store = EventJournalStore.open_sqlite(path)
+    try:
+        peer_id = "agent@peer"
+        peer = store.principal(peer_id)
+        await peer.admit(replace(wake, response_role=ResponseRole.CANDIDATE))
+        assert await peer.is_pending(wake.event_id)
+        assert not await store.has_outstanding_response(
+            room_id=ROOM,
+            work_key="daily",
+            principal_ids=(peer_id,),
+            owner_sender=ALICE,
+        )
+        await peer.admit(replace(wake, event_id="$next", response_role=None))
+        assert await store.has_outstanding_response(
+            room_id=ROOM,
+            work_key="daily",
+            principal_ids=(peer_id,),
+            owner_sender=ALICE,
+        )
+    finally:
+        await store.close()

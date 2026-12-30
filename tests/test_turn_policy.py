@@ -8,7 +8,7 @@ has a direct safety net that does not go through bot-level integration tests.
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, patch
 
 import nio
@@ -29,6 +29,7 @@ from mindroom.custom_tools.thread_move import _plan_thread_copy
 from mindroom.dispatch_source import ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry, persisted_owner_matrix_id
 from mindroom.event_journal.identity import journal_principal_id
+from mindroom.event_journal.models import ResponseRole
 from mindroom.interactive_models import InteractivePrompt, interactive_prompt_content
 from mindroom.logging_config import get_logger
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
@@ -51,7 +52,7 @@ from tests.authorization_helpers import (
     make_test_turn_policy_deps,
 )
 from tests.identity_helpers import persist_entity_accounts
-from tests.runtime_fakes import ready_runtime
+from tests.runtime_fakes import ReadyRuntime, ready_runtime
 from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_matrix_client_mock,
@@ -1639,3 +1640,47 @@ async def test_unmentioned_resume_addresses_goal_owner_not_thread_responder(
         assert ordinary.kind == ("respond" if name == "general" else "ignore")
         dispatch = replace(_dispatch(context, agent_name=name), source_disposition=SourceDisposition.GOAL_RESUME)
         assert (await _plan(policy, room, dispatch)).kind == ("respond" if name == "research" else "ignore")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("member_available", [True, False])
+async def test_configured_team_rejection_does_not_cover_a_shared_request(
+    config: Config,
+    member_available: bool,
+) -> None:
+    """The same named team is a shared candidate when healthy, but explicitly rejects independently when broken."""
+    config.teams["panel"] = TeamConfig(display_name="Panel", role="Review", agents=["general", "research"])
+    persist_entity_accounts(config, runtime_paths_for(config))
+    policy = _policy_for(config, "panel")
+    if not member_available:
+        cast("ReadyRuntime", policy.deps.runtime.orchestrator).unavailable.add("research")
+    room = _room_with_members(_SENDER, *(_entity_id(config, name).full_id for name in ("general", "research", "panel")))
+    event = _text_event("@general @research @panel please review")
+    context = _with_event_mentions(policy, room, event, _context())
+    assert policy.response_role_at_admission(room, event.source, _SENDER) is (
+        ResponseRole.CANDIDATE if member_available else ResponseRole.INDEPENDENT
+    )
+    plan = await _plan(policy, room, _dispatch(context, agent_name="panel"))
+    if member_available:
+        assert plan.kind == "ignore"
+    else:
+        assert plan.response_action is not None
+        assert plan.response_action.kind == "reject"
+        assert plan.response_action.independent_response
+
+
+@pytest.mark.asyncio
+async def test_a_named_agent_and_a_team_can_owe_separate_answers(config: Config) -> None:
+    """Direct mentions that do not form an ad hoc team can select more than one answer."""
+    config.teams["panel"] = TeamConfig(display_name="Panel", role="Review", agents=["general", "research"])
+    persist_entity_accounts(config, runtime_paths_for(config))
+    names = ("general", "panel")
+    room = _room_with_members(_SENDER, *(_entity_id(config, name).full_id for name in names))
+    event = _text_event("@general @panel please review separately")
+    for name in names:
+        policy = _policy_for(config, name)
+        context = _with_event_mentions(policy, room, event, _context())
+        assert policy.response_role_at_admission(room, event.source, _SENDER) is ResponseRole.INDEPENDENT
+        plan = await _plan(policy, room, _dispatch(context, agent_name=name))
+        assert plan.response_action is not None
+        assert policy.effective_response_action(plan.response_action).independent_response

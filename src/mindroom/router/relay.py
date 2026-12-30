@@ -20,10 +20,12 @@ from mindroom.constants import (
 )
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import (
+    SCHEDULED_SOURCE_KIND,
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
     automation_origin_from_content,
     content_owns_per_fire_thread_root,
     is_silent_wake_content,
+    scheduled_task_id_from_content,
     source_kind_from_content,
 )
 from mindroom.entity_resolution import entity_identity_registry
@@ -34,6 +36,7 @@ from mindroom.matrix.room_history_reads import UnresolvedOpaqueRoomHistoryError
 from mindroom.matrix.source_provenance import TurnSource
 from mindroom.matrix_content_keys import (
     ROUTE_DISPOSITION_KEY,
+    SCHEDULED_TASK_ID_KEY,
     SILENT_SCHEDULE_CLEARTEXT_KEY,
     SILENT_SCHEDULE_RUN_CONTENT_KEY,
     SUPPRESS_PUSH_KEY,
@@ -266,6 +269,8 @@ async def _earlier_attempt_outcome(
     deps: _RouterRelaySupport,
     room: nio.MatrixRoom,
     event_id: str,
+    *,
+    schedule_route: bool,
 ) -> ResponseAction | Literal[False] | None:
     """Recover a local decision or adopt a sent route; None means it is safe to select anew."""
     earlier = await deps.turn_store.get_turn_record(event_id)
@@ -283,7 +288,10 @@ async def _earlier_attempt_outcome(
         return False
     if sent is None:
         return None
-    await deps.turn_store.record_responded_turn(canonicalize_turn_record(earlier, response_event_id=sent))
+    await deps.turn_store.record_responded_turn(
+        canonicalize_turn_record(earlier, response_event_id=sent),
+        accepted_schedule_route=schedule_route,
+    )
     await deps.visible_responses.settle_source_events_ignored(earlier)
     return False
 
@@ -313,6 +321,7 @@ def _router_handoff_extra_content(
         PER_FIRE_THREAD_ROOT_KEY,
         AUTOMATION_ORIGIN_KEY,
         HOOK_SOURCE_KEY,
+        SCHEDULED_TASK_ID_KEY,
         SILENT_SCHEDULE_CLEARTEXT_KEY,
         SILENT_SCHEDULE_RUN_CONTENT_KEY,
         SUPPRESS_PUSH_KEY,
@@ -345,6 +354,8 @@ def _router_handoff_extra_content(
             routed_extra_content[PER_FIRE_THREAD_ROOT_EVENT_ID_KEY] = thread_event_id
     if (automation_origin := automation_origin_from_content(event_content)) is not None:
         routed_extra_content[AUTOMATION_ORIGIN_KEY] = automation_origin
+    if automation_origin == SCHEDULED_SOURCE_KIND and (task_id := scheduled_task_id_from_content(event_content)):
+        routed_extra_content[SCHEDULED_TASK_ID_KEY] = task_id
     if is_silent_wake_content(event_content):
         # The responder runs the same automation, quietly and without replying to the hidden wake.
         routed_extra_content[SOURCE_KIND_KEY] = source_kind_from_content(event_content)
@@ -421,7 +432,13 @@ async def execute_router_relay(  # noqa: PLR0911
     """Route as the room's steward, returning a response action only when the steward answers locally."""
     source_turn = handled_turn or TurnRecord.create([event.event_id])
     disposition = source_turn.disposition_for()
-    replayed = await _earlier_attempt_outcome(deps, room, event.event_id)
+    content = event.source.get("content")
+    schedule_route = bool(
+        isinstance(content, dict)
+        and scheduled_task_id_from_content(content)
+        and deps.ingress.sender_is_trusted_for_ingress_metadata(event.sender),
+    )
+    replayed = await _earlier_attempt_outcome(deps, room, event.event_id, schedule_route=schedule_route)
     if replayed is not None:
         return replayed if replayed is not False else None
 
@@ -501,6 +518,7 @@ async def execute_router_relay(  # noqa: PLR0911
             history_scope=None,
             conversation_target=resolved_target,
         ),
+        independent_schedule_response=False if schedule_route else None,
     )
     if pending_turn is None or await deps.visible_responses.settle_deleted_sources(pending_turn, room_id=room.room_id):
         return None
@@ -543,6 +561,7 @@ async def execute_router_relay(  # noqa: PLR0911
         await deps.turn_store.record_placeholder(turn, event_id)
         await deps.turn_store.record_responded_turn(
             canonicalize_turn_record(turn, response_event_id=event_id),
+            accepted_schedule_route=schedule_route,
         )
         # The route is this steward's whole answer: nothing else settles the messages it routed.
         await deps.visible_responses.settle_source_events_ignored(turn)

@@ -14,7 +14,12 @@ from mindroom.constants import (
     SOURCE_KIND_KEY,
     VISIBLE_ROUTER_VOICE_ECHO_KEY,
 )
-from mindroom.matrix_content_keys import SCHEDULED_HISTORY_LIMIT_KEY, SILENT_SCHEDULE_CLEARTEXT_KEY
+from mindroom.matrix_content_keys import (
+    SCHEDULED_HISTORY_LIMIT_KEY,
+    SCHEDULED_TASK_ID_KEY,
+    SILENT_SCHEDULE_CLEARTEXT_KEY,
+    SILENT_SCHEDULE_RUN_CONTENT_KEY,
+)
 
 __all__ = [
     "ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND",
@@ -40,6 +45,7 @@ __all__ = [
     "is_visible_router_voice_echo_content",
     "per_fire_thread_root_event_id_from_content",
     "scheduled_history_limit_from_content",
+    "scheduled_task_id_from_content",
     "source_kind_allows_self_authored_ingress",
     "source_kind_allows_trusted_original_sender",
     "source_kind_bypasses_coalescing",
@@ -178,6 +184,22 @@ def automation_origin_from_content(content: Mapping[str, Any]) -> str | None:
         return source_kind
     relayed_origin = _source_kind_from_value(content.get(AUTOMATION_ORIGIN_KEY))
     return relayed_origin if is_automation_source_kind(relayed_origin) else None
+
+
+def scheduled_task_id_from_content(content: Mapping[str, object], *, routed: bool = False) -> str | None:
+    """Read producer identity from already authenticated direct or routed schedule content."""
+    if SCHEDULED_TASK_ID_KEY not in content and SILENT_SCHEDULE_RUN_CONTENT_KEY not in content:
+        return None
+    origin = automation_origin_from_content(content) if routed else source_kind_from_content(content)
+    if origin == SILENT_SCHEDULE_SOURCE_KIND:
+        run = content.get(SILENT_SCHEDULE_RUN_CONTENT_KEY)
+        body = content.get("body")
+        task_id = run.get("task_id") if isinstance(run, dict) and isinstance(body, str) and body.strip() else None
+    elif origin == SCHEDULED_SOURCE_KIND:
+        task_id = content.get(SCHEDULED_TASK_ID_KEY)
+    else:
+        return None
+    return task_id if isinstance(task_id, str) and task_id else None
 
 
 def hook_source_from_content(content: Mapping[str, Any]) -> str | None:

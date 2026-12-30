@@ -101,6 +101,13 @@ class RoomMentionAnalysis:
     am_i_mentioned: bool
     has_non_agent_mentions: bool
 
+    def direct_addressing(self, *, steering: bool = False) -> bool | None:
+        """Return explicit recipient, observer, or absence of a direct address."""
+        if self.am_i_mentioned:
+            return True
+        mentions = self.raw_mentioned_agents if steering else self.mentioned_agents
+        return False if mentions or self.has_non_agent_mentions else None
+
     @classmethod
     def empty(cls) -> RoomMentionAnalysis:
         """Return the facts for a message whose mentions are skipped."""

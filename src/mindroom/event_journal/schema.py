@@ -390,6 +390,8 @@ _TABLES = (
         origin_server_ts BIGINT NOT NULL,
         source_json TEXT NOT NULL,
         semantic_consumer TEXT,
+        work_key TEXT,
+        response_role TEXT,
         -- The membership this event was admitted under, which is what refuses
         -- an answer written for a conversation the bot has since left. The
         -- delivery enqueue transaction derives its immutable owner here.
@@ -840,6 +842,15 @@ _INDEXES = (
     CREATE INDEX IF NOT EXISTS journal_events_pending
     ON journal_events (principal_id, receipt_order)
     WHERE state = 'pending'
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS journal_events_pending_work
+    ON journal_events (room_id, work_key, principal_id)
+    WHERE state = 'pending' AND work_key IS NOT NULL
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS journal_events_shared_coverage
+    ON journal_events (room_id, event_id) WHERE state = 'settled' AND response_role = 'covered'
     """,
     """
     CREATE INDEX IF NOT EXISTS journal_events_pending_room

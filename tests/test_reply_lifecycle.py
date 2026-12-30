@@ -500,7 +500,7 @@ def test_finish_completes_and_settles() -> None:
     assert transition.reply.current_span_id is None
     assert transition.row is not None
     assert transition.row.stage is WriteStage.FINAL
-    assert SettleSources(span.span_id) in transition.effects
+    assert SettleSources(span.span_id, covers_response=True) in transition.effects
     assert _span_after(transition, span.span_id).outcome is SpanOutcome.COMPLETED
 
 
@@ -1114,7 +1114,7 @@ def test_a_stopped_in_place_wait_leaves_its_sources_to_the_approval() -> None:
         _write(regeneration.reply, ReplyState.COMPLETED),
         now_ns=NOW,
     )
-    assert rl.SettleSources(regeneration.claimed.span_id) in answer.effects
+    assert rl.SettleSources(regeneration.claimed.span_id, covers_response=True) in answer.effects
 
 
 def test_a_wait_in_place_keeps_its_stop_button_until_its_span_ends() -> None:

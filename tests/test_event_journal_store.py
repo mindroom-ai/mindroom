@@ -78,6 +78,7 @@ from mindroom.event_journal.models import (
     IngestionConsumerBindingError,
     IngestionRecordAdmission,
     IngestionRecordDisposition,
+    ResponseRole,
     SemanticConsumer,
 )
 from mindroom.event_journal.offloading import ThreadOffload, settled
@@ -10945,3 +10946,22 @@ async def test_a_point_refetch_from_before_the_owner_account_left_leaves_the_reh
     assert await refreshes(owner) == (current,)
     assert await owner.install_refetched_revision(current, **refetched, content=text("this membership"))
     assert await bodies(owner) == ["this membership"]
+
+
+async def test_response_obligation_is_not_pending_receipt(journal_store: EventJournalStore) -> None:
+    """An observer can retain callback work without the producer owing another answer."""
+    observer = journal_store.principal(ALICE)
+    await observer.admit(
+        replace(
+            message("$wake")[0],
+            work_key="daily",
+            response_role=ResponseRole.OBSERVER,
+        ),
+    )
+    assert await observer.is_pending("$wake")
+    assert not await journal_store.has_outstanding_response(
+        room_id=ROOM,
+        work_key="daily",
+        principal_ids=(ALICE,),
+        owner_sender=ALICE,
+    )

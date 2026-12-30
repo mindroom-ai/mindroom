@@ -28,6 +28,8 @@ Classification is observational and grants no right to answer.
 It must not run hooks, consult a model, wait for another bot, or change ordering, replay, or membership checks.
 Limit additional work to events carrying the supported producer identity; ordinary messages need no new write.
 Missing historical information cannot be recreated from erased payloads, so prefer conservative unknowns to invented completion.
+Pre-upgrade rows have no trusted producer attribution, so the reader cannot match them to a producer.
+A durable final answer handed off to the outbox is an answer for this read, not a promise that the homeserver will accept it.
 Do not add leases, background reconciliation, or a second run ledger: each adds a new way to strand a schedule after a crash.
 Do not reconstruct ownership from current availability, or equate a finished reply with completion of every request in the message.
 

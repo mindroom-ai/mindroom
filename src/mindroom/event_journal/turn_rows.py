@@ -1441,15 +1441,15 @@ def record_responded_turn(
     record: TurnRecord,
     *,
     room_id: str,
-) -> None:
-    """Record one turn answered by a visible response, attributing it to the revisions the record selected."""
+) -> bool:
+    """Record one turn answered by a visible response, attributing it to the selected revisions; return whether it was accepted."""
     response_event_id = record.response_event_id
     if not response_event_id:
         msg = "A responded turn requires a visible Matrix response event ID"
         raise ValueError(msg)
     turn_key = record_turn(transaction, agent_name, record, room_id=room_id)
     if turn_key is None:
-        return
+        return False
     transaction.execute(
         "UPDATE turns SET response_event_id = ? WHERE agent_name = ? AND turn_key = ?",
         (response_event_id, agent_name, turn_key),
@@ -1462,6 +1462,7 @@ def record_responded_turn(
             f"AND revision_id IN ({_placeholders(consumed)})",
             (response_event_id, agent_name, turn_key, *consumed),
         )
+    return True
 
 
 def bind_final_delivery(

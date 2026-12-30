@@ -33,6 +33,7 @@ from mindroom.matrix_content_keys import (
     ROUTE_VOICE_TRANSCRIPTS_LIMIT,
     SCHEDULED_HISTORY_LIMIT_KEY,
     SCHEDULED_MODEL_KEY,
+    SCHEDULED_TASK_ID_KEY,
     SILENT_SCHEDULE_CLEARTEXT_KEY,
     SILENT_SCHEDULE_RUN_CONTENT_KEY,
     SUPPRESS_PUSH_KEY,
@@ -64,6 +65,7 @@ _ROUTE_CONTEXT_KEYS = (
     PER_FIRE_THREAD_ROOT_EVENT_ID_KEY,
     SCHEDULED_HISTORY_LIMIT_KEY,
     SCHEDULED_MODEL_KEY,
+    SCHEDULED_TASK_ID_KEY,
     SILENT_SCHEDULE_CLEARTEXT_KEY,
     SILENT_SCHEDULE_RUN_CONTENT_KEY,
     SUPPRESS_PUSH_KEY,
@@ -96,6 +98,7 @@ def route_context_extra_content(content: Mapping[str, Any]) -> dict[str, Any]:
 class ParsedRoute:
     """The validated fields used to normalize a route as a text message."""
 
+    owner_id: str
     event_ids: list[str]
     entities: list[str]
     thread_id: str | None
@@ -178,6 +181,7 @@ def parse_route_payload(content: object) -> ParsedRoute:
     if is_team:
         source_marks[ROUTE_TEAM_OWNER_KEY] = entity
     return ParsedRoute(
+        owner_id=entity,
         event_ids=event_ids,
         entities=entities,
         thread_id=thread_id,

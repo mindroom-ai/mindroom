@@ -13,8 +13,9 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from mindroom.background_tasks import run_blocking_until_complete
-from mindroom.event_journal import turn_rows
+from mindroom.event_journal import journal_rows, turn_rows
 from mindroom.event_journal.legacy_ledger import import_legacy_ledger_file, legacy_summary_sources
+from mindroom.event_journal.models import ResponseRole
 from mindroom.history.session_context import load_scope_session_from_storage, load_scrubbed_scope_session
 from mindroom.history.storage import remove_runs_answering
 from mindroom.logging_config import get_logger
@@ -72,6 +73,7 @@ class TurnStoreDeps:
     # Hands sources back to the journal: those a claim contention deferred, once their
     # blocking claim releases, and those a refused batch merge leaves unowned.
     retry_dispatch_sources: Callable[[str, tuple[str, ...]], None]
+    principal_id: str | None = None
 
 
 @dataclass(eq=False)
@@ -361,15 +363,32 @@ class TurnStore:
         turn_record: TurnRecord,
         *,
         room_id: str | None = None,
+        accepted_schedule_route: bool = False,
     ) -> None:
-        """Record one turn answered by its visible response, attributed only to the revisions it selected."""
-        await self.deps.turn_records.write(
-            turn_rows.record_responded_turn,
-            turn_record,
-            room_id=_room_of(turn_record, room_id),
-        )
+        """Record the visible response or accepted route, attributed only to the revisions it selected."""
+        room_id = _room_of(turn_record, room_id)
 
-    async def record_pending_turn(self, turn_record: TurnRecord) -> turn_rows.PendingTurn | None:
+        def record_response(transaction: Transaction, agent_name: str) -> None:
+            recorded = turn_rows.record_responded_turn(transaction, agent_name, turn_record, room_id=room_id)
+            if accepted_schedule_route and recorded:
+                assert self.deps.principal_id is not None
+                sources = turn_record.source_event_ids
+                deleted = turn_rows.deleted_events(transaction, agent_name, room_id, sources)
+                journal_rows.record_response_role(
+                    transaction,
+                    self.deps.principal_id,
+                    tuple(event_id for event_id in sources if event_id not in deleted),
+                    ResponseRole.COVERED,
+                )
+
+        await self.deps.turn_records.write(record_response)
+
+    async def record_pending_turn(
+        self,
+        turn_record: TurnRecord,
+        *,
+        independent_schedule_response: bool | None = None,
+    ) -> turn_rows.PendingTurn | None:
         """Persist exact response context before generation reaches session storage; return the turn as stored.
 
         None means the caller stops without answering: the turn is already
@@ -380,11 +399,26 @@ class TurnStore:
         one in the same batch is answered.
         """
         room_id = _room_of(turn_record, None)
-        result = await self.deps.turn_records.write(
-            turn_rows.record_pending_turn,
-            canonicalize_turn_record(turn_record, completed=False),
-            room_id=room_id,
-        )
+        candidate = canonicalize_turn_record(turn_record, completed=False)
+
+        def record_pending(transaction: Transaction, agent_name: str) -> turn_rows.ReshapeResult:
+            result = turn_rows.record_pending_turn(transaction, agent_name, candidate, room_id=room_id)
+            if independent_schedule_response is not None and isinstance(result, turn_rows.PendingTurn):
+                assert self.deps.principal_id is not None
+                role = ResponseRole.INDEPENDENT if independent_schedule_response else ResponseRole.SELECTED_SHARED
+                journal_rows.record_response_role(
+                    transaction,
+                    self.deps.principal_id,
+                    tuple(
+                        event_id
+                        for event_id in result.record.source_event_ids
+                        if event_id not in result.deleted_sources
+                    ),
+                    role,
+                )
+            return result
+
+        result = await self.deps.turn_records.write(record_pending)
         if isinstance(result, turn_rows.Refused):
             self.retry_when_claim_releases(room_id, turn_record.source_event_ids)
         return result if isinstance(result, turn_rows.PendingTurn) else None

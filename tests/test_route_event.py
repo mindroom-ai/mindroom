@@ -86,6 +86,7 @@ def test_route_wire_round_trip_matches_the_existing_json() -> None:
     decoded = json.loads(encoded)
     parsed = parse_route_payload(decoded)
     assert parsed == ParsedRoute(
+        _ENTITY,
         ["$voice", "$text"],
         [_ENTITY, _OTHER],
         "$root",

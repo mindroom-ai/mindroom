@@ -21,6 +21,7 @@ from mindroom.contacts.turns import contact_room, unmentioned_message_answerer
 from mindroom.dispatch_source import ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND, ScheduledHistoryBudget
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.event_journal.identity import journal_principal_id
+from mindroom.event_journal.models import ResponseRole
 from mindroom.event_journal.room_claims import COMMAND_CLAIM_PURPOSE
 from mindroom.managed_room_notice import managed_room_notice, responder_display_names
 from mindroom.matrix.room_membership import cached_joined_member_ids
@@ -83,6 +84,7 @@ class ResponseAction:
     form_team: TeamResolution | None = None
     rejection_message: str | None = None
     participation: ParticipationConfig | None = None
+    independent_response: bool = False
 
 
 @dataclass(frozen=True)
@@ -477,20 +479,19 @@ class TurnPolicy:
         if action.kind != "individual":
             return action
         configured_team_action = self._configured_team_response_action(self._responder_availability())
-        return configured_team_action or action
+        return (
+            replace(configured_team_action, independent_response=action.independent_response)
+            if configured_team_action is not None
+            else action
+        )
 
     def _explicit_configured_team_rejection_action(
         self,
-        context: MessageContext,
         sender_visible_responders: list[MatrixID],
         availability: _ResponderAvailability,
     ) -> ResponseAction | None:
-        """Return the explicit configured-team rejection action for this live team bot."""
+        """Return the independent rejection a named, sender-visible configured team owes."""
         if self.deps.agent_name not in self.deps.runtime.config.teams:
-            return None
-        if not context.am_i_mentioned:
-            return None
-        if self.deps.agent_name not in availability.live_entity_names:
             return None
 
         registry = entity_identity_registry(self.deps.runtime.config, self.deps.runtime_paths)
@@ -502,7 +503,7 @@ class TurnPolicy:
         configured_team_action = self._configured_team_response_action(availability)
         if configured_team_action is None or configured_team_action.kind != "reject":
             return None
-        return configured_team_action
+        return replace(configured_team_action, independent_response=True)
 
     def _explicit_team_mentions(
         self,
@@ -891,6 +892,51 @@ class TurnPolicy:
             has_active_response_for_target=has_active_response_for_target,
         )
 
+    def response_role_at_admission(
+        self,
+        room: nio.MatrixRoom,
+        source: dict[str, object],
+        requester_id: str,
+    ) -> ResponseRole | None:
+        """Observe explicit schedule addressing without selecting an owner or limiting future dispatch."""
+        analysis = analyze_message_mentions(
+            source,
+            self.deps.matrix_id,
+            self.deps.runtime.config,
+            self.deps.runtime_paths,
+            room=room,
+            trust_skip_mentions=True,
+        )
+        direct = analysis.direct_addressing()
+        members = self._explicit_team_mentions(
+            mentioned_agents=analysis.mentioned_agents,
+            mention_groups=(analysis.raw_mentioned_agents,),
+            requester_user_id=requester_id,
+            room_id=room.room_id,
+        )
+        if members is None and direct is False:
+            return ResponseRole.OBSERVER
+        candidates = self._classify_candidates(room, requester_id)
+        if direct and self.deps.agent_name in self.deps.runtime.config.teams:
+            if self.deps.matrix_id in candidates.pending:
+                return None
+            rejection = self._explicit_configured_team_rejection_action(
+                # The addressing analysis is for this actual recipient, not a surrogate runtime.
+                candidates.allowed,
+                self._responder_availability(),
+            )
+            if rejection is not None:
+                return ResponseRole.INDEPENDENT
+        if direct and members is None and len(analysis.mentioned_agents) > 1:
+            return ResponseRole.INDEPENDENT
+        if (
+            direct
+            or self.deps.matrix_id in candidates.allowed
+            or (direct is None and self.is_room_steward(room.room_id))
+        ):
+            return ResponseRole.CANDIDATE
+        return None if self.deps.matrix_id in candidates.pending else ResponseRole.OBSERVER
+
     def not_for_this_agent(
         self,
         room: nio.MatrixRoom,
@@ -932,8 +978,7 @@ class TurnPolicy:
         )
         if explicit_members is not None:
             return not self._surfaces_requested_team(room, envelope, explicit_members)
-        mentions_agent = analysis.raw_mentioned_agents if steering else analysis.mentioned_agents
-        return not analysis.am_i_mentioned and bool(mentions_agent or analysis.has_non_agent_mentions)
+        return analysis.direct_addressing(steering=steering) is False
 
     def _surfaces_requested_team(
         self,
@@ -1086,10 +1131,10 @@ class TurnPolicy:
         # Pending members remain possible for team intent and definitive rejection.
         # They never authorize execution; the team action validates that below.
         sender_visible_responders_in_room = [*candidates.allowed, *candidates.pending]
-        team_action = self._explicit_configured_team_rejection_action(
-            context,
-            candidates.allowed,
-            availability,
+        team_action = (
+            self._explicit_configured_team_rejection_action(candidates.allowed, availability)
+            if context.am_i_mentioned and self.deps.agent_name in availability.live_entity_names
+            else None
         )
         if context.planning_thread_history_unavailable and self._is_unmentioned(context) and explicit_members is None:
             should_continue_active_thread = agent_is_responder_candidate and (
@@ -1199,7 +1244,15 @@ class TurnPolicy:
             available_responders_in_room,
         ):
             return rejection
-        return ResponseAction(kind="individual" if agent_response_decision.should_respond else "skip")
+        return ResponseAction(
+            kind="individual" if agent_response_decision.should_respond else "skip",
+            independent_response=(
+                agent_response_decision.should_respond
+                and context.am_i_mentioned
+                and explicit_members is None
+                and len(context.mentioned_agents) > 1
+            ),
+        )
 
     def _listed_for_room(self, room: nio.MatrixRoom) -> bool:
         configured = configured_responder_entities_for_room(room, self.deps.runtime.config, self.deps.runtime_paths)

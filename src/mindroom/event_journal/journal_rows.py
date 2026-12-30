@@ -18,7 +18,15 @@ from mindroom.turn_restrictions import TurnRestrictions, from_legacy_hook_source
 from . import approval_continuations, turn_rows
 from .identity import agent_of_principal, decode_thread_id, encode_thread_id
 from .membership_state import current_membership_epoch
-from .models import RUNTIME_SOURCE_KINDS, TURN_BACKED_KINDS, EventKind, JournalEvent, PendingPage, SemanticConsumer
+from .models import (
+    RUNTIME_SOURCE_KINDS,
+    TURN_BACKED_KINDS,
+    EventKind,
+    JournalEvent,
+    PendingPage,
+    ResponseRole,
+    SemanticConsumer,
+)
 from .schema import SETTLED_STATE
 
 if TYPE_CHECKING:
@@ -32,6 +40,7 @@ __all__ = [
     "admitted_membership_owner",
     "admitted_thread_id",
     "claim_semantic_consumer",
+    "has_outstanding_response",
     "has_pending_for_conversation",
     "is_pending",
     "is_settled",
@@ -40,6 +49,7 @@ __all__ = [
     "pending_among",
     "pending_thread_events_after",
     "record_follow_up_turn_restrictions",
+    "record_response_role",
     "revise_pending",
     "settle_many",
     "settle_runtime_sources_of",
@@ -432,25 +442,81 @@ def pending_among(transaction: Transaction, principal_id: str, event_ids: tuple[
     return frozenset(str(row["event_id"]) for row in rows)
 
 
-def _settle(transaction: Transaction, principal_id: str, event_id: str) -> None:
+def has_outstanding_response(
+    transaction: Transaction,
+    *,
+    room_id: str,
+    work_key: str,
+    principal_ids: tuple[str, ...],
+    owner_sender: str | None,
+) -> bool:
+    """Seek pending producer work and exact, durable shared-coverage evidence."""
+    return bool(
+        turn_rows.fetch_in(
+            transaction,
+            """
+        SELECT 1 FROM journal_events AS source
+        JOIN room_membership AS membership
+          ON membership.principal_id = source.principal_id AND membership.room_id = source.room_id
+          AND membership.departure_fenced = 0 AND membership.membership_epoch = source.membership_epoch
+        WHERE source.state = 'pending' AND source.room_id = ? AND source.work_key = ?
+          AND (source.sender = ? OR source.response_role = 'routed')
+          AND source.principal_id IN ({in})
+          AND (source.response_role IS NULL OR (
+              source.response_role <> 'observer' AND (
+                  source.response_role <> 'candidate' OR NOT EXISTS (
+                      SELECT 1 FROM journal_events AS receipt
+                      WHERE receipt.room_id = source.room_id AND receipt.event_id = source.event_id
+                        AND receipt.state = 'settled' AND receipt.response_role = 'covered'
+                  )
+              )
+          ))
+        LIMIT 1
+        """,
+            (room_id, work_key, owner_sender),
+            principal_ids,
+        ),
+    )
+
+
+def record_response_role(
+    transaction: Transaction,
+    principal_id: str,
+    event_ids: tuple[str, ...],
+    role: ResponseRole,
+) -> None:
+    """Record authorized selection or discharge without changing replay state or a routed handoff's duty."""
+    for event_id in event_ids:
+        transaction.execute(
+            """
+            UPDATE journal_events SET response_role = ?
+            WHERE principal_id = ? AND event_id = ? AND state = 'pending' AND work_key IS NOT NULL
+              AND ((? = 'covered' AND response_role = 'selected_shared') OR
+                   (? <> 'covered' AND (response_role IS NULL OR response_role NOT IN ('routed', 'covered'))))
+            """,
+            (role, principal_id, event_id, role, role),
+        )
+
+
+def _settle(transaction: Transaction, principal_id: str, event_id: str, *, covers_response: bool = False) -> None:
     """Mark one event's semantic work terminal and release its replay payload.
 
     The payload is cleared rather than the row deleted: the row is the proof
     that this event already produced its one turn, and it has to outlive the
     work it authorized.
 
-    Settled is the whole source fact. Why ordinary work ended -- answered, or
-    deliberately not answered -- was recorded for a while and never once read
-    back. An interactive prompt revision is different: its consumed-by source
-    remains on that immutable revision so projection repair cannot revive it.
+    Ordinary work needs no reason for settlement. A producer event may also
+    carry shared coverage; an interactive prompt keeps its consumed-by source
+    on the immutable revision so projection repair cannot revive it.
     """
     transaction.execute(
         """
         UPDATE journal_events
-        SET state = ?, source_json = '', semantic_consumer = NULL
+        SET state = ?, source_json = '', semantic_consumer = NULL,
+            response_role = CASE WHEN ? AND response_role = 'selected_shared' THEN 'covered' ELSE response_role END
         WHERE principal_id = ? AND event_id = ? AND state = 'pending'
         """,
-        (SETTLED_STATE, principal_id, event_id),
+        (SETTLED_STATE, covers_response, principal_id, event_id),
     )
     transaction.execute(
         "DELETE FROM interactive_selections WHERE principal_id = ? AND source_event_id = ?",
@@ -483,10 +549,16 @@ def settle_runtime_sources_of(transaction: Transaction, ends: Callable[[str], bo
             _settle(transaction, principal_id, event_id)
 
 
-def settle_many(transaction: Transaction, principal_id: str, event_ids: tuple[str, ...]) -> None:
+def settle_many(
+    transaction: Transaction,
+    principal_id: str,
+    event_ids: tuple[str, ...],
+    *,
+    covered: frozenset[str] = frozenset(),
+) -> None:
     """Settle several events that one terminal turn accounted for."""
     for event_id in event_ids:
-        _settle(transaction, principal_id, event_id)
+        _settle(transaction, principal_id, event_id, covers_response=event_id in covered)
 
 
 def unsettled_event_ids(transaction: Transaction, principal_id: str) -> frozenset[str]:

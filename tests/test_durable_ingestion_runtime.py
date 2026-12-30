@@ -26,8 +26,9 @@ from mindroom.bot_room_lifecycle import BotRoomLifecycle
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.matrix import MatrixSyncConfig
 from mindroom.config.personal_rooms import PersonalRoomsConfig
-from mindroom.constants import ROUTER_AGENT_NAME
+from mindroom.constants import AUTOMATION_ORIGIN_KEY, ROUTER_AGENT_NAME, SOURCE_KIND_KEY
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
+from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal.models import EventClass, EventKind, RoomMembershipPosition
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
@@ -40,6 +41,12 @@ from mindroom.matrix.media import transport_closed_for_shutdown
 from mindroom.matrix.personal_rooms import PersonalRoomService
 from mindroom.matrix.room_membership import ensure_room_membership_synced, room_membership_snapshot
 from mindroom.matrix.state import MatrixState
+from mindroom.matrix_content_keys import (
+    ROUTE_EVENT_TYPE,
+    SCHEDULED_TASK_ID_KEY,
+    SILENT_SCHEDULE_EVENT_TYPE,
+    SILENT_SCHEDULE_RUN_CONTENT_KEY,
+)
 from mindroom.orchestration import entity_fleet
 from mindroom.orchestration.thread_snooze_runtime import ThreadSnoozeRuntimeCoordinator
 from mindroom.personal_room_lifecycle import PersonalRoomTarget
@@ -1739,3 +1746,72 @@ async def test_a_message_from_before_the_join_gets_no_decrypt_notice(
     assert (before.source["event_id"], before.provenance) == ("$before-join", nio.TimelineEventProvenance.HISTORY)
     assert (after.source["event_id"], after.provenance) == ("$after-join", nio.TimelineEventProvenance.LIVE)
     assert [call.args[2].event_id for call in notify.await_args_list] == ["$after-join"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["addressed", "human", "silent-human", "media", "spoofed", "route", "route-copy"])
+async def test_admit_schedule_response_evidence(tmp_path: Path, case: str) -> None:
+    """Batch admission records only authentic, addressed work before any answer callback runs."""
+    bot = _agent_bot(tmp_path)
+    me, human = bot.matrix_id.full_id, "@human:localhost"
+    room = nio.MatrixRoom(ROOM, me)
+    room.add_member(me, None, None)
+    room.add_member(human, None, None)
+    bot.client = make_matrix_client_mock(user_id=me)
+    bot.client.rooms[ROOM] = room
+    event_type = "m.room.message"
+    content = {
+        "body": "Reminder",
+        "msgtype": "m.text",
+        SOURCE_KIND_KEY: SCHEDULED_SOURCE_KIND,
+        SCHEDULED_TASK_ID_KEY: "daily",
+        "m.mentions": {"user_ids": [human if case in {"human", "silent-human"} else me]},
+    }
+    if case == "media":
+        content |= {"msgtype": "m.image", "url": "mxc://localhost/example"}
+    if case == "silent-human":
+        event_type = SILENT_SCHEDULE_EVENT_TYPE
+        content |= {SOURCE_KIND_KEY: SILENT_SCHEDULE_SOURCE_KIND, SILENT_SCHEDULE_RUN_CONTENT_KEY: {"task_id": "daily"}}
+    if case in {"route", "route-copy"}:
+        event_type = ROUTE_EVENT_TYPE
+        content = {
+            "body": "Reminder",
+            AUTOMATION_ORIGIN_KEY: SCHEDULED_SOURCE_KIND,
+            SCHEDULED_TASK_ID_KEY: "daily",
+            ROUTE_EVENT_TYPE: {"entity": me if case == "route" else human, "event_ids": ["$original"]},
+        }
+    principal = bot.journal_principal()
+    batch = SyncBatch(
+        uuid4(),
+        1,
+        (
+            SyncRecord(
+                RecordKind.TIMELINE,
+                ROOM,
+                {
+                    "type": event_type,
+                    "sender": human if case == "spoofed" else me,
+                    "content": content,
+                    "event_id": "$physical",
+                    "origin_server_ts": 3,
+                },
+                provenance=nio.TimelineEventProvenance.LIVE,
+            ),
+        ),
+    )
+    consumer = await principal.load_or_create_ingestion_consumer(new_generation=uuid4())
+    await principal.bind_ingestion_stream(generation=consumer.generation, stream_id=batch.stream_id)
+    await _consume_one_ingestion_batch(
+        Session(batch),
+        principal,
+        account_id=me,
+        sender_is_managed=bot._ingress_validator.sender_is_trusted_for_ingress_metadata,
+        observe_response=bot._observe_ingestion_response,
+    )
+    assert await principal.is_pending("$physical")
+    assert await bot.orchestrator.event_journal_store().has_outstanding_response(
+        room_id=ROOM,
+        work_key="daily",
+        principal_ids=(principal.principal_id,),
+        owner_sender=None if case.startswith("route") else (human if case == "spoofed" else me),
+    ) is (case in {"addressed", "media", "route"})

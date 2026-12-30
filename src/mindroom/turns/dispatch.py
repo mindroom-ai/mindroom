@@ -32,6 +32,7 @@ from mindroom.dispatch_source import (
     EXTERNAL_TRIGGER_SOURCE_KIND,
     REACTIVE_TRIGGER_SOURCE_KIND,
     SCHEDULED_SOURCE_KIND,
+    SILENT_SCHEDULE_SOURCE_KIND,
     ScheduledHistoryBudget,
     scheduled_history_limit_from_content,
 )
@@ -997,7 +998,14 @@ class TurnDispatcher:
             conversation_target=prepared.dispatch.target,
             has_media=True if has_media else routed_media if isinstance(routed_media, bool) else None,
         )
-        pending_turn = await self.deps.turn_store.record_pending_turn(handled_turn)
+        pending_turn = await self.deps.turn_store.record_pending_turn(
+            handled_turn,
+            independent_schedule_response=(
+                response_action.independent_response
+                if prepared.turn.facts.automation_origin in {SCHEDULED_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND}
+                else None
+            ),
+        )
         if pending_turn is None or await visible_responses.settle_deleted_sources(pending_turn, room_id=room.room_id):
             return
         await self._handoff_pending_response(

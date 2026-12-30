@@ -21738,6 +21738,8 @@ depends_on = ["mindroom.matrix.decrypt_failure", "mindroom.authorization", "mind
 [[modules]]
 path = "mindroom.matrix.durable_ingestion"
 depends_on = [
+    "mindroom.dispatch_source",
+    "mindroom.router.route_event",
     "mindroom.event_journal",
     "mindroom.matrix.journal_ingress",
     "mindroom.matrix.room_membership",
@@ -22933,7 +22935,12 @@ depends_on = [
     "mindroom.turn_restrictions",
     "mindroom.matrix.provenance",
 ]
-visibility = ["mindroom.router.relay", "mindroom.journal_dispatch", "mindroom.matrix.journal_ingress"]
+visibility = [
+    "mindroom.router.relay",
+    "mindroom.journal_dispatch",
+    "mindroom.matrix.journal_ingress",
+    "mindroom.matrix.durable_ingestion",
+]
 
 [[modules]]
 path = "mindroom.runtime_env_policy"

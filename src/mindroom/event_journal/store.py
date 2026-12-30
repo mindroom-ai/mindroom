@@ -244,6 +244,25 @@ class EventJournalStore:
             _approval_signals=self.approval_signals,
         )
 
+    async def has_outstanding_response(
+        self,
+        *,
+        room_id: str,
+        work_key: str,
+        principal_ids: tuple[str, ...],
+        owner_sender: str | None,
+    ) -> bool:
+        """Return whether admitted work still owes this producer a response in the room."""
+        return await self.backend.read(
+            partial(
+                journal_rows.has_outstanding_response,
+                room_id=room_id,
+                work_key=work_key,
+                principal_ids=principal_ids,
+                owner_sender=owner_sender,
+            ),
+        )
+
     async def has_open_interactive_text_prompt(
         self,
         *,

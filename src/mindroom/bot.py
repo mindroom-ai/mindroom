@@ -146,7 +146,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.event_journal.approval_signals import EndedApproval
-    from mindroom.event_journal.models import AdmissionFacts, IngestionRecordAdmission
+    from mindroom.event_journal.models import AdmissionFacts, IngestionRecordAdmission, ResponseRole
     from mindroom.event_journal.replies import AppliedTransition
     from mindroom.event_journal.store import PrincipalStore
     from mindroom.hooks.registry import HookRegistry, HookRegistryLifetime
@@ -594,6 +594,7 @@ class AgentBot:
         self._turn_store = TurnStore(
             TurnStoreDeps(
                 turn_records=self._journal_store.turn_records(self.agent_name),
+                principal_id=principal.principal_id,
                 legacy_responses_file=legacy_responses_file_path(self.storage_path, self.agent_name),
                 state_writer=self._conversation_state_writer,
                 tool_runtime=self._tool_runtime_support,
@@ -1760,6 +1761,19 @@ class AgentBot:
         except Exception:
             self.logger.exception("thread_auto_reopen_observe_failed", room_id=record.room_id)
 
+    def _observe_ingestion_response(self, event: InboundEvent) -> ResponseRole | None:
+        """Record addressing against the ingesting bot's cached room, not a future timer snapshot."""
+        client = self.client
+        if client is None or (room := client.rooms.get(event.room_id)) is None:
+            return None
+        facts = self._ingress_validator.classify_source(
+            event.sender,
+            dict(event.source),
+            room_id=event.room_id,
+            event_id=event.event_id,
+        )
+        return self._turn_policy.response_role_at_admission(room, dict(event.source), facts.run_requester_id)
+
     def _before_ingestion_admission(
         self,
         admission: IngestionRecordAdmission,
@@ -2548,6 +2562,7 @@ class AgentBot:
                 on_decryption_failure=self._decryption_diagnostics.schedule,
                 on_timeline_record=self._observe_timeline_record,
                 sender_is_managed=self._ingress_validator.sender_is_trusted_for_ingress_metadata,
+                observe_response=self._observe_ingestion_response,
             ),
             name=f"matrix_ingestion_pump_{self.agent_name}",
         )

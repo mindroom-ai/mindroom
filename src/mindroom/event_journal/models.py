@@ -219,6 +219,17 @@ class RoomMembershipPosition:
             raise ValueError(msg)
 
 
+class ResponseRole(StrEnum):
+    """Evidence of whether a producer event still needs this copy's response."""
+
+    OBSERVER = "observer"
+    CANDIDATE = "candidate"
+    SELECTED_SHARED = "selected_shared"
+    INDEPENDENT = "independent"
+    ROUTED = "routed"
+    COVERED = "covered"
+
+
 @dataclass(frozen=True, slots=True)
 class InboundEvent:
     """One Matrix event offered to durable admission.
@@ -235,6 +246,8 @@ class InboundEvent:
     sender: str
     origin_server_ts: int
     source: Mapping[str, object]
+    work_key: str | None = None
+    response_role: ResponseRole | None = None
 
 
 @dataclass(frozen=True, slots=True)

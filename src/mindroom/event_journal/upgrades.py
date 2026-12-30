@@ -128,6 +128,19 @@ def _upgrade_goal_wait_receipt(transaction: Transaction, inspector: SchemaInspec
         transaction.execute("ALTER TABLE conversation_goals ADD COLUMN requester_wait_reply_sequence BIGINT")
 
 
+# LEGACY_COMPAT: pre-obligation journal sources have no trusted work attribution.
+# Legacy format: journal_events without work_key and response_role.
+# Last legacy release: v2026.12.788 at the design base; schema-based recovery.
+# Handling: add nullable metadata without inventing historical producers or outcomes.
+# Coverage: tests/test_journal_upgrade_boundary.py::test_upgrade_adds_response_obligation_metadata.
+def _upgrade_response_obligations(transaction: Transaction, inspector: SchemaInspector) -> None:
+    if "journal_events" in inspector.tables():
+        columns = inspector.columns("journal_events")
+        for column in ("work_key", "response_role"):
+            if column not in columns:
+                transaction.execute(f"ALTER TABLE journal_events ADD COLUMN {column} TEXT")
+
+
 type _JournalUpgrade = Callable[[Transaction, SchemaInspector], None]
 
 _JOURNAL_UPGRADES: tuple[_JournalUpgrade, ...] = (
@@ -146,6 +159,7 @@ _JOURNAL_UPGRADES: tuple[_JournalUpgrade, ...] = (
     _upgrade_projected_event_type,
     _upgrade_history_generation,
     _upgrade_goal_wait_receipt,
+    _upgrade_response_obligations,
 )
 
 

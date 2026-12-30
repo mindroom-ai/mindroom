@@ -567,3 +567,24 @@ async def test_hydration_upgrade_preserves_markers_only_outside_a_gap(legacy_dat
         assert page.room_recovery_truncated
     finally:
         await store.close()
+
+
+@pytest.mark.asyncio
+async def test_upgrade_adds_response_obligation_metadata(legacy_database: _LegacyDatabase) -> None:
+    """Upgrade and reopen keep the old source replayable without inventing its producer or answer."""
+    await legacy_database.open().close()
+    for statement in (
+        "DROP INDEX journal_events_pending_work",
+        "DROP INDEX journal_events_shared_coverage",
+        "ALTER TABLE journal_events DROP COLUMN work_key",
+        "ALTER TABLE journal_events DROP COLUMN response_role",
+        _OLD_EVENT,
+    ):
+        legacy_database.execute(statement)
+    for _ in range(2):
+        store = legacy_database.open()
+        try:
+            assert await store.principal(_ACCOUNT).is_pending("$old")
+            assert legacy_database.query("SELECT work_key, response_role FROM journal_events") == [(None, None)]
+        finally:
+            await store.close()
