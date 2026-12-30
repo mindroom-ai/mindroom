@@ -705,16 +705,28 @@ class ResponsesAdapter:
         parts: ResponsesTurnParts,
         replay: ResponsesReplay,
         route: str,
+        request: ModelRequest,
         *,
         stored: bool,
     ) -> TurnCompleted:
         if not self.wire.client_video or parts.status != "completed" or event.stop_reason in ABNORMAL_STOP_REASONS:
             return event
         output = parts.provider_data[RESPONSE_OUTPUT_KEY]
+        earlier = tuple(replay.video_frames.values())
+        if request.video_budget is None and replay.videos:
+            # Standalone callers have only their in-memory exchanges to account for earlier work.
+            earlier = tuple(
+                frame
+                for message in request.messages
+                if not message.from_history
+                and isinstance(frame := message.provider_exchange, VideoExchange)
+                and frame.results
+            )
         results, used = await answer_video_calls(
             output,
             replay.videos,
-            replay.video_work,
+            earlier,
+            budget=request.video_budget,
             provider=self.identity.provider,
         )
         if replay.video_prefix is None or not (results or event.message.tool_calls):
@@ -895,6 +907,7 @@ class ResponsesAdapter:
                         parts,
                         replay,
                         dispatched,
+                        request,
                         stored=request_store(self.wire, request) is not False,
                     )
                     yield replace(turn, live_image_received=True) if received and completed else turn

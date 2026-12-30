@@ -84,7 +84,6 @@ class ResponsesReplay:
     videos: dict[str, VideoSource] = field(default_factory=dict, compare=False, repr=False)
     video_frames: dict[int, VideoExchange] = field(default_factory=dict, compare=False, repr=False)
     video_prefix: _VideoPrefix | None = None
-    video_work: tuple[VideoExchange, ...] = field(default=(), compare=False, repr=False)
 
     def sizing_projection(self, messages: Sequence[Message], start: int) -> tuple[tuple[int, ...], int]:
         """Map the fully planned replay onto the same slots of the media-free sizing messages."""
@@ -367,14 +366,6 @@ def request_replay(
         videos=sources,
         video_frames=frames,
         video_prefix=prefixes[-1],
-        # Pressure can make samples ineligible to send, but cannot refund work already done in this run.
-        video_work=tuple(
-            frame
-            for message in request.messages
-            if not message.from_history
-            and isinstance(frame := message.provider_exchange, VideoExchange)
-            and frame.results
-        ),
         sent_from=sent_from,
         previous_response_id=previous_id,
     )

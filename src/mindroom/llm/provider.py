@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from mindroom.llm.errors import ProviderError
     from mindroom.llm.live_vision import LiveVision
     from mindroom.llm.messages import Message
+    from mindroom.llm.runs import VideoBudget
     from mindroom.llm.usage import MessageMetrics, ProviderCall, RunMetrics, TokenCounts
 
 type MediaKind = Literal["audio", "image", "file", "video"]
@@ -296,6 +297,8 @@ class ModelRequest:
         compare=False,
         repr=False,
     )
+    # Non-wire handle shared by this run's requests, not derived from the messages sent.
+    video_budget: VideoBudget | None = field(default=None, compare=False, repr=False)
     # A targeted media retry needs its unchanged dispatch route stamped on success.
     stamp_media_retry_route: bool = field(default=False, compare=False, repr=False)
     cache_anchor_id: str | None = field(default=None, compare=False, repr=False)

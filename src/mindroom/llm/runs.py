@@ -292,6 +292,14 @@ class FailingTool:
         )
 
 
+@dataclass(slots=True)
+class VideoBudget:
+    """Client video work charged to one run, independent of replayable exchanges."""
+
+    calls: int = 0
+    result_bytes: int = 0
+
+
 @dataclass(kw_only=True)
 class _RunRecordCommon:
     """Fields shared by agent and team run records."""
@@ -318,6 +326,7 @@ class _RunRecordCommon:
     uncounted_tool_calls: int = 0
     # Nested calls count against the turn budget but have no individual tool message.
     nested_tool_calls: int = 0
+    video_budget: VideoBudget = field(default_factory=VideoBudget)
     # The tools whose calls that ran have been failing since their last success, by name; stored so a resume, which a
     # delegation's result can start without anyone deciding, keeps counting them.
     failing_tools: dict[str, FailingTool] = field(default_factory=dict)
@@ -418,6 +427,8 @@ class _RunRecordCommon:
             usage["model_calls"] = self.model_calls
         if self.provider_calls:
             usage["provider_calls"] = [call.to_dict() for call in self.provider_calls]
+        if self.video_budget.calls or self.video_budget.result_bytes:
+            usage["video_budget"] = {key: total for key, total in asdict(self.video_budget).items() if total}
         return usage
 
     def _history_dict(self) -> dict[str, Any]:
@@ -456,6 +467,7 @@ def _common_from_dict(data: Mapping[str, Any], calls: ProviderCalls | None) -> d
     metrics = data.get("metrics")
     messages = [Message.from_dict(message) for message in data.get("messages") or []]
     metadata = data.get("metadata")
+    video_budget = data.get("video_budget") or {}
     # LEGACY_COMPAT: Run rows could carry the native delegation driver's snapshot under `mindroom_delegation`.
     # Last legacy release: v2026.12.646 at removal; the replacement writes no driver state.
     # Handling: discard only that key; preserve other metadata and refuse approvals that no longer match.
@@ -477,6 +489,10 @@ def _common_from_dict(data: Mapping[str, Any], calls: ProviderCalls | None) -> d
         "tools": None if tools is None else [ToolExecution.from_dict(tool) for tool in tools],
         "uncounted_tool_calls": data.get("uncounted_tool_calls", 0),
         "nested_tool_calls": data.get("nested_tool_calls", 0),
+        "video_budget": VideoBudget(
+            calls=max(0, video_budget.get("calls", 0)),
+            result_bytes=max(0, video_budget.get("result_bytes", 0)),
+        ),
         "failing_tools": {
             name: FailingTool.from_dict(tool) for name, tool in (data.get("failing_tools") or {}).items()
         },
@@ -708,6 +724,7 @@ __all__ = [
     "RunStatus",
     "TeamRunRecord",
     "ToolExecution",
+    "VideoBudget",
     "decode_provider_calls",
     "denial_note_for",
     "joined_texts",

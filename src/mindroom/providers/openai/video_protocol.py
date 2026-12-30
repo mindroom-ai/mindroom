@@ -16,13 +16,20 @@ from pydantic import ValidationError
 
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.image_encoding import MAX_IMAGE_SOURCE_BYTES
-from mindroom.providers.openai.client_video import MAX_VIDEO_RESULT_BYTES, VideoRead, read_video
+from mindroom.llm.runs import VideoBudget
+from mindroom.providers.openai.client_video import (
+    MAX_VIDEO_RESULT_BYTES,
+    VideoRead,
+    read_video,
+    video_result_limit_error,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
     from mindroom.llm.media import Video
     from mindroom.llm.messages import Message
+    from mindroom.providers.openai.client_video import VideoResult
     from mindroom.providers.openai.responses_replay_plan import VideoExchange
 
 __all__ = [
@@ -134,17 +141,13 @@ def _validated_calls(
     calls = [item for item in output if isinstance(kind := item.get("type"), str) and kind in VIDEO_CALL_TYPES]
     if not calls:
         return []
-    previous_calls = [result["call_id"] for frame in earlier for result in frame.results]
-    if len(previous_calls) + len(calls) > _MAX_CALLS:
-        msg = "The model exceeded the client video call limit."
-        raise ProviderError(msg, provider=provider)
     ids = {
         item["id"]
         for frame in earlier
         for item in frame.output
         if isinstance(kind := item.get("type"), str) and kind in VIDEO_CALL_TYPES
     }
-    call_ids = set(previous_calls)
+    call_ids = {result["call_id"] for frame in earlier for result in frame.results}
     for item in output:
         item_id, call_id = item.get("id"), item.get("call_id")
         kind = item.get("type")
@@ -179,10 +182,24 @@ def _validated_calls(
     return calls
 
 
-def _read_options(call: dict[str, Any]) -> VideoRead | None:
-    if call["type"] == "video_metadata_call":
-        return None
-    return VideoRead.model_validate({key: call[key] for key in VideoRead.model_fields if key in call})
+async def _answer_video_call(call: dict[str, Any], sources: dict[str, VideoSource], remaining: int) -> VideoResult:
+    try:
+        options = (
+            VideoRead.model_validate({key: call[key] for key in VideoRead.model_fields if key in call})
+            if call["type"] == "video_read_call"
+            else None
+        )
+    except ValidationError:
+        return "Specify valid timestamps, modalities and frame options."
+    video_id = call.get("video_id")
+    source = sources.get(video_id) if isinstance(video_id, str) else None
+    if source is None:
+        return "This video reference is not available in the request."
+    if error := video_result_limit_error(remaining):
+        return error
+    if source_bytes := await asyncio.to_thread(source.read):
+        return await read_video(source_bytes, options, limit=remaining)
+    return "This video source is no longer available."
 
 
 async def answer_video_calls(
@@ -190,6 +207,7 @@ async def answer_video_calls(
     sources: dict[str, VideoSource],
     earlier: Sequence[VideoExchange],
     *,
+    budget: VideoBudget | None,
     provider: str,
 ) -> tuple[list[dict[str, Any]], int]:
     """Answer one completed output in order, validating the entire batch before reading a source."""
@@ -198,25 +216,23 @@ async def answer_video_calls(
         item.get("type") in ("video_metadata_call_output", "video_read_call_output") for item in output
     ):
         raise _invalid_protocol(provider)
-    remaining = MAX_VIDEO_RESULT_BYTES - sum(frame.result_bytes for frame in earlier)
+    if not calls:
+        return [], 0
+    if budget is None:
+        budget = VideoBudget(
+            calls=sum(len(frame.results) for frame in earlier),
+            result_bytes=sum(frame.result_bytes for frame in earlier),
+        )
+    if budget.calls + len(calls) > _MAX_CALLS:
+        msg = "The model exceeded the client video call limit."
+        raise ProviderError(msg, provider=provider)
+    budget.calls += len(calls)
     results = []
-    used = 0
+    before = budget.result_bytes
     for call in calls:
-        video_id = call.get("video_id")
-        source = sources.get(video_id) if isinstance(video_id, str) else None
-        try:
-            options = _read_options(call)
-        except ValidationError:
-            value = "Specify valid timestamps, modalities and frame options."
-        else:
-            if source is None:
-                value = "This video reference is not available in the request."
-            elif source_bytes := await asyncio.to_thread(source.read):
-                value = await read_video(source_bytes, options, limit=remaining - used)
-            else:
-                value = "This video source is no longer available."
+        value = await _answer_video_call(call, sources, MAX_VIDEO_RESULT_BYTES - budget.result_bytes)
         if not isinstance(value, str):
-            used += len(json.dumps(value, separators=(",", ":")))
+            budget.result_bytes += len(json.dumps(value, separators=(",", ":")))
         read = call["type"] == "video_read_call"
         if read:
             call.setdefault("execution", "client")
@@ -229,4 +245,4 @@ async def answer_video_calls(
                 **({"status": "completed"} if read else {}),
             },
         )
-    return results, used
+    return results, budget.result_bytes - before

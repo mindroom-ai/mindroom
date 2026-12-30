@@ -41,7 +41,7 @@ from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Audio, File, Image, Video
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import DeferredTools, ModelRequest, RequestOverrides, TurnCompleted, UsageReported
-from mindroom.llm.runs import RunRecord
+from mindroom.llm.runs import RunRecord, VideoBudget
 from mindroom.llm.tool_search import resolve_call_tool_calls
 from mindroom.loop_hooks import _prune_in_turn_tool_images_hook
 from mindroom.media_inputs import MediaInputs
@@ -1373,10 +1373,13 @@ async def test_mixed_native_video_replays_after_runtime_queue_notice_drifts(  # 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("limit", ["calls", "bytes"])
+@pytest.mark.parametrize("run_owned", [False, True], ids=["standalone", "run-owned"])
 async def test_retired_native_video_replay_does_not_refund_paid_work(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     limit: str,
+    *,
+    run_owned: bool,
 ) -> None:
     """Canonical replay after a changed prefix cannot renew the turn's decoder budget."""
     sent: list[dict[str, Any]] = []
@@ -1413,19 +1416,22 @@ async def test_retired_native_video_replay_does_not_refund_paid_work(
         respond,
     )
     prompt = Message(role="user", content="Inspect", videos=[Video(content=b"clip")])
-    [answer] = [
-        event.message
-        async for event in model.stream(ModelRequest(messages=(prompt,)))
-        if isinstance(event, TurnCompleted)
-    ]
-    fallback = model.stream(ModelRequest(messages=(replace(prompt, content="Trimmed"), answer)))
+    budget = VideoBudget() if run_owned else None
+    request = ModelRequest(messages=(prompt,), video_budget=budget)
+    [answer] = [event.message async for event in model.stream(request) if isinstance(event, TurnCompleted)]
+    trimmed = replace(request, messages=(replace(prompt, content="Trimmed"), answer))
+    model.request_tokens(trimmed)
+    size = len(json.dumps(metadata, separators=(",", ":")))
+    if budget is not None:
+        assert budget == VideoBudget(calls=initial_calls, result_bytes=initial_calls * size)
+    fallback = model.stream(trimmed)
     if limit == "calls":
         with pytest.raises(ProviderError, match="exceeded the client video call limit"):
             _ = [event async for event in fallback]
         assert len(allowances) == 8
     else:
         _ = [event async for event in fallback]
-        assert allowances == [cap, cap - len(json.dumps(metadata, separators=(",", ":")))]
+        assert allowances == [cap, cap - size]
     assert len(sent) == 2
     assert "previous_response_id" not in sent[1]
     assert "call_budget_0" not in json.dumps(sent[1])
@@ -1601,7 +1607,11 @@ async def test_native_video_calls_fail_closed_without_reading(
         respond,
     )
     assert isinstance(model, ResponsesAdapter)
-    request = ModelRequest(messages=[Message(role="user", content="Inspect", videos=[Video(content=b"original")])])
+    budget = VideoBudget()
+    request = ModelRequest(
+        messages=[Message(role="user", content="Inspect", videos=[Video(content=b"original")])],
+        video_budget=budget,
+    )
     if invalid in {"unknown", "incomplete"}:
         events = [event async for event in model.stream(request)]
         assert any(isinstance(event, UsageReported) for event in events)
@@ -1615,6 +1625,7 @@ async def test_native_video_calls_fail_closed_without_reading(
     else:
         with pytest.raises(ProviderError, match=r"invalid client video call|client video call limit"):
             _ = [event async for event in model.stream(request)]
+    assert budget == VideoBudget(calls=int(invalid == "unknown"))
 
 
 @pytest.mark.asyncio
@@ -1622,13 +1633,18 @@ async def test_cancelling_during_native_read_settles_usage_without_continuing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Cancel the admitted read after terminal usage, before any subsequent inference."""
+    """Cancel after one result, without refunding work or dispatching another inference."""
     reading = asyncio.Event()
     cancelled = asyncio.Event()
     persisted: list[RunRecord] = []
     sends: list[bool] = []
+    limits: list[int] = []
+    metadata = {"duration_seconds": 1.0}
 
-    async def read(*_args: object, **_kwargs: object) -> None:
+    async def read(*_args: object, limit: int) -> dict[str, float]:
+        limits.append(limit)
+        if len(limits) == 1:
+            return metadata
         reading.set()
         try:
             await asyncio.Future()
@@ -1651,7 +1667,7 @@ async def test_cancelling_during_native_read_settles_usage_without_continuing(
             "video_id": body["input"][0]["content"][1]["video_id"],
         }
         reply = _response([]).model_dump(mode="json")
-        return streamed_reply({**reply, "output": [call]})
+        return streamed_reply({**reply, "output": [call, {**call, "id": "vmc_cancel", "call_id": "call_second"}]})
 
     model = openai_family_adapter(
         {"provider": "openai", "id": "video-cancel-model", "api": "responses", "api_key": "test-key"},
@@ -1681,6 +1697,7 @@ async def test_cancelling_during_native_read_settles_usage_without_continuing(
     assert record.model_calls == 1
     assert record.metrics is not None
     assert record.metrics.tokens.total_tokens == 6010
+    assert record.video_budget == VideoBudget(calls=2, result_bytes=len(json.dumps(metadata, separators=(",", ":"))))
     assert all(not message.tool_calls for message in record.messages)
     assert "video_metadata_call" not in json.dumps([message.to_dict() for message in record.messages])
 

@@ -8,8 +8,9 @@ from typing import Any
 
 import pytest
 
+from mindroom.agent_loop.run import resumed_record
 from mindroom.llm.messages import Message
-from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
+from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution, VideoBudget
 from mindroom.session_storage.codec import run_columns, run_kind, run_record
 from mindroom.session_storage.legacy_agno3_schema import run_from_row
 from tests.session_storage.goldens import LEGACY_AGNO3
@@ -47,6 +48,27 @@ def _round_trip(run: RunRecord | TeamRunRecord) -> RunRecord | TeamRunRecord:
     columns = run_columns(data, run_kind(run))
     parent_run_id, tools = data.get("parent_run_id"), data.get("tools") or []
     return run_record(data["run_id"], data["session_id"], parent_run_id, columns, data["messages"], tools).value
+
+
+@pytest.mark.parametrize("kind", ["agent", "team"])
+def test_video_budget_stores_only_charged_totals_and_resumes_by_copy(kind: str) -> None:
+    """An evicted video exchange leaves just the paid work in the run row, never samples."""
+    paused = (
+        RunRecord(run_id="r", session_id="s", status=RunStatus.paused, agent_id="code")
+        if kind == "agent"
+        else TeamRunRecord(run_id="r", session_id="s", status=RunStatus.paused, team_id="squad")
+    )
+    assert "video_budget" not in paused.to_dict()
+    paused.video_budget.calls = 3
+    assert paused.to_dict()["video_budget"] == {"calls": 3}
+    paused.video_budget.result_bytes = 1024
+
+    stored = _round_trip(paused)
+    assert stored.to_dict()["video_budget"] == {"calls": 3, "result_bytes": 1024}
+    resumed = resumed_record(stored)
+    assert resumed.video_budget == VideoBudget(calls=3, result_bytes=1024)
+    resumed.video_budget.calls += 1
+    assert stored.video_budget.calls == 3
 
 
 @pytest.mark.parametrize("case", sorted(_CASES))

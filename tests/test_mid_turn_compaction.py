@@ -7,6 +7,7 @@ import asyncio
 import json
 import re
 import sqlite3
+import sys
 import threading
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -18,6 +19,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom.agent_loop.model_loop import ContinueText, LoopHooks, LoopState, PassText, SendRequest
+from mindroom.agent_loop.provider_exchange import restore_provider_exchange
 from mindroom.agent_loop.run import resume_agent, run_agent
 from mindroom.agent_loop.spec import AgentSpec, RunContext, UnstoredSession
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
@@ -71,7 +73,7 @@ from mindroom.hooks.decorators import hook
 from mindroom.hooks.enrichment import continuation_notice_message, render_enrichment_block
 from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE, EnrichmentItem
-from mindroom.llm.errors import ContextWindowExceeded
+from mindroom.llm.errors import ContextWindowExceeded, ProviderError
 from mindroom.llm.events import RunFinished
 from mindroom.llm.media import File, Image, Video
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
@@ -108,6 +110,7 @@ from mindroom.prompts import BACKGROUND_JOBS_FOLLOW_UP_PROMPT
 from mindroom.providers.anthropic.wire import format_claude_messages
 from mindroom.providers.cache_ladder import mark_message_cache_rungs
 from mindroom.providers.gemini.wire import MediaRoute, format_contents
+from mindroom.providers.openai.client_video import MAX_VIDEO_RESULT_BYTES
 from mindroom.providers.openai.responses_replay_plan import ResponsesWire, conversation_digest
 from mindroom.providers.openai.responses_wire import responses_request_kwargs
 from mindroom.providers.openai.settings import ResponsesSettings
@@ -718,6 +721,153 @@ async def test_fold_one_shot_results_do_not_break_mixed_native_video_approval(  
     ]
     assert items[-2]["call_id"] == "call_approve_video"
     assert items[-1]["call_id"] == "call_video"
+
+
+def _budget_video_calls(ref: str, phase: int, count: int, *, sample: bool = False) -> list[dict[str, Any]]:
+    options = {"status": "completed", "start_seconds": 0.0, "end_seconds": 70.0, "modalities": ["audio"]}
+    return [
+        {
+            "type": "video_read_call" if sample else "video_metadata_call",
+            "execution": "client",
+            "id": f"video_{phase}_{index}",
+            "call_id": f"call_{phase}_{index}",
+            "video_id": ref,
+            **(options if sample else {}),
+        }
+        for index in range(count)
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="Uses the isolated decoder's parent-side limits")
+@pytest.mark.parametrize("boundary", ["fold", "approval"])
+@pytest.mark.parametrize("budget", ["calls", "bytes"])
+async def test_native_video_work_survives_loss_of_replay(  # noqa: PLR0915
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    summary_calls: SummaryCalls,
+    boundary: str,
+    budget: str,
+) -> None:
+    """Neither a committed fold nor an approval without its exchange cache refunds decoder work."""
+    config, paths = _config(tmp_path, enabled=False, context_window=48_000)
+    cap = MAX_VIDEO_RESULT_BYTES
+    initial_calls = 8 if budget == "calls" else 1
+    audio_prefix = b'{"audio":{"start_seconds":0.0,"audio_url":"data:audio/wav;base64,'
+    # Leave less than the 256-byte decoder minimum after this synthetic result.
+    sample = audio_prefix + b"AAAA" * ((cap - len(audio_prefix) - 200) // 4) + b'"}}'
+    metadata = b'{"duration_seconds":1.0,"width":64,"height":64,"source_fps":1.0,"has_audio":false}'
+    decodes: list[int] = []
+    sent: list[dict[str, Any]] = []
+    fresh_phase: int | None = None
+    final_phase = 3 if boundary == "fold" else 2
+
+    async def decode(_source: bytes, _header: bytes, limit: int) -> tuple[int, bytes]:
+        decodes.append(limit)
+        return 0, sample if budget == "bytes" and len(decodes) == 1 else metadata
+
+    monkeypatch.setattr("mindroom.providers.openai.client_video._run", decode)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(body := json.loads(request.content))
+        phase = len(sent)
+        refs = [
+            part["video_id"]
+            for item in body["input"]
+            if isinstance(item.get("content"), list)
+            for part in item["content"]
+            if part.get("type") == "input_video_reference"
+        ]
+        if phase == 1 or (boundary == "fold" and phase == 2):
+            name = "compact_context" if phase == 2 else "probe"
+            output = [
+                {
+                    "type": "function_call",
+                    "id": f"fc_{name}",
+                    "call_id": f"call_{name}",
+                    "status": "completed",
+                    "name": name,
+                    "arguments": "{}",
+                },
+            ]
+            if phase == 1:
+                output.extend(_budget_video_calls(refs[0], phase, initial_calls, sample=budget == "bytes"))
+        elif phase in {final_phase, fresh_phase}:
+            assert len(refs) == 1
+            assert not any(item.get("type", "").startswith("video_") for item in body["input"])
+            output = _budget_video_calls(refs[0], phase, 1)
+        else:
+            output = [
+                {
+                    "type": "message",
+                    "id": "msg_done",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "Done", "annotations": []}],
+                },
+            ]
+        return streamed_reply({"object": "response", "status": "completed", "id": f"resp_{phase}", "output": output})
+
+    (tmp_path / "openai").mkdir()
+    model = openai_family_adapter(
+        {"provider": "openai", "id": "video-budget", "api": "responses", "api_key": "test-key"},
+        tmp_path / "openai",
+        respond,
+    )
+    store = create_state_storage("video-budget", tmp_path / "budget-state", TEST_AGENT_SCOPE)
+    agent = _Agent(
+        model,
+        config,
+        paths,
+        tools=[probe] if boundary == "fold" else [],
+        extra_toolkits=(_compact_context_toolkit(config, paths),) if boundary == "fold" else (gated(probe),),
+        store=store,
+    )
+    media = MediaInputs(videos=[Video(content=b"clip")])
+
+    async def continue_run() -> RunRecord:
+        runtime, _ = _observed_compaction_hooks(config, paths)
+        with tool_runtime_context(runtime):
+            record = await _run(agent, "Inspect", media=media)
+        if boundary == "fold":
+            return record
+        assert record.status is RunStatus.paused
+        stored = store.get_run(record.run_id)
+        assert isinstance(stored, RunRecord)
+        restore_provider_exchange(record.run_id, [])
+        assert all(message.provider_exchange is None for message in stored.messages)
+        _, finished = await collect(
+            resume_agent(
+                agent.spec(),
+                stored,
+                build_resume_request(paused=stored.messages, summary=None, history=[]),
+                approved=[],
+                denied={"fc_probe": "Declined"},
+                context=lambda run_id: loop_context(run_id=run_id),
+                persist=None,
+                request_template=ModelRequest(messages=()),
+                hooks=LoopHooks(),
+            ),
+        )
+        return finished
+
+    if budget == "calls":
+        with pytest.raises(ProviderError, match="exceeded the client video call limit"):
+            await continue_run()
+    else:
+        finished = await continue_run()
+        assert finished.content == "Done"
+        [result] = [item for item in sent[-1]["input"] if item.get("type") == "video_metadata_call_output"]
+        assert "exceeds the local limits" in result["output"]
+    assert len(decodes) == initial_calls
+    if boundary == "fold":
+        assert summary_calls.inputs
+        assert "<compacted_history>" in json.dumps(sent[final_phase - 1]["input"])
+
+    fresh_phase = len(sent) + 1
+    new_run = await _run(agent, "Inspect a new clip", session_id="new-run", media=media)
+    assert new_run.content == "Done"
+    assert decodes[initial_calls:] == [cap]
 
 
 @pytest.mark.asyncio

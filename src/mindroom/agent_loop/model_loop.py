@@ -444,6 +444,7 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
         request_template=replace(
             request_template,
             rejected_inline_files={},
+            video_budget=record.video_budget,
             provider_call_sink=ProviderCallSink(
                 record=record.provider_calls.append,
                 run_id=record.run_id,
