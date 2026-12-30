@@ -11112,7 +11112,6 @@ expose = [
     "MemoryCapabilities",
     "MemoryEntrypointContext",
     "MemoryNotFoundError",
-    "MemoryPolicyError",
     "MemoryProvider",
     "MemoryResult",
     "MemorySearchOutcome",

@@ -140,7 +140,7 @@ class MindRoomGraphiti(Graphiti):
 class MindRoomLLMClient(LLMClient):
     """Run Graphiti's extraction prompts on the ``knowledge_graph.model`` entry with structured output."""
 
-    def __init__(self, call: Callable[[], GraphCall]) -> None:
+    def __init__(self, call: GraphCall) -> None:
         # Graphiti uses its own model only as a cache key, and caching is off.
         super().__init__(None)
         self._call = call
@@ -158,12 +158,17 @@ class MindRoomLLMClient(LLMClient):
         del max_tokens, model_size, model
         # Graphiti calls from the knowledge graph loop, but the runtime loop owns the model providers' pooled HTTP
         # connections, so the extraction itself runs there.
-        return await run_on_loop(self._call().loop, self._extract(messages, response_model))
+        return await run_on_loop(self._call.loop, self._extract(messages, response_model))
 
     async def _extract(self, messages: list[Message], response_model: type[BaseModel] | None) -> dict[str, Any]:
-        call = self._call()
-        # Legacy background ingestion has no turn source; never replace a real source copied across loops.
-        with live_config_context(call.config, fallback=True), provider_registry.model_policy_check(call.check_scope):
+        call = self._call
+        # Scoped calls retain the live source copied from their turn. Historical ingestion owns its config source.
+        binding = (
+            provider_registry.model_policy_check(call.scope_check)
+            if call.scope_check is not None
+            else live_config_context(call.config)
+        )
+        with binding:
             config = call.config()
             model_name = config.knowledge_graph.model
             if model_name is None:

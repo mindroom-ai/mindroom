@@ -43,6 +43,7 @@ from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.storage import read_scope_state
 from mindroom.history.types import HistoryScope, with_force_compaction
 from mindroom.knowledge.chunk_context import chunk_contexts
+from mindroom.knowledge_graph.async_support import GraphCall
 from mindroom.knowledge_graph.store import _import_graphiti
 from mindroom.knowledge_graph.usage import UsageTarget, usage_target
 from mindroom.llm.message_meta import MessageMeta
@@ -284,7 +285,7 @@ async def _knowledge_graph(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> P
     config, paths, _owner, _context = _conversation(tmp_path)
     config.knowledge_graph.model = "default"
     _scripted(monkeypatch, json.dumps({"names": ["Alice"]}))
-    client = MindRoomLLMClient(lambda: config, paths, asyncio.get_running_loop())
+    client = MindRoomLLMClient(GraphCall(lambda: config, paths, asyncio.get_running_loop()))
     with usage_target(UsageTarget(agent_name="test_agent", session_id="session", execution_identity=None)):
         await client._generate_response([SimpleNamespace(role="user", content="Alice runs Atlas.")], None)
     return paths.storage_root

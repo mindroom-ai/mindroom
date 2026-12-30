@@ -762,11 +762,8 @@ _LIVE_CONFIG_PROVIDER: ContextVar[Callable[[], Config | None] | None] = ContextV
 
 
 @contextmanager
-def live_config_context(provider: Callable[[], Config | None] | None, *, fallback: bool = False) -> Iterator[None]:
-    """Bind live config for a request, optionally only in the absence of an existing source."""
-    if fallback and _LIVE_CONFIG_PROVIDER.get() is not None:
-        yield
-        return
+def live_config_context(provider: Callable[[], Config | None] | None) -> Iterator[None]:
+    """Bind live config for a request without establishing requester authority."""
     token = _LIVE_CONFIG_PROVIDER.set(provider)
     try:
         yield

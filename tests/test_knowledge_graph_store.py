@@ -1222,7 +1222,7 @@ async def test_extraction_goes_to_the_owners_loop_whoever_calls_first(store: Gra
 
     graphiti = await _opened_client(store, ALPHA)
 
-    assert graphiti.llm_client._call().loop is asyncio.get_running_loop()
+    assert graphiti.llm_client._call.loop is asyncio.get_running_loop()
 
 
 @pytest.mark.asyncio
@@ -1242,6 +1242,39 @@ async def test_closing_an_unused_store_starts_no_thread(tmp_path: Path) -> None:
     await graph_store.close()
 
     assert not any(thread.name == "mindroom-knowledge-graph" for thread in threading.enumerate())
+
+
+@pytest.mark.asyncio
+async def test_overlapping_closes_wait_for_native_teardown_before_reopening(store: GraphitiStore) -> None:
+    """Cancellation of the first closer cannot let another closer outrun the native shutdown."""
+    entity_id = await _seed_entity(store, ALPHA, "Alice")
+    native = _native(await _opened_client(store, ALPHA))
+    closing, release = threading.Event(), threading.Event()
+    close = MindRoomRelateDriver.close
+
+    async def pause_close(driver: MindRoomRelateDriver) -> None:
+        closing.set()
+        assert await asyncio.to_thread(release.wait, 10)
+        await close(driver)
+
+    with patch.object(MindRoomRelateDriver, "close", pause_close):
+        first = asyncio.create_task(store.close())
+        try:
+            assert await asyncio.to_thread(closing.wait, 10)
+            first.cancel()
+            second = asyncio.create_task(store.close())
+            await asyncio.sleep(0)
+            assert not second.done()
+            with pytest.raises(RuntimeError, match="is closing"):
+                await store.entity(ALPHA, entity_id)
+        finally:
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+        await second
+
+    assert native.state is StoreState.CLOSED
+    assert await store.entity(ALPHA, entity_id) is not None
 
 
 def test_importing_graphiti_leaves_the_environment_alone(tmp_path: Path) -> None:
@@ -1475,25 +1508,51 @@ async def test_a_scope_queued_at_the_pool_lock_checks_the_live_embedder(store: G
 
 @pytest.mark.asyncio
 async def test_indeterminate_commit_disposes_the_handle(store: GraphitiStore) -> None:
-    """The bulk-write transaction must release its lease on commit failure, without retrying the write."""
+    """A failed commit quarantines the handle before a queued episode can enter extraction."""
     entity_id = await _seed_entity(store, ALPHA, "Alice")
     old = await _opened_client(store, ALPHA)
     native = _native(old)
+    writing, queued = asyncio.Event(), asyncio.Event()
+    extracted: list[str] = []
 
-    async def write(graphiti: Graphiti) -> None:
+    async def write(*, name: str, **_kwargs: object) -> None:
+        extracted.append(name)
+
         async def statement(tx: GraphDriverSession) -> None:
             await tx.run("CREATE (:Entity {name: 'indeterminate'})")
+            writing.set()
+            await queued.wait()
 
-        async with graphiti.driver.session() as session:
+        async with old.driver.session() as session:
             await session.execute_write(statement)
 
-    with (
-        patch.object(native, "_commit_native", side_effect=OSError("simulated disk failure")) as commit,
-        pytest.raises(TransactionOutcomeIndeterminateError) as raised,
-    ):
-        await asyncio.wait_for(store._run_scoped(ALPHA, write), timeout=10)
-    assert isinstance(raised.value.__cause__, OSError)
-    commit.assert_called_once()
+    async def run_writers() -> None:
+        lock = store._graphs[ALPHA.graph_name].write_lock
+        acquire = lock.acquire
+
+        async def notify_acquire() -> bool:
+            if lock.locked():
+                queued.set()
+            return await acquire()
+
+        episode = EpisodeInput("conversation", "first", "hi", "conversation", JAN, ())
+        usage = UsageTarget("mind", "session", None)
+        with (
+            patch.object(native, "_commit_native", side_effect=OSError("simulated disk failure")) as commit,
+            patch.object(old, "add_episode", write),
+            patch.object(lock, "acquire", notify_acquire),
+        ):
+            first = asyncio.create_task(store.add_episode(ALPHA, episode, usage))
+            await writing.wait()
+            second = asyncio.create_task(store.add_episode(ALPHA, replace(episode, name="second"), usage))
+            failure, rejected = await asyncio.gather(first, second, return_exceptions=True)
+        assert isinstance(failure, TransactionOutcomeIndeterminateError)
+        assert isinstance(failure.__cause__, OSError)
+        assert extracted == ["first"]
+        assert isinstance(rejected, RuntimeError)
+        commit.assert_called_once()
+
+    await asyncio.wait_for(store._run(run_writers()), timeout=10)
     assert native.state is StoreState.CLOSED
     assert _native(await _opened_client(store, ALPHA)) is not native
     entity = await store.entity(ALPHA, entity_id)

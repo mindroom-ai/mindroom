@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import subprocess
+import sys
 import threading
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -18,6 +20,7 @@ from graphiti_core.prompts.extract_edges import ExtractedEdges
 from graphiti_core.prompts.extract_nodes import ExtractedEntities, SummarizedEntities
 from structlog.testing import capture_logs
 
+from mindroom import plugin_graph
 from mindroom.agent_loop.helper import HelperResult
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
@@ -118,6 +121,27 @@ async def _turn(config: Config, paths: RuntimePaths, agent: str = "alpha") -> As
             yield turn
 
 
+def test_graph_memory_import_is_lazy(tmp_path: Path) -> None:
+    """Importing and calling the provider factory do not import the optional graph stack."""
+    script = """
+import asyncio
+import sys
+from pathlib import Path
+from mindroom.constants import resolve_runtime_paths
+from mindroom.bundled_plugins.graph_memory.memory import create_memory_backend
+
+async def main():
+    paths = resolve_runtime_paths(config_path=Path(sys.argv[1]) / 'config.yaml', process_env={})
+    provider = await create_memory_backend({}, paths)
+    await provider.aclose()
+
+asyncio.run(main())
+assert not {'graphiti_core', 'relate'} & sys.modules.keys()
+"""
+    command = [sys.executable, "-c", script, str(tmp_path)]
+    subprocess.run(command, capture_output=True, text=True, check=True, timeout=15)
+
+
 @pytest.mark.asyncio
 async def test_bundled_package_is_strict_opt_in_and_lazy(tmp_path: Path) -> None:
     """Load the package even without optional dependencies or an extraction model."""
@@ -196,6 +220,49 @@ async def test_private_notes_require_requester_and_never_fall_back(tmp_path: Pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("query", "limit"), [(" ", 1), ("?!", 1), ("Atlas", 0)])
+async def test_noop_search_still_requires_authority(tmp_path: Path, query: str, limit: int) -> None:
+    """The backend must refuse a retired agent even if there is nothing to search."""
+    config, paths = _config(), test_runtime_paths(tmp_path)
+    live = config.model_copy(deep=True)
+    del live.agents["alpha"]
+    async with _turn(config, paths) as turn:
+        with tool_runtime_context(replace(turn, config_provider=lambda: live)), pytest.raises(MemoryPolicyError):
+            await memory.search_agent_memories(query, "alpha", config, paths, limit=limit)
+
+
+def test_memory_state_root_reports_filesystem_outages(tmp_path: Path) -> None:
+    """State resolution reports a backend outage, not a policy denial or a raw error."""
+    ctx = _read_context(_config(), test_runtime_paths(tmp_path))
+    with (
+        patch.object(plugin_graph, "resolve_agent_storage", side_effect=PermissionError),
+        pytest.raises(MemoryBackendUnavailableError),
+    ):
+        memory_state_root(ctx)
+
+
+@pytest.mark.asyncio
+async def test_graph_preflight_reports_filesystem_outages(tmp_path: Path) -> None:
+    """The scoped graph also reports outages before opening a store."""
+    paths = test_runtime_paths(tmp_path)
+    ctx = _read_context(_config(), paths)
+    graph = ScopedGraph(paths)
+    resolve = type(paths.storage_root).resolve
+
+    def fail_graph_root(path: Path, *, strict: bool = False) -> Path:
+        if path.name == "relate":
+            raise PermissionError
+        return resolve(path, strict=strict)
+
+    with (
+        patch.object(type(paths.storage_root), "resolve", fail_graph_root),
+        pytest.raises(MemoryBackendUnavailableError),
+    ):
+        await graph.search(ctx, "Atlas", limit=1)
+    await graph.aclose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("deny", ["notes", "graph"])
 @pytest.mark.parametrize("recall", [False, True])
 async def test_search_denial_is_not_partial_success(tmp_path: Path, deny: str, recall: bool) -> None:
@@ -257,8 +324,9 @@ async def test_search_reports_graph_outage_but_not_total_note_outage(tmp_path: P
 
 
 @pytest.mark.asyncio
-async def test_new_client_waits_for_native_close_and_rechecks_scope(tmp_path: Path) -> None:
-    """A new binding can't reopen the graph until the closing binding releases it."""
+@pytest.mark.parametrize("retired_agent", ["alpha", "beta"])
+async def test_new_client_waits_for_native_close_and_rechecks_scope(tmp_path: Path, retired_agent: str) -> None:
+    """A new binding waits for the native handle and survives unrelated config changes."""
     config, paths = _config(), test_runtime_paths(tmp_path)
     ctx = _read_context(config, paths)
     scope = graph_scope("alpha", config, paths, None)
@@ -284,12 +352,15 @@ async def test_new_client_waits_for_native_close_and_rechecks_scope(tmp_path: Pa
                 await asyncio.sleep(0)  # It reached the closing owner's wait, before any graph work.
                 assert not pending.done()
                 live = config.model_copy(deep=True)
-                del live.agents["alpha"]
+                del live.agents[retired_agent]
             finally:
                 release.set()
                 await close
-            with pytest.raises(MemoryPolicyError):
-                await asyncio.wait_for(pending, 10)
+            if retired_agent == "alpha":
+                with pytest.raises(MemoryPolicyError):
+                    await asyncio.wait_for(pending, 10)
+            else:
+                assert await asyncio.wait_for(pending, 10) == []
         assert await second.search(ctx, "Atlas", limit=1) == []
         await second.aclose()
 

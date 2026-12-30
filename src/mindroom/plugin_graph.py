@@ -16,8 +16,8 @@ from mindroom.ai_policy import AIPolicyError, agent_ai_policy_scope, require_emb
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.knowledge_graph.async_support import SCOPED_GRAPH_CALL, GraphCall
 from mindroom.knowledge_graph.names import entity_names
-from mindroom.knowledge_graph.scope import GraphScope, graph_embedder_signature, graph_name_for_state_root
-from mindroom.knowledge_graph.store import EpisodeInput, GraphitiStore, require_graph_embedder_allowed
+from mindroom.knowledge_graph.scope import graph_scope_for_storage
+from mindroom.knowledge_graph.store import EpisodeInput, GraphitiStore
 from mindroom.knowledge_graph.usage import UsageTarget
 from mindroom.memory.contracts import MemoryBackendUnavailableError, MemoryPolicyError
 from mindroom.providers.registry import require_model_policy
@@ -30,31 +30,39 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.knowledge_graph.scope import GraphScope
     from mindroom.memory.contracts import MemoryCallContext
+    from mindroom.runtime_resolution import ResolvedAgentStorage
 
 __all__ = ["ScopedGraph", "memory_state_root"]
 
 
-def _state_root(ctx: MemoryCallContext, config: Config) -> Path:
+def _resolve_storage(ctx: MemoryCallContext, config: Config) -> ResolvedAgentStorage:
     if ctx.agent_name is None:
         raise MemoryPolicyError
     try:
-        return resolve_agent_storage(ctx.agent_name, config, ctx.runtime_paths, ctx.identity).state_root
+        return resolve_agent_storage(ctx.agent_name, config, ctx.runtime_paths, ctx.identity)
     except ValueError:
         raise MemoryPolicyError from None
+    except OSError:
+        raise MemoryBackendUnavailableError from None
 
 
 def _check_scope(ctx: MemoryCallContext, root: Path) -> None:
     live = live_runtime_config()
-    if live is not None and live is not ctx.config and _state_root(ctx, live) != root:
+    if live is not None and live is not ctx.config and _resolve_storage(ctx, live).state_root != root:
         raise MemoryPolicyError
 
 
 def memory_state_root(ctx: MemoryCallContext) -> Path:
     """Resolve primary state for the individual caller, failing closed on missing private authority or a team."""
-    root = _state_root(ctx, ctx.config)
-    _check_scope(ctx, root)
-    return root
+    return _memory_storage(ctx).state_root
+
+
+def _memory_storage(ctx: MemoryCallContext) -> ResolvedAgentStorage:
+    storage = _resolve_storage(ctx, ctx.config)
+    _check_scope(ctx, storage.state_root)
+    return storage
 
 
 @dataclass
@@ -70,7 +78,10 @@ _LOCK = Lock()
 
 
 def _graph_root(paths: RuntimePaths) -> Path:
-    return (paths.storage_root / "graph_memory" / "relate").resolve()
+    try:
+        return (paths.storage_root / "graph_memory" / "relate").resolve()
+    except OSError:
+        raise MemoryBackendUnavailableError from None
 
 
 class ScopedGraph:
@@ -100,24 +111,23 @@ class ScopedGraph:
 
     @asynccontextmanager
     async def _operation(self, ctx: MemoryCallContext) -> AsyncIterator[GraphScope]:
-        root = memory_state_root(ctx)
+        storage = _memory_storage(ctx)
         if _graph_root(ctx.runtime_paths) != self._root:
             raise MemoryPolicyError
         config = ctx.config
-        assert ctx.agent_name is not None
-        scope = GraphScope(
-            ctx.agent_name,
-            ctx.identity,
-            graph_name_for_state_root(root, config, ctx.runtime_paths),
-            graph_embedder_signature(config),
-        )
+        scope = graph_scope_for_storage(config, storage, ctx.identity)
         done: Future[None] = Future()
         with _LOCK:
             if self._closing is not None:
                 raise MemoryBackendUnavailableError
             self._calls.add(done)
         token = SCOPED_GRAPH_CALL.set(
-            GraphCall(lambda: config, ctx.runtime_paths, asyncio.get_running_loop(), partial(_check_scope, ctx, root)),
+            GraphCall(
+                lambda: config,
+                ctx.runtime_paths,
+                asyncio.get_running_loop(),
+                partial(_check_scope, ctx, storage.state_root),
+            ),
         )
         try:
             with agent_ai_policy_scope(config, scope.agent_name):
@@ -159,13 +169,17 @@ class ScopedGraph:
             await store.add_episode(
                 scope,
                 episode,
-                UsageTarget(scope.agent_name, ctx.session_id, ctx.identity, ctx.requester_id),
+                UsageTarget(scope.agent_name, ctx.session_id, scope.execution_identity, ctx.requester_id),
             )
 
     async def search(self, ctx: MemoryCallContext, query: str, *, limit: int) -> list[tuple[str, str]]:
         """Return up to ``limit`` current (opaque reference, text) matches, without creating a graph on a miss."""
         async with self._operation(ctx) as scope:
-            if not query.strip() or limit <= 0 or not (self._root / scope.graph_name).exists():
+            if not query.strip() or limit <= 0:
+                return []
+            try:
+                (self._root / scope.graph_name).stat()
+            except FileNotFoundError:
                 return []
             _check_embedding(ctx.config)
             store = await self._acquire()
@@ -178,16 +192,17 @@ class ScopedGraph:
         with _LOCK:
             closing = self._closing
             if closing is None:
-                self._closing = Future()
-            calls = tuple(self._calls)
-        if closing is not None:
+                closing = self._closing = Future()
+                calls = tuple(self._calls)
+            else:
+                calls = None
+        if calls is None:
             await asyncio.shield(asyncio.wrap_future(closing))
             return
         try:
             await run_coroutine_until_complete(self._release(calls))
         finally:
-            assert self._closing is not None
-            self._closing.set_result(None)
+            closing.set_result(None)
 
     async def _release(self, calls: tuple[Future[None], ...]) -> None:
         await asyncio.gather(*(asyncio.wrap_future(call) for call in calls))
@@ -210,4 +225,4 @@ def _check_embedding(config: Config) -> None:
     require_embedder_allowed(config)
     live = live_runtime_config()
     if live is not None and live is not config:
-        require_graph_embedder_allowed(config, live)
+        require_embedder_allowed(config, live=live)

@@ -11,6 +11,7 @@ import os
 import re
 import threading
 from collections import OrderedDict
+from concurrent.futures import Future
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -18,12 +19,7 @@ from math import ceil
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
-from mindroom.ai_policy import (
-    refresh_active_ai_policy_scope,
-    require_embedder_allowed,
-    require_tags_allowed,
-    retained_destination,
-)
+from mindroom.ai_policy import require_embedder_allowed
 from mindroom.background_tasks import retry_delay_seconds, run_coroutine_until_complete
 from mindroom.embeddings.factory import create_configured_embedder, embedder_client_signature
 from mindroom.entity_resolution import prepared_entity_names_by_user_id
@@ -64,7 +60,6 @@ __all__ = [
     "knowledge_graph_failure",
     "knowledge_graph_store",
     "record_knowledge_graph_failure",
-    "require_graph_embedder_allowed",
     "set_knowledge_graph_store",
 ]
 
@@ -246,13 +241,6 @@ def _import_graphiti() -> None:
                 os.environ[_DOTENV_DISABLED] = previous
 
 
-def require_graph_embedder_allowed(config: Config, live: Config) -> None:
-    """Check whether the pinned embedder still has permission to receive data."""
-    retained = retained_destination(config.memory.embedder, live.memory.embedder)
-    with refresh_active_ai_policy_scope(live):
-        require_tags_allowed(live.ai_policy, purpose="embedding", destination="memory.embedder", tags=retained.tags)
-
-
 def _search_query(query: str) -> str:
     """Clean tool output and keep words; Relate BM25 can match everything on punctuation alone."""
     words = _ANSI_ESCAPE.sub("", query).translate(_CONTROL_CHARACTERS).split()
@@ -300,7 +288,6 @@ class _GraphLoop:
     def __init__(self) -> None:
         self.loop = asyncio.new_event_loop()
         self._calls: set[asyncio.Task[Any]] = set()
-        self._stopping = False
         self._thread = threading.Thread(target=self._serve, name="mindroom-knowledge-graph", daemon=True)
         self._thread.start()
 
@@ -308,14 +295,10 @@ class _GraphLoop:
         asyncio.set_event_loop(self.loop)
         self.loop.run_forever()
 
-    async def run[T](self, coroutine: Coroutine[Any, Any, T]) -> T:
+    def submit[T](self, coroutine: Coroutine[Any, Any, T]) -> Coroutine[Any, Any, T]:
         """Track calls separately from the cleanup tasks that they await."""
 
         async def call() -> T:
-            if self._stopping:
-                coroutine.close()
-                msg = "The knowledge graph store is closing"
-                raise RuntimeError(msg)
             task = asyncio.current_task()
             assert task is not None
             self._calls.add(task)
@@ -324,13 +307,12 @@ class _GraphLoop:
             finally:
                 self._calls.remove(task)
 
-        return await run_on_loop(self.loop, call())
+        return run_on_loop(self.loop, call())
 
     async def stop(self, close_client: Callable[[], Coroutine[Any, Any, None]]) -> None:
         """Drain graph work before closing its clients and stopping the loop."""
 
         async def shutdown() -> None:
-            self._stopping = True
             # Let Relate's native open/close and transaction cleanup finish before cancelling any leftover tasks.
             await _cancel_tasks(list(self._calls))
             await _cancel_tasks([task for task in asyncio.all_tasks() if task is not asyncio.current_task()])
@@ -362,6 +344,9 @@ class _OpenGraph:
     in_flight: int = 0
     write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
+    def reusable(self, embedder: MindRoomEmbedder | None) -> bool:
+        return not self.driver.failed and (self.graphiti is None or self.graphiti.embedder is embedder)
+
 
 class GraphitiStore:
     """Own scoped Graphiti clients and their shared embedder, all used on the graph loop."""
@@ -372,7 +357,7 @@ class GraphitiStore:
         self._graph_root = graph_root
         self._start_lock = threading.Lock()
         self._graph_loop: _GraphLoop | None = None
-        self._closing = False
+        self._closing: Future[None] | None = None
         self._lock: asyncio.Lock | None = None
         # Edits run one at a time: two merges in one batch of tool calls would each move a fact between their
         # duplicates and then delete the other's copy with their own duplicate.
@@ -390,7 +375,7 @@ class GraphitiStore:
     async def _run[T](self, coroutine: Coroutine[Any, Any, T]) -> T:
         """Run ``coroutine`` on the graph loop, starting it on first use."""
         with self._start_lock:
-            if self._closing:
+            if self._closing is not None:
                 coroutine.close()
                 msg = "The knowledge graph store is closing"
                 raise RuntimeError(msg)
@@ -399,8 +384,9 @@ class GraphitiStore:
                 self._lock = asyncio.Lock()
                 self._edit_lock = asyncio.Lock()
                 self._released = asyncio.Event()
-            graph_loop = self._graph_loop
-        return await graph_loop.run(coroutine)
+            # Queue cross-loop calls before a concurrent close can queue shutdown.
+            pending = self._graph_loop.submit(coroutine)
+        return await pending
 
     @asynccontextmanager
     async def _graphiti_client(self, scope: GraphScope, *, write: bool = False) -> AsyncIterator[Graphiti]:
@@ -419,6 +405,9 @@ class GraphitiStore:
             await released.wait()
         try:
             async with entry.write_lock if write else nullcontext():
+                if write and entry.driver.failed:
+                    msg = "The knowledge graph handle failed while the episode was queued"
+                    raise RuntimeError(msg)
                 if entry.graphiti is None:
                     # Only the driver is shared; each call constructs its own AI clients from its binding.
                     call = self._call()
@@ -431,9 +420,7 @@ class GraphitiStore:
             entry.in_flight -= 1
             if entry.in_flight == 0:
                 released.set()
-                if entry.driver.failed or (
-                    entry.graphiti is not None and entry.graphiti.embedder is not self._embedder
-                ):
+                if not entry.reusable(self._embedder):
                     async with lock:
                         if self._graphs.get(name) is entry and not entry.in_flight:
                             await self._evict(name)
@@ -450,7 +437,7 @@ class GraphitiStore:
         await self._prepare_clients(call, config)
         entry = self._graphs.get(name)
         if entry is not None:
-            if not entry.driver.failed and (entry.graphiti is None or entry.graphiti.embedder is self._embedder):
+            if entry.reusable(self._embedder):
                 return entry
             if entry.in_flight:
                 return None
@@ -526,7 +513,7 @@ class GraphitiStore:
         def check_embedder() -> None:
             call.check_scope()
             live = live_runtime_config() if self._scoped else call.config()
-            require_graph_embedder_allowed(config, live or config)
+            require_embedder_allowed(config, live=live or config)
 
         # Loading an embedder is only needed for AI operations, not database edits or exact lookups.
         async def load_embedder() -> Embedder:
@@ -543,7 +530,7 @@ class GraphitiStore:
 
         return MindRoomGraphiti(
             graph_driver=driver,
-            llm_client=MindRoomLLMClient(self._call),
+            llm_client=MindRoomLLMClient(self._call()),
             embedder=embedder,
             cross_encoder=UnusedCrossEncoder(),
         )
@@ -582,15 +569,14 @@ class GraphitiStore:
         write: bool = False,
     ) -> T:
         async def leased() -> T:
-            async with self._graphiti_client(scope, write=write) as graphiti:
+            assert self._edit_lock is not None, "the lock is created with the graph loop"
+            async with (
+                self._edit_lock if edit else nullcontext(),
+                self._graphiti_client(scope, write=write) as graphiti,
+            ):
                 return await operation(graphiti)
 
-        async def locked() -> T:
-            assert self._edit_lock is not None, "the lock is created with the graph loop"
-            async with self._edit_lock:
-                return await leased()
-
-        return await self._run(locked() if edit else leased())
+        return await self._run(leased())
 
     async def add_episode(
         self,
@@ -826,22 +812,27 @@ class GraphitiStore:
 
     async def close(self) -> None:
         """Close the scoped stores and stop the graph loop."""
-        graph_loop = self._graph_loop
-        if graph_loop is None or self._closing:
+        with self._start_lock:
+            graph_loop = self._graph_loop
+            if graph_loop is None:
+                return
+            closing = self._closing
+            if closing is None:
+                closing = self._closing = Future()
+                owns_close = True
+            else:
+                owns_close = False
+        if not owns_close:
+            await asyncio.shield(asyncio.wrap_future(closing))
             return
-        self._closing = True
         try:
-            await run_coroutine_until_complete(graph_loop.stop(self._close_on_graph_loop))
+            await run_coroutine_until_complete(graph_loop.stop(self._close_graphs))
         finally:
-            self._graph_loop = None
-            self._closing = False
+            with self._start_lock:
+                self._graph_loop = self._closing = None
+            closing.set_result(None)
 
-    async def _close_on_graph_loop(self) -> None:
-        assert self._lock is not None, "the client is only used on the graph loop"
-        async with self._lock:
-            await self._close_unlocked()
-
-    async def _close_unlocked(self) -> None:
+    async def _close_graphs(self) -> None:
         errors: list[Exception] = []
         for name in list(self._graphs):
             try:

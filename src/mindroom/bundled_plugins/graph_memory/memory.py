@@ -6,7 +6,7 @@ import asyncio
 import re
 import sqlite3
 from contextlib import closing
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 # A bundled provider uses the same public facade as an external provider.
@@ -32,6 +32,7 @@ _TIME_PREFIX = re.compile(r"^\[(?:\d{4}-\d{2}-\d{2} )?\d{2}:\d{2} [^\]\n]+\](?:\
 _MATRIX_MENTION = re.compile(r"^@[^\s:]+:[^\s]+\s+")
 _WORD = re.compile(r"[^\W_]+")
 _CREATE_NOTES = "CREATE TABLE IF NOT EXISTS notes (id TEXT PRIMARY KEY, content TEXT NOT NULL UNIQUE)"
+type _NoteMode = Literal["read", "write", "create"]
 
 
 def _final_prompt(ctx: MemoryCallContext, messages: list[dict[str, str]]) -> str:
@@ -52,18 +53,17 @@ def _rows(
     statement: str,
     parameters: tuple[object, ...],
     *,
-    create: bool,
-    write: bool,
+    mode: _NoteMode,
     words: frozenset[str],
 ) -> list[MemoryResult]:
     path = memory_state_root(ctx) / "graph-memory-notes.sqlite3"
-    if create:
+    if mode == "create":
         path.parent.mkdir(parents=True, exist_ok=True)
     elif not path.exists():
         return []
     # The transaction (and UNIQUE constraint) coordinates independent instances, including across processes.
     with closing(sqlite3.connect(path)) as db, db:
-        if write or create:
+        if mode != "read":
             db.execute("BEGIN IMMEDIATE")
             memory_state_root(ctx)  # The writer lock may have outlasted the scope that admitted us.
         db.execute(_CREATE_NOTES)
@@ -76,12 +76,11 @@ async def _notes(
     ctx: MemoryCallContext,
     statement: str,
     *parameters: object,
-    create: bool = False,
-    write: bool = False,
+    mode: _NoteMode = "read",
     words: frozenset[str] = frozenset(),
 ) -> list[MemoryResult]:
     try:
-        return await asyncio.to_thread(_rows, ctx, statement, parameters, create=create, write=write, words=words)
+        return await asyncio.to_thread(_rows, ctx, statement, parameters, mode=mode, words=words)
     except (OSError, sqlite3.Error):
         raise MemoryBackendUnavailableError from None
 
@@ -114,7 +113,7 @@ class _GraphMemory:
             "INSERT INTO notes VALUES (?, ?) ON CONFLICT(content) DO NOTHING RETURNING id, content",
             f"note:{uuid4().hex}",
             content,
-            create=True,
+            mode="create",
         )
         return MemoryAddResult("created" if inserted else "duplicate")
 
@@ -128,6 +127,7 @@ class _GraphMemory:
         recall: bool = False,
     ) -> MemorySearchOutcome:
         if limit <= 0 or not (words := frozenset(_WORD.findall(query.casefold()))):
+            memory_state_root(ctx)
             return MemorySearchOutcome([])
         notes = await _notes(
             ctx,
@@ -171,7 +171,7 @@ class _GraphMemory:
             "UPDATE notes SET content = ? WHERE id = ? RETURNING id, content",
             content,
             memory_id,
-            write=True,
+            mode="write",
         ):
             raise MemoryNotFoundError(memory_id)
 
@@ -180,7 +180,7 @@ class _GraphMemory:
             ctx,
             "DELETE FROM notes WHERE id = ? RETURNING id, content",
             memory_id,
-            write=True,
+            mode="write",
         ):
             raise MemoryNotFoundError(memory_id)
 

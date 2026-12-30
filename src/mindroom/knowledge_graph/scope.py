@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.runtime_resolution import ResolvedAgentStorage
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = [
@@ -29,6 +30,7 @@ __all__ = [
     "graph_embedder_signature",
     "graph_name_for_state_root",
     "graph_scope",
+    "graph_scope_for_storage",
     "graph_scopes",
 ]
 
@@ -95,10 +97,19 @@ def graph_scope(
 ) -> GraphScope:
     """Return the graph of one agent, or of the private instance the identity resolves to."""
     resolved = resolve_agent_storage(agent_name, config, runtime_paths, execution_identity)
+    return graph_scope_for_storage(config, resolved, execution_identity if resolved.execution.is_private else None)
+
+
+def graph_scope_for_storage(
+    config: Config,
+    resolved: ResolvedAgentStorage,
+    execution_identity: ToolExecutionIdentity | None,
+) -> GraphScope:
+    """Bind an already resolved storage scope without discarding the caller's execution identity."""
     embedder_signature = graph_embedder_signature(config)
     return GraphScope(
-        agent_name=agent_name,
-        execution_identity=execution_identity if resolved.execution.is_private else None,
+        agent_name=resolved.execution.agent_name,
+        execution_identity=execution_identity,
         graph_name=_scoped_graph_name(resolved.scope_path.as_posix(), config, embedder_signature),
         embedder_signature=embedder_signature,
     )

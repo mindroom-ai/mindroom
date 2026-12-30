@@ -37,6 +37,7 @@ from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import HistoryScope
 from mindroom.hooks.types import EnrichmentItem
 from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
+from mindroom.knowledge_graph.async_support import GraphCall
 from mindroom.knowledge_graph.clients import MindRoomLLMClient
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message as OwnedMessage
@@ -805,7 +806,7 @@ async def _room_topic(config: Config, runtime_paths: RuntimePaths) -> None:
 
 
 async def _knowledge_graph(config: Config, runtime_paths: RuntimePaths) -> None:
-    client = MindRoomLLMClient(lambda: config, runtime_paths, asyncio.get_running_loop())
+    client = MindRoomLLMClient(GraphCall(lambda: config, runtime_paths, asyncio.get_running_loop()))
     messages = [
         GraphitiMessage(role="system", content="You extract entities from conversations."),
         GraphitiMessage(role="user", content="<CURRENT MESSAGE>\nAlice booked the Berlin offsite.\n</CURRENT MESSAGE>"),
