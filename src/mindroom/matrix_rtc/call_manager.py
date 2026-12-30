@@ -2316,6 +2316,16 @@ class CallManager:
         try:
             if not self._shutting_down:
                 await self._reconcile(room, retrying=True)
+        except Exception:
+            if (
+                not self._shutting_down
+                and self._rooms.get(room.room_id) is room_call
+                and room_call.session is None
+                and room_call.retry_task is None
+            ):
+                # Allow the next ordinary reconcile to join instead of waiting for a retry that ended.
+                room_call.clear_reconcile_retry()
+            raise
         finally:
             self._background_tasks.discard(task)
 

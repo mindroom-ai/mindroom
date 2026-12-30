@@ -378,7 +378,7 @@ class CallSession:
     def on_key_received(self, received: ReceivedFrameKey, *, sender: nio.AuthenticatedDevice | None = None) -> bool:
         """Handle an inbound frame key; return false when the manager should buffer it."""
         if self._stopped:
-            return True
+            return not self._own_key_failed  # Only fatal cleanup expects a replacement session.
         member = next(
             (
                 candidate

@@ -5737,16 +5737,17 @@ async def test_fatal_media_failure_before_promotion_retries_with_buffered_event(
 
 
 @pytest.mark.asyncio
-async def test_raising_startup_replay_leaves_a_tracked_session_stop(
+async def test_raising_replay_on_scheduled_retry_does_not_block_next_reconcile(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """A replay exception propagates without leaking the agent that just started."""
+    """Keep teardown owned and let normal reconciliation recover after a retry raises during replay."""
     client = _client()
     room = _room(encrypted=True)
     client.rooms = {ROOM_ID: room}
-    failed, fresh = FakeBridge(), FakeBridge()
-    bridges = iter((failed, fresh))
+    unavailable, failed, fresh = FakeBridge(), FakeBridge(), FakeBridge()
+    monkeypatch.setattr(unavailable, "start_agent", AsyncMock(side_effect=CallJoinError("synthetic transient failure")))
+    bridges = iter((unavailable, failed, fresh))
     manager = _manager(client, failed, tmp_path, bridge_factory=lambda *_: next(bridges), clock_ms=lambda: 1_000)
     room_call = manager._observe(room)
     received = ReceivedFrameKey("@alice:example.org", "ALICEDEV", "unused", 2, 1_000)
@@ -5755,14 +5756,7 @@ async def test_raising_startup_replay_leaves_a_tracked_session_stop(
     monkeypatch.setattr(CallSession, "_distribute_keys", AsyncMock())
     monkeypatch.setattr("mindroom.matrix_rtc.call_manager.authenticated_sender_is_current", lambda *_: True)
     failure = RuntimeError("synthetic replay failure")
-    attempts: list[CallSession] = []
-
-    def receive(session: CallSession, incoming: ReceivedFrameKey, *, sender: object) -> bool:
-        assert (incoming, sender) == (received, event.authenticated_sender)
-        attempts.append(session)
-        if session.deps.bridge is failed:
-            raise failure
-        return True
+    receive = Mock(side_effect=[failure, True])
 
     release_close = asyncio.Event()
     close = failed.aclose
@@ -5774,8 +5768,13 @@ async def test_raising_startup_replay_leaves_a_tracked_session_stop(
     monkeypatch.setattr(CallSession, "on_key_received", receive)
     monkeypatch.setattr(failed, "aclose", hold_close)
     try:
+        client.room_get_state.return_value = _state_response(_remote_member_event())
+        await manager._reconcile(room)
+        retry = room_call.retry_task
+        assert retry is not None
+        assert room_call.retry_attempts == 1
         with pytest.raises(RuntimeError, match="synthetic replay failure") as raised:
-            await _reconcile_roster(manager, client, room, _remote_member_event())
+            await retry
         assert raised.value is failure
         assert (room_call.session, room_call.starting_call) == (None, None)
         assert list(manager._stopping_sessions.values()) == [ROOM_ID]
@@ -5785,30 +5784,30 @@ async def test_raising_startup_replay_leaves_a_tracked_session_stop(
         release_close.set()
         await asyncio.gather(*manager._stopping_sessions)
         await _reconcile_roster(manager, client, room, _remote_member_event())
-        assert room_call.session is attempts[-1]
-        assert [session.deps.bridge for session in attempts] == [failed, fresh]
+        assert fresh.agent_options is not None
+        assert receive.call_args_list == [call(received, sender=event.authenticated_sender)] * 2
+        assert (room_call.retry_task, room_call.retry_attempts) == (None, None)
         assert not room_call.pending_keys
         assert ROOM_ID in manager._live_transcripts
     finally:
         release_close.set()
         await manager.shutdown()
-        if attempts and not failed.closed:  # Reclaim the original bridge even when the regression is present.
-            await attempts[0].stop()
     assert (failed.close_count, fresh.close_count) == (1, 1)
 
 
 @pytest.mark.asyncio
-async def test_fatal_media_callback_during_direct_delivery_buffers_event_for_retry(
+async def test_fatal_media_callback_buffers_events_during_delivery_and_teardown(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """A live bridge that stops synchronously did not consume the event for its replacement."""
+    """Both the triggering event and a later arrival during fatal cleanup reach the replacement."""
     client = _client()
     room = _room(encrypted=True)
     client.rooms = {ROOM_ID: room}
     client.room_send.return_value = nio.RoomSendResponse("$notice", ROOM_ID)
     received = ReceivedFrameKey("@alice:example.org", "ALICEDEV", "unused", 2, 1_000)
     event = cast("AuthenticatedToDeviceEvent", SimpleNamespace(authenticated_sender=object()))
+    later = cast("AuthenticatedToDeviceEvent", SimpleNamespace(authenticated_sender=object()))
     payload = b"buffered"
     monkeypatch.setattr(CallSession, "_distribute_keys", AsyncMock())
     monkeypatch.setattr(
@@ -5821,37 +5820,49 @@ async def test_fatal_media_callback_during_direct_delivery_buffers_event_for_ret
         ),
     )
     monkeypatch.setattr("mindroom.matrix_rtc.call_manager.authenticated_sender_is_current", lambda *_: True)
-    failed, fresh = FakeBridge(), FakeBridge()
+    closing, release_close = asyncio.Event(), asyncio.Event()
+
+    class FailingBridge(FakeBridge):
+        def set_frame_key(self, participant_identity: str, key: bytes, key_index: int) -> None:
+            assert (participant_identity, key, key_index) == ("@alice:example.org:ALICEDEV", payload, 2)
+            assert self.on_own_key_failure is not None
+            self.on_own_key_failure()
+
+        async def aclose(self) -> None:
+            closing.set()
+            await release_close.wait()
+            await super().aclose()
+
+    failed, fresh = FailingBridge(), FakeBridge()
     bridges = iter((failed, fresh))
     manager = _manager(client, failed, tmp_path, bridge_factory=lambda *_: next(bridges), clock_ms=lambda: 1_000)
-    monkeypatch.setattr(manager, "_key_transport", Mock(parse_incoming=Mock(return_value=(ROOM_ID, received))))
+    parse = Mock(side_effect=[(ROOM_ID, received), (ROOM_ID, replace(received, key_index=3))])
+    monkeypatch.setattr(manager, "_key_transport", Mock(parse_incoming=parse))
     delays = _record_retry_delays(manager)
-
-    def fail(*_args: object) -> None:
-        assert failed.on_own_key_failure is not None
-        failed.on_own_key_failure()
-
-    monkeypatch.setattr(failed, "set_frame_key", fail)
     try:
         await _reconcile_roster(manager, client, room, _remote_member_event())
         room_call = _call_state(manager)
         session = room_call.session
         assert session is not None
-        assert session.deps.bridge is failed
-        async with manager._locks.setdefault(ROOM_ID, asyncio.Lock()):
-            manager._on_frame_key(event)
-            assert session.stopped
-            assert [queued.event for queued in room_call.pending_keys.values()] == [event]
+        manager._on_frame_key(event)
+        assert session.stopped
 
+        await asyncio.wait_for(closing.wait(), 2)
+        assert room_call.session is session
+        manager._on_frame_key(later)
+        assert [queued.event for queued in room_call.pending_keys.values()] == [event, later]
+
+        release_close.set()
         await _settle_call_recovery(manager)
         assert room_call.session is not None
         assert room_call.session.deps.bridge is fresh
-        assert fresh.frame_keys == [("@alice:example.org:ALICEDEV", payload, 2)]
+        assert fresh.frame_keys == [("@alice:example.org:ALICEDEV", payload, index) for index in (2, 3)]
         assert not room_call.pending_keys
         assert failed.close_count == 1
         assert delays == [1.0]
         assert client.room_send.await_count == 1
     finally:
+        release_close.set()
         await manager.shutdown()
 
 
