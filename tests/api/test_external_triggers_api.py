@@ -861,7 +861,8 @@ async def test_rejected_sync_mode_edit_preserves_trigger_delivery_and_recovery(
     assert execute.call_args.kwargs["config"] is startup
     authored = client.post("/api/config/load")
     assert authored.status_code == 422
-    assert "matrix_sync.mode: classic" in authored.text
+    assert "started with matrix_sync.mode: classic" in authored.text
+    assert "set matrix_sync.mode in YAML to the mode your existing stores use, then restart MindRoom" in authored.text
     assert client.put("/api/config/save", json=accepted, headers={header: generation}).status_code == 409
     raw = client.get("/api/config/raw")
     assert raw.json()["source"] == source
@@ -923,8 +924,8 @@ async def test_empty_matrix_runtime_refuses_mode_changes(
     for endpoint, payload in [("save", edit), ("raw", {"source": yaml.safe_dump(edit)})]:
         response = client.put(f"/api/config/{endpoint}", json=payload, headers={header: generation})
         assert response.status_code == 422
-        assert "matrix_sync.mode: classic" in response.text
-    with pytest.raises(ConfigRuntimeValidationError, match=r"Restore matrix_sync\.mode: classic"):
+        assert "If Matrix sync is working, keep the running mode to hot-reload other settings" in response.text
+    with pytest.raises(ConfigRuntimeValidationError, match=r"started with matrix_sync\.mode: classic"):
         commit_tool_change(edit, paths, loaded=startup)
     assert paths.config_path.read_bytes() == original
     assert client.post("/api/config/load").headers[header] == generation

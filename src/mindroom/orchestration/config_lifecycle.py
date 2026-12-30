@@ -294,7 +294,12 @@ class ConfigReloadLifecycle:
     def validate_matrix_sync_mode(self, config: Config) -> None:
         """Matrix transport is fixed for the process lifetime, even before any bot starts."""
         if self.startup_sync_mode is not None and config.matrix_sync.mode != self.startup_sync_mode:
-            msg = f"Cannot change Matrix sync mode while MindRoom is running. Restore matrix_sync.mode: {self.startup_sync_mode}."
+            msg = (
+                f"Cannot change Matrix sync mode while MindRoom is running (started with matrix_sync.mode: "
+                f"{self.startup_sync_mode}). If Matrix sync is working, keep the running mode to hot-reload other "
+                "settings. If the mode does not match existing stores, set matrix_sync.mode in YAML to the mode "
+                "your existing stores use, then restart MindRoom."
+            )
             raise SyncModeChangeError(msg)
 
     async def _update_config(self) -> bool | None:
