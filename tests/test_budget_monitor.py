@@ -349,29 +349,95 @@ async def test_refreshes_are_debounced_with_one_trailing_scan(tmp_path: Path, mo
     await monitor.stop()
 
 
+def _pause_retry_after_third_scan_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    scans: _Scans,
+    *,
+    fail_handoff: bool,
+) -> tuple[list[float], asyncio.Event, asyncio.Event]:
+    """Advance scan spacing on a fake clock, pausing at the retry so the test can inspect spend."""
+    now = 0.0
+    starts: list[float] = []
+    retry_waiting, release_retry = asyncio.Event(), asyncio.Event()
+
+    async def collect(func: Callable[..., object], *args: object) -> object:
+        starts.append(now)
+        if len(starts) != 3:
+            return await asyncio.to_thread(func, *args)
+        error = RuntimeError("database locked")
+        if fail_handoff:
+            raise error
+        scans.error = error
+        try:
+            return await asyncio.to_thread(func, *args)
+        finally:
+            scans.error = None
+
+    async def sleep(delay: float) -> None:
+        nonlocal now
+        if len(starts) == 3:
+            retry_waiting.set()
+            await release_retry.wait()
+        now += delay
+
+    monkeypatch.setattr(monitor_module, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(
+        monitor_module,
+        "asyncio",
+        SimpleNamespace(to_thread=collect, wait_for=asyncio.wait_for, sleep=sleep),
+    )
+    return starts, retry_waiting, release_retry
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("fail_handoff", "min_interval"), [(False, 2.0), (True, 0.0)], ids=["collection", "handoff"])
 async def test_scan_failure_keeps_previous_snapshot_and_reply_costs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    fail_handoff: bool,
+    min_interval: float,
 ) -> None:
     clock = _Clock()
     config = _config()
     scans = _Scans(monkeypatch, {ALICE: 12.0})
-    monitor, _current = _monitor(tmp_path, config, clock)
+    starts, retry_waiting, release_retry = _pause_retry_after_third_scan_fails(
+        monkeypatch,
+        scans,
+        fail_handoff=fail_handoff,
+    )
+    monitor, _current = _monitor(tmp_path, config, clock, min_scan_interval_seconds=min_interval)
     await monitor.sync(config)
-    await _until(lambda: monitor.status().snapshot is not None)
-    clock.now += timedelta(seconds=1)
-    scans.error = RuntimeError("database locked")
-    monitor.response_finished(ALICE, 1.0, OCTOBER)
+    try:
+        await _until(lambda: monitor.status().snapshot is not None)
+        initial = monitor.status().snapshot
+        monitor.response_finished(ALICE, 1.0, OCTOBER)
+        clock.now += timedelta(seconds=1)
+        scans.spend = {ALICE: 13.0}
+        monitor.response_finished(BOB, None, None)
+        await _until(lambda: monitor.status().snapshot is not initial)
+        published = monitor.status().snapshot
+        assert published is not None
+        assert published.generated_at == clock.now
+        monitor.response_finished(ALICE, 0.5, clock.now)
+        clock.now += timedelta(seconds=1)
 
-    monitor.response_finished(BOB, None, OCTOBER)
-    await _until(lambda: scans.calls == 2)
-    await _quiet()
-    monitor.response_finished(ALICE, 0.5, OCTOBER)
+        # This turn started before publication and might already be partly counted.
+        monitor.response_finished(ALICE, 0.25, OCTOBER)
+        await _until(retry_waiting.is_set)
+        assert monitor.status().snapshot is published
+        assert monitor._spend_usd(ALICE) == 13.5
+        monitor.response_finished(ALICE, 0.125, published.generated_at)
+        assert monitor._spend_usd(ALICE) == 13.625
 
-    assert monitor._spend_usd(ALICE) == 13.5
-    assert scans.calls == 2
-    await monitor.stop()
+        scans.spend = {ALICE: 13.875}
+        release_retry.set()
+        await _until(lambda: monitor._spend_usd(ALICE) == 13.875)
+        assert starts == [0, min_interval, 2 * min_interval, 2 * min_interval + max(1, min_interval)]
+        assert not monitor._wake.is_set()
+    finally:
+        release_retry.set()
+        await monitor.stop()
 
 
 @pytest.mark.asyncio

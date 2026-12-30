@@ -44,6 +44,8 @@ __all__ = ["BudgetMonitor", "budget_allows_model_fallback", "budget_fallback_mod
 logger = get_logger(__name__)
 
 _MIN_SCAN_INTERVAL_SECONDS = 30.0
+# Keep failed requested scans from spinning when ordinary spacing is disabled.
+_MIN_SCAN_RETRY_SECONDS = 1.0
 # A scan is CPU-bound Python in a worker thread, so it holds the GIL the event loop needs.
 # Spacing scan starts by ten scan durations keeps a slow scan from starving the loop.
 _SCAN_SPACING_FACTOR = 10.0
@@ -413,7 +415,7 @@ class BudgetMonitor:
 
     async def _run(self) -> None:
         last_scan_started: float | None = None
-        last_scan_seconds = 0.0
+        interval = 0.0
         while True:
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._wake.wait(), timeout=self.tick_seconds)
@@ -424,7 +426,6 @@ class BudgetMonitor:
             if not self._wake.is_set() and not self._scan_due(last_scan_started):
                 continue
             if last_scan_started is not None:
-                interval = max(self.min_scan_interval_seconds, self.scan_spacing_factor * last_scan_seconds)
                 delay = last_scan_started + interval - time.monotonic()
                 if delay > 0:
                     await asyncio.sleep(delay)
@@ -434,7 +435,11 @@ class BudgetMonitor:
             self._wake.clear()
             timing = await self._scan(requested=requested)
             if timing is not None:
-                last_scan_started, last_scan_seconds = timing
+                last_scan_started, scan_seconds, failed = timing
+                interval = max(self.min_scan_interval_seconds, self.scan_spacing_factor * scan_seconds)
+                if requested and failed:
+                    interval = max(interval, _MIN_SCAN_RETRY_SECONDS)
+                    self._request_scan()
 
     def _scan_due(self, last_scan_started: float | None) -> bool:
         """Return whether no scan was attempted yet, none of this month completed, or reconciliation is due."""
@@ -444,8 +449,8 @@ class BudgetMonitor:
             or time.monotonic() - last_scan_started >= self.reconcile_seconds
         )
 
-    async def _scan(self, *, requested: bool) -> tuple[float, float] | None:
-        """Refresh spend and return start and duration for spacing, or None if budgets are off."""
+    async def _scan(self, *, requested: bool) -> tuple[float, float, bool] | None:
+        """Refresh spend and return start, duration, and failure, or None if budgets are off."""
         config = self.config_provider()
         if config is None or config.budgets is None:
             return None
@@ -454,16 +459,16 @@ class BudgetMonitor:
         try:
             fingerprint = _scan_fingerprint(config, self.runtime_paths)
             snapshot, (scan_started, scan_seconds) = await asyncio.to_thread(self._collect, config, self.clock())
-        except Exception:
-            logger.warning("budget_scan_failed", exc_info=True)
-            # No worker timing: enforce only the minimum interval.
-            return fallback_started, 0.0
+        except Exception as exc:
+            snapshot = exc
+            # No worker timing: use the minimum interval.
+            scan_started, scan_seconds = fallback_started, 0.0
         finally:
             self._scan_in_flight = False
         if isinstance(snapshot, Exception):
             # Usage storage is external state; keep enforcing the last good scan and the replies since it started.
             logger.warning("budget_scan_failed", exc_info=snapshot)
-            return scan_started, scan_seconds
+            return scan_started, scan_seconds, True
         self._snapshot, self._snapshot_fingerprint = snapshot, fingerprint
         self._snapshot_published_at = self.clock()
         self._costs_since_scan.clear()
@@ -474,7 +479,7 @@ class BudgetMonitor:
             scanned_sources=snapshot.scanned_sources,
             unavailable_sources=snapshot.unavailable_sources,
         )
-        return scan_started, scan_seconds
+        return scan_started, scan_seconds, False
 
     def _collect(self, config: Config, now: datetime) -> tuple[SpendSnapshot | Exception, tuple[float, float]]:
         result: SpendSnapshot | Exception

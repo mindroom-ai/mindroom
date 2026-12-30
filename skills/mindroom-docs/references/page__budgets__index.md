@@ -75,7 +75,9 @@ Audio tokens count at the model's text prices.
 Internal work with no requester (`system:internal`) and usage without a date or requester are not charged.
 A completed agent or team reply with a known cost usually counts as soon as it finishes, on the [OpenAI-compatible API](https://docs.mindroom.chat/openai-api/) and in chat even when an answer is withheld.
 A reply that stops, fails, resumes after approval or restart, overlaps a recount, or has incomplete cost details counts once spend is recounted from recorded usage soon after it ends.
-The same rules apply to composer edits (`composer_edit`), which count reported usage even on model refusals.
+A composer edit (`composer_edit`) with complete cost details counts immediately, even on a model refusal, unless it overlaps a recount.
+Composer edits that overlap a recount or have incomplete cost details count once spend is recounted from recorded usage.
+If a requested recount fails, MindRoom retries it after a delay rather than waiting for the next scheduled recount.
 Other usage, such as delegated agents, voice calls, and other helper work, counts at the next recount: at startup, about every six hours, when the month starts, when budgets are turned on, and after a config change that adds or removes agents or teams, makes an agent private or shared, or changes model prices, bot accounts, the internal user, or bridge aliases.
 A reply that already started finishes on its model; once the spend reaches the cap, subsequent replies use the fallback.
 
