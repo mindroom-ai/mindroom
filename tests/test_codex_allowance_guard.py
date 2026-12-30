@@ -39,7 +39,7 @@ from mindroom.llm.media import Image
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import AttemptDeadlineError, ModelSelected, RequestOverrides, TurnCompleted, complete
 from mindroom.providers import model_http_client, registry
-from mindroom.providers.openai import codex_usage
+from mindroom.providers.openai import codex_usage, responses
 from mindroom.providers.openai.codex_auth import (
     codex_login_owner,
     user_codex_home,
@@ -97,13 +97,13 @@ class _Traffic:
     allow_api: bool = False
     order: list[str] = field(default_factory=list)
 
-    def hold_usage(self, payload: object) -> tuple[asyncio.Event, asyncio.Event]:
+    def hold_usage(self, payload: object, *, status: int = 200) -> tuple[asyncio.Event, asyncio.Event]:
         started, release = asyncio.Event(), asyncio.Event()
 
         async def read() -> httpx.Response:
             started.set()
             await release.wait()
-            return httpx.Response(200, json=payload)
+            return httpx.Response(status, json=payload)
 
         self.usage.append(read)
         return started, release
@@ -609,23 +609,36 @@ async def test_transient_usage_failure_rechecks_same_login_before_one_send(
 @pytest.mark.parametrize("owner", ["idle", "compaction"])
 @pytest.mark.parametrize(
     ("deadline_seconds", "first_stalls", "checks"),
-    [(0.6, True, 2), (0.2, False, 2), (0.2, True, 1)],
-    ids=["two-stalled-reads", "fast-503-then-stall", "first-stalled-read"],
+    [(0.6, True, 2), (0.2, False, 2), (0.2, True, 1), (0.6, None, 1)],
+    ids=["two-stalled-reads", "fast-503-then-stall", "first-stalled-read", "denied-then-stalled-owner"],
 )
 async def test_model_deadline_does_not_restart_allowance_check(
     tmp_path: Path,
     traffic: _Traffic,
     monkeypatch: pytest.MonkeyPatch,
     deadline_seconds: float,
-    first_stalls: bool,
+    first_stalls: bool | None,
     checks: int,
     owner: Literal["idle", "compaction"],
 ) -> None:
     monkeypatch.setattr(codex_usage, "_USAGE_TIMEOUT_SECONDS", 0.4)
     paths = _signed_in_paths(tmp_path)
     provider = _guarded_provider(paths, stream_idle_timeout_seconds=deadline_seconds)
-    for _ in range(2):  # Expose an unintended restart instead of falling off the transport script.
-        traffic.usage.extend((asyncio.Event() if first_stalls else httpx.Response(503), asyncio.Event()))
+    validating = asyncio.Event()
+    if first_stalls is None:
+
+        async def stall_owner[T](operation: Callable[..., T], *args: object, **kwargs: object) -> T:
+            if operation is codex_login_owner:
+                validating.set()
+                await asyncio.Future[None]()
+            return await asyncio.to_thread(operation, *args, **kwargs)
+
+        threading = SimpleNamespace(to_thread=stall_owner, CancelledError=asyncio.CancelledError)
+        monkeypatch.setattr(responses, "asyncio", threading)
+        traffic.usage.extend(httpx.Response(200, json=_WEEKLY_DENIAL) for _ in range(2))
+    else:
+        for _ in range(2):  # Expose an unintended restart instead of falling off the transport script.
+            traffic.usage.extend((asyncio.Event() if first_stalls else httpx.Response(503), asyncio.Event()))
 
     if owner == "idle":
         operation = complete(provider, _REQUEST)
@@ -640,7 +653,15 @@ async def test_model_deadline_does_not_restart_allowance_check(
     with pytest.raises(ProviderError) as error:
         await operation
 
-    assert error.value.code == CODEX_INCLUDED_USAGE_BLOCKED
+    if first_stalls is None:
+        assert validating.is_set()
+        assert isinstance(error.value, CodexIncludedUsageExhausted)
+        assert error.value.retry_after_seconds == 604_800
+        recovered = error.value.allowance_recovered
+        assert recovered is not None
+        assert recovered()  # An unvalidated owner cannot receive a cooldown.
+    else:
+        assert error.value.code == CODEX_INCLUDED_USAGE_BLOCKED
     assert len(traffic.checks) == checks
     assert traffic.sends == []
 
@@ -831,6 +852,37 @@ async def _verify(
         scope_key=scope,
         force_fresh=force_fresh,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manual_before_retry", [True, False])
+async def test_transient_guard_retry_orders_denial_from_its_own_get(
+    traffic: _Traffic,
+    manual_before_retry: bool,
+) -> None:
+    started, release = traffic.hold_usage(None, status=503)
+    retried, finish = traffic.hold_usage(_WEEKLY_DENIAL)
+    guard = asyncio.create_task(_verify())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        if manual_before_retry:
+            manual = codex_usage.begin_allowance_check("work", "acct-work")
+        release.set()
+        await asyncio.wait_for(retried.wait(), timeout=5)
+        if not manual_before_retry:
+            manual = codex_usage.begin_allowance_check("work", "acct-work")
+        approve = manual.verified_recovery(_SAFE_PAYLOAD, "acct-work")
+        assert approve is not None
+        approve()
+    finally:
+        release.set()
+        finish.set()
+        with pytest.raises(CodexIncludedUsageExhausted) as denied:
+            await guard
+    recovered = denied.value.allowance_recovered
+    assert recovered is not None
+    assert recovered() != manual_before_retry
+    assert len(traffic.checks) == 2
 
 
 @pytest.mark.asyncio
@@ -1500,6 +1552,32 @@ async def test_sibling_recovery_outlives_a_grant_but_keeps_ordinary_cooldowns(
     traffic.usage.append(httpx.Response(200, json=_PAYLOAD))
     assert (await complete(primary, _REQUEST)).message.meta.fallback_model is None
     assert traffic.order[-2:] == ["usage", "chatgpt.com"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replacement", [False, True], ids=["same-login", "replacement-login"])
+async def test_only_the_same_login_inherits_an_active_exhaustion_reset(
+    tmp_path: Path,
+    traffic: _Traffic,
+    monkeypatch: pytest.MonkeyPatch,
+    replacement: bool,
+) -> None:
+    _, mono = _fake_clock(monkeypatch, 1_900_000_000)
+    paths = _signed_in_paths(tmp_path)
+    primary = _provider_with_fallbacks(paths)
+    traffic.allow_api = True
+    traffic.usage.append(httpx.Response(200, json=_WEEKLY_DENIAL))
+    assert (await complete(primary, _REQUEST)).message.meta.fallback_model == "api"
+    (key,) = fallback_stage._EXHAUSTION_UNTIL
+    if replacement:
+        _login(paths, "work")  # The replacement is published before the old login's cooldown is retired.
+    traffic.usage.append(httpx.Response(200, json=_PAYLOAD | {"rate_limit": _DENIED}))
+    with pytest.raises(CodexIncludedUsageExhausted) as denied:
+        await complete(_guarded_provider(paths), _REQUEST)
+    fallback_stage._remember_reset(key, denied.value)
+    mono[0] += 60
+    traffic.usage.append(httpx.Response(200, json=_PAYLOAD))
+    assert (await complete(primary, _REQUEST)).message.meta.fallback_model == (None if replacement else "api")
 
 
 @pytest.mark.asyncio

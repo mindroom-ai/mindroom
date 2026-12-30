@@ -146,14 +146,12 @@ _IN_FLIGHT: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[_ProbeKey, _InFlig
 
 
 def begin_allowance_check(
-    scope: str | None,
+    scope: str,
     account_id: str | None,
     *,
     guarded: bool = False,
-) -> _AllowanceCheck | None:
+) -> _AllowanceCheck:
     """Record WHAM start order; only guarded checks and verified recovery can fence earlier approvals."""
-    if scope is None:
-        return None
     with _LOCK:
         order = _ORDERS.setdefault((scope, account_id), _AllowanceOrder())
         started = next(_NEXT_GENERATION)
@@ -164,7 +162,7 @@ def begin_allowance_check(
 
 def retire_allowance_checks(home: Path, current_owner: str | None) -> None:
     """Retire checks from a replaced or removed login, not checks already using the replacement."""
-    prefix = normalize_codex_scope_key(home) + "\0"
+    prefix = normalize_codex_scope_key(home, "")
     current = prefix + current_owner if current_owner is not None else None
     with _LOCK:
         for (scope, _), order in list(_ORDERS.items()):
@@ -423,10 +421,12 @@ def _publish_probe(payload: _UsageAttempt, key: _ProbeKey, *, allowed: bool) -> 
 
 
 async def _probe_allowance(token: str, account_id: str | None, key: _ProbeKey | None) -> _ProbeResult:
-    check = begin_allowance_check(key[0], account_id, guarded=True) if key is not None else None
     headers = _codex_headers(token, account_id)
+    check = begin_allowance_check(key[0], account_id, guarded=True) if key is not None else None
     payload = await _read_usage(_CODEX_USAGE_URL, headers, overall_timeout=_USAGE_TIMEOUT_SECONDS)
     if payload == "transient":
+        if key is not None:
+            check = begin_allowance_check(key[0], account_id, guarded=True)
         payload = await _read_usage(_CODEX_USAGE_URL, headers, overall_timeout=_USAGE_TIMEOUT_SECONDS)
     if payload == "unauthorized":
         decision = ("unauthorized", None, None)
@@ -498,7 +498,9 @@ async def require_included_usage(
         raise CodexUsageUnauthorized(_SIGNED_OUT, provider=provider, status_code=401)
     if decision[0] == "exhausted":
         failure = CodexIncludedUsageExhausted(decision[1], provider=provider, retry_after_seconds=decision[2])
-        failure.allowance_recovered = check.recovered if check is not None else None
+        if check is not None:
+            failure.allowance_recovered = check.recovered
+            failure.allowance_order = check.order
         raise failure
     if decision[0] == "blocked":
         raise ProviderError(decision[1], provider=provider, code=CODEX_INCLUDED_USAGE_BLOCKED)

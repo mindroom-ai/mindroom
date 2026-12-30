@@ -164,15 +164,16 @@ async def probe_codex(
         return ProbeResult(unavailable_reason=reason)
     except Exception:
         return ProbeResult(unavailable_reason="probe_failed")
-    check = begin_allowance_check(expected_scope, account_id) if user_scoped and expected_owner is not None else None
+    check = begin_allowance_check(expected_scope, account_id) if user_scoped and expected_scope is not None else None
     fetched = await fetch_codex_usage(token, account_id)
     if isinstance(fetched, str):
         return ProbeResult(unavailable_reason=fetched)
     if account_id and (reported_id := fetched.get("account_id")) and reported_id != account_id:
         return ProbeResult(unavailable_reason="probe_failed")
     result = _parse_codex_payload(fetched, now)
-    recover = check.verified_recovery(fetched, account_id) if check is not None else None
-    return replace(result, allowance_recovery=recover) if recover is not None else result
+    if check is not None and (recover := check.verified_recovery(fetched, account_id)) is not None:
+        result = replace(result, allowance_recovery=recover)
+    return result
 
 
 async def probe_openrouter(api_key: str | None, now: datetime) -> ProbeResult:

@@ -194,9 +194,9 @@ async def probe_codex_quota(
     if not result.succeeded and result.unavailable_reason != "not_signed_in":
         return None
 
-    def publish() -> bool:
+    def publish() -> ProbeResult | None:
         if generation != codex_login_owner(codex_home=home, credentials_manager=manager):
-            return False
+            return None
         # A WHAM refusal clears display windows, but isn't a reason to retry the credential borrow.
         record_codex_windows(
             scope,
@@ -205,6 +205,6 @@ async def probe_codex_quota(
             now=result.observed_at or now,
             preserve_newer=True,
         )
-        return True
+        return result
 
-    return result if await run_blocking_until_complete(publish) else None
+    return await run_blocking_until_complete(publish)

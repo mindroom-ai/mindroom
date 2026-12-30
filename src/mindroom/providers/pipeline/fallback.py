@@ -76,6 +76,7 @@ _UNAVAILABLE_COOLDOWN_SECONDS = 120.0
 class _ExhaustionCooldown:
     until: float
     recovered: Callable[[], bool]
+    order: object | None
 
     def active(self, now: float) -> bool:
         return self.until > now and not self.recovered()
@@ -174,25 +175,26 @@ def _remember_reset(key: str, error: ProviderError, *, committed: bool = False) 
     now = time.monotonic()
     until = now + cooldown_seconds
     with _COOLDOWN_LOCK:
-        if not committed and isinstance(error, CodexIncludedUsageExhausted) and error.allowance_recovered is not None:
-            if not error.allowance_recovered():
-                prior = _EXHAUSTION_UNTIL.get(key)
-                _EXHAUSTION_UNTIL[key] = _ExhaustionCooldown(
-                    max(until, prior.until) if prior and prior.active(now) else until,
-                    error.allowance_recovered,
-                )
-        else:
+        if committed or not isinstance(error, CodexIncludedUsageExhausted) or error.allowance_recovered is None:
             _COOLDOWN_UNTIL[key] = max(_COOLDOWN_UNTIL.get(key, 0.0), until)
+            return
+        if error.allowance_recovered():
+            return
+        prior = _EXHAUSTION_UNTIL.get(key)
+        if prior is not None and prior.order is error.allowance_order and prior.active(now):
+            until = max(until, prior.until)
+        _EXHAUSTION_UNTIL[key] = _ExhaustionCooldown(until, error.allowance_recovered, error.allowance_order)
 
 
-def clear_cooldowns_for_scope(scope_suffix: str, *, keep_active_exhaustion: bool = False) -> None:
-    """Forget a changed account's cooldowns, optionally preserving exhaustion of the replacement login."""
+def clear_cooldowns_for_scope(scope_suffix: str) -> None:
+    """Forget ordinary cooldowns and prune exhaustion after retiring the changed login."""
     with _COOLDOWN_LOCK:
         for key in tuple(_COOLDOWN_UNTIL):
             if key.endswith(scope_suffix):
                 _COOLDOWN_UNTIL.pop(key)
+        now = time.monotonic()
         for key, cooldown in tuple(_EXHAUSTION_UNTIL.items()):
-            if key.endswith(scope_suffix) and (not keep_active_exhaustion or not cooldown.active(time.monotonic())):
+            if key.endswith(scope_suffix) and not cooldown.active(now):
                 _EXHAUSTION_UNTIL.pop(key)
 
 

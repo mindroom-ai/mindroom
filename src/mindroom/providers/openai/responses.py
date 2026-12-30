@@ -567,15 +567,27 @@ class ResponsesAdapter:
             )
         except CodexIncludedUsageExhausted as failure:
             # The borrowed snapshot can outlive a reconnect; do not install its cooldown on the replacement.
-            if failure.allowance_recovered is None or failure.allowance_recovered():
+            if (recovered := failure.allowance_recovered) is None or recovered():
                 raise
-            current_owner = await asyncio.to_thread(
-                codex_login_owner,
-                codex_home=auth.home,
-                credentials_manager=auth.manager,
-            )
-            if auth.owner != current_owner:
-                failure.allowance_recovered = lambda: True
+            # A deadline can report this denial before validation finishes, but it must not cache it.
+            failure.allowance_recovered = lambda: True
+            deadline = request.deadline_error
+            if deadline is not None:
+                deadline.error = failure
+            try:
+                current_owner = await asyncio.to_thread(
+                    codex_login_owner,
+                    codex_home=auth.home,
+                    credentials_manager=auth.manager,
+                )
+            except asyncio.CancelledError:
+                deadline = None  # Leave the verified denial armed for the deadline owner.
+                raise
+            finally:
+                if deadline is not None:
+                    deadline.error = None
+            if auth.owner == current_owner:
+                failure.allowance_recovered = recovered
             raise
         return scope, generation
 

@@ -125,7 +125,6 @@ def _credentials_changed(owner: _LoginOwner, current_owner: str | None = None) -
         SHARED_CODEX_COOLDOWN_SCOPE
         if owner.user_id is None
         else user_codex_cooldown_scope(owner.user_id, owner.connection),
-        keep_active_exhaustion=current_owner is not None,
     )
     if owner.user_id is not None:
         reset_disconnected_notice(owner.storage_root, owner.user_id, "codex", owner.connection)
