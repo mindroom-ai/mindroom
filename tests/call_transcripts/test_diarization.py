@@ -15,14 +15,14 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom.call_transcripts import nemotron, nemotron_worker, remote_speech
+from mindroom.call_transcripts import nemotron, nemotron_worker
 from mindroom.call_transcripts.diarization import DiarizationClip, RemoteClip, attribute_remote
 from mindroom.call_transcripts.nemotron import Nemotron
 from mindroom.call_transcripts.ogg_opus import ogg_opus_seconds
 from mindroom.call_transcripts.store import StoredLine
 from mindroom.voice.word_times import transcription_words
 from tests.call_transcripts.test_ogg_opus import _many_packets
-from tests.call_transcripts.test_service import _wav
+from tests.call_transcripts.test_service import World, _wav
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -95,10 +95,11 @@ async def test_unaligned_or_invalid_labels_never_shift_words(
         assert [(s.remote_speaker, s.text) for s in result["b"]] == [(2, "Still,"), (1, "here?")]
 
 
-def test_host_media_caps_match_the_isolated_worker() -> None:
+def test_host_media_caps_match_the_isolated_worker(tmp_path: Path) -> None:
     """Host admission must not permit an extent the independently isolated child cannot accept."""
-    assert remote_speech._MAX_CLIPS == nemotron_worker.MAX_CLIPS
-    assert remote_speech._MAX_MEDIA_SECONDS == nemotron_worker.MAX_MEDIA_SECONDS
+    remote = World(tmp_path).service._remote_speech
+    assert remote._max_clips == nemotron_worker.MAX_CLIPS
+    assert remote._max_media_seconds == nemotron_worker.MAX_MEDIA_SECONDS
 
 
 @pytest.mark.asyncio

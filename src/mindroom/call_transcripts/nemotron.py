@@ -11,7 +11,7 @@ from collections import Counter
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
 from mindroom.call_transcripts.nemotron_worker import (
@@ -53,6 +53,8 @@ _WATCHDOG = _WORKER.parents[1] / "shell" / "parent_death_exec.py"
 class Nemotron:
     """The immutable selection of pinned local model artifacts for one config binding."""
 
+    MAX_CLIPS: ClassVar[int] = MAX_CLIPS
+    MAX_MEDIA_SECONDS: ClassVar[int] = MAX_MEDIA_SECONDS
     model_dir: str
 
     async def __call__(self, clips: Sequence[DiarizationClip]) -> list[tuple[int | None, ...]] | None:

@@ -287,9 +287,9 @@ async def test_missing_or_failed_remote_evidence_posts_the_original_speech(
     if case == "overflow":
         monkeypatch.setattr("mindroom.call_transcripts.remote_speech._CALL_BYTES", 100)
     if case == "duration":
-        monkeypatch.setattr("mindroom.call_transcripts.remote_speech._MAX_MEDIA_SECONDS", 3)
+        monkeypatch.setattr(world.service._remote_speech, "_max_media_seconds", 3)
     if case == "clip-count":
-        monkeypatch.setattr("mindroom.call_transcripts.remote_speech._MAX_CLIPS", 0)
+        monkeypatch.setattr(world.service._remote_speech, "_max_clips", 0)
     if case == "native":
         call = await world.service.join(ROOM, ANN)
         world.clock.advance(6)
@@ -471,6 +471,55 @@ async def test_other_calls_do_not_queue_and_running_media_counts_against_the_glo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("timed", [True, False], ids=["timed", "untimed"])
+async def test_unavailable_destination_defers_settlement_without_retrying_inline(
+    meeting: tuple[World, _TimedSTT, _Provider],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    timed: bool,
+) -> None:
+    """An unavailable Matrix read postpones even an opted-in call before spending on inference or notes."""
+    world, stt, provider = meeting
+    if not timed:
+        stt.timings = [(0.16, 5)]  # Out of bounds for the four-second upload; no usable word timing.
+    original = await _ended_remote_call(world)
+    remote = world.service._remote_speech
+    assert bool(remote._pending[original.call_id].clips[original.id].words) == timed
+    external_room = world.room.external_room
+    retained_on_read: list[bool] = []
+
+    async def fail_once(room_id: str, user_id: str, *, viewer_id: str | None = None) -> ExternalRoom | None:
+        retained_on_read.append(original.call_id in remote._pending)
+        if len(retained_on_read) == 1:
+            return None
+        return await external_room(room_id, user_id, viewer_id=viewer_id)
+
+    monkeypatch.setattr(world.room, "external_room", fail_once)
+    world.clock.advance(DELAY)
+    await world.tick()
+    assert len(retained_on_read) == 1
+    assert retained_on_read == [timed]
+    assert not provider.calls
+    assert not world.notes.transcripts
+    assert not world.room.transcripts
+    assert remote._used == 0
+    stored = world.store.call(original.call_id)
+    assert stored is not None
+    assert stored.retry_at == world.clock() + 60
+
+    world.clock.advance(59)
+    await world.tick()
+    assert retained_on_read == [timed]
+    world.clock.advance(1)
+    await world.tick()
+    [message] = world.room.transcripts
+    [notes] = world.notes.transcripts
+    assert message.transcript == notes
+    assert [(turn.remote_speaker, turn.text) for turn in message.transcript.turns] == [(None, original.text)]
+    assert not provider.calls
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("slow_check", ["before-provider", "after-provider"])
 async def test_pass_adds_only_a_bounded_preflight_to_ordinary_authorization(
     meeting: tuple[World, _TimedSTT, _Provider],
@@ -552,8 +601,8 @@ async def test_model_removed_during_preflight_never_starts_worker(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("phase", ["pack", "provider"])
-async def test_published_model_removal_stops_work_before_rebinding(
+@pytest.mark.parametrize("phase", ["pack", "provider", "unchanged"])
+async def test_published_config_controls_gated_speaker_work_before_rebinding(  # noqa: PLR0915
     meeting: tuple[World, _TimedSTT, _Provider],
     monkeypatch: pytest.MonkeyPatch,
     phase: str,
@@ -588,7 +637,7 @@ async def test_published_model_removal_stops_work_before_rebinding(
     try:
         await asyncio.wait_for(parked.wait(), 5)
         assert runtime._bound
-        await _ended_remote_call(world)
+        original = await _ended_remote_call(world)
         world.clock.advance(DELAY)
         await world.service.tick()
         await asyncio.wait_for((pack_started if phase == "pack" else provider.started).wait(), 5)
@@ -601,18 +650,26 @@ async def test_published_model_removal_stops_work_before_rebinding(
         assert world.service._remote_speech.lease is lease
         assert not lease.is_set()
 
-        world.config = _config(None)
-        orchestrator._publish_config(ConfigUpdatePlan(new_config=world.config), None)
-        assert lease.is_set()
-        pack_release.set()
-        if phase == "provider":
-            await asyncio.wait_for(provider.stopped.wait(), 2)
+        if phase == "unchanged":
+            world.room.failed_transcript_posts = 1  # Keep the saved split available to check before retry.
+            provider.gate.set()
+        else:
+            world.config = _config(None)
+            orchestrator._publish_config(ConfigUpdatePlan(new_config=world.config), None)
+            assert lease.is_set()
+            pack_release.set()
+            if phase == "provider":
+                await asyncio.wait_for(provider.stopped.wait(), 2)
         await asyncio.wait_for(asyncio.wait([settling]), 5)
-        assert provider.started.is_set() == (phase == "provider")
+        assert provider.started.is_set() == (phase != "pack")
         assert not world.room.transcripts
+        expected_label = 1 if phase == "unchanged" else None
+        if phase == "unchanged":
+            assert [line.remote_speaker for line in world.store.lines(original.call_id)] == [expected_label]
+            world.clock.advance(60)
         await world.tick()
         [message] = world.room.transcripts
-        assert [(turn.remote_speaker, turn.text) for turn in message.transcript.turns] == [(None, "Hello!")]
+        assert [(turn.remote_speaker, turn.text) for turn in message.transcript.turns] == [(expected_label, "Hello!")]
     finally:
         pack_release.set()
         await runtime.stop()

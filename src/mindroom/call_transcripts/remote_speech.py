@@ -24,9 +24,6 @@ __all__ = ["RemoteSpeech"]
 logger = get_logger(__name__)
 _CALL_BYTES = 128 * 1024**2
 _TOTAL_BYTES = 256 * 1024**2
-# The isolated Nemotron child independently enforces the media extent and byte caps.
-_MAX_CLIPS = 4096
-_MAX_MEDIA_SECONDS = 3600
 _MAX_CALLS = 64
 _LIVE_RETENTION = 7200.0
 _ENDED_RETENTION = 90.0
@@ -45,7 +42,9 @@ class _Capture:
 class RemoteSpeech:
     """Own ephemeral media from a newly started call through its one optional worker pass."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_clips: int, max_media_seconds: int) -> None:
+        self._max_clips = max_clips
+        self._max_media_seconds = max_media_seconds
         self._config: Config | None = None
         self._provider: DiarizationProvider | None = None
         self._pending: dict[str, _Capture] = {}
@@ -85,6 +84,15 @@ class RemoteSpeech:
         self.expire(now)
         return call_id in self._pending
 
+    def prepare_settlement(self, call_id: str, now: float) -> bool:
+        """Free expired or untimed captures so they can use ordinary publication authorization."""
+        self.expire(now)
+        if capture := self._pending.get(call_id):
+            if any(clip.words for clip in capture.clips.values()):
+                return True
+            self.discard(call_id)
+        return False
+
     def retain(self, clip: RemoteClip, now: float) -> None:
         """Keep only committed original speech; any overflow drops the whole capture without a tombstone."""
         self.expire(now)
@@ -94,8 +102,8 @@ class RemoteSpeech:
         # Charge media plus its auxiliary Python metadata, including the original text held with the line.
         cost = len(clip.audio) + 256 * len(clip.words) + 4 * len(clip.line.text or "") + 512
         if (
-            len(capture.clips) >= _MAX_CLIPS
-            or capture.seconds + clip.line.seconds > _MAX_MEDIA_SECONDS
+            len(capture.clips) >= self._max_clips
+            or capture.seconds + clip.line.seconds > self._max_media_seconds
             or capture.cost + cost > _CALL_BYTES
             or self._used + cost > _TOTAL_BYTES
         ):
@@ -128,7 +136,7 @@ class RemoteSpeech:
         if (capture := self._pending.pop(call_id, None)) is None:
             return None
         self._used -= capture.cost
-        if self._provider is None or self._active is not None or not any(clip.words for clip in capture.clips.values()):
+        if self._provider is None or self._active is not None:
             return None
         originals = {line.id: line for line in lines if line.kind == "speech" and line.speaker_role == "remote"}
         if originals != {key: clip.line for key, clip in capture.clips.items()}:

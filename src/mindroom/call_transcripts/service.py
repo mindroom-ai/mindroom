@@ -422,7 +422,7 @@ class CallTranscriptService:
         self._settling: dict[str, asyncio.Task[None]] = {}
         """Each call's one task making its Matrix writes, by call, so no call's writes wait for another's."""
         self._written_notes: dict[str, str] = {}
-        self._remote_speech = RemoteSpeech()
+        self._remote_speech = RemoteSpeech(max_clips=Nemotron.MAX_CLIPS, max_media_seconds=Nemotron.MAX_MEDIA_SECONDS)
         self._remote_speaker_passes: set[asyncio.Task[None]] = set()
 
     def accepts_ogg_opus(self) -> bool:
@@ -1152,7 +1152,7 @@ class CallTranscriptService:
     async def _with_remote_speakers(self, call: StoredCall, lines: list[StoredLine]) -> list[StoredLine]:
         """Authorize external settlement, scoping lifecycle cancellation to the optional pre-notes attempt."""
         lease = self._remote_speech.lease
-        if lease is None or not self._remote_speech.collects(call.id, self._clock()):
+        if lease is None or not self._remote_speech.prepare_settlement(call.id, self._clock()):
             await self._external.require(call)
             return lines
         # Cover both Matrix checks, not just inference: invalidation is not a failed write.
@@ -1183,9 +1183,6 @@ class CallTranscriptService:
                 return lines  # No inference ran; the preflight already authorized ordinary publication.
         except TimeoutError:
             pass
-        except CallRefusedError as refusal:
-            if refusal.code != "unavailable":
-                raise
         finally:
             self._remote_speech.discard(call.id)
 
