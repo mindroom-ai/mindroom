@@ -15,7 +15,8 @@ For runs that continue after the client disconnects or the server restarts, use 
 
 ### 1. Choose authentication
 
-For the API-only quickstart, add one of these settings to `~/.mindroom-api/.env` before starting MindRoom, creating the directory and file if needed.
+For the API-only quickstart, create `~/.mindroom-api/` and its `.env` file if needed, and on Unix set owner-only permissions (`0700` for the directory and `0600` for `.env`) before adding any key.
+Add one of the settings below to that file before starting MindRoom.
 For other direct installs, use the `.env` beside your `config.yaml` (`~/.mindroom/.env` on a default fresh install).
 For a container, pass the setting in the [container environment](deployment/docker.md#environment-variables).
 

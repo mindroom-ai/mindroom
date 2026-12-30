@@ -105,7 +105,7 @@ If MindRoom cannot write a required key there, make `.env` writable, supply a ke
 
 Install [uv](https://docs.astral.sh/uv/getting-started/installation/) for `uvx`, or omit `uvx` if `mindroom` is already on your PATH.
 Use a fresh `~/.mindroom-api/` directory so the API-only setup does not share config or storage with MindRoom Chat.
-Before starting, [configure API authentication](https://docs.mindroom.chat/openai-api/#1-choose-authentication) in `~/.mindroom-api/.env`, creating the directory and file if needed.
+Before starting, [configure API authentication](https://docs.mindroom.chat/openai-api/#1-choose-authentication).
 If `MINDROOM_STORAGE_PATH` is exported, unset it before launch or pass `--storage-path` with a separate directory, since the export overrides the default storage path.
 On first run, use an interactive terminal to choose a model provider.
 
