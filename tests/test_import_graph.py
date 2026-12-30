@@ -579,6 +579,11 @@ print(json.dumps({"exports": module.__all__, "loaded": loaded}))
     }
 
 
+def test_custom_calculator_does_not_load_builtin_tools() -> None:
+    """Importing a standalone toolkit must not register the built-in catalog."""
+    _assert_probe_clean("mindroom.custom_tools.calculator", ("mindroom.tools",))
+
+
 def test_builtin_tool_manifest_does_not_import_tool_metadata() -> None:
     """Built-in registration may write registry state without loading runtime metadata."""
     _assert_probe_clean(

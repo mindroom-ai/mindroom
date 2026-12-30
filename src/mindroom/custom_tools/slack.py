@@ -49,7 +49,7 @@ from mindroom.slack.render import (
     slack_display_name,
 )
 from mindroom.tool_system.authoring import Toolkit, tool
-from mindroom.tools.native_helpers import restrict_actions, unexpected_action_args_error
+from mindroom.tool_system.native_helpers import restrict_actions, unexpected_action_args_error
 from mindroom.turn_restrictions import SLACK_WRITE_CAPABILITY
 
 if TYPE_CHECKING:

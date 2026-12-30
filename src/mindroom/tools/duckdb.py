@@ -16,8 +16,7 @@ from mindroom.tool_system.declarations import (
     ToolStatus,
     bool_config_field,
 )
-from mindroom.tool_system.registration import register_tool_with_metadata
-from mindroom.tools.native_helpers import (
+from mindroom.tool_system.native_helpers import (
     UNSET,
     escape_sql_literal,
     first_sql_statement,
@@ -26,6 +25,7 @@ from mindroom.tools.native_helpers import (
     require_non_empty,
     resolve_bool_toggle,
 )
+from mindroom.tool_system.registration import register_tool_with_metadata
 
 __all__ = ["duckdb_tools"]
 
