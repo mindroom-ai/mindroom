@@ -22,7 +22,7 @@ A completed send can share a turn with compatible neighboring messages, so the n
 Rejected: a timer or a per-send state machine that arms the earlier events later, because the receipt lane can signal a completed send using its final event.
 An open submission whose last event is lost cannot interrupt the running reply.
 For a completed Auto send, the judge reads only the last part if it is ordinary text or a prepared voice transcript.
-The turn can still combine modes from all its sources when it dispatches.
+Dispatch combines one mode per send, using Queue for an incomplete submission that reaches its wait limit.
 
 ## Goal
 
