@@ -64,6 +64,7 @@ __all__ = [
     "message_tool_trace",
     "project_reply_text",
     "remap_visible_tool_marker_indices",
+    "render_canonical_tool_markdown",
     "renumbered_tool_trace",
     "serialize_tool_trace",
     "serialize_tool_trace_entry",
@@ -112,6 +113,8 @@ _ROOM_THREADS_KEY_PATTERN = re.compile(
 )
 _TOOL_REF_ICON = "🔧"
 _TOOL_PENDING_MARKER = " ⏳"
+_CANONICAL_MARKER_NAME = re.compile(r"[A-Za-z0-9_-]+")
+_CANONICAL_MARKER_INTRO = re.compile(r"[A-Za-z][A-Za-z0-9 .,!?'-]*")
 _VISIBLE_TOOL_MARKER_LINE_PATTERN = re.compile(r"^\s*🔧 `[^`]+` \[\d+\](?: ⏳)?\s*$")
 # Bounded so an index in untrusted text never reaches int()'s digit limit.
 _VISIBLE_TOOL_MARKER_INDEX_PATTERN = re.compile(r"(?<= \[)\d{1,9}(?=\](?: ⏳)?\s*$)")
@@ -1051,10 +1054,37 @@ def _trace_calls(layer: Mapping[str, Any], version: int) -> dict[int, dict[str, 
 
 def _marker_texts(index: int, event: Mapping[str, Any]) -> tuple[str, str]:
     """Return one call's marker as a body line and as a top-level HTML block, as MindRoom Chat writes them back."""
-    name, pending = event["tool_name"], event.get("type") == "tool_call_started"
+    return _tool_marker_pair(event["tool_name"], index, pending=event.get("type") == "tool_call_started")
+
+
+def _tool_marker_pair(name: str, index: int, *, pending: bool) -> tuple[str, str]:
+    """Render a canonical marker line and its matching HTML paragraph."""
     suffix = f" [{index}]{_TOOL_PENDING_MARKER if pending else ''}"
     code = name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
     return f"{_TOOL_REF_ICON} `{name}`{suffix}", f"<p>{_TOOL_REF_ICON} <code>{code}</code>{suffix}</p>"
+
+
+def render_canonical_tool_markdown(
+    text: str,
+    trace: Sequence[ToolTraceEntry],
+    render_markdown: Callable[[str], str],
+) -> str:
+    """Render exact trace-ordered marker paragraphs without invoking the general Markdown parser on them."""
+    blocks = text.split("\n\n")
+    start = len(blocks) - len(trace)
+    # Only a plain, single-line intro is independent of the markers (e.g. a reference could turn [1] into a link).
+    if start not in (0, 1) or (start and not _CANONICAL_MARKER_INTRO.fullmatch(blocks[0])):
+        return render_markdown(text)
+    html: list[str] = []
+    for index, (block, entry) in enumerate(zip(blocks[start:], trace, strict=True), start=1):
+        if not _CANONICAL_MARKER_NAME.fullmatch(entry.tool_name):
+            return render_markdown(text)
+        line, paragraph = _tool_marker_pair(entry.tool_name, index, pending=entry.type == "tool_call_started")
+        if block != line:
+            return render_markdown(text)
+        html.append(f"{paragraph}\n")
+    intro = render_markdown(blocks[0]) if start else ""
+    return intro + "".join(html)
 
 
 def _body_with_markers(body: str, placed: list[tuple[int, dict[str, Any]]]) -> str | None:

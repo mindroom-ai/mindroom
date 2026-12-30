@@ -75,7 +75,7 @@ from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.native_compaction import replay_basis
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption, restore_owner_run
-from mindroom.participation import ParticipationGate
+from mindroom.participation.gate import ParticipationGate
 from mindroom.providers.identity import model_identity
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from mindroom.approval.card_actions import is_process_active_approval_card
 from mindroom.approval.inbound import maybe_handle_tool_approval_reply
+from mindroom.approval.wait_notice import mark_waiting_for_approval
 from mindroom.coalescing.batch import (
     CoalescingKey,
     PendingEvent,
@@ -75,7 +76,6 @@ from mindroom.timing import (
 )
 from mindroom.turn_record import TurnRecord, canonicalize_turn_record
 from mindroom.turns.facts import command_for, is_voice_echo
-from mindroom.turns.queued_notice import mark_waiting_for_approval
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping

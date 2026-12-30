@@ -25,7 +25,6 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, StrictStr, TypeAdapter
 from starlette.background import BackgroundTask
 
-from mindroom.agent_run_context import append_knowledge_availability_enrichment
 from mindroom.ai import AIStreamChunk, ai_response, stream_agent_response
 from mindroom.ai_run_metadata import reply_cost_usd
 from mindroom.api import config_lifecycle
@@ -60,6 +59,7 @@ from mindroom.config.access import validate_concrete_matrix_user_ids
 from mindroom.constants import TEAM_MODEL_PREFIX
 from mindroom.error_handling import needs_provider_key
 from mindroom.failure_text import failure_text
+from mindroom.knowledge.enrichment import append_knowledge_availability_enrichment
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.provider import TextDelta
@@ -70,7 +70,7 @@ from mindroom.redaction import redact_sensitive_text
 from mindroom.requester_identity import is_human_requester_id, resolve_human_requester_alias
 from mindroom.response_activity import ActiveResponseIdentity  # noqa: TC001 - FastAPI evaluates dependency annotations.
 from mindroom.response_turn import ResponseTurnContext, TurnSinks, detached_turn_context
-from mindroom.routing import suggest_responder
+from mindroom.router.selection import suggest_responder
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.run_storage import TerminalRecord
 from mindroom.teams.envelope import detached_team_cost_usd, detached_team_events, detached_team_token_counts

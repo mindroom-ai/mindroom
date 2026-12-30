@@ -21,8 +21,8 @@ from mindroom.thread_models import (
     set_thread_model_override,
 )
 from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.native_helpers import validate_action_params
 from mindroom.tool_system.tool_function import ToolOutcome
-from mindroom.tools.native_helpers import validate_action_params
 
 if TYPE_CHECKING:
     import nio

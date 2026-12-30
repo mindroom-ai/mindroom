@@ -13,8 +13,8 @@ from mindroom.tool_system.declarations import (
     ToolStatus,
     bool_config_field,
 )
+from mindroom.tool_system.native_helpers import json_dumps, require_non_empty
 from mindroom.tool_system.registration import register_tool_with_metadata
-from mindroom.tools.native_helpers import json_dumps, require_non_empty
 from mindroom.vendor_telemetry import disable_vendor_telemetry
 
 if TYPE_CHECKING:

@@ -14,7 +14,7 @@ from mindroom.oauth.providers import OAuthProviderError
 from mindroom.oauth.service import current_oauth_access_token
 from mindroom.oauth.spotify import spotify_oauth_provider
 from mindroom.tool_system.authoring import Toolkit
-from mindroom.tools.native_helpers import error_json, json_dumps, require_non_empty, safe_path_segment
+from mindroom.tool_system.native_helpers import error_json, json_dumps, require_non_empty, safe_path_segment
 
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths

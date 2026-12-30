@@ -45,13 +45,13 @@ from mindroom.matrix_rtc.call_tools import CallAgentTooling, build_call_tools
 from mindroom.media_inputs import MediaInputs
 from mindroom.memory.auto_flush import _extract_memory_summary
 from mindroom.message_target import MessageTarget
-from mindroom.participation import ParticipationGate
+from mindroom.participation.gate import ParticipationGate
 from mindroom.providers import registry
 from mindroom.providers.assistant_turn import _stamp_model
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.response_turn import TurnSinks
-from mindroom.routing import suggest_responder
-from mindroom.routing_judgment import ResponderSelection
+from mindroom.router.judgment import ResponderSelection
+from mindroom.router.selection import suggest_responder
 from mindroom.runtime_state import clear_api_server_address, set_api_server_address
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
@@ -1237,7 +1237,7 @@ SCENARIOS: dict[str, Scenario] = {
     ),
     **_structured_helper(
         "routing",
-        "mindroom.routing.suggest_responder",
+        "mindroom.router.selection.suggest_responder",
         _routing,
         '{"entity_name": "assistant", "reasoning": "Handbook questions."}',
     ),

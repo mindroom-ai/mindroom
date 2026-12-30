@@ -18,7 +18,6 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom import ai_run_metadata
-from mindroom.agent_run_context import append_knowledge_availability_enrichment
 from mindroom.agents import create_agent
 from mindroom.ai import (
     TurnResult,
@@ -45,6 +44,7 @@ from mindroom.history.types import PreparedHistoryState
 from mindroom.hooks.enrichment import render_enrichment_block, render_system_enrichment_block
 from mindroom.hooks.types import EnrichmentItem
 from mindroom.knowledge.availability import KnowledgeAvailability
+from mindroom.knowledge.enrichment import append_knowledge_availability_enrichment
 from mindroom.knowledge.utils import KnowledgeAvailabilityDetail
 from mindroom.llm.errors import ProviderError, ProviderUnavailable
 from mindroom.llm.events import ToolStarted

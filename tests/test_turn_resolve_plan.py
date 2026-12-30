@@ -20,7 +20,7 @@ from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_TURN_ENDED, EVENT_TURN_RESOLVE_PLAN, TurnPlan, WorkflowPlan
 from mindroom.llm.prompt_cache import PromptCacheStatus
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption
-from mindroom.participation import ParticipationGate
+from mindroom.participation.gate import ParticipationGate
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.script_runs import manager
 from mindroom.thread_models import resolve_thread_model_override

@@ -9,14 +9,26 @@ noticed.
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from mindroom.dispatch_source import (
+    SCHEDULED_SOURCE_KIND,
+    SILENT_SCHEDULE_SOURCE_KIND,
+    automation_origin_from_content,
+    source_kind_from_content,
+)
 from mindroom.logging_config import get_logger
-from mindroom.matrix_content_keys import ROUTE_REVISION_KEY
+from mindroom.matrix_content_keys import (
+    ROUTE_EVENT_TYPE,
+    ROUTE_REVISION_KEY,
+    SCHEDULED_TASK_ID_KEY,
+    SILENT_SCHEDULE_RUN_CONTENT_KEY,
+)
 from mindroom.turn_restrictions import TurnRestrictions, from_legacy_hook_source, parse_turn_restrictions
 
 from . import approval_continuations, turn_rows
-from .identity import agent_of_principal, decode_thread_id, encode_thread_id
+from .identity import agent_of_principal, decode_thread_id, encode_thread_id, matrix_user_of_principal
 from .membership_state import current_membership_epoch
 from .models import RUNTIME_SOURCE_KINDS, TURN_BACKED_KINDS, EventKind, JournalEvent, PendingPage, SemanticConsumer
 from .schema import SETTLED_STATE
@@ -29,6 +41,8 @@ if TYPE_CHECKING:
 __all__ = [
     "TURN_BACKED_KIND_PLACEHOLDERS",
     "TURN_BACKED_KIND_VALUES",
+    "QueuedScheduledWake",
+    "ScheduledWakeEvidence",
     "admitted_membership_owner",
     "admitted_thread_id",
     "claim_semantic_consumer",
@@ -41,6 +55,7 @@ __all__ = [
     "pending_thread_events_after",
     "record_follow_up_turn_restrictions",
     "revise_pending",
+    "scheduled_wake_evidence",
     "settle_many",
     "settle_runtime_sources_of",
     "unsettled_event_ids",
@@ -554,3 +569,106 @@ def _journal_event(row: Row) -> JournalEvent:
             SemanticConsumer(row["semantic_consumer"]) if row["semantic_consumer"] is not None else None
         ),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class QueuedScheduledWake:
+    """One unsettled admission with no durable turn, reply, or approval owner yet."""
+
+    principal_id: str
+    sender: str
+    kind: EventKind
+    source: dict[str, object]
+
+
+@dataclass(frozen=True, slots=True)
+class ScheduledWakeEvidence:
+    """Owned work and, if nothing is owned, copies that have not been selected."""
+
+    owned: bool = False
+    queued: tuple[QueuedScheduledWake, ...] = ()
+
+
+def scheduled_wake_evidence(
+    transaction: Transaction,
+    *,
+    room_id: str,
+    task_id: str,
+    principal_ids: tuple[str, ...],
+    owner_sender: str | None,
+) -> ScheduledWakeEvidence:
+    """Find same-task work in the room's active admissions, without changing replay ownership."""
+    if not principal_ids:
+        return ScheduledWakeEvidence()
+    # A turn is keyed by agent, but the pending admission proves the current login and tenure.
+    # Seek aliases by exact event (the bound range avoids an agent-wide SQLite index walk).
+    principals = ", ".join("(?, ?)" for _ in principal_ids)
+    bindings = tuple(value for principal in principal_ids for value in (principal, agent_of_principal(principal)))
+    rows = transaction.fetchall(
+        f"""
+        WITH principals (principal_id, agent_name) AS (VALUES {principals})
+        SELECT events.event_id, events.principal_id, events.kind, events.sender, events.source_json,
+          (EXISTS (
+              SELECT 1 FROM turns AS turn
+              WHERE turn.agent_name = p.agent_name AND turn.room_id = events.room_id AND NOT turn.completed
+                AND turn.turn_key IN (
+                    SELECT turn_key FROM turn_sources WHERE agent_name = p.agent_name AND event_id = events.event_id
+                    UNION ALL
+                    SELECT turn_key FROM turn_aliases WHERE agent_name = p.agent_name
+                      AND event_id BETWEEN events.event_id AND events.event_id
+                )
+          ) OR EXISTS (
+              SELECT 1 FROM reply_span_sources AS source
+              JOIN reply_spans AS span USING (principal_id, span_id)
+              JOIN reply_messages AS reply USING (principal_id, reply_id)
+              WHERE source.principal_id = events.principal_id AND source.event_id = events.event_id
+                AND reply.last_span_id = span.span_id AND reply.room_id = events.room_id
+                AND reply.membership_epoch = events.membership_epoch AND reply.state IN ('active', 'paused')
+          ) OR EXISTS (
+              SELECT 1 FROM {approval_continuations.HELD_SOURCES}
+              WHERE held_source.principal_id = events.principal_id AND held_source.event_id = events.event_id
+          )) AS owned
+        FROM principals AS p JOIN journal_events AS events USING (principal_id)
+        LEFT JOIN room_membership AS membership ON membership.principal_id = events.principal_id
+          AND membership.room_id = events.room_id
+        WHERE events.state = 'pending' AND events.room_id = ?
+          AND (events.kind = 'route' OR (events.kind IN ('message', 'media', 'schedule_trigger') AND events.sender = ?))
+          AND events.membership_epoch = COALESCE(membership.membership_epoch, 0)
+          AND COALESCE(membership.departure_fenced, 0) = 0
+        """,  # noqa: S608 - generated parameter markers and a fixed join
+        (*bindings, room_id, owner_sender),
+    )
+    queued = []
+    for row in rows:
+        kind = EventKind(row["kind"])
+        if (source := _scheduled_task_wake_source(row, kind, task_id)) is None:
+            continue
+        if row["owned"]:
+            return ScheduledWakeEvidence(owned=True)
+        queued.append(QueuedScheduledWake(row["principal_id"], row["sender"], kind, source))
+    return ScheduledWakeEvidence(queued=tuple(queued))
+
+
+def _scheduled_task_wake_source(row: Row, kind: EventKind, task_id: str) -> dict[str, object] | None:
+    try:
+        source = json.loads(row["source_json"])
+    except (TypeError, ValueError):
+        logger.exception("journal_event_row_unreadable", event_id=row["event_id"])
+        return None
+    content = source.get("content") if isinstance(source, dict) else None
+    if not isinstance(content, dict):
+        return None
+    if kind == EventKind.ROUTE:
+        # Only managed senders enter the journal as routes; this copy must also be addressed here.
+        route = content.get(ROUTE_EVENT_TYPE)
+        if not isinstance(route, dict) or route.get("entity") != matrix_user_of_principal(row["principal_id"]):
+            return None
+    origin = source_kind_from_content(content)
+    if kind == EventKind.SCHEDULE_TRIGGER or (kind == EventKind.ROUTE and origin == SILENT_SCHEDULE_SOURCE_KIND):
+        run = content.get(SILENT_SCHEDULE_RUN_CONTENT_KEY)
+        matches = origin == SILENT_SCHEDULE_SOURCE_KIND and isinstance(run, dict) and run.get("task_id") == task_id
+    else:
+        if kind == EventKind.ROUTE:
+            origin = automation_origin_from_content(content)
+        matches = origin == SCHEDULED_SOURCE_KIND and content.get(SCHEDULED_TASK_ID_KEY) == task_id
+    return source if matches else None
