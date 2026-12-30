@@ -19,8 +19,8 @@ from mindroom.constants import llm_request_log_dir, resolve_session_state_root
 if TYPE_CHECKING:
     from typing import NoReturn
 
+    from mindroom.cli.debug_report_collection import DebugReportSources
     from mindroom.constants import RuntimePaths
-    from mindroom.debug_report import DebugReportSources
 
 __all__ = ["debug_report"]
 
@@ -91,6 +91,7 @@ def _llm_request_log_dir(config_source: dict[str, Any], storage_root: Path) -> P
 
 
 def _resolve_sources(runtime_paths: RuntimePaths, *, require_config: bool = False) -> DebugReportSources:
+    from mindroom.cli.debug_report_collection import DebugReportSources  # noqa: PLC0415
     from mindroom.config.database import (  # noqa: PLC0415
         DatabaseDefaultsConfig,
         StoreDatabaseConfig,
@@ -98,7 +99,6 @@ def _resolve_sources(runtime_paths: RuntimePaths, *, require_config: bool = Fals
     )
     from mindroom.config.matrix import EventJournalConfig  # noqa: PLC0415
     from mindroom.database_runtime import get_pinned_database_settings  # noqa: PLC0415
-    from mindroom.debug_report import DebugReportSources  # noqa: PLC0415
 
     storage_root = runtime_paths.storage_root
     config_source, config_error = _read_config_source(runtime_paths, require_config=require_config)
@@ -185,7 +185,7 @@ def debug_report(
 ) -> None:
     """Collect what MindRoom stored about a reported conversation, as JSON."""
     # CLI help does not need Zstandard.
-    from mindroom.debug_report import build_debug_report, collect_ids  # noqa: PLC0415
+    from mindroom.cli.debug_report_collection import build_debug_report, collect_ids  # noqa: PLC0415
 
     ids = collect_ids(
         _read_report(report) if report is not None else None,

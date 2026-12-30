@@ -14,7 +14,6 @@ import nio
 from mindroom.access_policy import EffectiveRoomPolicy, resolve_room_policy
 from mindroom.entity_resolution import managed_entity_power_user_ids_for_room
 from mindroom.logging_config import get_logger
-from mindroom.managed_avatars import room_avatar_path, root_space_avatar_path
 from mindroom.matrix import state as matrix_state
 from mindroom.matrix.avatar import room_has_avatar, set_room_avatar_from_file
 from mindroom.matrix.client_room_admin import (
@@ -32,6 +31,7 @@ from mindroom.matrix.client_room_admin import (
     join_room,
     leave_room,
 )
+from mindroom.matrix.managed_avatars import room_avatar_path, root_space_avatar_path
 from mindroom.matrix.room_reconciliation import RoomStateSnapshot, read_room_state
 from mindroom.matrix.state import update_matrix_state
 from mindroom.matrix.users import INTERNAL_USER_AGENT_NAME, load_agent_user, login_agent_http_client

@@ -433,12 +433,12 @@ def test_avatar_commands_print_their_errors_whole_on_one_line(narrow_markup_dir:
     text = str(narrow_markup_dir)
 
     with patch(
-        "mindroom.avatar_generation.run_avatar_generation",
+        "mindroom.cli.avatar_generation.run_avatar_generation",
         AsyncMock(side_effect=AvatarGenerationError(f"Cannot write {text}")),
     ):
         generated = _invoke_with_runtime(["avatars", "generate"], cfg).output.splitlines()
     with patch(
-        "mindroom.avatar_generation.set_room_avatars_in_matrix",
+        "mindroom.cli.avatar_generation.set_room_avatars_in_matrix",
         AsyncMock(side_effect=AvatarSyncError(f"Cannot read {text}")),
     ):
         synced = _invoke_with_runtime(["avatars", "sync"], cfg).output.splitlines()
@@ -4064,7 +4064,7 @@ class TestRunErrorHandling:
         _write_minimal_runtime_config(cfg)
 
         with patch(
-            "mindroom.avatar_generation.run_avatar_generation",
+            "mindroom.cli.avatar_generation.run_avatar_generation",
             AsyncMock(side_effect=AvatarGenerationError("Avatar generation failed. See errors above.")),
         ):
             result = _invoke_with_runtime(["avatars", "generate"], cfg)
@@ -4650,7 +4650,7 @@ class TestAvatarsCommands:
         cfg = tmp_path / "config.yaml"
         _write_minimal_runtime_config(cfg)
         run_avatar_generation = AsyncMock()
-        with patch("mindroom.avatar_generation.run_avatar_generation", run_avatar_generation):
+        with patch("mindroom.cli.avatar_generation.run_avatar_generation", run_avatar_generation):
             result = _invoke_with_runtime(["avatars", "generate"], cfg)
         assert result.exit_code == 0
         run_avatar_generation.assert_awaited_once()
@@ -4662,7 +4662,7 @@ class TestAvatarsCommands:
         _write_minimal_runtime_config(cfg)
         run_avatar_generation = AsyncMock()
 
-        with patch("mindroom.avatar_generation.run_avatar_generation", run_avatar_generation):
+        with patch("mindroom.cli.avatar_generation.run_avatar_generation", run_avatar_generation):
             result = _invoke_with_runtime(["avatars", "generate", "--force"], cfg)
 
         assert result.exit_code == 0
@@ -4675,7 +4675,7 @@ class TestAvatarsCommands:
         _write_minimal_runtime_config(cfg)
         set_room_avatars_in_matrix = AsyncMock()
 
-        with patch("mindroom.avatar_generation.set_room_avatars_in_matrix", set_room_avatars_in_matrix):
+        with patch("mindroom.cli.avatar_generation.set_room_avatars_in_matrix", set_room_avatars_in_matrix):
             result = _invoke_with_runtime(["avatars", "sync"], cfg)
 
         assert result.exit_code == 0
@@ -4688,7 +4688,7 @@ class TestAvatarsCommands:
         _write_minimal_runtime_config(cfg)
         set_room_avatars_in_matrix = AsyncMock()
 
-        with patch("mindroom.avatar_generation.set_room_avatars_in_matrix", set_room_avatars_in_matrix):
+        with patch("mindroom.cli.avatar_generation.set_room_avatars_in_matrix", set_room_avatars_in_matrix):
             result = _invoke_with_runtime(["avatars", "sync", "--force"], cfg)
 
         assert result.exit_code == 0
@@ -4700,7 +4700,7 @@ class TestAvatarsCommands:
         cfg = tmp_path / "config.yaml"
         _write_minimal_runtime_config(cfg)
         with patch(
-            "mindroom.avatar_generation.set_room_avatars_in_matrix",
+            "mindroom.cli.avatar_generation.set_room_avatars_in_matrix",
             AsyncMock(side_effect=RuntimeError("boom")),
         ):
             result = _invoke_with_runtime(["avatars", "sync"], cfg)
@@ -4717,7 +4717,7 @@ class TestAvatarsCommands:
         cfg = tmp_path / "config.yaml"
         _write_minimal_runtime_config(cfg)
         with patch(
-            "mindroom.avatar_generation.set_room_avatars_in_matrix",
+            "mindroom.cli.avatar_generation.set_room_avatars_in_matrix",
             AsyncMock(side_effect=AvatarSyncError("No router account found in Matrix state.")),
         ):
             result = _invoke_with_runtime(["avatars", "sync"], cfg)

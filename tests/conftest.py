@@ -1022,7 +1022,7 @@ def _watch_test_defaults(
     )
     patch_when_loaded("mindroom.live_frames.subagents", patch_subagent_frames)
     patch_when_loaded(
-        "mindroom.managed_avatars",
+        "mindroom.matrix.managed_avatars",
         lambda module: patcher.setattr(module, "_download_stock_avatar", _offline_stock_avatar),
     )
     patch_when_loaded("mindroom.providers.pipeline.connectivity", patch_connectivity)

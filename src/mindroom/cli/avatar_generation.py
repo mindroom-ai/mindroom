@@ -24,8 +24,8 @@ from mindroom.constants import ROUTER_AGENT_NAME, resolve_avatar_path, workspace
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.error_handling import AvatarGenerationError, AvatarSyncError
 from mindroom.logging_config import get_logger
-from mindroom.managed_avatars import clear_failed_stock_downloads, room_avatar_path, root_space_avatar_path
 from mindroom.matrix.avatar import room_has_avatar, set_room_avatar_from_file
+from mindroom.matrix.managed_avatars import clear_failed_stock_downloads, room_avatar_path, root_space_avatar_path
 from mindroom.matrix.state import MatrixState, get_room_id, matrix_state_for_runtime
 from mindroom.matrix.users import create_agent_http_client
 from mindroom.model_defaults import OPENAI_AVATAR_IMAGE, OPENAI_AVATAR_PROMPT
@@ -42,7 +42,7 @@ if TYPE_CHECKING:
 
 __all__ = ["run_avatar_generation", "set_room_avatars_in_matrix"]
 
-logger = get_logger(__name__)
+logger = get_logger("mindroom.avatar_generation")
 
 _PROMPT_MODEL = OPENAI_AVATAR_PROMPT
 _IMAGE_MODEL = OPENAI_AVATAR_IMAGE

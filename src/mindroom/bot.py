@@ -97,12 +97,12 @@ from .journal_dispatch import (
 )
 from .knowledge.utils import KnowledgeAccessSupport
 from .logging_config import get_logger
-from .managed_avatars import ensure_entity_avatar
 from .matrix.client_room_admin import get_joined_rooms
 from .matrix.client_session import PermanentMatrixStartupError
 from .matrix.conversation_hydration import ConversationHydrator
 from .matrix.conversation_reads import ConversationReader
 from .matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
+from .matrix.managed_avatars import ensure_entity_avatar
 from .matrix.relation_lookup import RelationLookup
 from .reaction_dispatch import ReactionDispatcher, ReactionDispatcherDeps
 from .reply_scope import ReplyRuntime

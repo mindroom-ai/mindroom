@@ -15,11 +15,9 @@ from typing import TYPE_CHECKING
 import pytest
 from typer.testing import CliRunner
 
-from mindroom import debug_report as debug_report_module
+from mindroom.cli import debug_report_collection as debug_report_module
 from mindroom.cli.debug_report import _resolve_sources
-from mindroom.cli.main import app
-from mindroom.constants import resolve_runtime_paths
-from mindroom.debug_report import (
+from mindroom.cli.debug_report_collection import (
     DebugReportSources,
     _postgres_query,
     _read_journal,
@@ -30,6 +28,8 @@ from mindroom.debug_report import (
     build_debug_report,
     collect_ids,
 )
+from mindroom.cli.main import app
+from mindroom.constants import resolve_runtime_paths
 from mindroom.event_journal.opening import _event_journal_sqlite_path
 from mindroom.event_journal.schema import POSTGRES_DIALECT, SQLITE_DIALECT, schema_statements
 from mindroom.history.session_context import _team_scope_state_root

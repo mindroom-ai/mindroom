@@ -191,7 +191,7 @@ _.postgres_sessions  # TypedDict key accessed by setdefault (src/mindroom/knowle
 _.handle_endtag  # unused method (src/mindroom/matrix/message_builder.py)
 _._normalize_set_at  # unused method (src/mindroom/thread_tags.py)
 _._normalize_data  # unused method (src/mindroom/thread_tags.py)
-installed_at  # serialized lock provenance field (src/mindroom/plugin_install.py)
+installed_at  # serialized lock provenance field (src/mindroom/cli/plugin_install.py)
 _.validate_chunking  # unused method (src/mindroom/config/agent.py, src/mindroom/config/knowledge.py)
 _.validate_poll_interval_is_local  # Pydantic model validator (src/mindroom/config/knowledge.py)
 _.validate_private_context_files  # unused method (src/mindroom/config/agent.py)

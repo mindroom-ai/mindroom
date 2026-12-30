@@ -2231,7 +2231,7 @@ visibility = [
     "mindroom.providers.openai",
     "mindroom.reactive_triggers.external_sources",
     "mindroom.usage.provider_accounts",
-    "mindroom.avatar_generation",
+    "mindroom.cli.avatar_generation",
 ]
 
 [[interfaces]]
@@ -6620,7 +6620,7 @@ depends_on = [
     "mindroom.matrix.avatar",
     "mindroom.access_policy",
     "mindroom.logging_config",
-    "mindroom.managed_avatars",
+    "mindroom.matrix.managed_avatars",
     "mindroom.matrix_filtered_state",
 ]
 
@@ -10088,7 +10088,7 @@ depends_on = [
     "mindroom.background_tasks",
     "mindroom.entity_rooms",
     "mindroom.logging_config",
-    "mindroom.managed_avatars",
+    "mindroom.matrix.managed_avatars",
     "mindroom.message_target",
     "mindroom.response_shutdown_diagnostics",
     "mindroom.runtime_shutdown",
@@ -10322,8 +10322,8 @@ visibility = ["mindroom.cli.main"]
 path = "mindroom.cli.plugins"
 depends_on = [
     "mindroom.cli.config",
-    "mindroom.plugin_check",
-    "mindroom.plugin_install",
+    "mindroom.cli.plugin_check",
+    "mindroom.cli.plugin_install",
 ]
 visibility = ["mindroom.cli.main"]
 
@@ -10431,7 +10431,7 @@ depends_on = [
     "mindroom.event_journal.opening",
     "mindroom.matrix.provisioning_env",
     "mindroom.orchestrator",
-    "mindroom.avatar_generation",
+    "mindroom.cli.avatar_generation",
     "mindroom.error_handling",
     "mindroom.frontend_assets",
     "mindroom.startup_errors",
@@ -11176,7 +11176,7 @@ expose = [
 ]
 
 [[modules]]
-path = "mindroom.plugin_check"
+path = "mindroom.cli.plugin_check"
 depends_on = [
     "mindroom.config.main",
     "mindroom.constants",
@@ -11188,12 +11188,12 @@ depends_on = [
     "mindroom.tool_system.settings",
     "mindroom.hooks.decorators",
 ]
-visibility = ["mindroom.cli.plugins", "mindroom.plugin_install"]
+visibility = ["mindroom.cli.plugins", "mindroom.cli.plugin_install"]
 
 [[modules]]
-path = "mindroom.plugin_install"
+path = "mindroom.cli.plugin_install"
 depends_on = [
-    "mindroom.plugin_check",
+    "mindroom.cli.plugin_check",
 ]
 visibility = ["mindroom.cli.plugins"]
 
@@ -11979,7 +11979,7 @@ visibility = [
     "mindroom.custom_tools.browser",
     "mindroom.custom_tools.filesystem",
     "mindroom.worker_computer.mcp_provider",
-    "mindroom.managed_avatars",
+    "mindroom.matrix.managed_avatars",
 ]
 
 [[modules]]
@@ -14812,7 +14812,7 @@ path = "mindroom.cli.response_activity"
 depends_on = ["mindroom.cli.api", "mindroom.cli.config", "mindroom.response_activity"]
 
 [[modules]]
-path = "mindroom.debug_report"
+path = "mindroom.cli.debug_report_collection"
 depends_on = [
     "mindroom.constants",
     "mindroom.run_metadata_keys",
@@ -14832,7 +14832,7 @@ depends_on = [
     "mindroom.config.yaml_includes",
     "mindroom.constants",
     "mindroom.database_runtime",
-    "mindroom.debug_report",
+    "mindroom.cli.debug_report_collection",
 ]
 visibility = ["mindroom.cli.main"]
 
@@ -16881,7 +16881,7 @@ visibility = ["mindroom.detached_run", "mindroom.headless", "mindroom.orchestrat
 [[modules]]
 path = "mindroom.storage_format"
 depends_on = ["mindroom.constants", "mindroom.logging_config", "mindroom.path_confinement", "mindroom.startup_errors"]
-visibility = ["mindroom.debug_report", "mindroom.headless", "mindroom.cli.config_bundle", "mindroom.cli.doctor", "mindroom.cli.main", "mindroom.orchestration.agent_state_migration", "mindroom.orchestration.storage_preparation", "mindroom.orchestrator", "mindroom.workers.backends.docker"]
+visibility = ["mindroom.cli.debug_report_collection", "mindroom.headless", "mindroom.cli.config_bundle", "mindroom.cli.doctor", "mindroom.cli.main", "mindroom.orchestration.agent_state_migration", "mindroom.orchestration.storage_preparation", "mindroom.orchestrator", "mindroom.workers.backends.docker"]
 
 # Stable startup gate and bridge metadata, including the release-invariant checks exercised by CI.
 [[interfaces]]
@@ -22296,7 +22296,7 @@ depends_on = [
 ]
 
 [[modules]]
-path = "mindroom.avatar_generation"
+path = "mindroom.cli.avatar_generation"
 depends_on = [
     "mindroom.ai_policy",
     "mindroom.cli.config",
@@ -22305,7 +22305,7 @@ depends_on = [
     "mindroom.credentials.environment",
     "mindroom.error_handling",
     "mindroom.logging_config",
-    "mindroom.managed_avatars",
+    "mindroom.matrix.managed_avatars",
     "mindroom.matrix.avatar",
     "mindroom.matrix.state",
     "mindroom.matrix.users",
@@ -22803,7 +22803,7 @@ path = "mindroom.logging_config"
 depends_on = ["mindroom.redaction"]
 
 [[modules]]
-path = "mindroom.managed_avatars"
+path = "mindroom.matrix.managed_avatars"
 depends_on = [
     "mindroom.atomic_file",
     "mindroom.bounded_bytes",
@@ -22866,7 +22866,7 @@ depends_on = [
     "mindroom.durable_write",
     "mindroom.file_locks",
     "mindroom.logging_config",
-    "mindroom.managed_avatars",
+    "mindroom.matrix.managed_avatars",
     "mindroom.matrix.avatar",
     "mindroom.matrix.client_room_admin",
     "mindroom.matrix.identity",
