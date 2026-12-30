@@ -181,7 +181,7 @@ def escape_sql_literal(value: str) -> str:
 
 def first_sql_statement(query: str, parse: Callable[[str], list[Statement]]) -> str:
     """Keep the first DuckDB statement and unwrap backticks only around the whole query."""
-    from duckdb import ParserException, token_type, tokenize  # noqa: PLC0415
+    import duckdb  # noqa: PLC0415 - keep DuckDB optional for non-SQL toolkits
 
     sql = query.strip()
     for wrapper in ("```", "`"):
@@ -189,27 +189,28 @@ def first_sql_statement(query: str, parse: Callable[[str], list[Statement]]) -> 
             sql = sql.removeprefix(wrapper).removesuffix(wrapper).strip()
             break
 
+    if sql.startswith(";"):
+        return ""
     if ";" not in sql:
         return sql
 
-    # The parser skips empty statements; the tokenizer marks the leading separator in UTF-8 bytes.
+    # Keep the separator so DuckDB can normalize Unicode spaces immediately before it.
     sql_bytes = sql.encode("utf-8")
-    tokens = tokenize(sql)
-    first = next((offset for offset, token in tokens if token != token_type.comment), None)
-    if first is not None and sql_bytes.startswith(b";", first):
-        return ""
-
+    end = next(
+        (
+            offset + 1
+            for offset, token in duckdb.tokenize(sql)
+            if token == duckdb.token_type.operator and sql_bytes.startswith(b";", offset)
+        ),
+        len(sql_bytes),
+    )
     try:
-        statements = parse(sql)
-    except ParserException:
-        # If the suffix is malformed, retry just the prefix identified by the tokenizer.
-        separator = next(
-            (offset for offset, token in tokens if token == token_type.operator and sql_bytes.startswith(b";", offset)),
-            None,
-        )
-        if separator is None:
+        statements = parse(sql_bytes[:end].decode("utf-8"))
+    except duckdb.ParserException:
+        # The parser may recognize quoted text that the tokenizer split at an internal semicolon.
+        if end == len(sql_bytes):
             raise
-        statements = parse(sql_bytes[:separator].decode("utf-8"))
+        statements = parse(sql)
     return statements[0].query.strip() if statements else ""
 
 
