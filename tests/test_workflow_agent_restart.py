@@ -22,6 +22,7 @@ from mindroom.approval import manager as approval_manager
 from mindroom.config.matrix import MatrixSyncConfig
 from mindroom.delegation import continuation
 from mindroom.delegation.background import delegation_child
+from mindroom.delegation.lifecycle import bot_in_room
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.llm.messages import is_context_gauge_message
 from mindroom.llm.usage import Decoded
@@ -1226,6 +1227,71 @@ async def test_agent_of_a_run_that_was_cancelled_while_jobs_were_off_is_not_cont
 
     await wait_for_status(stack.jobs, job_id, "interrupted")
     assert (model.requests, stack.store.get_run(stack.run_id).state) == ([], WorkflowRunState.CANCELLED)
+
+
+@pytest.mark.asyncio
+async def test_departed_workflow_jobs_room_cannot_restart_a_cached_owner(  # noqa: PLR0915 - one workflow restart.
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unknown membership holds the workflow; confirmed departure stops it even if maintenance still sees the cache."""
+    monkeypatch.setattr(manager_module, "background_script_supervision_supported", lambda: True)
+    with workflow_stack(tmp_path, extra_tools=("workflow",), require_approval=()) as stack:
+        stack.continues = job_coordinator_module._continues
+        await stack.open_jobs()
+        stack.script_agents(monkeypatch)
+        try:
+            source = "def main(args):\n    return None\n"
+            handle = json.loads(await stack.call("workflow_write", action="start", source=source))
+            stack.run_id = handle["run_id"]
+            await stack.until(lambda: stack.store.get_run(stack.run_id).state is WorkflowRunState.RUNNING)
+            await _working(stack, after_append=False)
+            child_id = stack.node_job("@0").job_id
+            attempt = stack.store.get_run(stack.run_id).attempt
+            await stack.restart(kill=True)
+            model = stack.child_script(answer("must not be asked"))
+
+            config, room_id = stack.context.config, stack.context.room_id
+            config.matrix_sync = MatrixSyncConfig(mode="sliding")
+            coordinator = stopped_job_coordinator(stack.jobs, config, stack.context.runtime_paths, stack.context)
+            recipient = coordinator.bot_provider("watcher")
+            assert recipient is not None
+            assert recipient.client is not None
+            cached_room = nio.MatrixRoom(room_id, "@watcher:test")
+            recipient.client.rooms = {room_id: cached_room}
+            recipient.observed_sliding_join.return_value = False
+            roster = AsyncMock(return_value=None)
+            recipient.current_joined_room_ids = roster
+            stack.engine.owner_access = lambda _run: stack.context if bot_in_room(recipient, room_id) else "revoked"
+            waiting = {job.job_id: job for job in stack.jobs.awaiting_continuation()}
+            owner = waiting[handle["job_id"]]
+            assert set(waiting) == {owner.job_id, child_id}
+
+            await coordinator._continue_stopped_jobs(stack.jobs)
+            await asyncio.gather(*coordinator._room_roster_probes.values())
+            await coordinator._continue_stopped_jobs(stack.jobs)
+            assert await stack.recover() == []
+            assert {job.job_id for job in stack.jobs.awaiting_continuation()} == set(waiting)
+            assert stack.store.get_run(stack.run_id).attempt == attempt
+
+            roster.return_value = frozenset()
+            # Let maintenance encounter the stopped owner before the child gets its own next continuation decision.
+            await coordinator._continue_stopped_job(stack.jobs, owner)
+            await asyncio.gather(*coordinator._room_roster_probes.values())
+            await coordinator._continue_stopped_job(stack.jobs, owner)
+            assert [job.job_id for job in stack.jobs.awaiting_continuation()] == [child_id]
+            assert recipient.client.rooms[room_id] is cached_room
+            assert bot_in_room(recipient, room_id) is True
+
+            assert await stack.maintain() == []
+            run = stack.store.get_run(stack.run_id)
+            assert (run.state, run.attempt) == (WorkflowRunState.CANCELLED, attempt)
+            await wait_for_status(stack.jobs, owner.job_id, "cancelled")
+            await wait_for_status(stack.jobs, child_id, "cancelled")
+            assert stack.scripts.launched == []
+            assert model.requests == []
+        finally:
+            await stack.close()
 
 
 @pytest.mark.asyncio

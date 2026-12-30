@@ -66,7 +66,8 @@ What the feature does and how to configure it is on [Agent Orchestration](../too
   The worker checks Sliding Sync membership and retention in the background so slow Matrix reads do not delay unrelated work.
   To continue a stopped room-only workflow child, the target's bot must independently observe its own join, but need not be ready to deliver the job's reply.
   It requests observation of a retained joined room before continuing the job.
-  A confirmed departure or a bot that failed to start for good ends the job interrupted; an unresolved room or a late bot keeps it waiting.
+  A confirmed departure cancels a workflow job so maintenance stops the run; other jobs end interrupted.
+  A bot that failed to start for good ends the job interrupted; an unresolved room or a late bot keeps it waiting.
   The runtime rechecks the bot, room, and requester's access before launching the saved continuation.
   Once room readiness and any required target join are established, unresolved requester access ends the job interrupted after 10 minutes in that process; confirmed revocation cancels it.
   The child is sent `SUBAGENT_RESTART_CONTINUATION_PROMPT` with tool guidance, what the cut-short turn was sent, and an account of its cut-short run's calls, the one a replayed reply's prompt gets of its stopped attempt, after its history; what the turn was sent and the account are each bounded.

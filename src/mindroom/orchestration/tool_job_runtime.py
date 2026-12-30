@@ -67,6 +67,7 @@ from mindroom.tool_jobs.publication import JobStatePublisher
 from mindroom.tool_jobs.runtime import (
     DESKTOP_PAIRING_REF_KEY,
     BackgroundJob,
+    BackgroundOutcome,
     JobAccessError,
     JobGrant,
     JobRecoveryBlockedError,
@@ -96,7 +97,6 @@ if TYPE_CHECKING:
     from mindroom.tool_jobs.conversation_key import ConversationKey
     from mindroom.tool_jobs.execution_authority import JobTool
     from mindroom.tool_jobs.instances import ToolJobInstance
-    from mindroom.tool_jobs.runtime import BackgroundOutcome
     from mindroom.tool_system.plugins import ConfigPlugins
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -744,9 +744,10 @@ class ToolJobRuntimeCoordinator:
         if ready is None:
             return
         bot, still_ready = ready
-        if isinstance(bot, str):
-            logger.info("Subagent job ends instead of continuing after a restart", job_id=job.job_id, reason=bot)
-            await runtime.continue_stopped(job.job_id, None, still_ready=still_ready)
+        if isinstance(bot, (str, BackgroundOutcome)):
+            reason, outcome = (bot, None) if isinstance(bot, str) else (bot.result, bot)
+            logger.info("Subagent job ends instead of continuing after a restart", job_id=job.job_id, reason=reason)
+            await runtime.continue_stopped(job.job_id, outcome, still_ready=still_ready)
             return
         context = self._conversation_context(bot, job)
         if context is None:
@@ -785,7 +786,7 @@ class ToolJobRuntimeCoordinator:
     async def _ready_bot(  # noqa: C901, PLR0911 - keep transport guards with the decisions they validate.
         self,
         job: BackgroundJob,
-    ) -> tuple[AgentBot | str, _TransportReady | None] | None:
+    ) -> tuple[AgentBot | str | BackgroundOutcome, _TransportReady | None] | None:
         """Resolve transport readiness, keeping any room decision guarded until it is acted on."""
         recipient = job.owner.recipient
         if self.entity_unavailable(recipient):
@@ -823,7 +824,9 @@ class ToolJobRuntimeCoordinator:
             async def still_departed() -> bool:
                 return current() and joined_here() is False
 
-            return f"the bot of {recipient!r} is no longer in the job's room", still_departed
+            reason = f"the bot of {recipient!r} is no longer in the job's room"
+            # Cancellation tells workflow maintenance to stop the owned run rather than launch it from cached state.
+            return (BackgroundOutcome("cancelled", reason) if job.kind == "workflow" else reason), still_departed
         if joined is None or (
             sliding and not (self._room_retained(source, room_id, config, current) and await still_ready())
         ):
