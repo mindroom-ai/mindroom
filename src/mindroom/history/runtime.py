@@ -84,7 +84,7 @@ from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.session_storage.lanes import run_session_storage_operation
-from mindroom.timing import timed
+from mindroom.timing import mark_pipeline_timing, start_first_model_preparation, timed
 from mindroom.tool_system.runtime_context import payload_logging_vetoed
 
 if TYPE_CHECKING:
@@ -606,7 +606,9 @@ async def prepare_scope_history(
     model = sizer.model
     execution_plan = resolved_inputs.execution_plan
     # Encoding a long prompt would stall the replies sharing the event loop.
+    sizing_timing = start_first_model_preparation(pipeline_timing, "static_request_sizing_start")
     static_tokens, policy_static_tokens = await asyncio.to_thread(frame_static_tokens, model, frame)
+    mark_pipeline_timing(sizing_timing, "static_request_sizing_ready")
     persisted_replay_disabled = max_persisted_messages is not None and max_persisted_messages <= 0
     whole_history_allowed = max_persisted_messages is None
     native_allowed = allow_native_compaction and whole_history_allowed and not frame.request().has_ephemeral_messages

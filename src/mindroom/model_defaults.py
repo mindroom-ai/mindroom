@@ -201,7 +201,7 @@ OPENAI_TRANSCRIPTION = "gpt-transcribe"
 _OPENROUTER_OPENAI_TRANSCRIPTION = f"openai/{OPENAI_TRANSCRIPTION}"
 OPENAI_TTS = "gpt-realtime-2.1-mini"
 # Model and compatible voice for the OpenRouter starter.
-OPENROUTER_TTS_PRESET = ("hexgrad/kokoro-82m", "af_heart")
+OPENROUTER_TTS_PRESET = ("elevenlabs/eleven-v4-turbo", "sarah")
 OPENAI_LIVE_NATIVE_VIDEO = "gpt-live-1.2"
 OPENAI_IMAGE = "gpt-image-2.6-sunburst"
 OPENAI_AVATAR_IMAGE = OPENAI_IMAGE
