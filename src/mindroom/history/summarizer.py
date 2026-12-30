@@ -51,6 +51,7 @@ from mindroom.native_compaction import checkpoint_tail, iter_readable_checkpoint
 from mindroom.providers import registry as provider_registry
 from mindroom.timing import timed
 from mindroom.token_counting.counts import count, utf8_byte_bound
+from mindroom.token_counting.families import family_token_upper_bound
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator, Sequence
@@ -792,7 +793,7 @@ async def summarize_runs(
                 compacted_runs=remaining[:1],
                 max_input_tokens=route.input_budget_tokens if budget is None else budget,
                 history_settings=summarizer.history_settings,
-                token_estimator=lambda text, route=route: max(route.estimate(text), utf8_byte_bound(text)),
+                token_estimator=lambda text, route=route: max(route.estimate(text), family_token_upper_bound(text)),
             )
             if not next_input.included_runs or not await on_intermediate_chunk(chunk):
                 on_intermediate_chunk = None

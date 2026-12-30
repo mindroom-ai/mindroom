@@ -110,7 +110,7 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
   A conversation's first turn has no stored history yet, but its fold is still scoped.
 - A scoped mid-turn fold can save an intermediate XML summary only when it covers whole runs from the start of the stored history and fits the reply's history budget on its own.
   The summary and the uncovered suffix together must not exceed the estimated size of the original replay projection; this does not guarantee a fit under a later replay policy.
-  The saved summary must leave room for at least an excerpt of the next run in the smallest planned summary route's XML input budget, using both a UTF-8 byte bound and the serving route's token estimate because a restart can change routes or start with a cold tokenizer.
+  The saved summary must leave room for at least an excerpt of the next run in the smallest planned summary route's XML input budget, with headroom for both the serving route's estimate and the largest tokenizer-family margin because a restart can change routes or warm a previously cold tokenizer.
   Focused compaction and requests that did not replay the full stored basis do not save intermediate rows.
   Any configured or effective replay limit, including a scheduled message cap that the current history fits within, disables intermediate rows because a later replay can drop older messages but keep their summary.
   A turn paused in the same session blocks further intermediate rows without invalidating an otherwise valid final fold.

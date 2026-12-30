@@ -5970,6 +5970,7 @@ depends_on = [
     "mindroom.native_compaction",
     "mindroom.providers.registry",
     "mindroom.token_counting.counts",
+    "mindroom.token_counting.families",
     "mindroom.logging_config",
     "mindroom.timing",
     "mindroom.history.summary_focus",
@@ -17613,7 +17614,7 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.token_counting.families"
-depends_on = ["mindroom.llm", "mindroom.logging_config"]
+depends_on = ["mindroom.llm", "mindroom.logging_config", "mindroom.token_counting.counts"]
 
 [[modules]]
 path = "mindroom.token_counting.requests"
