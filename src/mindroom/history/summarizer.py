@@ -112,6 +112,8 @@ class Summarizer:
     model: SummaryModel
     # The configured primary's budget after focus, even if a fallback was promoted.
     primary_input_budget_tokens: int = field(kw_only=True)
+    # The smallest planned budget, even if that route isn't available to this attempt.
+    checkpoint_input_budget_tokens: int | None = field(default=None, kw_only=True)
     prompt: str
     timeout_seconds: float
     history_settings: ResolvedHistorySettings
@@ -326,6 +328,10 @@ def load_summarizer(  # noqa: C901 - Keep route planning and initial provider pr
         scope,
         on_usage,
         primary_input_budget_tokens=primary_budget,
+        checkpoint_input_budget_tokens=focused_summary_budget(
+            min([plan.summary_input_budget_tokens, *(fb.input_budget_tokens for fb in plan.compaction_fallbacks)]),
+            steer,
+        ),
         fallbacks=tuple(fallbacks),
         on_model_attempt=on_model_attempt,
         focus_tokens=plan.summary_input_budget_tokens - primary_budget,
@@ -777,15 +783,16 @@ async def summarize_runs(
         summary, serving_name = chunk.summary, chunk.model_name
         remaining = remaining[len(chunk.included_runs) :]
         if remaining and on_intermediate_chunk is not None:
-            # A saved summary must leave room for fresh history after XML escaping.
+            # A restart can select another route or start with a cold tokenizer.
             route = state.current_model
+            budget = summarizer.checkpoint_input_budget_tokens
             next_input = await asyncio.to_thread(
                 build_summary_input,
                 previous_summary=replayed_summary_text(summary),
                 compacted_runs=remaining[:1],
-                max_input_tokens=route.input_budget_tokens,
+                max_input_tokens=route.input_budget_tokens if budget is None else budget,
                 history_settings=summarizer.history_settings,
-                token_estimator=route.estimate,
+                token_estimator=lambda text, route=route: max(route.estimate(text), utf8_byte_bound(text)),
             )
             if not next_input.included_runs or not await on_intermediate_chunk(chunk):
                 on_intermediate_chunk = None
