@@ -32,6 +32,7 @@ on:
       - "src/mindroom/cli/plugin_check.py"
       - "src/mindroom/providers/registry.py"
       - "src/mindroom/public_fetch.py"
+      - "src/mindroom/reactive_triggers/event_sources.py"
       - "src/mindroom/run_metadata_keys.py"
       - "src/mindroom/thread_tags.py"
       - "src/mindroom/tool_system/**"

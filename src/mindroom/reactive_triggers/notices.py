@@ -19,12 +19,6 @@ from aiohttp import ClientError
 
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.constants import EXACT_MENTIONS_KEY, HOOK_MESSAGE_RECEIVED_DEPTH_KEY, HOOK_SOURCE_KEY, SKIP_MENTIONS_KEY
-from mindroom.event_sources import (
-    EventSourceNoticeError,
-    EventSourceNoticeReceipt,
-    EventSourceReceiptReadError,
-    event_source_hook_source,
-)
 from mindroom.matrix.client_delivery import (
     DeliveredMatrixEvent,
     MatrixDeliveryFailure,
@@ -37,6 +31,12 @@ from mindroom.matrix.message_builder import build_message_content
 from mindroom.matrix.provenance import FrozenContent, TurnOutput
 from mindroom.matrix.reserved_content import validate_plugin_content_keys
 from mindroom.matrix.state import resolve_room_id
+from mindroom.reactive_triggers.event_sources import (
+    EventSourceNoticeError,
+    EventSourceNoticeReceipt,
+    EventSourceReceiptReadError,
+    event_source_hook_source,
+)
 from mindroom.reactive_triggers.matching import EVENT_SOURCE_NOTICE_KEY
 from mindroom.reactive_triggers.script_check import read_owner_joined
 from mindroom.reactive_triggers.store import FIRING_RETENTION_SECONDS, ReactiveTriggerStoreError
@@ -53,7 +53,7 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.event_sources import EventSourceEmitter
+    from mindroom.reactive_triggers.event_sources import EventSourceEmitter
     from mindroom.reactive_triggers.store import EventSourceNoticeKey, ReactiveTriggerStore
 
 __all__ = ["EventSourceNoticeLock", "EventSourceNotices"]

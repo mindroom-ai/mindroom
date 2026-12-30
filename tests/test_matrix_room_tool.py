@@ -31,7 +31,6 @@ from mindroom.custom_tools.matrix_room_threads import _check_questions, _extra_p
 from mindroom.custom_tools.room_read_history import read_room_history_window
 from mindroom.event_journal import approval_signals
 from mindroom.event_journal.approval_signals import PausedReply
-from mindroom.event_sources import EventSourceAccessDenial, EventSourceRegistry
 from mindroom.interactive_models import InteractivePrompt, interactive_prompt_content
 from mindroom.matrix import room_thread_reads
 from mindroom.matrix.client_visible_messages import RawRoomEventResponse, ResolvedVisibleMessage, latest_visible_sources
@@ -41,6 +40,7 @@ from mindroom.matrix.state import MatrixState
 from mindroom.matrix_content_keys import ROOM_THREAD_MODE_EVENT_TYPE, SCHEDULED_TASK_EVENT_TYPES
 from mindroom.matrix_filtered_state import AUTHORIZATION_STATE_TYPES
 from mindroom.message_target import MessageTarget
+from mindroom.reactive_triggers.event_sources import EventSourceAccessDenial, EventSourceRegistry
 from mindroom.reactive_triggers.store import ReactiveTriggerStore
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
 from mindroom.tool_system.metadata import get_tool_by_name

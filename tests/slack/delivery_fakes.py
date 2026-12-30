@@ -52,7 +52,7 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
     from mindroom.constants import RuntimePaths
-    from mindroom.event_sources import EventSourceEmitter
+    from mindroom.reactive_triggers.event_sources import EventSourceEmitter
     from mindroom.slack.turns import DeliveryResult
 
 TEAM = "T0123ABCD"

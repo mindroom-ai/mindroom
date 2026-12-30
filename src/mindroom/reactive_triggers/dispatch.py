@@ -22,11 +22,6 @@ from mindroom.constants import (
 )
 from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND
 from mindroom.entity_resolution import configured_routable_entity_names_for_room
-from mindroom.event_sources import (
-    EventSourceContext,
-    event_source_hook_source,
-    github_pr_hook_source,
-)
 from mindroom.external_triggers.policy import is_source_subscriber_allowed
 from mindroom.hooks.sender import send_matrix_message
 from mindroom.logging_config import get_logger
@@ -35,6 +30,11 @@ from mindroom.matrix.mentions import format_entity_mention
 from mindroom.matrix.room_reconciliation import RoomStateSnapshot, read_room_state
 from mindroom.matrix.source_provenance import TurnSource
 from mindroom.matrix_content_keys import REACTIVE_TRIGGER_ID_KEY, TRIGGER_HEALTH_KEY, TRIGGER_HEALTH_SOURCE_KIND
+from mindroom.reactive_triggers.event_sources import (
+    EventSourceContext,
+    event_source_hook_source,
+    github_pr_hook_source,
+)
 from mindroom.reactive_triggers.external_sources import check_external_event_source_access
 from mindroom.reactive_triggers.github_pr import check_github_pr_source_access
 from mindroom.reactive_triggers.matching import (
@@ -89,7 +89,7 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.event_sources import EventSourceRegistry
+    from mindroom.reactive_triggers.event_sources import EventSourceRegistry
     from mindroom.reactive_triggers.models import (
         FiringRecord,
         ReactiveTriggerRecord,
