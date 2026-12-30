@@ -29,9 +29,9 @@ from mindroom.matrix.message_content import MXC_TEXT_MAX_BYTES
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn import MidTurnMode
+from mindroom.router.judgment import ResponderSelection
 from mindroom.router.relay import execute_router_relay
 from mindroom.router.route_event import ParsedRoute, build_route_content, parse_route_payload
-from mindroom.routing_judgment import ResponderSelection
 from mindroom.tool_system.tool_function import check_turn_restrictions
 from mindroom.turn_policy import PreparedDispatch
 from mindroom.turn_record import PreparedVoiceSource, SourceDisposition

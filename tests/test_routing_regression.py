@@ -40,9 +40,9 @@ from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE, ROUTE_PROMPT_STRUCTUR
 from mindroom.message_target import MessageTarget
 from mindroom.orchestration.entity_fleet import EntityStartResults
 from mindroom.orchestrator import _MultiAgentOrchestrator
+from mindroom.router.judgment import ResponderSelection
 from mindroom.router.relay import execute_router_relay
-from mindroom.routing import suggest_responder_for_message
-from mindroom.routing_judgment import ResponderSelection
+from mindroom.router.selection import suggest_responder_for_message
 from mindroom.teams.formation import TeamOutcome, TeamResolution
 from mindroom.thread_utils import AgentResponseDecision
 from mindroom.turn_policy import PreparedDispatch, ResponseAction, TurnPolicy, _ResponderAvailability
@@ -360,7 +360,7 @@ async def _admitted_router_relay(router_bot: AgentBot, room: nio.MatrixRoom, eve
 
 
 @pytest.mark.asyncio
-@patch("mindroom.routing.suggest_responder", new_callable=AsyncMock)
+@patch("mindroom.router.selection.suggest_responder", new_callable=AsyncMock)
 async def test_suggest_responder_for_message_returns_aliases_for_actual_ids(
     mock_suggest_responder: AsyncMock,
     tmp_path: Path,
@@ -401,7 +401,7 @@ async def test_suggest_responder_for_message_returns_aliases_for_actual_ids(
 
 
 @pytest.mark.asyncio
-@patch("mindroom.routing.suggest_responder", new_callable=AsyncMock)
+@patch("mindroom.router.selection.suggest_responder", new_callable=AsyncMock)
 async def test_suggest_responder_for_message_keeps_each_human_senders_matrix_id(
     mock_suggest_responder: AsyncMock,
     tmp_path: Path,

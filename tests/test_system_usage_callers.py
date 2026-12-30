@@ -7,11 +7,13 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom import helper_usage, routing, routing_judgment, topic_generator
+from mindroom import helper_usage, topic_generator
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
+from mindroom.router import judgment as routing_judgment
+from mindroom.router import selection as routing
 from mindroom.thread_summary.generation import GeneratedSummary, generate_summary
 from mindroom.usage.stats import collect_admin_usage
 from tests.fakes.scripted_model import ScriptedModel, answer, usage

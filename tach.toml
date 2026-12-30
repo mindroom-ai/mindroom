@@ -1265,8 +1265,8 @@ depends_on = ["mindroom.tool_system.agent_tools"]
 visibility = [
     "mindroom.custom_tools.delegate",
     "mindroom.custom_tools.matrix_agent_discovery",
-    "mindroom.routing",
-    "mindroom.routing_judgment",
+    "mindroom.router.selection",
+    "mindroom.router.judgment",
 ]
 
 [[modules]]
@@ -1354,7 +1354,7 @@ visibility = [
     "mindroom.approval.execution",
     "mindroom.teams",
     "mindroom.teams.formation",
-    "mindroom.routing",
+    "mindroom.router.selection",
     "mindroom.topic_generator",
     "mindroom.thread_summary.generation",
     "mindroom.voice.handler",
@@ -3399,7 +3399,7 @@ depends_on = [
     "mindroom.model_usage",
     "mindroom.response_activity",
     "mindroom.response_turn",
-    "mindroom.routing",
+    "mindroom.router.selection",
     "mindroom.run_storage",
     "mindroom.teams",
     "mindroom.teams.runtime",
@@ -7320,13 +7320,13 @@ visibility = [
 ]
 
 [[modules]]
-path = "mindroom.routing"
+path = "mindroom.router.selection"
 depends_on = [
     "mindroom.llm",
     "mindroom.ai_policy",
     "mindroom.config.judgment_resolution",
     "mindroom.helper_usage",
-    "mindroom.routing_judgment",
+    "mindroom.router.judgment",
     "mindroom.agent_descriptions",
     "mindroom.constants",
     "mindroom.entity_resolution",
@@ -9256,7 +9256,7 @@ visibility = [
     "mindroom.matrix.room_thread_pages",
     "mindroom.reply_turn.enrichment",
     "mindroom.room_activity.note",
-    "mindroom.routing",
+    "mindroom.router.selection",
     "mindroom.thread_export.selection",
     "mindroom.thread_workflow",
     "mindroom.turns.ingress",
@@ -13141,7 +13141,7 @@ expose = [
     "suggest_responder",
     "suggest_responder_for_message",
 ]
-from = ["mindroom.routing"]
+from = ["mindroom.router.selection"]
 
 [[interfaces]]
 expose = [
@@ -17989,7 +17989,7 @@ depends_on = [
 ]
 
 [[modules]]
-path = "mindroom.routing_judgment"
+path = "mindroom.router.judgment"
 depends_on = [
     "mindroom.config.judgment_resolution",
     "mindroom.config.judgment",
@@ -18003,7 +18003,7 @@ depends_on = [
     "mindroom.judgment.state",
     "mindroom.tool_system.plugins",
 ]
-visibility = ["mindroom.routing", "mindroom.router.relay"]
+visibility = ["mindroom.router.selection", "mindroom.router.relay"]
 
 [[modules]]
 path = "mindroom.tools.moviepy_video_tools"
@@ -22913,7 +22913,7 @@ path = "mindroom.router.relay"
 depends_on = [
     "mindroom.matrix.source_provenance",
     "mindroom.router.route_event",
-    "mindroom.routing_judgment",
+    "mindroom.router.judgment",
     "mindroom.teams.formation",
     "mindroom.thread_utils",
     "mindroom.turn_policy",
@@ -22929,7 +22929,7 @@ depends_on = [
     "mindroom.matrix.message_content",
     "mindroom.matrix.room_history_reads",
     "mindroom.mid_turn",
-    "mindroom.routing",
+    "mindroom.router.selection",
     "mindroom.turn_origin",
     "mindroom.turn_record",
     "mindroom.tool_system.runtime_context",
