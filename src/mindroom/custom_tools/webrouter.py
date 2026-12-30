@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from typing import TYPE_CHECKING
 
 from web_router import (
     AllProvidersFailedError,
@@ -15,6 +16,9 @@ from web_router import (
 from mindroom.logging_config import get_logger
 from mindroom.tool_system.authoring import Toolkit, tool
 
+if TYPE_CHECKING:
+    from web_router import SearchResponse
+
 __all__ = ["WebRouterTools"]
 
 logger = get_logger(__name__)
@@ -22,6 +26,8 @@ logger = get_logger(__name__)
 _DEFAULT_MAX_RESULTS = 5
 _MAX_RESULTS = 20
 _MIN_TIMEOUT = 5
+# These group their results by section, in an object; the others send a list.
+_SECTIONED_PROVIDERS = frozenset({"you", "you-mcp"})
 
 
 class WebRouterTools(Toolkit):
@@ -65,11 +71,19 @@ class WebRouterTools(Toolkit):
             for item in response.results
             if item.url
         ]
-        # WebRouter reads some malformed ``results`` fields as no results; the provider's own payload shows the difference.
-        sent = (response.raw or {}).get("results")
-        if not results and (response.results or not (sent is None or isinstance(sent, list))):
+        if not results and (response.results or not _is_empty_answer(response)):
             return "Error: WebRouter returned an unexpected response"
         return json.dumps({"provider": response.provider, "results": results[:limit]}, ensure_ascii=False)
+
+
+def _is_empty_answer(response: SearchResponse) -> bool:
+    """Return whether the provider's own payload has no results, since WebRouter reads some malformed ones that way."""
+    if response.raw is None:
+        return False
+    sent = response.raw.get("results")
+    if response.provider in _SECTIONED_PROVIDERS:
+        return sent is None or isinstance(sent, dict)
+    return sent is None or sent == []
 
 
 def _describe_failure(exc: WebRouterError) -> str:

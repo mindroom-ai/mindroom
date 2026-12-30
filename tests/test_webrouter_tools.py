@@ -55,6 +55,10 @@ def _only(host: str, body: object) -> Callable[[httpx.Request], httpx.Response]:
     )
 
 
+def _mcp(payload: object) -> dict[str, object]:
+    return {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": json.dumps(payload)}]}}
+
+
 def _raise_timeout(request: httpx.Request) -> httpx.Response:
     msg = "slow"
     raise httpx.ReadTimeout(msg, request=request)
@@ -167,11 +171,40 @@ async def test_total_failure_names_providers_but_never_their_text(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("results", ["x", {}, 0, False, ""])
-async def test_one_malformed_answer_is_not_an_empty_result(answer: Any, results: object) -> None:  # noqa: ANN401
-    """A malformed ``results`` field is an error even when every other provider is rate-limited."""
-    answer(_only("api.tavily.com", {"results": results}))
+@pytest.mark.parametrize(
+    "body",
+    [
+        [],
+        "x",
+        {"results": "x"},
+        {"results": {}},
+        {"results": 0},
+        {"results": False},
+        {"results": ""},
+        {"results": ["x"]},
+        {"results": [{"title": "no url"}]},
+    ],
+)
+async def test_one_malformed_answer_is_not_an_empty_result(answer: Any, body: object) -> None:  # noqa: ANN401
+    """A malformed answer is an error even when every other provider is rate-limited."""
+    answer(_only("api.tavily.com", body))
     assert await _toolkit().webrouter_search("q") == "Error: WebRouter returned an unexpected response"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("host", "provider", "body"),
+    [
+        ("api.tavily.com", "tavily", {}),
+        ("api.tavily.com", "tavily", {"results": []}),
+        ("api.you.com", "you-mcp", _mcp({"results": {"web": [], "news": []}})),
+        ("api.you.com", "you-mcp", _mcp({"results": {}})),
+    ],
+)
+async def test_one_empty_answer_is_not_an_error(answer: Any, host: str, provider: str, body: object) -> None:  # noqa: ANN401
+    """An answer without hits is an empty result, also from a provider that groups its results by section."""
+    answer(_only(host, body))
+    assert json.loads(await _toolkit().webrouter_search("q")) == {"provider": provider, "results": []}
 
 
 @pytest.mark.asyncio
