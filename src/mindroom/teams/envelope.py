@@ -9,7 +9,7 @@ leader hooks and storage, yielding raw events rather than a reply document.
 
 from __future__ import annotations
 
-from contextlib import aclosing, contextmanager, nullcontext
+from contextlib import aclosing, contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -39,12 +39,7 @@ from mindroom.hooks.enrichment import render_enrichment_block, render_system_enr
 from mindroom.knowledge.enrichment import append_knowledge_availability_enrichment
 from mindroom.llm.messages import Message, render_transient_context, wake_prompt_event
 from mindroom.llm.provider import ModelRequest, RequestOverrides
-from mindroom.llm.request_context import (
-    RequestAttribution,
-    bind_llm_request_log_context,
-    bind_logging_config,
-    has_bound_logging_config,
-)
+from mindroom.llm.request_context import RequestAttribution, bind_llm_request_log_context
 from mindroom.llm.runs import RunStatus, TeamRunRecord, run_tool_executions
 from mindroom.logging_config import exception_log_fields, get_logger
 from mindroom.loop_hooks import HookTurn, leader_loop_hooks, offered_tool_output_version
@@ -886,9 +881,10 @@ class _TeamTurn:
             replayable_text = silent_answer
         elif self.ctx.owner_run is not None:
             replayable_text = attempt.presentation.without_no_report_labels(replayable_text)
-        # A successful leader can render a failed member's exception in the reply document.
-        has_failure = record.status is not RunStatus.completed or any(
-            member.status is not RunStatus.completed for member in record.ended_member_runs
+        # Completed runs can still render a loop-stop diagnostic in the reply document.
+        has_failure = any(
+            run.status is not RunStatus.completed or run.error is not None or run.loop_stop_reason is not None
+            for run in (record, *record.ended_member_runs)
         )
         logger.info(
             "team_response_completed",
@@ -1056,7 +1052,6 @@ def team_response_stream(
     def turn_scope() -> Iterator[None]:
         with (
             live_config_context(lambda: spec.orchestrator.config),
-            nullcontext() if has_bound_logging_config() else bind_logging_config(lambda: spec.orchestrator.config),
             team_ai_policy_scope(config, spec.agent_names, team_name=spec.configured_team_name),
         ):
             yield

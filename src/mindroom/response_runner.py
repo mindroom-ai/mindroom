@@ -1934,7 +1934,12 @@ class ResponseRunner:
         team = config.teams.get(self.deps.agent_name)
         if team is None:
             return await self.generate_response(request)
-        return await self.generate_team_response_helper(request, member_names=team.agents, team_mode=team.mode)
+        return await self.generate_team_response_helper(
+            request,
+            member_names=team.agents,
+            team_mode=team.mode,
+            configured_team=True,
+        )
 
     async def generate_team_response_helper(
         self,
@@ -1942,12 +1947,10 @@ class ResponseRunner:
         *,
         member_names: Sequence[str],
         team_mode: str,
-        configured_team: bool | None = None,
+        configured_team: bool = False,
         allow_text_logs: bool = True,
     ) -> SourceFate:
         """Generate a team response of ``member_names`` with lifecycle locking and queued-message state."""
-        if configured_team is None:
-            configured_team = self.deps.agent_name in self.deps.runtime.config.teams
         return await self._run_team_turn(
             request,
             _TeamResponseRequest(

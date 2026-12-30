@@ -2063,18 +2063,11 @@ def _run_request_subprocess(
 async def _execute_request_subprocess(call: _ExecuteCall) -> ExecuteResponse:
     # A job's request may wait for its child for hours, so it never holds a thread of the shared pool.
     executor = JOB_CALL_EXECUTOR if call.request.run_as_job else None
-    response = await asyncio.get_running_loop().run_in_executor(
+    return await asyncio.get_running_loop().run_in_executor(
         executor,
         copy_context().run,
         partial(_execute_request_subprocess_sync, call),
     )
-    if not response.ok and response.failure_kind == "tool":
-        logger.warning(
-            "sandbox_tool_execution_failed",
-            tool_name=call.request.tool_name,
-            function_name=call.request.function_name,
-        )
-    return response
 
 
 def _run_subprocess_worker_payload(payload: str, report_progress: Callable[[str], None]) -> tuple[int, str, str]:

@@ -261,11 +261,7 @@ A call stopped together with its turn logs `error_type` `CancelledError`.
 
 Count it grouped by `tool_name` and alert when one tool fails far more often than usual.
 Failures that share a `correlation_id` came from a single turn, and `error_type` and `error_message` give the cause.
-If the primary reports an exception from an ordinary worker tool entrypoint as `RuntimeError`, look for `sandbox_tool_execution_failed` by tool and function in the worker runner's logs.
-Dedicated browser calls do not emit this event when they fail.
-For subprocess calls, the runner names only the tool and function, without an exception or child output.
-For in-process calls, the same event reports `error_type`, `error_shape`, `error_frames`, and any recognized `error_label`, without the exception text.
-The frames describe only the outer exception, not its cause chain.
+For an in-process sandbox tool failure, `sandbox_tool_execution_failed` reports the tool and function, `error_type`, `error_shape`, `error_frames`, and any recognized `error_label`, without the exception text.
 For a tool that uses an OAuth connection, also check for [`oauth_credentials_refresh_failed`](#oauth_credentials_refresh_failed) records.
 
 ### `worker_cold_start`
@@ -450,7 +446,7 @@ Tool successes are still recorded only when global request logging is enabled, a
 This setting does not change conversation history or remove existing records, and it does not control ordinary provider retry and fallback warnings or third-party diagnostics.
 The `executing_team_response`, `team_response_completed`, and `team_mode_decided` events normally show only text shapes: character, line, and triple-backtick counts and whether the text is ASCII.
 With `debug.log_llm_requests: true`, those events can show the credential-redacted team prompt, successful reply, or ad hoc mode reasoning instead, only when the current configuration identifies the full team and no member opts out.
-A reply that includes a member failure does not qualify for text logging.
+A reply does not qualify for text logging if the leader or any member run fails or stops early.
 Ordinary search-input and interactive parser diagnostics remain shape-only regardless of this setting.
 Credential redaction does not make the text safe to share, and these ordinary log events do not use the provider request log's retention settings.
 

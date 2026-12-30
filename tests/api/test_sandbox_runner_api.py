@@ -1959,41 +1959,6 @@ def test_subprocess_worker_consumes_prepared_request_without_repreparing_worker(
 
 
 @pytest.mark.asyncio
-async def test_subprocess_tool_failure_logs_generic_metadata_without_child_output(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """The child response survives the protocol, but the runner warning doesn't print it or the child's stdout."""
-    detail = "Sandbox tool execution failed: ValueError: invented query echo"
-    child = ExecuteResponse(ok=False, failure_kind="tool", error=detail)
-    marked = sandbox_protocol_module.response_marker_payload(child.model_dump_json())
-    monkeypatch.setattr(
-        sandbox_runner_module,
-        "_run_request_subprocess",
-        lambda *_args, **_kwargs: subprocess.CompletedProcess([], 0, "invented child stdout", marked),
-    )
-    runtime_paths = resolve_primary_runtime_paths(
-        config_path=tmp_path / "config.yaml",
-        storage_path=tmp_path / "storage",
-        process_env={},
-    )
-    call = execute_call(runtime_paths, tool_name="arxiv", function_name="arxiv_search")
-    with capture_logs() as logs:
-        response = await sandbox_runner_module._execute_request_subprocess(call)
-
-    assert response == child
-    assert [log for log in logs if log["event"] == "sandbox_tool_execution_failed"] == [
-        {
-            "event": "sandbox_tool_execution_failed",
-            "log_level": "warning",
-            "tool_name": "arxiv",
-            "function_name": "arxiv_search",
-        },
-    ]
-    assert "invented" not in repr(logs)
-
-
-@pytest.mark.asyncio
 async def test_inprocess_runner_encodes_browser_media_results(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

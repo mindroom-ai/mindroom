@@ -19,6 +19,7 @@ from unittest.mock import patch
 import pytest
 from structlog.testing import capture_logs
 
+from mindroom.agent_loop.tools import MAX_CONSECUTIVE_TOOL_FAILURES
 from mindroom.agents import create_agent
 from mindroom.ai_runtime import queued_message_signal_context
 from mindroom.approval.response import require_ordered_pause_presentation
@@ -285,7 +286,11 @@ async def test_a_member_that_fails_to_build_is_a_failed_delegation_the_leader_re
     )
 
     team.config.debug.log_llm_requests = True
-    with capture_logs() as logs, patch("mindroom.teams.members.create_agent", side_effect=_research_fails_to_build):
+    with (
+        bind_logging_config(lambda: team.config),
+        capture_logs() as logs,
+        patch("mindroom.teams.members.create_agent", side_effect=_research_fails_to_build),
+    ):
         text = await team.reply(stream=stream, show_tool_calls=False)
 
     reason = "research is misconfigured: api_key=***redacted***"
@@ -1314,7 +1319,8 @@ async def test_a_failed_leader_request_answers_with_the_friendly_error(
     error = ProviderError(reason, provider="Synthetic", status_code=400)
     team = _team(tmp_path, monkeypatch, leader=[_raises(error)])
 
-    with capture_logs() as logs:
+    team.config.debug.log_llm_requests = True
+    with bind_logging_config(lambda: team.config), capture_logs() as logs:
         text = await team.respond()
 
     assert text == f"[Team (GeneralAgent)] ⚠️ {reason}"
@@ -1360,7 +1366,12 @@ async def test_team_stream_logs_frame_locations_without_a_failed_event_key(
     team = _team(tmp_path, monkeypatch, leader=[answer("Done.")])
     error = KeyError("invented team event key")
 
-    with capture_logs() as logs, patch("mindroom.teams.attempt.TeamAttempt.apply", side_effect=error):
+    team.config.debug.log_llm_requests = True
+    with (
+        bind_logging_config(lambda: team.config),
+        capture_logs() as logs,
+        patch("mindroom.teams.attempt.TeamAttempt.apply", side_effect=error),
+    ):
         chunks = await team.stream()
 
     assert isinstance(chunks[-1], FailedReply)
@@ -1551,13 +1562,52 @@ async def test_a_denied_resume_shows_the_saved_document_before_the_member_answer
 
 
 @pytest.mark.asyncio
-async def test_ordinary_team_logs_keep_the_prompt_and_reply_shapes(
+async def test_a_completed_member_stopped_by_a_failing_tool_keeps_the_document_shape_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    probe: type[ProbeToolkit],
+) -> None:
+    """The rendered member diagnostic stays out of the opt-in log even when both runs are marked completed."""
+    detail = "Invented member tool failure"
+
+    async def touch(_self: ProbeToolkit, label: str) -> str:
+        """Fail a call with an invented error."""
+        assert label == "invented input"
+        raise RuntimeError(detail)
+
+    monkeypatch.setattr(probe, "touch", touch)
+    team = _team(
+        tmp_path,
+        monkeypatch,
+        leader=[delegate("call-general", "general", "Try the tool."), answer("The member could not finish.")],
+        general=[
+            calls(tool_call("touch", f"touch-{i}", label="invented input"))
+            for i in range(MAX_CONSECUTIVE_TOOL_FAILURES + 2)
+        ],
+    )
+    team.config.debug.log_llm_requests = True
+    with bind_logging_config(lambda: team.config), capture_logs() as logs:
+        reply = await team.respond(show_tool_calls=False)
+
+    leader, [member] = team.stored_runs()
+    assert leader.status is member.status is RunStatus.completed, member.error
+    assert member.loop_stop_reason == "failing_tool"
+    assert detail in reply
+    assert any("prompt_text" in event for event in logs if event["event"] == "executing_team_response")
+    [finished] = [event for event in logs if event["event"] == "team_response_completed"]
+    assert "response_shape" in finished
+    assert detail not in repr(finished)
+
+
+@pytest.mark.asyncio
+async def test_unbound_team_logs_keep_shapes_even_with_global_opt_in(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     prompt = "invented-team-input-猫\n```\n" + "η" * 520 + "\n```"
     answer_text = "invented-team-output-雪\n```\n" + "λ" * 540 + "\n```"
     team = _team(tmp_path, monkeypatch, leader=[answer(answer_text)])
+    team.config.debug.log_llm_requests = True
 
     with capture_logs() as logs:
         reply = await team.respond(message=prompt)
@@ -1608,7 +1658,7 @@ async def test_ordinary_team_text_requires_every_member_to_allow_it(
     team.config.debug.log_llm_requests = True
     team.config.agents["research"].log_llm_requests = not veto
 
-    with capture_logs() as logs:
+    with bind_logging_config(lambda: team.config), capture_logs() as logs:
         reply = await team.respond(message=prompt)
 
     assert reply.endswith(answer_text)

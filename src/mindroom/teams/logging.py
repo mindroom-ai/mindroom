@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from mindroom.ai_policy import current_ai_policy_scope, payload_logging_opted_out, team_ai_policy_scope
+from mindroom.ai_policy import current_ai_policy_scope, payload_logging_opted_out
 from mindroom.llm.request_context import current_logging_config
 from mindroom.logging_config import text_shape
 from mindroom.redaction import redact_sensitive_text
@@ -26,14 +26,13 @@ def _text_allowed(member_names: Sequence[str], team_name: str | None) -> bool:
         team = live.teams.get(team_name)
         if team is None or tuple(team.agents) != tuple(member_names):
             return False
-    with team_ai_policy_scope(live, member_names, team_name=team_name):
-        scope = current_ai_policy_scope()
-        return (
-            scope is not None
-            and set(scope.principals) == set(member_names)
-            and all(name in live.agents for name in member_names)
-            and not payload_logging_opted_out(live, live, None)
-        )
+    scope = current_ai_policy_scope()
+    return (
+        scope is not None
+        and set(scope.principals) == set(member_names)
+        and all(name in live.agents for name in member_names)
+        and not payload_logging_opted_out(live, live, None)
+    )
 
 
 def team_text_log_field(

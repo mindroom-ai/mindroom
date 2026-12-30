@@ -28,7 +28,6 @@ __all__ = [
     "bind_request_headers",
     "current_llm_request_log_context",
     "current_logging_config",
-    "has_bound_logging_config",
     "has_bound_request_headers",
     "json_safe",
 ]
@@ -60,11 +59,6 @@ def current_logging_config() -> Config | None:
     """Read the published config from the logging-only binding, when provided."""
     provider = _LOGGING_CONFIG.get()
     return provider() if provider is not None else None
-
-
-def has_bound_logging_config() -> bool:
-    """Distinguish an unpublished bound source from an absent source."""
-    return _LOGGING_CONFIG.get() is not None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
