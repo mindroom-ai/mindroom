@@ -1406,11 +1406,11 @@ def has_pending_for_conversation(
 
 @dataclass(frozen=True, slots=True)
 class PendingScheduledWake:
-    """One unresolved direct copy and whether any responder finished its wake."""
+    """One unresolved direct copy and the Matrix identities that finished replies to its wake."""
 
     principal_id: str
     source: dict[str, object]
-    reply_finished: bool
+    finished_responders: frozenset[str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -1456,21 +1456,20 @@ def scheduled_wake_evidence(
             return ScheduledWakeEvidence(owned=True)
         pending[str(row["event_id"]), str(row["principal_id"])] = source
 
-    finished: set[str] = set()
-    finished_owners: set[tuple[str, str]] = set()
+    finished: dict[str, set[str]] = {}
     event_ids = (event_id for event_id, _ in pending)
     for witness in _scheduled_reply_witnesses(transaction, room_id, principal_ids, event_ids):
         event_id, principal, state = witness["event_id"], witness["principal_id"], witness["state"]
         if state in (ReplyState.ACTIVE, ReplyState.PAUSED) or (witness["held"] and (event_id, principal) in pending):
             return ScheduledWakeEvidence(owned=True)
         if state is not None:
-            finished.add(event_id)
-            finished_owners.add((event_id, principal))
+            finished.setdefault(event_id, set()).add(matrix_user_of_principal(principal))
+    finished_by_event = {event_id: frozenset(responders) for event_id, responders in finished.items()}
     return ScheduledWakeEvidence(
         direct_copies=tuple(
-            PendingScheduledWake(principal, source, event_id in finished)
+            PendingScheduledWake(principal, source, finished_by_event.get(event_id, frozenset()))
             for (event_id, principal), source in pending.items()
-            if (event_id, principal) not in finished_owners
+            if matrix_user_of_principal(principal) not in finished.get(event_id, ())
         ),
     )
 

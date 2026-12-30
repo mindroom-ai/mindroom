@@ -59,7 +59,6 @@ __all__ = [
     "mentions_another_participant",
     "mentions_owner_alone",
     "merge_mention_analyses",
-    "named_team_agents",
     "thread_participation_messages",
     "thread_requires_explicit_agent_targeting",
     "unjoined_mentions_in_sources",
@@ -280,19 +279,6 @@ def mentions_owner_alone(content: Mapping[str, Any], config: Config, runtime_pat
     return persisted_owner_matrix_id(runtime_paths) in user_ids and not _agents_from_user_ids(user_ids, registry)
 
 
-def named_team_agents(
-    group: Sequence[MatrixID],
-    config: Config,
-    registry: EntityIdentityRegistry,
-) -> list[MatrixID]:
-    """Return distinct named ordinary agents before eligibility and team ownership checks."""
-    return [
-        agent
-        for agent in dict.fromkeys(group)
-        if registry.current_entity_name_for_user_id(agent.full_id, include_router=False) in config.agents
-    ]
-
-
 def explicit_team_request_members(
     group: Sequence[MatrixID],
     live: Collection[MatrixID],
@@ -308,7 +294,11 @@ def explicit_team_request_members(
     if len(group) < 2:
         return None
     registry = entity_identity_registry(config, runtime_paths)
-    agents = named_team_agents(group, config, registry)
+    agents = [
+        agent
+        for agent in dict.fromkeys(group)
+        if registry.current_entity_name_for_user_id(agent.full_id, include_router=False) in config.agents
+    ]
     # A contact turn runs as the owner. Its counterparty must not learn which off-room agents the owner can address.
     if len(agents) < 2 or contact_room(
         config,

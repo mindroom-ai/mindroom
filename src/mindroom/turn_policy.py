@@ -512,6 +512,7 @@ class TurnPolicy:
         mention_groups: Sequence[Sequence[MatrixID]],
         requester_user_id: str,
         room_id: str,
+        recipient: MatrixID | None = None,
     ) -> list[MatrixID] | None:
         """Only a single source with two visible agent tags can ask for a team."""
         config, paths = self.deps.runtime.config, self.deps.runtime_paths
@@ -525,7 +526,7 @@ class TurnPolicy:
                 paths,
                 self.deps.agent_reply_memberships,
                 room_id=room_id,
-                answering_agent=self.deps.matrix_id,
+                answering_agent=recipient or self.deps.matrix_id,
             ):
                 return members
         return None
@@ -930,11 +931,12 @@ class TurnPolicy:
         source: dict[str, object],
         *,
         trust_skip_mentions: bool,
+        recipient: MatrixID | None = None,
     ) -> RoomMentionAnalysis:
         """Analyze this responder's mentions from the cached room and the original event."""
         return analyze_message_mentions(
             source,
-            self.deps.matrix_id,
+            recipient or self.deps.matrix_id,
             self.deps.runtime.config,
             self.deps.runtime_paths,
             room=room,
@@ -948,6 +950,8 @@ class TurnPolicy:
         requester_id: str,
         *,
         steering: bool = False,
+        offline_recipient: MatrixID | None = None,
+        finished_responders: frozenset[str] = frozenset(),
     ) -> bool | None:
         """Return True for an explicit responder, False for an observer, or None for ambient addressing."""
         explicit_members = self._explicit_team_mentions(
@@ -955,9 +959,13 @@ class TurnPolicy:
             mention_groups=(analysis.raw_mentioned_agents,),
             requester_user_id=requester_id,
             room_id=room.room_id,
+            recipient=offline_recipient,
         )
         if explicit_members is not None:
-            return self._surfaces_requested_team(room, requester_id, explicit_members)
+            # A finished member proves the shared request was answered without re-electing an owner.
+            if any(member.full_id in finished_responders for member in explicit_members):
+                return False
+            return offline_recipient is not None or self._surfaces_requested_team(room, requester_id, explicit_members)
         return analysis.direct_addressing(steering=steering)
 
     def _surfaces_requested_team(

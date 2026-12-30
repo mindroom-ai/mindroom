@@ -10729,7 +10729,6 @@ depends_on = [
 [[modules]]
 path = "mindroom.scheduling.runtime"
 depends_on = [
-    "mindroom.thread_utils",
     "mindroom.legacy_thread_tags",
     "mindroom.scheduling.legacy_schedules",
     "mindroom.scheduling.slots",

@@ -355,28 +355,52 @@ async def test_cron_overlap_uses_pending_responder_handoff(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
 @pytest.mark.parametrize(
-    ("mentions", "pending", "finished", "overlap", "recipient_state"),
+    ("mentions", "pending", "finished", "overlap", "recipient_state", "peer_visibility"),
     [
-        pytest.param(("human",), ("peer",), None, False, "ready", id="human-only"),
-        pytest.param(("lead",), ("peer",), None, False, "ready", id="settled-agent"),
-        pytest.param(("lead",), ("lead", "peer"), None, True, "ready", id="pending-agent"),
-        pytest.param((), ("peer",), None, True, "ready", id="ambient-queued"),
-        pytest.param((), ("peer",), "lead", False, "ready", id="ambient-ended"),
-        pytest.param(("lead", "peer"), ("peer",), "lead", False, "ready", id="ad-hoc"),
-        pytest.param(("lead", "peer", "ops"), ("peer", "ops"), "lead", False, "ready", id="mixed-ad-hoc"),
-        pytest.param(("lead", "ops"), ("ops",), "lead", True, "ready", id="team-and-agent"),
-        pytest.param(("ops", "dev"), ("ops",), "dev", True, "ready", id="two-teams"),
-        pytest.param(("human",), ("peer",), None, True, "no-room", id="uncached"),
-        pytest.param(("human",), ("peer",), None, False, "absent", id="absent-human-only"),
-        pytest.param(("human",), ("peer",), None, False, "offline", id="offline-human-only"),
-        pytest.param(("lead",), ("peer",), None, False, "fenced", id="fenced-settled-agent"),
-        pytest.param((), ("peer",), "lead", False, "unsynced", id="unsynced-ambient-ended"),
-        pytest.param(("lead", "ops"), ("peer",), None, False, "no-recipient-room", id="uncached-observer"),
-        pytest.param(("peer",), ("peer",), None, True, "absent", id="absent-pending-agent"),
-        pytest.param(("lead", "ops"), ("ops",), "lead", True, "fenced", id="fenced-team-and-agent"),
-        pytest.param((), ("peer",), None, True, "absent", id="absent-ambient-queued"),
-        pytest.param(("lead", "peer"), ("peer",), "lead", True, "absent", id="absent-ad-hoc"),
+        pytest.param(("human",), ("peer",), None, False, "ready", "joined", id="human-only"),
+        pytest.param(("lead",), ("peer",), None, False, "ready", "joined", id="settled-agent"),
+        pytest.param(("lead",), ("lead", "peer"), None, True, "ready", "joined", id="pending-agent"),
+        pytest.param((), ("peer",), None, True, "ready", "joined", id="ambient-queued"),
+        pytest.param((), ("peer",), "lead", False, "ready", "joined", id="ambient-ended"),
+        pytest.param(("lead", "peer"), ("peer",), "lead", False, "ready", "joined", id="ad-hoc"),
+        pytest.param(("lead", "peer", "ops"), ("peer", "ops"), "lead", False, "ready", "joined", id="mixed-ad-hoc"),
+        pytest.param(("lead", "ops"), ("ops",), "lead", True, "ready", "joined", id="team-and-agent"),
+        pytest.param(("ops", "dev"), ("ops",), "dev", True, "ready", "joined", id="two-teams"),
+        pytest.param(("human",), ("peer",), None, True, "no-room", "joined", id="uncached"),
+        pytest.param(("human",), ("peer",), None, False, "absent", "joined", id="absent-human-only"),
+        pytest.param(("human",), ("peer",), None, False, "offline", "joined", id="offline-human-only"),
+        pytest.param(("lead",), ("peer",), None, False, "fenced", "joined", id="fenced-settled-agent"),
+        pytest.param((), ("peer",), "lead", False, "unsynced", "joined", id="unsynced-ambient-ended"),
+        pytest.param(("lead", "ops"), ("peer",), None, False, "no-recipient-room", "joined", id="uncached-observer"),
+        pytest.param(("peer",), ("peer",), None, True, "absent", "joined", id="absent-pending-agent"),
+        pytest.param(("lead", "ops"), ("ops",), "lead", True, "fenced", "joined", id="fenced-team-and-agent"),
+        pytest.param((), ("peer",), None, True, "absent", "joined", id="absent-ambient-queued"),
+        pytest.param(("lead", "peer"), ("peer",), "lead", False, "absent", "joined", id="absent-ad-hoc"),
+        pytest.param(
+            ("lead", "peer"),
+            ("peer",),
+            "lead",
+            False,
+            "finished-offline",
+            "joined",
+            id="ad-hoc-no-reelection",
+        ),
+        pytest.param(
+            ("lead", "peer", "ops"),
+            ("peer", "ops"),
+            "lead",
+            False,
+            "fenced",
+            "joined",
+            id="fenced-mixed-ad-hoc",
+        ),
+        pytest.param(("lead", "peer", "ops"), ("peer",), "ops", True, "absent", "joined", id="mixed-other-reply"),
+        pytest.param(("lead", "peer"), ("peer",), None, True, "absent", "joined", id="absent-ad-hoc-queued"),
+        pytest.param(("ops", "dev"), ("ops",), "dev", True, "offline", "joined", id="offline-two-teams"),
+        pytest.param(("lead", "peer", "ops"), ("ops",), "lead", False, "fenced", "visible", id="visible-offroom-peer"),
+        pytest.param(("lead", "peer", "ops"), ("ops",), "lead", True, "fenced", "hidden", id="hidden-offroom-peer"),
     ],
 )
 async def test_cron_overlap_ignores_direct_copies_with_no_reply_owed(
@@ -387,6 +411,7 @@ async def test_cron_overlap_ignores_direct_copies_with_no_reply_owed(
     finished: str | None,
     overlap: bool,
     recipient_state: str,
+    peer_visibility: str,
 ) -> None:
     """A busy observer does not own a reminder or an addressed wake settled without a reply."""
     task = workflow()
@@ -395,41 +420,47 @@ async def test_cron_overlap_ignores_direct_copies_with_no_reply_owed(
     assert human is not None
     config = Config.model_validate(
         {
-            "agents": {name: {"display_name": name, "access": {"users": [human]}} for name in ("lead", "peer")},
+            "agents": {
+                "lead": {"display_name": "Lead", "access": {"users": [human]}},
+                "peer": {"display_name": "Peer", "access": {"users": [] if peer_visibility == "hidden" else [human]}},
+            },
             "teams": {
-                name: {"display_name": name, "role": name, "agents": ["lead", "peer"]} for name in ("ops", "dev")
+                name: {"display_name": name, "role": name, "agents": ["lead", "peer"], "access": {"users": [human]}}
+                for name in ("ops", "dev")
             },
         },
     )
     users = {name: f"@{name}:example.org" for name in (*config.agents, *config.teams)}
-    for name, user in {ROUTER_AGENT_NAME: client.user_id, **users}.items():
+    actors = {ROUTER_AGENT_NAME: client.user_id, **users}
+    for name, user in actors.items():
         persist_schedule_writer(paths, user, entity_name=name)
     assert task.room_id is not None
     runner = task_runner(client, "daily", task.room_id, config, paths)
     orchestrator = ready_runtime(config, paths, journal_store=journal_store)
-    bots = dict(runner.runtime.bots())
+    bots = {}
     room = client.rooms[task.room_id]
     room.add_member(human, human, None)
     room.members_synced = True
-    for name, user in users.items():
+    for name, user in actors.items():
         room.add_member(user, name, None)
         bot = make_test_agent_bot(AgentMatrixUser(name, user, name, None), orchestrator=orchestrator)
         bot.client = client
         bot.running = bot._first_sync_done = True
         bots[name] = bot
+    if peer_visibility != "joined":
+        room.remove_member(users["peer"])
     runner.runtime.bots = lambda: bots
     recipient = bots[pending[-1]]
     recipient.running = recipient_state != "offline"
+    orchestrator.unavailable.update([finished] if recipient_state == "finished-offline" and finished else [])
     recipient._first_sync_done = recipient_state != "unsynced"
     if recipient_state == "absent":
         del bots[pending[-1]]
     elif recipient_state == "fenced":
         runner.runtime._fenced.add(recipient)
-    elif recipient_state == "no-recipient-room":
-        recipient.client = client_for(task)
+    elif recipient_state in {"no-recipient-room", "no-room"}:
+        recipient.client = client_for(task) if recipient_state == "no-recipient-room" else client
         recipient.client.rooms.clear()
-    elif recipient_state == "no-room":
-        client.rooms.clear()
 
     wake = InboundEvent(
         event_id="$wake",

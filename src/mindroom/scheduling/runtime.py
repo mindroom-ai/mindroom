@@ -58,7 +58,6 @@ from mindroom.scheduling.tasks import (
     task_records,
     withdraw_scheduled_call,
 )
-from mindroom.thread_utils import analyze_message_mentions, named_team_agents
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Coroutine, Iterator, Mapping
@@ -908,9 +907,7 @@ class _TaskRunner:
             await asyncio.sleep(_TASK_STATE_POLL_INTERVAL_SECONDS)
 
     async def _has_pending_wake(self, journal: EventJournalStore, *, sender: AgentBot) -> bool:
-        config, paths = self.runtime.config_provider(), self.runtime.runtime_paths
-        registry = entity_identity_registry(config, paths)
-        current_ids = registry.current_ids
+        current_ids = entity_identity_registry(self.runtime.config_provider(), self.runtime.runtime_paths).current_ids
         owner = current_ids.get(self.owner)
         evidence = await journal.scheduled_wake_evidence(
             room_id=self.room_id,
@@ -926,25 +923,19 @@ class _TaskRunner:
             client = bot.client if bot is not None else None
             room = client.rooms.get(self.room_id) if client is not None else None
             if bot is not None and room is not None and owner is not None:
-                addressed = bot.scheduled_wake_addressing(room, owner.full_id, copy.source)
+                addressed = bot.scheduled_wake_addressing(room, owner.full_id, copy)
             else:
                 sender_client = sender.client
                 room = sender_client.rooms.get(self.room_id) if sender_client is not None else None
                 if room is None or owner is None:
                     return True
-                # The journal matched this source to the current managed schedule sender.
-                analysis = analyze_message_mentions(
-                    copy.source,
-                    current_ids.get(recipient),
-                    config,
-                    paths,
-                    room=room,
-                    trust_skip_mentions=True,
+                addressed = sender.scheduled_wake_addressing(
+                    room,
+                    owner.full_id,
+                    copy,
+                    offline_recipient=current_ids[recipient],
                 )
-                if len(named_team_agents(analysis.raw_mentioned_agents, config, registry)) >= 2:
-                    return True  # An ad hoc team may owe a reply; don't elect its owner for an offline bot.
-                addressed = analysis.direct_addressing()
-            if addressed is True or (addressed is None and not copy.reply_finished):
+            if addressed is True or (addressed is None and not copy.finished_responders):
                 return True
         return False
 

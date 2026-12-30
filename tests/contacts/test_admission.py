@@ -23,7 +23,7 @@ from mindroom.contacts.turns import _ContactAdmission, contact_admission
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_replay_guard import has_newer_unresponded_in_thread
-from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
+from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND, TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.entity_resolution import current_entity_id
 from mindroom.event_journal.models import SemanticConsumer
 from mindroom.hooks.context import HookContextSupport, ReactionReceivedContext
@@ -214,6 +214,40 @@ def _validator(config: Config, paths: RuntimePaths, agent_name: str = "mind_bob"
             turn_policy=policy,
             settle_ignored_sources=AsyncMock(),
         ),
+    )
+
+
+def test_scheduled_wake_borrows_room_without_borrowing_contact_identity(tmp_path: Path) -> None:
+    """An offline contact party keeps its own requester and cannot be grouped into an ad hoc team."""
+    config, paths = _setup(tmp_path)
+    _contact(paths)
+    alice, bob = (current_entity_id(name, paths) for name in ("mind_alice", "mind_bob"))
+    room = nio.MatrixRoom(CONTACT_ROOM, alice.full_id)
+    room.members_synced = True
+    for member in (alice, bob):
+        room.add_member(member.full_id, None, None)
+    source = {
+        "content": {
+            SOURCE_KIND_KEY: SCHEDULED_SOURCE_KIND,
+            ORIGINAL_SENDER_KEY: OWNER,
+            "m.mentions": {"user_ids": [alice.full_id, bob.full_id]},
+        },
+    }
+    borrower = _validator(config, paths, "mind_carol")
+    facts = borrower.classify_source(alice.full_id, source, room_id=CONTACT_ROOM, recipient=bob)
+    assert facts == _validator(config, paths).classify_source(alice.full_id, source, room_id=CONTACT_ROOM)
+    assert facts.run_requester_id == CO_OWNER
+    policy = borrower.deps.turn_policy
+    analysis = policy.mention_analysis(room, source, trust_skip_mentions=facts.sender_is_managed, recipient=bob)
+    assert (
+        policy.explicit_addressing(
+            room,
+            analysis,
+            facts.run_requester_id,
+            offline_recipient=bob,
+            finished_responders=frozenset({alice.full_id}),
+        )
+        is True
     )
 
 

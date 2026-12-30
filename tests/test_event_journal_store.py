@@ -749,7 +749,7 @@ async def test_pending_schedule_ignores_observer_after_reply_ends(
     await admit(observer, wake, sender=BOB, kind=kind, content=direct)
     scope = {"room_id": ROOM, "task_id": "daily", "principal_ids": (owner_id, observer_id), "owner_sender": BOB}
     overlap = partial(journal_store.scheduled_wake_evidence, **scope)
-    assert [copy.reply_finished for copy in (await overlap()).direct_copies] == [False]
+    assert [copy.finished_responders for copy in (await overlap()).direct_copies] == [frozenset()]
 
     if delivery == "routed":
         await admit(
@@ -782,12 +782,17 @@ async def test_pending_schedule_ignores_observer_after_reply_ends(
     assert not await owner.is_pending(sources.pending_event_ids[0])
     assert await observer.is_pending(wake)
     await admit(observer, next_wake, kind=kind, sender=BOB, content=direct)
-    assert sorted(copy.reply_finished for copy in (await overlap()).direct_copies) == [False, True]
+    assert {copy.finished_responders for copy in (await overlap()).direct_copies} == {
+        frozenset(),
+        frozenset({"@worker:example.org"}),
+    }
     await observer.settle_many((next_wake,))
     await journal_store.close()
     reopened = journal_database()
     assert await reopened.principal(observer_id).is_pending(wake)
-    assert [copy.reply_finished for copy in (await reopened.scheduled_wake_evidence(**scope)).direct_copies] == [True]
+    assert [copy.finished_responders for copy in (await reopened.scheduled_wake_evidence(**scope)).direct_copies] == [
+        frozenset({"@worker:example.org"}),
+    ]
 
 
 async def test_pending_schedule_terminal_witness_does_not_mask_live_owner(journal_store: EventJournalStore) -> None:
@@ -813,7 +818,7 @@ async def test_pending_schedule_terminal_witness_does_not_mask_live_owner(journa
     )
     sources = ResponseSources((wake,), (wake,))
     await seed_finished_reply(lead, "$finished", sources=sources, room_id=ROOM, thread_id=None)
-    assert [copy.reply_finished for copy in (await overlap()).direct_copies] == [True]
+    assert [copy.finished_responders for copy in (await overlap()).direct_copies] == [frozenset({"@lead:example.org"})]
     span = await reply_shown_for_approval(peer, approval_continuation(room_id=ROOM, thread_id=None, sources=sources))
     assert span is not None
     assert (await overlap()).owned

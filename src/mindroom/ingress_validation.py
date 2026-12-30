@@ -142,8 +142,9 @@ class IngressValidator:
         source_kind: str | None = None,
         room_id: str,
         event_id: str | None = None,
+        recipient: MatrixID | None = None,
     ) -> IngressFacts:
-        """Classify provenance from a sender and a Matrix event source, live or stored in history."""
+        """Classify provenance from a Matrix source, using the actual recipient for contact admission."""
         source_dict = cast("dict[str, Any]", source) if isinstance(source, dict) else {}
         raw_content = source_dict.get("content")
         content: Mapping[str, Any] = cast("Mapping[str, Any]", raw_content) if isinstance(raw_content, dict) else {}
@@ -173,15 +174,22 @@ class IngressValidator:
         lane_requester_id = self._resolve_alias(promoted_requester or sender)
         sender_replies = self._sender_replies(sender)
         acting_requester_id = self._acting_requester_id(sender_replies, trusted_content, content_source_kind)
+        recipient_name = (
+            self.deps.agent_name
+            if recipient is None
+            else entity_identity_registry(self.deps.runtime.config, self.deps.runtime_paths).entity_name_or_username(
+                recipient,
+            )
+        )
         contact = contact_admission(
             self.deps.runtime.config,
             self.deps.runtime_paths,
             room_id=room_id,
-            agent_name=self.deps.agent_name,
+            agent_name=recipient_name,
             sender_ids=filter(None, (sender, lane_requester_id, acting_requester_id)),
             # Preserve the party's own echo without skipping the non-party room check.
             self_echo=(
-                sender == lane_requester_id == self.deps.matrix_id.full_id
+                sender == lane_requester_id == (recipient or self.deps.matrix_id).full_id
                 and not source_kind_allows_self_authored_ingress(resolved_source_kind)
             ),
         )
