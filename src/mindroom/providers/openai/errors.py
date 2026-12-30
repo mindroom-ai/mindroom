@@ -38,6 +38,7 @@ if TYPE_CHECKING:
 __all__ = [
     "attribute_openrouter_file_rejection",
     "body_retry_after",
+    "client_video_tool_rejection",
     "codex_inline_file_rejection",
     "provider_error",
     "rejected_download_media",
@@ -294,6 +295,20 @@ def codex_inline_file_rejection(
         return None
     ids = _rendered_inline_file_ids(body, inline_file_ids, mime)
     return InlineFileRejection(ids, learning_route if ids else None)
+
+
+def client_video_tool_rejection(error: Exception) -> bool:
+    """Recognize the public Responses rejection of the client tool, not a rejection of a video or result."""
+    from openai import BadRequestError  # noqa: PLC0415 - keep the SDK out of module import time
+
+    if not isinstance(error, BadRequestError):
+        return False
+    message, code, _, _ = _error_fields(error.body)
+    return error.status_code == 400 and (error.param, code, message) == (
+        "tools",
+        "invalid_value",
+        "The video tool is not supported by this model.",
+    )
 
 
 def rejected_media(  # noqa: C901, PLR0911 - one branch per wire diagnostic

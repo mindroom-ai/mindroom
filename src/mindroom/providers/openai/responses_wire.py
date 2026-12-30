@@ -16,8 +16,10 @@ import copy
 import hashlib
 import json
 import time
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
+from itertools import takewhile
 from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.llm.errors import ModelSafeguardRefusal
@@ -50,16 +52,25 @@ from mindroom.providers.openai.response_replay import (
     RESPONSE_OUTPUT_KEY,
     assistant_replay_items,
     replay_safe_compaction,
+    video_replay_items,
 )
 from mindroom.providers.openai.schema import strict_response_schema
 from mindroom.providers.openai.settings import CODEX_REJECTED_FIELDS
 from mindroom.providers.openai.tool_ids import reformat_tool_call_ids
 from mindroom.providers.openai.tool_search import request_params_with_deferred_tool_search
+from mindroom.providers.openai.video_protocol import (
+    VIDEO_CALL_TYPES,
+    VIDEO_TOOL,
+    VideoExchange,
+    VideoSource,
+    is_client_video_item,
+    video_sources,
+)
 from mindroom.providers.tool_policy import disable_tool_selection
 from mindroom.providers.wire_options import merge_headers
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator, Sequence
 
     from mindroom.llm.errors import ProviderError
     from mindroom.llm.messages import Message
@@ -105,6 +116,7 @@ class ResponsesWire:
     default_instructions: str
     # Route scope for persisted sticky-replay reset boundaries (OpenRouter Responses only).
     reset_scope: str | None = None
+    client_video: bool = False
 
 
 def request_store(wire: ResponsesWire, request: ModelRequest) -> bool | None:
@@ -133,6 +145,9 @@ class ResponsesReplay:
     encrypted_owner: str | None = None
     # Maps the in-memory wire parts to canonical File IDs without embedding those IDs in the request body.
     inline_file_ids: dict[int, str] | None = field(default=None, compare=False, repr=False)
+    client_video: bool = False
+    videos: dict[str, VideoSource] = field(default_factory=dict, compare=False, repr=False)
+    video_frames: dict[int, VideoExchange] = field(default_factory=dict, compare=False, repr=False)
 
 
 def _latest_response(messages: Sequence[Message]) -> tuple[int, Message, str] | None:
@@ -264,7 +279,7 @@ def request_replay(
     encrypted_owner: str | None = None,
 ) -> ResponsesReplay:
     """Return how ``request`` continues its history on ``wire`` (``_responses_replay``)."""
-    return _responses_replay(
+    replay = _responses_replay(
         request.messages,
         store=request_store(wire, request),
         portable_replay=request.portable_replay,
@@ -274,12 +289,92 @@ def request_replay(
         cache_route_key=cache_route_key,
         encrypted_owner=encrypted_owner,
     )
+    if not wire.client_video:
+        return replay
+    # A tool-free, fallback, or compaction request cannot carry a pending client exchange.
+    replay = replace(replay, client_video=True)
+    if (
+        request.tool_choice is not None
+        or request.tool_free_text
+        or request.compact_on_demand
+        or request.live_vision is not None
+        or request.fallback_model is not None
+    ):
+        return replay
+    if not (sources := video_sources(replay.history)):
+        return replay
+    frames = {} if request.strip_encrypted_replay else _video_frames(replay.history, sources, cache_route_key)
+    # An ordinary stored response did not see any client video references in its prefix.
+    sent_from, previous_id = replay.sent_from, replay.previous_response_id
+    if any(source.message_index < sent_from for source in sources.values()):
+        sent_from, previous_id = 0, None
+    if frames:
+        index = next(reversed(frames))
+        response_id = frames[index].response_id
+        if response_id and request_store(wire, request) is not False and not request.portable_replay:
+            sent_from, previous_id = index + 1, response_id
+        else:
+            frames = _explicit_video_frames(replay.history, frames)
+    return replace(replay, videos=sources, video_frames=frames, sent_from=sent_from, previous_response_id=previous_id)
+
+
+def _explicit_video_frames(
+    history: Sequence[Message],
+    frames: dict[int, VideoExchange],
+) -> dict[int, VideoExchange]:
+    canonical = reformat_tool_call_ids(history, "responses")
+    explicit: dict[int, VideoExchange] = {}
+    for index, frame in frames.items():
+        if (output := video_replay_items(canonical[index], frame.output)) is None:
+            return {}
+        explicit[index] = replace(frame, output=output)
+    return explicit
+
+
+def _video_frames(
+    history: Sequence[Message],
+    sources: dict[str, VideoSource],
+    route: str | None,
+) -> dict[int, VideoExchange]:
+    """Retain only a complete live chain, rooted in this exact projected and authorized history."""
+    frames: dict[int, VideoExchange] = {}
+    parent = None
+    for index, message in enumerate(history):
+        if message.role != "assistant":
+            continue
+        frame = message.provider_exchange
+        if (
+            isinstance(frame, VideoExchange)
+            and frame.route == route
+            and frame.parent == parent
+            and frame.prefix == conversation_digest(history[:index])
+            and frame.turn == conversation_digest((message,))
+            and _answered_functions(message, history[index + 1 :])
+            and frame.sources == {ref: source.stamp for ref, source in sources.items() if source.message_index < index}
+        ):
+            frames[index] = frame
+            parent = message.id
+        else:
+            frames.clear()
+            parent = None
+    return frames
+
+
+def _answered_functions(message: Message, suffix: Sequence[Message]) -> bool:
+    if not message.tool_calls:
+        return True
+    answers = Counter(item.tool_call_id for item in _batch_suffix(suffix) if item.role == "tool")
+    return all(
+        sum(answers[key] for key in {call.get("id"), call.get("call_id")} - {None}) == 1 for call in message.tool_calls
+    )
 
 
 def _prompt_item(
     message: Message,
     provider: str,
     inline_file_ids: dict[int, str] | None,
+    *,
+    video_refs: list[str] | None = None,
 ) -> dict[str, Any]:
     """Return a system or user message as a Responses input message with its inline media."""
     item: dict[str, Any] = {"role": "developer" if message.role == "system" else "user"}
@@ -293,9 +388,9 @@ def _prompt_item(
         ),
         *(part for clip in message.audio or () if (part := responses_audio_part(clip, provider=provider)) is not None),
         *(
-            part
-            for video in message.videos or ()
-            if (part := responses_video_part(video, provider=provider)) is not None
+            [{"type": "input_video_reference", "execution": "client", "video_id": ref} for ref in video_refs]
+            if video_refs is not None
+            else [part for video in message.videos or () if (part := responses_video_part(video, provider=provider))]
         ),
     ]
     for file in message.files or ():
@@ -308,6 +403,7 @@ def _prompt_item(
         parts = [
             {**part, "type": "input_text"} if isinstance(part, dict) and part.get("type") == "text" else part
             for part in content
+            if video_refs is None or not isinstance(part, dict) or part.get("type") != "input_video_reference"
         ]
         parts.extend(media)
         item["content"] = parts
@@ -335,6 +431,40 @@ def _assistant_items(message: Message, index: int, replay: ResponsesReplay) -> l
     return assistant_replay_items(message, replay.native_route, encrypted=encrypted)
 
 
+def _batch_suffix(messages: Sequence[Message]) -> Iterator[Message]:
+    return takewhile(lambda message: message.role != "assistant", messages)
+
+
+def _function_result(message: Message, call_ids: dict[str, str]) -> dict[str, Any] | None:
+    result = tool_result_view(message)
+    if not result.call_id:
+        return None
+    return {
+        "type": "function_call_output",
+        "call_id": call_ids.get(result.call_id, result.call_id),
+        "output": result.content,
+    }
+
+
+def _frame_results(
+    frame: VideoExchange,
+    history: list[Message],
+    start: int,
+    call_ids: dict[str, str],
+    moved: set[int],
+) -> list[dict[str, Any]]:
+    """Pair native and ordinary results in provider output order, including a resumed batch's earlier answers."""
+    if not frame.results:
+        return []
+    results = {result["call_id"]: result for result in frame.results}
+    order = [item["call_id"] for item in frame.output if isinstance(item.get("call_id"), str)]
+    for index, message in enumerate(_batch_suffix(history[start:]), start=start):
+        if message.role == "tool" and (result := _function_result(message, call_ids)) and result["call_id"] in order:
+            results[result["call_id"]] = result
+            moved.add(index)
+    return [results.pop(call_id) for call_id in order if call_id in results]
+
+
 def _input_items(replay: ResponsesReplay, provider: str) -> list[Any]:
     """Convert the messages a request sends to Responses input items, under the tool-call ids the request sends.
 
@@ -344,14 +474,26 @@ def _input_items(replay: ResponsesReplay, provider: str) -> list[Any]:
     canonical = reformat_tool_call_ids(replay.history, "responses")
     call_ids = _call_ids(canonical)
     items: list[Any] = []
+    moved: set[int] = set()
+    if previous := replay.video_frames.get(replay.sent_from - 1):
+        items.extend(_frame_results(previous, canonical, replay.sent_from, call_ids, moved))
     for index, message in enumerate(canonical[replay.sent_from :], start=replay.sent_from):
         if message.role in {"user", "system"}:
-            items.append(_prompt_item(message, provider, replay.inline_file_ids))
+            refs = [ref for ref, source in replay.videos.items() if source.message_index == index]
+            items.append(
+                _prompt_item(
+                    message,
+                    provider,
+                    replay.inline_file_ids,
+                    video_refs=refs if replay.client_video else None,
+                ),
+            )
         elif message.role == "tool":
-            result = tool_result_view(message)
-            if result.call_id:
-                call_id = call_ids.get(result.call_id, result.call_id)
-                items.append({"type": "function_call_output", "call_id": call_id, "output": result.content})
+            if index not in moved and (result := _function_result(message, call_ids)) is not None:
+                items.append(result)
+        elif frame := replay.video_frames.get(index):
+            items.extend(frame.output)
+            items.extend(_frame_results(frame, canonical, index + 1, call_ids, moved))
         else:
             items.extend(_assistant_items(message, index, replay))
     return items
@@ -547,7 +689,10 @@ def responses_request_kwargs(
     store = request_store(wire, request)
     replay = replay or request_replay(wire, request)
     params = _base_params(settings, request)
-    if tools := _tool_dicts(request.tools):
+    tools = _tool_dicts(request.tools)
+    if replay.videos:
+        tools.append(VIDEO_TOOL)
+    if tools:
         params["tools"] = tools
     if request.tool_choice is not None:
         params["tool_choice"] = request.tool_choice
@@ -555,6 +700,10 @@ def responses_request_kwargs(
     # ``store`` in request_params already became the route's storage setting.
     params.update({key: value for key, value in (settings.request_params or {}).items() if key != "store"})
     _add_replay_policy(params, request)
+    if replay.videos:
+        # Never create a durable encrypted checkpoint of an active native exchange.
+        params.pop("context_management", None)
+        _with_encrypted_reasoning(params)
     params = disable_tool_selection(
         request_params_with_deferred_tool_search(params, request.deferred_tools.names),
         request.tool_choice,
@@ -685,6 +834,7 @@ class ResponsesStream:
     encrypted_replay_reset: str | None = None
     encrypted_owner: str | None = None
     compact_on_demand: bool = False
+    client_video: bool = False
     parts: ResponsesTurnParts = field(default_factory=ResponsesTurnParts)
     # Whether the response ended, completed or incomplete; a stream that stops before then did not finish the turn.
     ended: bool = False
@@ -741,7 +891,7 @@ class ResponsesStream:
             case str(kind) if kind in _ENDED_EVENT_TYPES and isinstance(response := event.get("response"), Mapping):
                 # The ended response can include calls whose individual done events never arrived.
                 events = self._ready_calls(sorted(self._pending_calls))
-                self._end(response)
+                self._end(response if kind == "response.completed" else {**response, "status": "incomplete"})
                 return events
         return []
 
@@ -765,7 +915,11 @@ class ResponsesStream:
             key = (item.get("id") or index) if arguments else None
             return [StreamProgress(produced_work=True, tool_args=arguments, tool_call_key=key)]
         elif isinstance(kind, str) and kind not in _MODEL_ITEM_TYPES:
-            return [hosted_tool_started(kind)]
+            return [
+                StreamProgress(produced_work=True)
+                if self.client_video and kind in VIDEO_CALL_TYPES
+                else hosted_tool_started(kind),
+            ]
         return []
 
     def _call_delta(self, event: ResponsesEvent) -> list[StreamEvent]:
@@ -818,11 +972,22 @@ class ResponsesStream:
         items = [_replay_item(item) for item in selected or [self._items[index] for index in sorted(self._items)]]
         # A checkpoint is native-compaction state, which only a completed response records.
         output = [item for item in items if item.get("type") != "compaction"]
-        if parts.status != "completed":
+        has_client_video = any(map(is_client_video_item, output))
+        if parts.status != "completed" or (has_client_video and not self.client_video):
             # An incomplete response's reasoning may lack the item that must follow it, so the turn replays rebuilt
             # from its text and calls, after the searches it ran.
-            parts.provider_data[RESPONSE_OUTPUT_KEY] = [item for item in output if item.get("type") != "reasoning"]
+            if has_client_video:
+                parts.provider_data.clear()
+            parts.provider_data[RESPONSE_OUTPUT_KEY] = [
+                item for item in output if item.get("type") != "reasoning" and not is_client_video_item(item)
+            ]
             return
+        if self.client_video and has_client_video:
+            self._completed_calls = {
+                index: _function_call(item, item["arguments"])
+                for index, item in enumerate(output)
+                if item.get("type") == "function_call" and isinstance(item.get("arguments"), str)
+            }
         message_parts = [
             part
             for item in output

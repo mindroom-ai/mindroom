@@ -14,7 +14,7 @@ from openai.types.responses import Response, ResponseUsage
 from openai.types.responses.response_input_item_param import ResponseInputItemParam
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
-from mindroom.agent_loop.model_loop import LoopHooks
+from mindroom.agent_loop.model_loop import LoopHooks, ModelCallBudget
 from mindroom.agent_loop.run import resume_agent, run_agent
 from mindroom.agent_loop.spec import AgentSpec
 from mindroom.approval.receipt import _build_approval_receipt, approval_receipt_hook
@@ -23,13 +23,16 @@ from mindroom.attachments.media import attachment_records_to_media
 from mindroom.attachments.storage import AttachmentRecord
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
+from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
 from mindroom.history.request_messages import TurnMessages, build_request, build_resume_request, scope_history_messages
 from mindroom.history.types import HistoryScope
-from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Audio, File, Image
+from mindroom.history.unread_tool_results import unread_tool_result_hooks
+from mindroom.llm.errors import ProviderError
+from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Audio, File, Image, Video
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import ModelRequest, RequestOverrides, TurnCompleted
+from mindroom.llm.provider import ModelRequest, RequestOverrides, TurnCompleted, UsageReported
 from mindroom.llm.runs import RunRecord
 from mindroom.media_inputs import MediaInputs
 from mindroom.model_defaults import CODEX_BASE_URL, OPENAI_BASE_URL_DEFAULT
@@ -51,9 +54,10 @@ from mindroom.providers.openai.settings import ChatSettings
 from mindroom.providers.openai.tool_search import openai_native_tool_search_supported
 from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.types import ConversationSession
-from tests.agent_loop.helpers import collect, context, gated
-from tests.providers.golden_support import responses_events, streamed_reply
+from tests.agent_loop.helpers import collect, context, gated, toolkit
+from tests.providers.golden_support import pipeline_provider, responses_events, streamed_reply
 from tests.providers.openai_family_support import openai_family_adapter, provider_runtime, responses_adapter
+from tests.support.video import clip_bytes
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -898,6 +902,289 @@ async def _reply(adapter: ResponsesAdapter, messages: list[Message]) -> Message:
     return next(event.message for event in events if isinstance(event, TurnCompleted))
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("store", [False, True])
+@pytest.mark.parametrize("encrypted", [False, True])
+async def test_native_video_continues_through_an_ordinary_tool_and_keeps_usage(
+    tmp_path: Path,
+    *,
+    store: bool,
+    encrypted: bool,
+) -> None:
+    """The real decoder and ordinary tool share one accounted loop in both replay modes."""
+    sent: list[dict[str, Any]] = []
+    called = []
+    metadata = {"type": "video_metadata_call", "id": "vmc_1", "call_id": "call_meta", "execution": "client"}
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(body := json.loads(request.content))
+        match len(sent):
+            case 1:
+                reference = next(
+                    part
+                    for item in body["input"]
+                    if isinstance(item.get("content"), list)
+                    for part in item["content"]
+                    if part.get("type") == "input_video_reference"
+                )
+                metadata["video_id"] = reference["video_id"]
+                output = [*([_REASONING] if encrypted else []), metadata]
+            case 2:
+                output = [_CALL]
+            case _:
+                output = [_ANSWER]
+        reply = _response([]).model_dump(mode="json")
+        return streamed_reply({**reply, "output": output, "id": f"resp_{len(sent)}"})
+
+    def lookup() -> str:
+        """Find a test value."""
+        called.append(True)
+        return "synthetic value"
+
+    adapter = openai_family_adapter(
+        {
+            "provider": "openai",
+            "id": "video-test-model",
+            "api": "responses",
+            "api_key": "test-key",
+            "extra_kwargs": {"store": store},
+        },
+        tmp_path,
+        respond,
+    )
+    spec = AgentSpec(id="code", name="Code", model=adapter, system_messages=(), toolkits=(toolkit(lookup),))
+    clip = tmp_path / "original.mp4"
+    clip.write_bytes(clip_bytes())
+    _, record = await collect(
+        run_agent(
+            spec,
+            [Message(role="user", content="Inspect", videos=[Video(filepath=str(clip))])],
+            ctx=context(),
+            persist=None,
+            request_template=ModelRequest(messages=()),
+        ),
+    )
+
+    assert called == [True]
+    assert record.content == "Ready"
+    assert record.model_calls == 3
+    assert all(body["tools"].count({"type": "video_read", "execution": "client"}) == 1 for body in sent)
+    result = next(item for item in sent[1]["input"] if item.get("type") == "video_metadata_call_output")
+    assert result["call_id"] == metadata["call_id"]
+    assert result["output"]["duration_seconds"] > 0
+    if store:
+        assert [body.get("previous_response_id") for body in sent] == [None, "resp_1", "resp_2"]
+        assert sent[1]["input"] == [result]
+        assert not any(item.get("type") == "video_metadata_call_output" for item in sent[2]["input"])
+    else:
+        assert [item.get("type") for item in sent[2]["input"]][-4:] == [
+            "video_metadata_call",
+            "video_metadata_call_output",
+            "function_call",
+            "function_call_output",
+        ]
+        assert sent[2]["input"].count(result) == 1
+        if encrypted:
+            assert sent[2]["input"][1] == _REASONING
+    assert "video_metadata_call" not in json.dumps([message.to_dict() for message in record.messages])
+
+
+@pytest.mark.asyncio
+async def test_native_only_continuation_keeps_the_sent_optional_prefix_and_obeys_the_model_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The loop sends the first answer under the same prefix, but cannot start a third inference."""
+    sent: list[dict[str, Any]] = []
+    reads: list[bytes] = []
+    video_id = ""
+
+    async def metadata(source: bytes, *_args: object, **_kwargs: object) -> dict[str, float]:
+        reads.append(source)
+        return {"duration_seconds": 1.0}
+
+    monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", metadata)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal video_id
+        sent.append(body := json.loads(request.content))
+        if len(sent) == 1:
+            video_id = body["input"][0]["content"][1]["video_id"]
+        index = len(sent)
+        call = {
+            "type": "video_metadata_call",
+            "execution": "client",
+            "id": f"vmc_{index}",
+            "call_id": f"call_meta_{index}",
+            "video_id": video_id,
+        }
+        reply = _response([]).model_dump(mode="json")
+        return streamed_reply({**reply, "output": [call], "id": f"resp_{index}"})
+
+    model = openai_family_adapter(
+        {"provider": "openai", "id": "video-budget-model", "api": "responses", "api_key": "test-key"},
+        tmp_path,
+        respond,
+    )
+    offer, optional_input, consume = unread_tool_result_hooks()
+    offer(Message(role="user", content="Inspect the start first.", ephemeral=True))
+    budget = ModelCallBudget(limit=2)
+    _, record = await collect(
+        run_agent(
+            AgentSpec(id="code", name="Code", model=model, system_messages=(), toolkits=()),
+            [Message(role="user", content="Inspect", videos=[Video(content=b"synthetic video")])],
+            ctx=context(),
+            persist=None,
+            request_template=ModelRequest(messages=()),
+            hooks=LoopHooks(model_call_budget=budget, optional_input=optional_input, after_turn=(consume,)),
+        ),
+    )
+
+    assert budget.started == record.model_calls == len(sent) == 2
+    assert record.loop_stop_reason == "max_model_calls"
+    assert reads == [b"synthetic video", b"synthetic video"]
+    assert sent[1]["previous_response_id"] == "resp_1"
+    assert [item["call_id"] for item in sent[1]["input"]] == ["call_meta_1"]
+    assert "Inspect the start first." not in json.dumps([message.to_dict() for message in record.messages])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", ["unknown", "duplicate", "file_id", "server", "incomplete", "excess"])
+async def test_native_video_calls_fail_closed_without_reading(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    invalid: str,
+) -> None:
+    """A late or untrusted native call cannot read anything, even when it follows a valid one."""
+
+    async def unexpected_read(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("This response must not read the source")
+
+    monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", unexpected_read)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        ref = body["input"][0]["content"][1]["video_id"]
+        call = {
+            "type": "video_metadata_call",
+            "execution": "client",
+            "id": "vmc_one",
+            "call_id": "call_video",
+            "video_id": ref,
+        }
+        cases = {
+            "unknown": [{**call, "video_id": str(tmp_path / "not-offered.mp4")}],
+            "duplicate": [call, {**call, "id": "vmc_two"}],
+            "file_id": [call, {**call, "file_id": "file_bad", "id": "vmc_two", "call_id": "call_two"}],
+            "server": [{**call, "execution": "server"}],
+            "incomplete": [call],
+            "excess": [{**call, "id": f"vmc_{i}", "call_id": f"call_{i}"} for i in range(9)],
+        }
+        reply = _response([], status="incomplete" if invalid == "incomplete" else "completed").model_dump(mode="json")
+        return streamed_reply({**reply, "output": cases[invalid]})
+
+    model = openai_family_adapter(
+        {"provider": "openai", "id": "untrusted-video-model", "api": "responses", "api_key": "test-key"},
+        tmp_path,
+        respond,
+    )
+    assert isinstance(model, ResponsesAdapter)
+    request = ModelRequest(messages=[Message(role="user", content="Inspect", videos=[Video(content=b"original")])])
+    if invalid in {"unknown", "incomplete"}:
+        events = [event async for event in model.stream(request)]
+        assert any(isinstance(event, UsageReported) for event in events)
+        turn = next(event for event in events if isinstance(event, TurnCompleted))
+        assert turn.provider_continue == (invalid == "unknown")
+        assert "video_metadata_call" not in json.dumps(turn.message.to_dict())
+        if invalid == "unknown":
+            replay_request = replace(request, messages=[*request.messages, turn.message], portable_replay=True)
+            replay = model._possible_replay(replay_request, encrypted_owner=None)
+            assert "not available" in json.dumps(model._request_kwargs(replay_request, replay))
+    else:
+        with pytest.raises(ProviderError, match=r"invalid client video call|client video call limit"):
+            _ = [event async for event in model.stream(request)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("loss", ["source", "history", "process"])
+async def test_inaccessible_client_video_replay_drops_calls_and_reasoning_together(tmp_path: Path, loss: str) -> None:
+    """Do not reuse a stored response or separate a signed item from a missing client exchange."""
+    sent: list[dict[str, Any]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(body := json.loads(request.content))
+        if len(sent) == 1:
+            ref = body["input"][-1]["content"][1]["video_id"]
+            output = [
+                _REASONING,
+                {
+                    "type": "video_metadata_call",
+                    "execution": "client",
+                    "id": "vmc_one",
+                    "call_id": "call_meta",
+                    "video_id": ref,
+                },
+            ]
+        else:
+            output = [_ANSWER]
+        reply = _response([]).model_dump(mode="json")
+        return streamed_reply({**reply, "output": output, "id": f"resp_{len(sent)}"})
+
+    adapter = openai_family_adapter(
+        {"provider": "openai", "id": "video-loss-model", "api": "responses", "api_key": "test-key"},
+        tmp_path,
+        respond,
+    )
+    assert isinstance(adapter, ResponsesAdapter)
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"synthetic corrupt video")  # The diagnostic is still a completed native result.
+    user = Message(role="user", content="Inspect", videos=[Video(filepath=str(clip))])
+    assistant = await _reply(adapter, [user])
+    match loss:
+        case "source":
+            clip.unlink()
+        case "history":
+            user = replace(user, content="Rewritten prefix")
+        case "process":
+            assistant = Message.from_dict(assistant.to_dict())
+    await _reply(adapter, [user, assistant, Message(role="user", content="What could you see?")])
+    assert "previous_response_id" not in sent[1]
+    assert "video_metadata_call" not in json.dumps(sent[1])
+    assert "opaque-reasoning" not in json.dumps(sent[1])
+    assert ("input_video_reference" in json.dumps(sent[1])) == (loss != "source")
+
+
+@pytest.mark.parametrize("setting", ["input", "tools", "tool_choice", "previous_response_id", "tool_free", "url"])
+def test_native_video_request_respects_ownership_and_never_admits_a_url(tmp_path: Path, setting: str) -> None:
+    """Overridden tool or replay policy and external sources never confer client-video authority."""
+    authored = {
+        "input": {"input": "authored input"},
+        "tools": {"tools": []},
+        "tool_choice": {"tool_choice": "required"},
+        "previous_response_id": {"previous_response_id": "resp_external"},
+    }
+    adapter = openai_family_adapter(
+        {
+            "provider": "openai",
+            "id": "video-override-model",
+            "api": "responses",
+            "api_key": "test-key",
+            "extra_kwargs": {"extra_body": authored.get(setting, {})},
+        },
+        tmp_path,
+        lambda _request: pytest.fail("Rendering must not dispatch"),
+    )
+    assert isinstance(adapter, ResponsesAdapter)
+    video = Video(url="https://example.invalid/clip.mp4") if setting == "url" else Video(content=b"clip")
+    body = _request(
+        adapter,
+        [Message(role="user", content="Inspect", videos=[video])],
+        **({"tool_choice": "none"} if setting == "tool_free" else {}),
+    )
+    assert "input_video_reference" not in json.dumps(body)
+    assert "video_read" not in json.dumps(body)
+
+
 def _dated_prompt(day: str) -> list[Message]:
     return [
         Message(role="system", content="You are Parity."),
@@ -1037,6 +1324,164 @@ def _stored(tmp_path: Path, run: RunRecord) -> RunRecord:
     stored = store.get_run(run.run_id)
     assert isinstance(stored, RunRecord)
     return stored
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("store", [False, True])
+@pytest.mark.parametrize("approve", [False, True])
+async def test_native_view_file_read_survives_a_mixed_approval_round_trip(  # noqa: PLR0915
+    tmp_path: Path,
+    *,
+    store: bool,
+    approve: bool,
+) -> None:
+    """Keep the original, send only the chosen sample, and settle the ordinary call through approval."""
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(original := clip_bytes())
+    sent: list[dict[str, Any]] = []
+    reads: list[dict[str, Any]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(body := json.loads(request.content))
+        match len(sent):
+            case 1:
+                output = [
+                    {
+                        **_CALL,
+                        "id": "fc_view",
+                        "call_id": "call_view",
+                        "name": "view_file",
+                        "arguments": json.dumps({"path": clip.name}),
+                    },
+                ]
+            case 2:
+                [reference] = [
+                    part
+                    for message in body["input"]
+                    if message.get("role") == "user"
+                    for part in (message["content"] if isinstance(message["content"], list) else [])
+                    if part.get("type") == "input_video_reference"
+                ]
+                reads.append(
+                    {
+                        "type": "video_read_call",
+                        "id": "vrc_1",
+                        "call_id": "call_read",
+                        "status": "completed",
+                        "video_id": reference["video_id"],
+                        "start_seconds": 0.0,
+                        "end_seconds": 0.5,
+                        "modalities": ["frames"],
+                        "frames": {"fps": 2, "size": {"width": 32, "height": 32}},
+                        "compression": 0.05,
+                    },
+                )
+                output = [
+                    _REASONING,
+                    _CALL,
+                    reads[0],
+                    {**_CALL, "id": "fc_read_note", "call_id": "call_read_note", "name": "read_note"},
+                ]
+            case _:
+                output = [_ANSWER]
+        reply = _response([]).model_dump(mode="json")
+        return streamed_reply({**reply, "output": output, "id": f"resp_{len(sent)}"})
+
+    called = []
+    unguarded = []
+
+    def read_note() -> str:
+        """Read an ordinary test note."""
+        unguarded.append(True)
+        return "synthetic note"
+
+    def lookup() -> str:
+        """Find a test value."""
+        called.append(True)
+        return "synthetic value"
+
+    adapter = openai_family_adapter(
+        {
+            "provider": "openai",
+            "id": "video-approval-model",
+            "api": "responses",
+            "api_key": "test-key",
+            "extra_kwargs": {"store": store},
+        },
+        tmp_path,
+        respond,
+    )
+    log_dir = tmp_path / "logs"
+    model = pipeline_provider(adapter, log_dir=log_dir)
+    viewer = AttachmentTools(tool_output_workspace_root=tmp_path)
+    spec = AgentSpec(
+        id="code",
+        name="Code",
+        model=model,
+        system_messages=(),
+        toolkits=(toolkit(viewer.view_file, read_note), gated(lookup)),
+    )
+    _, paused = await collect(
+        run_agent(
+            spec,
+            [Message(role="user", content="Open the video and check the test value.")],
+            ctx=context(),
+            persist=None,
+            request_template=ModelRequest(messages=()),
+        ),
+    )
+    assert len(sent) == 2
+    assert called == []
+    assert unguarded == [True]
+    assert clip.read_bytes() == original
+    stored = _stored(tmp_path, paused)
+    assert all(message.provider_exchange is None for message in stored.messages)
+    assert "video_read_call" not in json.dumps([message.to_dict() for message in stored.messages])
+    approval = ApprovalCall(
+        tool_call_id="fc_lookup",
+        tool_name="lookup",
+        invoking_agent="code",
+        expires_at_ns=1,
+        decision=ApprovalDecision.APPROVED if approve else ApprovalDecision.DENIED,
+        human_approval_required=True,
+        toolkit_name="gated",
+        arguments_digest=approval_arguments_digest({}),
+    )
+    _, finished = await collect(
+        resume_agent(
+            spec,
+            stored,
+            build_resume_request(paused=stored.messages, summary=None, history=[]),
+            approved=[approval] if approve else [],
+            denied={} if approve else {"fc_lookup": "Denied for test"},
+            context=lambda run_id: context(run_id=run_id),
+            hooks=LoopHooks(),
+            persist=None,
+            request_template=ModelRequest(messages=()),
+        ),
+    )
+
+    assert called == ([True] if approve else [])
+    assert unguarded == [True]
+    assert finished.content == "Ready"
+    assert finished.model_calls == 3
+    assert sent[2].get("previous_response_id") == ("resp_2" if store else None)
+    items = sent[2]["input"]
+    [sample] = [item for item in items if item.get("type") == "video_read_call_output"]
+    assert sample["call_id"] == "call_read"
+    assert sample["status"] == "completed"
+    assert sample["output"]["frames"][0]["timestamp_seconds"] == 0.0
+    data_url = sample["output"]["frames"][0]["image_url"]
+    assert data_url.startswith("data:image/jpeg;base64,")
+    if not store:
+        assert {**reads[0], "execution": "client"} in items
+        assert _REASONING in items
+    assert [
+        item["call_id"] for item in items if item.get("type") in {"video_read_call_output", "function_call_output"}
+    ][-3:] == ["call_lookup", "call_read", "call_read_note"]
+    [log] = list(log_dir.glob("*.jsonl"))
+    assert data_url not in log.read_text()
+    assert data_url not in json.dumps([message.to_dict() for message in finished.messages])
 
 
 @pytest.mark.asyncio

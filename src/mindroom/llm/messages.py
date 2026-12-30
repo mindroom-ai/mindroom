@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field, replace
 from time import time
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 from uuid import uuid4
 
 from mindroom.llm.media import Audio, File, Image, Video
@@ -165,6 +165,14 @@ def is_own_model_message(message: Message) -> bool:
     return message.role == "assistant" and not message.from_history and message.meta.model is not None
 
 
+class ProviderExchange(Protocol):
+    """Transient adapter state required to continue a completed provider turn."""
+
+    @property
+    def pending(self) -> bool:
+        """Whether this assistant turn still needs to send native results."""
+
+
 @dataclass(slots=True, kw_only=True)
 class Message:
     """One message in a model conversation.
@@ -205,6 +213,8 @@ class Message:
     reasoning_content: str | None = None
     redacted_reasoning_content: str | None = None
     provider_data: dict[str, Any] | None = None
+    # In-flight adapter continuation only; never serialized or copied to the history snapshot.
+    provider_exchange: ProviderExchange | None = field(default=None, repr=False, compare=False)
     meta: MessageMeta = EMPTY_META
     metrics: MessageMetrics = field(default_factory=MessageMetrics)
     created_at: int = field(default_factory=_now)
@@ -217,6 +227,11 @@ class Message:
     # Only the live batch's hooks need the typed file receipt; the stored message has its presentation text.
     saved_tool_output: dict[str, object] | None = field(default=None, repr=False, compare=False)
     _tool_notice_text: tuple[str, str] | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def provider_continuation_pending(self) -> bool:
+        """Whether the provider's native results must go out before the turn can end or fold."""
+        return self.provider_exchange is not None and self.provider_exchange.pending
 
     @property
     def tool_text_for_recall(self) -> str | None:
@@ -234,9 +249,14 @@ class Message:
 
     def for_history(self) -> Message:
         """Snapshot the caller's message without its optional model-only augmentation."""
-        if self.history_content is None:
+        if self.history_content is None and self.provider_exchange is None:
             return self
-        return replace(self, content=self.history_content, history_content=None)
+        return replace(
+            self,
+            content=self.content if self.history_content is None else self.history_content,
+            history_content=None,
+            provider_exchange=None,
+        )
 
     def get_content_string(self) -> str:
         """Return the text of ``content``: the first text block of a block list, else its JSON."""
@@ -503,6 +523,7 @@ __all__ = [
     "MEDIA_FOLLOW_UP_TEXT",
     "PRUNED_MEDIA_FOLLOW_UP_TEXT",
     "Message",
+    "ProviderExchange",
     "ToolResultView",
     "included_in_summary_input",
     "is_compaction_status_message",

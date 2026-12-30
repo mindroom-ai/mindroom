@@ -786,10 +786,28 @@ def _build_responses(
     # Normalize only for media policy; other endpoint identities and feature gates stay unchanged.
     url = urlsplit(endpoint)
     media_endpoint = url._replace(netloc=url.netloc.lower().removesuffix(":443")).geturl()
+    client_video = route_key == "openai" and media_endpoint == OPENAI_BASE_URL_DEFAULT
+    video_policy_owned = not settings.has_body_overrides(
+        (
+            "input",
+            "tools",
+            "previous_response_id",
+            "conversation",
+            "context_management",
+            "prompt",
+            "background",
+            "truncation",
+        ),
+    ) and settings.effective_body_field("tool_choice") in (None, "auto")
+    native_video = client_video and video_policy_owned
     capabilities = Capabilities(
         structured_output="native",
-        # Official hosted video cannot share a request with client-side function tools.
-        omitted_media=frozenset({"video"}) if media_endpoint in _OFFICIAL_RESPONSES_ENDPOINTS else frozenset(),
+        omitted_media=(
+            frozenset({"video"})
+            if not native_video and media_endpoint in _OFFICIAL_RESPONSES_ENDPOINTS
+            else frozenset()
+        ),
+        native_client_video=native_video,
         media_protocol="responses",
         media_model_id=sent_model_id,
         media_learning=settings.pins_media_route(sent_model_id),
@@ -808,6 +826,7 @@ def _build_responses(
         explicit_breakpoint=wire_route == "openai" and _supports_explicit_breakpoint(fixed_model_id, endpoint),
         default_instructions=settings.default_instructions or runtime.codex_default_instructions,
         reset_scope=reset_scope,
+        client_video=native_video,
     )
     http_client = runtime.http_client
     options = _client_options(settings, base_url=base_url)

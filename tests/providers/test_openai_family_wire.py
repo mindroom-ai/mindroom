@@ -1977,7 +1977,7 @@ async def test_llama_cpp_sends_native_video(tmp_path: Path) -> None:
         ("codex", "audio/mpeg", None),
     ],
 )
-async def test_official_responses_omits_video_without_disrupting_audio_or_tools(
+async def test_only_keyed_official_responses_offers_client_video_alongside_audio_and_tools(
     tmp_path: Path,
     provider: str,
     mime_type: str,
@@ -2027,6 +2027,7 @@ async def test_official_responses_omits_video_without_disrupting_audio_or_tools(
     assert built.requests[0].method == "POST"
     assert built.requests[0].url.path.endswith("/responses")
     body = built.body()
+    native = provider == "openai"
     assert body["tools"] == [
         {
             "type": "function",
@@ -2035,20 +2036,29 @@ async def test_official_responses_omits_video_without_disrupting_audio_or_tools(
             "parameters": tool.parameters,
             "strict": False,
         },
+        *([{"type": "video_read", "execution": "client"}] if native else []),
     ]
-    assert body["input"][0]["content"] == [
-        {"type": "input_text", "text": f"{message.content}\n\n{_FALLBACK_MARKER}\n{INLINE_MEDIA_FALLBACK_PROMPT}"},
+    content = body["input"][0]["content"]
+    text = message.content if native else f"{message.content}\n\n{_FALLBACK_MARKER}\n{INLINE_MEDIA_FALLBACK_PROMPT}"
+    assert content[:3] == [
+        {"type": "input_text", "text": text},
         {"type": "input_image", "image_url": "data:image/png;base64,aW1hZ2U="},
         {"type": "input_audio", "audio_url": "data:audio/mpeg;base64,Y2xpcA=="},
     ]
+    if native:
+        assert content[3]["type"] == "input_video_reference"
+        assert content[3]["execution"] == "client"
+        assert set(content[3]) == {"type", "video_id", "execution"}
+    else:
+        assert len(content) == 3
     (returned,) = answer.message.tool_calls
     assert returned["function"]["name"] == tool.name
     assert json.loads(returned["function"]["arguments"]) == arguments
 
     result = Message(role="tool", tool_call_id=returned["id"], content="Video saved.")
     await _turn(built, replace(request, messages=[message, answer.message, result]))
-    assert _ANSWERED_AUDIO_MARKER in built.body(1)["input"][0]["content"][0]["text"]
-    assert "input_audio" not in json.dumps(built.body(1))
+    assert (_ANSWERED_AUDIO_MARKER in built.body(1)["input"][0]["content"][0]["text"]) is not native
+    assert ("input_audio" in json.dumps(built.body(1))) is native
 
 
 @pytest.mark.asyncio
@@ -6102,7 +6112,8 @@ def test_responses_capabilities_follow_model_and_endpoint(tmp_path: Path, model_
     assert (gpt5.native_tool_search, gpt5.native_compaction) == (False, False)
     assert stored.native_compaction is False
     assert (proxied.capabilities.native_tool_search, proxied.capabilities.native_compaction) == (False, False)
-    assert recent.capabilities.omitted_media == frozenset({"video"})
+    assert recent.wire.client_video
+    assert not recent.capabilities.omitted_media
     assert not proxied.capabilities.omitted_media
 
 

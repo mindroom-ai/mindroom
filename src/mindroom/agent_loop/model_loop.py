@@ -20,6 +20,7 @@ from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from mindroom.agent_loop.output_limit import cut_off_tool_answers
+from mindroom.agent_loop.provider_exchange import restore_provider_exchange, save_provider_exchange
 from mindroom.agent_loop.tools import (
     PlannedCall,
     PreparedTools,
@@ -465,6 +466,7 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
     completed = False
     try:
         if resumed is not None:
+            restore_provider_exchange(record.run_id, messages)
             async for event in _answer_resumed(resumed, state, progress, hooks, nested_host):
                 yield event
         while not (progress.stopped or progress.paused):
@@ -568,6 +570,8 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                 break
             calls_at_last_answer = record.model_calls
             if not message.tool_calls:
+                if turn.provider_continue:
+                    continue
                 if turn.stop_reason in ("output_limit", "incomplete", "content_filter", "refusal"):
                     record.metadata = {**(record.metadata or {}), RUN_LOOP_STOP_REASON: turn.stop_reason}
                 elif (
@@ -619,6 +623,8 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                 interrupted=not completed or stop_reason == "interrupted",
                 results_unsent=results_unsent,
             )
+    if progress.paused:
+        save_provider_exchange(record.run_id, messages)
     yield LoopEnded(paused=progress.paused, stop_reason=stop_reason)
 
 
@@ -816,7 +822,9 @@ def _in_flight_state(
 
 async def _after_turn(hooks: LoopHooks, state: LoopState, request: ModelRequest, message: Message) -> None:
     """Run the post-turn hooks in order after one completed model turn has been accepted."""
-    if request.optional_tail_id is not None and (message.tool_calls or message.get_content_string().strip()):
+    if request.optional_tail_id is not None and (
+        message.tool_calls or message.provider_continuation_pending or message.get_content_string().strip()
+    ):
         state.messages.insert(-1, request.messages[-1])
     for hook in hooks.after_turn:
         await hook(state, request, message)
@@ -1466,7 +1474,7 @@ def _validate_completed_turn(turn: TurnCompleted | None, *, provider: str) -> Tu
     stop = turn.stop_reason
     msg = turn.message
     has_text = bool(msg.get_content_string().strip())
-    has_calls = bool(msg.tool_calls)
+    has_calls = bool(msg.tool_calls) or turn.provider_continue
     if not has_calls and has_text:
         return turn
     if turn.context_window_exceeded:

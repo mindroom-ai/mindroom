@@ -12,6 +12,7 @@ from typing import Annotated, Literal, NotRequired, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter
 
+from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.llm.image_encoding import MAX_IMAGE_SOURCE_BYTES
 
 __all__ = ["MAX_VIDEO_RESULT_BYTES", "VideoRead", "VideoResult", "read_video"]
@@ -134,7 +135,7 @@ async def _run(source: bytes, header: bytes, limit: int) -> tuple[int, bytes]:
             with suppress(ProcessLookupError):
                 process.kill()
         # Drain the pipe after a kill, including when the output limit paused its transport.
-        await process.communicate()
+        await run_coroutine_until_complete(process.communicate())
 
 
 def _result(code: int, data: bytes, *, metadata: bool) -> VideoResult:

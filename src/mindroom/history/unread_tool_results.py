@@ -31,9 +31,10 @@ def unread_tool_result_hooks() -> tuple[Callable[[Message], None], OptionalInput
         tail, pending = pending, None
         return tail
 
-    async def consume(state: LoopState, request: ModelRequest, _answer: Message) -> None:
+    async def consume(state: LoopState, request: ModelRequest, answer: Message) -> None:
         # The loop inserts the accepted optional message just before the answer.
-        if request.optional_tail_id is not None:
+        # An active exchange needs this exact prefix, even though the optional input will never be stored.
+        if request.optional_tail_id is not None and answer.provider_exchange is None:
             tail = request.messages[-1]
             if tail.ephemeral and len(state.messages) > 1 and state.messages[-2] is tail:
                 del state.messages[-2]

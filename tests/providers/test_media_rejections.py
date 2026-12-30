@@ -525,6 +525,70 @@ async def test_compatible_proxy_with_authored_routing_does_not_learn_media_limit
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("param", ["tools", "input"])
+async def test_client_video_tool_rejection_retries_only_video_and_learns_the_exact_error(
+    tmp_path: Path,
+    param: str,
+) -> None:
+    """The targeted resend keeps the ordinary call, ready image receipt and sibling image intact."""
+    family = replace(
+        FAMILIES["openai_responses"],
+        config={**FAMILIES["openai_responses"].config, "id": f"native-video-rejection-{param}", "extra_kwargs": {}},
+    )
+    rejection = _rejected(
+        {
+            "message": "The video tool is not supported by this model.",
+            "code": "invalid_value",
+            "type": "invalid_request_error",
+            "param": param,
+        },
+    )
+    wire = Wire(rejection, family.reply())
+    provider = pipeline_provider(family.adapter(tmp_path, wire))
+    prompt = Message(role="user", content=_PROMPT)
+    functions = Message(
+        role="assistant",
+        tool_calls=[
+            {"id": f"fc_{kind}", "call_id": f"call_{kind}", "function": {"name": "view_file", "arguments": "{}"}}
+            for kind in ("image", "video")
+        ],
+    )
+    receipts = [
+        Message(
+            role="tool",
+            tool_call_id=f"fc_{kind}",
+            content=json.dumps(
+                {
+                    "view_status": "ready",
+                    **({"view_kind": "video"} if kind == "video" else {}),
+                },
+            ),
+        )
+        for kind in ("image", "video")
+    ]
+    media = Message(role="user", content="Opened files", images=[_PHOTO], videos=[Video(content=b"original")])
+    tool = ToolSpec(name="view_file", description="View a file", parameters={"type": "object"}, strict=False)
+    request = ModelRequest(messages=[prompt, functions, *receipts, media], tools=[tool], portable_replay=True)
+
+    await complete(provider, request)
+    await complete(provider, request)
+
+    first, retry, following = (wire.body(i) for i in range(3))
+    assert [item["type"] for item in first["tools"]] == ["function", "video_read"]
+    assert retry["tools"] == first["tools"][:1]
+    assert "input_video_reference" not in json.dumps(retry)
+    assert sends(retry, b"PNG photo")
+    statuses = {
+        item["call_id"]: json.loads(item["output"])["view_status"]
+        for item in retry["input"]
+        if item.get("type") == "function_call_output"
+    }
+    assert statuses == {"call_image": "ready", "call_video": "unsupported"}
+    assert ("input_video_reference" in json.dumps(following)) == (param != "tools")
+    assert json.loads(receipts[-1].content)["view_status"] == "ready"
+
+
+@pytest.mark.asyncio
 async def test_openrouter_404_video_rejection_preserves_other_media_and_learns_gap(tmp_path: Path) -> None:
     """OpenRouter's 404 video capability gap retries without video, keeps other media, and skips video next turn."""
     spec = replace(

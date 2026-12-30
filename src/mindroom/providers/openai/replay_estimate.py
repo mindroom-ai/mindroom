@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 from mindroom.llm.media import image_header_dimensions
 from mindroom.providers.model_families import parse_openai_gpt_version
 from mindroom.providers.openai.response_replay import recorded_output
+from mindroom.providers.openai.video_protocol import VideoExchange
 from mindroom.token_counting.counts import opaque_tokens
 
 if TYPE_CHECKING:
@@ -61,7 +62,7 @@ def responses_body_parts(
         if isinstance(item, dict) and item.get("type") == "compaction"
     )
     parts.cost(opaque_tokens(ciphertext))
-    formatted = [_without_ciphertext(item) for item in items]
+    formatted = [_without_video_transport(_without_ciphertext(item), parts, patch_version) for item in items]
     if patch_version is not None:
         formatted, image_tokens = _without_image_transport(formatted, patch_version)
         parts.cost(image_tokens)
@@ -111,6 +112,21 @@ def _without_image_transport(items: list[Any], version: tuple[int, int]) -> tupl
     return projected_items, image_tokens
 
 
+def _without_video_transport(item: Any, parts: RequestParts, version: tuple[int, int] | None) -> Any:  # noqa: ANN401
+    """Estimate sampled video as visual patches and PCM duration, never as text transport bytes."""
+    if not isinstance(item, dict) or item.get("type") != "video_read_call_output":
+        return item
+    if not isinstance(output := item.get("output"), dict):
+        return item
+    frames = output.get("frames") or []
+    cost = sum(_image_tokens(frame, version or (6, 0)) for frame in frames)
+    if isinstance(audio := output.get("audio"), dict) and isinstance(url := audio.get("audio_url"), str):
+        # 24 kHz mono 16-bit WAV, approximately 20 audio tokens/s; account for base64 expansion.
+        cost += math.ceil(len(url) / 3200)
+    parts.cost(cost)
+    return {**item, "output": {"frame_count": len(frames), "audio": isinstance(audio, dict)}}
+
+
 def _without_ciphertext(item: Any) -> Any:  # noqa: ANN401
     """Drop the ciphertext of encrypted reasoning and of a checkpoint, which its length does not measure."""
     if isinstance(item, dict) and "encrypted_content" in item:
@@ -120,7 +136,9 @@ def _without_ciphertext(item: Any) -> Any:  # noqa: ANN401
 
 def _reasoning_ids(message: Message) -> set[object]:
     """Return the ids of the reasoning items in a stored answer's ordered output, the only reasoning replay sends."""
-    return {item.get("id") for item in recorded_output(message) or () if item.get("type") == "reasoning"}
+    frame = message.provider_exchange
+    output = frame.output if isinstance(frame, VideoExchange) else recorded_output(message)
+    return {item.get("id") for item in output or () if item.get("type") == "reasoning"}
 
 
 def _image_tokens(block: dict[str, Any], version: tuple[int, int]) -> int:

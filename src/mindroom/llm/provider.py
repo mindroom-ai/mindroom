@@ -79,6 +79,8 @@ class Capabilities:
     media_learning: bool = True
     live_screen: bool = False
     native_tool_search: bool = False
+    # A local source only, and only an exact wire rejection can teach a route-wide limit.
+    native_client_video: bool = False
     native_compaction: bool = False
     native_compaction_on_demand: bool = False
     native_compaction_client_triggered: bool = False
@@ -287,8 +289,8 @@ class ModelRequest:
         compare=False,
         repr=False,
     )
-    # Only a targeted inline-file retry needs its unchanged dispatch route stamped on success.
-    stamp_inline_retry_route: bool = field(default=False, compare=False, repr=False)
+    # A targeted media retry needs its unchanged dispatch route stamped on success.
+    stamp_media_retry_route: bool = field(default=False, compare=False, repr=False)
     cache_anchor_id: str | None = field(default=None, compare=False, repr=False)
     prompt_hold: Path | None = None
     prompt_hold_pin: list[dict[str, Any] | None] | None = None
@@ -442,6 +444,11 @@ class TurnCompleted:
     raw_stop_reason: str | None = None
     omitted_optional_tail: bool = False
     live_image_received: bool = False
+
+    @property
+    def provider_continue(self) -> bool:
+        """Whether the loop must send the adapter's native results."""
+        return self.message.provider_continuation_pending
 
     @property
     def context_window_exceeded(self) -> bool:

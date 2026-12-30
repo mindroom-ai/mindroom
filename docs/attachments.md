@@ -26,7 +26,13 @@ Models without that support can still work with the file through the [`attachmen
 When a provider rejects inline media, MindRoom retries without it and tells the agent the content was not inspected; see [Media Fallback](images.md#media-fallback).
 Some provider integrations never send certain media kinds, so MindRoom leaves those out from the start with the same note.
 MindRoom tries native media wherever the configured endpoint's protocol can carry it alongside tools; the model may still reject an input.
-OpenRouter Responses and compatible Responses endpoints can receive audio and video, while official OpenAI and Codex Responses receive audio but not inline video.
+OpenRouter Responses and compatible Responses endpoints can receive audio and video using their existing media format.
+On direct OpenAI Responses with an API key, the model can request metadata, frames or audio from a locally retained video without uploading the original.
+This works for Matrix videos, `view_file(path)`, and `attachment(action="get", attachment_id=..., view=True)` when tools are available and the model accepts OpenAI's client video tool.
+Codex Responses does not use this client tool.
+The local decoder requires Linux and `libseccomp.so.2`, which the MindRoom container images include.
+On a host without decoder isolation, reads return a diagnostic and the original stays available to save or reopen.
+If OpenAI rejects the client tool, MindRoom retries without video while preserving other media and ordinary tools.
 Chat Completions endpoints such as OpenRouter, llama.cpp, Z.ai, and Kimi can be tried with video, but official OpenAI, Azure OpenAI, and DeepSeek Chat omit it.
 Official Groq and Cerebras Chat accept images, but not inline audio, files, or video; Cerebras receives images as inline data rather than remote URLs.
 Native Ollama chat can receive images and original WAV or MP3 audio alongside tools, but not inline video or files.

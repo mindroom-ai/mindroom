@@ -249,7 +249,7 @@ class GitHubCopilotProvider:
                 turn_id=turn_id,
                 route=self.cache_route_key,
             ):
-                if request.stamp_inline_retry_route and isinstance(event, TurnCompleted):
+                if request.stamp_media_retry_route and isinstance(event, TurnCompleted):
                     event.message.meta = replace(event.message.meta, cache_routing=self.cache_route_key)
                 answer = session.answer
                 if (

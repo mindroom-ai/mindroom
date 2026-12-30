@@ -18,6 +18,8 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     import av
 
+__all__ = []
+
 # The child has three inherited descriptors (stdin, stdout, stderr), no process creation, filesystem or network.
 _ALLOWED_SYSCALLS = [
     "read",

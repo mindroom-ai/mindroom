@@ -12,11 +12,19 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.native_compaction import checkpoint_items
 from mindroom.providers.openai.legacy_response_replay import legacy_tool_search_items
+from mindroom.providers.openai.video_protocol import is_client_video_item
 
 if TYPE_CHECKING:
     from mindroom.llm.messages import Message
 
-__all__ = ["RESPONSE_OUTPUT_KEY", "assistant_replay_items", "recorded_output", "replay_safe_compaction"]
+__all__ = [
+    "RESPONSE_OUTPUT_KEY",
+    "assistant_replay_items",
+    "recorded_output",
+    "replay_safe_compaction",
+    "video_history",
+    "video_replay_items",
+]
 
 RESPONSE_OUTPUT_KEY = "mindroom_response_output"
 _TOOL_SEARCH_ITEM_TYPES = frozenset({"tool_search_call", "tool_search_output"})
@@ -56,9 +64,24 @@ def assistant_replay_items(
     output = recorded_output(message)
     if output is None:
         return _rebuilt(message, legacy_tool_search_items(message), calls)
-    if encrypted and (replayed := _as_recorded(message, output, calls)) is not None:
+    if (
+        encrypted
+        and not any(map(is_client_video_item, output))
+        and (replayed := _as_recorded(message, output, calls)) is not None
+    ):
         return replayed
     return _rebuilt(message, [item for item in output if item.get("type") in _TOOL_SEARCH_ITEM_TYPES], calls)
+
+
+def video_history(output: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Keep hosted discovery needed by canonical calls, not client samples or dependent encrypted state."""
+    searches = [item for item in output if item.get("type") in _TOOL_SEARCH_ITEM_TYPES]
+    return {RESPONSE_OUTPUT_KEY: searches} if searches else None
+
+
+def video_replay_items(message: Message, output: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+    """Keep full client-video output only when it can go intact, including with no reasoning."""
+    return _as_recorded(message, output, _function_call_items(message), video=True)
 
 
 def _function_call_items(message: Message) -> list[dict[str, Any]]:
@@ -80,6 +103,8 @@ def _as_recorded(
     message: Message,
     output: list[dict[str, Any]],
     calls: list[dict[str, Any]],
+    *,
+    video: bool = False,
 ) -> list[dict[str, Any]] | None:
     """Return ``output`` with the turn's canonical calls in place of the recorded ones, or None when it cannot go.
 
@@ -89,7 +114,7 @@ def _as_recorded(
     so the turn is rebuilt. A recorded call canonical history no longer holds stays out.
     """
     reasoning = [item for item in output if item.get("type") == "reasoning"]
-    if not reasoning or not all(item.get("encrypted_content") for item in reasoning):
+    if (not reasoning and not video) or not all(item.get("encrypted_content") for item in reasoning):
         return None
     text = "".join(
         part.get("text", "")
@@ -101,7 +126,13 @@ def _as_recorded(
     if text != (message.content or ""):
         return None
     by_call_id = {call["call_id"]: call for call in calls}
-    if not by_call_id.keys() <= {item.get("call_id") for item in output if item.get("type") == "function_call"}:
+    recorded_calls = {item.get("call_id"): item for item in output if item.get("type") == "function_call"}
+    if not by_call_id.keys() <= recorded_calls.keys():
+        return None
+    if video and (
+        by_call_id.keys() != recorded_calls.keys()
+        or any(call["id"] != recorded_calls[call_id].get("id") for call_id, call in by_call_id.items())
+    ):
         return None
     return [
         by_call_id[item.get("call_id")] if item.get("type") == "function_call" else item

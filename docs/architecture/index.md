@@ -19,6 +19,12 @@ icon: lucide/layout
 - [Persistent Terminals](terminals.md) - Why agent terminals live in the worker's sandbox runner, their lifecycle and limits, which agents may type in them, and the runner's and chat clients' terminal routes
 - [Matrix Event-Journal Contracts](matrix-event-journal-contracts.md) - Event-journal decisions the code does not explain, and the homeserver behaviour you would otherwise rediscover by debugging
 
+## Client video
+
+`media_delivery.py` and `tool_system/media_attachments.py` own file viewing and original-byte retention, and Matrix uses the same `Video` media type.
+`providers/openai/responses_wire.py` owns request admission and replay, and `video_protocol.py` selects only offered sources and sends requested intervals to the isolated `_video_decoder.py` child.
+`agent_loop/model_loop.py` accounts for each response and continues after native reads, keeping ordinary function calls and approvals on their usual path.
+
 ## Storage upgrade boundaries
 
 Historical formats stay with their storage or lifecycle owners, while current callers consume canonical identities and paths.

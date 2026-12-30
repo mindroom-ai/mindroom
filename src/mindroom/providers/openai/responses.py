@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.llm.errors import (
+    CLIENT_VIDEO_UNSUPPORTED,
     ENCRYPTED_REPLAY_REJECTED,
     QUOTA_EXHAUSTED,
     AuthenticationFailed,
@@ -56,6 +57,7 @@ from mindroom.providers.openai.codex_usage import (
 )
 from mindroom.providers.openai.errors import (
     attribute_openrouter_file_rejection,
+    client_video_tool_rejection,
     codex_inline_file_rejection,
     provider_error,
     rejected_media,
@@ -66,6 +68,7 @@ from mindroom.providers.openai.replay_estimate import (
     responses_body_parts,
     responses_visual_patch_version,
 )
+from mindroom.providers.openai.response_replay import RESPONSE_OUTPUT_KEY, video_history
 from mindroom.providers.openai.responses_wire import (
     ResponsesStream,
     ResponsesWire,
@@ -78,6 +81,7 @@ from mindroom.providers.openai.responses_wire import (
     responses_stop_reason,
     usage_report,
 )
+from mindroom.providers.openai.video_protocol import VideoExchange, answer_video_calls
 from mindroom.providers.wire_options import merge_headers, non_secret_routing_headers
 from mindroom.token_counting.families import counter_for_model
 from mindroom.token_counting.requests import route_request_tokens
@@ -98,7 +102,7 @@ if TYPE_CHECKING:
         StreamEvent,
         TokenCounter,
     )
-    from mindroom.providers.openai.responses_wire import ResponsesEvent, ResponsesReplay
+    from mindroom.providers.openai.responses_wire import ResponsesEvent, ResponsesReplay, ResponsesTurnParts
     from mindroom.providers.openai.settings import ResponsesSettings
     from mindroom.token_counting.requests import RequestParts
 
@@ -373,7 +377,7 @@ class ResponsesAdapter:
             counter,
             request,
             start,
-            partial(self._parts, encrypted_owner=encrypted_owner, patch_version=patch_version),
+            partial(self._parts, full_request=request, encrypted_owner=encrypted_owner, patch_version=patch_version),
             reset_scope=scope,
             media_messages=media_messages,
         )
@@ -429,16 +433,29 @@ class ResponsesAdapter:
         start: int,
         parts: RequestParts,
         *,
+        full_request: ModelRequest,
         encrypted_owner: str | None,
         patch_version: tuple[int, int] | None,
     ) -> None:
         # Each message replays as its own items, so the answer at ``start`` and what follows it render alone, and only
         # a whole request counts the instructions, tools, and settings (``static``).
-        original = self._possible_replay(request, encrypted_owner=encrypted_owner)
-        rendered = replace(request, portable_replay=True, compact_on_demand=False)
-        if start:
-            rendered = replace(rendered, messages=request.messages[start:])
-        kwargs, replay = self._request_args(rendered, encrypted_owner=encrypted_owner)
+        video = self.wire.client_video and any(message.videos for message in full_request.messages)
+        original = self._possible_replay(full_request if video else request, encrypted_owner=encrypted_owner)
+        rendered = replace(request, messages=request.messages[start:], portable_replay=True, compact_on_demand=False)
+        replay = request_replay(self.wire, rendered, encrypted_owner=encrypted_owner)
+        if video:
+            # Resolve native replay against the actual history, but render against the media-free sizing projection.
+            # Native compaction projects both lists at the same message boundaries.
+            actual = (
+                self._possible_replay(
+                    replace(full_request, messages=full_request.messages[start:]),
+                    encrypted_owner=encrypted_owner,
+                )
+                if start
+                else original
+            )
+            replay = replace(replay, videos=actual.videos, video_frames=actual.video_frames)
+        kwargs = self._request_kwargs(rendered, replay)
         responses_body_parts(
             sdk_request_body(kwargs, SDK_OPTION_KEYS),
             replay.history,
@@ -486,8 +503,15 @@ class ResponsesAdapter:
         error: Exception,
         kwargs: Mapping[str, Any],
         replay: ResponsesReplay,
-        learning_route: str | None,
+        dispatch_route: str,
+        *,
+        track_inline_files: bool,
     ) -> None:
+        if replay.videos and isinstance(failure, InvalidRequest) and client_video_tool_rejection(error):
+            failure.code = CLIENT_VIDEO_UNSUPPORTED
+            failure.client_video_rejection_route = dispatch_route
+            return
+        learning_route = dispatch_route if track_inline_files else None
         if self.wire.reset_scope is not None and attribute_openrouter_file_rejection(
             failure,
             sdk_request_body(kwargs, SDK_OPTION_KEYS),
@@ -629,13 +653,49 @@ class ResponsesAdapter:
             provider=self.identity.provider,
             store=store,
             portable_replay=request.portable_replay,
-            native_compaction=request.native_compaction,
+            native_compaction=None if replay.videos else request.native_compaction,
             compact_on_demand=request.compact_on_demand,
+            client_video=self.wire.client_video,
             conversation_digest=digest,
             sent_messages=replay.history[replay.sent_from :],
             encrypted_replay_reset=self.wire.reset_scope if request.strip_encrypted_replay else None,
             encrypted_owner=encrypted_owner,
         )
+
+    async def _video_turn(
+        self,
+        event: TurnCompleted,
+        parts: ResponsesTurnParts,
+        replay: ResponsesReplay,
+        route: str,
+        *,
+        stored: bool,
+    ) -> TurnCompleted:
+        if not self.wire.client_video or parts.status != "completed" or event.stop_reason in ABNORMAL_STOP_REASONS:
+            return event
+        output = parts.provider_data[RESPONSE_OUTPUT_KEY]
+        results, used = await answer_video_calls(
+            output,
+            replay.videos,
+            tuple(replay.video_frames.values()),
+            provider=self.identity.provider,
+        )
+        if not replay.videos or not (results or event.message.tool_calls):
+            return event
+        parent = replay.history[next(reversed(replay.video_frames))].id if replay.video_frames else None
+        response_id = parts.provider_data.get("response_id")
+        event.message.provider_exchange = VideoExchange(
+            route=route,
+            prefix=await asyncio.to_thread(conversation_digest, replay.history),
+            turn=conversation_digest((event.message,)),
+            parent=parent,
+            sources={ref: source.stamp for ref, source in replay.videos.items()},
+            response_id=response_id if stored and isinstance(response_id, str) else None,
+            output=output,
+            results=results,
+            result_bytes=used,
+        )
+        return replace(event, stop_reason="tool_use") if results else event
 
     async def _stream_once(  # noqa: C901, PLR0912, PLR0915 - own admission, SDK recovery and cleanup in one attempt
         self,
@@ -674,7 +734,7 @@ class ResponsesAdapter:
                 warm_only=request.overrides.warm_cache_only,
             )
             # Keep the actual route of a Codex login or an inline-file retry even when it matches the configured one.
-            if self.wire.route == "codex" or request.stamp_inline_retry_route:
+            if self.wire.route == "codex" or request.stamp_media_retry_route:
                 cache_routing = dispatched
             kwargs, replay = await asyncio.to_thread(
                 self._request_args,
@@ -728,7 +788,8 @@ class ResponsesAdapter:
                     error,
                     kwargs,
                     replay,
-                    dispatched if request.rejected_inline_files is not None else None,
+                    dispatched,
+                    track_inline_files=request.rejected_inline_files is not None,
                 )
             if live_client is None or not live_client.attempted:
                 raise failure from (None if managed else error)
@@ -763,7 +824,13 @@ class ResponsesAdapter:
                 reasoning=parts.reasoning,
                 tool_calls=parts.tool_calls,
                 # Do not keep opaque provider replay state from a turn containing a screen.
-                provider_data=None if received else parts.provider_data,
+                provider_data=(
+                    None
+                    if received
+                    else video_history(parts.provider_data[RESPONSE_OUTPUT_KEY])
+                    if replay.videos
+                    else parts.provider_data
+                ),
                 meta=replace(parts.meta, cache_routing=cache_routing) if cache_routing is not None else parts.meta,
                 usage=parts.usage,
                 stop_reason=stop_reason,
@@ -773,8 +840,15 @@ class ResponsesAdapter:
                     else None
                 ),
             ):
-                if received and completed and isinstance(event, TurnCompleted):
-                    yield replace(event, live_image_received=True)
+                if isinstance(event, TurnCompleted):
+                    turn = await self._video_turn(
+                        event,
+                        parts,
+                        replay,
+                        dispatched,
+                        stored=request_store(self.wire, request) is not False,
+                    )
+                    yield replace(turn, live_image_received=True) if received and completed else turn
                 else:
                     yield event
             return

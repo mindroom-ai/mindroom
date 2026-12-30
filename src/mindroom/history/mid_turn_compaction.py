@@ -375,7 +375,10 @@ def mid_turn_compaction_hook(
     )
 
     async def hook(state: LoopState) -> RequestDecision:
-        await _prepare_request(compaction, state)
+        latest = next((message for message in reversed(state.messages) if message.role == "assistant"), None)
+        # Deliver native results before a fold can change their authorized prefix.
+        if latest is None or not latest.provider_continuation_pending:
+            await _prepare_request(compaction, state)
         return SendRequest()
 
     return hook

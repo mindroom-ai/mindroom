@@ -1,0 +1,239 @@
+"""The Responses client video protocol: offer only authorized sources and answer bounded, completed calls."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import stat
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from pydantic import ValidationError
+
+from mindroom.llm.errors import ProviderError
+from mindroom.llm.image_encoding import MAX_IMAGE_SOURCE_BYTES
+from mindroom.providers.openai.client_video import MAX_VIDEO_RESULT_BYTES, VideoRead, read_video
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
+    from mindroom.llm.media import Video
+    from mindroom.llm.messages import Message
+
+__all__ = [
+    "VIDEO_CALL_TYPES",
+    "VIDEO_TOOL",
+    "VideoExchange",
+    "VideoSource",
+    "answer_video_calls",
+    "is_client_video_item",
+    "video_sources",
+]
+
+VIDEO_TOOL = {"type": "video_read", "execution": "client"}
+VIDEO_CALL_TYPES = frozenset({"video_metadata_call", "video_read_call"})
+_MAX_CALLS = 8
+
+
+def is_client_video_item(item: Mapping[str, Any]) -> bool:
+    """Identify items that need their active source and paired client output, not hosted file-ID reads."""
+    kind = item.get("type")
+    return (
+        isinstance(kind, str)
+        and kind.removesuffix("_output") in VIDEO_CALL_TYPES
+        and (item.get("execution") == "client" or (item.get("execution") is None and "file_id" not in item))
+    )
+
+
+def _file_stamp(info: os.stat_result) -> tuple[int, ...] | None:
+    if stat.S_ISREG(info.st_mode) and 0 < info.st_size <= MAX_IMAGE_SOURCE_BYTES:
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class VideoSource:
+    """A reference minted for a user media slot, not for a locator the provider can supply."""
+
+    message_index: int
+    video: Video
+    stamp: bytes | tuple[int, ...]
+
+    def read(self) -> bytes:
+        """Read a retained file only if it is still the admitted regular file; never open a URL."""
+        if self.video.content is not None:
+            return self.video.content
+        if self.video.filepath is None or not hasattr(os, "O_NOFOLLOW"):
+            return b""
+        try:
+            fd = os.open(self.video.filepath, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+            with os.fdopen(fd, "rb") as handle:
+                if _file_stamp(os.fstat(fd)) != self.stamp:
+                    return b""
+                data = handle.read(MAX_IMAGE_SOURCE_BYTES + 1)
+                if _file_stamp(os.fstat(fd)) == self.stamp:
+                    return data
+        except (OSError, ValueError):
+            pass
+        return b""
+
+
+def _source_stamp(video: Video) -> bytes | tuple[int, ...] | None:
+    if video.content is not None and 0 < len(video.content) <= MAX_IMAGE_SOURCE_BYTES:
+        return hashlib.sha256(video.content).digest()
+    if video.filepath is not None:
+        try:
+            return _file_stamp(Path(video.filepath).stat(follow_symlinks=False))
+        except (OSError, ValueError):
+            return None
+    return None
+
+
+def video_sources(history: Sequence[Message]) -> dict[str, VideoSource]:
+    """Collect available sources across the effective prefix and suffix, without opening or decoding files."""
+    sources: dict[str, VideoSource] = {}
+    ambiguous: set[str] = set()
+    for index, message in enumerate(history):
+        if message.role != "user":
+            continue
+        for slot, video in enumerate(message.videos or ()):
+            if (stamp := _source_stamp(video)) is not None:
+                ref = "vid_" + hashlib.sha256(f"{message.id}:{slot}".encode()).hexdigest()[:32]
+                if ref in sources:
+                    ambiguous.add(ref)
+                sources[ref] = VideoSource(index, video, stamp)
+    return {ref: source for ref, source in sources.items() if ref not in ambiguous}
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class VideoExchange:
+    """One response's transient replay, valid only while its request prefix and source stamps still match."""
+
+    route: str
+    prefix: str
+    turn: str
+    parent: str | None
+    sources: dict[str, bytes | tuple[int, ...]]
+    response_id: str | None
+    output: list[dict[str, Any]]
+    results: list[dict[str, Any]]
+    result_bytes: int
+
+    @property
+    def pending(self) -> bool:
+        """Whether the response added results to send on the next inference."""
+        return bool(self.results)
+
+
+def _invalid_protocol(provider: str) -> ProviderError:
+    return ProviderError("The provider returned an invalid client video call.", provider=provider)
+
+
+def _validated_calls(
+    output: Sequence[dict[str, Any]],
+    earlier: Sequence[VideoExchange],
+    *,
+    provider: str,
+) -> list[dict[str, Any]]:
+    calls = [item for item in output if isinstance(kind := item.get("type"), str) and kind in VIDEO_CALL_TYPES]
+    if not calls:
+        return []
+    previous_calls = [result["call_id"] for frame in earlier for result in frame.results]
+    if len(previous_calls) + len(calls) > _MAX_CALLS:
+        msg = "The model exceeded the client video call limit."
+        raise ProviderError(msg, provider=provider)
+    ids = {
+        item["id"]
+        for frame in earlier
+        for item in frame.output
+        if isinstance(kind := item.get("type"), str) and kind in VIDEO_CALL_TYPES
+    }
+    call_ids = set(previous_calls)
+    for item in output:
+        item_id, call_id = item.get("id"), item.get("call_id")
+        kind = item.get("type")
+        if (
+            isinstance(kind, str)
+            and kind in VIDEO_CALL_TYPES
+            and not (
+                isinstance(item_id, str)
+                and item_id.strip()
+                and isinstance(call_id, str)
+                and call_id.strip()
+                and "file_id" not in item
+                and (
+                    (kind == "video_metadata_call" and item.get("execution") == "client" and "status" not in item)
+                    or (
+                        kind == "video_read_call"
+                        and item.get("execution", "client") == "client"
+                        and item.get("status") == "completed"
+                    )
+                )
+            )
+        ):
+            raise _invalid_protocol(provider)
+        if isinstance(item_id, str):
+            if item_id in ids:
+                raise _invalid_protocol(provider)
+            ids.add(item_id)
+        if isinstance(call_id, str):
+            if call_id in call_ids:
+                raise _invalid_protocol(provider)
+            call_ids.add(call_id)
+    return calls
+
+
+def _read_options(call: dict[str, Any]) -> VideoRead | None:
+    if call["type"] == "video_metadata_call":
+        return None
+    return VideoRead.model_validate({key: call[key] for key in VideoRead.model_fields if key in call})
+
+
+async def answer_video_calls(
+    output: list[dict[str, Any]],
+    sources: dict[str, VideoSource],
+    earlier: Sequence[VideoExchange],
+    *,
+    provider: str,
+) -> tuple[list[dict[str, Any]], int]:
+    """Answer one completed output in order, validating the entire batch before reading a source."""
+    calls = _validated_calls(output, earlier, provider=provider)
+    if (calls and not sources) or any(
+        item.get("type") in ("video_metadata_call_output", "video_read_call_output") for item in output
+    ):
+        raise _invalid_protocol(provider)
+    remaining = MAX_VIDEO_RESULT_BYTES - sum(frame.result_bytes for frame in earlier)
+    results = []
+    used = 0
+    for call in calls:
+        video_id = call.get("video_id")
+        source = sources.get(video_id) if isinstance(video_id, str) else None
+        try:
+            options = _read_options(call)
+        except ValidationError:
+            value = "Specify valid timestamps, modalities and frame options."
+        else:
+            if source is None:
+                value = "This video reference is not available in the request."
+            elif source_bytes := await asyncio.to_thread(source.read):
+                value = await read_video(source_bytes, options, limit=remaining - used)
+            else:
+                value = "This video source is no longer available."
+        if not isinstance(value, str):
+            used += len(json.dumps(value, separators=(",", ":")))
+        read = call["type"] == "video_read_call"
+        if read:
+            call.setdefault("execution", "client")
+        results.append(
+            {
+                "type": f"{call['type']}_output",
+                "execution": "client",
+                "call_id": call["call_id"],
+                "output": value,
+                **({"status": "completed"} if read else {}),
+            },
+        )
+    return results, used
