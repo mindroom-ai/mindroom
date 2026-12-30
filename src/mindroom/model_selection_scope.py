@@ -14,7 +14,7 @@ from mindroom.entity_resolution import entity_identity_registry
 from mindroom.matrix.conversation_hydration import readable_event
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.joined_members import read_joined_room
-from mindroom.matrix.room_membership import cached_joined_member_ids
+from mindroom.matrix.room_membership import room_membership_is_complete
 
 if TYPE_CHECKING:
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
@@ -100,8 +100,9 @@ def joined_model_picker_entities(
     membership_index: AgentReplyMembershipIndex,
 ) -> tuple[tuple[str, str], ...]:
     """Return the joined responder accounts the requester may select models for."""
+    if not room_membership_is_complete(room):
+        return ()
     registry = entity_identity_registry(config, runtime_paths)
-    joined = cached_joined_member_ids(room)
     return tuple(
         (name, candidate.full_id)
         for candidate in responder_candidate_entities_from_cached_room(
@@ -111,7 +112,6 @@ def joined_model_picker_entities(
             runtime_paths,
             membership_index,
         )
-        if candidate.full_id in joined
         if (name := registry.current_entity_name_for_user_id(candidate.full_id, include_router=False)) is not None
     )
 

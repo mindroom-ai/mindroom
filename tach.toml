@@ -5743,6 +5743,7 @@ depends_on = [
 path = "mindroom.custom_tools.thread_model"
 depends_on = [
     "mindroom.ai_policy",
+    "mindroom.budgets.monitor",
     "mindroom.model_selection_scope",
     "mindroom.config.models",
     "mindroom.custom_tools.tool_payloads",
@@ -5751,7 +5752,6 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.tool_function",
     "mindroom.tools.native_helpers",
-    "mindroom.turn_model",
     "mindroom.authorization",
 ]
 

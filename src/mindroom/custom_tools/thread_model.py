@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Literal
 
 from mindroom.ai_policy import immediate_switch_models, selectable_models
 from mindroom.authorization import addressable_responder_names
+from mindroom.budgets.monitor import budget_model
 from mindroom.config.models import split_model_reference, unsupported_level_message
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
 from mindroom.delegation.lifecycle import running_child_run
@@ -21,9 +22,10 @@ from mindroom.thread_models import (
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tools.native_helpers import validate_action_params
-from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from mindroom.config.main import Config
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolFunction
@@ -97,15 +99,19 @@ class ThreadModelTools(Toolkit):
             )
         )
 
+    @staticmethod
     def _available_models(
-        self,
         context: ToolRuntimeContext,
         config: Config,
         entities: tuple[str, ...],
+        child_grant: frozenset[str] | None,
     ) -> frozenset[str]:
-        available = selectable_models(config, entities) if entities else frozenset()
-        child = self._child_allowed_models(context)
-        return available if child is None else available & child
+        if not entities:
+            return frozenset()
+        if running_child_run() is not None:
+            entities = (*entities, context.agent_name)
+        available = selectable_models(config, entities)
+        return available if child_grant is None else available & child_grant
 
     @staticmethod
     def _child_allowed_models(context: ToolRuntimeContext, *, immediate: bool = False) -> frozenset[str] | None:
@@ -169,7 +175,7 @@ class ThreadModelTools(Toolkit):
             return context
         config = context.current_config
         entities = self._selection_entities(context, config)
-        allowed = self._available_models(context, config, entities)
+        allowed = self._available_models(context, config, entities, self._child_allowed_models(context))
         return self._payload(
             "ok",
             action="list",
@@ -193,6 +199,7 @@ class ThreadModelTools(Toolkit):
         config = context.current_config
         entities = self._selection_entities(context, config)
         override = resolve_thread_model_override(context.runtime_paths, thread_id, config=config)
+        allowed = self._available_models(context, config, entities, self._child_allowed_models(context))
         stale = {name: model for name, model in override.stale.items() if name in entities}
         stale_fields: dict[str, object] = {}
         if stale:
@@ -206,7 +213,7 @@ class ThreadModelTools(Toolkit):
             action="get",
             thread_id=thread_id,
             overrides={name: model for name, model in override.active.items() if name in entities},
-            available_models=sorted(self._available_models(context, config, entities)),
+            available_models=sorted(allowed),
             **stale_fields,
         )
 
@@ -229,10 +236,8 @@ class ThreadModelTools(Toolkit):
         entities = self._selection_entities(context, current)
         if not entities:
             return self._payload("error", action="switch", message="This thread is unavailable for model selection.")
-        switchable = selectable_models(current, entities)
         child = self._child_allowed_models(context, immediate=immediate)
-        if child is not None:
-            switchable &= child
+        switchable = self._available_models(context, current, entities, child)
         config = context.config if immediate else current
         entity = context.recipient if child_run is None else context.agent_name
         if immediate:
@@ -241,12 +246,16 @@ class ThreadModelTools(Toolkit):
         refusal = _switch_refusal(model_name, config, current, switchable, child)
         if refusal is not None:
             return self._payload("error", action="switch", message=refusal, available_models=available)
-        budgeted_model_name = resolve_turn_model(
+        pending_logs: list[Callable[[], None]] = []
+        budgeted_model_name = budget_model(
             config,
             context.runtime_paths,
-            ModelScope(entity=context.agent_name, explicit=model_name),
-            TurnBudget(monitor=context.budget_monitor, requester_id=context.requester_id, log_fallback=False),
-        ).model_name
+            context.budget_monitor,
+            context.requester_id,
+            model_name,
+            log_fallback=immediate,
+            defer_log=pending_logs.append,
+        )
         # Only the requested alias is saved and subject to the child grant.
         # The automatic swap needs permission to run on this turn's retained route, not to be saved under live config.
         if (
@@ -277,6 +286,8 @@ class ThreadModelTools(Toolkit):
             )
         except OSError:
             return self._payload("error", action="switch", message=THREAD_MODEL_STORAGE_ERROR)
+        for log in pending_logs:
+            log()
         if when == "after-toolcall":
             fields: dict[str, object] = {
                 "note": "The current response will continue with the new model after this tool call.",

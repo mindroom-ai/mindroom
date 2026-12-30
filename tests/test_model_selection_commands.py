@@ -654,6 +654,7 @@ def _run_model_command(
     requester_user_id: str,
     *,
     joined: tuple[str, ...] | None = None,
+    members_synced: bool = True,
 ) -> str:
     paths = runtime_paths_for(config)
     registry = entity_identity_registry(config, paths)
@@ -661,6 +662,7 @@ def _run_model_command(
         registry.current_id(name).full_id for name in ((*config.agents, *config.teams) if joined is None else joined)
     )
     client = picker_client(config, paths, requester_user_id, *members)
+    client.rooms[ROOM].members_synced = members_synced
     text, _ = handle_model_command(
         args_text,
         client=client,
@@ -1107,6 +1109,7 @@ async def test_thread_override_must_suit_every_joined_addressable_entity(tmp_pat
     config.models["cheap"].tags = ["local", "cloud"]
     config.models["expensive"].tags = ["cloud"]
     config.models["expensive"].reasoning = _LEVELS
+    assert _run_model_command(config, "cheap", OTHER, members_synced=False).startswith("❌")
     assert _run_model_command(config, "cheap", OTHER, joined=("helper", "restricted")).startswith("✅")
     shown = _run_model_command(config, "list", OTHER, joined=("helper", "restricted"))
     assert "- `cheap`" in shown
@@ -1153,7 +1156,7 @@ async def test_thread_override_must_suit_every_joined_addressable_entity(tmp_pat
     client.joined_members.return_value = joined_response(client.user_id, OTHER, restricted, helper)
     assert (await submit())["status"] == "rejected"
     assert resolved_thread_models(config, paths) == {"helper": "cheap", "restricted": "expensive@high"}
-    assert _run_model_command(config, "reset", OTHER).startswith("✅")
+    assert _run_model_command(config, "reset", OTHER, members_synced=False).startswith("✅")
     assert resolved_thread_models(config, paths) == {"helper": "default", "restricted": "default"}
     assert resolve_turn_model(config, paths, worker_scope, None).model_name == "default"
 

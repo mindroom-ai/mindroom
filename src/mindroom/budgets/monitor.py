@@ -130,34 +130,44 @@ def budget_model(
     model_name: str,
     *,
     log_fallback: bool = True,
+    defer_log: Callable[[Callable[[], None]], None] | None = None,
 ) -> str:
     """Return the model a reply for this requester should use under their budget.
 
     ``config`` is the snapshot ``model_name`` was resolved from, so the fallback names a model it defines.
     Without a monitor neither spend nor per-user caps are known, so the default cap applies against zero spend.
     Callers that only check, without choosing a reply model, pass ``log_fallback=False``.
+    ``defer_log`` holds the log of this decision until the caller commits to using it.
     """
     budgets = config.budgets
     if budgets is None or requester_id is None:
         return model_name
+    fallback = budgets.fallback_model
     # A fallback that names no level is that model at any level, so a reference to one keeps the level it names.
     # Unpriced models add no tracked spend, so swapping them could only raise cost.
-    if _is_budget_fallback_ref(config, model_name, budgets.fallback_model) or not is_priced_model(config, model_name):
+    if _is_budget_fallback_ref(config, model_name, fallback) or not is_priced_model(config, model_name):
         return model_name
     cap = _spend_at_cap(config, runtime_paths, monitor, requester_id)
     if cap is None:
         return model_name
     if log_fallback:
         canonical_requester_id, spend, limit = cap
-        logger.info(
-            "budget_fallback_applied",
-            requester_id=canonical_requester_id,
-            model=model_name,
-            fallback_model=budgets.fallback_model,
-            spend_usd=round(spend, 4),
-            limit_usd=limit,
-        )
-    return budgets.fallback_model
+
+        def log() -> None:
+            logger.info(
+                "budget_fallback_applied",
+                requester_id=canonical_requester_id,
+                model=model_name,
+                fallback_model=fallback,
+                spend_usd=round(spend, 4),
+                limit_usd=limit,
+            )
+
+        if defer_log is None:
+            log()
+        else:
+            defer_log(log)
+    return fallback
 
 
 def budget_fallback_model(config: Config, monitor: BudgetMonitor | None, model_name: str) -> str | None:

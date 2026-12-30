@@ -1634,6 +1634,12 @@ async def test_thread_model_tool_switch_get_and_reset(tmp_path: Path) -> None:
     with tool_runtime_context(context):
         switch_payload = json.loads(await tool.thread_model("switch", "large"))
         get_payload = json.loads(await tool.thread_model("get"))
+        assert context.room is not None
+        context.room.members_synced = False
+        assert json.loads(await tool.thread_model("list"))["models"] == []
+        assert json.loads(await tool.thread_model("get"))["available_models"] == []
+        assert json.loads(await tool.thread_model("switch", "default"))["status"] == "error"
+        assert _stored_model(context.runtime_paths, THREAD_ID) == "large"
         reset_payload = json.loads(await tool.thread_model("reset"))
 
     assert switch_payload["status"] == "ok"
@@ -1702,7 +1708,7 @@ async def test_over_budget_switch_continues_this_response_on_the_fallback(tmp_pa
     context.config.models["cheap"] = ModelConfig(provider="openai", id="cheap-model")
     context.config.budgets = BudgetsConfig(fallback_model="cheap", monthly_limit_usd=0)
 
-    with tool_runtime_context(context):
+    with tool_runtime_context(context), capture_logs() as logs:
         outcome = await ThreadModelTools().thread_model("switch", "large", when="after-toolcall")
 
     assert isinstance(outcome, ToolOutcome)
@@ -1713,6 +1719,17 @@ async def test_over_budget_switch_continues_this_response_on_the_fallback(tmp_pa
     assert payload["requested_model"] == "large"
     assert "budget" in payload["note"]
     assert _stored_model(context.runtime_paths, THREAD_ID) == "large"
+    assert [entry for entry in logs if entry["event"] == "budget_fallback_applied"] == [
+        {
+            "event": "budget_fallback_applied",
+            "log_level": "info",
+            "requester_id": context.requester_id,
+            "model": "large",
+            "fallback_model": "cheap",
+            "spend_usd": 0.0,
+            "limit_usd": 0,
+        },
+    ]
 
 
 @pytest.mark.asyncio
@@ -1732,7 +1749,7 @@ async def test_over_budget_next_turn_switch_says_replies_use_the_fallback(
     context.config.models["cheap"] = ModelConfig(provider="openai", id="cheap-model")
     context.config.budgets = BudgetsConfig(fallback_model="cheap", monthly_limit_usd=0)
 
-    with tool_runtime_context(context):
+    with tool_runtime_context(context), capture_logs() as logs:
         payload = json.loads(await ThreadModelTools().thread_model("switch", "large", when=when))
 
     assert payload["model"] == "large"
@@ -1740,6 +1757,7 @@ async def test_over_budget_next_turn_switch_says_replies_use_the_fallback(
     assert payload["note"].startswith("This reply can't change models now.") is resumed_team_reply
     assert "budget" in payload["note"]
     assert "`cheap`" in payload["note"]
+    assert not any(entry["event"] == "budget_fallback_applied" for entry in logs)
 
 
 @pytest.mark.asyncio

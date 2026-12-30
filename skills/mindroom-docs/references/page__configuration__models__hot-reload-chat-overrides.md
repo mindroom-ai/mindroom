@@ -57,7 +57,8 @@ Show or switch the default model for every agent and team, and for routing, in t
 ```
 
 `!room_model` and `!room_model list` show the current override and available model names to authorized room members.
-A room override must be allowed for chat by every applicable responder, including those the room admin cannot address.
+A room override must be allowed for chat by every joined responder and every responder configured for the room, including those the room admin cannot address.
+A delegated child that is neither joined nor configured for the room can still inherit that override and may need an explicit model its own chat policy allows.
 Setting and resetting require a Matrix room admin; other users get `❌ Room admin only.`
 `!room_model opus` sets the room's `model` [room setting](https://docs.mindroom.chat/configuration/threads/#room-settings) without modifying `config.yaml`, so it survives restarts and room-alias changes.
 When no MindRoom account in the room may send state events, the command changes nothing and answers `I need moderator rights in this room to change the room model.`
