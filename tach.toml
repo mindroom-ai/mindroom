@@ -1022,7 +1022,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.pre_model_preparation"
-depends_on = ["mindroom.logging_config", "mindroom.response_shutdown_diagnostics"]
+depends_on = ["mindroom.logging_config", "mindroom.response_shutdown_diagnostics", "mindroom.timing"]
 visibility = [
     "mindroom.ai",
 ]
@@ -1048,6 +1048,7 @@ depends_on = [
     "mindroom.history.session_context",
     "mindroom.history.turn_recorder",
     "mindroom.llm",
+    "mindroom.timing",
     "mindroom.tool_jobs.consumption",
     "mindroom.tool_jobs.execution_scope",
     "mindroom.tool_system.context_bound_streams",
