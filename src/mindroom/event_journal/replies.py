@@ -25,7 +25,7 @@ from mindroom.reply_lifecycle import (
     Transition,
 )
 
-from . import approval_continuations, goals, journal, outbox, reply_messages, reply_spans, turn_rows
+from . import approval_continuations, goals, journal_rows, outbox, reply_messages, reply_spans, turn_rows
 from .identity import agent_of_principal
 from .membership_state import claim_membership_epoch
 from .models import WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX, EventKind
@@ -215,7 +215,7 @@ def _run(
             span = _span_for(transaction, principal_id, transition, span_id)
             reply = transition.reply
             assert reply is not None, "a settlement belongs to a reply's transition"
-            journal.settle_many(transaction, principal_id, span.sources.pending_event_ids)
+            journal_rows.settle_many(transaction, principal_id, span.sources.pending_event_ids)
             if span.sources.pending_event_ids:
                 post_commit.append(SourcesSettled(span.sources.pending_event_ids))
             # Nothing answers a turn whose every message the user deleted, whichever rule settles it.
@@ -329,7 +329,7 @@ def _lost_sources(
     if set(deleted).isdisjoint(sources.discovery_event_ids):
         return False
     # Only reruns depend on every discovered source without owning any of them.
-    event = journal.load(transaction, principal_id, sources.pending_event_ids[0])
+    event = journal_rows.load(transaction, principal_id, sources.pending_event_ids[0])
     return event is not None and event.kind is EventKind.TURN_RERUN
 
 
@@ -464,7 +464,7 @@ def claim(
     admitted = None
     if source_id.startswith(WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX):
         # Order the claim against departure: lock the admitted membership before taking a reply lock.
-        admitted = journal.admitted_membership_owner(transaction, principal_id, source_id)
+        admitted = journal_rows.admitted_membership_owner(transaction, principal_id, source_id)
         if (
             admitted is None
             or admitted[0] != request.room_id
@@ -474,7 +474,7 @@ def claim(
                 room_id=request.room_id,
                 expected_membership_epoch=admitted[1],
             )
-            or not journal.is_pending(transaction, principal_id, source_id)
+            or not journal_rows.is_pending(transaction, principal_id, source_id)
         ):
             return AppliedTransition(Transition(rl.Outcome.DUPLICATE, None), ())
     interactive = (
@@ -513,7 +513,7 @@ def claim(
     )
     if reply is None or request.driving_edit_id is not None:
         # A new reply, or a regeneration of one, writes in the membership the message driving it was admitted in.
-        admitted = admitted or journal.admitted_membership_owner(transaction, principal_id, source_id)
+        admitted = admitted or journal_rows.admitted_membership_owner(transaction, principal_id, source_id)
         if admitted is not None:
             request = replace(request, membership_epoch=admitted[1])
     return apply(transaction, principal_id, rl.claim(request, context))
@@ -672,7 +672,9 @@ def _supersede_replay(
 
 def _sources_pending(transaction: Transaction, principal_id: str, span: Span, *, besides: tuple[str, ...] = ()) -> bool:
     """Return whether any of the span's sources, other than ``besides``, still waits in the journal for its replay."""
-    return bool(journal.pending_among(transaction, principal_id, span.sources.pending_event_ids).difference(besides))
+    return bool(
+        journal_rows.pending_among(transaction, principal_id, span.sources.pending_event_ids).difference(besides),
+    )
 
 
 def drop_replays(
@@ -713,7 +715,7 @@ def has_open_delivery(transaction: Transaction, entity_name: str, reply_id: str,
 
 def end_entity_replies(transaction: Transaction, ends: Callable[[str], bool], *, now_ns: int) -> int:
     """End the open replies and settle the runtime sources of entities with no bot any more; nothing goes to Matrix."""
-    journal.settle_runtime_sources_of(transaction, ends)
+    journal_rows.settle_runtime_sources_of(transaction, ends)
     ended = 0
     for principal_id, found in reply_messages.open_replies(transaction):
         if not ends(found.entity_name):
@@ -761,7 +763,7 @@ def _continued_replies(transaction: Transaction, principal_id: str) -> dict[str,
     for found in reply_messages.in_states(transaction, principal_id, (rl.ReplyState.ACTIVE, rl.ReplyState.PAUSED)):
         last = reply_spans.load(transaction, principal_id, found.last_span_id)
         assert last is not None
-        pending = journal.pending_among(transaction, principal_id, last.sources.pending_event_ids)
+        pending = journal_rows.pending_among(transaction, principal_id, last.sources.pending_event_ids)
         if (
             found.state is rl.ReplyState.ACTIVE
             and last.kind is not rl.SpanKind.REGENERATION
