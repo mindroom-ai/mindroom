@@ -61,7 +61,7 @@ agents:
 
 | Function | Notes |
 | --- | --- |
-| `scheduler(action="create", message, new_thread, execute_at=None, delay_seconds=None, cron=None, description=None, timezone=None, history_limit=None, silent=False, model=None, skip_if_running=False)` | Provide `new_thread` and exactly one of `execute_at`, `delay_seconds`, or `cron` |
+| `scheduler(action="create", message, new_thread, execute_at=None, delay_seconds=None, cron=None, description=None, timezone=None, history_limit=None, silent=False, model=None, skip_if_running=None)` | Provide `new_thread` and exactly one of `execute_at`, `delay_seconds`, or `cron` |
 | `scheduler(action="edit", task_id, message=None, description=None, execute_at=None, delay_seconds=None, cron=None, timezone=None, history_limit=None, clear_history_limit=False, silent=None, model=None, skip_if_running=None)` | Patch semantics: omitted arguments keep current values; schedule type (`once` vs `cron`) cannot change |
 | `scheduler(action="list")` | Lists pending tasks in the current room or thread |
 | `scheduler(action="cancel", task_id)` | Cancels one pending task by ID |
@@ -78,7 +78,9 @@ agents:
 - `timezone` accepts an IANA timezone name and defaults to the scheduling agent's configured timezone.
 - `history_limit` caps how many recent messages each run sees: `0` for none, a positive integer for that many, unset for unlimited history; on edits, pass `clear_history_limit=True` to remove an existing limit.
 - `skip_if_running=True` skips a recurring wake while an earlier wake of that same schedule is queued or running; skipped wakes are not replayed.
-  It defaults to `False` and does not block unrelated schedules or a first wake behind other work.
+  New recurring schedules skip overlaps by default; pass `skip_if_running=False` on creation or edit to allow overlapping runs.
+  Stored recurring schedules without this setting allow overlaps.
+  This setting does not block unrelated schedules or a first wake behind other work.
   Only work admitted for processing counts, not a wake or responder handoff still in transit through Matrix.
   A wake waiting for classification in the room queue can count until it is processed.
   Retries of an already-prepared Matrix transaction do not check for overlap again.

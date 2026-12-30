@@ -1187,7 +1187,7 @@ async def schedule_task(
     history_limit: int | None = None,
     silent: bool = False,
     model: str | None = None,
-    skip_if_running: bool = False,
+    skip_if_running: bool | None = None,
 ) -> str:
     """Schedule a structured one-time or recurring workflow and return the confirmation.
 
@@ -1207,13 +1207,16 @@ async def schedule_task(
     if sum(value is not None for value in (execute_at, delay_seconds, cron)) != 1:
         _raise_schedule_edit_error("Provide exactly one of execute_at, delay_seconds, or cron.")
 
-    _validate_skip_if_running("once" if cron is None else "cron", skip_if_running)
+    schedule_type: Literal["once", "cron"] = "once" if cron is None else "cron"
+    skip_if_running = _validate_skip_if_running(
+        schedule_type,
+        schedule_type == "cron" if skip_if_running is None else skip_if_running,
+    )
     task_timezone = (
         _validate_timezone(timezone) if timezone is not None else entity_timezone(config, context.agent_name)
     )
     resolved_execute_at = _parse_once_time(execute_at=execute_at, delay_seconds=delay_seconds, timezone=task_timezone)
     cron_schedule = _parse_cron_schedule(cron, cron_timezone=task_timezone) if cron is not None else None
-    schedule_type: Literal["once", "cron"] = "cron" if cron_schedule is not None else "once"
     cron_timezone = task_timezone if cron_schedule is not None else None
 
     await _validate_schedule_responders(context, message=message_value)

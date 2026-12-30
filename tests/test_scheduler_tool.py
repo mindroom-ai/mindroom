@@ -198,7 +198,7 @@ async def test_scheduler_tool_create_uses_shared_backend() -> None:
             cron="*/25 * * * *",
             history_limit=0,
             model="cheap",
-            skip_if_running=True,
+            skip_if_running=False,
         )
 
     assert result == "✅ Scheduled"
@@ -221,7 +221,7 @@ async def test_scheduler_tool_create_uses_shared_backend() -> None:
         "history_limit": None,
         "silent": False,
         "model": None,
-        "skip_if_running": False,
+        "skip_if_running": None,
     }
     assert second_call == {
         "message": "check deployment",
@@ -234,7 +234,7 @@ async def test_scheduler_tool_create_uses_shared_backend() -> None:
         "history_limit": None,
         "silent": True,
         "model": None,
-        "skip_if_running": False,
+        "skip_if_running": None,
     }
     assert third_call == {
         "message": "poll the queue",
@@ -247,7 +247,7 @@ async def test_scheduler_tool_create_uses_shared_backend() -> None:
         "history_limit": 0,
         "silent": False,
         "model": "cheap",
-        "skip_if_running": True,
+        "skip_if_running": False,
     }
 
 

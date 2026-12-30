@@ -628,8 +628,23 @@ class TestWorkflowSerialization:
 class TestIntegrationWithScheduling:
     """Test integration with the main scheduling module."""
 
-    async def test_schedule_task_workflow_path(self) -> None:
-        """Test that schedule_task persists a local-time recurring cron workflow."""
+    @pytest.mark.parametrize(
+        ("cron", "delay_seconds", "overlap_option", "skip_overlaps"),
+        [
+            pytest.param("0 9 * * *", None, {}, True, id="recurring-default"),
+            pytest.param("0 9 * * *", None, {"skip_if_running": False}, False, id="recurring-opt-out"),
+            pytest.param("0 9 * * *", None, {"skip_if_running": True}, True, id="recurring-opt-in"),
+            pytest.param(None, 900, {}, False, id="once-default"),
+        ],
+    )
+    async def test_schedule_task_workflow_path(
+        self,
+        cron: str | None,
+        delay_seconds: int | None,
+        overlap_option: dict[str, bool],
+        skip_overlaps: bool,
+    ) -> None:
+        """Structured creation stores the requested overlap policy or the schedule-type default."""
         client = AsyncMock()
         client.user_id = "@bot:server"
         serve_full_room_state(client, "!room:server")
@@ -651,20 +666,21 @@ class TestIntegrationWithScheduling:
             ),
             message="@research Daily AI news",
             description="Daily AI research",
-            cron="0 9 * * *",
+            cron=cron,
+            delay_seconds=delay_seconds,
             timezone="America/Los_Angeles",
             new_thread=False,
-            skip_if_running=True,
+            **overlap_option,
         )
 
         assert "\n**Task ID:** `" in message
-        assert "recurring task" in message
-        assert "Skip overlaps" in message
-        assert ScheduledWorkflow.model_validate_json(
-            client.room_put_state.await_args.kwargs["content"]["workflow"],
-        ).skip_if_running
-        assert "0 9 * * *" in message
-        assert "America/Los_Angeles" in message
+        assert ("Skip overlaps" in message) is skip_overlaps
+        workflow = ScheduledWorkflow.model_validate_json(client.room_put_state.await_args.kwargs["content"]["workflow"])
+        assert workflow.skip_if_running is skip_overlaps
+        if cron is not None:
+            assert "recurring task" in message
+            assert cron in message
+            assert "America/Los_Angeles" in message
 
     @pytest.mark.parametrize(
         ("original_message", "clear_history_limit", "stored_history_limit"),

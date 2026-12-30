@@ -98,7 +98,7 @@ class SchedulerTools(Toolkit):
             clear_history_limit: `edit` only: set `True` to remove the history limit (unlimited).
             silent: Hidden trigger; suppress empty, whitespace, or `NO_REPLY`-ending finals while findings/failures/tool messages stay visible (defaults to `False` on `create`).
             model: Per-run model alias or `name@level` (pass an empty string on `edit` to reset to default; conversation model unchanged).
-            skip_if_running: Cron only; skip a wake while this schedule has unfinished work.
+            skip_if_running: Skip overlapping cron wakes (default: true on create).
 
         """
         if action == "create":
@@ -126,7 +126,7 @@ class SchedulerTools(Toolkit):
                 history_limit=history_limit,
                 silent=False if silent is None else silent,
                 model=model,
-                skip_if_running=bool(skip_if_running),
+                skip_if_running=skip_if_running,
             )
 
         if action == "edit":

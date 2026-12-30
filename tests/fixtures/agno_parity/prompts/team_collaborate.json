@@ -385,7 +385,7 @@
               },
               "skip_if_running": {
                 "type": "boolean",
-                "description": "Cron only; skip a wake while this schedule has unfinished work."
+                "description": "Skip overlapping cron wakes (default: true on create)."
               },
               "mindroom_output_path": {
                 "anyOf": [
@@ -524,7 +524,7 @@
               },
               "skip_if_running": {
                 "type": "boolean",
-                "description": "Cron only; skip a wake while this schedule has unfinished work."
+                "description": "Skip overlapping cron wakes (default: true on create)."
               },
               "mindroom_output_path": {
                 "anyOf": [
