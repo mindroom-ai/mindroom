@@ -33,6 +33,7 @@ from mindroom import claude_sdk_process
 from mindroom import claude_sdk_process as process_module
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.background_tasks import wait_for_background_tasks
+from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.config.runtime import validate_config_with_runtime
@@ -68,11 +69,12 @@ if TYPE_CHECKING:
 
 
 _TEST_STATE_ROOT = Path("/synthetic/agent-state")
+_TEST_CONFIG = Config(agents={"coder": AgentConfig(display_name="Synthetic coder")})
 _shared_tools = partial(
     claude_agent_module.ClaudeAgentTools,
     agent_name="coder",
     agent_state_root=_TEST_STATE_ROOT,
-    agent_is_private=False,
+    runtime_config=_TEST_CONFIG,
 )
 
 
@@ -740,11 +742,29 @@ async def test_private_claude_rejects_disk_continuation_before_opening(tmp_path:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("runtime_config", "agent_name", "agent_state_root"),
+    [
+        pytest.param(None, "coder", _TEST_STATE_ROOT, id="missing-config"),
+        pytest.param(_TEST_CONFIG, None, _TEST_STATE_ROOT, id="missing-name"),
+        pytest.param(_TEST_CONFIG, "coder", None, id="missing-root"),
+        pytest.param(_TEST_CONFIG, "unknown", _TEST_STATE_ROOT, id="unknown-agent"),
+    ],
+)
 @pytest.mark.usefixtures("fake_manager")
-async def test_claude_refuses_to_open_a_session_without_a_resolved_owner() -> None:
-    """An unscoped toolkit cannot open a process-wide fallback session."""
-    tools = claude_agent_module.ClaudeAgentTools()
+async def test_claude_refuses_to_open_a_session_without_a_resolved_owner(
+    runtime_config: Config | None,
+    agent_name: str | None,
+    agent_state_root: Path | None,
+) -> None:
+    """An incomplete owner cannot fall back to a shared session."""
+    tools = claude_agent_module.ClaudeAgentTools(
+        agent_name=agent_name,
+        agent_state_root=agent_state_root,
+        runtime_config=runtime_config,
+    )
     assert "require a resolved agent" in await _in_call(_CLAUDE_CALL, tools.claude_agent_write(action="start"))
+    assert "require a resolved agent" in await _in_call(_CLAUDE_CALL, tools.claude_agent_read())
     assert not _FakeClaudeSDKClient.instances
 
 

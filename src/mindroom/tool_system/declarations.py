@@ -140,7 +140,6 @@ class ToolManagedInitArg(str, Enum):
     AGENT_NAME = "agent_name"
     FILE_ACCESS = "file_access"
     AGENT_STATE_ROOT = "agent_state_root"
-    AGENT_IS_PRIVATE = "agent_is_private"
     SHARED_DIRECTORY_ROOTS = "shared_directory_roots"
     IN_SANDBOX_REQUEST = "in_sandbox_request"
 

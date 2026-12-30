@@ -37,7 +37,7 @@ __all__ = ["claude_agent_tools"]
     managed_init_args=(
         ToolManagedInitArg.AGENT_NAME,
         ToolManagedInitArg.AGENT_STATE_ROOT,
-        ToolManagedInitArg.AGENT_IS_PRIVATE,
+        ToolManagedInitArg.RUNTIME_CONFIG,
     ),
     config_fields=[
         ConfigField(name="api_key", label="Anthropic API Key", type="password", required=False, default=None),

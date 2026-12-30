@@ -37,6 +37,7 @@ from mindroom.tools.native_helpers import validate_action_params
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.config.main import Config
     from mindroom.tool_system.tool_function import ToolFunction
 
 __all__ = ["ClaudeAgentTools"]
@@ -386,13 +387,16 @@ class ClaudeAgentTools(Toolkit):
         *,
         agent_name: str | None = None,
         agent_state_root: Path | None = None,
-        agent_is_private: bool | None = None,
+        runtime_config: Config | None = None,
     ) -> None:
-        self._scope = (
-            _SessionScope(agent_name, agent_state_root, agent_is_private)
-            if agent_name and agent_state_root is not None and agent_is_private is not None
-            else None
-        )
+        self._scope: _SessionScope | None = None
+        if runtime_config is not None and agent_name and agent_state_root is not None:
+            try:
+                agent = runtime_config.get_agent(agent_name)
+            except ValueError:
+                pass  # An unknown agent cannot own a session.
+            else:
+                self._scope = _SessionScope(agent_name, agent_state_root, agent.private is not None)
         self.api_key = api_key
         self.anthropic_base_url = anthropic_base_url
         self.anthropic_auth_token = anthropic_auth_token

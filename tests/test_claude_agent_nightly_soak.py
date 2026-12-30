@@ -11,6 +11,8 @@ import pytest
 from claude_agent_sdk import AssistantMessage, ClaudeSDKError, ResultMessage, TextBlock
 
 from mindroom import claude_sdk_process as process_module
+from mindroom.config.agent import AgentConfig
+from mindroom.config.main import Config
 from mindroom.custom_tools import claude_agent as claude_agent_module
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.tool_function import ToolFunction
@@ -116,7 +118,7 @@ async def test_claude_agent_nightly_soak_loop(monkeypatch: pytest.MonkeyPatch, t
         session_ttl_minutes=5,
         agent_name="coder",
         agent_state_root=tmp_path / "agent_state",
-        agent_is_private=False,
+        runtime_config=Config(agents={"coder": AgentConfig(display_name="Synthetic coder")}),
     )
 
     # The tool reads its session from the call it runs for, which every turn below shares.
