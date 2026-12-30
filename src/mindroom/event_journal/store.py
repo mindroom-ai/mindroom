@@ -493,7 +493,7 @@ class ToolJobStore:
         return await self._backend.read(tool_jobs.load_all)
 
     async def load_startup(self) -> tuple[SavedToolJob, ...]:
-        """Return only active, unconsumed, workflow, or workflow-node jobs."""
+        """Return jobs that need startup recovery."""
         return await self._backend.read(tool_jobs.load_startup)
 
     async def load_cold_ids(self, *, length: int) -> set[str]:
