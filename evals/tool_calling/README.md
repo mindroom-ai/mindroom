@@ -8,9 +8,8 @@ Every case builds a real MindRoom agent in a fresh temporary workspace with:
 - **Inline toolkits:** `shell`, `filesystem`, `attachments` (`attachment` + `view_file`), `matrix_message`, workspace `skill` (`deploy-check`), and `dynamic_tools` (`tool_search`, `call_tool`).
 - **Portable deferred toolkits (`defer: true`):** `chat_ui` (`enable_show_canvas: true`), `workflow`, `thread_tags`, `scheduler`, `memory`, `browser`.
 
-Workspace-local tools (`run_shell_command`, `filesystem`, `skill`, `view_file`, `tool_search`, `call_tool`) execute for real against the temporary workspace. Side-effecting / Matrix / browser tools validate kwargs against each tool's real Python signature (`inspect.signature(...).bind`) and Draft 2020-12 JSON schema before returning stateful per-case JSON stubs.
-
-**Security note:** `run_shell_command` and the `check_calc.py` verifier execute locally inside the temporary workspace with a stripped environment and isolated `HOME` / `MINDROOM_AGENT_WORKSPACE`, without container or VM sandboxing.
+Workspace-local tools (`run_shell_command`, `filesystem`, `skill`, `view_file`, `tool_search`, `call_tool`) execute for real against the temporary workspace.
+Matrix, browser, and other external tools validate calls against their real signature and JSON schema before returning per-case stubs.
 
 ### Tracked Failure Kinds
 
@@ -19,26 +18,34 @@ Workspace-local tools (`run_shell_command`, `filesystem`, `skill`, `view_file`, 
 - `hallucinated_action`: passed `action=` to a function whose schema has no `action` parameter (e.g. `show_canvas`, `view_file`).
 - `missing_required_param`, `unexpected_param`, `invalid_param_value`, `unknown_tool`, `tool_error`.
 
-## Usage
+## No-cost regression checks
 
-MindRoom logs are routed to `stderr` at `WARNING` by default so `stdout` is a clean Markdown table; pass `-v`/`--verbose` for full MindRoom logs on `stderr`. On a fresh environment, pass `--extra browser` to `uv run` so the `browser` toolkit (`browser_read` + `browser_control`) is available.
+The [schema goldens](../../tests/tool_system/test_toolkits.py) pin the static tool surface.
+Scripted agent flows and discovery ranking tests check intent scoring and discovery without a model provider, live browser, or Matrix server.
 
 ```bash
-# Configured models from ~/.mindroom-chat/config.yaml:
-uv run --extra browser python -m evals.tool_calling.run --model inkling-2:mini-vllm --model gemma4
+uv run --extra browser --extra website pytest -n 0 --no-cov tests/evals/test_tool_calling.py tests/test_dynamic_toolkits.py
+```
 
-# Local OpenAI-compatible server + OpenRouter baselines:
-uv run --extra browser python -m evals.tool_calling.run \
-  --model local:inkling-2:mini-vllm \
-  --base-url http://llama.local/v1 \
-  --model openrouter:google/gemma-4-31b-it \
-  --model openrouter:openai/gpt-6-luna \
-  --out /tmp/tool-calling-eval.json
+## Opt-in model comparison
 
-# Run a subset of cases with custom turn cap:
+For periodic comparisons or reviews of tool description, schema, or discovery changes, run the affected cases with a weaker local model and optionally repeat with `--model openrouter:<id>`.
+Compare first-try passes, recovered passes, and mis-calls on the same cases and turn budget.
+The case list, request cap, and concurrency limit are not limits on shell access or provider charges.
+
+**Security note:** Even browser-only live runs expose model-selected shell commands, and `shell_and_edit_fix` imports model-edited Python in its verifier.
+A temporary workspace, stripped environment, and isolated `HOME` are not a filesystem or network sandbox.
+Run live models only by explicit opt-in in an isolated disposable VM or container with synthetic data, no host mounts or unrelated credentials, and only the network access needed for the provider.
+Do not run live evaluations automatically in CI or on a developer host.
+
+```bash
 uv run --extra browser python -m evals.tool_calling.run \
+  --config /path/to/disposable-eval-config.yaml \
   --model local:inkling-2:mini-vllm \
-  --cases canvas_dashboard,workflow_runs_check,shell_pipeline_logs \
+  --base-url http://127.0.0.1:8000/v1 \
+  --cases browser_inspect,discover_browser_tabs \
   --max-turns 5 \
   --concurrency 1
 ```
+
+The summary goes to `stdout`, logs go to `stderr`, and `--out` optionally saves JSON with call traces that should stay out of git.

@@ -1437,6 +1437,25 @@ async def test_tool_search_avoids_chat_ui_browser_false_positives_and_finds_scre
     assert (await _search(agent, "show_canvas"))["instructions"]["chat_ui"].count(_CANVAS_EXAMPLE_BULLET) == 1
 
 
+@pytest.mark.asyncio
+async def test_tool_search_distinguishes_nearby_intents(tmp_path: Path) -> None:
+    """Natural-language queries find the intended tool against real read and control siblings."""
+    raw = _base_config_data()
+    raw["agents"]["code"]["tools"] = [{name: {"defer": True}} for name in ("browser", "desktop", "triggers")]  # type: ignore[index]
+    agent = _code_agent(_validated_config(tmp_path, raw), tmp_path)
+    queries = {
+        "List the tabs and console logs in the worker browser": "browser_read",
+        "Inspect the active app window on my paired desktop": "desktop_read",
+        "List my configured triggers and recent firings": "triggers_read",
+        "Watch for new messages in this room": "triggers_write",
+    }
+    assert set(queries.values()) | {"browser_control", "desktop_control"} <= _portable_deferred_names(agent)
+    for query, expected in queries.items():
+        matches = cast("list[dict[str, str]]", (await _search(agent, query))["matches"])
+        assert matches, query
+        assert matches[0]["name"] == expected, query
+
+
 @pytest.mark.parametrize(
     ("filter_name", "retired"),
     [("exclude_tools", "open_panel"), ("include_tools", "open_settings")],

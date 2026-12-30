@@ -1,5 +1,5 @@
 {
   "name": "graph_memory",
-  "mindroom_plugin_api": "1.76",
+  "mindroom_plugin_api": "1.77",
   "memory_module": "memory.py"
 }

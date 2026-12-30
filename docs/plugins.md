@@ -224,7 +224,11 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](hooks.md) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
-Plugin API 1.76 adds [scoped graph operations](#scoped-graph-operations) for memory providers.
+
+Plugin API 1.77 adds [scoped graph operations](#scoped-graph-operations) for memory providers.
+
+Plugin API 1.76 adds [`embed_texts`](plugins.md#embedding-with-a-configured-model).
+
 Plugin API 1.75 adds [model stages](#model-stages), including the `model_module` manifest field and the types and helpers for rewriting requests and streaming events.
 
 Plugin API 1.74 adds the optional `ProviderCall.claude_explicit_profile` flag, which marks usage from an explicitly selected Claude Code login without recording its path or account.
@@ -845,6 +849,21 @@ Pass a model name from `config.yaml` to `build_model_provider` instead to call a
 The provider uses the model entry's credentials, base URL, and request settings.
 With `schema`, `result.content` is an instance of that model, or the raw text when the answer does not parse; without it, `result.content` is the answer text.
 Each call is one request with no tools and no conversation history.
+
+### Embedding with a configured model
+
+`await embed_texts(config, runtime_paths, texts, purpose=...)` returns one vector per input text using `memory.embedder`, which supports `openai`, `ollama`, `vertex_ai`, and `sentence_transformers`.
+Each call uses live configuration when available, falling back to the supplied `config`, and raises if the embedding destination is blocked by AI policy for the caller.
+The helper works only in the primary runtime and raises `RuntimeError` in a worker, so a tool that uses it sets [`requires_primary_runtime=True`](#decorator-fields).
+Use `purpose="query"` for search text and `purpose="document"` for content to index.
+The helper does not read or update indexes, so use its vectors with an existing index only if the embedding model and settings match those used to build the index.
+
+```python
+from mindroom.plugin_api import embed_texts
+
+(query,) = await embed_texts(config, runtime_paths, ["When does the library open?"], purpose="query")
+documents = await embed_texts(config, runtime_paths, ["The library opens at 9."], purpose="document")
+```
 
 ### Fetching public URLs
 

@@ -5949,7 +5949,6 @@ visibility = [
     "mindroom.history.native",
     "mindroom.history.replay",
     "mindroom.history.request_messages",
-    "mindroom.history.summary_fork",
     "mindroom.participation_hook",
     "mindroom.history.context_gauge",
 ]
@@ -6048,8 +6047,6 @@ depends_on = [
     "mindroom.native_compaction",
     "mindroom.history.policy",
     "mindroom.history.request_messages",
-    "mindroom.history.summary_message",
-    "mindroom.history.types",
     "mindroom.llm",
     "mindroom.providers.names",
 ]
@@ -11040,12 +11037,14 @@ depends_on = [
 [[modules]]
 path = "mindroom.plugin_api"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.providers.pipeline",
     "mindroom.interactive_models",
     "mindroom.command_registry",
     "mindroom.agent_loop.helper",
     "mindroom.config.main",
     "mindroom.constants",
+    "mindroom.embeddings.factory",
     "mindroom.entity_directory",
     "mindroom.file_access",
     "mindroom.llm",
@@ -11095,6 +11094,29 @@ depends_on = [
     "mindroom.judgment.observation",
     "mindroom.run_telemetry",
     "mindroom.turn_origin",
+    "mindroom.workspaces",
+]
+visibility = ["mindroom.bundled_plugins.graph_memory.memory"]
+
+[[interfaces]]
+from = ["mindroom.plugin_api"]
+expose = ["embed_texts"]
+
+[[interfaces]]
+from = ["mindroom.plugin_api"]
+expose = [
+    "VOICE_PREFIX",
+    "MemoryAddResult",
+    "MemoryBackendUnavailableError",
+    "MemoryCallContext",
+    "MemoryCapabilities",
+    "MemoryEntrypointContext",
+    "MemoryNotFoundError",
+    "MemoryPolicyError",
+    "MemoryProvider",
+    "MemoryResult",
+    "MemorySearchOutcome",
+    "RuntimePaths",
 ]
 visibility = ["mindroom.bundled_plugins.graph_memory.memory"]
 

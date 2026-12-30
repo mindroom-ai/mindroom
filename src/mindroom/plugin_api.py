@@ -10,7 +10,11 @@ lists, and fails on a change to them until the change is pinned there with `PLUG
 
 from __future__ import annotations
 
+import asyncio
+from typing import TYPE_CHECKING
+
 from mindroom.agent_loop.helper import HelperResult, complete_prompt
+from mindroom.ai_policy import refresh_active_ai_policy_scope
 from mindroom.approval.plugin_decisions import (
     ToolApprovalDecisionRefusedError,
     ToolApprovalDecisionResult,
@@ -238,6 +242,7 @@ from mindroom.tool_system.runtime_context import (
     ToolRuntimeContext,
     current_execution_identity,
     emit_custom_event,
+    live_runtime_config,
 )
 from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.toolkits import toolkit_functions
@@ -255,6 +260,12 @@ from mindroom.turns.interactive_answers import (
     InteractiveAnswerStatus,
     answer_interactive_question,
 )
+from mindroom.workspaces import runs_in_sandbox_runner
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from mindroom.embeddings.base import Embedder, EmbeddingPurpose
 
 __all__ = [
     "ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND",
@@ -470,6 +481,7 @@ __all__ = [
     "current_plugin_context",
     "decide_tool_approval",
     "dump_worker_target",
+    "embed_texts",
     "emit_custom_event",
     "ensure_worker_service",
     "entity_directory",
@@ -509,3 +521,27 @@ __all__ = [
     "write_agent_file",
     "write_file_within_root",
 ]
+
+
+async def embed_texts(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    texts: Sequence[str],
+    *,
+    purpose: EmbeddingPurpose,
+) -> list[list[float]]:
+    """Embed texts using the current ``memory.embedder`` in the primary runtime."""
+    if runs_in_sandbox_runner(runtime_paths):
+        msg = "embed_texts only works in the primary runtime; declare the tool with requires_primary_runtime=True."
+        raise RuntimeError(msg)
+
+    def build() -> Embedder:
+        from mindroom.embeddings.factory import create_configured_embedder  # noqa: PLC0415
+
+        # The policy check must see reloads that completed while this call was queued.
+        active = live_runtime_config() or config
+        with refresh_active_ai_policy_scope(active):
+            return create_configured_embedder(active, runtime_paths)
+
+    embedder = await asyncio.to_thread(build)
+    return await embedder.aembed(texts, purpose=purpose)
