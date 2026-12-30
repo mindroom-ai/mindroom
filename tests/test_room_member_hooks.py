@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 import nio
 import pytest
 
-from mindroom.config.agent import AgentConfig
+from mindroom.config.agent import AgentConfig, RoomConfig
 from mindroom.config.main import Config
 from mindroom.config.personal_rooms import PersonalRoomsConfig
 from mindroom.constants import ROUTER_AGENT_NAME
@@ -22,6 +22,7 @@ from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_ROOM_MEMBER_JOINED, EVENT_ROOM_MEMBER_LEFT
 from mindroom.matrix.personal_rooms import PersonalRoomService
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.orchestration.config_updates import configured_entity_names
 from mindroom.requester_identity import mindroom_user_id
 from tests.bot_helpers import _hook_plugin as _plugin
 from tests.bot_helpers import make_test_agent_bot
@@ -108,12 +109,14 @@ def _steward_bot(
     *,
     bot_accounts: list[str] | None = None,
     mindroom_user: dict[str, str] | None = None,
+    managed_room: str | None = None,
 ) -> AgentBot:
     """Build the bot that stewards every room of the running case."""
     runtime_paths = test_runtime_paths(tmp_path)
     config = bind_runtime_paths(
         Config(
             agents={"helper": AgentConfig(display_name="Helper")},
+            rooms={managed_room: RoomConfig()} if managed_room is not None else {},
             bot_accounts=bot_accounts or [],
             mindroom_user=mindroom_user,
         ),
@@ -718,11 +721,10 @@ async def test_removing_claim_owner_leaves_only_its_copy_replayable(
             await release.wait()
         seen.append(ctx.agent_name)
 
-    steward = _steward_bot(tmp_path)
+    steward = _steward_bot(tmp_path, managed_room="lobby")
     other = _other_bot(steward)
     runtime = steward.orchestrator
     runtime.hook_registry_state.registry = HookRegistry.from_plugins([_plugin("onboarding", [changed])])
-    principal_id = steward.journal_principal().principal_id
     room = nio.MatrixRoom("!lobby:localhost", steward.matrix_id.full_id)
     event = _room_member_event(membership=membership, prev_membership=prev_membership)
     dispatcher = steward._journal_dispatcher
@@ -739,6 +741,7 @@ async def test_removing_claim_owner_leaves_only_its_copy_replayable(
             await dispatcher.stop()
             await _close_journal(steward)
             config = runtime.config.model_copy(update={"agents": {}})
+            assert configured_entity_names(config) == [other.agent_name]
             other = _connect(make_test_agent_bot(other.agent_user, config=config, runtime_paths=runtime.runtime_paths))
             other.orchestrator.hook_registry_state.registry = runtime.hook_registry
             await other.orchestrator._end_unconfigured_entity_replies(config)
@@ -747,7 +750,7 @@ async def test_removing_claim_owner_leaves_only_its_copy_replayable(
 
         other.orchestrator.steward = other.agent_name
         journal = other.orchestrator.event_journal_store()
-        owner_store = journal.principal(principal_id)
+        owner_store = journal.principal(steward.journal_principal().principal_id)
         assert await owner_store.is_pending(event.event_id)
         pending = await owner_store.load_event(event.event_id)
         assert pending is not None
