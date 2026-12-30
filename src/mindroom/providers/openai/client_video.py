@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import re
+import stat
 import sys
 from contextlib import suppress
 from pathlib import Path
@@ -22,6 +25,11 @@ MIN_VIDEO_RESULT_BYTES = 256
 _READ_WORKERS = BoundedSemaphore(4)
 _DECODER_TIMEOUT = 8
 _DECODER = Path(__file__).with_name("_video_decoder.py").resolve()
+# The Linux Nix shell opts in at launch; the decoder never inherits the parent's loader settings.
+_NIX_LIB_DIR = os.environ.get("MINDROOM_VIDEO_DECODER_NIX_LIB_DIR", "")
+_NIX_SECCOMP_DIR = re.compile(
+    r"/nix/store/[0123456789abcdfghijklmnpqrsvwxyz]{32}-libseccomp-[0-9]+(?:\.[0-9]+)+(?:-lib)?/lib",
+)
 _CANNOT_DECODE = "The video could not be decoded safely."
 _UNAVAILABLE = "The isolated video decoder is unavailable."
 _DIAGNOSTICS = {
@@ -112,7 +120,35 @@ async def _collect(process: asyncio.subprocess.Process, limit: int) -> bytes | N
     return None
 
 
+def _trusted_nix_seccomp_dir(value: str) -> bool:
+    """Restrict the shell's opt-in to a canonical libseccomp output in the immutable system Nix store."""
+    if not _NIX_SECCOMP_DIR.fullmatch(value):
+        return False
+    directory = Path(value)
+    store = directory.parent.parent
+    try:
+        library = (directory / "libseccomp.so.2").resolve(strict=True)
+        if library.parent != directory or not re.fullmatch(r"libseccomp\.so\.2(?:\.[0-9]+)*", library.name):
+            return False
+        for parent in (store.parent, store):
+            info = parent.stat()
+            # A multi-user store is group-writable with a sticky bit, so its root-owned entries cannot be replaced.
+            unsafe_group = info.st_mode & stat.S_IWGRP and (parent != store or not info.st_mode & stat.S_ISVTX)
+            if info.st_uid != 0 or info.st_mode & stat.S_IWOTH or unsafe_group:
+                return False
+        for entry in (directory.parent, directory, library):
+            info = entry.stat()
+            if info.st_uid != 0 or info.st_mode & 0o222:
+                return False
+        return stat.S_ISREG(info.st_mode)
+    except (OSError, RuntimeError):
+        return False
+
+
 async def _run(source: bytes, header: bytes, limit: int) -> tuple[int, bytes]:
+    env = {"OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"}
+    if _trusted_nix_seccomp_dir(_NIX_LIB_DIR):
+        env["LD_LIBRARY_PATH"] = _NIX_LIB_DIR
     process = await asyncio.create_subprocess_exec(
         sys.executable,
         "-IB",
@@ -120,7 +156,7 @@ async def _run(source: bytes, header: bytes, limit: int) -> tuple[int, bytes]:
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
-        env={"OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"},
+        env=env,
         close_fds=True,
     )
     try:

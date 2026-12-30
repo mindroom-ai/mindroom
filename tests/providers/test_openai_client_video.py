@@ -3,8 +3,11 @@
 import asyncio
 import base64
 import io
+import os
+import stat
 import sys
 import wave
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -15,6 +18,7 @@ from mindroom.providers.openai.client_video import VideoRead, _run, read_video
 from tests.support.video import clip_bytes
 
 _linux_decoder = pytest.mark.skipif(sys.platform != "linux", reason="The decoder requires the Linux process sandbox")
+_NIX_SECCOMP = "/nix/store/00000000000000000000000000000000-libseccomp-2.6.1-lib/lib"
 
 
 def _read(**options: object) -> VideoRead:
@@ -24,6 +28,78 @@ def _read(**options: object) -> VideoRead:
 def _frame(url: str) -> Image.Image:
     with Image.open(io.BytesIO(base64.b64decode(url.split(",", 1)[1]))) as image:
         return image.copy()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "override",
+    [
+        "",
+        "relative/lib",
+        "/not-store/lib",
+        "/nix/store/libseccomp/lib",
+        f"{_NIX_SECCOMP}/../lib",
+        f"{_NIX_SECCOMP}:/not-store/lib",
+        f"{_NIX_SECCOMP}:",
+    ],
+)
+async def test_video_decoder_never_inherits_ambient_loader_settings(
+    monkeypatch: pytest.MonkeyPatch,
+    override: str,
+) -> None:
+    """The actual launch, without an admitted Nix override, has exactly the original two-key environment."""
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/not-store/ambient")
+    monkeypatch.setenv("LD_PRELOAD", "/not-store/ambient.so")
+    monkeypatch.setenv("PYTHONPATH", "/not-store/ambient")
+    monkeypatch.setattr("mindroom.providers.openai.client_video._NIX_LIB_DIR", override)
+
+    class LaunchCheckedError(Exception):
+        pass
+
+    async def launch(*_args: str, **kwargs: object) -> None:
+        assert kwargs["env"] == {"OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"}
+        assert kwargs["close_fds"] is True
+        raise LaunchCheckedError
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    with pytest.raises(LaunchCheckedError):
+        await _run(b"synthetic", b"{}\n", 256)
+
+
+@pytest.mark.parametrize("status", ["trusted", "escape", "wrong-library", "writable", "not-root", "unsafe-store"])
+def test_video_decoder_nix_store_provenance(monkeypatch: pytest.MonkeyPatch, status: str) -> None:
+    """A store-shaped path is not enough: require the canonical, immutable package output and library."""
+    from mindroom.providers.openai.client_video import _trusted_nix_seccomp_dir  # noqa: PLC0415
+
+    directory = Path(_NIX_SECCOMP)
+    actual_library = directory / "libseccomp.so.2.6.1"
+
+    def resolve(path: Path, *, strict: bool) -> Path:
+        assert strict
+        assert path == directory / "libseccomp.so.2"
+        if status == "escape":
+            return Path("/not-store/libseccomp.so.2.6.1")
+        if status == "wrong-library":
+            return directory / "other.so"
+        return actual_library
+
+    def file_stat(path: Path) -> os.stat_result:
+        if path == actual_library:
+            mode = stat.S_IFREG | 0o444
+        elif path == Path("/nix/store"):
+            mode = stat.S_IFDIR | (0o775 if status == "unsafe-store" else 0o1775)
+        elif path == Path("/nix"):
+            mode = stat.S_IFDIR | 0o755
+        else:
+            mode = stat.S_IFDIR | (0o755 if status == "writable" else 0o555)
+        uid = 123 if status == "not-root" and path == directory.parent else 0
+        return os.stat_result((mode, 0, 0, 1, uid, 0, 0, 0, 0, 0))
+
+    with monkeypatch.context() as paths:
+        paths.setattr(Path, "resolve", resolve)
+        paths.setattr(Path, "stat", file_stat)
+        trusted = _trusted_nix_seccomp_dir(_NIX_SECCOMP)
+    assert trusted == (status == "trusted")
 
 
 @pytest.mark.asyncio
