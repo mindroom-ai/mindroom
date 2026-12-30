@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -9,6 +10,7 @@ import re
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal
 
+import httpx
 import pytest
 from openai.types.responses import Response, ResponseUsage
 from openai.types.responses.response_input_item_param import ResponseInputItemParam
@@ -61,8 +63,6 @@ from tests.support.video import clip_bytes
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-    import httpx
 
     from mindroom.llm.provider import NativeCompactionReplay
     from mindroom.llm.usage import MessageMetrics
@@ -1103,6 +1103,139 @@ async def test_native_video_calls_fail_closed_without_reading(
     else:
         with pytest.raises(ProviderError, match=r"invalid client video call|client video call limit"):
             _ = [event async for event in model.stream(request)]
+
+
+@pytest.mark.asyncio
+async def test_cancelling_during_native_read_settles_usage_without_continuing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancel the admitted read after terminal usage, before any subsequent inference."""
+    reading = asyncio.Event()
+    cancelled = asyncio.Event()
+    persisted: list[RunRecord] = []
+    sends: list[bool] = []
+
+    async def read(*_args: object, **_kwargs: object) -> None:
+        reading.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    async def persist(record: RunRecord) -> None:
+        persisted.append(record)
+
+    monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", read)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append(True)
+        body = json.loads(request.content)
+        call = {
+            "type": "video_metadata_call",
+            "execution": "client",
+            "id": "vmc_test",
+            "call_id": "call_cancel",
+            "video_id": body["input"][0]["content"][1]["video_id"],
+        }
+        reply = _response([]).model_dump(mode="json")
+        return streamed_reply({**reply, "output": [call]})
+
+    model = openai_family_adapter(
+        {"provider": "openai", "id": "video-cancel-model", "api": "responses", "api_key": "test-key"},
+        tmp_path,
+        respond,
+    )
+    task = asyncio.create_task(
+        collect(
+            run_agent(
+                AgentSpec(id="code", name="Code", model=model, system_messages=(), toolkits=()),
+                [Message(role="user", content="Inspect", videos=[Video(content=b"synthetic video")])],
+                ctx=context(),
+                persist=persist,
+                request_template=ModelRequest(messages=()),
+            ),
+        ),
+    )
+    try:
+        await asyncio.wait_for(reading.wait(), timeout=3)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert cancelled.is_set()
+    assert sends == [True]
+    [record] = persisted
+    assert record.model_calls == 1
+    assert record.metrics is not None
+    assert record.metrics.tokens.total_tokens == 6010
+    assert all(not message.tool_calls for message in record.messages)
+    assert "video_metadata_call" not in json.dumps([message.to_dict() for message in record.messages])
+
+
+@pytest.mark.asyncio
+async def test_provider_error_cannot_echo_sample_bytes_into_failed_run_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The provider's structured error class survives, but media and the SDK exception do not."""
+    sample_url = "data:image/jpeg;base64,c3ludGhldGljLXNhbXBsZQ=="
+    persisted: list[RunRecord] = []
+
+    async def sample(*_args: object, **_kwargs: object) -> dict[str, Any]:
+        return {"frames": [{"timestamp_seconds": 0.0, "image_url": sample_url}]}
+
+    async def persist(record: RunRecord) -> None:
+        persisted.append(record)
+
+    monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", sample)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if body.get("previous_response_id"):
+            assert sample_url in request.content.decode()
+            return httpx.Response(
+                400,
+                json={"error": {"message": f"Unexpected value: {sample_url}", "code": "invalid_value"}},
+            )
+        video_id = body["input"][0]["content"][1]["video_id"]
+        call = {
+            "type": "video_read_call",
+            "id": "vrc_test",
+            "call_id": "call_sample",
+            "status": "completed",
+            "video_id": video_id,
+            "start_seconds": 0,
+            "end_seconds": 1,
+            "modalities": ["frames"],
+            "frames": {"fps": 1},
+        }
+        reply = _response([]).model_dump(mode="json")
+        return streamed_reply({**reply, "output": [call]})
+
+    model = openai_family_adapter(
+        {"provider": "openai", "id": "video-echo-model", "api": "responses", "api_key": "test-key"},
+        tmp_path,
+        respond,
+    )
+    with pytest.raises(ProviderError) as caught:
+        await collect(
+            run_agent(
+                AgentSpec(id="code", name="Code", model=model, system_messages=(), toolkits=()),
+                [Message(role="user", content="Inspect", videos=[Video(content=b"synthetic video")])],
+                ctx=context(),
+                persist=persist,
+                request_template=ModelRequest(messages=()),
+            ),
+        )
+
+    assert caught.value.status_code == 400
+    assert sample_url not in str(caught.value)
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+    [record] = persisted
+    assert record.error
+    assert sample_url not in record.error
 
 
 @pytest.mark.asyncio

@@ -718,6 +718,7 @@ class ResponsesAdapter:
         # Even a preflight failure spends the image; login recovery and retries are text-only.
         current = request.live_vision.claim() if request.live_vision is not None else None
         live_client = None
+        private_video = False
         personal = self.settings.auth_scope == "user"
         try:
             client = await self.clients.client()
@@ -742,6 +743,11 @@ class ResponsesAdapter:
                 dispatched,
                 encrypted_owner=encrypted_owner,
                 auth=auth,
+            )
+            private_video = any(
+                result["type"] == "video_read_call_output" and isinstance(result["output"], dict)
+                for frame in replay.video_frames.values()
+                for result in frame.results
             )
             if self.wire.reset_scope is not None:
                 reject_native_tools(
@@ -791,9 +797,9 @@ class ResponsesAdapter:
                     dispatched,
                     track_inline_files=request.rejected_inline_files is not None,
                 )
-            if live_client is None or not live_client.attempted:
+            if not private_video and (live_client is None or not live_client.attempted):
                 raise failure from (None if managed else error)
-            screen_failure = failure
+            private_failure = failure
         except ProviderError as failure:
             if isinstance(failure, CodexUsageUnauthorized) and client is not None and auth is not None:
                 # The usage probe already demoted passive readings for the rejected login.
@@ -801,14 +807,14 @@ class ResponsesAdapter:
             else:
                 self._record_codex_failure(failure, auth, allowance_scope)
             self._marked(failure, dashboard=managed and not personal)
-            if live_client is None or not live_client.attempted:
+            if not private_video and (live_client is None or not live_client.attempted):
                 raise
-            screen_failure = failure
+            private_failure = failure
         except (JSONDecodeError, UnicodeDecodeError):
             # The SDK's SSE decoder retains the undecodable frame on the exception itself.
-            if live_client is None or not live_client.attempted:
+            if not private_video and (live_client is None or not live_client.attempted):
                 raise
-            screen_failure = None
+            private_failure = None
         else:
             if not accumulator.ended:
                 # The stream stopped before the response ended, so the turn did not finish.
@@ -857,10 +863,10 @@ class ResponsesAdapter:
                 invalidate_included_usage(allowance_scope)
         # Keep the failure class and status, not provider echoes or transport frames. Raising inside
         # the handler, even with `from None`, would retain the original request via __context__.
-        msg = "The live screen request failed."
-        if screen_failure is None:
+        msg = "The response to a video sample failed." if private_video else "The live screen request failed."
+        if private_failure is None:
             raise ProviderError(msg, provider=self.identity.provider)
-        screen_failure.args = (msg,)
-        screen_failure.provider_code = None
-        screen_failure.__cause__ = screen_failure.__context__ = None
-        raise screen_failure.with_traceback(None)
+        private_failure.args = (msg,)
+        private_failure.provider_code = None
+        private_failure.__cause__ = private_failure.__context__ = None
+        raise private_failure.with_traceback(None)

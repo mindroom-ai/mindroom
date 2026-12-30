@@ -12582,6 +12582,7 @@ depends_on = ["mindroom.logging_config", "mindroom.redaction"]
 [[modules]]
 path = "mindroom.providers.openai"
 depends_on = [
+    "mindroom.background_tasks",
     "mindroom.config.models",
     "mindroom.providers.model_families",
     "mindroom.providers.login_notices",
