@@ -31,7 +31,9 @@ SAFEGUARD_REFUSAL = "refusal"
 DLP_BLOCKED = "dlp_blocked"
 # A Codex send was not permitted and the guard did not verify ordinary included-usage exhaustion.
 CODEX_INCLUDED_USAGE_BLOCKED = "codex_included_usage_blocked"
-NOT_REROUTABLE_CODES = frozenset({DLP_BLOCKED, CODEX_INCLUDED_USAGE_BLOCKED})
+# A local rejection of the completed client-video tool turn, not a reason to change input or route.
+CLIENT_VIDEO_PROTOCOL_ERROR = "client_video_protocol_error"
+NOT_REROUTABLE_CODES = frozenset({DLP_BLOCKED, CODEX_INCLUDED_USAGE_BLOCKED, CLIENT_VIDEO_PROTOCOL_ERROR})
 # The guard verified ordinary included-usage exhaustion before sending to Codex.
 CODEX_INCLUDED_USAGE_EXHAUSTED = "codex_included_usage_exhausted"
 # The marker of a request whose route has no credential at all, so the reply can say how to add one.
@@ -291,6 +293,7 @@ def fails_over(error: BaseException) -> bool:
 
 
 __all__ = [
+    "CLIENT_VIDEO_PROTOCOL_ERROR",
     "CLIENT_VIDEO_UNSUPPORTED",
     "CODEX_INCLUDED_USAGE_BLOCKED",
     "CODEX_INCLUDED_USAGE_EXHAUSTED",

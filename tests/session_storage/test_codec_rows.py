@@ -59,16 +59,17 @@ def test_video_budget_stores_only_charged_totals_and_resumes_by_copy(kind: str) 
         else TeamRunRecord(run_id="r", session_id="s", status=RunStatus.paused, team_id="squad")
     )
     assert "video_budget" not in paused.to_dict()
-    paused.video_budget.calls = 3
-    assert paused.to_dict()["video_budget"] == {"calls": 3}
+    paused.video_budget.calls = 8
+    assert paused.to_dict()["video_budget"] == {"calls": 8}
     paused.video_budget.result_bytes = 1024
+    paused.video_budget.overflowed = True
 
     stored = _round_trip(paused)
-    assert stored.to_dict()["video_budget"] == {"calls": 3, "result_bytes": 1024}
+    assert stored.to_dict()["video_budget"] == {"calls": 8, "result_bytes": 1024, "overflowed": True}
     resumed = resumed_record(stored)
-    assert resumed.video_budget == VideoBudget(calls=3, result_bytes=1024)
-    resumed.video_budget.calls += 1
-    assert stored.video_budget.calls == 3
+    assert resumed.video_budget == VideoBudget(calls=8, result_bytes=1024, overflowed=True)
+    resumed.video_budget.overflowed = False
+    assert stored.video_budget.overflowed
 
 
 @pytest.mark.parametrize("case", sorted(_CASES))

@@ -299,6 +299,8 @@ class ModelRequest:
     )
     # Non-wire handle shared by this run's requests, not derived from the messages sent.
     video_budget: VideoBudget | None = field(default=None, compare=False, repr=False)
+    # Summary forks keep the tool declarations for cache reuse but cannot run the returned client video calls.
+    reject_client_video_calls: bool = field(default=False, compare=False, repr=False)
     # A targeted media retry needs its unchanged dispatch route stamped on success.
     stamp_media_retry_route: bool = field(default=False, compare=False, repr=False)
     cache_anchor_id: str | None = field(default=None, compare=False, repr=False)

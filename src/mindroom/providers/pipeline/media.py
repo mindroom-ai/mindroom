@@ -26,6 +26,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from mindroom.llm.errors import (
+    CLIENT_VIDEO_PROTOCOL_ERROR,
     CLIENT_VIDEO_UNSUPPORTED,
     CODEX_INCLUDED_USAGE_BLOCKED,
     CODEX_INCLUDED_USAGE_EXHAUSTED,
@@ -76,6 +77,7 @@ _VIDEOS: frozenset[MediaKind] = frozenset({"video"})
 # A retried media-free request must not repeat a failure the media cannot have caused.
 _NOT_MEDIA_RELATED_CODES = frozenset(
     {
+        CLIENT_VIDEO_PROTOCOL_ERROR,
         CODEX_INCLUDED_USAGE_BLOCKED,
         CODEX_INCLUDED_USAGE_EXHAUSTED,
         DLP_BLOCKED,

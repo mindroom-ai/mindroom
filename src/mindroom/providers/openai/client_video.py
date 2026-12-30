@@ -15,9 +15,10 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapte
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.llm.image_encoding import MAX_IMAGE_SOURCE_BYTES
 
-__all__ = ["MAX_VIDEO_RESULT_BYTES", "VideoRead", "VideoResult", "read_video", "video_result_limit_error"]
+__all__ = ["MAX_VIDEO_RESULT_BYTES", "MIN_VIDEO_RESULT_BYTES", "VideoRead", "VideoResult", "read_video"]
 
 MAX_VIDEO_RESULT_BYTES = 4 * 1024 * 1024
+MIN_VIDEO_RESULT_BYTES = 256
 _READ_WORKERS = BoundedSemaphore(4)
 _DECODER_TIMEOUT = 8
 _DECODER = Path(__file__).with_name("_video_decoder.py").resolve()
@@ -151,11 +152,6 @@ def _result(code: int, data: bytes, *, metadata: bool) -> VideoResult:
     return _MEDIA_RESULT.validate_python(decoded, strict=True) or _CANNOT_DECODE
 
 
-def video_result_limit_error(limit: int) -> str | None:
-    """Report an exhausted byte budget without reading a source or starting a decoder."""
-    return _DIAGNOSTICS["limits"] if limit < 256 else None
-
-
 async def read_video(  # noqa: PLR0911
     source: bytes,
     read: VideoRead | None,
@@ -174,8 +170,8 @@ async def read_video(  # noqa: PLR0911
     ):
         return "Specify a valid interval and options for the requested modalities."
     limit = min(limit, MAX_VIDEO_RESULT_BYTES)
-    if error := video_result_limit_error(limit):
-        return error
+    if limit < MIN_VIDEO_RESULT_BYTES:
+        return _DIAGNOSTICS["limits"]
     header = json.dumps({"read": read.model_dump(exclude_none=True) if read else None, "limit": limit}).encode() + b"\n"
     if not _READ_WORKERS.acquire(blocking=False):
         return "The video decoder is busy. Try again."

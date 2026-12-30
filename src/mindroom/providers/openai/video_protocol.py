@@ -14,14 +14,14 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
-from mindroom.llm.errors import ProviderError
+from mindroom.llm.errors import CLIENT_VIDEO_PROTOCOL_ERROR, ProviderError
 from mindroom.llm.image_encoding import MAX_IMAGE_SOURCE_BYTES
 from mindroom.llm.runs import VideoBudget
 from mindroom.providers.openai.client_video import (
     MAX_VIDEO_RESULT_BYTES,
+    MIN_VIDEO_RESULT_BYTES,
     VideoRead,
     read_video,
-    video_result_limit_error,
 )
 
 if TYPE_CHECKING:
@@ -129,7 +129,11 @@ def video_sources(history: Sequence[Message]) -> dict[str, VideoSource]:
 
 
 def _invalid_protocol(provider: str) -> ProviderError:
-    return ProviderError("The provider returned an invalid client video call.", provider=provider)
+    return ProviderError(
+        "The provider returned an invalid client video call.",
+        provider=provider,
+        code=CLIENT_VIDEO_PROTOCOL_ERROR,
+    )
 
 
 def _validated_calls(
@@ -139,6 +143,9 @@ def _validated_calls(
     provider: str,
 ) -> list[dict[str, Any]]:
     calls = [item for item in output if isinstance(kind := item.get("type"), str) and kind in VIDEO_CALL_TYPES]
+    if len(calls) > _MAX_CALLS:
+        msg = "The model exceeded the client video call limit for one batch."
+        raise ProviderError(msg, provider=provider, code=CLIENT_VIDEO_PROTOCOL_ERROR)
     if not calls:
         return []
     ids = {
@@ -195,8 +202,8 @@ async def _answer_video_call(call: dict[str, Any], sources: dict[str, VideoSourc
     source = sources.get(video_id) if isinstance(video_id, str) else None
     if source is None:
         return "This video reference is not available in the request."
-    if error := video_result_limit_error(remaining):
-        return error
+    if remaining < MIN_VIDEO_RESULT_BYTES:
+        return "The turn's video result byte budget is exhausted. This call was not read."
     if source_bytes := await asyncio.to_thread(source.read):
         return await read_video(source_bytes, options, limit=remaining)
     return "This video source is no longer available."
@@ -219,18 +226,28 @@ async def answer_video_calls(
     if not calls:
         return [], 0
     if budget is None:
+        # A standalone grace batch pairs every call; only its prior replayable results can record this in memory.
+        answered = sum(len(frame.results) for frame in earlier)
         budget = VideoBudget(
-            calls=sum(len(frame.results) for frame in earlier),
+            calls=min(answered, _MAX_CALLS),
             result_bytes=sum(frame.result_bytes for frame in earlier),
+            overflowed=answered > _MAX_CALLS,
         )
-    if budget.calls + len(calls) > _MAX_CALLS:
-        msg = "The model exceeded the client video call limit."
-        raise ProviderError(msg, provider=provider)
-    budget.calls += len(calls)
+    admitted = min(len(calls), max(0, _MAX_CALLS - budget.calls))
+    if admitted < len(calls):
+        if budget.overflowed:
+            msg = "The model repeated a call after the turn's client video call limit was reported."
+            raise ProviderError(msg, provider=provider, code=CLIENT_VIDEO_PROTOCOL_ERROR)
+        budget.overflowed = True
+    budget.calls += admitted
     results = []
     before = budget.result_bytes
-    for call in calls:
-        value = await _answer_video_call(call, sources, MAX_VIDEO_RESULT_BYTES - budget.result_bytes)
+    for index, call in enumerate(calls):
+        value = (
+            await _answer_video_call(call, sources, MAX_VIDEO_RESULT_BYTES - budget.result_bytes)
+            if index < admitted
+            else "The turn's client video call limit is exhausted. This call was not read."
+        )
         if not isinstance(value, str):
             budget.result_bytes += len(json.dumps(value, separators=(",", ":")))
         read = call["type"] == "video_read_call"

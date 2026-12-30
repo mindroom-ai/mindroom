@@ -298,6 +298,7 @@ class VideoBudget:
 
     calls: int = 0
     result_bytes: int = 0
+    overflowed: bool = False
 
 
 @dataclass(kw_only=True)
@@ -427,7 +428,7 @@ class _RunRecordCommon:
             usage["model_calls"] = self.model_calls
         if self.provider_calls:
             usage["provider_calls"] = [call.to_dict() for call in self.provider_calls]
-        if self.video_budget.calls or self.video_budget.result_bytes:
+        if self.video_budget.calls or self.video_budget.result_bytes or self.video_budget.overflowed:
             usage["video_budget"] = {key: total for key, total in asdict(self.video_budget).items() if total}
         return usage
 
@@ -492,6 +493,7 @@ def _common_from_dict(data: Mapping[str, Any], calls: ProviderCalls | None) -> d
         "video_budget": VideoBudget(
             calls=max(0, video_budget.get("calls", 0)),
             result_bytes=max(0, video_budget.get("result_bytes", 0)),
+            overflowed=video_budget.get("overflowed") is True,
         ),
         "failing_tools": {
             name: FailingTool.from_dict(tool) for name, tool in (data.get("failing_tools") or {}).items()

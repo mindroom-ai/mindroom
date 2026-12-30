@@ -73,7 +73,7 @@ from mindroom.hooks.decorators import hook
 from mindroom.hooks.enrichment import continuation_notice_message, render_enrichment_block
 from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE, EnrichmentItem
-from mindroom.llm.errors import ContextWindowExceeded, ProviderError
+from mindroom.llm.errors import ContextWindowExceeded, ProviderError, fails_over
 from mindroom.llm.events import RunFinished
 from mindroom.llm.media import File, Image, Video
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
@@ -742,7 +742,7 @@ def _budget_video_calls(ref: str, phase: int, count: int, *, sample: bool = Fals
 @pytest.mark.skipif(sys.platform != "linux", reason="Uses the isolated decoder's parent-side limits")
 @pytest.mark.parametrize("boundary", ["fold", "approval"])
 @pytest.mark.parametrize("budget", ["calls", "bytes"])
-async def test_native_video_work_survives_loss_of_replay(  # noqa: PLR0915
+async def test_native_video_work_survives_loss_of_replay(  # noqa: C901, PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     summary_calls: SummaryCalls,
@@ -760,7 +760,8 @@ async def test_native_video_work_survives_loss_of_replay(  # noqa: PLR0915
     decodes: list[int] = []
     sent: list[dict[str, Any]] = []
     fresh_phase: int | None = None
-    final_phase = 3 if boundary == "fold" else 2
+    settle_phase = 2 if budget == "calls" else 1
+    final_phase = settle_phase + (2 if boundary == "fold" else 1)
 
     async def decode(_source: bytes, _header: bytes, limit: int) -> tuple[int, bytes]:
         decodes.append(limit)
@@ -778,8 +779,10 @@ async def test_native_video_work_survives_loss_of_replay(  # noqa: PLR0915
             for part in item["content"]
             if part.get("type") == "input_video_reference"
         ]
-        if phase == 1 or (boundary == "fold" and phase == 2):
-            name = "compact_context" if phase == 2 else "probe"
+        if phase < settle_phase:
+            output = _budget_video_calls(refs[0], phase, initial_calls)
+        elif phase == settle_phase or (boundary == "fold" and phase == settle_phase + 1):
+            name = "probe" if phase == settle_phase else "compact_context"
             output = [
                 {
                     "type": "function_call",
@@ -790,8 +793,8 @@ async def test_native_video_work_survives_loss_of_replay(  # noqa: PLR0915
                     "arguments": "{}",
                 },
             ]
-            if phase == 1:
-                output.extend(_budget_video_calls(refs[0], phase, initial_calls, sample=budget == "bytes"))
+            if phase == settle_phase:
+                output.extend(_budget_video_calls(refs[0], phase, 1, sample=budget == "bytes"))
         elif phase in {final_phase, fresh_phase}:
             assert len(refs) == 1
             assert not any(item.get("type", "").startswith("video_") for item in body["input"])
@@ -810,7 +813,13 @@ async def test_native_video_work_survives_loss_of_replay(  # noqa: PLR0915
 
     (tmp_path / "openai").mkdir()
     model = openai_family_adapter(
-        {"provider": "openai", "id": "video-budget", "api": "responses", "api_key": "test-key"},
+        {
+            "provider": "openai",
+            "id": "video-budget",
+            "api": "responses",
+            "api_key": "test-key",
+            "extra_kwargs": {"store": False},
+        },
         tmp_path / "openai",
         respond,
     )
@@ -852,13 +861,16 @@ async def test_native_video_work_survives_loss_of_replay(  # noqa: PLR0915
         return finished
 
     if budget == "calls":
-        with pytest.raises(ProviderError, match="exceeded the client video call limit"):
+        with pytest.raises(ProviderError, match="client video call limit") as caught:
             await continue_run()
+        assert len(sent) == final_phase
+        assert caught.value.code == "client_video_protocol_error"
+        assert not fails_over(caught.value)
     else:
         finished = await continue_run()
         assert finished.content == "Done"
         [result] = [item for item in sent[-1]["input"] if item.get("type") == "video_metadata_call_output"]
-        assert "exceeds the local limits" in result["output"]
+        assert "turn's video result byte budget is exhausted" in result["output"]
     assert len(decodes) == initial_calls
     if boundary == "fold":
         assert summary_calls.inputs

@@ -36,9 +36,11 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
 from mindroom.history.request_messages import TurnMessages, build_request, build_resume_request, scope_history_messages
+from mindroom.history.summary_call import CompactionForkToolCallError, request_compaction_summary
+from mindroom.history.summary_fork import compaction_fork_request
 from mindroom.history.types import HistoryScope
 from mindroom.history.unread_tool_results import sized_unread_results, unread_tool_result_hooks
-from mindroom.llm.errors import ProviderError
+from mindroom.llm.errors import ProviderError, fails_over
 from mindroom.llm.image_encoding import MAX_IMAGE_SOURCE_BYTES
 from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Audio, File, Image, Video
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
@@ -1420,7 +1422,7 @@ async def test_retired_native_video_replay_does_not_refund_paid_work(
     def respond(request: httpx.Request) -> httpx.Response:
         sent.append(body := json.loads(request.content))
         ref = body["input"][0]["content"][1]["video_id"]
-        base = 0 if len(sent) == 1 else initial_calls
+        base = 0 if len(sent) == 1 else initial_calls + len(sent) - 2
         output = [
             {
                 "type": "video_metadata_call",
@@ -1449,15 +1451,174 @@ async def test_retired_native_video_replay_does_not_refund_paid_work(
         assert budget == VideoBudget(calls=initial_calls, result_bytes=initial_calls * size)
     fallback = model.stream(trimmed)
     if limit == "calls":
-        with pytest.raises(ProviderError, match="exceeded the client video call limit"):
-            _ = [event async for event in fallback]
-        assert len(allowances) == 8
+        [grace] = [event.message async for event in fallback if isinstance(event, TurnCompleted)]
+        again = replace(trimmed, messages=(*trimmed.messages, grace), portable_replay=True)
+        wire = model._request_kwargs(again, model._possible_replay(again, encrypted_owner=None))
+        [diagnostic] = [item for item in wire["input"] if item.get("type") == "video_metadata_call_output"]
+        assert "call limit" in diagnostic["output"]
+        with pytest.raises(ProviderError, match="client video call limit") as caught:
+            _ = [event async for event in pipeline_provider(model).stream(again)]
+        assert caught.value.code == "client_video_protocol_error"
+        assert not fails_over(caught.value)
+        assert len(allowances) == initial_calls
     else:
         _ = [event async for event in fallback]
         assert allowances == [cap, cap - size]
-    assert len(sent) == 2
+    assert len(sent) == (3 if limit == "calls" else 2)
     assert "previous_response_id" not in sent[1]
     assert "call_budget_0" not in json.dumps(sent[1])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("visible_text", [False, True])
+async def test_mixed_native_video_budget_serves_remaining_reads_in_the_pipeline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    visible_text: bool,
+) -> None:
+    """Five metadata calls and five reads keep paid results, siblings, and the ordinary answer."""
+    sent: list[dict[str, Any]] = []
+    decoded: list[bytes] = []
+    tools: list[str] = []
+
+    async def decode(source: bytes, read: client_video.VideoRead | None, *, limit: int) -> client_video.VideoResult:
+        decoded.append(source)
+        assert limit > 256
+        if read is None:
+            return {"duration_seconds": 1.0, "width": 64, "height": 32, "source_fps": 4.0, "has_audio": True}
+        return {"audio": {"start_seconds": read.start_seconds, "audio_url": "data:audio/wav;base64,UklGRg=="}}
+
+    monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", decode)
+
+    def lookup() -> str:
+        """Read a sibling tool result."""
+        tools.append("lookup")
+        return "ordinary test result"
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(body := json.loads(request.content))
+        phase = len(sent)
+        if phase > 2:
+            output = [_ANSWER]
+        else:
+            refs = [part["video_id"] for part in body["input"][0]["content"] if part["type"] == "input_video_reference"]
+            assert len(refs) == 5
+            read = phase == 2
+            output = [
+                {
+                    "type": "video_read_call" if read else "video_metadata_call",
+                    "execution": "client",
+                    "id": f"video_{phase}_{index}",
+                    "call_id": f"call_{phase}_{index}",
+                    "video_id": ref,
+                    **(
+                        {"status": "completed", "start_seconds": 0.0, "end_seconds": 1.0, "modalities": ["audio"]}
+                        if read
+                        else {}
+                    ),
+                }
+                for index, ref in enumerate(refs)
+            ]
+            if read:
+                output = ([{**_ANSWER, "id": "msg_first"}] if visible_text else []) + output + [_CALL]
+        return streamed_reply({**_response([]).model_dump(mode="json"), "output": output, "id": f"resp_{phase}"})
+
+    adapter = openai_family_adapter(
+        {
+            "provider": "openai",
+            "id": "video-mixed-limit",
+            "api": "responses",
+            "api_key": "test-key",
+            "extra_kwargs": {"store": False},
+        },
+        tmp_path,
+        respond,
+    )
+    spec = AgentSpec(
+        id="code",
+        name="Code",
+        model=pipeline_provider(adapter),
+        system_messages=(),
+        toolkits=(toolkit(lookup),),
+    )
+    clips = [f"clip-{i}".encode() for i in range(5)]
+    screenshot = "data:image/png;base64,AA=="
+    # A sibling image must not disappear through a mistaken media-rejection retry.
+    prompt = Message(
+        role="user",
+        content="Inspect",
+        videos=[Video(content=clip) for clip in clips],
+        images=[Image(content=b"\x00", mime_type="image/png")],
+    )
+    _, record = await collect(
+        run_agent(spec, [prompt], ctx=context(), persist=None, request_template=ModelRequest(messages=())),
+    )
+
+    assert record.content == ("Ready\n\nReady" if visible_text else "Ready")
+    assert tools == ["lookup"]
+    assert decoded == clips + clips[:3]
+    assert len(sent) == 3
+    items = sent[-1]["input"]
+    assert any(part.get("image_url") == screenshot for part in items[0]["content"])
+    assert "not inspected" not in json.dumps(items)
+    assert len([item for item in items if item.get("type") == "video_metadata_call_output"]) == 5
+    reads = [item for item in items if item.get("type") == "video_read_call_output"]
+    assert [item["call_id"] for item in reads] == [f"call_2_{i}" for i in range(5)]
+    assert all(isinstance(item["output"], dict) for item in reads[:3])
+    assert all("call limit" in item["output"] for item in reads[3:])
+    assert [item["output"] for item in items if item.get("type") == "function_call_output"] == ["ordinary test result"]
+
+
+@pytest.mark.asyncio
+async def test_warm_summary_native_video_tools_do_not_read_or_charge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The prefix and native tool declaration stay on the wire, but a summary never runs the tool."""
+    reads: list[bytes] = []
+    sent: list[bytes] = []
+
+    async def decode(source: bytes, *_args: object, **_kwargs: object) -> dict[str, float]:
+        reads.append(source)
+        return {"duration_seconds": 1.0}
+
+    monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", decode)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(request.content)
+        body = json.loads(request.content)
+        assert {"type": "video_read", "execution": "client"} in body["tools"]
+        ref = body["input"][0]["content"][1]["video_id"]
+        call = {
+            "type": "video_metadata_call",
+            "id": "vmc_summary",
+            "call_id": "call_summary",
+            "execution": "client",
+            "video_id": ref,
+        }
+        output = [_ANSWER] if len(sent) == 1 else [call]
+        return streamed_reply({**_response([]).model_dump(mode="json"), "output": output})
+
+    model = openai_family_adapter(
+        {"provider": "openai", "id": "video-summary", "api": "responses", "api_key": "test-key"},
+        tmp_path,
+        respond,
+    )
+    base = ModelRequest(messages=[Message(role="user", content="Inspect", videos=[Video(content=b"clip")])])
+    assert any(isinstance(event, TurnCompleted) for event in [event async for event in model.stream(base)])
+    fork = compaction_fork_request(base, warm_only=False)
+    with pytest.raises(CompactionForkToolCallError):
+        await request_compaction_summary(
+            model=model,
+            request=fork,
+            timeout_seconds=3,
+            on_usage=None,
+            reject_tool_calls=True,
+        )
+    assert reads == []
+    assert len(sent) == 2
+    assert sent[0] == sent[1]
 
 
 @pytest.mark.asyncio
@@ -1597,6 +1758,7 @@ async def test_native_video_calls_fail_closed_without_reading(
     invalid: str,
 ) -> None:
     """A late or untrusted native call cannot read anything, even when it follows a valid one."""
+    sent: list[bytes] = []
 
     async def unexpected_read(*_args: object, **_kwargs: object) -> None:
         pytest.fail("This response must not read the source")
@@ -1604,6 +1766,7 @@ async def test_native_video_calls_fail_closed_without_reading(
     monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", unexpected_read)
 
     def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(request.content)
         body = json.loads(request.content)
         ref = body["input"][0]["content"][1]["video_id"]
         call = {
@@ -1646,8 +1809,11 @@ async def test_native_video_calls_fail_closed_without_reading(
             replay = model._possible_replay(replay_request, encrypted_owner=None)
             assert "not available" in json.dumps(model._request_kwargs(replay_request, replay))
     else:
-        with pytest.raises(ProviderError, match=r"invalid client video call|client video call limit"):
-            _ = [event async for event in model.stream(request)]
+        with pytest.raises(ProviderError, match=r"invalid client video call|client video call limit") as caught:
+            _ = [event async for event in pipeline_provider(model).stream(request)]
+        assert caught.value.code == "client_video_protocol_error"
+        assert not fails_over(caught.value)
+    assert len(sent) == 1
     assert budget == VideoBudget(calls=int(invalid == "unknown"))
 
 
