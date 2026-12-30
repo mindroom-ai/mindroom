@@ -11,7 +11,7 @@ For runs that continue after the client disconnects or the server restarts, use 
 
 ### 1. Choose authentication
 
-Add one of these to `.env`:
+Add one of these to the `.env` beside your `config.yaml` (`~/.mindroom/.env` on a fresh install):
 
 ```bash
 # Require API keys (recommended)
@@ -26,6 +26,8 @@ Unauthenticated access answers only requests addressed to allowed host names and
 A client that reaches an unauthenticated `/v1` by another host name, such as LibreChat in Docker using `http://host.docker.internal:8765/v1`, needs that name in `MINDROOM_DASHBOARD_ALLOWED_HOSTS`; with `OPENAI_COMPAT_API_KEYS` set, any host name works.
 
 ### 2. Start MindRoom
+
+For an API-only setup, follow [API without Matrix](https://docs.mindroom.chat/cli/#api-without-matrix); otherwise, start MindRoom with:
 
 ```bash
 uv run mindroom run
@@ -43,17 +45,21 @@ The API is served by the bundled dashboard/API server at `http://localhost:8765/
 # List available models
 curl -H "Authorization: Bearer sk-my-secret-key-1" \
   http://localhost:8765/v1/models
+```
 
+Use an `id` returned by `/v1/models` as the `model` in your requests; the starter agent's ID is `mind`.
+
+```bash
 # Chat (non-streaming)
 curl -H "Authorization: Bearer sk-my-secret-key-1" \
   -H "Content-Type: application/json" \
-  -d '{"model":"general","messages":[{"role":"user","content":"Hello"}]}' \
+  -d '{"model":"mind","messages":[{"role":"user","content":"Hello"}]}' \
   http://localhost:8765/v1/chat/completions
 
 # Chat (streaming)
 curl -N -H "Authorization: Bearer sk-my-secret-key-1" \
   -H "Content-Type: application/json" \
-  -d '{"model":"general","messages":[{"role":"user","content":"Hello"}],"stream":true}' \
+  -d '{"model":"mind","messages":[{"role":"user","content":"Hello"}],"stream":true}' \
   http://localhost:8765/v1/chat/completions
 ```
 
