@@ -14,9 +14,11 @@ import hashlib
 import inspect
 import json
 import pkgutil
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime
 from functools import partial
+from threading import Event
 from typing import TYPE_CHECKING, Literal, get_origin, get_type_hints
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -1117,6 +1119,37 @@ async def test_embed_texts_authorizes_the_live_embedder_under_the_live_caller_sc
 
     models = [json.loads(request.content)["model"] for request in plugin_embedding_requests]
     assert models == (["live-model", "live-model"] if reload == "allows" else [])
+
+
+@pytest.mark.asyncio
+async def test_embed_texts_checks_policy_after_waiting_for_executor(
+    plugin_embedder_config: plugin_api.Config,
+    plugin_embedding_requests: list[httpx.Request],
+    tmp_path: Path,
+) -> None:
+    """A reload while construction is queued must deny embedding before any provider call."""
+    config = plugin_embedder_config
+    live = config
+    denied = config.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
+    paths = test_runtime_paths(tmp_path)
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+    release = Event()
+    blocker = loop.run_in_executor(None, release.wait, 10)
+    with live_config_context(lambda: live):
+        embedding = asyncio.create_task(plugin_api.embed_texts(config, paths, ["query"], purpose="query"))
+    try:
+        # Let the task submit construction while the only worker is occupied.
+        await asyncio.sleep(0)
+        assert not embedding.done()
+        live = denied
+    finally:
+        release.set()
+        assert await blocker
+
+    with pytest.raises(AIPolicyError, match=r"memory\.embedder"):
+        await embedding
+    assert not plugin_embedding_requests
 
 
 @pytest.mark.asyncio

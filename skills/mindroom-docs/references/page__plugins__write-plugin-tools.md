@@ -532,7 +532,7 @@ Each call is one request with no tools and no conversation history.
 
 ### Embedding with a configured model
 
-`await embed_texts(config, runtime_paths, texts, purpose=...)` returns one vector per input text in order using `memory.embedder`, which supports `openai`, `ollama`, `vertex_ai`, and `sentence_transformers`.
+`await embed_texts(config, runtime_paths, texts, purpose=...)` returns one vector per input text using `memory.embedder`, which supports `openai`, `ollama`, `vertex_ai`, and `sentence_transformers`.
 Each call uses live configuration when available, falling back to the supplied `config`, and raises if the embedding destination is blocked by AI policy for the caller.
 The helper works only in the primary runtime and raises `RuntimeError` in a worker, so a tool that uses it sets [`requires_primary_runtime=True`](#decorator-fields).
 Use `purpose="query"` for search text and `purpose="document"` for content to index.

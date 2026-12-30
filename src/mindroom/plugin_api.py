@@ -265,7 +265,7 @@ from mindroom.workspaces import runs_in_sandbox_runner
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from mindroom.embeddings.base import EmbeddingPurpose
+    from mindroom.embeddings.base import Embedder, EmbeddingPurpose
 
 __all__ = [
     "ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND",
@@ -535,9 +535,13 @@ async def embed_texts(
         msg = "embed_texts only works in the primary runtime; declare the tool with requires_primary_runtime=True."
         raise RuntimeError(msg)
 
-    from mindroom.embeddings.factory import create_configured_embedder  # noqa: PLC0415
+    def build() -> Embedder:
+        from mindroom.embeddings.factory import create_configured_embedder  # noqa: PLC0415
 
-    active = live_runtime_config() or config
-    with refresh_active_ai_policy_scope(active):
-        embedder = await asyncio.to_thread(create_configured_embedder, active, runtime_paths)
-        return await embedder.aembed(texts, purpose=purpose)
+        # The policy check must see reloads that completed while this call was queued.
+        active = live_runtime_config() or config
+        with refresh_active_ai_policy_scope(active):
+            return create_configured_embedder(active, runtime_paths)
+
+    embedder = await asyncio.to_thread(build)
+    return await embedder.aembed(texts, purpose=purpose)
