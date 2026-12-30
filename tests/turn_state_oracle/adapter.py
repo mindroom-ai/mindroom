@@ -172,6 +172,7 @@ class TurnStateAdapter:
         self.store = TurnStore(
             TurnStoreDeps(
                 turn_records=self.journal.turn_records(AGENT),
+                principal_id=PRINCIPAL,
                 legacy_responses_file=self.legacy_ledger,
                 state_writer=MagicMock(),
                 tool_runtime=MagicMock(),

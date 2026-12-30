@@ -43,13 +43,14 @@ from mindroom.turn_record import (
     TurnRecord,
 )
 
-from . import reply_messages, reply_spans
+from . import reply_messages, reply_spans, response_obligations
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
     from typing import Concatenate
 
     from .backend import Backend, Row, Transaction
+    from .models import ResponseRole
 
 # Bound the parameters of one IN list well below either backend's limit.
 _CHUNK = 500
@@ -1379,6 +1380,7 @@ def record_pending_turn(
     record: TurnRecord,
     *,
     room_id: str,
+    response_selection: tuple[str, ResponseRole] | None = None,
 ) -> ReshapeResult:
     """Persist a turn's response context before generation starts.
 
@@ -1394,11 +1396,21 @@ def record_pending_turn(
         return Answered()
     _add_aliases(transaction, agent_name, rows, record)
     _apply_candidate(transaction, agent_name, rows, record)
-    return PendingTurn(
+    pending = PendingTurn(
         record=_assemble(rows),
         resumes_response=owners.pending_response_intent(record.source_event_ids),
         deleted_sources=_deleted_in(transaction, agent_name, rows),
     )
+    if response_selection is not None:
+        principal_id, role = response_selection
+        response_obligations.select(
+            transaction,
+            principal_id,
+            pending.record.source_event_ids,
+            pending.deleted_sources,
+            role,
+        )
+    return pending
 
 
 def record_turn(
@@ -1441,15 +1453,16 @@ def record_responded_turn(
     record: TurnRecord,
     *,
     room_id: str,
-) -> bool:
-    """Record one turn answered by a visible response, attributing it to the selected revisions; return whether it was accepted."""
+    schedule_route_principal: str | None = None,
+) -> None:
+    """Record one turn answered by a visible response, attributed to its selected revisions."""
     response_event_id = record.response_event_id
     if not response_event_id:
         msg = "A responded turn requires a visible Matrix response event ID"
         raise ValueError(msg)
     turn_key = record_turn(transaction, agent_name, record, room_id=room_id)
     if turn_key is None:
-        return False
+        return
     transaction.execute(
         "UPDATE turns SET response_event_id = ? WHERE agent_name = ? AND turn_key = ?",
         (response_event_id, agent_name, turn_key),
@@ -1462,7 +1475,14 @@ def record_responded_turn(
             f"AND revision_id IN ({_placeholders(consumed)})",
             (response_event_id, agent_name, turn_key, *consumed),
         )
-    return True
+    if schedule_route_principal is not None:
+        sources = record.source_event_ids
+        response_obligations.discharge(
+            transaction,
+            schedule_route_principal,
+            sources,
+            deleted_events(transaction, agent_name, room_id, sources),
+        )
 
 
 def bind_final_delivery(

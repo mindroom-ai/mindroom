@@ -1766,13 +1766,14 @@ class AgentBot:
         client = self.client
         if client is None or (room := client.rooms.get(event.room_id)) is None:
             return None
+        source = dict(event.source)
         facts = self._ingress_validator.classify_source(
             event.sender,
-            dict(event.source),
+            source,
             room_id=event.room_id,
             event_id=event.event_id,
         )
-        return self._turn_policy.response_role_at_admission(room, dict(event.source), facts.run_requester_id)
+        return self._turn_policy.response_role_at_admission(room, source, facts.run_requester_id)
 
     def _before_ingestion_admission(
         self,

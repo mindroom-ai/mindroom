@@ -1749,7 +1749,23 @@ async def test_a_message_from_before_the_join_gets_no_decrypt_notice(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["addressed", "human", "silent-human", "media", "spoofed", "route", "route-copy"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "addressed",
+        "human",
+        "silent-addressed",
+        "silent-human",
+        "media",
+        "spoofed",
+        "route",
+        "route-copy",
+        "blank",
+        "nul",
+        "surrogate",
+        "oversize",
+    ],
+)
 async def test_admit_schedule_response_evidence(tmp_path: Path, case: str) -> None:
     """Batch admission records only authentic, addressed work before any answer callback runs."""
     bot = _agent_bot(tmp_path)
@@ -1760,17 +1776,19 @@ async def test_admit_schedule_response_evidence(tmp_path: Path, case: str) -> No
     bot.client = make_matrix_client_mock(user_id=me)
     bot.client.rooms[ROOM] = room
     event_type = "m.room.message"
+    work_key = {"blank": "  ", "nul": "bad\x00key", "surrogate": "\ud800", "oversize": "à" * 256}.get(case, "daily")
     content = {
         "body": "Reminder",
         "msgtype": "m.text",
         SOURCE_KIND_KEY: SCHEDULED_SOURCE_KIND,
-        SCHEDULED_TASK_ID_KEY: "daily",
+        SCHEDULED_TASK_ID_KEY: work_key,
         "m.mentions": {"user_ids": [human if case in {"human", "silent-human"} else me]},
     }
     if case == "media":
         content |= {"msgtype": "m.image", "url": "mxc://localhost/example"}
-    if case == "silent-human":
+    if case.startswith("silent-"):
         event_type = SILENT_SCHEDULE_EVENT_TYPE
+        del content[SCHEDULED_TASK_ID_KEY]
         content |= {SOURCE_KIND_KEY: SILENT_SCHEDULE_SOURCE_KIND, SILENT_SCHEDULE_RUN_CONTENT_KEY: {"task_id": "daily"}}
     if case in {"route", "route-copy"}:
         event_type = ROUTE_EVENT_TYPE
@@ -1811,7 +1829,14 @@ async def test_admit_schedule_response_evidence(tmp_path: Path, case: str) -> No
     assert await principal.is_pending("$physical")
     assert await bot.orchestrator.event_journal_store().has_outstanding_response(
         room_id=ROOM,
-        work_key="daily",
+        work_key="daily" if case in {"nul", "surrogate"} else work_key,
         principal_ids=(principal.principal_id,),
         owner_sender=None if case.startswith("route") else (human if case == "spoofed" else me),
-    ) is (case in {"addressed", "media", "route"})
+    ) is (case in {"addressed", "media", "route", "silent-addressed"})
+
+    if case in {"blank", "nul", "surrogate", "oversize"}:
+        key = await bot.orchestrator.event_journal_store().backend.read(
+            lambda tx: tx.fetchone("SELECT work_key FROM journal_events WHERE event_id = ?", ("$physical",)),
+        )
+        assert key is not None
+        assert key["work_key"] is None

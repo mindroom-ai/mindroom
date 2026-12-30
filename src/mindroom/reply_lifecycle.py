@@ -318,7 +318,6 @@ class SettleSources:
     span_id: str
     # False when nothing answered the sources, deleted or terminal without an answer: their turn stays unanswered.
     answered: bool = True
-    # Unlike turn completion, an interruption or failure is not a shared answer.
     covers_response: bool = False
 
 
@@ -1065,12 +1064,10 @@ def _terminal_row(
     write: TerminalWrite,
     outcome: SpanOutcome,
     now_ns: int,
-    *,
-    stop_applied: bool = False,
 ) -> Transition:
     """Enqueue the span's terminal row and end it with the row's status."""
     updated = _clear_current(confirm_progress(reply, write.confirms), span.span_id)
-    if stop_applied:
+    if outcome is SpanOutcome.CANCELLED:
         updated = _stop_applied(updated)
     # The canonical answer stays the span's own; what the row shows, a final transform's display included,
     # becomes what the reply may show.
@@ -1107,7 +1104,7 @@ def finish(reply: Reply, span: Span, write: TerminalWrite, *, now_ns: int) -> Tr
             return _unchanged(Outcome.RECOMPUTE, reply)
         return _unmodeled(reply, span, reason="finish_rendered_another_state", now_ns=now_ns)
     if expected is ReplyState.CANCELLED:
-        return _terminal_row(reply, span, write, SpanOutcome.CANCELLED, now_ns, stop_applied=True)
+        return _terminal_row(reply, span, write, SpanOutcome.CANCELLED, now_ns)
     return _terminal_row(reply, span, write, SpanOutcome.COMPLETED, now_ns)
 
 
@@ -1140,7 +1137,7 @@ def stopped(  # noqa: PLR0911
         return recompute
     if write.state is not ReplyState.CANCELLED:
         return _unmodeled(reply, span, reason="stop_rendered_another_state", now_ns=now_ns)
-    return _terminal_row(reply, span, write, SpanOutcome.CANCELLED, now_ns, stop_applied=True)
+    return _terminal_row(reply, span, write, SpanOutcome.CANCELLED, now_ns)
 
 
 def fail(  # noqa: C901, PLR0911
@@ -1377,17 +1374,7 @@ def approval_settled(
         decided = _unchanged(Outcome.STALE, reply)
     else:
         decided = _approval_failed(reply, last_span, approval_id=approval_id, failure_kind=failure_kind, now_ns=now_ns)
-    settle = SettleSources(
-        paused_span_id,
-        answered=answers_turn,
-        covers_response=(
-            owns
-            and answers_turn
-            and failure_kind is None
-            and last_span is not None
-            and last_span.outcome in {SpanOutcome.COMPLETED, SpanOutcome.SUPPRESSED}
-        ),
-    )
+    settle = SettleSources(paused_span_id, answered=answers_turn)
     return replace(decided, effects=(settle, *decided.effects))
 
 

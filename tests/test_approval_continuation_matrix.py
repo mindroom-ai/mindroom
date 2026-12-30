@@ -265,7 +265,7 @@ async def _freeze_final(bot: AgentBot, claimed: ApprovalContinuation, *, complet
 
     def decide(reply: rl.Reply, current: rl.Span) -> rl.Transition:
         write = rl.TerminalWrite(shown=shown, prepared_revision=reply.revision, state=ReplyState.CANCELLED)
-        return rl._terminal_row(reply, current, write, rl.SpanOutcome.CANCELLED, time.time_ns(), stop_applied=True)
+        return rl._terminal_row(reply, current, write, rl.SpanOutcome.CANCELLED, time.time_ns())
 
     enqueued = await store.enqueue_reply_row(
         ReplyRowRequest(reply_id=span.reply_id, span_id=span.span_id, decide=decide, stage=rl.WriteStage.FINAL),

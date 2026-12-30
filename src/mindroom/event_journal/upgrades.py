@@ -134,11 +134,10 @@ def _upgrade_goal_wait_receipt(transaction: Transaction, inspector: SchemaInspec
 # Handling: add nullable metadata without inventing historical producers or outcomes.
 # Coverage: tests/test_journal_upgrade_boundary.py::test_upgrade_adds_response_obligation_metadata.
 def _upgrade_response_obligations(transaction: Transaction, inspector: SchemaInspector) -> None:
-    if "journal_events" in inspector.tables():
-        columns = inspector.columns("journal_events")
-        for column in ("work_key", "response_role"):
-            if column not in columns:
-                transaction.execute(f"ALTER TABLE journal_events ADD COLUMN {column} TEXT")
+    columns = inspector.columns("journal_events")
+    for column in ("work_key", "response_role"):
+        if columns and column not in columns:
+            transaction.execute(f"ALTER TABLE journal_events ADD COLUMN {column} TEXT")
 
 
 type _JournalUpgrade = Callable[[Transaction, SchemaInspector], None]

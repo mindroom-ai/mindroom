@@ -50,6 +50,7 @@ __all__ = [
     "PermanentDeliveryFailure",
     "RefreshRequest",
     "ReplyRowFacts",
+    "ResponseRole",
     "RoomMembershipPosition",
     "RoomPage",
     "SemanticConsumer",
@@ -228,6 +229,7 @@ class ResponseRole(StrEnum):
     INDEPENDENT = "independent"
     ROUTED = "routed"
     COVERED = "covered"
+    DISCHARGED = "discharged"
 
 
 @dataclass(frozen=True, slots=True)

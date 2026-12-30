@@ -92,6 +92,7 @@ from mindroom.event_journal.models import (
     EventClass,
     EventKind,
     RefreshRequest,
+    ResponseRole,
     SemanticConsumer,
     VisibleMessage,
 )
@@ -212,6 +213,7 @@ from tests.support.delivery import parsed_route
 from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_inputs import make_ingress_facts, make_pending_event, request_envelope
 from tests.support.turn_mocks import install_model_providers, make_visible_message
+from tests.test_event_journal_store import message as journal_message
 from tests.turn_dispatch_helpers import make_test_turn, mentioned_voice_event, nothing_else_queued
 
 if TYPE_CHECKING:
@@ -808,6 +810,7 @@ def _build_harness(
     turn_store = TurnStore(
         TurnStoreDeps(
             turn_records=journal_store.turn_records(agent_name),
+            principal_id=journal_principal.principal_id,
             legacy_responses_file=None,
             state_writer=state_writer,
             tool_runtime=tool_runtime,
@@ -1826,9 +1829,13 @@ async def test_redacted_pending_turn_settles_deferred_source_before_response(
     event = _text_event("redact before response")
     real_record_pending = harness.turn_store.record_pending_turn
 
-    async def redact_then_record(turn_record: TurnRecord) -> turn_rows.PendingTurn | None:
+    async def redact_then_record(
+        turn_record: TurnRecord,
+        *,
+        independent_schedule_response: bool | None = None,
+    ) -> turn_rows.PendingTurn | None:
         await _redact(harness, event.event_id, room.room_id)
-        return await real_record_pending(turn_record)
+        return await real_record_pending(turn_record, independent_schedule_response=independent_schedule_response)
 
     monkeypatch.setattr(harness.turn_store, "record_pending_turn", redact_then_record)
 
@@ -1861,9 +1868,13 @@ async def test_a_batch_source_deleted_during_its_pending_write_leaves_the_rest_o
     )
     real_record_pending = harness.turn_store.record_pending_turn
 
-    async def redact_then_record(turn_record: TurnRecord) -> turn_rows.PendingTurn | None:
+    async def redact_then_record(
+        turn_record: TurnRecord,
+        *,
+        independent_schedule_response: bool | None = None,
+    ) -> turn_rows.PendingTurn | None:
         await _redact(harness, events[0].event_id, room.room_id)
-        return await real_record_pending(turn_record)
+        return await real_record_pending(turn_record, independent_schedule_response=independent_schedule_response)
 
     monkeypatch.setattr(harness.turn_store, "record_pending_turn", redact_then_record)
 
@@ -5290,10 +5301,14 @@ async def test_policy_decision_reserves_config_until_response_handoff(
     continue_pending_write = asyncio.Event()
     real_record_pending_turn = harness.turn_store.record_pending_turn
 
-    async def hold_pending_write(turn_record: TurnRecord) -> turn_rows.PendingTurn | None:
+    async def hold_pending_write(
+        turn_record: TurnRecord,
+        *,
+        independent_schedule_response: bool | None = None,
+    ) -> turn_rows.PendingTurn | None:
         pending_write_started.set()
         await continue_pending_write.wait()
-        return await real_record_pending_turn(turn_record)
+        return await real_record_pending_turn(turn_record, independent_schedule_response=independent_schedule_response)
 
     monkeypatch.setattr(harness.turn_store, "record_pending_turn", hold_pending_write)
     admission_gate = harness.runtime.response_admission_gate
@@ -6831,8 +6846,12 @@ async def test_process_shutdown_race_refuses_owner_without_leaking_response_coro
     event = _text_event("fence me while my pending turn commits")
     record_pending_turn = harness.turn_store.record_pending_turn
 
-    async def record_then_fence(turn: TurnRecord) -> turn_rows.PendingTurn | None:
-        pending_turn = await record_pending_turn(turn)
+    async def record_then_fence(
+        turn: TurnRecord,
+        *,
+        independent_schedule_response: bool | None = None,
+    ) -> turn_rows.PendingTurn | None:
+        pending_turn = await record_pending_turn(turn, independent_schedule_response=independent_schedule_response)
         harness.runtime.begin_process_shutdown()
         return pending_turn
 
@@ -7271,6 +7290,63 @@ async def test_router_relay_replay_adopts_durable_response(config: Config, tmp_p
     assert record.response_event_id == "$route-1:localhost"
     # The adopted route ends the message's journal work, as the route's own send does.
     assert harness.ignored_dispatch_sources[-1] == (event.event_id,)
+
+
+@pytest.mark.asyncio
+async def test_an_accepted_schedule_route_discharges_before_the_source_callback(
+    config: Config,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An accepted route is the steward's whole answer even before its callback (or after a crash there)."""
+    steward = _build_harness(config, tmp_path, agent_name=ROUTER_AGENT_NAME)
+    room = _room_with_members(config, ROUTER_AGENT_NAME, "general")
+    event = _scheduled_fire_event(config, extra_content={content_keys.SCHEDULED_TASK_ID_KEY: "daily"})
+    wake = replace(
+        journal_message(event.event_id)[0],
+        room_id=room.room_id,
+        sender=event.sender,
+        work_key="daily",
+        response_role=ResponseRole.CANDIDATE,
+    )
+    principal = steward.journal_principal
+    peer = steward.journal_store.principal("peer@other")
+    await principal.admit(wake)
+    await peer.admit(wake)
+    settle = steward.dispatcher.deps.visible_responses.settle_source_events_ignored
+
+    async def outstanding(principal_id: str) -> bool:
+        return await steward.journal_store.has_outstanding_response(
+            room_id=room.room_id,
+            work_key="daily",
+            principal_ids=(principal_id,),
+            owner_sender=event.sender,
+        )
+
+    async def check_before_settle(_service: object, turn: TurnRecord) -> None:
+        assert await principal.is_pending(event.event_id)
+        assert not await outstanding(principal.principal_id)
+        assert not await outstanding(peer.principal_id)
+        await settle(turn)
+
+    monkeypatch.setattr(
+        type(steward.dispatcher.deps.visible_responses),
+        "settle_source_events_ignored",
+        check_before_settle,
+    )
+    assert await outstanding(principal.principal_id)
+    assert await outstanding(peer.principal_id)
+    await execute_router_relay(
+        steward.dispatcher.deps,
+        room,
+        event,
+        (),
+        requester_user_id=_SENDER,
+        restrictions=TurnRestrictions(),
+        handled_turn=TurnRecord.create([event.event_id], completed=False),
+    )
+    assert len(steward.gateway.routes) == 1
+    assert steward.ignored_dispatch_sources == [(event.event_id,)]
 
 
 @pytest.mark.asyncio

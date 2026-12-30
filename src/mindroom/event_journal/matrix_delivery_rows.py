@@ -16,7 +16,7 @@ from mindroom import reply_lifecycle as rl
 from mindroom.matrix_content_keys import SILENT_SCHEDULE_RUN_EVENT_TYPE
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
-from . import journal_rows, outbox, replies, reply_messages, reply_spans, turn_rows
+from . import journal_rows, outbox, replies, reply_messages, reply_spans, response_obligations, turn_rows
 from .identity import agent_of_principal
 from .membership_state import (
     claim_active_membership_epoch,
@@ -77,6 +77,7 @@ def enqueue_delivery(
     span_id: str | None = None,
     reply_sequence: int | None = None,
     reply_row: ReplyRowFacts | None = None,
+    approved_sources: tuple[str, ...] = (),
 ) -> str | None:
     """Record delivery intent unless the membership that admitted ``admitted_event_id``, which authorized it, has ended.
 
@@ -95,7 +96,7 @@ def enqueue_delivery(
     sent visible. Recovery looks in the room for what an ended membership's
     attempt left, adopts it, or retires the row.
     """
-    admitted_owner = journal_rows.admitted_membership_owner(transaction, principal_id, admitted_event_id)
+    admitted = journal_rows.admitted_source(transaction, principal_id, admitted_event_id)
     attempted = outbox.is_attempted(
         transaction,
         principal_id,
@@ -113,7 +114,7 @@ def enqueue_delivery(
             msg = f"Attempted delivery {delivery_id!r}/{stage.value!r} has no outbox row"
             raise RuntimeError(msg)
         _stored_room_id, membership_epoch = ownership
-    elif admitted_owner is None:
+    elif admitted is None:
         active_epoch = claim_active_membership_epoch(
             transaction,
             principal_id,
@@ -123,16 +124,15 @@ def enqueue_delivery(
             return None
         membership_epoch = active_epoch
     else:
-        admitted_room_id, admitted_epoch = admitted_owner
-        if admitted_room_id != room_id or not claim_membership_epoch(
+        membership_epoch = int(admitted["membership_epoch"])
+        if admitted["room_id"] != room_id or not claim_membership_epoch(
             transaction,
             principal_id,
             room_id=room_id,
-            expected_membership_epoch=admitted_epoch,
+            expected_membership_epoch=membership_epoch,
         ):
             return None
-        membership_epoch = admitted_epoch
-    return outbox.enqueue(
+    transaction_id = outbox.enqueue(
         transaction,
         principal_id,
         delivery_id=delivery_id,
@@ -151,6 +151,13 @@ def enqueue_delivery(
         reply_sequence=reply_sequence,
         reply_row=reply_row,
     )
+
+    # A completed approval still owns its pending sources until delivery settles.
+    # Scheduled turns bypass coalescing, so the driving source proves producer attribution.
+    if transaction_id is not None and approved_sources and admitted is not None and admitted["work_key"] is not None:
+        deleted = turn_rows.deleted_events(transaction, agent_of_principal(principal_id), room_id, approved_sources)
+        response_obligations.discharge(transaction, principal_id, approved_sources, deleted)
+    return transaction_id
 
 
 def enqueue_final_answer(
@@ -612,6 +619,15 @@ def enqueue_reply_row(
             span_id=span.span_id,
             reply_sequence=row.sequence,
             reply_row=facts,
+            approved_sources=(
+                span.sources.pending_event_ids
+                if reply.approval_id is not None
+                and any(
+                    ended.span_id == span.span_id and ended.outcome is rl.SpanOutcome.COMPLETED
+                    for ended in transition.spans
+                )
+                else ()
+            ),
         )
     if transaction_id is None:
         raise ReplyRowRefusedError

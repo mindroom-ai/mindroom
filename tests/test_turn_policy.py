@@ -1684,3 +1684,20 @@ async def test_a_named_agent_and_a_team_can_owe_separate_answers(config: Config)
         plan = await _plan(policy, room, _dispatch(context, agent_name=name))
         assert plan.response_action is not None
         assert policy.effective_response_action(plan.response_action).independent_response
+
+
+@pytest.mark.asyncio
+async def test_an_unlisted_agent_owes_a_separate_rejection_for_multiple_direct_requests(config: Config) -> None:
+    """A room-boundary rejection is not the shared answer to a separately named entity's request."""
+    config.agents["research"].rooms = [_ROOM_ID]
+    config.teams["panel"] = TeamConfig(display_name="Panel", role="Review", agents=["general", "research"])
+    persist_entity_accounts(config, runtime_paths_for(config))
+    room = _room_with_members(_SENDER, *(_entity_id(config, name).full_id for name in ("general", "research", "panel")))
+    policy = _policy_for(config, "general")
+    event = _text_event("@general @panel please review separately")
+    context = _with_event_mentions(policy, room, event, _context())
+    assert policy.response_role_at_admission(room, event.source, _SENDER) is ResponseRole.INDEPENDENT
+    plan = await _plan(policy, room, _dispatch(context, agent_name="general"))
+    assert plan.response_action is not None
+    assert plan.response_action.kind == "reject"
+    assert plan.response_action.independent_response

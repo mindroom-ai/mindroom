@@ -221,7 +221,7 @@ def _run(
             )
             # Nothing answers a turn whose every message the user deleted, whichever rule settles it.
             did_answer = answered and not set(logical).issubset(deleted)
-            covered = frozenset(pending).difference(deleted) if covers_response and did_answer else frozenset()
+            covered = frozenset(pending).difference(deleted) if did_answer and covers_response else frozenset()
             journal_rows.settle_many(transaction, principal_id, pending, covered=covered)
             if pending:
                 post_commit.append(SourcesSettled(pending))

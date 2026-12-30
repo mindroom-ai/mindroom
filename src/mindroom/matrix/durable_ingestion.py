@@ -57,13 +57,7 @@ def _observe_response(
     if (
         event is None
         or event.event_class is not models.EventClass.ACTIONABLE
-        or event.kind
-        not in {
-            models.EventKind.MESSAGE,
-            models.EventKind.MEDIA,
-            models.EventKind.SCHEDULE_TRIGGER,
-            models.EventKind.ROUTE,
-        }
+        or event.kind not in models.TURN_BACKED_KINDS
     ):
         return record
     content = event.source.get("content")

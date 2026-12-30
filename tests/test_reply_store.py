@@ -13,7 +13,7 @@ import pytest
 
 from mindroom import reply_lifecycle as rl
 from mindroom import reply_scope, turn_store
-from mindroom.event_journal import journal_rows, replies, reply_messages, reply_spans, turn_rows
+from mindroom.event_journal import replies, reply_messages, reply_spans, response_obligations, turn_rows
 from mindroom.event_journal.approval_continuations import ApprovalFailure
 from mindroom.event_journal.approval_store import ApprovalStore
 from mindroom.event_journal.models import (
@@ -53,6 +53,7 @@ from mindroom.stop import SpanRegistry
 from mindroom.tool_system.events import ToolTraceEntry
 from mindroom.turn_record import SourceEventMetadata, TurnRecord
 from tests import test_event_journal_store as journal_tests
+from tests.approval_continuation_helpers import claim_continuation, freeze_resume_final
 from tests.journal_helpers import PlanRecorder, sqlite_plan_database
 from tests.journal_membership_helpers import admit_room_membership
 from tests.reply_span_helpers import no_reply_jobs, paused_for_approval, reply_shown_for_approval
@@ -2203,6 +2204,15 @@ async def test_deleting_the_relayed_messages_ends_the_routed_reply(
     assert not await _answered(journal_store, "$source-1")
 
 
+async def _daily_outstanding(store: EventJournalStore, *principal_ids: str) -> bool:
+    return await store.has_outstanding_response(
+        room_id=ROOM,
+        work_key="daily",
+        principal_ids=principal_ids,
+        owner_sender=ALICE,
+    )
+
+
 @pytest.mark.parametrize("other_role", [ResponseRole.CANDIDATE, ResponseRole.SELECTED_SHARED, ResponseRole.INDEPENDENT])
 @pytest.mark.parametrize("outcome", ["answer", "silent", "failed", "released"])
 async def test_only_shared_discharge_covers_unselected_copies(
@@ -2217,23 +2227,16 @@ async def test_only_shared_discharge_covers_unselected_copies(
     await lead.admit(replace(wake, work_key="daily", response_role=ResponseRole.OBSERVER))
     await peer.admit(replace(wake, work_key="daily", response_role=other_role))
     await journal_store.backend.write(
-        lambda tx: journal_rows.record_response_role(
+        lambda tx: response_obligations.select(
             tx,
             PRINCIPAL,
             (wake.event_id,),
+            (),
             ResponseRole.SELECTED_SHARED,
         ),
     )
 
-    async def outstanding() -> bool:
-        return await journal_store.has_outstanding_response(
-            room_id=ROOM,
-            work_key="daily",
-            principal_ids=(PRINCIPAL, other_id),
-            owner_sender=ALICE,
-        )
-
-    assert await outstanding()
+    assert await _daily_outstanding(journal_store, PRINCIPAL, other_id)
     started = _first_claim(membership_epoch=0)
     assert started.reply is not None
     assert started.claimed is not None
@@ -2249,15 +2252,17 @@ async def test_only_shared_discharge_covers_unselected_copies(
         case _:
             ended = rl.release(reply, span, now_ns=12)
     await _apply(journal_store, ended)
-    assert await outstanding() is (outcome in {"failed", "released"} or other_role is not ResponseRole.CANDIDATE)
+    assert await _daily_outstanding(journal_store, PRINCIPAL, other_id) is (
+        outcome in {"failed", "released"} or other_role is not ResponseRole.CANDIDATE
+    )
     assert await lead.is_pending(wake.event_id) is (outcome == "released")
     assert await peer.is_pending(wake.event_id)
     if outcome == "released":
         await lead.settle(wake.event_id)
     await peer.settle(wake.event_id)
-    assert not await outstanding()
+    assert not await _daily_outstanding(journal_store, PRINCIPAL, other_id)
     await peer.admit(replace(wake, event_id="$next", work_key="daily", response_role=ResponseRole.CANDIDATE))
-    assert await outstanding()
+    assert await _daily_outstanding(journal_store, PRINCIPAL, other_id)
 
 
 async def test_a_shared_answer_does_not_release_an_approval_hold(journal_store: EventJournalStore) -> None:
@@ -2276,19 +2281,9 @@ async def test_a_shared_answer_does_not_release_an_approval_hold(journal_store: 
     assert started.claimed is not None
     await _apply(journal_store, started)
     await _apply(journal_store, rl.suppress(started.reply, started.claimed, reason="suppressed", now_ns=12))
-    assert await journal_store.has_outstanding_response(
-        room_id=ROOM,
-        work_key="daily",
-        principal_ids=(peer_id,),
-        owner_sender=ALICE,
-    )
+    assert await _daily_outstanding(journal_store, peer_id)
     await admit_room_membership(peer, ROOM, "leave")
-    assert not await journal_store.has_outstanding_response(
-        room_id=ROOM,
-        work_key="daily",
-        principal_ids=(peer_id,),
-        owner_sender=ALICE,
-    )
+    assert not await _daily_outstanding(journal_store, peer_id)
 
 
 async def test_late_copies_find_coverage_after_reopen_and_reply_retirement(tmp_path: Path) -> None:
@@ -2316,18 +2311,80 @@ async def test_late_copies_find_coverage_after_reopen_and_reply_retirement(tmp_p
         peer = store.principal(peer_id)
         await peer.admit(replace(wake, response_role=ResponseRole.CANDIDATE))
         assert await peer.is_pending(wake.event_id)
-        assert not await store.has_outstanding_response(
-            room_id=ROOM,
-            work_key="daily",
-            principal_ids=(peer_id,),
-            owner_sender=ALICE,
-        )
+        assert not await _daily_outstanding(store, peer_id)
         await peer.admit(replace(wake, event_id="$next", response_role=None))
-        assert await store.has_outstanding_response(
-            room_id=ROOM,
-            work_key="daily",
-            principal_ids=(peer_id,),
-            owner_sender=ALICE,
-        )
+        assert await _daily_outstanding(store, peer_id)
     finally:
         await store.close()
+
+
+@pytest.mark.parametrize("in_place", [False, True], ids=["resume", "in-place"])
+@pytest.mark.parametrize("independent", [False, True], ids=["shared", "independent"])
+async def test_approval_handoff_discharges_work_before_delivery_without_ending_the_hold(
+    journal_store: EventJournalStore,
+    in_place: bool,
+    independent: bool,
+) -> None:
+    """The successful answer ends work, not the approval's callback or another owner's duty."""
+    lead = journal_store.principal(PRINCIPAL)
+    peer_id = "peer@other"
+    peer = journal_store.principal(peer_id)
+    wake, _ = message("$source-1")
+    role = ResponseRole.INDEPENDENT if independent else ResponseRole.SELECTED_SHARED
+    await lead.admit(replace(wake, work_key="daily", response_role=role))
+    await peer.admit(replace(wake, work_key="daily", response_role=ResponseRole.CANDIDATE))
+    await admit(lead, "$source-2")
+    continuation = journal_tests.TestApprovalContinuations.continuation()
+    if in_place:
+        waiting = await reply_shown_for_approval(lead, continuation)
+        assert waiting is not None
+        paused = await lead.approvals.pause_for_approval(
+            continuation,
+            ReplyRowRequest(
+                reply_id=waiting.reply_id,
+                span_id=waiting.span_id,
+                decide=lambda reply, span: rl.pause(
+                    reply,
+                    span,
+                    rl.PauseWrite(shown=reply.presentation, prepared_revision=reply.revision, stage=None),
+                    in_place=True,
+                    now_ns=60,
+                ),
+            ),
+            PreparedReplyRow(payload={}),
+        )
+    else:
+        paused = await paused_for_approval(lead, continuation)
+    assert paused is not None
+    assert await _daily_outstanding(journal_store, PRINCIPAL)
+    assert await _daily_outstanding(journal_store, peer_id)
+    if in_place:
+        assert waiting is not None
+        claimed, _ = await lead.approvals.claim_approval_in_place(
+            continuation.approval_id,
+            runtime_generation=waiting.bot_generation,
+            reply_id=waiting.reply_id,
+            span_id=waiting.span_id,
+        )
+    else:
+        claimed = await claim_continuation(lead, continuation.approval_id, runtime_generation="gen-test")
+    assert claimed is not None
+    assert await _daily_outstanding(journal_store, PRINCIPAL)
+    await freeze_resume_final(lead, claimed, text="Approved answer", payload=text("Approved answer"))
+
+    assert await lead.approvals.finish_approval_continuation(claimed.approval_id) is None
+    assert await lead.approvals.approval_continuation(claimed.approval_id) == claimed
+    assert await lead.is_pending(wake.event_id)
+    assert not await _daily_outstanding(journal_store, PRINCIPAL)
+    assert await _daily_outstanding(journal_store, peer_id) is independent
+
+    assert await lead.claim_matrix_delivery(delivery_id=claimed.final_delivery_id, stage=DeliveryStage.FINAL)
+    await lead.acknowledge_matrix_delivery(
+        delivery_id=claimed.final_delivery_id,
+        stage=DeliveryStage.FINAL,
+        event_id="$approved-answer",
+        delivered_projections=(),
+    )
+    assert await lead.approvals.finish_approval_continuation(claimed.approval_id) is not None
+    assert not await lead.is_pending(wake.event_id)
+    assert await _daily_outstanding(journal_store, peer_id) is independent

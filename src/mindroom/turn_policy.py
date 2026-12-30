@@ -43,6 +43,7 @@ from mindroom.teams.formation import (
 from mindroom.teams.spec import TeamMode
 from mindroom.thread_utils import (
     AgentResponseDecision,
+    RoomMentionAnalysis,
     analyze_message_mentions,
     decide_agent_response,
     explicit_team_request_members,
@@ -74,6 +75,13 @@ __all__ = ["DispatchPlan", "PreparedDispatch", "ResponseAction", "TurnPolicy", "
 
 # Ends the saved owner of a command that addressed MindRoom itself, which `router.access` gates on every replay.
 _UNTARGETED = " untargeted"
+
+
+def _separate_direct_answer(
+    facts: RoomMentionAnalysis | MessageContext,
+    team_members: list[MatrixID] | None,
+) -> bool:
+    return facts.am_i_mentioned and team_members is None and len(set(facts.mentioned_agents)) > 1
 
 
 @dataclass(frozen=True)
@@ -242,7 +250,7 @@ class TurnPolicy:
         if (
             participation is None
             or not self._is_unmentioned(context)
-            or self._context_team_mentions(context, requester_user_id, room_id=room.room_id) is not None
+            or self._explicit_team_mentions(context, requester_user_id, room_id=room.room_id) is not None
         ):
             return None
         candidates = self._classify_candidates(room, requester_user_id)
@@ -507,20 +515,20 @@ class TurnPolicy:
 
     def _explicit_team_mentions(
         self,
+        facts: RoomMentionAnalysis | MessageContext,
+        requester_id: str,
         *,
-        mentioned_agents: Sequence[MatrixID],
-        mention_groups: Sequence[Sequence[MatrixID]],
-        requester_user_id: str,
         room_id: str,
     ) -> list[MatrixID] | None:
         """Only a single source with two visible agent tags can ask for a team."""
         config, paths = self.deps.runtime.config, self.deps.runtime_paths
-        live = set(mentioned_agents)
-        for group in mention_groups:
+        groups = (facts.raw_mentioned_agents,) if isinstance(facts, RoomMentionAnalysis) else facts.mention_groups
+        live = set(facts.mentioned_agents)
+        for group in groups:
             if members := explicit_team_request_members(
                 group,
                 live,
-                requester_user_id,
+                requester_id,
                 config,
                 paths,
                 self.deps.agent_reply_memberships,
@@ -529,20 +537,6 @@ class TurnPolicy:
             ):
                 return members
         return None
-
-    def _context_team_mentions(
-        self,
-        context: MessageContext,
-        requester_id: str,
-        *,
-        room_id: str,
-    ) -> list[MatrixID] | None:
-        return self._explicit_team_mentions(
-            mentioned_agents=context.mentioned_agents,
-            mention_groups=context.mention_groups,
-            requester_user_id=requester_id,
-            room_id=room_id,
-        )
 
     async def _decide_team_for_sender(
         self,
@@ -804,7 +798,7 @@ class TurnPolicy:
             else:
                 self.deps.logger.debug("Skipping response: room reply mode requires a mention to start a conversation")
             return DispatchPlan(kind="ignore")
-        explicit_members = self._context_team_mentions(
+        explicit_members = self._explicit_team_mentions(
             dispatch.context,
             dispatch.requester_user_id,
             room_id=room.room_id,
@@ -908,32 +902,19 @@ class TurnPolicy:
             trust_skip_mentions=True,
         )
         direct = analysis.direct_addressing()
-        members = self._explicit_team_mentions(
-            mentioned_agents=analysis.mentioned_agents,
-            mention_groups=(analysis.raw_mentioned_agents,),
-            requester_user_id=requester_id,
-            room_id=room.room_id,
-        )
+        members = self._explicit_team_mentions(analysis, requester_id, room_id=room.room_id)
         if members is None and direct is False:
             return ResponseRole.OBSERVER
+        if direct:
+            if self.deps.agent_name in self.deps.runtime.config.teams:
+                candidates = self._classify_candidates(room, requester_id)
+                if self.deps.matrix_id in candidates.pending:
+                    return None
+                if self._explicit_configured_team_rejection_action(candidates.allowed, self._responder_availability()):
+                    return ResponseRole.INDEPENDENT
+            return ResponseRole.INDEPENDENT if _separate_direct_answer(analysis, members) else ResponseRole.CANDIDATE
         candidates = self._classify_candidates(room, requester_id)
-        if direct and self.deps.agent_name in self.deps.runtime.config.teams:
-            if self.deps.matrix_id in candidates.pending:
-                return None
-            rejection = self._explicit_configured_team_rejection_action(
-                # The addressing analysis is for this actual recipient, not a surrogate runtime.
-                candidates.allowed,
-                self._responder_availability(),
-            )
-            if rejection is not None:
-                return ResponseRole.INDEPENDENT
-        if direct and members is None and len(analysis.mentioned_agents) > 1:
-            return ResponseRole.INDEPENDENT
-        if (
-            direct
-            or self.deps.matrix_id in candidates.allowed
-            or (direct is None and self.is_room_steward(room.room_id))
-        ):
+        if self.deps.matrix_id in candidates.allowed or (direct is None and self.is_room_steward(room.room_id)):
             return ResponseRole.CANDIDATE
         return None if self.deps.matrix_id in candidates.pending else ResponseRole.OBSERVER
 
@@ -970,12 +951,7 @@ class TurnPolicy:
             and self._reply_mode_requires_mention(target.room_id, envelope, mentions_an_agent=False)
         ):
             return True
-        explicit_members = self._explicit_team_mentions(
-            mentioned_agents=analysis.mentioned_agents,
-            mention_groups=(analysis.raw_mentioned_agents,),
-            requester_user_id=envelope.requester_id,
-            room_id=room.room_id,
-        )
+        explicit_members = self._explicit_team_mentions(analysis, envelope.requester_id, room_id=room.room_id)
         if explicit_members is not None:
             return not self._surfaces_requested_team(room, envelope, explicit_members)
         return analysis.direct_addressing(steering=steering) is False
@@ -1237,22 +1213,13 @@ class TurnPolicy:
             ):
                 return ResponseAction(kind="individual")
             self._log_multi_agent_thread_skip(context, agent_response_decision)
-        if rejection := self._unlisted_room_mention_rejection(
+        response = self._unlisted_room_mention_rejection(
             context,
             room,
             agent_response_decision,
             available_responders_in_room,
-        ):
-            return rejection
-        return ResponseAction(
-            kind="individual" if agent_response_decision.should_respond else "skip",
-            independent_response=(
-                agent_response_decision.should_respond
-                and context.am_i_mentioned
-                and explicit_members is None
-                and len(context.mentioned_agents) > 1
-            ),
-        )
+        ) or ResponseAction(kind="individual" if agent_response_decision.should_respond else "skip")
+        return replace(response, independent_response=_separate_direct_answer(context, explicit_members))
 
     def _listed_for_room(self, room: nio.MatrixRoom) -> bool:
         configured = configured_responder_entities_for_room(room, self.deps.runtime.config, self.deps.runtime_paths)

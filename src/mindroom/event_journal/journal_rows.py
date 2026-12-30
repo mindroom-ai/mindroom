@@ -24,7 +24,6 @@ from .models import (
     EventKind,
     JournalEvent,
     PendingPage,
-    ResponseRole,
     SemanticConsumer,
 )
 from .schema import SETTLED_STATE
@@ -38,6 +37,7 @@ __all__ = [
     "TURN_BACKED_KIND_PLACEHOLDERS",
     "TURN_BACKED_KIND_VALUES",
     "admitted_membership_owner",
+    "admitted_source",
     "admitted_thread_id",
     "claim_semantic_consumer",
     "has_outstanding_response",
@@ -49,7 +49,6 @@ __all__ = [
     "pending_among",
     "pending_thread_events_after",
     "record_follow_up_turn_restrictions",
-    "record_response_role",
     "revise_pending",
     "settle_many",
     "settle_runtime_sources_of",
@@ -115,11 +114,16 @@ def admitted_membership_owner(
     The row survives every fence on purpose, so this answer stays available
     for as long as the turn it authorized can still be running.
     """
-    row = transaction.fetchone(
-        "SELECT room_id, membership_epoch FROM journal_events WHERE principal_id = ? AND event_id = ?",
+    source = admitted_source(transaction, principal_id, event_id)
+    return None if source is None else (str(source["room_id"]), int(source["membership_epoch"]))
+
+
+def admitted_source(transaction: Transaction, principal_id: str, event_id: str) -> Row | None:
+    """Read delivery ownership and producer attribution without loading the replay payload."""
+    return transaction.fetchone(
+        "SELECT room_id, membership_epoch, work_key FROM journal_events WHERE principal_id = ? AND event_id = ?",
         (principal_id, event_id),
     )
-    return None if row is None else (str(row["room_id"]), int(row["membership_epoch"]))
 
 
 def pending(
@@ -462,14 +466,11 @@ def has_outstanding_response(
         WHERE source.state = 'pending' AND source.room_id = ? AND source.work_key = ?
           AND (source.sender = ? OR source.response_role = 'routed')
           AND source.principal_id IN ({in})
-          AND (source.response_role IS NULL OR (
-              source.response_role <> 'observer' AND (
-                  source.response_role <> 'candidate' OR NOT EXISTS (
-                      SELECT 1 FROM journal_events AS receipt
-                      WHERE receipt.room_id = source.room_id AND receipt.event_id = source.event_id
-                        AND receipt.state = 'settled' AND receipt.response_role = 'covered'
-                  )
-              )
+          AND COALESCE(source.response_role, '') NOT IN ('observer', 'covered', 'discharged')
+          AND (COALESCE(source.response_role, '') <> 'candidate' OR NOT EXISTS (
+              SELECT 1 FROM journal_events AS receipt
+              WHERE receipt.room_id = source.room_id AND receipt.event_id = source.event_id
+                AND receipt.response_role = 'covered'
           ))
         LIMIT 1
         """,
@@ -477,25 +478,6 @@ def has_outstanding_response(
             principal_ids,
         ),
     )
-
-
-def record_response_role(
-    transaction: Transaction,
-    principal_id: str,
-    event_ids: tuple[str, ...],
-    role: ResponseRole,
-) -> None:
-    """Record authorized selection or discharge without changing replay state or a routed handoff's duty."""
-    for event_id in event_ids:
-        transaction.execute(
-            """
-            UPDATE journal_events SET response_role = ?
-            WHERE principal_id = ? AND event_id = ? AND state = 'pending' AND work_key IS NOT NULL
-              AND ((? = 'covered' AND response_role = 'selected_shared') OR
-                   (? <> 'covered' AND (response_role IS NULL OR response_role NOT IN ('routed', 'covered'))))
-            """,
-            (role, principal_id, event_id, role, role),
-        )
 
 
 def _settle(transaction: Transaction, principal_id: str, event_id: str, *, covers_response: bool = False) -> None:

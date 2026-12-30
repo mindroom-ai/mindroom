@@ -10965,3 +10965,19 @@ async def test_response_obligation_is_not_pending_receipt(journal_store: EventJo
         principal_ids=(ALICE,),
         owner_sender=ALICE,
     )
+
+
+async def test_response_obligation_uses_the_producer_and_exact_event_indexes(tmp_path: Path) -> None:
+    """No producer poll should scan ordinary work or unrelated shared receipts."""
+    with closing(_plan_database(tmp_path / "obligation-plan.db")) as database:
+        recorder = PlanRecorder(database)
+        journal_rows.has_outstanding_response(
+            cast("Transaction", recorder),
+            room_id=ROOM,
+            work_key="daily",
+            principal_ids=(ALICE,),
+            owner_sender=ALICE,
+        )
+    (plan,) = recorder.plans
+    assert "SEARCH source USING INDEX journal_events_pending_work" in plan, plan
+    assert "SEARCH receipt USING INDEX idx_journal_room_event_receipt (room_id=? AND event_id=?)" in plan, plan

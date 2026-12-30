@@ -43,6 +43,7 @@ async def _store(journal_store: EventJournalStore) -> TurnStore:
     store = TurnStore(
         TurnStoreDeps(
             turn_records=journal_store.turn_records("agent"),
+            principal_id="agent@alice",
             legacy_responses_file=None,
             state_writer=MagicMock(),
             tool_runtime=MagicMock(),

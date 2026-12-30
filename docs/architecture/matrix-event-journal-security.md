@@ -21,6 +21,7 @@ A redaction one login observes is applied to the projection, pending journal row
   A reaction rerun stores the target event ID and optional model alias, not a copy of the original prompt.
   Settlement blanks it and keeps the row as proof the event already had its one turn, and context-only events are admitted settled without a payload.
   Trusted automation may leave a producer identifier and response classification on the source row after settlement, never a prompt or response body.
+  The runtime can read whether work is outstanding across principals, but that read returns one boolean and does not expose their source or response content.
   Unreadable history keeps only a settled envelope identity without its ciphertext, so a later decryption can add conversation context but never make the event actionable.
 - `visible_messages.content_json` holds the current visible body of each logical message and keeps no edit history.
   Redacting a message deletes its row and its held edits, and redacting the revision on screen clears the body in the same transaction, after which no read returns that message until a refetch installs the server's replacement.

@@ -118,6 +118,7 @@ async def _store(journal_store: EventJournalStore, *, agent_name: str = "agent")
     store = TurnStore(
         TurnStoreDeps(
             turn_records=journal_store.turn_records(agent_name),
+            principal_id=f"{agent_name}@alice",
             legacy_responses_file=None,
             state_writer=MagicMock(),
             tool_runtime=MagicMock(),
@@ -162,6 +163,7 @@ def test_a_team_reply_records_the_history_scope_of_the_members_it_formed_with(tm
     store = TurnStore(
         TurnStoreDeps(
             turn_records=MagicMock(),
+            principal_id="agent@alice",
             legacy_responses_file=None,
             state_writer=state_writer,
             tool_runtime=MagicMock(),
@@ -262,6 +264,7 @@ async def _store_with_storage(
     store = TurnStore(
         TurnStoreDeps(
             turn_records=journal_store.turn_records(agent_name),
+            principal_id=f"{agent_name}@alice",
             legacy_responses_file=None,
             state_writer=state_writer,
             tool_runtime=MagicMock(),
@@ -1233,6 +1236,7 @@ async def test_each_history_scope_that_read_a_redacted_source_drops_it_when_open
     store = TurnStore(
         TurnStoreDeps(
             turn_records=journal_store.turn_records("agent"),
+            principal_id="agent@alice",
             legacy_responses_file=None,
             state_writer=state_writer,
             tool_runtime=MagicMock(),
@@ -1301,6 +1305,7 @@ async def test_another_requesters_private_scope_drops_a_redacted_source_when_ope
     store = TurnStore(
         TurnStoreDeps(
             turn_records=journal_store.turn_records("agent"),
+            principal_id="agent@alice",
             legacy_responses_file=None,
             state_writer=state_writer,
             tool_runtime=tool_runtime,
@@ -2032,6 +2037,7 @@ async def test_router_turn_replay_uses_persisted_turns_across_two_restarts(
         store = TurnStore(
             TurnStoreDeps(
                 turn_records=journal_store.turn_records("router"),
+                principal_id="router@alice",
                 legacy_responses_file=None,
                 state_writer=ConversationStateWriter(
                     ConversationStateWriterDeps(

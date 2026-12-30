@@ -13,7 +13,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from mindroom.background_tasks import run_blocking_until_complete
-from mindroom.event_journal import journal_rows, turn_rows
+from mindroom.event_journal import turn_rows
 from mindroom.event_journal.legacy_ledger import import_legacy_ledger_file, legacy_summary_sources
 from mindroom.event_journal.models import ResponseRole
 from mindroom.history.session_context import load_scope_session_from_storage, load_scrubbed_scope_session
@@ -73,7 +73,7 @@ class TurnStoreDeps:
     # Hands sources back to the journal: those a claim contention deferred, once their
     # blocking claim releases, and those a refused batch merge leaves unowned.
     retry_dispatch_sources: Callable[[str, tuple[str, ...]], None]
-    principal_id: str | None = None
+    principal_id: str
 
 
 @dataclass(eq=False)
@@ -366,22 +366,12 @@ class TurnStore:
         accepted_schedule_route: bool = False,
     ) -> None:
         """Record the visible response or accepted route, attributed only to the revisions it selected."""
-        room_id = _room_of(turn_record, room_id)
-
-        def record_response(transaction: Transaction, agent_name: str) -> None:
-            recorded = turn_rows.record_responded_turn(transaction, agent_name, turn_record, room_id=room_id)
-            if accepted_schedule_route and recorded:
-                assert self.deps.principal_id is not None
-                sources = turn_record.source_event_ids
-                deleted = turn_rows.deleted_events(transaction, agent_name, room_id, sources)
-                journal_rows.record_response_role(
-                    transaction,
-                    self.deps.principal_id,
-                    tuple(event_id for event_id in sources if event_id not in deleted),
-                    ResponseRole.COVERED,
-                )
-
-        await self.deps.turn_records.write(record_response)
+        await self.deps.turn_records.write(
+            turn_rows.record_responded_turn,
+            turn_record,
+            room_id=_room_of(turn_record, room_id),
+            schedule_route_principal=self.deps.principal_id if accepted_schedule_route else None,
+        )
 
     async def record_pending_turn(
         self,
@@ -399,26 +389,16 @@ class TurnStore:
         one in the same batch is answered.
         """
         room_id = _room_of(turn_record, None)
-        candidate = canonicalize_turn_record(turn_record, completed=False)
-
-        def record_pending(transaction: Transaction, agent_name: str) -> turn_rows.ReshapeResult:
-            result = turn_rows.record_pending_turn(transaction, agent_name, candidate, room_id=room_id)
-            if independent_schedule_response is not None and isinstance(result, turn_rows.PendingTurn):
-                assert self.deps.principal_id is not None
-                role = ResponseRole.INDEPENDENT if independent_schedule_response else ResponseRole.SELECTED_SHARED
-                journal_rows.record_response_role(
-                    transaction,
-                    self.deps.principal_id,
-                    tuple(
-                        event_id
-                        for event_id in result.record.source_event_ids
-                        if event_id not in result.deleted_sources
-                    ),
-                    role,
-                )
-            return result
-
-        result = await self.deps.turn_records.write(record_pending)
+        selection = None
+        if independent_schedule_response is not None:
+            role = ResponseRole.INDEPENDENT if independent_schedule_response else ResponseRole.SELECTED_SHARED
+            selection = (self.deps.principal_id, role)
+        result = await self.deps.turn_records.write(
+            turn_rows.record_pending_turn,
+            canonicalize_turn_record(turn_record, completed=False),
+            room_id=room_id,
+            response_selection=selection,
+        )
         if isinstance(result, turn_rows.Refused):
             self.retry_when_claim_releases(room_id, turn_record.source_event_ids)
         return result if isinstance(result, turn_rows.PendingTurn) else None

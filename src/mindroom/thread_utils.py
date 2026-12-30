@@ -341,10 +341,8 @@ def mentions_another_participant(
         room=room,
         trust_skip_mentions=trust_skip_mentions,
     )
-    if analysis.am_i_mentioned:
-        return False
-    if analysis.mentioned_agents or analysis.has_non_agent_mentions:
-        return True
+    if (direct := analysis.direct_addressing()) is not None:
+        return not direct
     if (
         requester_user_id is not None
         and membership_index is not None

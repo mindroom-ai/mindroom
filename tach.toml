@@ -22550,7 +22550,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.dispatch_source"
-depends_on = ["mindroom.constants", "mindroom.matrix_content_keys"]
+depends_on = ["mindroom.constants", "mindroom.matrix_content_keys", "mindroom.matrix_identifiers"]
 
 [[modules]]
 path = "mindroom.durable_write"

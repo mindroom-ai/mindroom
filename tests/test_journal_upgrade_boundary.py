@@ -575,7 +575,6 @@ async def test_upgrade_adds_response_obligation_metadata(legacy_database: _Legac
     await legacy_database.open().close()
     for statement in (
         "DROP INDEX journal_events_pending_work",
-        "DROP INDEX journal_events_shared_coverage",
         "ALTER TABLE journal_events DROP COLUMN work_key",
         "ALTER TABLE journal_events DROP COLUMN response_role",
         _OLD_EVENT,

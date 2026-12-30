@@ -20,6 +20,7 @@ from mindroom.matrix_content_keys import (
     SILENT_SCHEDULE_CLEARTEXT_KEY,
     SILENT_SCHEDULE_RUN_CONTENT_KEY,
 )
+from mindroom.matrix_identifiers import storable_text
 
 __all__ = [
     "ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND",
@@ -188,8 +189,6 @@ def automation_origin_from_content(content: Mapping[str, Any]) -> str | None:
 
 def scheduled_task_id_from_content(content: Mapping[str, object], *, routed: bool = False) -> str | None:
     """Read producer identity from already authenticated direct or routed schedule content."""
-    if SCHEDULED_TASK_ID_KEY not in content and SILENT_SCHEDULE_RUN_CONTENT_KEY not in content:
-        return None
     origin = automation_origin_from_content(content) if routed else source_kind_from_content(content)
     if origin == SILENT_SCHEDULE_SOURCE_KIND:
         run = content.get(SILENT_SCHEDULE_RUN_CONTENT_KEY)
@@ -199,7 +198,8 @@ def scheduled_task_id_from_content(content: Mapping[str, object], *, routed: boo
         task_id = content.get(SCHEDULED_TASK_ID_KEY)
     else:
         return None
-    return task_id if isinstance(task_id, str) and task_id else None
+    # Legacy task IDs were Matrix state keys (at most 255 Unicode codepoints).
+    return storable_text(task_id) if isinstance(task_id, str) and len(task_id) <= 255 and task_id.strip() else None
 
 
 def hook_source_from_content(content: Mapping[str, Any]) -> str | None:

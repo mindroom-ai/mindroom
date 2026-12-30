@@ -849,10 +849,6 @@ _INDEXES = (
     WHERE state = 'pending' AND work_key IS NOT NULL
     """,
     """
-    CREATE INDEX IF NOT EXISTS journal_events_shared_coverage
-    ON journal_events (room_id, event_id) WHERE state = 'settled' AND response_role = 'covered'
-    """,
-    """
     CREATE INDEX IF NOT EXISTS journal_events_pending_room
     ON journal_events (principal_id, room_id, receipt_order)
     WHERE state = 'pending'

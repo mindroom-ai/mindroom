@@ -19,6 +19,7 @@ The distinction belongs to the decision, not to the identity of the bot that hap
 A durable shared outcome must remain discoverable for a late copy even when the replay payload and reply presentation have gone.
 Record it with the existing outcome transaction, without retaining bodies or settling another principal's source.
 Ignoring an observer, losing a runtime, or simply attempting a route proves no answer.
+A held approval still counts until its approved answer is durably handed to the outbox, even if the approval must remain held for delivery settlement.
 An accepted handoff ends the steward's part; the addressed route counts independently once locally admitted.
 This is not distributed exclusion while Matrix delivery is in flight.
 
