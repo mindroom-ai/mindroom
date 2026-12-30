@@ -10,6 +10,7 @@ import sqlite3
 import threading
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from html import escape
 from typing import TYPE_CHECKING, Any, Never
 from uuid import uuid4
 
@@ -122,6 +123,7 @@ from mindroom.session_storage.schema import quote_identifier
 from mindroom.session_storage.store import persist_to, watch_session_row
 from mindroom.session_storage.summary_rows import cut_at_event
 from mindroom.token_counting.counts import count, utf8_byte_bound
+from mindroom.token_counting.families import counter_for_model
 from mindroom.tool_jobs import notices as job_notices
 from mindroom.tool_jobs.notices import JobNotices, job_notice_context, job_notice_hook
 from mindroom.tool_system.authoring import Toolkit, tool
@@ -2517,32 +2519,58 @@ async def test_mid_turn_checkpoint_must_leave_room_for_more_xml_history(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("small_primary", [True, False], ids=["smaller-primary-recovers", "smaller-backup-recovers"])
+@pytest.mark.parametrize(
+    ("small_primary", "kind", "cold"),
+    [
+        pytest.param(True, "escaped", False, id="smaller-primary-recovers"),
+        pytest.param(False, "escaped", False, id="smaller-backup-recovers"),
+        pytest.param(False, "dense", False, id="warm-dense"),
+        pytest.param(False, "dense", True, id="cold-dense"),
+        pytest.param(False, "ordinary", True, id="cold-ordinary"),
+    ],
+)
 async def test_mid_turn_checkpoint_must_fit_after_summary_route_changes(
     chunked_scope: tuple[Config, RuntimePaths, ConversationStore],
     summary_calls: SummaryCalls,
     monkeypatch: pytest.MonkeyPatch,
     *,
     small_primary: bool,
+    kind: str,
+    cold: bool,
 ) -> None:
     config, paths, storage = chunked_scope
+    session = storage.load_session("session-1")
+    assert session is not None
+    first_run = session.runs[0]
+    first_run.messages[0].content = "FIRST-HISTORY " + "note " * 625
+    assert storage.save_interrupted_record(session, first_run) == "written"
+
     config.models["summary"].fallbacks = ["backup"]
     config.models["backup"] = ModelConfig(provider="openai", id="summary-backup")
     small, large = ("summary", "backup") if small_primary else ("backup", "summary")
     config.models[small].context_window = 5_500
-    config.models[large].context_window = 8_000
-    small_model = summary_model(model_id=small, token_counter=TokenCounter(estimate=utf8_byte_bound))
-    large_counter = TokenCounter(estimate=lambda text: utf8_byte_bound(text) + 1_200 * text.count("<run "))
-    large_model = summary_model(model_id=large, token_counter=large_counter)
+    config.models[large].context_window = 7_500
+    bytes_counter = TokenCounter(estimate=utf8_byte_bound)
+    claude_counter = counter_for_model(ModelIdentity(id="claude-opus-5-6", provider="anthropic"))
+    small_model = summary_model(model_id=small, token_counter=bytes_counter if kind == "escaped" else claude_counter)
+    large_model = summary_model(model_id=large, token_counter=bytes_counter)
     available = {large: large_model}
+
+    def o200k_tokens(_name: str, text: str) -> int | None:
+        # The dense letters/digits each take a token, unlike ordinary history prose.
+        dense = 2 * text.count("a1")
+        return None if cold and large in available else dense + (utf8_byte_bound(text) - dense + 3) // 4
+
+    monkeypatch.setattr("mindroom.token_counting.families._encoding_tokens", o200k_tokens)
     monkeypatch.setattr(
         "mindroom.providers.registry.build_single_model_provider",
         lambda _config, _paths, name, **_kwargs: available[name],
     )
     monkeypatch.setattr("mindroom.providers.registry.fallback_eligibility", lambda *_args, **_kwargs: available.__contains__)
 
-    # This recap is shorter than the replaced history but its escaped XML alone exceeds the smaller route's budget.
-    summary_calls.summary = "&" * 600
+    # The unsafe drafts shrink replay but overflow the smaller route after escaping or family scaling.
+    recap = {"escaped": "&" * 600, "dense": "a1" * 725, "ordinary": "Measured notes."}[kind]
+    summary_calls.summary = recap
 
     async def summarize(**kwargs: Any) -> str:  # noqa: ANN401
         assert kwargs["model"] is (large_model if large in available else small_model)
@@ -2555,7 +2583,7 @@ async def test_mid_turn_checkpoint_must_fit_after_summary_route_changes(
     first, second = summary_calls.inputs
     assert "FIRST-HISTORY" in first and "SECOND-HISTORY" not in first
     assert "Run truncated to fit compaction budget." not in first
-    assert "&amp;" * 600 in second and "SECOND-HISTORY" in second
+    assert escape(recap) in second and "SECOND-HISTORY" in second
 
     reopened = create_session_storage("test_agent", config, paths, execution_identity=None)
     checkpoint_rows = summary_rows_of(reopened, TEST_AGENT_SCOPE.key)
@@ -2566,9 +2594,13 @@ async def test_mid_turn_checkpoint_must_fit_after_summary_route_changes(
     retried = await _run(_scoped_agent(ToolLoopModel(tool_rounds=5), config, paths, reopened), "Retry the task")
 
     assert summary_calls.inputs, "the smaller route must be able to resume from disk"
-    assert "FIRST-HISTORY" in summary_calls.inputs[0]
     assert "SECOND-HISTORY" in "\n".join(summary_calls.inputs)
-    assert checkpoint_rows == []
+    if kind == "ordinary":
+        assert [row.summary for row in checkpoint_rows] == [recap]
+        assert recap in summary_calls.inputs[0] and "FIRST-HISTORY" not in summary_calls.inputs[0]
+    else:
+        assert checkpoint_rows == []
+        assert "FIRST-HISTORY" in summary_calls.inputs[0]
     assert {fold.run_id for fold in folds_of(reopened, TEST_AGENT_SCOPE.key)} == {retried.run_id}
 
 
