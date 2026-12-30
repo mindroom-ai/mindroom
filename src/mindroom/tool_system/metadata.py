@@ -110,7 +110,7 @@ def _build_managed_tool_init_kwargs(
             or runtime_paths != context.runtime_paths
             or tools is not context.plugins.tools
             or context.agent_name not in context.config.agents
-            or worker_target != context.resolve_worker_target()
+            or worker_target != context.worker_target()
         ):
             return None
         # Keep primary storage resolution out of the slim tool-authoring import path.
