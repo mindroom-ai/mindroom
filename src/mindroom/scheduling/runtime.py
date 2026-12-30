@@ -23,7 +23,7 @@ from aiohttp import ClientError
 
 from mindroom.approval import manager as approval_manager
 from mindroom.entity_resolution import entity_identity_registry, owner_matrix_id
-from mindroom.event_journal.identity import journal_principal_id
+from mindroom.event_journal.identity import agent_of_principal, journal_principal_id
 from mindroom.failure_text import failure_text
 from mindroom.legacy_thread_tags import prepare_thread_tag_upgrade
 from mindroom.logging_config import bound_log_context, get_logger
@@ -907,16 +907,26 @@ class _TaskRunner:
             await asyncio.sleep(_TASK_STATE_POLL_INTERVAL_SECONDS)
 
     async def _has_pending_wake(self, journal: EventJournalStore) -> bool:
-        config = self.runtime.config_provider()
-        current_ids = entity_identity_registry(config, self.runtime.runtime_paths).current_ids
+        current_ids = entity_identity_registry(self.runtime.config_provider(), self.runtime.runtime_paths).current_ids
         owner = current_ids.get(self.owner)
-        return await journal.has_pending_scheduled_task(
+        evidence = await journal.scheduled_wake_evidence(
             room_id=self.room_id,
             task_id=self.execution_id,
             principal_ids=tuple(journal_principal_id(name, user.full_id) for name, user in current_ids.items()),
             owner_sender=owner.full_id if owner is not None else None,
-            team_user_ids=frozenset(current_ids[name].full_id for name in config.teams),
         )
+        if evidence.owned:
+            return True
+        for copy in evidence.direct_copies:
+            bot = self.runtime._ready_bot(agent_of_principal(copy.principal_id))
+            client = bot.client if bot is not None else None
+            room = client.rooms.get(self.room_id) if client is not None else None
+            if bot is None or room is None or owner is None:
+                return True  # Cannot prove an observer without the recipient's room.
+            addressed = bot.scheduled_wake_addressing(room, owner.full_id, copy.source)
+            if addressed is True or (addressed is None and not copy.reply_finished):
+                return True
+        return False
 
     async def _execute(
         self,

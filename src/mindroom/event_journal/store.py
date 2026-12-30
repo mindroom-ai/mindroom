@@ -243,24 +243,22 @@ class EventJournalStore:
             _approval_signals=self.approval_signals,
         )
 
-    async def has_pending_scheduled_task(
+    async def scheduled_wake_evidence(
         self,
         *,
         room_id: str,
         task_id: str,
         principal_ids: tuple[str, ...],
         owner_sender: str | None,
-        team_user_ids: frozenset[str] = frozenset(),
-    ) -> bool:
-        """Check whether an active principal still owes work from this task in the room."""
+    ) -> journal.ScheduledWakeEvidence:
+        """Read durable evidence about work from earlier wakes of this task in the room."""
         return await self.backend.read(
             partial(
-                journal.has_pending_scheduled_task,
+                journal.scheduled_wake_evidence,
                 room_id=room_id,
                 task_id=task_id,
                 principal_ids=principal_ids,
                 owner_sender=owner_sender,
-                team_user_ids=team_user_ids,
             ),
         )
 

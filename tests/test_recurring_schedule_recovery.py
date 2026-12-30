@@ -18,13 +18,14 @@ from structlog.testing import capture_logs
 
 from mindroom.config.main import Config
 from mindroom.config.plugin import PluginEntryConfig
-from mindroom.constants import ROUTER_AGENT_NAME, SOURCE_KIND_KEY
+from mindroom.constants import ORIGINAL_SENDER_KEY, ROUTER_AGENT_NAME, SOURCE_KIND_KEY
 from mindroom.dispatch_source import (
     SCHEDULED_SOURCE_KIND,
     SILENT_SCHEDULE_SOURCE_KIND,
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
 )
 from mindroom.event_journal.identity import journal_principal_id
+from mindroom.event_journal.journal import ScheduledWakeEvidence
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.hooks.decorators import hook
@@ -32,13 +33,18 @@ from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.hooks.types import EVENT_SCHEDULE_FIRED
 from mindroom.matrix import client_delivery
 from mindroom.matrix.large_messages import MatrixEventTooLargeError
+from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE, SCHEDULED_TASK_ID_KEY, SILENT_SCHEDULE_RUN_CONTENT_KEY
 from mindroom.requester_identity import INTERNAL_USER_ENTITY_NAME
+from mindroom.response_sources import ResponseSources
 from mindroom.scheduling import executor as scheduling_executor
 from mindroom.scheduling import recurring_schedule
 from mindroom.scheduling import runtime as scheduling
 from mindroom.scheduling.slots import schedule_address
 from mindroom.scheduling.tasks import CronSchedule, ScheduledWorkflow, scheduled_cron_timezone
+from tests.bot_helpers import make_test_agent_bot
+from tests.reply_span_helpers import seed_finished_reply
+from tests.runtime_fakes import ready_runtime
 from tests.runtime_fixture_helpers import test_runtime_paths as runtime_paths
 from tests.scheduling_helpers import (
     NATIVE_SLOT_ID,
@@ -349,6 +355,98 @@ async def test_cron_overlap_uses_pending_responder_handoff(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mentions", "pending", "finished", "overlap", "cached"),
+    [
+        pytest.param(("human",), ("peer",), None, False, True, id="human-only"),
+        pytest.param(("lead",), ("peer",), None, False, True, id="settled-agent"),
+        pytest.param(("lead",), ("lead", "peer"), None, True, True, id="pending-agent"),
+        pytest.param((), ("peer",), None, True, True, id="ambient-queued"),
+        pytest.param((), ("peer",), "lead", False, True, id="ambient-ended"),
+        pytest.param(("lead", "peer"), ("peer",), "lead", False, True, id="ad-hoc"),
+        pytest.param(("lead", "peer", "ops"), ("peer", "ops"), "lead", False, True, id="mixed-ad-hoc"),
+        pytest.param(("lead", "ops"), ("ops",), "lead", True, True, id="team-and-agent"),
+        pytest.param(("ops", "dev"), ("ops",), "dev", True, True, id="two-teams"),
+        pytest.param(("human",), ("peer",), None, True, False, id="uncached"),
+    ],
+)
+async def test_cron_overlap_ignores_direct_copies_with_no_reply_owed(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+    mentions: tuple[str, ...],
+    pending: tuple[str, ...],
+    finished: str | None,
+    overlap: bool,
+    cached: bool,
+) -> None:
+    """A busy observer does not own a reminder or an addressed wake settled without a reply."""
+    task = workflow()
+    client, paths = client_for(task), runtime_paths(tmp_path)
+    human = task.created_by
+    assert human is not None
+    config = Config.model_validate(
+        {
+            "agents": {name: {"display_name": name, "access": {"users": [human]}} for name in ("lead", "peer")},
+            "teams": {
+                name: {"display_name": name, "role": name, "agents": ["lead", "peer"]} for name in ("ops", "dev")
+            },
+        },
+    )
+    users = {name: f"@{name}:example.org" for name in (*config.agents, *config.teams)}
+    for name, user in {ROUTER_AGENT_NAME: client.user_id, **users}.items():
+        persist_schedule_writer(paths, user, entity_name=name)
+    assert task.room_id is not None
+    runner = task_runner(client, "daily", task.room_id, config, paths)
+    orchestrator = ready_runtime(config, paths, journal_store=journal_store)
+    runner.runtime.bots = lambda: orchestrator.agent_bots
+    room = client.rooms[task.room_id]
+    room.add_member(human, human, None)
+    room.members_synced = True
+    for name, user in users.items():
+        room.add_member(user, name, None)
+        bot = make_test_agent_bot(AgentMatrixUser(name, user, name, None), orchestrator=orchestrator)
+        bot.client = client
+        bot.running = bot._first_sync_done = True
+    if not cached:
+        client.rooms.clear()
+
+    wake = InboundEvent(
+        event_id="$wake",
+        room_id=task.room_id,
+        thread_id=None,
+        kind=EventKind.MESSAGE,
+        event_class=EventClass.ACTIONABLE,
+        sender=client.user_id,
+        origin_server_ts=1,
+        source={
+            "content": {
+                SOURCE_KIND_KEY: SCHEDULED_SOURCE_KIND,
+                SCHEDULED_TASK_ID_KEY: "daily",
+                ORIGINAL_SENDER_KEY: human,
+                "m.mentions": {
+                    "user_ids": [human if name == "human" else users[name] for name in mentions],
+                },
+            },
+        },
+    )
+    principals = {name: journal_store.principal(journal_principal_id(name, user)) for name, user in users.items()}
+    for name, store in principals.items():
+        await store.admit(wake)
+        if name not in pending:
+            await store.settle_many((wake.event_id,))
+    if finished is not None:
+        await seed_finished_reply(
+            principals[finished],
+            "$answer",
+            room_id=task.room_id,
+            thread_id=None,
+            sources=ResponseSources((wake.event_id,), (wake.event_id,)),
+            entity_name=finished,
+        )
+    assert await runner._has_pending_wake(journal_store) is overlap
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("backend", ["sqlite", "postgres"])
 async def test_cron_overlap_probe_retries_operational_error(
     tmp_path: Path,
@@ -366,7 +464,7 @@ async def test_cron_overlap_probe_retries_operational_error(
     runner = task_runner(client, "daily", task.room_id, config, paths)
     journal = Mock(spec=EventJournalStore)
     error_type = OperationalError if backend == "sqlite" else pytest.importorskip("psycopg").OperationalError
-    journal.has_pending_scheduled_task.side_effect = [error_type("busy"), False]
+    journal.scheduled_wake_evidence.side_effect = [error_type("busy"), ScheduledWakeEvidence()]
     runner.runtime.event_journal = lambda: journal
     sent = AsyncMock(return_value=delivered_matrix_event("$trigger"))
     monkeypatch.setattr(client_delivery, "send_frozen_outcome", sent)
@@ -386,7 +484,7 @@ async def test_cron_overlap_probe_retries_operational_error(
     monkeypatch.setattr(asyncio, "sleep", wait_once)
     with suppress(asyncio.CancelledError):
         await runner.run_cron(task)
-    assert journal.has_pending_scheduled_task.await_count == 2
+    assert journal.scheduled_wake_evidence.await_count == 2
     sent.assert_awaited_once()
 
 

@@ -83,13 +83,14 @@ if TYPE_CHECKING:
     from .backend import Row, Transaction
 
 __all__ = [
+    "PendingScheduledWake",
+    "ScheduledWakeEvidence",
     "admit_ingestion_batch",
     "admit_snapshotting_source",
     "admitted_membership_owner",
     "admitted_thread_id",
     "claim_semantic_consumer",
     "has_pending_for_conversation",
-    "has_pending_scheduled_task",
     "ingestion_membership_position",
     "install_hydration_chunk",
     "install_room_history_recovery_chunk",
@@ -104,6 +105,7 @@ __all__ = [
     "redact_for_agent",
     "revise_pending",
     "room_history_recovery",
+    "scheduled_wake_evidence",
     "settle_many",
     "settle_room_history_recovery",
     "settle_runtime_sources_of",
@@ -1402,18 +1404,34 @@ def has_pending_for_conversation(
     return row is not None
 
 
-def has_pending_scheduled_task(
+@dataclass(frozen=True, slots=True)
+class PendingScheduledWake:
+    """One unresolved direct copy and whether any responder finished its wake."""
+
+    principal_id: str
+    source: dict[str, object]
+    reply_finished: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ScheduledWakeEvidence:
+    """Durable work plus direct copies whose ownership depends on live addressing."""
+
+    owned: bool = False
+    direct_copies: tuple[PendingScheduledWake, ...] = ()
+
+
+def scheduled_wake_evidence(
     transaction: Transaction,
     *,
     room_id: str,
     task_id: str,
     principal_ids: tuple[str, ...],
     owner_sender: str | None,
-    team_user_ids: frozenset[str] = frozenset(),
-) -> bool:
-    """Check whether a previous wake of this task still owes work."""
+) -> ScheduledWakeEvidence:
+    """Collect evidence about earlier wakes of this task from one snapshot."""
     if not principal_ids:
-        return False
+        return ScheduledWakeEvidence()
     placeholders = ", ".join("?" for _ in principal_ids)
     # Scope the pending indexes by principal and room; the probe does not need receipt order.
     rows = transaction.fetchall(
@@ -1429,38 +1447,32 @@ def has_pending_scheduled_task(
         """,  # noqa: S608 - only bound parameter markers are interpolated
         (room_id, *principal_ids, owner_sender),
     )
-    pending: dict[str, set[str]] = {}
-    independent: set[tuple[str, str]] = set()
-    responders = (
-        {
-            matrix_user_of_principal(principal)
-            for principal in principal_ids
-            if agent_of_principal(principal) != ROUTER_AGENT_NAME
-        }
-        if team_user_ids
-        else set()
-    )
+    pending: dict[tuple[str, str], dict[str, object]] = {}
     for row in rows:
-        content = _scheduled_task_wake_content(row, task_id)
-        if content is None:
+        source = _scheduled_task_wake_source(row, task_id)
+        if source is None:
             continue
         if row["kind"] == EventKind.ROUTE:
-            return True
-        event_id, principal = str(row["event_id"]), str(row["principal_id"])
-        pending.setdefault(event_id, set()).add(principal)
-        if team_user_ids and _independent_schedule_addressee(content, principal, responders, team_user_ids):
-            independent.add((event_id, principal))
+            return ScheduledWakeEvidence(owned=True)
+        pending[str(row["event_id"]), str(row["principal_id"])] = source
 
     finished: set[str] = set()
-    for witness in _scheduled_reply_witnesses(transaction, room_id, principal_ids, pending):
+    finished_owners: set[tuple[str, str]] = set()
+    event_ids = (event_id for event_id, _ in pending)
+    for witness in _scheduled_reply_witnesses(transaction, room_id, principal_ids, event_ids):
         event_id, principal, state = witness["event_id"], witness["principal_id"], witness["state"]
-        if state in (ReplyState.ACTIVE, ReplyState.PAUSED) or (witness["held"] and principal in pending[event_id]):
-            return True
+        if state in (ReplyState.ACTIVE, ReplyState.PAUSED) or (witness["held"] and (event_id, principal) in pending):
+            return ScheduledWakeEvidence(owned=True)
         if state is not None:
             finished.add(event_id)
-            independent.discard((event_id, principal))
-    # No witness means the wake might still be queued, even if a steward has already handed it off.
-    return bool(independent or pending.keys() - finished)
+            finished_owners.add((event_id, principal))
+    return ScheduledWakeEvidence(
+        direct_copies=tuple(
+            PendingScheduledWake(principal, source, event_id in finished)
+            for (event_id, principal), source in pending.items()
+            if (event_id, principal) not in finished_owners
+        ),
+    )
 
 
 def _scheduled_reply_witnesses(
@@ -1492,26 +1504,7 @@ def _scheduled_reply_witnesses(
     )
 
 
-def _independent_schedule_addressee(
-    content: dict[str, object],
-    principal_id: str,
-    responders: set[str],
-    team_user_ids: frozenset[str],
-) -> bool:
-    # Two regular agents request one ad hoc team even when a configured team is also named.
-    mentions = content.get("m.mentions")
-    user_ids = mentions.get("user_ids") if isinstance(mentions, dict) else None
-    if not isinstance(user_ids, list):
-        return False
-    addressed = {user_id for user_id in user_ids if isinstance(user_id, str) and user_id in responders}
-    return (
-        len(addressed) > 1
-        and matrix_user_of_principal(principal_id) in addressed
-        and len(addressed - team_user_ids) < 2
-    )
-
-
-def _scheduled_task_wake_content(row: Row, task_id: str) -> dict[str, object] | None:
+def _scheduled_task_wake_source(row: Row, task_id: str) -> dict[str, object] | None:
     try:
         source = json.loads(row["source_json"])
     except (TypeError, ValueError):
@@ -1539,7 +1532,7 @@ def _scheduled_task_wake_content(row: Row, task_id: str) -> dict[str, object] | 
             kind == EventKind.ROUTE
             or (kind in (EventKind.MESSAGE, EventKind.MEDIA) and origin == SCHEDULED_SOURCE_KIND)
         )
-    return content if is_wake else None
+    return source if is_wake else None
 
 
 def pending_thread_events_after(

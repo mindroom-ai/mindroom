@@ -688,17 +688,18 @@ async def test_pending_schedule_identity(
     if kind != EventKind.ROUTE:
         await admit(store, "$spoofed", kind=kind, sender=ALICE, content=content | identity)
     overlap = partial(
-        journal_store.has_pending_scheduled_task,
+        journal_store.scheduled_wake_evidence,
         room_id=ROOM,
         principal_ids=("steward@shared", active),
         owner_sender=BOB,
     )
-    assert not await overlap(task_id=task_id)
+    assert await overlap(task_id=task_id) == journal.ScheduledWakeEvidence()
     await admit(store, "$fresh-thread", kind=kind, sender=BOB, thread_id=None, content=content | identity)
-    assert await overlap(task_id=task_id) is matches
-    assert not await overlap(task_id="unrelated")
+    evidence = await overlap(task_id=task_id)
+    assert (evidence.owned or bool(evidence.direct_copies)) is matches
+    assert await overlap(task_id="unrelated") == journal.ScheduledWakeEvidence()
     await store.settle_many(("$fresh-thread",))
-    assert not await overlap(task_id=task_id)
+    assert await overlap(task_id=task_id) == journal.ScheduledWakeEvidence()
 
 
 async def _finish_schedule_reply(store: PrincipalStore, span: rl.Span) -> None:
@@ -747,8 +748,8 @@ async def test_pending_schedule_ignores_observer_after_reply_ends(
     kind = EventKind.SCHEDULE_TRIGGER if delivery == "silent" else EventKind.MESSAGE
     await admit(observer, wake, sender=BOB, kind=kind, content=direct)
     scope = {"room_id": ROOM, "task_id": "daily", "principal_ids": (owner_id, observer_id), "owner_sender": BOB}
-    overlap = partial(journal_store.has_pending_scheduled_task, **scope)
-    assert await overlap()  # Even before the steward hands off, no reply proves that work ended.
+    overlap = partial(journal_store.scheduled_wake_evidence, **scope)
+    assert [copy.reply_finished for copy in (await overlap()).direct_copies] == [False]
 
     if delivery == "routed":
         await admit(
@@ -767,7 +768,7 @@ async def test_pending_schedule_ignores_observer_after_reply_ends(
         sources = ResponseSources((wake,), (wake,))
     span = await reply_shown_for_approval(owner, approval_continuation(room_id=ROOM, thread_id=None, sources=sources))
     assert span is not None
-    assert await overlap()
+    assert (await overlap()).owned
     if delivery == "silent":
         ended = await owner.replies.decide(
             reply_id=span.reply_id,
@@ -781,32 +782,17 @@ async def test_pending_schedule_ignores_observer_after_reply_ends(
     assert not await owner.is_pending(sources.pending_event_ids[0])
     assert await observer.is_pending(wake)
     await admit(observer, next_wake, kind=kind, sender=BOB, content=direct)
-    assert await overlap()  # Finishing one tick does not finish a different tick of the same task.
+    assert sorted(copy.reply_finished for copy in (await overlap()).direct_copies) == [False, True]
     await observer.settle_many((next_wake,))
     await journal_store.close()
     reopened = journal_database()
     assert await reopened.principal(observer_id).is_pending(wake)
-    assert not await reopened.has_pending_scheduled_task(**scope)
+    assert [copy.reply_finished for copy in (await reopened.scheduled_wake_evidence(**scope)).direct_copies] == [True]
 
 
-@pytest.mark.parametrize(
-    ("team_names", "independent"),
-    [
-        pytest.param((), False, id="ad-hoc-team"),
-        pytest.param(("lead",), True, id="team-and-agent"),
-        pytest.param(("lead", "peer"), True, id="configured-teams"),
-        pytest.param(("ops",), False, id="ad-hoc-and-configured-team"),
-    ],
-)
-async def test_pending_schedule_preserves_independent_addressees(
-    journal_store: EventJournalStore,
-    team_names: tuple[str, ...],
-    independent: bool,
-) -> None:
-    """One reply doesn't clear an independently targeted copy, and never masks another live owner."""
-    addressees = {name: f"@{name}:example.org" for name in dict.fromkeys(("lead", "peer", *team_names))}
-    principal_ids = tuple(journal_principal_id(name, user_id) for name, user_id in addressees.items())
-    lead_id, peer_id, *_ = principal_ids
+async def test_pending_schedule_terminal_witness_does_not_mask_live_owner(journal_store: EventJournalStore) -> None:
+    """One reply's completion never masks another live reply to the same wake."""
+    lead_id, peer_id = "lead@@lead:example.org", "peer@@peer:example.org"
     lead, peer = journal_store.principal(lead_id), journal_store.principal(peer_id)
     wake = "$wake"
     await admit(
@@ -816,25 +802,23 @@ async def test_pending_schedule_preserves_independent_addressees(
         content={
             SOURCE_KIND_KEY: SCHEDULED_SOURCE_KIND,
             SCHEDULED_TASK_ID_KEY: "daily",
-            "m.mentions": {"user_ids": list(addressees.values())},
         },
     )
     overlap = partial(
-        journal_store.has_pending_scheduled_task,
+        journal_store.scheduled_wake_evidence,
         room_id=ROOM,
         task_id="daily",
-        principal_ids=principal_ids,
+        principal_ids=(lead_id, peer_id),
         owner_sender=BOB,
-        team_user_ids=frozenset(addressees[name] for name in team_names),
     )
     sources = ResponseSources((wake,), (wake,))
     await seed_finished_reply(lead, "$finished", sources=sources, room_id=ROOM, thread_id=None)
-    assert await overlap() is independent
+    assert [copy.reply_finished for copy in (await overlap()).direct_copies] == [True]
     span = await reply_shown_for_approval(peer, approval_continuation(room_id=ROOM, thread_id=None, sources=sources))
     assert span is not None
-    assert await overlap()
+    assert (await overlap()).owned
     await _finish_schedule_reply(peer, span)
-    assert not await overlap()
+    assert await overlap() == journal.ScheduledWakeEvidence()
 
 
 async def test_pending_schedule_ignores_fenced_membership(journal_store: EventJournalStore) -> None:
@@ -850,20 +834,20 @@ async def test_pending_schedule_ignores_fenced_membership(journal_store: EventJo
         },
     )
     overlap = partial(
-        journal_store.has_pending_scheduled_task,
+        journal_store.scheduled_wake_evidence,
         room_id=ROOM,
         task_id="daily",
         principal_ids=(principal_id,),
         owner_sender=BOB,
     )
-    assert await overlap()
+    assert (await overlap()).direct_copies
     await journal_store.backend.write(
         lambda tx: tx.execute(
             "UPDATE room_membership SET departure_fenced = 1 WHERE principal_id = ? AND room_id = ?",
             (principal_id, ROOM),
         ),
     )
-    assert not await overlap()
+    assert await overlap() == journal.ScheduledWakeEvidence()
 
 
 async def bodies(store: PrincipalStore, *, thread_id: str | None = None, limit: int = 50) -> list[str]:
@@ -6779,7 +6763,7 @@ class TestApprovalContinuations:
             },
         )
         overlap = partial(
-            journal_store.has_pending_scheduled_task,
+            journal_store.scheduled_wake_evidence,
             room_id=ROOM,
             task_id="daily",
             principal_ids=(principal_id,),
@@ -6788,7 +6772,7 @@ class TestApprovalContinuations:
         if not final_written:
             await paused_for_approval(store, replace(self.continuation(state="waiting"), runtime_generation="current"))
             assert not await store.pending(limit=10, runtime_generation="current")
-            assert await overlap()
+            assert (await overlap()).owned
         else:
             resumed = await paused_for_approval(
                 store,
@@ -6800,9 +6784,9 @@ class TestApprovalContinuations:
             assert span is not None
             await _finish_schedule_reply(store, span)
             assert await store.is_pending("$source-2")
-            assert await overlap()
+            assert (await overlap()).owned
             assert await store.approvals.finish_approval_continuation(resumed.approval_id) is not None
-            assert not await overlap()
+            assert await overlap() == journal.ScheduledWakeEvidence()
 
     async def test_every_continuation_fact_round_trips_with_the_previous_wire_format(
         self,
@@ -10675,7 +10659,7 @@ class TestHotQueriesAreIndexCovered:
             recorder = PlanRecorder(db)
             plans = recorder.record(
                 partial(
-                    journal.has_pending_scheduled_task,
+                    journal.scheduled_wake_evidence,
                     room_id=ROOM,
                     task_id="daily",
                     principal_ids=("p1", "p2"),

@@ -68,6 +68,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.identity import MatrixID
     from mindroom.message_target import MessageTarget
+    from mindroom.thread_utils import RoomMentionAnalysis
 
 __all__ = ["DispatchPlan", "PreparedDispatch", "ResponseAction", "TurnPolicy", "TurnPolicyDeps"]
 
@@ -909,12 +910,9 @@ class TurnPolicy:
         """
         if not self.can_reply_to_sender_in_room(envelope.requester_id, target.room_id):
             return True
-        analysis = analyze_message_mentions(
+        analysis = self.mention_analysis(
+            room,
             source,
-            self.deps.matrix_id,
-            self.deps.runtime.config,
-            self.deps.runtime_paths,
-            room=room,
             trust_skip_mentions=envelope.origin.sender_entity_name is not None,
         )
         if (
@@ -924,26 +922,56 @@ class TurnPolicy:
             and self._reply_mode_requires_mention(target.room_id, envelope, mentions_an_agent=False)
         ):
             return True
+        return self.explicit_addressing(room, analysis, envelope.requester_id, steering=steering) is False
+
+    def mention_analysis(
+        self,
+        room: nio.MatrixRoom,
+        source: dict[str, object],
+        *,
+        trust_skip_mentions: bool,
+    ) -> RoomMentionAnalysis:
+        """Analyze this responder's mentions from the cached room and the original event."""
+        return analyze_message_mentions(
+            source,
+            self.deps.matrix_id,
+            self.deps.runtime.config,
+            self.deps.runtime_paths,
+            room=room,
+            trust_skip_mentions=trust_skip_mentions,
+        )
+
+    def explicit_addressing(
+        self,
+        room: nio.MatrixRoom,
+        analysis: RoomMentionAnalysis,
+        requester_id: str,
+        *,
+        steering: bool = False,
+    ) -> bool | None:
+        """Return True for an explicit responder, False for an observer, or None for ambient addressing."""
         explicit_members = self._explicit_team_mentions(
             mentioned_agents=analysis.mentioned_agents,
             mention_groups=(analysis.raw_mentioned_agents,),
-            requester_user_id=envelope.requester_id,
+            requester_user_id=requester_id,
             room_id=room.room_id,
         )
         if explicit_members is not None:
-            return not self._surfaces_requested_team(room, envelope, explicit_members)
+            return self._surfaces_requested_team(room, requester_id, explicit_members)
         mentions_agent = analysis.raw_mentioned_agents if steering else analysis.mentioned_agents
-        return not analysis.am_i_mentioned and bool(mentions_agent or analysis.has_non_agent_mentions)
+        if analysis.am_i_mentioned or mentions_agent or analysis.has_non_agent_mentions:
+            return analysis.am_i_mentioned
+        return None
 
     def _surfaces_requested_team(
         self,
         room: nio.MatrixRoom,
-        envelope: MessageEnvelope,
+        requester_id: str,
         mentioned_agents: list[MatrixID],
     ) -> bool:
         """Return whether this agent surfaces the team these mentioned agents ask for, picked as a turn picks it."""
         availability = self._responder_availability()
-        candidates = self._classify_candidates(room, envelope.requester_id)
+        candidates = self._classify_candidates(room, requester_id)
         sender_visible_responders = [*candidates.allowed, *candidates.pending]
         # Two or more tagged agents ask for the same team in any thread or room.
         form_team = decide_team_formation(

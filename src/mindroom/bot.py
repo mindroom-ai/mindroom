@@ -999,6 +999,12 @@ class AgentBot:
         """Return the classifier of whom this bot's inbound events speak for, which access judges."""
         return self._ingress_validator
 
+    def scheduled_wake_addressing(self, room: nio.MatrixRoom, sender: str, source: dict[str, object]) -> bool | None:
+        """Check explicit addressing for an admitted direct wake without dispatching it."""
+        facts = self._ingress_validator.classify_source(sender, source, room_id=room.room_id)
+        analysis = self._turn_policy.mention_analysis(room, source, trust_skip_mentions=facts.sender_is_managed)
+        return self._turn_policy.explicit_addressing(room, analysis, facts.run_requester_id)
+
     @property
     def ingestion_quiesced(self) -> bool:
         """Return whether shutdown or removal latched this generation's Matrix ingestion closed."""
