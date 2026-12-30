@@ -631,6 +631,11 @@ async def _finish_fold(
     if state.run.tool_output_reader is not None:
         # The scoped checkpoint is still cancelled on disk, so only this run can recall its new folds yet.
         state.run.tool_output_reader.remember_folded(folded_messages)
+    if state.request_template.deferred_tools.portable and any(
+        message.role == "tool" and message.tool_name == "tool_search" and not message.tool_call_error
+        for message in folded_messages
+    ):
+        state.run.tool_search_state.clear()
     _disable_native_compaction(
         state,
         requested=requested,

@@ -80,6 +80,19 @@ class ToolArgumentError:
     reason: Literal["decode", "not_object"]
 
 
+@dataclass(slots=True)
+class ToolSearchState:
+    """Track the definitions and instructions already returned by portable search."""
+
+    returned_functions: set[str] = field(default_factory=set)
+    returned_instructions: dict[str, str] = field(default_factory=dict)
+
+    def clear(self) -> None:
+        """Forget results removed from replay by a committed text fold."""
+        self.returned_functions.clear()
+        self.returned_instructions.clear()
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ToolCallContext:
     """The run a tool call belongs to.
@@ -92,6 +105,7 @@ class ToolCallContext:
     A team member's call carries the leader's model; its innermost step (``teams.members``) shows the tool the member's.
     ``compaction_requests`` is the enclosing run's shared mapping of scopes to queued mid-turn compaction requests, or
     None when the call runs outside a model loop. ``tool_output_reader`` recalls live, pruned, or folded inline results.
+    ``tool_search_state`` is shared by the run's calls, or None outside an agent run.
     """
 
     run_id: str
@@ -104,6 +118,7 @@ class ToolCallContext:
     model_name: str | None = None
     compaction_requests: dict[HistoryScope, MidTurnCompactionRequest] | None = None
     tool_output_reader: ToolOutputReader | None = None
+    tool_search_state: ToolSearchState | None = field(default=None, repr=False, compare=False)
     # A person's grant to execute this call (including a matching timed grant), not approval by policy alone.
     human_approved: bool = False
     # An exact worker approval binds the placement it showed, even if the name was still free.
@@ -511,6 +526,7 @@ __all__ = [
     "ToolCallContext",
     "ToolMiddleware",
     "ToolNext",
+    "ToolSearchState",
     "client_tool_result",
     "execute_tool_call",
     "model_tool_outcome",

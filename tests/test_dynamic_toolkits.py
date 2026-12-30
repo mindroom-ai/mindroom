@@ -39,6 +39,7 @@ from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from tests.agent_loop.helpers import context as loop_context
 from tests.agent_tool_helpers import call_entrypoint, offered_function, source_toolkit, toolkit_offers
 from tests.desktop_roster_helpers import disconnect_test_computer, seed_desktop_document
 from tests.identity_helpers import persist_entity_accounts
@@ -53,6 +54,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_loop.build import AgentBuild
+    from mindroom.agent_loop.spec import RunContext
     from mindroom.agent_modes import AgentMode
     from mindroom.config.models import ToolDeferMode
     from mindroom.tool_system.tool_function import AdaptedToolkit
@@ -2425,36 +2427,36 @@ def test_tool_search_fresh_toolkit_instance_has_no_cross_turn_dedup() -> None:
 
 
 @pytest.mark.asyncio
-async def test_tool_search_dedup_is_scoped_per_run_id_on_reused_toolkit() -> None:
-    """A reused DynamicToolsToolkit deduplicates within one run_id without leaking state into a later run_id."""
+@pytest.mark.parametrize("detached", [False, True], ids=["agent-run", "detached"])
+async def test_tool_search_dedup_is_scoped_per_run_on_reused_toolkit(*, detached: bool) -> None:
+    """A reused DynamicToolsToolkit deduplicates within one run without leaking state into another."""
     toolkit = _search_toolkit(_deferred(_CrmTools(), "Customer records"))
     search_fn = toolkit_offers(toolkit, "tool_search")
+    first_run = loop_context()
 
-    async def search(run_id: str, query: str) -> dict[str, Any]:
-        result = await run_tool_call(
-            search_fn,
-            {"query": query},
-            ToolCallContext(run_id=run_id, session_id="team-session", user_id="@alice:localhost"),
-            middleware=(),
+    async def search(run: RunContext, query: str) -> dict[str, Any]:
+        context = (
+            ToolCallContext(run_id=run.run_id, session_id=run.session_id, user_id=run.user_id)
+            if detached
+            else run.call_context("search")
         )
+        result = await run_tool_call(search_fn, {"query": query}, context, middleware=())
         assert result.succeeded
         return _tool_payload(cast("str", result.value))
 
-    run_one_first = await search("run-1", "crm")
+    run_one_first = await search(first_run, "crm")
     assert all("parameters" in match and "already_returned" not in match for match in run_one_first["matches"])
     assert run_one_first["instructions"] == {"crm": "Prefer exact customer IDs."}
 
-    run_one_repeat = await search("run-1", "customer lookup")
+    run_two = await search(replace(first_run, run_id="run-2"), "crm")
+    assert run_two == run_one_first
+
+    run_one_repeat = await search(first_run, "customer lookup")
     assert run_one_repeat["matches"] == [
         {"name": "crm_lookup", "toolkit": "crm", "already_returned": True},
         {"name": "crm_notes", "toolkit": "crm", "already_returned": True},
     ]
     assert "instructions" not in run_one_repeat
-
-    run_two = await search("run-2", "crm")
-    assert [match["name"] for match in run_two["matches"]] == ["crm_lookup", "crm_notes"]
-    assert all("parameters" in match and "already_returned" not in match for match in run_two["matches"])
-    assert run_two["instructions"] == {"crm": "Prefer exact customer IDs."}
 
 
 def test_tool_search_preserves_unsplit_camelcase_spelling_for_branded_toolkits() -> None:
