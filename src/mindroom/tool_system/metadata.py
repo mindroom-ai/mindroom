@@ -14,6 +14,7 @@ from mindroom.shared_directories.paths import shared_directory_roots
 from mindroom.shared_directories.tool_roots import SharedDirectoryRoot
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.construction import ToolConstruction, tool_config_signature
+from mindroom.tool_system.context_scope import current_call
 from mindroom.tool_system.declarations import ToolManagedInitArg, is_ai_service_tool
 from mindroom.tool_system.dependencies import (
     auto_install_optional_extra_for_import_retry,
@@ -68,6 +69,7 @@ def _build_managed_tool_init_kwargs(
     saved_output_dir: Path | None,
     workspace_in_worker: bool | None,
     agent_state_root: Path | None,
+    primary: bool,
     in_sandbox_request: bool,
     sandbox: bool = False,
 ) -> dict[str, object]:
@@ -97,6 +99,26 @@ def _build_managed_tool_init_kwargs(
     def no_shared_roots() -> tuple[SharedDirectoryRoot, ...]:
         return ()
 
+    def state_root() -> Path | None:
+        if agent_state_root is not None or not primary or not metadata.requires_primary_runtime:
+            return agent_state_root
+        if (
+            worker_target is None
+            or (call := current_call()) is None
+            or (context := call.runtime) is None
+            or runtime_config is not context.config
+            or runtime_paths != context.runtime_paths
+            or tools is not context.plugins.tools
+            or context.agent_name not in context.config.agents
+            or worker_target != context.resolve_worker_target()
+        ):
+            return None
+        # Keep primary storage resolution out of the slim tool-authoring import path.
+        from mindroom.runtime_resolution import resolve_agent_storage  # noqa: PLC0415
+
+        identity = context.execution_identity
+        return resolve_agent_storage(context.agent_name, context.config, runtime_paths, identity).state_root
+
     managed_values: dict[ToolManagedInitArg, Callable[[], object]] = {
         ToolManagedInitArg.RUNTIME_PATHS: lambda: runtime_paths,
         ToolManagedInitArg.CREDENTIALS_MANAGER: lambda: credentials_manager,
@@ -115,7 +137,7 @@ def _build_managed_tool_init_kwargs(
         ToolManagedInitArg.FILE_ACCESS: lambda: (
             "workspace" if sandbox else _managed_file_access(runtime_config, worker_target)
         ),
-        ToolManagedInitArg.AGENT_STATE_ROOT: lambda: agent_state_root,
+        ToolManagedInitArg.AGENT_STATE_ROOT: state_root,
         ToolManagedInitArg.SHARED_DIRECTORY_ROOTS: lambda: no_shared_roots if sandbox else path_tool_roots,
         ToolManagedInitArg.IN_SANDBOX_REQUEST: lambda: in_sandbox_request,
     }
@@ -204,7 +226,7 @@ def get_tool_by_name(
     ``runs_in_worker`` says whether the toolkit's calls go to a worker; None routes them there when the sandbox
     settings would, or when the worker tools of the agent ``worker_target`` names would.
     ``agent_state_root`` is the constructing agent's resolved state root in the primary runtime;
-    worker runtimes leave it unset because their own storage root is the state they own.
+    a matching primary dispatch can supply it for a primary-only toolkit, while worker runtimes leave it unset.
     ``workspace_in_worker`` says whether the agent's workspace-path tools run in a worker, where attachments are saved;
     None follows the sandbox settings for those tools.
     ``in_sandbox_request`` is set only by the sandbox runner building a toolkit for the request it executes.
@@ -313,6 +335,7 @@ def get_tool_by_name(
                 ),
                 workspace_in_worker=workspace_in_worker,
                 agent_state_root=agent_state_root,
+                primary=not (routed or sandbox_required or in_sandbox_request),
                 in_sandbox_request=in_sandbox_request,
                 sandbox=sandbox_required,
             ),

@@ -10829,6 +10829,7 @@ depends_on = [
 path = "mindroom.tool_system.context_scope"
 depends_on = []
 visibility = [
+    "mindroom.tool_system.metadata",
     "mindroom.api.run_service",
     "mindroom.turns.interactive_answers",
     "mindroom.memory.functions",
@@ -10968,6 +10969,8 @@ visibility = [
 [[modules]]
 path = "mindroom.tool_system.metadata"
 depends_on = [
+    "mindroom.runtime_resolution",
+    "mindroom.tool_system.context_scope",
     "mindroom.tool_system.runtime_context",
     "mindroom.ai_policy",
     "mindroom.constants",

@@ -42,6 +42,7 @@ from mindroom.custom_tools import claude_agent as claude_agent_module
 from mindroom.helper_usage import helper_usage_context
 from mindroom.history.session_context import load_scope_session
 from mindroom.message_target import MessageTarget
+from mindroom.plugin_api import get_tool_by_name, get_tool_runtime_context, toolkit_functions
 from mindroom.runtime_shutdown import run_process_shutdown_closers
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.context_scope import detached_requester_context
@@ -66,6 +67,8 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Coroutine, Iterator
 
     from claude_agent_sdk import Message
+
+    from mindroom.constants import RuntimePaths
 
 
 _TEST_STATE_ROOT = Path("/synthetic/agent-state")
@@ -627,6 +630,30 @@ def test_claude_tool_type_hints_resolve_at_runtime(
 _CLAUDE_CALL = ToolCallContext(run_id="synthetic-run", session_id="synthetic-conversation", user_id=None)
 
 
+def _claude_config(
+    paths: RuntimePaths,
+    *,
+    agent: str = "coder",
+    private_per: Literal["user", "user_agent"] | None = None,
+    **tool_settings: object,
+) -> Config:
+    agent_settings: dict[str, object] = {
+        "display_name": "Synthetic coder",
+        "role": "Test Claude sessions",
+        "tools": [{"claude_agent": tool_settings}],
+    }
+    if private_per is not None:
+        agent_settings["private"] = {"per": private_per}
+    return validate_config_with_runtime(
+        {
+            "models": {"default": {"provider": "openai", "id": "synthetic-model"}},
+            "defaults": {"tools": []},
+            "agents": {agent: agent_settings},
+        },
+        paths,
+    )
+
+
 def _build_claude(
     root: Path,
     *,
@@ -636,21 +663,7 @@ def _build_claude(
     **tool_settings: object,
 ) -> claude_agent_module.ClaudeAgentTools:
     paths = _test_runtime_paths(root)
-    agent_settings: dict[str, object] = {
-        "display_name": "Synthetic coder",
-        "role": "Test Claude sessions",
-        "tools": [{"claude_agent": tool_settings}],
-    }
-    if private_per is not None:
-        agent_settings["private"] = {"per": private_per}
-    config = validate_config_with_runtime(
-        {
-            "models": {"default": {"provider": "openai", "id": "synthetic-model"}},
-            "defaults": {"tools": []},
-            "agents": {agent: agent_settings},
-        },
-        paths,
-    )
+    config = _claude_config(paths, agent=agent, private_per=private_per, **tool_settings)
     registry = builtin_tool_registry()
     toolkit = build_agent_toolkit(
         "claude_agent",
@@ -670,6 +683,75 @@ def _build_claude(
     )
     assert isinstance(toolkit, claude_agent_module.ClaudeAgentTools)
     return toolkit
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fake_manager")
+async def test_plugin_composed_claude_shares_the_dispatch_session_with_the_ordinary_tool(tmp_path: Path) -> None:
+    """The documented plugin construction works only for the active dispatch's owner."""
+    paths = _test_runtime_paths(tmp_path)
+    config = _claude_config(paths)
+    runtime = make_test_tool_runtime_context(
+        agent_name="coder",
+        target=MessageTarget.resolve(room_id="!room:example.org", thread_id=None, reply_to_event_id=None),
+        requester_id="@alice:example.org",
+        client=make_matrix_client_mock(),
+        config=config,
+        runtime_paths=paths,
+        conversation_reader=make_conversation_reader_mock(),
+        relations=make_relation_lookup(),
+    )
+    registry = runtime.plugins.tools
+    ordinary = build_agent_toolkit(
+        "claude_agent",
+        agent_tools=resolve_agent_tools(config, runtime.agent_name, registry),
+        placement=tool_placement(paths, registry),
+        runtime_paths=paths,
+        execution_identity=runtime.execution_identity,
+    )
+    assert ordinary is not None
+    session_id = runtime.execution_identity.session_id
+    assert session_id is not None
+    call = replace(_CLAUDE_CALL, session_id=session_id)
+
+    async def plugin(action: str) -> str:
+        context = get_tool_runtime_context()
+        assert context is not None
+        toolkit = get_tool_by_name(
+            "claude_agent",
+            context.runtime_paths,
+            tools=context.plugins.tools,
+            runtime_config=context.config,
+            worker_target=context.resolve_worker_target(),
+        )
+        functions = toolkit_functions(toolkit)
+        if action == "read":
+            return cast("str", await functions["claude_agent_read"]())
+        return cast("str", await functions["claude_agent_write"](action=action))
+
+    target = runtime.resolve_worker_target()
+
+    async def start_with_original_target() -> str:
+        toolkit = get_tool_by_name("claude_agent", paths, tools=registry, runtime_config=config, worker_target=target)
+        return cast("str", await toolkit_functions(toolkit)["claude_agent_write"](action="start"))
+
+    mismatched_runtime = replace(runtime, requester_id="@bob:example.org")
+    for dispatch in (None, mismatched_runtime):
+        with tool_runtime_context(dispatch):
+            assert "require a resolved agent" in await _in_call(call, start_with_original_target())
+    assert not _FakeClaudeSDKClient.instances
+
+    with tool_runtime_context(runtime):
+        assert "Started" in await _in_call(call, plugin("start"))
+        send = toolkit_functions(ordinary)["claude_agent_write"]
+        assert "Echo: hello" in await _in_call(call, send(action="send", prompt="hello"))
+        assert "is active" in await _in_call(call, plugin("read"))
+        assert "Interrupt sent" in await _in_call(call, plugin("interrupt"))
+        assert "Closed" in await _in_call(call, plugin("end"))
+    [client] = _FakeClaudeSDKClient.instances
+    assert client.queries == ["hello"]
+    assert client.interrupted
+    assert not client.connected
 
 
 @pytest.mark.asyncio
