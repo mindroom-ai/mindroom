@@ -24,10 +24,6 @@ from mindroom.constants import (
     RuntimePaths,
 )
 from mindroom.dispatch_handoff import PreparedIngress, room_level_context_event
-from mindroom.dispatch_replay_guard import (
-    has_newer_unresponded_in_thread,
-    has_newer_unresponded_journal_thread_event,
-)
 from mindroom.dispatch_source import (
     EXTERNAL_TRIGGER_SOURCE_KIND,
     REACTIVE_TRIGGER_SOURCE_KIND,
@@ -107,6 +103,10 @@ from mindroom.turn_record import (
     TurnRecord,
     canonicalize_turn_record,
 )
+from mindroom.turns.replay_guard import (
+    has_newer_unresponded_in_thread,
+    has_newer_unresponded_journal_thread_event,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
@@ -116,7 +116,7 @@ if TYPE_CHECKING:
 
     from mindroom.bot_runtime_view import BotRuntimeView
     from mindroom.coalescing.batch import PreparedTurn
-    from mindroom.command_turn_executor import CommandTurnExecutor
+    from mindroom.commands.turn_executor import CommandTurnExecutor
     from mindroom.conversation_resolver import ConversationResolver, MessageContext
     from mindroom.delivery_gateway import DeliveryGateway
     from mindroom.dispatch_handoff import DispatchEvent

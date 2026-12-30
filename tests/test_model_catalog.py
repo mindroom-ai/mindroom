@@ -14,7 +14,7 @@ from PIL import Image
 
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
-from mindroom.model_catalog import ModelCatalog
+from mindroom.orchestration.catalogs.models import ModelCatalog
 from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:

@@ -31,7 +31,7 @@ _MAX_ICON_BYTES = 1024 * 1024
 _MAX_CACHE_ENTRIES = 256
 _ICON_BATCH_SIZE = 8
 _RASTER_TYPES = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp", "GIF": "image/gif"}
-logger = get_logger(__name__)
+logger = get_logger("mindroom.model_catalog")
 
 
 class ModelCatalogEntry(TypedDict):

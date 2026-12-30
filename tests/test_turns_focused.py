@@ -51,8 +51,8 @@ from mindroom.coalescing.batch import (
 from mindroom.coalescing.cleanup import ReadyPendingEvent
 from mindroom.coalescing.gate import CoalescingGate
 from mindroom.coalescing.ingress_lanes import _IngressAdmissionClosedError
-from mindroom.command_turn_executor import CommandTurnExecutor, CommandTurnExecutorDeps
 from mindroom.commands.parsing import CommandType, command_parser
+from mindroom.commands.turn_executor import CommandTurnExecutor, CommandTurnExecutorDeps
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig
 from mindroom.config.judgment import LLMJudgmentConfig
@@ -7376,7 +7376,7 @@ async def test_command_dispatch_failure_propagates_without_recording_terminal_ou
     event = _text_event("!help", event_id="$failed-command:localhost")
 
     with (
-        patch("mindroom.command_turn_executor.handle_command", side_effect=RuntimeError("command failed")),
+        patch("mindroom.commands.turn_executor.handle_command", side_effect=RuntimeError("command failed")),
         pytest.raises(RuntimeError, match="command failed"),
     ):
         await harness.deliver(room, event)

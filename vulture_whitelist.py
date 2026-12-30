@@ -313,7 +313,7 @@ _.exchange_refresh_token  # MCP SDK OAuth provider callback (src/mindroom/mcp_ga
 _.revoke_token  # MCP SDK OAuth provider callback (src/mindroom/mcp_gateway/oauth.py)
 
 
-icon_url  # ModelCatalogEntry optional Matrix wire field, accessed through JSON dictionary keys (src/mindroom/model_catalog.py)
+icon_url  # ModelCatalogEntry optional Matrix wire field, accessed through JSON dictionary keys (src/mindroom/orchestration/catalogs/models.py)
 
 _.controller_session_id  # serialized TypedDict field (src/mindroom/worker_computer/protocol.py)
 
@@ -386,8 +386,8 @@ _.workflow_node_name  # Public HeadlessRun lineage field (src/mindroom/headless.
 _.get_versioned  # Public workflow SDK state method called by workflow scripts (src/mindroom/workflow.py)
 _._validate_levels  # Pydantic model validator (src/mindroom/config/models.py)
 _._reject_bare_yaml_off  # Pydantic field validator (src/mindroom/config/models.py)
-_.reasoning_levels  # ModelCatalogEntry key the model picker reads (src/mindroom/model_catalog.py)
-_.reasoning_default  # ModelCatalogEntry key the model picker reads (src/mindroom/model_catalog.py)
+_.reasoning_levels  # ModelCatalogEntry key the model picker reads (src/mindroom/orchestration/catalogs/models.py)
+_.reasoning_default  # ModelCatalogEntry key the model picker reads (src/mindroom/orchestration/catalogs/models.py)
 _._validate_logins  # Pydantic field validator (src/mindroom/config/tailnet_ssh.py)
 _._validate_authorized_keys  # Pydantic field validator (src/mindroom/config/tailnet_ssh.py)
 _.cancel_outcome  # Agent CLI protocol receipt field serialized on the wire (src/mindroom/agent_cli/protocol.py)

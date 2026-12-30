@@ -76,8 +76,8 @@ from .agent_cli.cli_approval_waits import CliWaiters
 from .approval.continuation_runner import ApprovalContinuationRunner
 from .background_tasks import create_background_task, wait_for_background_tasks
 from .coalescing.gate import CoalescingGate
-from .command_turn_executor import CommandTurnExecutor, CommandTurnExecutorDeps
 from .commands import config_confirmation
+from .commands.turn_executor import CommandTurnExecutor, CommandTurnExecutorDeps
 from .constants import ROUTER_AGENT_NAME, RuntimePaths
 from .conversation_resolver import ConversationResolver, ConversationResolverDeps
 from .conversation_state_writer import ConversationStateWriter, ConversationStateWriterDeps

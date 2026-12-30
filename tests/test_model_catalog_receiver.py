@@ -22,7 +22,7 @@ from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ReasoningConfig
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.matrix.olm_to_device import send_encrypted_to_device
-from mindroom.model_catalog_receiver import (
+from mindroom.orchestration.catalogs.model_receiver import (
     _MAX_USER_REQUESTS,
     _Receiver,
     register_model_catalog_receiver,
@@ -87,7 +87,7 @@ def receiver_setup(
     device = OlmDevice(USER, "REQUESTER", {"ed25519": "fingerprint", "curve25519": "curve"})
     client.olm = SimpleNamespace(device_store={USER: {"REQUESTER": device}})
     sent = AsyncMock()
-    monkeypatch.setattr("mindroom.model_catalog_receiver.send_encrypted_to_device", sent)
+    monkeypatch.setattr("mindroom.orchestration.catalogs.model_receiver.send_encrypted_to_device", sent)
     current = [config]
     register_model_catalog_receiver(
         client=client,
@@ -484,7 +484,7 @@ async def test_completed_requests_from_many_devices_share_one_rate_window(
     other = "@other:localhost"
     devices = [f"DEVICE{i}" for i in range(20)]
     client.olm = known_devices({USER: devices, other: ["OTHER"]})
-    monkeypatch.setattr("mindroom.model_catalog_receiver.send_encrypted_to_device", AsyncMock())
+    monkeypatch.setattr("mindroom.orchestration.catalogs.model_receiver.send_encrypted_to_device", AsyncMock())
     receivers: list[_Receiver] = []
     admitted: list[str] = []
 
@@ -530,7 +530,7 @@ async def test_agent_device_answers_discovery_in_room_without_owner(
     device = OlmDevice(USER, "REQUESTER", {"ed25519": "fingerprint", "curve25519": "curve"})
     client.olm = SimpleNamespace(device_store={USER: {"REQUESTER": device}})
     sent = AsyncMock()
-    monkeypatch.setattr("mindroom.model_catalog_receiver.send_encrypted_to_device", sent)
+    monkeypatch.setattr("mindroom.orchestration.catalogs.model_receiver.send_encrypted_to_device", sent)
     register_model_catalog_receiver(
         client=client,
         runtime_paths=paths,
@@ -556,7 +556,7 @@ async def test_one_device_per_room_answers_discovery(
     accounts = ("router", "helper") if owner_joined else ("helper",)
     members = (USER, agent, router) if owner_joined else (USER, agent)
     sent = AsyncMock()
-    monkeypatch.setattr("mindroom.model_catalog_receiver.send_encrypted_to_device", sent)
+    monkeypatch.setattr("mindroom.orchestration.catalogs.model_receiver.send_encrypted_to_device", sent)
     bots = {}
     for account in accounts:
         client = picker_client(config, paths, *members, account=account)
@@ -648,7 +648,7 @@ async def test_inherited_team_and_stale_room_override_name_their_accounts(
     device = OlmDevice(USER, "REQUESTER", {"ed25519": "fingerprint", "curve25519": "curve"})
     client.olm = SimpleNamespace(device_store={USER: {"REQUESTER": device}})
     sent = AsyncMock()
-    monkeypatch.setattr("mindroom.model_catalog_receiver.send_encrypted_to_device", sent)
+    monkeypatch.setattr("mindroom.orchestration.catalogs.model_receiver.send_encrypted_to_device", sent)
     register_model_catalog_receiver(
         client=client,
         answers_in_room=lambda _room_id: True,
@@ -732,7 +732,7 @@ async def test_deadline_cancels_work_and_suppresses_duplicate(
     phase: str,
 ) -> None:
     """A deadline cancels the current phase, not the next query with a fresh ID."""
-    monkeypatch.setattr("mindroom.model_catalog_receiver._DEADLINE_SECONDS", 0.25)
+    monkeypatch.setattr("mindroom.orchestration.catalogs.model_receiver._DEADLINE_SECONDS", 0.25)
     callback, client, current, sent, _, _ = receiver_setup(tmp_path, monkeypatch)
     if phase == "preparation":
         Image.new("RGB", (1, 1)).save(tmp_path / "icon.png")
@@ -849,7 +849,7 @@ async def test_queued_request_cannot_repin_replaced_device(tmp_path: Path, monke
     device = OlmDevice(USER, "REQUESTER", {"ed25519": "fingerprint", "curve25519": "curve"})
     client.olm = SimpleNamespace(device_store={USER: {"REQUESTER": device}})
     sent = AsyncMock()
-    monkeypatch.setattr("mindroom.model_catalog_receiver.send_encrypted_to_device", sent)
+    monkeypatch.setattr("mindroom.orchestration.catalogs.model_receiver.send_encrypted_to_device", sent)
     pending = []
 
     def wrapper(callback: object) -> object:
