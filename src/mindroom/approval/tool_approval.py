@@ -16,7 +16,7 @@ from mindroom.approval.auto_approve_windows import auto_approve_expires_at
 from mindroom.approval.placement import approval_arguments, approval_card_arguments
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.constants import RuntimePaths, resolve_config_relative_path
-from mindroom.logging_config import get_logger
+from mindroom.logging_config import failure_log_fields, get_logger
 from mindroom.mcp.config import normalize_mcp_tool_name_filter, resolved_mcp_tool_prefix
 from mindroom.mcp.toolkit import require_mcp_server_manager
 from mindroom.requester_identity import is_human_requester_id, resolve_human_requester_alias
@@ -24,7 +24,7 @@ from mindroom.tool_approval_grants import grant_operation, requires_exact_worker
 from mindroom.tool_system.approval_exemptions import tool_call_is_approval_exempt
 from mindroom.tool_system.context_scope import current_tool_call, get_tool_runtime_context
 from mindroom.tool_system.filters import tool_name_allowed
-from mindroom.tool_system.runtime_context import current_execution_identity
+from mindroom.tool_system.runtime_context import current_execution_identity, payload_logging_vetoed
 from mindroom.tool_system.worker_routing import build_agent_toolkit_worker_target, build_requester_execution_identity
 
 if TYPE_CHECKING:
@@ -381,7 +381,7 @@ async def evaluate_tool_approval(
     )
     if not judged_may_ask:
         return False, timeout_seconds
-    judged_calls = await _judged_calls(alias, tool_name, arguments)
+    judged_calls = await _judged_calls(config, tool_name, arguments, agent_name, alias)
     if judged_calls is None:
         return True, judged_timeout_seconds
     for judged_arguments in judged_calls:
@@ -400,9 +400,11 @@ async def evaluate_tool_approval(
 
 
 async def _judged_calls(
-    alias: ApprovalAlias,
+    config: Config,
     tool_name: str,
     arguments: dict[str, Any],
+    agent_name: str,
+    alias: ApprovalAlias,
 ) -> Sequence[Mapping[str, object]] | None:
     """Return the calls ``alias``'s judge says one call of ``tool_name`` amounts to, failing as an approval script does.
 
@@ -411,7 +413,11 @@ async def _judged_calls(
     try:
         judged_calls = await run_blocking_until_complete(alias.judge, arguments)
     except Exception as exc:
-        logger.warning("Approval alias judge raised", tool_name=tool_name, exc_info=True)
+        logger.warning(
+            "Approval alias judge raised",
+            tool_name=tool_name,
+            **failure_log_fields(exc, vetoed=payload_logging_vetoed(config, agent_name), traceback="explicit"),
+        )
         msg = f"Approval alias judge of '{tool_name}' failed with {type(exc).__name__}"
         raise ToolApprovalScriptError(msg) from exc
     if judged_calls is None:
@@ -467,7 +473,11 @@ async def _evaluate_rules(
         if inspect.isawaitable(result):
             result = await result
     except Exception as exc:
-        logger.warning("Approval script raised", script_path=str(resolved_path), exc_info=True)
+        logger.warning(
+            "Approval script raised",
+            script_path=str(resolved_path),
+            **failure_log_fields(exc, vetoed=payload_logging_vetoed(config, agent_name), traceback="explicit"),
+        )
         msg = f"Approval script '{resolved_path}' failed with {type(exc).__name__}"
         raise ToolApprovalScriptError(msg) from exc
     if not isinstance(result, bool):

@@ -11,6 +11,8 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from structlog.processors import format_exc_info
+from structlog.testing import capture_logs
 
 from mindroom.approval.response import plan_approval_calls
 from mindroom.approval.tool_approval import (
@@ -21,6 +23,7 @@ from mindroom.approval.tool_approval import (
 )
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
+from mindroom.llm.request_context import bind_logging_config
 from mindroom.llm.runs import ToolExecution
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.declarations import ApprovalAlias, ToolCategory, ToolFileAccess, ToolMetadata
@@ -502,6 +505,37 @@ async def test_a_judge_that_fails_is_an_approval_policy_error_like_a_failing_scr
 
     assert "run_line" in str(raised.value)
     assert "judging service" not in str(raised.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("vetoed", [False, True])
+async def test_alias_judge_failure_warning_obeys_live_opt_out(tmp_path: Path, vetoed: bool) -> None:
+    """Keep the judge's failure as the cause even when its warning must omit the traceback."""
+    config, runtime_paths = _config(tmp_path, _shell_review())
+    live = config.model_copy(deep=True)
+    live.agents["code"].log_llm_requests = False if vetoed else None
+    payload = "synthetic-alias-argument"
+
+    def judge(arguments: Mapping[str, object]) -> None:
+        raise TimeoutError(arguments["command"])
+
+    with (
+        bind_logging_config(lambda: live),
+        capture_logs(processors=[format_exc_info]) as logs,
+        pytest.raises(ToolApprovalScriptError, match="failed with TimeoutError") as raised,
+    ):
+        await _asks(config, runtime_paths, {"command": payload}, ApprovalAlias(judged_as=_SHELL, judge=judge))
+
+    assert payload not in str(raised.value)
+    assert isinstance(raised.value.__cause__, TimeoutError)
+    assert str(raised.value.__cause__) == payload
+    [warning] = [entry for entry in logs if entry["event"] == "Approval alias judge raised"]
+    assert (warning["log_level"], warning["tool_name"]) == ("warning", "run_line")
+    if vetoed:
+        assert "exception" not in warning
+        assert warning["error_type"] == "TimeoutError"
+    else:
+        assert f"TimeoutError: {payload}" in warning["exception"]
 
 
 @pytest.mark.asyncio
