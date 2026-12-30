@@ -421,7 +421,7 @@ Without an owner device, encrypted messages cannot be read, and the homeserver s
 `matrix_user_write(action, room_id=None, user_id=None, message=None, event_id=None, thread_id=None, emoji=None, attachment=None, name=None)` acts as the requester in any turn that runs for them, such as a chat with the agent, one of their scheduled tasks, a hook or trigger, or a team run, but not through the MCP gateway.
 In a shared room, everyone in that room sees what the agent posts from the requester's account.
 Whether a call asks the requester first is decided by the [approval rules](../tool-approval.md), as for any tool, so with no rule that requires approval and `tool_approval.default: auto_approve`, an unattended turn such as a scheduled task writes as the requester too.
-A deployment that wants a card for every write sets:
+A deployment that wants a card for every write sets this rule, which the `mindroom config init` starter config already includes:
 
 ```yaml
 tool_approval:
@@ -446,7 +446,7 @@ A rule with `arguments` (or a `script` rule) can decide per call from the argume
 What it sends shows as the requester's to everyone, but MindRoom never takes it as the requester speaking: it starts no reply, runs no command, and approves or denies nothing, so the agent talks to other agents as itself.
 Without an owner device, the tool refuses to send, react, or edit in an encrypted room.
 
-Add `matrix_user` to an agent's tools, then [connect your Matrix account](../connections-portal.md#matrix-account).
+Add `matrix_user` to an agent's tools (the `mindroom config init` starter agent already has it, except in the hosted config), then [connect your Matrix account](../connections-portal.md#matrix-account).
 A generated personal agent uses its active Encrypted rooms device first, if it has one; otherwise it uses your personal login, then the operator's application service only if you have no saved login.
 A saved login that no longer works must be reconnected in Connections; it does not fall back to the application service.
 
