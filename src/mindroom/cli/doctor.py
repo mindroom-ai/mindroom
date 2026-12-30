@@ -23,9 +23,10 @@ from mindroom.constants import RuntimePaths, env_key_for_provider
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.credentials.sync import provider_key_with_source
-from mindroom.embeddings.embedder_health import probe_embedder, semantic_embedder_configured
+from mindroom.embeddings.embedder_health import probe_embedder
 from mindroom.embeddings.errors import EMBEDDER_UNREACHABLE_DETAIL
 from mindroom.embeddings.factory import resolve_embedder_settings
+from mindroom.embeddings.health_state import semantic_embedder_configured
 from mindroom.embeddings.sentence_transformers_embedder import create_sentence_transformers_embedder
 from mindroom.llm.errors import AuthenticationFailed, ProviderError
 from mindroom.llm.messages import Message

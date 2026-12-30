@@ -10,9 +10,10 @@ from collections import OrderedDict
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from functools import partial
 from itertools import count
 from typing import TYPE_CHECKING, Any, Literal
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, WeakValueDictionary
 
 import httpx
 
@@ -32,19 +33,21 @@ from mindroom.usage.limit_store import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
     from pathlib import Path
 
     from mindroom.llm.provider import AttemptDeadlineError
 
 __all__ = [
     "CodexUsageUnauthorized",
+    "begin_allowance_check",
     "codex_allowance_scope_key",
     "fetch_codex_usage",
     "fetch_usage_json",
     "invalidate_included_usage",
     "observe_codex_response_headers",
     "require_included_usage",
+    "retire_allowance_checks",
 ]
 
 _CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
@@ -70,6 +73,8 @@ type _ProbeKey = tuple[str, str | None, str, int]
 type _UsageDecision = (
     tuple[Literal["allowed", "unauthorized"], None, None] | tuple[Literal["blocked", "exhausted"], str, float | None]
 )
+type _ProbeResult = tuple[_UsageDecision, _AllowanceCheck | None]
+_VERIFIED_DECISIONS = ("allowed", "exhausted")
 _SLOTS: tuple[_Slot, ...] = ("primary", "secondary")
 
 
@@ -103,14 +108,63 @@ class _ScopeEntry:
 
 @dataclass(slots=True)
 class _InFlightProbe:
-    task: asyncio.Task[_UsageDecision]
+    task: asyncio.Task[_ProbeResult]
     waiters: int = 0
+
+
+@dataclass(slots=True, weakref_slot=True)
+class _AllowanceOrder:
+    latest: int = 0
+    recovered: int = 0
+    retired: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _AllowanceCheck:
+    order: _AllowanceOrder
+    started: int
+
+    def publish(self, *, allowed: bool) -> None:
+        with _LOCK:
+            if not self.order.retired and self.started >= self.order.latest:
+                self.order.latest = self.started
+                if allowed:
+                    self.order.recovered = self.started
+
+    def recovered(self) -> bool:
+        with _LOCK:
+            return self.order.retired or self.started < self.order.recovered
+
+    def verified_publication(self, payload: object, account_id: str | None) -> Callable[[], None] | None:
+        decision = _included_usage_decision(payload, account_id)[0]
+        if decision in _VERIFIED_DECISIONS:
+            return partial(self.publish, allowed=decision == "allowed")
+        return None
 
 
 _LOCK = threading.Lock()
 _SCOPES: OrderedDict[str, _ScopeEntry] = OrderedDict()
 _NEXT_GENERATION = count(1)
+# Checks and exhaustion cooldowns keep their order alive independently of reusable grants.
+_ORDERS: WeakValueDictionary[tuple[str, str | None], _AllowanceOrder] = WeakValueDictionary()
 _IN_FLIGHT: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[_ProbeKey, _InFlightProbe]] = WeakKeyDictionary()
+
+
+def begin_allowance_check(scope: str, account_id: str | None) -> _AllowanceCheck:
+    """Stamp a WHAM GET without changing the latest verified decision."""
+    with _LOCK:
+        order = _ORDERS.setdefault((scope, account_id), _AllowanceOrder())
+        return _AllowanceCheck(order, next(_NEXT_GENERATION))
+
+
+def retire_allowance_checks(home: Path, current_owner: str | None) -> None:
+    """Retire checks from a replaced or removed login, not checks already using the replacement."""
+    prefix = normalize_codex_scope_key(home, "")
+    current = prefix + current_owner if current_owner is not None else None
+    with _LOCK:
+        for (scope, _), order in list(_ORDERS.items()):
+            if scope.startswith(prefix) and scope != current:
+                order.retired = True
 
 
 async def _read_usage(url: str, headers: dict[str, str], *, overall_timeout: float | None = None) -> _UsageAttempt:
@@ -363,10 +417,13 @@ def _publish_probe(payload: _UsageAttempt, key: _ProbeKey, *, allowed: bool) -> 
         _SCOPES.move_to_end(scope)
 
 
-async def _probe_allowance(token: str, account_id: str | None, key: _ProbeKey | None) -> _UsageDecision:
+async def _probe_allowance(token: str, account_id: str | None, key: _ProbeKey | None) -> _ProbeResult:
     headers = _codex_headers(token, account_id)
+    check = begin_allowance_check(key[0], account_id) if key is not None else None
     payload = await _read_usage(_CODEX_USAGE_URL, headers, overall_timeout=_USAGE_TIMEOUT_SECONDS)
     if payload == "transient":
+        if key is not None:
+            check = begin_allowance_check(key[0], account_id)
         payload = await _read_usage(_CODEX_USAGE_URL, headers, overall_timeout=_USAGE_TIMEOUT_SECONDS)
     if payload == "unauthorized":
         decision = ("unauthorized", None, None)
@@ -374,19 +431,22 @@ async def _probe_allowance(token: str, account_id: str | None, key: _ProbeKey | 
         decision = ("blocked", _SIGNED_OUT, None)
     else:
         decision = _included_usage_decision(payload, account_id)
+    allowed = decision[0] == "allowed"
     if key is not None:
-        _publish_probe(payload, key, allowed=decision[0] == "allowed")
-    return decision
+        _publish_probe(payload, key, allowed=allowed)
+    if check is not None and decision[0] in _VERIFIED_DECISIONS:
+        check.publish(allowed=allowed)
+    return decision, check
 
 
-async def _shared_probe(token: str, key: _ProbeKey) -> _UsageDecision:
+async def _shared_probe(token: str, key: _ProbeKey) -> _ProbeResult:
     loop = asyncio.get_running_loop()
     with _LOCK:
         inflight = _IN_FLIGHT.setdefault(loop, {})
     if (probe := inflight.get(key)) is None or probe.task.done():
         probe = inflight[key] = _InFlightProbe(loop.create_task(_probe_allowance(token, key[1], key)))
 
-        def done(task: asyncio.Task[_UsageDecision]) -> None:
+        def done(task: asyncio.Task[_ProbeResult]) -> None:
             if inflight.get(key) is probe:
                 inflight.pop(key, None)
             if not task.cancelled():
@@ -423,7 +483,8 @@ async def require_included_usage(
     if deadline_error is not None:
         deadline_error.error = ProviderError(_UNVERIFIED, provider=provider, code=CODEX_INCLUDED_USAGE_BLOCKED)
     try:
-        decision = await (_probe_allowance(token, account_id, None) if key is None else _shared_probe(token, key))
+        probe = _probe_allowance(token, account_id, None) if key is None else _shared_probe(token, key)
+        decision, check = await probe
     except asyncio.CancelledError:
         deadline_error = None  # Leave the slot armed for the deadline owner without swallowing cancellation.
         raise
@@ -433,7 +494,11 @@ async def require_included_usage(
     if decision[0] == "unauthorized":
         raise CodexUsageUnauthorized(_SIGNED_OUT, provider=provider, status_code=401)
     if decision[0] == "exhausted":
-        raise CodexIncludedUsageExhausted(decision[1], provider=provider, retry_after_seconds=decision[2])
+        failure = CodexIncludedUsageExhausted(decision[1], provider=provider, retry_after_seconds=decision[2])
+        if check is not None:
+            failure.allowance_recovered = check.recovered
+            failure.allowance_order = check.order
+        raise failure
     if decision[0] == "blocked":
         raise ProviderError(decision[1], provider=provider, code=CODEX_INCLUDED_USAGE_BLOCKED)
     return key[3] if key is not None else 0

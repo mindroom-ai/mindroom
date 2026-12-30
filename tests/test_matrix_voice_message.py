@@ -14,11 +14,18 @@ import pytest
 from pydantic import ValidationError
 
 from mindroom.config.main import Config
+from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.custom_tools.matrix_voice_message import MatrixVoiceMessageTools, _normalize_openai_base_url
 from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.voice_message import PreparedVoiceAudio
 from mindroom.message_target import MessageTarget
+from mindroom.model_defaults import (
+    LLAMA_CPP_BASE_URL_DEFAULT,
+    LOCAL_OPENAI_API_KEY_DEFAULT,
+    OPENAI_BASE_URL_DEFAULT,
+    OPENROUTER_BASE_URL_DEFAULT,
+)
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from mindroom.voice.openai_realtime_speech import RealtimeSpeechError, pcm_to_wav
 from tests.agent_tool_helpers import call_entrypoint, toolkit_offers
@@ -117,8 +124,12 @@ def _context(
     *,
     room_id: str = "!room:localhost",
     thread_id: str | None = "$thread-root",
+    process_env: dict[str, str] | None = None,
 ) -> ToolRuntimeContext:
-    config = bind_runtime_paths(Config(), test_runtime_paths(tmp_path))
+    paths = test_runtime_paths(tmp_path)
+    if process_env:
+        paths = replace(paths, process_env={**paths.process_env, **process_env})
+    config = bind_runtime_paths(Config(), paths)
     conversation_reader = make_conversation_reader_mock()
     conversation_reader.latest_thread_event_id = make_latest_thread_event_id_mock("$latest")
     return make_test_tool_runtime_context(
@@ -212,7 +223,7 @@ async def test_matrix_voice_message_generates_speech_and_sends_to_context_thread
             voice="nova",
         ).matrix_voice_message("Read this aloud", room_id=room_id, caption="Voice reply")
 
-    speech.openai.assert_called_once_with(api_key="sk-test")
+    speech.openai.assert_called_once_with(api_key="sk-test", base_url=OPENAI_BASE_URL_DEFAULT)
     speech.openai.return_value.audio.speech.create.assert_called_once_with(
         model="tts-test",
         voice="nova",
@@ -497,15 +508,10 @@ async def test_matrix_voice_message_routes_openrouter_models_through_openrouter(
     speech: _SpeechMocks,
 ) -> None:
     """Provider-prefixed model IDs should use OpenRouter's speech endpoint with OPENROUTER_API_KEY and mp3 audio."""
+    (tmp_path / ".env").write_text("OPENROUTER_API_KEY=sk-or-test\n", encoding="utf-8")
     context = _context(tmp_path, thread_id=None)
 
-    def fake_secret(name: str, _runtime_paths: object) -> str | None:
-        return "sk-or-test" if name == "OPENROUTER_API_KEY" else None
-
-    with (
-        tool_runtime_context(context),
-        patch("mindroom.custom_tools.matrix_voice_message.get_secret_from_env", side_effect=fake_secret),
-    ):
+    with tool_runtime_context(context):
         result = await MatrixVoiceMessageTools(
             model="hexgrad/kokoro-82m",
             voice="alloy",
@@ -525,12 +531,11 @@ async def test_matrix_voice_message_routes_openrouter_models_through_openrouter(
 
 @pytest.mark.asyncio
 async def test_matrix_voice_message_openrouter_model_without_key_is_structured_error(tmp_path: Path) -> None:
-    """OpenRouter voice models without OPENROUTER_API_KEY should fail preflight with a targeted message."""
+    """OpenRouter voice models without a key should fail preflight with a targeted message."""
     context = _context(tmp_path, thread_id=None)
 
     with (
         tool_runtime_context(context),
-        patch("mindroom.custom_tools.matrix_voice_message.get_secret_from_env", return_value=None),
         patch("mindroom.custom_tools.matrix_voice_message.OpenAI") as mock_openai,
     ):
         result = await MatrixVoiceMessageTools(model="hexgrad/kokoro-82m").matrix_voice_message("hello")
@@ -540,7 +545,7 @@ async def test_matrix_voice_message_openrouter_model_without_key_is_structured_e
     assert payload["status"] == "error"
     assert (
         payload["message"]
-        == "OPENROUTER_API_KEY is required to use an OpenRouter voice model with matrix_voice_message."
+        == "Set an OpenRouter API key in the dashboard or via OPENROUTER_API_KEY to use OpenRouter speech."
     )
 
 
@@ -566,29 +571,190 @@ async def test_matrix_voice_message_explicit_base_url_overrides_openrouter_model
 
 
 @pytest.mark.asyncio
-async def test_matrix_voice_message_openrouter_base_url_uses_openrouter_key(
+@pytest.mark.parametrize(
+    ("provider", "model", "base_url", "official_url"),
+    [
+        ("openai", "tts-test", None, OPENAI_BASE_URL_DEFAULT),
+        ("openai", "tts-test", "HTTPS://API.OPENAI.COM:443/v1/", OPENAI_BASE_URL_DEFAULT),
+        ("openrouter", "hexgrad/kokoro-82m", OPENROUTER_BASE_URL_DEFAULT, OPENROUTER_BASE_URL_DEFAULT),
+        ("openrouter", "hexgrad/kokoro-82m", "https://openrouter.ai:443/api/v1", OPENROUTER_BASE_URL_DEFAULT),
+        ("openrouter", "hexgrad/kokoro-82m", "HTTPS://OpenRouter.AI:443/api/v1/", OPENROUTER_BASE_URL_DEFAULT),
+    ],
+)
+@pytest.mark.parametrize("source", ["env", "file", "dashboard", "dashboard_over_file", "explicit_over_dashboard"])
+async def test_matrix_voice_message_uses_shared_keys_only_at_official_endpoints(
+    tmp_path: Path,
+    speech: _SpeechMocks,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    model: str,
+    base_url: str | None,
+    official_url: str,
+    source: str,
+) -> None:
+    """Voice uses the shared store without following the chat-only URL or an uncaptured SDK override."""
+    env_key = f"{provider.upper()}_API_KEY"
+    env = f"OPENAI_BASE_URL={LLAMA_CPP_BASE_URL_DEFAULT}\n"
+    if source == "env":
+        env += f"{env_key}=synthetic-env\n"
+    elif source in {"file", "dashboard_over_file"}:
+        key_file = tmp_path / "mounted-key"
+        key_file.write_text("synthetic-file\n", encoding="utf-8")
+        env += f"{env_key}_FILE={key_file}\n"
+    (tmp_path / ".env").write_text(env, encoding="utf-8")
+    context = _context(tmp_path, thread_id=None)
+    if "dashboard" in source:
+        store = get_runtime_shared_credentials_manager(context.runtime_paths)
+        store.save_credentials(provider, {"api_key": "synthetic-dashboard"})
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://sdk-override.invalid/v1")
+    explicit_key = "synthetic-tool" if source == "explicit_over_dashboard" else None
+
+    with tool_runtime_context(context):
+        toolkit = MatrixVoiceMessageTools(api_key=explicit_key, model=model, base_url=base_url)
+        result = await toolkit.matrix_voice_message("hello")
+
+    expected = explicit_key or f"synthetic-{source.removesuffix('_over_file')}"
+    assert _payload(result)["status"] == "ok"
+    speech.openai.assert_called_once_with(api_key=expected, base_url=official_url)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["openai", "openrouter"])
+async def test_matrix_voice_message_tracks_provider_key_file_rotation(
+    tmp_path: Path,
+    speech: _SpeechMocks,
+    provider: str,
+) -> None:
+    """Read mounted keys live without losing canonical dashboard or legacy fallback precedence."""
+    env_key = f"{provider.upper()}_API_KEY"
+    key_file = tmp_path / "mounted-key"
+    key_file.write_text("synthetic-first\n", encoding="utf-8")
+    context = _context(tmp_path, thread_id=None, process_env={f"{env_key}_FILE": str(key_file)})
+    store = get_runtime_shared_credentials_manager(context.runtime_paths)
+    toolkit = MatrixVoiceMessageTools(model="tts-test" if provider == "openai" else "hexgrad/kokoro-82m")
+
+    async def assert_used_key(expected: str | None) -> None:
+        speech.openai.reset_mock()
+        with tool_runtime_context(context):
+            result = _payload(await toolkit.matrix_voice_message("hello"))
+        if expected is None:
+            assert result["status"] == "error"
+            speech.openai.assert_not_called()
+        else:
+            assert result["status"] == "ok"
+            assert speech.openai.call_args.kwargs["api_key"] == expected
+
+    store.save_credentials(env_key, {"api_key": "synthetic-legacy"})
+    await assert_used_key("synthetic-first")
+    key_file.write_text("synthetic-rotated\n", encoding="utf-8")
+    await assert_used_key("synthetic-rotated")
+    store.save_credentials(provider, {"api_key": "synthetic-dashboard"})
+    key_file.write_text("synthetic-newest\n", encoding="utf-8")
+    await assert_used_key("synthetic-dashboard")
+    store.delete_credentials(provider)
+    await assert_used_key("synthetic-newest")
+    key_file.unlink()
+    await assert_used_key("synthetic-legacy")
+    store.delete_credentials(env_key)
+    await assert_used_key(None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("setting", "base_url"),
+    [
+        ("base_url", "http://localhost:8880/v1"),
+        ("TTS_URL", "https://custom.invalid/v1"),
+        ("base_url", "http://openrouter.ai/api/v1"),
+        ("base_url", "https://openrouter.ai:8443/api/v1"),
+        ("base_url", "https://openrouter.ai/custom/v1"),
+        ("base_url", "https://openrouter.ai:443/API/v1"),
+        ("base_url", "https://user@openrouter.ai:443/api/v1"),
+        ("base_url", "https://openrouter.ai:443/api/v1?trace=/v1"),
+        ("base_url", "https://openrouter.ai:443/api/v1#fragment/v1"),
+    ],
+)
+@pytest.mark.parametrize("explicit_key", [None, "synthetic-tool"])
+async def test_matrix_voice_message_keeps_shared_keys_off_custom_endpoints(
+    tmp_path: Path,
+    speech: _SpeechMocks,
+    setting: str,
+    base_url: str,
+    explicit_key: str | None,
+) -> None:
+    """Custom speech destinations get only the explicit tool key or the keyless placeholder."""
+    env = "OPENAI_API_KEY=synthetic-openai-env\nOPENROUTER_API_KEY=synthetic-openrouter-env\n"
+    if setting == "TTS_URL":
+        env += f"{setting}={base_url}\n"
+    (tmp_path / ".env").write_text(env, encoding="utf-8")
+    context = _context(tmp_path, thread_id=None)
+    store = get_runtime_shared_credentials_manager(context.runtime_paths)
+    store.save_credentials("openai", {"api_key": "synthetic-openai-dashboard"})
+    store.save_credentials("openrouter", {"api_key": "synthetic-openrouter-dashboard"})
+
+    with tool_runtime_context(context):
+        result = await MatrixVoiceMessageTools(
+            api_key=explicit_key,
+            model="tts-test",
+            base_url=base_url if setting == "base_url" else None,
+        ).matrix_voice_message("hello")
+
+    assert _payload(result)["status"] == "ok"
+    speech.openai.assert_called_once_with(api_key=explicit_key or LOCAL_OPENAI_API_KEY_DEFAULT, base_url=base_url)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auth", ["env", "file", "explicit", "dashboard-only"])
+async def test_matrix_voice_message_exported_openai_proxy_requires_its_own_key(
+    tmp_path: Path,
+    speech: _SpeechMocks,
+    auth: str,
+) -> None:
+    """The deployment's implicit speech proxy keeps env auth without borrowing a dashboard key."""
+    base_url = "http://llm-proxy.test.svc.cluster.local:8080/v1/"
+    process_env = {"OPENAI_BASE_URL": base_url}
+    if auth == "env":
+        process_env["OPENAI_API_KEY"] = "synthetic-proxy"
+    elif auth == "file":
+        key_file = tmp_path / "proxy-key"
+        key_file.write_text("synthetic-proxy\n", encoding="utf-8")
+        process_env["OPENAI_API_KEY_FILE"] = str(key_file)
+    context = _context(tmp_path, thread_id=None, process_env=process_env)
+    get_runtime_shared_credentials_manager(context.runtime_paths).save_credentials(
+        "openai",
+        {"api_key": "synthetic-dashboard"},
+    )
+    explicit_key = "synthetic-tool" if auth == "explicit" else None
+
+    with tool_runtime_context(context):
+        result = await MatrixVoiceMessageTools(api_key=explicit_key, model="tts-test").matrix_voice_message("hello")
+
+    if auth == "dashboard-only":
+        assert _payload(result)["status"] == "error"
+        speech.openai.assert_not_called()
+        speech.send_audio.assert_not_awaited()
+    else:
+        assert _payload(result)["status"] == "ok"
+        speech.openai.assert_called_once_with(api_key=explicit_key or "synthetic-proxy", base_url=base_url)
+
+
+@pytest.mark.asyncio
+async def test_matrix_voice_message_rejects_malformed_exported_base_url(
     tmp_path: Path,
     speech: _SpeechMocks,
 ) -> None:
-    """An explicit OpenRouter base URL should use OPENROUTER_API_KEY, not the local placeholder key."""
-    context = _context(tmp_path, thread_id=None)
+    """A malformed exported speech endpoint is rejected without sending anything."""
+    context = _context(tmp_path, process_env={"OPENAI_BASE_URL": "http://[::1/v1"})
+    toolkit = MatrixVoiceMessageTools(api_key="synthetic-tool", model="tts-test")
 
-    def fake_secret(name: str, _runtime_paths: object) -> str | None:
-        return "sk-or-test" if name == "OPENROUTER_API_KEY" else None
+    with tool_runtime_context(context):
+        result = _payload(await toolkit.matrix_voice_message("hello", companion_message="companion"))
 
-    with (
-        tool_runtime_context(context),
-        patch("mindroom.custom_tools.matrix_voice_message.get_secret_from_env", side_effect=fake_secret),
-    ):
-        result = await MatrixVoiceMessageTools(
-            model="mistralai/voxtral-mini-tts",
-            base_url="https://openrouter.ai/api/v1",
-        ).matrix_voice_message("openrouter speech")
-
-    speech.openai.assert_called_once_with(api_key="sk-or-test", base_url="https://openrouter.ai/api/v1")
-    assert speech.openai.return_value.audio.speech.create.call_args.kwargs["response_format"] == "mp3"
-    payload = _payload(result)
-    assert payload["status"] == "ok"
+    assert result["status"] == "error"
+    assert result["message"] == "The speech endpoint URL is invalid."
+    speech.openai.assert_not_called()
+    speech.send_audio.assert_not_awaited()
+    context.client.room_send.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -596,12 +762,8 @@ async def test_matrix_voice_message_rejects_invalid_response_format_even_for_ope
     """Misconfigured response formats should fail preflight before OpenRouter mp3 coercion hides them."""
     context = _context(tmp_path, thread_id=None)
 
-    def fake_secret(name: str, _runtime_paths: object) -> str | None:
-        return "sk-or-test" if name == "OPENROUTER_API_KEY" else None
-
     with (
         tool_runtime_context(context),
-        patch("mindroom.custom_tools.matrix_voice_message.get_secret_from_env", side_effect=fake_secret),
         patch("mindroom.custom_tools.matrix_voice_message.OpenAI") as mock_openai,
     ):
         result = await MatrixVoiceMessageTools(
@@ -706,7 +868,7 @@ async def test_matrix_voice_message_realtime_model_sends_wav_through_voice_prepa
         model="gpt-realtime-2.1-mini",
         voice="alloy",
         api_key="sk-test",
-        base_url=None,
+        base_url=OPENAI_BASE_URL_DEFAULT,
     )
     speech.prepare_audio.assert_awaited_once_with(pcm_to_wav(b"\x00\x00"), response_format="wav")
     speech.openai.assert_not_called()

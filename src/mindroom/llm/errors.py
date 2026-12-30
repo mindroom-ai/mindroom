@@ -9,7 +9,7 @@ from mindroom.llm.usage import MessageMetrics
 
 if TYPE_CHECKING:
     from asyncio import Future
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
 
     from mindroom.llm.provider import ModelIdentity
     from mindroom.llm.usage import ProviderCall
@@ -110,6 +110,9 @@ class ProviderError(Exception):
 
 class CodexIncludedUsageExhausted(ProviderError):  # noqa: N818
     """A fresh pre-send guard check verified exhaustion of the selected Codex subscription."""
+
+    allowance_recovered: Callable[[], bool] | None = None
+    allowance_order: object | None = None
 
     def __init__(self, message: str, *, provider: str, retry_after_seconds: float | None = None) -> None:
         super().__init__(

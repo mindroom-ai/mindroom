@@ -675,6 +675,43 @@ def _tool(call_id: str, result: str) -> ToolExecution:
     return ToolExecution(tool_call_id=call_id, tool_name="shell", tool_args={"command": call_id}, result=result)
 
 
+def test_a_checkpoint_does_not_reencode_retained_large_tool_text(
+    store: ConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Held results need no second full JSON conversion, but edits and private mirrors still land."""
+    result = 'line\n\t"quote" \\ path\x00' * 300
+    tool = _tool("call", result)
+    message = Message(id="result", role="tool", content=result, tool_args={"command": "call"}, created_at=1)
+    run = _run("r1", RunStatus.cancelled, messages=[message], tools=[tool])
+    session = _session()
+    _save(store, run, session=session)
+    prior = session.runs[0]
+    codec = Mock(wraps=json)
+    monkeypatch.setattr(store_module, "json", codec)
+
+    _save(store, run, session=session)
+
+    assert not any(
+        isinstance(call.args[0], dict) and result in call.args[0].values() for call in codec.dumps.call_args_list
+    )
+    assert not any(len(call.args[0]) >= len(result) for call in codec.loads.call_args_list)
+    assert session.runs == store.list_runs("s1")
+    assert message.tool_args is not None
+    assert tool.tool_args is not None
+    assert prior.messages[0].tool_args is not None
+    assert prior.tools
+    assert prior.tools[0].tool_args is not None
+    prior.messages[0].tool_args["command"] = "old mirror"
+    prior.tools[0].tool_args["command"] = "old mirror"
+    assert session.runs == store.list_runs("s1")
+    message.tool_args["command"] = tool.tool_args["command"] = "edited"
+    _save(store, run, session=session)
+    assert session.runs == store.list_runs("s1")
+    assert session.runs[0].messages == [message]
+    assert session.runs[0].tools == [tool]
+
+
 def test_a_save_writes_only_the_tool_rows_that_changed(store: ConversationStore) -> None:
     """A checkpoint after each tool call writes that call's row; earlier calls and their results are not written again."""
     tools = [_tool("c0", "out0"), _tool("c1", "out1")]

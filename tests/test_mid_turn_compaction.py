@@ -150,7 +150,7 @@ from tests.fakes.scripted_model import (
     tool_call,
     usage,
 )
-from tests.fakes.summary_model import summary_model
+from tests.fakes.summary_model import formatted_summary, summary_model
 from tests.history_helpers import (
     TEST_AGENT_SCOPE,
     TOOL_RESULT,
@@ -2457,7 +2457,7 @@ async def test_failed_mid_turn_fold_resumes_from_a_durable_historical_prefix(
     assert "SECOND-HISTORY" not in summary_calls.inputs[0]
     assert len(summary_calls.inputs) == 2
     assert "TAIL-HISTORY" not in summary_calls.inputs[1]
-    assert [row.summary for row in summary_rows_of(storage, TEST_AGENT_SCOPE.key)] == ["SUMMARY-1"]
+    assert [row.summary for row in summary_rows_of(storage, TEST_AGENT_SCOPE.key)] == [formatted_summary("SUMMARY-1")]
     assert folded_run_ids(storage) == ["FIRST-HISTORY"]
     assert folds_of(storage, TEST_AGENT_SCOPE.key) == []
     assert not any(is_compaction_summary(message) for request in model.requests for message in request.messages)
@@ -2472,7 +2472,7 @@ async def test_failed_mid_turn_fold_resumes_from_a_durable_historical_prefix(
 
     retried = await _run(_scoped_agent(ToolLoopModel(tool_rounds=5), config, paths, reopened), "Retry the task")
 
-    assert "SUMMARY-1" in summary_calls.inputs[0]
+    assert formatted_summary("SUMMARY-1") in summary_calls.inputs[0]
     assert "SECOND-HISTORY" in summary_calls.inputs[0]
     assert "FIRST-HISTORY" not in "\n".join(summary_calls.inputs)
     assert "TAIL-HISTORY" in "\n".join(summary_calls.inputs)
@@ -2487,7 +2487,7 @@ async def test_mid_turn_checkpoint_must_leave_room_for_more_xml_history(
 ) -> None:
     config, paths, storage = chunked_scope
     # This summary shrinks reply history, but XML escaping makes it too expensive on the summary route.
-    summary_calls.summary = "&" * 400
+    summary_calls.summary = formatted_summary("&" * 400)
 
     def estimate(text: str) -> int:
         return utf8_byte_bound(text) + 1_200 * text.count("<run ") + 10 * text.count("&amp;")
@@ -2571,7 +2571,7 @@ async def test_mid_turn_checkpoint_must_fit_after_summary_route_changes(
     )
 
     # The unsafe drafts shrink replay but overflow the smaller route after escaping or family scaling.
-    recap = {"escaped": "&" * 600, "dense": "a1" * 725, "ordinary": "Measured notes."}[kind]
+    recap = formatted_summary({"escaped": "&" * 600, "dense": "a1" * 725, "ordinary": "Measured notes."}[kind])
     summary_calls.summary = recap
 
     async def summarize(**kwargs: Any) -> str:  # noqa: ANN401
@@ -2652,7 +2652,7 @@ async def test_mid_turn_checkpoint_is_not_published_after_reload(
     first, second = summary_calls.inputs
     assert "FIRST-HISTORY" in first
     assert "SECOND-HISTORY" not in first
-    assert "SUMMARY-1" in second
+    assert formatted_summary("SUMMARY-1") in second
     assert "SECOND-HISTORY" in second
     assert hooks == (["FIRST-HISTORY"] if reload_at == "before-hook" else [])
     assert summary_rows_of(storage, TEST_AGENT_SCOPE.key) == []
@@ -2775,7 +2775,7 @@ async def test_mid_turn_prefix_rebase_keeps_only_the_original_basis(
     if race in {"tail", "paused"}:
         rows = summary_rows_of(storage, TEST_AGENT_SCOPE.key)
         assert len(rows) == (3 if race == "tail" else 2)
-        assert rows[0].summary == "SUMMARY-1"
+        assert rows[0].summary == formatted_summary("SUMMARY-1")
         assert [fold.run_id for fold in folds_of(storage, TEST_AGENT_SCOPE.key)] == [record.run_id]
         assert folded_run_ids(storage) == ["FIRST-HISTORY", "SECOND-HISTORY"]
         neighbor = "TAIL-HISTORY" if race == "tail" else "PAUSED-HISTORY"
@@ -2878,6 +2878,7 @@ async def test_ineligible_historical_chunks_stay_in_memory_until_the_final_fold(
         assert session is not None
         storage.save_run(session, _paused_checkpoint_neighbor(), record_usage=False)
     model = ToolLoopModel(tool_rounds=5)
+    oversized = formatted_summary("NOT-REPLAYABLE")
     if ineligible == "oversize":
         counter = model.token_counter
         model.token_counter = TokenCounter(
@@ -2893,7 +2894,7 @@ async def test_ineligible_historical_chunks_stay_in_memory_until_the_final_fold(
         assert summary_rows_of(storage, TEST_AGENT_SCOPE.key) == []
         model.tool_rounds = len(model.requests)
         summary = await summary_calls(**kwargs)
-        return "NOT-REPLAYABLE" if ineligible == "oversize" and len(summary_calls.inputs) == 1 else summary
+        return oversized if ineligible == "oversize" and len(summary_calls.inputs) == 1 else summary
 
     monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", summarize)
     lifecycle = RecordingCompactionLifecycle()
@@ -2909,12 +2910,14 @@ async def test_ineligible_historical_chunks_stay_in_memory_until_the_final_fold(
     )
     record = await _run(agent, "Do the task")
 
+    assert len(summary_calls.inputs) > 1
     if ineligible == "scheduled limit":
         assert [str(message.content).split()[0] for message in model.requests[0].messages if message.from_history] == [
             "FIRST-HISTORY",
             "SECOND-HISTORY",
         ]
-    assert len(summary_calls.inputs) > 1
+    elif ineligible == "oversize":
+        assert oversized in summary_calls.inputs[1]
     assert [type(event) for event in lifecycle.events] == [CompactionLifecycleStart, CompactionOutcome]
     assert len(summary_rows_of(storage, TEST_AGENT_SCOPE.key)) == 1
     assert [fold.run_id for fold in folds_of(storage, TEST_AGENT_SCOPE.key)] == [record.run_id]

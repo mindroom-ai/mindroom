@@ -56,7 +56,7 @@ from mindroom.usage.stats import collect_admin_usage
 from mindroom.usage.storage import COMPACTED_REQUESTS_METADATA_KEY, run_usage_snapshot
 from tests.approval_continuation_helpers import resume_agent_attempt
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
-from tests.fakes.summary_model import summary_model
+from tests.fakes.summary_model import formatted_summary, summary_model
 from tests.history_helpers import (
     TEST_AGENT_SCOPE,
     TOOL_RESULT,
@@ -125,7 +125,11 @@ def _personal_fallback(config: Config, monkeypatch: pytest.MonkeyPatch) -> tuple
     config.models[alias] = ModelConfig(provider="codex", id="gpt-6.2-sol", context_window=100_000)
     refusal = ModelSafeguardRefusal(provider="openai", usage=MessageMetrics())
     primary = summary_model(refusal, provider="openai")
-    fallback = summary_model("Summary from personal fallback", model_id="gpt-6.2-sol", provider="codex")
+    fallback = summary_model(
+        formatted_summary("Summary from personal fallback"),
+        model_id="gpt-6.2-sol",
+        provider="codex",
+    )
     install_model_providers(monkeypatch, {"summary": primary, alias: fallback})
     build_model = Mock(wraps=registry.build_single_model_provider)
     monkeypatch.setattr(registry, "build_single_model_provider", build_model)
@@ -770,7 +774,7 @@ async def test_scoped_compaction_after_resume_keeps_the_run_local_summary(
     # The first leg's folds were run-local; only the resume's folds reached the scope.
     rows = summary_rows_of(agent.store, TEST_AGENT_SCOPE.key)
     assert [row.summary for row in rows] == [
-        f"SUMMARY-{number}" for number in range(local_summaries + 1, len(summary_calls.inputs) + 1)
+        formatted_summary(f"SUMMARY-{number}") for number in range(local_summaries + 1, len(summary_calls.inputs) + 1)
     ]
 
 
@@ -895,7 +899,7 @@ async def test_failed_mid_turn_compaction_checkpoints_only_safe_approval_replay(
     # In the expansion case the recap is smaller than all history, but larger than the run it replaces.
     _pad_checkpoint_history(agent, start=int(expanding))
     if expanding:
-        summary_calls.summary = "Verbose historical recap. " * 18
+        summary_calls.summary = formatted_summary("Verbose historical recap. " * 18)
     _install_checkpoint_summary_model(monkeypatch)
 
     async def fail_second_chunk(**kwargs: Any) -> str:  # noqa: ANN401
@@ -924,7 +928,7 @@ async def test_failed_mid_turn_compaction_checkpoints_only_safe_approval_replay(
         assert resumed.portable_replay is portable_replay
         assert paused_request.native_compaction is None
         assert resumed.native_compaction is None
-    expected_summaries = ["SUMMARY-1"] if portable_replay else []
+    expected_summaries = [formatted_summary("SUMMARY-1")] if portable_replay else []
     assert [row.summary for row in summary_rows_of(agent.store, TEST_AGENT_SCOPE.key)] == expected_summaries
     assert [compaction_summary_text(m) for m in _summaries(resumed.messages) if m.from_history] == expected_summaries
     resumed_history = [m.content for m in resumed.messages if m.from_history and not is_compaction_summary(m)]
@@ -969,16 +973,17 @@ async def test_approval_resume_keeps_saved_checkpoint_beside_newly_capped_histor
     monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", reload_and_fail_second_chunk)
     with live_config_context(lambda: current):
         paused = await _pause(agent)
-    assert "SUMMARY-1" in summary_calls.inputs[1]
+    expected_summary = formatted_summary("SUMMARY-1")
+    assert expected_summary in summary_calls.inputs[1]
     assert "q2" in summary_calls.inputs[1]
-    assert [row.summary for row in summary_rows_of(agent.store, TEST_AGENT_SCOPE.key)] == ["SUMMARY-1"]
+    assert [row.summary for row in summary_rows_of(agent.store, TEST_AGENT_SCOPE.key)] == [expected_summary]
     assert folds_of(agent.store, TEST_AGENT_SCOPE.key) == []
 
     finished = await _resume(replace(agent, config=current), paused)
 
     assert finished.status is RunStatus.completed
     [summary] = _summaries(model.requests[-1].messages)
-    assert compaction_summary_text(summary) == "SUMMARY-1"
+    assert compaction_summary_text(summary) == expected_summary
     assert [m.content for m in model.requests[-1].messages if m.from_history and m is not summary] == ["q3", "a3"]
 
 
@@ -1059,7 +1064,7 @@ async def test_failed_mid_turn_compaction_keeps_pruned_output_recallable_on_appr
     assert "read_tool_output" in placeholder.get_content_string()
     [recall] = [m for m in after_lookup.messages if m.role == "tool" and m.tool_call_id == "recall"]
     assert raw in recall.get_content_string()
-    expected = ["SUMMARY-1", "SUMMARY-2"] if fold_before_approval else []
+    expected = [formatted_summary(f"SUMMARY-{number}") for number in (1, 2)] if fold_before_approval else []
     assert [row.summary for row in summary_rows_of(agent.store, TEST_AGENT_SCOPE.key)] == expected
 
 
