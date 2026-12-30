@@ -103,9 +103,16 @@ If MindRoom cannot write a required key there, make `.env` writable, supply a ke
 
 ### API without Matrix
 
-Run `mindroom run --no-matrix` to serve [the OpenAI-compatible API](https://docs.mindroom.chat/configuration/#dashboard-and-api) without pairing, bot accounts, or rooms.
+Start the OpenAI-compatible API on your computer without pairing, bot accounts, or rooms:
+
+```bash
+uvx mindroom run --no-matrix --api-host 127.0.0.1
+```
+
+If `mindroom` is already on your PATH, omit `uvx`.
 Give this mode a `--storage-path` of its own: it refuses a storage that holds Matrix accounts, and `mindroom run` with its default password accounts cannot start on a storage this mode used.
 This mode requires the API and cannot be installed with `--service`.
+See [OpenAI-compatible API setup](https://docs.mindroom.chat/openai-api/#setup) to configure authentication and send a request.
 
 ### Debug logging
 

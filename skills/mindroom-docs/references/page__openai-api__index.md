@@ -11,7 +11,8 @@ For runs that continue after the client disconnects or the server restarts, use 
 
 ### 1. Choose authentication
 
-Add one of these to the `.env` beside your `config.yaml` (`~/.mindroom/.env` on a fresh install):
+For a direct install, add one of these settings to the `.env` beside your `config.yaml` (`~/.mindroom/.env` by default on a fresh install).
+For a container, pass the setting in the [container environment](https://docs.mindroom.chat/deployment/docker/#environment-variables).
 
 ```bash
 # Require API keys (recommended)
@@ -27,11 +28,9 @@ A client that reaches an unauthenticated `/v1` by another host name, such as Lib
 
 ### 2. Start MindRoom
 
-For an API-only setup, follow [API without Matrix](https://docs.mindroom.chat/cli/#api-without-matrix); otherwise, start MindRoom with:
-
-```bash
-uv run mindroom run
-```
+For an API-only setup, follow [API without Matrix](https://docs.mindroom.chat/cli/#api-without-matrix); otherwise, use the startup instructions for [your deployment](https://docs.mindroom.chat/deployment/).
+Restart a direct install if MindRoom was already running when you edited `.env`.
+If you changed the environment passed to a running container, recreate the container to apply it.
 
 The API is served by the bundled dashboard/API server at `http://localhost:8765/v1/`; change the port with `--api-port`, and note that `--no-api` turns the API off.
 
@@ -70,20 +69,21 @@ MindRoom implements `GET /v1/models` and `POST /v1/chat/completions`.
 
 ### LibreChat
 
+Set `MINDROOM_OPENAI_API_KEY` in LibreChat's environment to one of your `OPENAI_COMPAT_API_KEYS`.
 Add to `librechat.yaml`:
 
 ```yaml
 endpoints:
   custom:
     - name: "MindRoom"
-      apiKey: "${MINDROOM_API_KEY}"
+      apiKey: "${MINDROOM_OPENAI_API_KEY}"
       baseURL: "http://localhost:8765/v1"
       models:
-        default: ["general"]
+        default: ["mind"]
         fetch: true
       modelDisplayLabel: "MindRoom"
       titleConvo: true
-      titleModel: "general"
+      titleModel: "mind"
       dropParams: ["stop", "frequency_penalty", "presence_penalty", "top_p"]
       headers:
         X-Session-Id: "{{LIBRECHAT_BODY_CONVERSATIONID}}"

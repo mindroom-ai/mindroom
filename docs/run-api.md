@@ -5,12 +5,13 @@ icon: lucide/play
 # Run API
 
 Use the Run API to start one agent without a Matrix room and follow its work from a separate connection.
-Start `mindroom run --no-matrix` if you do not have a Matrix server, and use the same [bearer keys and requester mappings](openai-api.md) as for chat completions.
+If you do not have a Matrix server, follow [API without Matrix](cli.md#api-without-matrix).
+Use the same [bearer keys and requester mappings](openai-api.md) as for chat completions.
 Choose an agent offered by `/v1/models`; teams and `auto` are not supported.
 
 | Request | What it does |
 | --- | --- |
-| `POST /v1/runs` with `{"agent":"general","input":"Review this change"}` | Starts the run and returns it with `202 Accepted`. |
+| `POST /v1/runs` with `{"agent":"mind","input":"Review this change"}` | Starts the run and returns it with `202 Accepted`. |
 | `GET /v1/runs/{id}` | Returns the state, pending `approvals`, answer or error, known cost in USD, restart count, and last event number. |
 | `GET /v1/runs/{id}/events` | Replays stored events and follows new ones until the run ends. |
 | `POST /v1/runs/{id}/cancel` | Stops further work on the run; repeating it is safe and does not change an ended run. |
