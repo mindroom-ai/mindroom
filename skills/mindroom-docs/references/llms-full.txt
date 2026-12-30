@@ -32222,18 +32222,20 @@ Always back up configuration and persistent storage before replacing the running
 
 ## OpenAI audio model retirements in early 2027
 
-Update explicit pins that use OpenAI before the shutdown dates in the [OpenAI deprecation calendar](https://developers.openai.com/api/docs/deprecations); upgrading MindRoom does not replace those pins.
+Update explicit OpenAI pins in the speech settings below before the shutdown dates in the [OpenAI deprecation calendar](https://developers.openai.com/api/docs/deprecations); upgrading MindRoom does not replace those pins.
 Leave self-hosted model IDs such as `whisper-1` and custom aliases unchanged; if a proxy forwards an alias to OpenAI, check the model it maps to upstream.
 
 ### Where to check
 
 - In the dashboard's [Tools tab](https://docs.mindroom.chat/dashboard/#tools), check saved settings in each applicable scope, then check inline overrides in [`defaults.tools` and `agents.<name>.tools`](https://docs.mindroom.chat/tools/#how-settings-combine): [`matrix_voice_message`](https://docs.mindroom.chat/tools/matrix-and-attachments/#matrix_voice_message) `model`, and [`openai`](https://docs.mindroom.chat/tools/ai-and-generation/#openai) `text_to_speech_model` and `transcription_model`.
   The dashboard edits those inline settings under [Settings → Tools and workers](https://docs.mindroom.chat/dashboard/#settings) for defaults and under [Agents → Tools](https://docs.mindroom.chat/dashboard/#agents) for individual agents.
+- For generated personal agents, check [`personal_agents.<template>.agent.tools` and `personal_agents.<template>.users.<user>.tools`](https://docs.mindroom.chat/personal-agents/#configuration) in [Settings → Personal rooms](https://docs.mindroom.chat/dashboard/#settings) or YAML.
+  A per-user `tools` list replaces the template's entire list; generated agents are read-only in the dashboard.
 - In the dashboard's [Voice tab](https://docs.mindroom.chat/dashboard/#voice) or YAML, check [`voice.stt.model`](https://docs.mindroom.chat/voice/#configuration-reference) and `calls.profiles.<name>`: `model` on [Realtime profiles](https://docs.mindroom.chat/voice-calls/#realtime-profile-fields), and `stt.model` and `tts.model` on [cascaded profiles](https://docs.mindroom.chat/voice-calls/#cascaded-profile-fields), not the cascaded profile's top-level `model` (the chat model alias).
 
 ### What to replace
 
-| OpenAI shutdown | Use | Retiring OpenAI IDs | Replacement |
+| OpenAI shutdown | Use | Retiring OpenAI IDs | Recommended destination |
 | --- | --- | --- | --- |
 | Jan 6, 2027 | Text-to-speech | `tts-1`, `tts-1-hd`, `gpt-4o-mini-tts`, `gpt-4o-mini-tts-2025-03-20`, `gpt-4o-mini-tts-2025-12-15` | `gpt-realtime-2.1-mini` |
 | Jan 20, 2027 | Realtime | `gpt-realtime`, `gpt-realtime-2025-08-28`, `gpt-4o-realtime` | `gpt-realtime-2.1` |
@@ -32241,17 +32243,20 @@ Leave self-hosted model IDs such as `whisper-1` and custom aliases unchanged; if
 | Jan 20, 2027 | Transcription | `gpt-4o-mini-transcribe-2025-03-20` | `gpt-transcribe` |
 | Feb 26, 2027 | Transcription | `whisper-1`, `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`, `gpt-4o-mini-transcribe-2025-12-15`, `gpt-4o-transcribe-diarize` | `gpt-transcribe` |
 
+These are migration destinations for the speech settings above, not necessarily OpenAI's direct replacements: the published replacement for `gpt-4o-mini-transcribe-2025-03-20` is `gpt-4o-mini-transcribe-2025-12-15`, which also retires on February 26, 2027.
+
 When moving TTS to Realtime, check the [OpenAI tool's supported formats and voices](https://docs.mindroom.chat/tools/ai-and-generation/#openai), [Matrix voice-note formats, voices, and `ffmpeg`/`ffprobe` requirements](https://docs.mindroom.chat/tools/matrix-and-attachments/#matrix_voice_message), and [cascaded TTS options and speaking-rate limits](https://docs.mindroom.chat/voice-calls/#cascaded-profile-fields).
 
 ### Transcription compatibility
 
-The table lists OpenAI's replacement model, not a drop-in configuration change: the [transcription endpoint](https://developers.openai.com/api/reference/resources/audio/subresources/transcriptions/methods/create) documents `json` for `gpt-transcribe`, and `gpt-live-transcribe` does not support that endpoint.
+The [OpenAI transcription endpoint](https://developers.openai.com/api/reference/resources/audio/subresources/transcriptions/methods/create) documents `json` for `gpt-transcribe`, and `gpt-live-transcribe` does not support that endpoint.
 
 - **OpenAI toolkit:** Changing `transcription_model` or clearing its pin is not enough on MindRoom versions where `openai_transcribe_audio()` always requests the `text` response format.
   Use a MindRoom version whose toolkit requests and reads JSON for `gpt-transcribe`, or use another transcription tool.
 - **`voice.stt`:** When switching to `gpt-transcribe`, remove any `extra_kwargs.response_format` override (such as `diarized_json` or `verbose_json`) or set it to `json`.
   Remove legacy options such as `timestamp_granularities`, `known_speaker_names`, and `known_speaker_references`, and omit the old `language` hint to let OpenAI detect the language.
-  If a dictation or call-transcription client supplies its own `language` hint, omit it too unless your MindRoom version sends it as `languages`.
+  Set [`calls.transcripts.languages`](https://docs.mindroom.chat/voice-calls/#call-transcripts) to `[]`: MindRoom sends the first entry as `language` even if `voice.stt.extra_kwargs` has no hint.
+  Omit any dictation client's `language` hint unless your MindRoom version sends it as `languages`.
 - **Cascaded call STT:** Use a MindRoom version with a LiveKit OpenAI adapter that requests JSON for `gpt-transcribe` (for example, `livekit-plugins-openai` 1.8.11).
   Do not copy raw OpenAI request fields such as `response_format` or `known_speaker_names` into `stt.extra_kwargs`; the keys there must be supported by the LiveKit adapter.
 
