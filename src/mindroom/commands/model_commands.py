@@ -124,7 +124,7 @@ def _set_thread_model(
     entity_names: tuple[str, ...],
     thread_id: str,
 ) -> str:
-    """Persist the override for the entities the requester may address and describe it for either command path."""
+    """Persist the override for eligible addressable entities and describe it for either command path."""
     set_thread_model_override(
         runtime_paths,
         thread_id=thread_id,
@@ -135,7 +135,8 @@ def _set_thread_model(
     )
     model = config.models[model_name]
     return (
-        f"✅ This thread now uses `{model_name}` ({model.provider} {model.id}) for the agents and teams you may address.\n"
+        f"✅ This thread now uses `{model_name}` ({model.provider} {model.id}) "
+        "for the agents and teams you may address that are allowed to use it.\n"
         "Use `/model reset` to restore room-level model selection."
     )
 

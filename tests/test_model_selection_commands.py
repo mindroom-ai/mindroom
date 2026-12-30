@@ -1147,8 +1147,8 @@ async def test_thread_override_must_suit_every_joined_addressable_entity(tmp_pat
         "model": "expensive@high",
     }
 
-    async def submit() -> dict:
-        _, result = await handle_structured_model_command(
+    async def submit() -> tuple[str, str]:
+        text, result = await handle_structured_model_command(
             {"io.mindroom.model_selection": metadata},
             client=client,
             get_config=lambda: config,
@@ -1160,15 +1160,18 @@ async def test_thread_override_must_suit_every_joined_addressable_entity(tmp_pat
             command_event_id="$command",
         )
         assert result is not None
-        return result["io.mindroom.model_selection_result"]
+        return text, result["io.mindroom.model_selection_result"]["status"]
 
-    assert (await submit())["status"] == "applied"  # Helper is not in this room's picker scope.
+    text, status = await submit()
+    assert status == "applied"  # Helper is not in this room's picker scope.
+    assert "for the agents and teams you may address that are allowed to use it." in text
     assert resolved_thread_models(config, paths) == {"helper": "cheap", "restricted": "expensive@high"}
     worker_scope = ModelScope(entity="worker", room_id=ROOM, thread_id="$root")
     assert resolve_turn_model(config, paths, worker_scope, None).model_name == "expensive@high"
     helper = registry.current_id("helper").full_id
     client.joined_members.return_value = joined_response(client.user_id, OTHER, restricted, helper)
-    assert (await submit())["status"] == "rejected"
+    _, status = await submit()
+    assert status == "rejected"
     assert resolved_thread_models(config, paths) == {"helper": "cheap", "restricted": "expensive@high"}
     assert _run_model_command(config, "reset", OTHER, members_synced=False).startswith("✅")
     assert resolved_thread_models(config, paths) == {"helper": "default", "restricted": "default"}
