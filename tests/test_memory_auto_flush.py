@@ -8,7 +8,7 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -69,6 +69,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     import httpx
+    import httpx2
 
     from mindroom.constants import RuntimePaths
     from mindroom.contacts.store import ContactStatus
@@ -2176,10 +2177,10 @@ async def test_service_rechecks_logging_after_a_held_model_request(
     response = load_golden(FIXTURE_ROOT / "openai_chat" / "plain_turn.json")["response_raw"]
     wire = Wire(lambda _: encoded_response(response))
 
-    async def send(*args: object, **kwargs: object) -> httpx.Response:
+    async def send(request: httpx2.Request, **kwargs: Any) -> httpx2.Response:  # noqa: ANN401 - HTTPX send options
         entered.set()
         await release.wait()
-        return await wire.client.send(*args, **kwargs)
+        return await wire.client.send(request, **kwargs)
 
     async def run_passes(worker: _MemoryAutoFlushWorker) -> None:
         worker.clock = clock
