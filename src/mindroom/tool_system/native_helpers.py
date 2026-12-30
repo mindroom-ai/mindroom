@@ -14,7 +14,9 @@ from urllib.parse import quote
 import httpx
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+
+    from duckdb import Statement
 
     from mindroom.tool_system.tool_function import ToolFunction
 
@@ -175,9 +177,39 @@ def escape_sql_literal(value: str) -> str:
     return value.replace("'", "''")
 
 
-def first_sql_statement(query: str) -> str:
-    """Strip backticks and keep only the first semicolon-delimited SQL statement."""
-    return query.replace("`", "").split(";")[0].strip()
+def first_sql_statement(query: str, parse: Callable[[str], list[Statement]]) -> str:
+    """Keep the first DuckDB statement and unwrap backticks only around the whole query."""
+    import duckdb  # noqa: PLC0415 - keep DuckDB optional for non-SQL toolkits
+
+    sql = query.strip()
+    for wrapper in ("```", "`"):
+        if sql.startswith(wrapper) and sql.endswith(wrapper):
+            sql = sql.removeprefix(wrapper).removesuffix(wrapper).strip()
+            break
+
+    if sql.startswith(";"):
+        return ""
+    if ";" not in sql:
+        return sql
+
+    # Keep the separator so DuckDB can normalize Unicode spaces immediately before it.
+    sql_bytes = sql.encode("utf-8")
+    end = next(
+        (
+            offset + 1
+            for offset, token in duckdb.tokenize(sql)
+            if token == duckdb.token_type.operator and sql_bytes.startswith(b";", offset)
+        ),
+        len(sql_bytes),
+    )
+    try:
+        statements = parse(sql_bytes[:end].decode("utf-8"))
+    except duckdb.ParserException:
+        # The parser may recognize quoted text that the tokenizer split at an internal semicolon.
+        if end == len(sql_bytes):
+            raise
+        statements = parse(sql)
+    return statements[0].query.strip() if statements else ""
 
 
 def require_non_empty(value: str | None, field_name: str) -> str:
