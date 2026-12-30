@@ -133,7 +133,14 @@ from mindroom.run_storage import (
     persist_into,
     without_terminal_record,
 )
-from mindroom.timing import DispatchPipelineTiming, emit_timing_event, timed, timed_block, timing_scope
+from mindroom.timing import (
+    emit_timing_event,
+    mark_pipeline_timing,
+    start_first_model_preparation,
+    timed,
+    timed_block,
+    timing_scope,
+)
 from mindroom.tool_jobs.execution import offered_definitions
 from mindroom.tool_jobs.notices import turn_start_job_context_messages
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled
@@ -182,6 +189,7 @@ if TYPE_CHECKING:
     from mindroom.owner_run_options import OwnerRunEffects
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
     from mindroom.response_turn import TurnRunState
+    from mindroom.timing import DispatchPipelineTiming
     from mindroom.tool_system.events import ToolTraceEntry
     from mindroom.tool_system.owner_tools import OwnerToolOffer
     from mindroom.tool_system.tool_function import ToolFunction
@@ -769,12 +777,6 @@ def _agent_response_scope(ctx: ResponseTurnContext, config: Config) -> Iterator[
             timing_scope.reset(token)
 
 
-def _mark_pipeline_timing(pipeline_timing: DispatchPipelineTiming | None, label: str) -> None:
-    """Record one dispatch timing mark when turn-level timing is available."""
-    if pipeline_timing is not None:
-        pipeline_timing.mark(label)
-
-
 def _turn_system_messages(
     build: AgentBuild,
     ctx: ResponseTurnContext,
@@ -1047,7 +1049,7 @@ class _PreparedAgentPrompt:
 
 
 @timed("system_prompt_assembly")
-async def _prepare_agent_and_prompt(
+async def _prepare_agent_and_prompt(  # noqa: PLR0915 - timing marks border the actual preparation work
     ctx: ResponseTurnContext,
     *,
     runtime_paths: RuntimePaths,
@@ -1066,12 +1068,14 @@ async def _prepare_agent_and_prompt(
     pipeline_timing = ctx.pipeline_timing
     owns_scoped_replay = scope_context is not None and ctx.usage_kind is None
 
+    startup = start_first_model_preparation(pipeline_timing, "provider_setup_start")
     runtime_model, provider, reusable_build = await _turn_model_and_provider(
         ctx,
         config,
         runtime_paths,
         on_model_resolved,
     )
+    mark_pipeline_timing(startup, "provider_setup_ready")
 
     def _build_agent() -> tuple[TurnModel, AgentBuild]:
         """Build the agent off the event loop (#1260): it walks workspace scaffolding and reads context files."""
@@ -1111,8 +1115,9 @@ async def _prepare_agent_and_prompt(
     current_turn_prompt = _compose_current_turn_prompt(raw_prompt=ctx.prompt, model_prompt=ctx.model_prompt)
     if (child := running_child_run()) is not None and child.release_start_slot is not None:
         child.release_start_slot()  # Memory recall can wait on a network request.
+    mark_pipeline_timing(startup, "prompt_prepare_start")
     if parallel_branches:
-        _mark_pipeline_timing(pipeline_timing, "prompt_branches_start")
+        mark_pipeline_timing(pipeline_timing, "prompt_branches_start")
         with timed_block(
             "system_prompt_assembly.memory_agent_join",
             parallel=True,
@@ -1132,19 +1137,20 @@ async def _prepare_agent_and_prompt(
                     pipeline_timing=pipeline_timing,
                 )
             finally:
-                _mark_pipeline_timing(pipeline_timing, "prompt_branches_ready")
+                mark_pipeline_timing(pipeline_timing, "prompt_branches_ready")
     else:
-        _mark_pipeline_timing(pipeline_timing, "memory_prepare_start")
+        mark_pipeline_timing(pipeline_timing, "memory_prepare_start")
         prompt_parts = await _prepare_turn_memory(
             ctx,
             config,
             runtime_paths,
             memory_conversation,
         )
-        _mark_pipeline_timing(pipeline_timing, "memory_prepare_ready")
-        _mark_pipeline_timing(pipeline_timing, "agent_build_start")
+        mark_pipeline_timing(pipeline_timing, "memory_prepare_ready")
+        mark_pipeline_timing(pipeline_timing, "agent_build_start")
         runtime_model, build = await build_agent_off_loop(_build_agent, agent_name=agent_name)
-        _mark_pipeline_timing(pipeline_timing, "agent_build_ready")
+        mark_pipeline_timing(pipeline_timing, "agent_build_ready")
+    mark_pipeline_timing(startup, "prompt_prepare_ready")
 
     meter_instructions = context_meter_instructions(
         config,
@@ -1275,7 +1281,7 @@ async def _prepare_agent_run_context(
     ctx = continuation.attempt_context(ctx, folded=run.record.prompt_folded)
     pipeline_timing = ctx.pipeline_timing
     if pipeline_timing is not None:
-        pipeline_timing.mark("ai_prepare_start", overwrite=True)
+        pipeline_timing.mark_ai_prepare()
     if (
         (ctx.delegation_depth == 0 or running_child_job_turn() is not None)
         and ctx.agent_mode != "minimal"

@@ -146,7 +146,7 @@ from mindroom.teams.formation import select_ad_hoc_team_mode
 from mindroom.teams.members import allow_direct_private_team_agents
 from mindroom.teams.spec import TeamMode
 from mindroom.thread_models import set_thread_model_override
-from mindroom.timing import bind_reply_pipeline_timing, timed
+from mindroom.timing import bind_reply_pipeline_timing, mark_pipeline_timing, timed
 from mindroom.tool_jobs.conversation import unheld_jobs
 from mindroom.tool_jobs.follow_ups import (
     follow_up_envelope,
@@ -1726,6 +1726,9 @@ class ResponseRunner:
             extra_content["msgtype"] = "m.notice"
         if handle.reply_model is not None:
             extra_content.update(streaming_ai_run_content(handle.reply_model))
+        timing = request.pipeline_timing
+        if timing is not None:
+            timing.mark("placeholder_send_start")
         try:
             placeholder_event_id = await self.deps.delivery_gateway.send_text(
                 SendTextRequest(
@@ -1751,9 +1754,9 @@ class ResponseRunner:
             # The reply's rule wrote no create, as after a Stop or once the reply's event is already bound; the rule
             # decided the reply, and the turn goes on without a placeholder.
             return None
-        if placeholder_event_id is not None and request.pipeline_timing is not None:
-            request.pipeline_timing.mark("placeholder_sent")
-            request.pipeline_timing.mark_first_visible_reply("placeholder")
+        if placeholder_event_id is not None and timing is not None:
+            timing.mark("placeholder_sent")
+            timing.mark_first_visible_reply("placeholder")
         return placeholder_event_id
 
     async def _prepare_claimed_request(
@@ -2212,7 +2215,10 @@ class ResponseRunner:
         self.locked.start_stop_button(request, new_placeholder_event_id or existing_event_id(request))
 
         async def prepare_turn() -> _LockedTurn | SourceFate | _TerminalClaimedSource:
+            timing = request.pipeline_timing
             try:
+                if timing is not None:
+                    timing.mark("claimed_prepare_start")
                 prepared = await self._prepare_claimed_request(
                     request,
                     placeholder_event_id=new_placeholder_event_id,
@@ -2235,10 +2241,14 @@ class ResponseRunner:
                     if notice is not None:
                         await self._settle_fixed_reply(prepared, notice, response_kind=response_kind)
                         return Owned()
+                if timing is not None:
+                    timing.mark("system_enrichment_start")
                 prepared = await self.deps.request_preparer.with_system_enrichment(
                     prepared,
                     target_member_names=member_names or None,
                 )
+                if timing is not None:
+                    timing.mark("system_enrichment_ready")
                 if team is None:
                     assert runtime_model is not None
                     return await self._prepare_agent_turn(
@@ -3156,6 +3166,8 @@ class ResponseRunner:
         store = (
             self.deps.runtime.orchestrator.workflow_engine.store if replay and not request.requires_model_loop else None
         )
+        timing = request.pipeline_timing
+        mark_pipeline_timing(timing, "turn_plan_start")
         saved = await asyncio.to_thread(store.run_at_origin, origin) if store is not None else None
         resolve = partial(resolve_turn_plan, participation=participation, replay=replay)
         plan = None if saved else await resolve(self.deps.tool_runtime, request, runtime_model, execution_identity)
@@ -3165,8 +3177,8 @@ class ResponseRunner:
             if selection or (plan and plan.model_name)
             else await self._cold_cache_model(request, runtime_model=runtime_model, thread_id=request.thread_id)
         )
-        if request.pipeline_timing is not None:
-            request.pipeline_timing.mark("response_runtime_start")
+        if timing is not None:
+            timing.mark("response_runtime_start")
         runtime = await self.prepare_response_runtime(
             normalized_request,
             show_tool_calls=self._turn_show_tool_calls(),
@@ -3177,8 +3189,8 @@ class ResponseRunner:
         if plan is not None:
             runtime = replace(runtime, planned_agent_mode=plan.agent_mode, routing_metadata=plan.routing_metadata)
         self._set_span_reply_model(runtime.active_model_name if selection is None else None)
-        if request.pipeline_timing is not None:
-            request.pipeline_timing.mark("response_runtime_ready")
+        if timing is not None:
+            timing.mark("response_runtime_ready")
         # The other side drives a contact turn, so it writes no long-term memory.
         queue_memory_persistence = (
             None
@@ -3244,6 +3256,8 @@ class ResponseRunner:
                 transient_enrichment_items=await with_room_tree(ctx.transient_enrichment_items, runtime.tool_context),
             )
             ctx = await self._with_room_activity(ctx)
+            if pipeline_timing is not None:
+                pipeline_timing.mark("room_context_ready")
             response_stream = stream_agent_response(ctx, self.deps.runtime_paths, self.deps.runtime.config, sinks=sinks)
             async with closing_async_stream(response_stream):
                 async for chunk in response_stream:

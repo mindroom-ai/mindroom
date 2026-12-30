@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from itertools import count
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock
 
 import pytest
 
+from mindroom import timing as timing_module
 from mindroom.ai import TurnResult, ai_response, stream_agent_response
 from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
+from mindroom.config.memory import MemoryConfig
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.history.turn_recorder import TurnRecorder
@@ -20,7 +25,7 @@ from mindroom.timing import DispatchPipelineTiming
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
 from tests.scripted_agent_helpers import stored_runs, streamed_text
-from tests.support.turn_mocks import install_model_providers, make_turn_context
+from tests.support.turn_mocks import install_model_providers, make_turn_context, make_visible_message
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -33,6 +38,7 @@ def _config(tmp_path: Path) -> Config:
     return bind_runtime_paths(
         Config(
             agents={"general": AgentConfig(display_name="General")},
+            memory=MemoryConfig(backend="none"),
             models={"default": ModelConfig(provider="openai", id="test-model")},
         ),
         resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path),
@@ -156,22 +162,55 @@ async def test_the_turn_recorder_holds_the_run_id_of_the_attempt_that_answered(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("with_visible_history", [False, True])
 async def test_stream_agent_response_retries_once_after_empty_completed_stream(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    with_visible_history: bool,
 ) -> None:
     """One empty completed stream triggers exactly one fresh streaming attempt."""
     config = _config(tmp_path)
     model = ScriptedModel([answer(""), answer("Recovered", chunk=len("Recovered"))])
     install_model_providers(monkeypatch, {"default": model})
     timing = DispatchPipelineTiming(source_event_id="$event", room_id="!room")
+    ticks = count(1)
+    monkeypatch.setattr(timing_module, "time", SimpleNamespace(perf_counter=lambda: float(next(ticks))))
+    timing.marks["placeholder_sent"] = 0.0
 
-    chunks = await _stream(config, pipeline_timing=timing)
+    chunks = await _stream(
+        config,
+        pipeline_timing=timing,
+        reply_to_event_id="$event",
+        thread_history=(make_visible_message(event_id="$earlier", body="Earlier context"),)
+        if with_visible_history
+        else (),
+    )
 
     assert streamed_text(chunks) == ["Recovered"]
     assert len(model.requests) == 2
     assert timing.marks["first_model_request_sent"] < timing.marks["model_request_sent"]
     assert len(stored_runs(config, runtime_paths_for(config), "session-1")) == 1
+
+    marks = timing.marks
+    assert marks["scope_session_load_start"] < marks["scope_session_load_ready"] < marks["first_ai_prepare_start"]
+    assert (
+        marks["provisional_request_ready"] < marks["static_request_sizing_start"] < marks["static_request_sizing_ready"]
+    )
+    assert marks["execution_prepare_ready"] < marks["first_model_request_sent"] < marks["history_ready"]
+    logger = Mock()
+    timing.emit_summary(logger, outcome="completed")
+    fields = logger.info.call_args.kwargs
+    assert fields["diag_placeholder_to_ai_prepare_ms"] == marks["first_ai_prepare_start"] * 1000
+    assert fields["diag_placeholder_to_first_model_run_ms"] == marks["first_model_request_sent"] * 1000
+    assert fields["diag_ai_prepare_to_first_model_run_ms"] == (
+        fields["diag_placeholder_to_first_model_run_ms"] - fields["diag_placeholder_to_ai_prepare_ms"]
+    )
+    assert (
+        fields["diag_execution_ready_to_first_model_run_ms"]
+        == (marks["first_model_request_sent"] - marks["execution_prepare_ready"]) * 1000
+    )
+    assert ("diag_unseen_context_refresh_ms" in fields) is with_visible_history
 
 
 @pytest.mark.asyncio
