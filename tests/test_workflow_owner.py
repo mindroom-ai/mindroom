@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+import time
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -21,6 +22,7 @@ from mindroom.config.agent import TeamConfig
 from mindroom.config.models import ToolConfigEntry
 from mindroom.custom_tools import workflow as workflow_module
 from mindroom.custom_tools.workflow import WorkflowTools
+from mindroom.event_journal.replies import ReplyStopped
 from mindroom.event_journal.store import ToolJobStore
 from mindroom.history.session_context import resolve_bound_team_scope
 from mindroom.message_target import MessageTarget
@@ -32,6 +34,7 @@ from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.launch_contract import WORKFLOW_INITIAL_CONTINUATION
 from mindroom.script_runs.models import ScriptRunState
 from mindroom.script_runs.reasons import RUNTIME_RESTARTED
+from mindroom.tool_jobs.client_cancel import cancel_stopped_reply_jobs
 from mindroom.tool_jobs.execution import with_job_admission
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_jobs.runtime import call_job_id, legacy_call_job_id
@@ -48,6 +51,7 @@ from mindroom.workflow_runs.models import NodeProtection, NodeRequest, WorkflowN
 from mindroom.workflow_runs.peers import visible_messages
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunStoreError
 from tests.access_schema_support import OBSERVER_USER_ID, member_event, membership_index, with_responder_access
+from tests.reply_span_helpers import reply_span
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.tool_job_helpers import job_actor, toolkit_job_tools, wait_for_status
 from tests.workflow_helpers import CallFailed, HeldWrite, WorkflowStack, set_run, tool_args, workflow_stack
@@ -389,6 +393,57 @@ async def test_pass_that_judged_a_run_before_a_job_took_it_starts_no_attempt_for
     )
     operating.set()
     await stack.until(lambda: _run(stack).attempt == 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["reply", "job"])
+async def test_workflow_waiting_to_continue_is_owned_by_its_job_not_the_reply(
+    stack: WorkflowStack,
+    stop: str,
+) -> None:
+    """A workflow started in a reply can outlive it, but cancelling the workflow job prevents another attempt."""
+    principal = stack.jobs.journal.principal("watcher@test")
+    async with reply_span(
+        principal,
+        source_event_id="$workflow-source",
+        room_id=stack.context.room_id,
+        entity_name="watcher",
+    ) as span:
+        handle = await _started(stack)
+    job_id = handle["job_id"]
+    accepted = stack.jobs.retained_job(job_id)
+    assert accepted is not None
+    assert accepted.reply_id is None
+
+    await stack.restart()
+    assert [job.job_id for job in stack.jobs.awaiting_continuation()] == [job_id]
+    assert await stack.recover() == []
+    if stop == "job":
+        await stack.call("job", action="cancel", job_id=job_id)
+        job = await _ended_job(stack, job_id)
+        assert await stack.maintain() == []
+        assert (job.status, _run(stack).state, _run(stack).attempt, stack.scripts.launched) == (
+            "cancelled",
+            WorkflowRunState.CANCELLED,
+            1,
+            [],
+        )
+    else:
+        principal = stack.jobs.journal.principal("watcher@test")
+        recorded = await principal.replies.stop(span.reply_id, receipt_order=1, now_ns=time.time_ns())
+        assert recorded is not None
+        assert ReplyStopped(span.reply_id) in recorded.post_commit
+        await cancel_stopped_reply_jobs(stack.context.runtime_paths, span.reply_id)
+        assert [job.job_id for job in stack.jobs.awaiting_continuation()] == [job_id]
+        await stack.next_primary()
+        await stack.finish_attempt(result="the report")
+        job = await _ended_job(stack, job_id)
+        assert (job.status, await stack.collect(job), _run(stack).attempt, len(stack.scripts.launched)) == (
+            "completed",
+            "the report",
+            2,
+            1,
+        )
 
 
 @pytest.mark.asyncio
