@@ -226,7 +226,7 @@ def _ending(result: TurnResult, attempt: _Resumed, config: Config) -> _Ending:
     paused_failure = (
         attempt.paused is not None and failed_record is not None and failed_record.status is RunStatus.paused
     )
-    # Only the exact retained snapshot proves validation refused before a new provider dispatch.
+    # Only the exact retained snapshot proves the resume failed before a new provider dispatch.
     budget = turn_budget_quote(
         completed.record if completed else failed_record,
         config,

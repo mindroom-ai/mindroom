@@ -9,11 +9,12 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from shlex import quote
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 
-from mindroom import detached_run
+from mindroom import detached_run, response_turn
 from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE
 from mindroom.api import run_approvals, run_service
 from mindroom.api.app_state import app_state
@@ -48,6 +49,7 @@ from mindroom.prompts import SUBAGENT_RESTART_CONTINUATION_PROMPT
 from mindroom.providers import registry as provider_registry
 from mindroom.response_turn import PausedAttempt
 from mindroom.run_metadata_keys import MATRIX_SOURCE_EVENT_IDS_METADATA_KEY, PRIOR_USAGE_BY_RUN_METADATA_KEY
+from mindroom.run_storage import TerminalRecord
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.store import ConversationStore, persist_to
 from mindroom.session_storage.types import ConversationSession
@@ -77,6 +79,7 @@ if TYPE_CHECKING:
     from mindroom.event_journal.api_runs import ApiRun, EndState
     from mindroom.hooks.context import AfterAnswerContext, BeforeRequestContext
     from mindroom.llm.provider import ModelRequest, StreamEvent
+    from mindroom.llm.runs import AnyRunRecord
     from mindroom.tool_system.tool_function import ToolFunction
 
 
@@ -1233,6 +1236,96 @@ async def test_refusal_after_pause_retains_cost(tmp_path: Path, monkeypatch: pyt
             assert ended.state == "failed"
             assert error in (ended.error or "")
             assert ended.cost_usd == pytest.approx(0.00014)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("failure", ["priced-rebuild", "unpriced-rebuild", "load-session", "after-dispatch"])
+async def test_approval_failure_settles_only_verified_paused_usage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    """Failures before entering the stream use the exact pause; losing a dispatched request does not."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
+    config = gated_run_config()
+    config.agents["general"].access = ResponderAccessConfig(users=[PERSON])
+    config.models["fallback"] = ModelConfig(provider="ollama", id="fallback")
+    config.budgets = BudgetsConfig(monthly_limit_usd=0.10, fallback_model="fallback")
+    if failure == "unpriced-rebuild":
+        config.models["default"].pricing = None
+    dispatched = failure == "after-dispatch"
+    priced_pause = failure in {"priced-rebuild", "load-session"}
+    dropped = ProviderError("Disconnected after sending the request", provider="Ollama")
+    primary = ScriptedModel(
+        [calls(tool_call("read_file", "a", path="note"), metrics=usage(125_000, 0))]
+        + ([[raising(dropped)]] if dispatched else [])
+        + [answer("Primary.", usage(0, 0))],
+        identity=IDENTITY,
+    )
+    fallback = ScriptedModel(
+        [answer("Fallback.", usage(0, 0)), answer("Fallback.", usage(0, 0))],
+        identity=ModelIdentity(id="fallback", provider="Ollama"),
+    )
+    install_model_providers(monkeypatch, {"default": pipeline_provider(primary), "fallback": fallback})
+
+    monitor = BudgetMonitor(runtime_paths=paths, config_provider=lambda: config)
+    app = openai_compat_app(paths, budget_monitor=monitor)
+    async with api_run_runtime(tmp_path, paths, app=app, config=config) as (_, journal, service):
+        with registered_probe_tools():
+            await monitor._scan(requested=True)
+            await service.start()
+            row, _ = await service.submit(PERSON, PERSON, None, "general", "Read the note")
+            (approval,) = await wait_approvals(journal.api_runs, row)
+            with monkeypatch.context() as patch:
+                expected_error = _prepare_approval_resume_failure(patch, app, config, failure, primary)
+                assert await service.decide(row, approval["approval_id"], "approved", None) == "accepted"
+                ended = await wait_ended(journal.api_runs, row)
+            assert ended.state == "failed"
+            assert expected_error in (ended.error or "")
+            assert (len(primary.requests), len(fallback.requests)) == (2 if dispatched else 1, 0)
+            if not dispatched:
+                assert not any(event.kind == "tool_started" for event in await journal.api_runs.events(row.id, 0))
+            recount_requested = monitor._wake.is_set()
+            publish_api_config(app, config)
+            next_run, _ = await service.submit(PERSON, PERSON, None, "general", "Follow up")
+            assert (await wait_ended(journal.api_runs, next_run)).output == (
+                "Fallback." if priced_pause else "Primary."
+            )
+            assert ended.cost_usd == (pytest.approx(0.125) if priced_pause else None)
+            assert recount_requested is dispatched
+            await monitor._scan(requested=True)
+            assert monitor._spend_usd(PERSON) == pytest.approx(0.0 if failure == "unpriced-rebuild" else 0.125)
+            if priced_pause:
+                await _assert_fallback_dispatch(service)
+
+
+def _prepare_approval_resume_failure(
+    patch: pytest.MonkeyPatch,
+    app: FastAPI,
+    config: Config,
+    failure: str,
+    primary: ScriptedModel,
+) -> str:
+    if failure == "after-dispatch":
+        keep = TerminalRecord.keep
+
+        def lose_terminal(terminal: TerminalRecord[RunRecord], record: AnyRunRecord) -> None:
+            # Simulate missing terminal evidence at this consumer, not a failure to send the request.
+            if len(primary.requests) < 2:
+                keep(terminal, record)
+
+        patch.setattr(TerminalRecord, "keep", lose_terminal)
+        return "Disconnected"
+    if failure == "load-session":
+        patch.setattr(response_turn, "_load_scope_session", AsyncMock(side_effect=OSError("Cannot load session")))
+        return "Cannot load session"
+    reload = config.model_copy(deep=True)
+    reload.models["rebuild"] = ModelConfig(provider="ollama", id="rebuild")
+    reload.agents["general"].model = "rebuild"
+    # The new alias resolves, but the local builder has no provider for it.
+    publish_api_config(app, reload)
+    return "rebuild"
 
 
 @pytest.mark.asyncio

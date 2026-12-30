@@ -316,7 +316,7 @@ class _StreamingAttemptState:
     finished: bool = False
     # Until a continued run passes on an event, its paused row stays its record.
     snapshot_ready: bool = True
-    retained_refusal: RunRecord | None = None
+    refusal_metadata_record: RunRecord | None = None
     streamed_text: bool = False
     error: Exception | None = None
     login_fallback: FallbackLoginCapture = field(default_factory=FallbackLoginCapture)
@@ -1445,11 +1445,11 @@ async def _prepare_paused_agent_run(
                 runtime_paths,
             )
         except RuntimeError:
-            # Validation refused before starting a provider stream; the paused snapshot still stands.
-            state.retained_refusal = record
+            # Keep the existing failure metadata for a refused tool approval.
+            state.refusal_metadata_record = record
             raise
         decisions = approval_decisions(paused.calls, record.requirements, runtime_paths)
-        return resume_from_session(
+        events = resume_from_session(
             inputs.spec,
             record,
             decisions,
@@ -1464,6 +1464,8 @@ async def _prepare_paused_agent_run(
             compaction_requests=inputs.run.compaction_requests,
             tool_output_reader=inputs.run.tool_output_reader,
         )
+        run.paused_resume_entered = True
+        return events
 
     return _AgentRunContext(
         turn=replace(ctx, agent_mode=build.surface.mode),
@@ -2111,19 +2113,18 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                 )
                 # Below the text this attempt already streamed, the error starts a paragraph of its own.
                 shown = state.assistant_text
-                spent = record or state.retained_refusal
-                if spent is None and paused is None:
-                    spent = attempt.preflight_record(session_id)
+                spent = record or (attempt.preflight_record(session_id) if paused is None else None)
+                metadata_record = spent or state.refusal_metadata_record
                 yield AttemptResolved(
                     HandledAttempt(
                         FailedReply(append_stream_text(shown, failure_text, separate=True)[len(shown) :], state.error),
                         build_run_metadata=_attempt_run_metadata_builder(
                             run_context,
-                            spent,
+                            metadata_record,
                             RunStatus.error,
                             error_info=error_info,
                         )
-                        if spent is not None
+                        if metadata_record is not None
                         else None,
                         error_info=error_info,
                         record=spent,

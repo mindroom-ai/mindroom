@@ -629,6 +629,7 @@ class TurnRunState:
     retry_messages: tuple[Message, ...] = ()
     attempt: _LiveAttempt | None = None
     paused: PausedRun | None = None
+    paused_resume_entered: bool = False
     prior_login_fallback: FallbackLoginNotice | None = None
 
     @property
@@ -1037,6 +1038,9 @@ async def _settle_failure(
         recover_failure=is_recoverable_failure_error(failure.reply.error),
     )
     if sinks.on_failed is not None:
+        # Keep the exact saved pause only while no continuation has entered its execution stream.
+        if failure.record is None and run.paused is not None and not run.paused_resume_entered:
+            failure = replace(failure, record=run.paused.record)
         sinks.on_failed(failure)
     return failure.reply
 
