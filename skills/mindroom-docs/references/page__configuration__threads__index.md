@@ -298,11 +298,12 @@ With `defer_reaction` set, each message that can wait gets that reaction once.
 A client chooses what a message does when it arrives during a reply by adding `io.mindroom.mid_turn` to its content, with the value `steer`, `queue`, or `auto`.
 If the mode is missing or unknown, a person's message defaults to Steer outside [contact rooms](https://docs.mindroom.chat/agent-contacts/).
 Messages in contact rooms and messages from agents or automations default to Auto.
-When messages are combined into one turn, each uses its own explicit mode or default: any Steer makes the batch Steer, all Queue makes it Queue, and otherwise it is Auto.
+When independent sends are combined into one turn, each uses its own explicit mode or default: any Steer makes the batch Steer, all Queue makes it Queue, and otherwise it is Auto.
 A file, image, or voice message uses the same mode as text.
 Auto can judge ordinary typed text or a voice transcript, not a media caption, filename, or raw recording.
 A client-marked [submission](https://docs.mindroom.chat/attachments/#files-sent-with-text) cannot interrupt until its last event and earlier parts are ready.
 Its latest explicitly addressed part decides who it is for, and its last part supplies the live mode and any judgeable text.
+An incomplete submission that reaches its wait limit contributes Queue, even if the steward hands it off to another agent.
 A mention of an absent agent counts toward that address or blocks a direct Steer only if the sender can address the agent outside the room and the message is not in a contact room.
 There is no config setting for this; the mode travels on each message.
 

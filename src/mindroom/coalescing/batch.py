@@ -34,7 +34,7 @@ from mindroom.turn_record import SourceDisposition, SourceEventMetadata, TurnRec
 from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.turns.facts import command_for, source_disposition_for
 
-from .policy import submission_address, submission_groups
+from .policy import submission_address, submission_groups, submission_marker
 
 if TYPE_CHECKING:
     import nio
@@ -342,7 +342,10 @@ def _render_coalesced_prompt(
     )
 
 
-def _batch_payload_metadata(pending_events: list[PendingEvent]) -> DispatchPayloadMetadata:
+def _batch_payload_metadata(
+    pending_events: list[PendingEvent],
+    groups: list[list[PendingEvent]],
+) -> DispatchPayloadMetadata:
     """Aggregate canonical per-event payload metadata for one prepared turn.
 
     Mentions come from each unmarked event and the effective address of each marked send.
@@ -358,9 +361,7 @@ def _batch_payload_metadata(pending_events: list[PendingEvent]) -> DispatchPaylo
         )
         for pending_event in pending_events
     ]
-    addresses = [
-        submission_address(group) for group in submission_groups(pending_events, pending_event=lambda pending: pending)
-    ]
+    addresses = [submission_address(group) for group in groups]
     address_ids = {id(address) for address in addresses}
     return DispatchPayloadMetadata(
         attachment_ids=tuple(
@@ -520,6 +521,7 @@ def build_prepared_turn(
 ) -> PreparedTurn:
     """Build the logical turn represented by one coalescing-gate flush."""
     ordered_pending_events = list(pending_events)
+    groups = submission_groups(ordered_pending_events, pending_event=lambda pending: pending)
     primary_pending_event = ordered_pending_events[-1]
     # A turn that ends inside a split reply answers that reply: its first segment carries the mentions and the reply
     # it finishes.
@@ -592,7 +594,7 @@ def build_prepared_turn(
         coalescing_key=key,
         active_follow_up=active_follow_up,
         stopped_reply=any(event.notice.stopped_reply for event in ordered_pending_events if event.notice is not None),
-        payload=_batch_payload_metadata(ordered_pending_events),
+        payload=_batch_payload_metadata(ordered_pending_events, groups),
         current_prompt_is_structured=prompt_rendering.is_structured,
         media_events=tuple(
             pending_event.event.raw_event
@@ -605,5 +607,10 @@ def build_prepared_turn(
         queued_follow_up_notices=queued_follow_up_notices,
         queues_other_run=queues_other_run,
         detach_notices=detach_notices,
-        mid_turn_mode=coalesced_mid_turn_mode(p.facts.mid_turn_mode(p.event) for p in ordered_pending_events),
+        mid_turn_mode=coalesced_mid_turn_mode(
+            MidTurnMode.QUEUE
+            if (marker := submission_marker(tail)) is not None and marker.more
+            else tail.facts.mid_turn_mode(tail.event)
+            for tail in (group[-1] for group in groups)
+        ),
     )

@@ -8,7 +8,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field, replace
 from functools import partial
-from itertools import groupby, takewhile
+from itertools import groupby, islice, takewhile
 from typing import TYPE_CHECKING, Any
 
 from mindroom.cancellation import request_task_cancel
@@ -360,7 +360,7 @@ class CoalescingGate:
             or self._submission_for_another(group)
             or ((marker := submission_marker(group[-1].pending_event)) is not None and marker.more)
             for window in self._queued_windows(gate)
-            for group in self._group_submissions(window)
+            for group in window
         )
 
     def _gate_owns_source_event(self, source_event_id: str) -> bool:
@@ -490,10 +490,10 @@ class CoalescingGate:
     def _find_promotable_room_media_burst(  # noqa: C901 - scan ordered turns without rescanning each burst
         self,
         room_key: CoalescingKey,
-        window: list[_QueuedEvent],
+        queued: Iterable[_QueuedEvent],
+        groups: list[list[_QueuedEvent]],
         thread_id: str,
     ) -> list[_QueuedEvent]:
-        groups = self._group_submissions(window)
         burst_end = 0
         last_batchable = -1
 
@@ -528,13 +528,13 @@ class CoalescingGate:
                 if count > 1 and count < len(run) and self._legacy_room_caption(candidates[-1], run[count]):
                     candidates = [first]
                 if candidates[-1] is first:
-                    return self._events_in_queue_order(window, candidates)  # Keep every open part, including voice.
+                    return self._events_in_queue_order(queued, candidates)  # Keep every open part, including voice.
             last = candidates[-1][-1]
             if self._queued_event_is_voice(last) and not self._queued_event_is_thread_root_media(last, thread_id):
                 return []
             if not self._queued_event_allows_room_scope_batching(last):
                 return []
-            return self._events_in_queue_order(window, candidates)
+            return self._events_in_queue_order(queued, candidates)
         return []
 
     def _legacy_room_caption(self, upload: list[_QueuedEvent], following: list[_QueuedEvent]) -> bool:
@@ -556,9 +556,11 @@ class CoalescingGate:
             return None
         burst = next(
             (
-                self._find_promotable_room_media_burst(room_key, window, key.thread_id)
-                for window in self._queued_windows(room_gate, include_barriers=False)
-                if any(self._queued_event_is_thread_root_media(item, key.thread_id) for item in window)
+                self._find_promotable_room_media_burst(room_key, room_gate.queue, groups, key.thread_id)
+                for groups in self._queued_windows(room_gate, include_barriers=False)
+                if any(
+                    self._queued_event_is_thread_root_media(item, key.thread_id) for group in groups for item in group
+                )
             ),
             [],
         )
@@ -721,20 +723,31 @@ class CoalescingGate:
     def _submission_address(group: list[_QueuedEvent]) -> PendingEvent:
         return submission_address([item.pending_event for item in group])
 
-    def _queued_windows(self, gate: _GateEntry, *, include_barriers: bool = True) -> Iterator[list[_QueuedEvent]]:
-        for (kind, _), entries in groupby(gate.queue, key=lambda item: (self._queued_kind(item), item.yields)):
-            if kind is QueueKind.NORMAL:
-                yield list(entries)
-            elif include_barriers:
-                yield from ([entry] for entry in entries)  # A barrier is always a standalone turn.
+    def _submission_partition(self, item: _QueuedEvent) -> tuple[bool, bool]:
+        """An already-selected handoff is standalone but does not separate another send's parts."""
+        routed = bool(item.pending_event.facts.routed_event_ids)
+        return item.yields, not routed and self._queued_kind(item) is QueueKind.BYPASS
+
+    def _queued_windows(self, gate: _GateEntry, *, include_barriers: bool = True) -> Iterator[list[list[_QueuedEvent]]]:
+        for _, entries in groupby(gate.queue, key=self._submission_partition):
+            groups = self._group_submissions(entries)
+            for kind, window in groupby(groups, key=lambda group: self._queued_kind(group[0])):
+                if kind is QueueKind.NORMAL:
+                    yield list(window)
+                elif include_barriers:
+                    yield from ([group] for group in window)
+
+    def _open_submission_boundary(self, gate: _GateEntry, front: _QueuedEvent) -> _QueuedEvent | None:
+        partition = self._submission_partition(front)
+        return next((item for item in gate.queue if self._submission_partition(item) != partition), None)
 
     @staticmethod
     def _events_in_queue_order(
-        window: list[_QueuedEvent],
+        queued: Iterable[_QueuedEvent],
         groups: list[list[_QueuedEvent]],
     ) -> list[_QueuedEvent]:
         selected = {id(item) for group in groups for item in group}
-        return [item for item in window if id(item) in selected]
+        return list(islice((item for item in queued if id(item) in selected), len(selected)))
 
     def _front_run(
         self,
@@ -742,16 +755,15 @@ class CoalescingGate:
         gate: _GateEntry,
         *,
         max_receipt_time: float | None = None,
-    ) -> tuple[list[_QueuedEvent], list[list[_QueuedEvent]]]:
-        """Return the eligible receipt window and its front run in logical send order."""
-        window = next(self._queued_windows(gate))
-        groups = self._group_submissions(window)
+    ) -> list[list[_QueuedEvent]]:
+        """Return the eligible front run in logical send order."""
+        groups = next(self._queued_windows(gate))
         # The window admits independent sends by their opener; it never cuts off a ready part of one.
         if max_receipt_time is not None:
             groups = list(takewhile(lambda group: group[0].receipt_time <= max_receipt_time, groups))
         if not is_active_follow_up_coalescing_key(key):
             groups = groups[: self._run_limit(key, groups)]
-        return window, groups
+        return groups
 
     @staticmethod
     def _turn_group_count(
@@ -977,10 +989,11 @@ class CoalescingGate:
         ):
             return False
         earlier = []
+        partition = self._submission_partition(admission)
         for queued in reversed(gate.queue):
             if (queued.yields, queued.receipt_time) > (admission.yields, admission.receipt_time):
                 continue
-            if queued.yields != admission.yields or self._queued_kind(queued) is not QueueKind.NORMAL:
+            if self._submission_partition(queued) != partition:
                 break
             earlier.append(queued)
         return any(
@@ -1015,7 +1028,7 @@ class CoalescingGate:
         return {
             group[-1].pending_event.event.event_id: self._submission_address(group)
             for window in self._queued_windows(gate)
-            for group in self._group_submissions(window)
+            for group in window
             if group[-1].pending_event.refresh_submission_notice is not None
         }
 
@@ -1029,8 +1042,7 @@ class CoalescingGate:
         """Signal completed sends at their projected address, including a close split out by an edit."""
         if (gate := self._gates.get(key)) is None:
             return
-        for window in self._queued_windows(gate):
-            groups = self._group_submissions(window)
+        for groups in self._queued_windows(gate):
             captions = self._legacy_captions(groups)
             for group in groups:
                 if (notice := group[0].pending_event.notice) is not None:
@@ -1050,7 +1062,7 @@ class CoalescingGate:
         for key, gate in self._gates.items():
             if key.room_id == room_id:
                 for window in self._queued_windows(gate):
-                    for group in self._group_submissions(window):
+                    for group in window:
                         if group[-1].source_event_id == source_event_id:
                             return self._submission_for_another(group)
         return None
@@ -1184,12 +1196,12 @@ class CoalescingGate:
         while front is not None and self._normal_front(gate) is front:
             if split_reply_led or self._is_shutting_down() or gate.drain_all_requested:
                 break
-            window, groups = self._front_run(key, gate)
+            groups = self._front_run(key, gate)
             tail = groups[0][-1]
             submission = submission_marker(tail.pending_event)
             if submission is not None and submission.more:
                 quiet_deadline = tail.receipt_time + _SUBMISSION_WAIT_SECONDS
-                normal_count = len(window)
+                boundary = self._open_submission_boundary(gate, front)
             else:
                 count = self._turn_group_count(groups, backlog=backlog)
                 tail = groups[count - 1][-1]
@@ -1203,15 +1215,16 @@ class CoalescingGate:
                 )
                 if debounce_seconds <= 0:
                     break
-                run = self._events_in_queue_order(window, groups)
-                normal_count = len(run)
+                run = self._events_in_queue_order(gate.queue, groups)
+                selected = {id(item) for item in run}
+                boundary = next((item for item in gate.queue if id(item) not in selected), None)
                 latest = front.receipt_time
                 for item in run[1:]:
                     if item.receipt_time > latest + debounce_seconds:
                         break
                     latest = item.receipt_time
                 quiet_deadline = latest + debounce_seconds
-            if normal_count < len(gate.queue) and not gate.queue[normal_count].yields:
+            if boundary is not None and not boundary.yields:
                 return _DebounceWaitResult(quiet_deadline=quiet_deadline)
             gate.deadline = quiet_deadline
             if not await self._wait_for_deadline(gate, quiet_deadline):
@@ -1523,7 +1536,7 @@ class CoalescingGate:
         backlog = is_active_follow_up_coalescing_key(key)
         # The hold bounds waiting for a missing part, not which already-queued follow-ups may batch.
         cutoff = None if backlog else debounce_result.quiet_deadline
-        window, groups = self._front_run(key, gate, max_receipt_time=cutoff)
+        groups = self._front_run(key, gate, max_receipt_time=cutoff)
         if not groups:
             return
         count = self._turn_group_count(
@@ -1552,14 +1565,14 @@ class CoalescingGate:
         lane_deadline = deadline
         if (
             open_id is not None
-            and len(window) < len(gate.queue)
-            and (boundary := gate.queue[len(window)]).yields == front.yields
+            and (boundary := self._open_submission_boundary(gate, front)) is not None
+            and boundary.yields == front.yields
         ):
             lane_deadline = min(deadline, boundary.receipt_time)
         if lane_key is not None and await self._wait_for_unsettled_window(gate, lane_key, lane_deadline, open_id):
             return
 
-        turn = self._events_in_queue_order(window, groups[:count])
+        turn = self._events_in_queue_order(gate.queue, groups[:count])
         if debounce_result.submission_timed_out and open_id is not None and deadline <= time.monotonic():
             logger.warning(
                 "coalescing_gate_submission_timed_out",
