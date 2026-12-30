@@ -28,11 +28,12 @@ from mindroom.history.request_messages import TurnMessages, build_request, build
 from mindroom.history.types import HistoryScope
 from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Audio, File, Image
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
-from mindroom.llm.messages import Message
+from mindroom.llm.messages import Message, media_items
 from mindroom.llm.provider import ModelRequest, RequestOverrides, TurnCompleted
 from mindroom.llm.runs import RunRecord
 from mindroom.media_inputs import MediaInputs
 from mindroom.model_defaults import CODEX_BASE_URL, OPENAI_BASE_URL_DEFAULT
+from mindroom.providers.openai import responses_wire
 from mindroom.providers.openai.build import accepted_extra_kwargs, build_provider
 from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.providers.openai.chat_wire import ChatStream, chat_request_kwargs, sdk_call_kwargs
@@ -40,10 +41,10 @@ from mindroom.providers.openai.media import chat_file_part, responses_file_part
 from mindroom.providers.openai.response_replay import RESPONSE_OUTPUT_KEY
 from mindroom.providers.openai.responses import ResponsesAdapter
 from mindroom.providers.openai.responses_wire import (
+    ConversationDigest,
     ResponsesStream,
     _responses_input,
     _responses_replay,
-    conversation_digest,
     responses_request_kwargs,
 )
 from mindroom.providers.openai.schema import strict_response_schema
@@ -56,11 +57,13 @@ from tests.providers.golden_support import responses_events, streamed_reply
 from tests.providers.openai_family_support import openai_family_adapter, provider_runtime, responses_adapter
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
     import httpx
 
-    from mindroom.llm.provider import NativeCompactionReplay
+    from mindroom.llm.media import Video
+    from mindroom.llm.provider import MediaKind, NativeCompactionReplay
     from mindroom.llm.usage import MessageMetrics
     from mindroom.providers.openai.responses_wire import ResponsesTurnParts
 
@@ -138,7 +141,7 @@ def _streamed(
         store=store,
         portable_replay=portable_replay,
         native_compaction=native_compaction,
-        conversation_digest=conversation_digest([]),
+        conversation_digest=ConversationDigest().through([]),
     )
     for event in responses_events(response.model_dump(mode="json", exclude_none=True)):
         stream.add(event)
@@ -747,7 +750,7 @@ def _request(adapter: ResponsesAdapter, messages: list[Message], **request: Any)
 
 def _stored_response(response_id: str, before: list[Message] | None = None) -> dict[str, Any]:
     """Return the provider data of a stored response whose request sent the conversation ``before``."""
-    return {"response_id": response_id, "mindroom_conversation_sha256": conversation_digest(before or [])}
+    return {"response_id": response_id, "mindroom_conversation_sha256": ConversationDigest().through(before or [])}
 
 
 def test_the_conversation_digest_is_the_one_stored_responses_recorded() -> None:
@@ -775,8 +778,8 @@ def test_the_conversation_digest_is_the_one_stored_responses_recorded() -> None:
         Message(role="tool", content="Sunny, 21°C", tool_call_id="call_1"),
     ]
 
-    assert conversation_digest(messages) == "3fc622e2bd6b317a54a71aff6aec2957d51ba38cf22bf2fd1fb3126cc5cc388c"
-    assert conversation_digest([]) == "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+    assert ConversationDigest().through(messages) == "3fc622e2bd6b317a54a71aff6aec2957d51ba38cf22bf2fd1fb3126cc5cc388c"
+    assert ConversationDigest().through([]) == "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
 
 
 def test_a_stored_tool_turn_continues_whatever_the_model_name(tmp_path: Path) -> None:
@@ -918,6 +921,45 @@ async def test_a_reply_with_an_unchanged_prompt_continues_the_stored_chain(tmp_p
         "resp_1",
         [{"role": "user", "content": "And tomorrow?"}],
     )
+
+
+@pytest.mark.asyncio
+async def test_a_stored_attempt_hashes_each_message_once_even_when_an_edit_breaks_the_chain(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A same-length edit forces full replay; the newly recorded digest then chains after reopening."""
+    encoded: list[str] = []
+
+    def count_encoded(message: Message) -> Iterator[tuple[MediaKind, Image | Audio | File | Video]]:
+        encoded.append(message.id)
+        return media_items(message)
+
+    monkeypatch.setattr(responses_wire, "media_items", count_encoded)
+    adapter, sent = _stored_reply_route(tmp_path, [_CALL])
+    question = Message(role="user", content="Check the weather.")
+    first = await _reply(adapter, [question])
+    result = Message(role="tool", tool_call_id="fc_lookup", content="Rain")
+    second = await _reply(adapter, [question, first, result])
+    assert (sent[1]["previous_response_id"], sent[1]["input"]) == (
+        "resp_1",
+        [{"type": "function_call_output", "call_id": "call_lookup", "output": "Rain"}],
+    )
+
+    result.content = "Snow"
+    history = [question, first, result, second, Message(role="user", content="And tomorrow?")]
+    third = await _reply(adapter, history)
+    assert "previous_response_id" not in sent[2]
+    assert sent[2]["input"][2] == {"type": "function_call_output", "call_id": "call_lookup", "output": "Snow"}
+
+    reopened = [Message.from_dict(row) for row in json.loads(json.dumps([m.to_dict() for m in [*history, third]]))]
+    follow_up = Message(role="user", content="Thanks.")
+    await _reply(adapter, [*reopened, follow_up])
+    assert (sent[3]["previous_response_id"], sent[3]["input"]) == (
+        "resp_3",
+        [{"role": "user", "content": "Thanks."}],
+    )
+    assert encoded == [m.id for m in [question, question, first, result, *history, *reopened, follow_up]]
 
 
 def _next_day(history: list[Message]) -> list[Message]:
@@ -2011,8 +2053,9 @@ async def test_disabled_storage_skips_computing_conversation_digest(
 ) -> None:
     """Stateless Responses streams never record a digest, so they skip hashing the conversation."""
     monkeypatch.setattr(
-        "mindroom.providers.openai.responses.conversation_digest",
-        lambda _messages: pytest.fail("unstored Responses streams must not compute conversation_digest"),
+        responses_wire,
+        "media_items",
+        lambda _message: pytest.fail("unstored Responses streams must not compute a conversation digest"),
     )
 
     def respond(_request: httpx.Request) -> httpx.Response:
