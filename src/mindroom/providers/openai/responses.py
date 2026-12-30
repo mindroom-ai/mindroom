@@ -68,9 +68,9 @@ from mindroom.providers.openai.replay_estimate import (
     responses_visual_patch_version,
 )
 from mindroom.providers.openai.responses_wire import (
+    ConversationDigest,
     ResponsesStream,
     ResponsesWire,
-    conversation_digest,
     is_heartbeat_event,
     replays_encrypted_state,
     request_replay,
@@ -475,8 +475,15 @@ class ResponsesAdapter:
         *,
         encrypted_owner: str | None,
         auth: CodexClientAuth | None = None,
+        digest: ConversationDigest | None = None,
     ) -> tuple[dict[str, Any], ResponsesReplay]:
-        replay = request_replay(self.wire, request, cache_route_key=route, encrypted_owner=encrypted_owner)
+        replay = request_replay(
+            self.wire,
+            request,
+            cache_route_key=route,
+            encrypted_owner=encrypted_owner,
+            digest=digest,
+        )
         if route is not None and (self.wire.reset_scope is not None or self.wire.route == "codex"):
             replay = replace(replay, inline_file_ids={})
         return self._request_kwargs(request, replay, auth=auth), replay
@@ -649,16 +656,18 @@ class ResponsesAdapter:
         replay: ResponsesReplay,
         *,
         encrypted_owner: str | None,
+        digest: ConversationDigest | None,
     ) -> ResponsesStream:
         store = request_store(self.wire, request)
-        digest = "" if store is False else await asyncio.to_thread(conversation_digest, request.messages)
+        # Stored replay cannot project away a checkpoint, so the checked prefix is also the prefix of this stamp.
+        stamped = "" if digest is None else await asyncio.to_thread(digest.through, request.messages)
         return ResponsesStream(
             provider=self.identity.provider,
             store=store,
             portable_replay=request.portable_replay,
             native_compaction=request.native_compaction,
             compact_on_demand=request.compact_on_demand,
-            conversation_digest=digest,
+            conversation_digest=stamped,
             sent_messages=replay.history[replay.sent_from :],
             encrypted_replay_reset=self.wire.reset_scope if request.strip_encrypted_replay else None,
             encrypted_owner=encrypted_owner,
@@ -703,12 +712,14 @@ class ResponsesAdapter:
             # Keep the actual route of a Codex login or an inline-file retry even when it matches the configured one.
             if self.wire.route == "codex" or request.stamp_inline_retry_route:
                 cache_routing = dispatched
+            digest = None if request_store(self.wire, request) is False else ConversationDigest()
             kwargs, replay = await asyncio.to_thread(
                 self._request_args,
                 request,
                 dispatched,
                 encrypted_owner=encrypted_owner,
                 auth=auth,
+                digest=digest,
             )
             if self.wire.reset_scope is not None:
                 reject_native_tools(
@@ -724,6 +735,7 @@ class ResponsesAdapter:
                 request,
                 replay,
                 encrypted_owner=encrypted_owner,
+                digest=digest,
             )
             allowance_scope, generation = await self._before_send(request, client, auth, force_fresh=not refresh_login)
             await request.on_send(sdk_request_body(kwargs, SDK_OPTION_KEYS))

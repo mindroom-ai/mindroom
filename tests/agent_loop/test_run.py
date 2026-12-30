@@ -38,7 +38,7 @@ from mindroom.llm.provider import ModelIdentity, TextDelta, TurnCompleted, Usage
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.llm.usage import RunMetrics, TokenCounts
 from mindroom.media_inputs import MediaInputs
-from mindroom.providers.openai.responses_wire import ResponsesWire, conversation_digest, responses_request_kwargs
+from mindroom.providers.openai.responses_wire import ConversationDigest, ResponsesWire, responses_request_kwargs
 from mindroom.providers.openai.settings import ResponsesSettings
 from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.store import persist_to
@@ -1434,7 +1434,7 @@ async def test_a_run_that_stopped_after_a_call_keeps_the_sent_meter_and_scope_su
     async def stamp_response() -> None:
         completed.message.provider_data = {
             "response_id": "resp_switch",
-            "mindroom_conversation_sha256": conversation_digest(model.requests[-1].messages),
+            "mindroom_conversation_sha256": ConversationDigest().through(model.requests[-1].messages),
         }
 
     model = ScriptedModel([[Await(stamp_response), *reply]])

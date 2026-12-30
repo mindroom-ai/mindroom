@@ -408,7 +408,7 @@ def test_cached_map_follows_imports_in_real_python_313_source(tmp_path: Path) ->
     emoji = "tests/test_command_with_emoji.py"
     api = "tests/api/test_connections_auth.py"
     constants = "src/mindroom/constants.py"
-    team = "src/mindroom/_headless_team.py"
+    team = "src/mindroom/headless_runtime/team.py"
     sandbox_runner = "src/mindroom/api/sandbox_runner.py"
     files = {
         headless: _row("src/mindroom/headless.py"),

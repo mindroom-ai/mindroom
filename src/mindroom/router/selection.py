@@ -17,7 +17,7 @@ from mindroom.llm.provider import RequestOverrides
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage, replace_visible_message
 from mindroom.providers import registry as provider_registry
-from mindroom.routing_judgment import ResponderSelection, judge_responder
+from mindroom.router.judgment import ResponderSelection, judge_responder
 from mindroom.tool_system.events import body_without_tool_markers
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.turn_model import ModelScope, resolve_turn_model
@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.identity import MatrixID
 
-logger = get_logger(__name__)
+logger = get_logger("mindroom.routing")
 
 
 class _RoutingSuggestion(BaseModel):

@@ -18,7 +18,6 @@ from mindroom.agent_loop.model_loop import ModelCallBudget
 from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import RunContext
 from mindroom.agent_loop.tools import PreparedTools
-from mindroom.agent_run_context import append_knowledge_availability_enrichment
 from mindroom.agents import agent_build_can_overlap_file_memory, create_agent
 from mindroom.ai_policy import agent_ai_policy_scope, payload_logging_opted_out
 from mindroom.ai_run_metadata import (
@@ -69,6 +68,7 @@ from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.history.types import HistoryScope, PreparedHistoryState
 from mindroom.hooks.context import HookBindings
 from mindroom.hooks.enrichment import render_enrichment_block, render_system_enrichment_block
+from mindroom.knowledge.enrichment import append_knowledge_availability_enrichment
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.messages import Message, is_parent_steering_message, render_transient_context, wake_prompt_event

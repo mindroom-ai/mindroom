@@ -39,7 +39,7 @@ from mindroom.oauth.service import (
 )
 from mindroom.path_confinement import open_directory_within_root, resolve_path_within_root
 from mindroom.tool_system.authoring import Toolkit
-from mindroom.tools.native_helpers import unexpected_action_args_error
+from mindroom.tool_system.native_helpers import unexpected_action_args_error
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterator, Mapping, Sequence

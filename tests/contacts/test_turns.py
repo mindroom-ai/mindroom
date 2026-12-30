@@ -78,7 +78,7 @@ from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn import MidTurnMode
 from mindroom.mid_turn_judgment import create_mid_turn_gate
-from mindroom.participation import ParticipationDecision, ParticipationGate
+from mindroom.participation.gate import ParticipationDecision, ParticipationGate
 from mindroom.reply_turn.enrichment import absent_mentioned_entities_items
 from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.reply_turn.request import ResponseRequest, response_typing_indicator

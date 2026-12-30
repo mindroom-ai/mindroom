@@ -244,6 +244,25 @@ class EventJournalStore:
             _approval_signals=self.approval_signals,
         )
 
+    async def scheduled_wake_evidence(
+        self,
+        *,
+        room_id: str,
+        task_id: str,
+        principal_ids: tuple[str, ...],
+        owner_sender: str | None,
+    ) -> journal_rows.ScheduledWakeEvidence:
+        """Read durable evidence about work from earlier wakes of this task in the room."""
+        return await self.backend.read(
+            partial(
+                journal_rows.scheduled_wake_evidence,
+                room_id=room_id,
+                task_id=task_id,
+                principal_ids=principal_ids,
+                owner_sender=owner_sender,
+            ),
+        )
+
     async def has_open_interactive_text_prompt(
         self,
         *,

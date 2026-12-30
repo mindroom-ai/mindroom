@@ -79,7 +79,7 @@ from mindroom.native_compaction import (
 from mindroom.providers.anthropic.native_compaction import native_replay_messages_for_route
 from mindroom.providers.assistant_turn import _stamp_model
 from mindroom.providers.claude_wire_blocks import CLAUDE_BLOCKS_KEY
-from mindroom.providers.openai.responses_wire import _responses_replay, conversation_digest
+from mindroom.providers.openai.responses_wire import ConversationDigest, _responses_replay
 from mindroom.providers.registry import build_model_provider
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage import summary_rows
@@ -298,7 +298,10 @@ def test_portable_replay_follows_each_plans_request_limit(tmp_path: Path) -> Non
         Message(
             role="assistant",
             content="Previous answer",
-            provider_data={"response_id": "resp_previous", "mindroom_conversation_sha256": conversation_digest([])},
+            provider_data={
+                "response_id": "resp_previous",
+                "mindroom_conversation_sha256": ConversationDigest().through([]),
+            },
         ),
         Message(role="user", content="Continue"),
     ]
@@ -996,7 +999,7 @@ def test_restore_portable_policy_requires_latest_provenance(
                 "provider_data": {
                     "response_id": "resp_latest",
                     "mindroom_response_stored": True,
-                    "mindroom_conversation_sha256": conversation_digest([older]),
+                    "mindroom_conversation_sha256": ConversationDigest().through([older]),
                     **provider_data,
                 },
             },

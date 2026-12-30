@@ -291,6 +291,7 @@ _.schedule_tool_call  # discovered by @tool (src/mindroom/custom_tools/scheduler
 _.apply_derived_defaults  # unused method (src/mindroom/custom_tools/todo.py)
 _.exactly_one_of_title_or_sub_template  # unused method (src/mindroom/custom_tools/todo.py)
 _._naive_execute_at_is_utc  # unused method (src/mindroom/scheduling/tasks.py)
+_._skip_if_running_requires_cron  # unused method (src/mindroom/scheduling/tasks.py)
 _.on_attached  # LiveKit AgentInput callback (src/mindroom/matrix_rtc/voice_agent.py)
 _.on_enter  # LiveKit Agent lifecycle callback (src/mindroom/matrix_rtc/live_voice_agent.py)
 _.on_detached  # LiveKit AgentInput callback (src/mindroom/matrix_rtc/voice_agent.py)

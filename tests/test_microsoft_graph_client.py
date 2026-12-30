@@ -624,7 +624,7 @@ def test_a_download_that_cannot_be_written_is_reported(tmp_path: Path, monkeypat
     assert result["code"] == "workspace_unavailable"
 
 
-@pytest.mark.parametrize("filename", ["報告" * 60 + ".docx", "x" * 300 + ".docx"])
+@pytest.mark.parametrize("filename", ["é" * 300 + ".docx", "x" * 300 + ".docx"])
 def test_a_download_name_too_long_for_the_disk_is_reported(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
