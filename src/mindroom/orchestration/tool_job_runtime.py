@@ -109,11 +109,8 @@ type _RoomSource = tuple[AgentBot, nio.AsyncClient]
 type _TransportReady = Callable[[], Awaitable[bool]]
 
 
-@dataclass(frozen=True, slots=True)
 class _WorkflowDeparture:
-    """A workflow's recipient left; cancel the job rather than deciding its outcome here."""
-
-    reason: str
+    """The workflow's recipient has left; only an outcome its run already reached may be published."""
 
 
 logger = get_logger(__name__)
@@ -381,11 +378,11 @@ class ToolJobRuntimeCoordinator:
             return (None, True) if still_running else None
         return cost.usd, cost.unknown or still_running
 
-    async def _interrupt(self, job: BackgroundJob, *, live_workflow: bool = False) -> BackgroundOutcome | None:
+    async def _interrupt(self, job: BackgroundJob) -> BackgroundOutcome | None:
         """Settle a stopped job's own cleanup and reconcile a subagent's child; the save of its end denies its cards."""
         engine = self.workflow_engine() if job.kind == "workflow" and self.workflow_engine else None
         # A Stop that a restart found saved: the job's own handler is gone, and a run that ended keeps its report.
-        if engine and (outcome := await stopped_workflow_job(engine, job, live=live_workflow)):
+        if engine and (outcome := await stopped_workflow_job(engine, job, live=False)):
             return outcome
         if job.kind != "delegation":
             # A gated tool call that runs as a job may wait on its approval card.
@@ -747,18 +744,17 @@ class ToolJobRuntimeCoordinator:
         if ready is None:
             return
         bot, still_ready = ready
-        if isinstance(bot, (str, _WorkflowDeparture)):
-            reason = bot if isinstance(bot, str) else bot.reason
-            logger.info("Subagent job ends instead of continuing after a restart", job_id=job.job_id, reason=reason)
-            if isinstance(bot, _WorkflowDeparture):
-                await runtime.continue_stopped(
-                    job.job_id,
-                    None,
-                    still_ready=still_ready,
-                    cancel=partial(self._interrupt, live_workflow=True),
-                )
-            else:
-                await runtime.continue_stopped(job.job_id, None, still_ready=still_ready)
+        if isinstance(bot, _WorkflowDeparture):
+            # Keeping the job held lets maintenance settle the old attempt, but not start another one from cache.
+            if (
+                self.workflow_engine is not None
+                and (outcome := await stopped_workflow_job(self.workflow_engine(), job, live=False)) is not None
+            ):
+                await runtime.continue_stopped(job.job_id, outcome, still_ready=still_ready)
+            return
+        if isinstance(bot, str):
+            logger.info("Subagent job ends instead of continuing after a restart", job_id=job.job_id, reason=bot)
+            await runtime.continue_stopped(job.job_id, None, still_ready=still_ready)
             return
         context = self._conversation_context(bot, job)
         if context is None:
@@ -836,7 +832,7 @@ class ToolJobRuntimeCoordinator:
                 return current() and joined_here() is False
 
             reason = f"the bot of {recipient!r} is no longer in the job's room"
-            return (_WorkflowDeparture(reason) if job.kind == "workflow" else reason), still_departed
+            return (_WorkflowDeparture() if job.kind == "workflow" else reason), still_departed
         if joined is None or (
             sliding and not (self._room_retained(source, room_id, config, current) and await still_ready())
         ):

@@ -513,32 +513,41 @@ async def test_confirmed_recipient_departure_keeps_its_workflows_saved_report(
     await stack.kill()
     assert [job.job_id for job in stack.jobs.awaiting_continuation()] == [job_id]
 
-    config, room_id = stack.context.config, stack.context.room_id
-    config.matrix_sync = MatrixSyncConfig(mode="sliding")
-    coordinator = stopped_job_coordinator(stack.jobs, config, stack.context.runtime_paths, stack.context)
-    coordinator.workflow_engine = lambda: stack.engine
-    bot = coordinator.bot_provider("watcher")
-    assert bot is not None
-    assert bot.client is not None
-    cached = nio.MatrixRoom(room_id, "@watcher:test")
-    bot.client.rooms = {room_id: cached}
-    bot.observed_sliding_join.return_value = False
-    bot.current_joined_room_ids = AsyncMock(return_value=frozenset())
+    async def reconcile_departure() -> None:
+        config, room_id = stack.context.config, stack.context.room_id
+        config.matrix_sync = MatrixSyncConfig(mode="sliding")
+        coordinator = stopped_job_coordinator(stack.jobs, config, stack.context.runtime_paths, stack.context)
+        coordinator.workflow_engine = lambda: stack.engine
+        bot = coordinator.bot_provider("watcher")
+        assert bot is not None
+        assert bot.client is not None
+        cached = nio.MatrixRoom(room_id, "@watcher:test")
+        bot.client.rooms = {room_id: cached}
+        bot.observed_sliding_join.return_value = False
+        bot.current_joined_room_ids = AsyncMock(return_value=frozenset())
 
-    await coordinator._continue_stopped_jobs(stack.jobs)
-    await asyncio.gather(*coordinator._room_roster_probes.values())
-    await coordinator._continue_stopped_jobs(stack.jobs)
-    assert bot.client.rooms[room_id] is cached
-    job = await _ended_job(stack, job_id)
-    assert (job.status, await stack.collect(job)) == ("completed", "the report")
+        await coordinator._continue_stopped_jobs(stack.jobs)
+        await asyncio.gather(*coordinator._room_roster_probes.values())
+        await coordinator._continue_stopped_jobs(stack.jobs)
+        assert bot.client.rooms[room_id] is cached
+
+    await reconcile_departure()
+    if settled:
+        job = await _ended_job(stack, job_id)
+        assert (job.status, await stack.collect(job)) == ("completed", "the report")
+    else:
+        # Departure before maintenance sees the exited attempt must leave no terminal outcome or cancel intent.
+        saved = await stack.jobs._store.load_by_id(job_id)
+        assert saved is not None
+        assert json.loads(saved.job_json)["status"] == "running"
+        assert [waiting.job_id for waiting in stack.jobs.awaiting_continuation()] == [job_id]
+
+    await stack.kill()
     assert await stack.maintain() == []
+    await reconcile_departure()
+    [job] = stack.jobs.retained_jobs()
+    assert (job.job_id, job.status, await stack.collect(job)) == (job_id, "completed", "the report")
     assert (_run(stack).state, _run(stack).attempt, stack.scripts.launched) == (WorkflowRunState.COMPLETED, 1, [])
-
-    await stack.restart()
-    assert await stack.maintain() == []
-    [saved] = stack.jobs.retained_jobs()
-    assert (saved.job_id, saved.status, await stack.collect(saved)) == (job_id, "completed", "the report")
-    assert stack.scripts.launched == []
 
 
 @pytest.mark.asyncio

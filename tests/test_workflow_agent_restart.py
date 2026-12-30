@@ -1115,11 +1115,13 @@ async def test_agent_of_a_run_that_was_cancelled_while_jobs_were_off_is_not_cont
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["cancel", "rejoin"])
 async def test_departed_workflow_jobs_room_cannot_restart_a_cached_owner(  # noqa: PLR0915 - one workflow restart.
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    action: str,
 ) -> None:
-    """Unknown membership holds the workflow; confirmed departure stops it even if maintenance still sees the cache."""
+    """Maintenance cannot replay the held owner; explicit Stop or a genuinely ready room moves it on."""
     monkeypatch.setattr(manager_module, "background_script_supervision_supported", lambda: True)
     with workflow_stack(tmp_path, extra_tools=("workflow",), require_approval=()) as stack:
         stack.continues = job_coordinator_module._continues
@@ -1131,7 +1133,7 @@ async def test_departed_workflow_jobs_room_cannot_restart_a_cached_owner(  # noq
             stack.run_id = handle["run_id"]
             await stack.until(lambda: stack.store.get_run(stack.run_id).state is WorkflowRunState.RUNNING)
             await _working(stack, after_append=False)
-            child_id = stack.node_job("@0").job_id
+            child_id, owner_id = stack.node_job("@0").job_id, handle["job_id"]
             attempt = stack.store.get_run(stack.run_id).attempt
             await stack.restart(kill=True)
             model = stack.child_script(answer("must not be asked"))
@@ -1149,33 +1151,41 @@ async def test_departed_workflow_jobs_room_cannot_restart_a_cached_owner(  # noq
             roster = AsyncMock(return_value=None)
             recipient.current_joined_room_ids = roster
             stack.engine.owner_access = lambda _run: stack.context if bot_in_room(recipient, room_id) else "revoked"
-            waiting = {job.job_id: job for job in stack.jobs.awaiting_continuation()}
-            owner = waiting[handle["job_id"]]
-            assert set(waiting) == {owner.job_id, child_id}
 
-            await coordinator._continue_stopped_jobs(stack.jobs)
-            await asyncio.gather(*coordinator._room_roster_probes.values())
-            await coordinator._continue_stopped_jobs(stack.jobs)
-            assert await stack.recover() == []
-            assert {job.job_id for job in stack.jobs.awaiting_continuation()} == set(waiting)
-            assert stack.store.get_run(stack.run_id).attempt == attempt
+            for joined, waiting in ((None, {owner_id, child_id}), (frozenset(), {owner_id})):
+                roster.return_value = joined
+                await coordinator._continue_stopped_jobs(stack.jobs)
+                await asyncio.gather(*coordinator._room_roster_probes.values())
+                await coordinator._continue_stopped_jobs(stack.jobs)
+                assert await stack.recover() == []
+                assert {job.job_id for job in stack.jobs.awaiting_continuation()} == waiting
+                # Maintenance still judges the cached room usable, and the old attempt is ready for a replay.
+                assert recipient.client.rooms[room_id] is cached_room
+                assert bot_in_room(recipient, room_id) is True
+                run = stack.store.get_run(stack.run_id)
+                assert (run.state, run.attempt, stack.scripts.launched) == (WorkflowRunState.STARTING, attempt, [])
+                assert model.requests == []
 
-            roster.return_value = frozenset()
-            # Let maintenance encounter the stopped owner before the child gets its own next continuation decision.
-            await coordinator._continue_stopped_job(stack.jobs, owner)
-            await asyncio.gather(*coordinator._room_roster_probes.values())
-            await coordinator._continue_stopped_job(stack.jobs, owner)
-            assert owner.job_id not in {job.job_id for job in stack.jobs.awaiting_continuation()}
-            assert recipient.client.rooms[room_id] is cached_room
-            assert bot_in_room(recipient, room_id) is True
-
-            assert await stack.maintain() == []
-            await wait_for_status(stack.jobs, owner.job_id, "cancelled")
-            await wait_for_status(stack.jobs, child_id, "cancelled")
-            assert await stack.maintain() == []
-            run = stack.store.get_run(stack.run_id)
-            assert (run.state, run.attempt) == (WorkflowRunState.CANCELLED, attempt)
-            assert stack.scripts.launched == []
+            if action == "cancel":
+                await stack.call("job", action="cancel", job_id=owner_id)
+                await wait_for_status(stack.jobs, owner_id, "cancelled")
+                assert await stack.maintain() == []
+                run = stack.store.get_run(stack.run_id)
+                assert (run.state, run.attempt, stack.scripts.launched) == (WorkflowRunState.CANCELLED, attempt, [])
+            else:
+                recipient.client.rooms = {room_id: nio.MatrixRoom(room_id, "@watcher:test")}
+                recipient.observed_sliding_join.return_value = True
+                recipient.is_room_retained = AsyncMock(return_value=True)
+                recipient.has_initial_room_state = AsyncMock(return_value=True)
+                await coordinator._continue_stopped_jobs(stack.jobs)
+                await asyncio.gather(*coordinator._room_retention_probes.values())
+                await coordinator._continue_stopped_jobs(stack.jobs)
+                await stack.until(lambda: stack.store.get_run(stack.run_id).attempt == attempt + 1)
+                await stack.finish_attempt(result="rejoined")
+                await wait_for_status(stack.jobs, owner_id, "completed")
+                owner = stack.jobs.retained_job(owner_id)
+                assert owner is not None
+                assert (await stack.collect(owner), len(stack.scripts.launched)) == ("rejoined", 1)
             assert model.requests == []
         finally:
             await stack.close()

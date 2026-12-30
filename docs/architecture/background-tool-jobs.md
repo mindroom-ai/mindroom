@@ -65,7 +65,9 @@ What the feature does and how to configure it is on [Agent Orchestration](../too
   Classic sync supplies joined rooms on the first sync; Sliding Sync may omit them, so the first sync or a cached room alone does not make the job ready.
   The worker checks Sliding Sync membership and retention in the background so slow Matrix reads do not delay unrelated work.
   The worker requests room state when the recipient is joined and the room is retained but has not supplied its initial state.
-  A confirmed departure cancels a workflow job so maintenance stops the run; other jobs end interrupted.
+  A confirmed departure keeps a stopped workflow job on hold, so maintenance can settle its old attempt without replaying it from cached membership.
+  If that run has ended, the job saves its report without restarting the run; otherwise the job stays on hold until the recipient genuinely rejoins and passes the usual room readiness and access checks, or an explicit Stop ends it.
+  Other stopped jobs end interrupted on confirmed departure.
   A bot that failed to start for good ends the job interrupted; an unresolved room or a late bot keeps it waiting.
   The runtime rechecks the bot, room, and requester's access before launching the saved continuation.
   Once the recipient's room is ready, unresolved access ends the job interrupted after 10 minutes in that process; confirmed revocation cancels it.
