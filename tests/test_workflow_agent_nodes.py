@@ -20,6 +20,7 @@ from uuid import uuid4
 
 import pytest
 import pytest_asyncio
+from structlog.testing import capture_logs
 
 from mindroom import loop_hooks
 from mindroom.agent_cli.protocol import ToolCallOperation
@@ -1214,9 +1215,10 @@ async def test_stop_cannot_be_overtaken_by_access_resolving_for_a_queued_agent(
     wait = AsyncMock(side_effect=publish)
     monkeypatch.setattr(stack.jobs, "_grant", grant)
     monkeypatch.setattr(stack.jobs, "_wait_for_membership", wait)
-    stop = asyncio.create_task(cancel())
-    gate.set()
-    ended = await asyncio.wait_for(stop, SETTLE_TIMEOUT_SECONDS)
+    with capture_logs() as logs:
+        stop = asyncio.create_task(cancel())
+        gate.set()
+        ended = await asyncio.wait_for(stop, SETTLE_TIMEOUT_SECONDS)
 
     assert ended.state is WorkflowRunState.CANCELLED
     assert [delegation_child(job).workflow_node_key for job in _node_jobs(stack)] == ["@0"]
@@ -1227,6 +1229,16 @@ async def test_stop_cannot_be_overtaken_by_access_resolving_for_a_queued_agent(
         {"kind": "refused", "message": "Tool job is not available in this conversation."},
     )
     wait.assert_not_awaited()
+    assert [entry for entry in logs if entry.get("event") == "Refused tool-job admission"] == [
+        {
+            "event": "Refused tool-job admission",
+            "log_level": "warning",
+            "agent_name": "watcher",
+            "tool_name": "watcher",
+            "toolkit_name": None,
+            "grant": "pending",
+        },
+    ]
 
 
 @pytest.mark.asyncio

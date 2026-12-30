@@ -13,7 +13,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, NoReturn
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
@@ -984,6 +984,19 @@ async def _changed_or_released(
         await asyncio.gather(*changes, return_exceptions=True)
 
 
+def _refuse_admission(job: BackgroundJob, grant: JobGrant, message: str = _UNAVAILABLE) -> NoReturn:
+    """Log a final grant refusal without the job adapter or call arguments, then raise."""
+    log = logger.info if grant == "denied" else logger.warning
+    log(
+        "Refused tool-job admission",
+        agent_name=job.owner.agent_name,
+        tool_name=job.tool_name,
+        toolkit_name=job.toolkit_name,
+        grant=grant,
+    )
+    raise JobAccessError(message)
+
+
 class ToolJobRuntime:
     """Keep tool execution alive while individual foreground waiters come and go."""
 
@@ -1682,12 +1695,12 @@ class ToolJobRuntime:
                         snapshot = _redacted_job(snapshot)
                     return snapshot, self._claim_waited_entry(entry, readable=readable, claim=None)
                 if wait_for_membership is None:
-                    raise JobAccessError(_UNAVAILABLE)
+                    _refuse_admission(job, "pending")
                 now = clock()
                 if deadline is None:
                     deadline = now + _MEMBERSHIP_CATCH_UP_SECONDS
                 if now >= deadline:
-                    raise JobAccessError(_MEMBERSHIP_LOADING)
+                    _refuse_admission(job, "pending", _MEMBERSHIP_LOADING)
             # Start waiting without a scheduling gap after the pending check, then recheck even on timeout.
             with suppress(TimeoutError):
                 async with asyncio.timeout_at(deadline):
@@ -1724,7 +1737,7 @@ class ToolJobRuntime:
             if grant == "pending":
                 return None
         if grant != "allowed":
-            raise JobAccessError(_UNAVAILABLE)
+            _refuse_admission(job, grant)
 
         entry = _Entry(job, cancel=cancel)
         try:

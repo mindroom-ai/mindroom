@@ -10,6 +10,7 @@ import nio
 
 from mindroom.background_tasks import create_background_task, retry_delay_seconds
 from mindroom.event_journal.models import EventKind, IngestionRecordAdmission, IngestionRecordDisposition
+from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable
@@ -19,6 +20,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
 __all__ = ["AgentReplyMembershipSync"]
+
+logger = get_logger(__name__)
 
 _REFRESH_BACKOFF_INITIAL_SECONDS = 5.0
 _REFRESH_BACKOFF_MAX_SECONDS = 300.0
@@ -124,6 +127,11 @@ class AgentReplyMembershipSync:
         if admission.disposition is IngestionRecordDisposition.HISTORY_LOSS:
             if observing:
                 on_observer_uncertainty(None)
+                logger.info(
+                    "agent_reply_memberships_history_lost",
+                    room_id=admission.room_id,
+                    observer_user_id=observer_user_id,
+                )
                 self._invalidate_observer(config, observer_user_id, reason="uncertain_sync_response")
             return
         if (
