@@ -96,6 +96,7 @@ from mindroom.hooks.types import (
     TurnOutcome,
 )
 from mindroom.interactive import InteractiveMetadata
+from mindroom.llm.request_context import bind_logging_config
 from mindroom.llm.runs import RunRecord, TeamRunRecord, denial_note_for
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.presence import should_use_streaming
@@ -1048,16 +1049,17 @@ class ApprovalContinuationRunner:
             )
             else nullcontext()
         )
-        async with progress_scope as progress:
-            result = await self._continue_entity_call(
-                claimed,
-                request=request,
-                target=target,
-                memory_exposures=identity._memory_exposures,
-                on_tool_context=resume_memory.capture,
-                recorder=recorder,
-                progress=progress,
-            )
+        with bind_logging_config(lambda: self.deps.runtime.config):
+            async with progress_scope as progress:
+                result = await self._continue_entity_call(
+                    claimed,
+                    request=request,
+                    target=target,
+                    memory_exposures=identity._memory_exposures,
+                    on_tool_context=resume_memory.capture,
+                    recorder=recorder,
+                    progress=progress,
+                )
         if isinstance(result, CompletedApprovalRun):
             current = await self.checkpoint_final_exposures(
                 claimed.approval_id,

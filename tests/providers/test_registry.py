@@ -29,7 +29,15 @@ from pydantic import ValidationError
 from structlog.testing import capture_logs
 
 from mindroom.agent_loop.helper import complete_prompt_with_failed_usage
-from mindroom.ai_policy import AIPolicyScope, current_ai_policy_scope, rebind_ai_policy_scope
+from mindroom.ai_policy import (
+    AIPolicyScope,
+    agent_ai_policy_scope,
+    current_ai_policy_scope,
+    rebind_ai_policy_scope,
+    subagent_ai_policy_scope,
+    team_ai_policy_scope,
+)
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.budgets.pricing import model_prices
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.main import Config, iter_config_validation_messages
@@ -50,7 +58,7 @@ from mindroom.llm.provider import (
     UsageReported,
     complete,
 )
-from mindroom.llm.request_context import bind_request_headers
+from mindroom.llm.request_context import bind_llm_request_log_context, bind_request_headers
 from mindroom.llm.usage import RunMetrics, TokenCounts
 from mindroom.providers import names, registry
 from mindroom.providers.anthropic.messages import ClaudeProvider
@@ -66,6 +74,8 @@ from mindroom.providers.openai.build import OPENAI_FAMILY_PROVIDERS, accepted_ex
 from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.providers.openai.codex_auth import user_codex_home, user_codex_usage_scope, write_codex_auth
 from mindroom.providers.openai.responses import ResponsesAdapter
+from mindroom.providers.pipeline import request_log as request_log_stage
+from mindroom.providers.pipeline import request_log_retention as retention
 from mindroom.providers.pipeline.guidance_retry import _MALFORMED_FUNCTION_CALL_GUIDANCE
 from mindroom.providers.registry import (
     _stream_idle_timeout_seconds,
@@ -75,7 +85,11 @@ from mindroom.providers.registry import (
 )
 from mindroom.providers.synthetic_adapter import SyntheticProvider
 from mindroom.tool_system.runtime_context import live_config_context
-from mindroom.tool_system.worker_routing import ToolExecutionIdentity, build_requester_execution_identity
+from mindroom.tool_system.worker_routing import (
+    ToolExecutionIdentity,
+    bind_detached_execution_identity,
+    build_requester_execution_identity,
+)
 from mindroom.usage.settlement import price_run_usage
 from tests.agno_parity.golden_files import render
 from tests.providers.bare_adapter import bare_adapter, drain_into
@@ -93,11 +107,12 @@ from tests.providers.golden_support import (
 from tests.providers.openai_family_support import provider_runtime, unsigned_jwt, write_cli_logins
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterator, Mapping
 
     from mindroom.constants import RuntimePaths
     from mindroom.llm.provider import StreamEvent
     from mindroom.llm.usage import HelperUsage, ProviderCall
+    from tests.providers.golden_support import SentRequest
 
 _GOOGLE_TOKEN = "parity-google-token"  # noqa: S105 - synthetic SDK credential
 _BAD_REQUEST = {"type": "error", "error": {"type": "invalid_request_error", "message": "bad", "code": 400}}
@@ -1307,6 +1322,272 @@ async def test_requests_are_logged_under_the_storage_root_with_the_model_setting
     assert request_record["model_params"]["temperature"] == 0.3
     assert "api_key" not in request_record["model_params"]
     assert (response_record["record"], response_record["model_name"]) == ("response", "default")
+
+
+def _debug_logging_config() -> Config:
+    return Config.model_validate(
+        {
+            "models": {
+                "default": {"provider": "openai", "api": "chat_completions", "id": "test-model", "api_key": "sk-test"},
+            },
+            "agents": {
+                "quiet": {"display_name": "Quiet", "log_llm_requests": False},
+                "normal": {"display_name": "Normal"},
+            },
+            "teams": {"squad": {"display_name": "Squad", "role": "Test a shared reply", "agents": ["normal", "quiet"]}},
+            "debug": {"log_llm_requests": True},
+        },
+    )
+
+
+def _debug_records(runtime_paths: RuntimePaths) -> list[dict[str, Any]]:
+    directory = runtime_paths.storage_root / "logs" / "llm_requests"
+    return [json.loads(line) for path in directory.glob("*.jsonl") for line in path.read_text().splitlines()]
+
+
+@pytest.mark.asyncio
+async def test_shared_provider_respects_scopes_before_fallback_attribution(
+    runtime_paths: RuntimePaths,
+    wire: Wire,
+) -> None:
+    config = _debug_logging_config()
+    provider = build_model_provider(config, runtime_paths)
+    response = load_golden(FIXTURE_ROOT / "openai_chat" / "plain_turn.json")["response_raw"]
+    wire.replies.append(lambda _: encoded_response(response))
+    calls: list[ProviderCall] = []
+    arrived = 0
+    concurrent = asyncio.Event()
+
+    async def rendezvous(_body: Mapping[str, Any]) -> None:
+        nonlocal arrived
+        arrived += 1
+        if arrived == 2:
+            concurrent.set()
+        await asyncio.wait_for(concurrent.wait(), timeout=5)
+
+    async def ask(text: str) -> None:
+        turn = await complete(
+            provider,
+            ModelRequest(
+                messages=[_user(text)],
+                on_send=rendezvous,
+                provider_call_sink=ProviderCallSink(record=calls.append),
+            ),
+        )
+        assert turn.message.metrics.tokens.input_tokens > 0
+
+    with agent_ai_policy_scope(config, "quiet"):
+        helper = asyncio.create_task(ask("helper payload without attribution"))
+        with bind_llm_request_log_context(agent_id="quiet"), subagent_ai_policy_scope(config, "quiet", "normal"):
+            await ask("distinct target payload")
+        await helper
+
+    with team_ai_policy_scope(config, ["normal", "quiet"]), bind_llm_request_log_context(agent_id="normal"):
+        await ask("mixed team payload")
+    for agent_id in ("quiet", "squad"):
+        with bind_llm_request_log_context(agent_id=agent_id):
+            await ask("attribution-only payload")
+    identity = build_requester_execution_identity(agent_name="quiet", runtime_paths=runtime_paths, requester_id=None)
+    with bind_detached_execution_identity(identity):
+        await ask("detached payload")
+    with agent_ai_policy_scope(config, "quiet"):
+        bound = build_model_provider(config, runtime_paths)
+    await complete(bound, ModelRequest(messages=[_user("bound helper payload")]))
+    bound = build_model_provider(config, runtime_paths, execution_identity=identity)
+    await complete(bound, ModelRequest(messages=[_user("bound detached payload")]))
+
+    assert len(wire.requests) == 8
+    assert len(calls) == 6
+    assert all(call.tokens is not None for call in calls)
+    request, usage = _debug_records(runtime_paths)
+    assert request["body"]["messages"][-1]["content"] == "distinct target payload"
+    assert usage["record"] == "response"
+    assert usage["request_log_id"] == request["request_log_id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("principal", ["normal", "synthetic"])
+async def test_live_agent_removal_only_vetoes_a_previously_known_principal(
+    runtime_paths: RuntimePaths,
+    wire: Wire,
+    principal: str,
+) -> None:
+    config = _debug_logging_config()
+    live = config
+    response = load_golden(FIXTURE_ROOT / "openai_chat" / "plain_turn.json")["response_raw"]
+    wire.replies.append(lambda _: encoded_response(response))
+    calls: list[ProviderCall] = []
+    request = ModelRequest(
+        messages=[_user("retained payload")],
+        provider_call_sink=ProviderCallSink(record=calls.append),
+    )
+    with bind_llm_request_log_context(agent_id=principal), live_config_context(lambda: live):
+        provider = build_model_provider(config, runtime_paths)
+        stream = provider.stream(request)
+        await anext(stream)
+        [first] = _debug_records(runtime_paths)
+        live = config.model_copy(deep=True)
+        del live.agents["normal"]
+        assert any(isinstance(event, TurnCompleted) for event in [event async for event in stream])
+        await complete(provider, request)
+        assert len(_debug_records(runtime_paths)) == (1 if principal == "normal" else 4)
+        live.agents["normal"] = config.agents["normal"].model_copy(update={"log_llm_requests": True})
+        await complete(provider, request)
+
+    assert len(wire.requests) == len(calls) == 3
+    assert all(call.tokens is not None for call in calls)
+    records = _debug_records(runtime_paths)
+    assert first in records
+    assert len(records) == (3 if principal == "normal" else 6)
+
+
+@pytest.mark.asyncio
+async def test_live_opt_out_suppresses_pending_response_and_retry_records(
+    runtime_paths: RuntimePaths,
+    wire: Wire,
+) -> None:
+    config = _debug_logging_config()
+    live = config
+    response = load_golden(FIXTURE_ROOT / "openai_chat" / "plain_turn.json")["response_raw"]
+    wire.replies.extend(
+        [
+            lambda _: encoded_response(response),
+            lambda _: httpx.Response(
+                503,
+                headers={"retry-after": "0.001"},
+                json={"error": {"message": "retry detail"}},
+            ),
+            lambda _: encoded_response(response),
+        ],
+    )
+    calls: list[ProviderCall] = []
+    with agent_ai_policy_scope(config, "normal"):
+        provider = build_model_provider(config, runtime_paths)
+    request = ModelRequest(
+        messages=[_user("initial payload")],
+        provider_call_sink=ProviderCallSink(record=calls.append),
+    )
+    with live_config_context(lambda: live), capture_logs() as logs:
+        stream = provider.stream(request)
+        await anext(stream)
+        [first] = _debug_records(runtime_paths)
+        live = config.model_copy(deep=True)
+        live.agents["normal"] = live.agents["quiet"].model_copy()
+        assert any(isinstance(event, TurnCompleted) for event in [event async for event in stream])
+        await complete(
+            provider,
+            ModelRequest(messages=[_user("retried payload")], provider_call_sink=request.provider_call_sink),
+        )
+
+    assert len(wire.requests) == len(calls) == 3
+    assert calls[0].tokens is not None
+    assert calls[2].tokens is not None
+    assert _debug_records(runtime_paths) == [first]
+    assert any(entry["event"] == "provider_request_retried" for entry in logs)
+    assert any("retry detail" in str(entry) for entry in logs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("queued_write", [1, 2], ids=["request", "response"])
+@pytest.mark.parametrize("disable", ["agent", "global", "mixed"])
+async def test_queued_debug_write_obeys_disabling_reload(
+    runtime_paths: RuntimePaths,
+    wire: Wire,
+    monkeypatch: pytest.MonkeyPatch,
+    queued_write: int,
+    disable: str,
+) -> None:
+    config = _debug_logging_config()
+    live = config
+    agent_disabled = config.model_copy(deep=True)
+    agent_disabled.agents["normal"].log_llm_requests = False
+    global_disabled = config.model_copy(deep=True)
+    global_disabled.debug.log_llm_requests = False
+    loop = asyncio.get_running_loop()
+    published = threading.Event()
+    handoffs = 0
+
+    def publish_reload() -> None:
+        nonlocal live
+        live = global_disabled if disable == "global" else agent_disabled
+        published.set()
+
+    def read_live() -> Config:
+        nonlocal live
+        snapshot = live
+        if disable == "mixed" and snapshot is agent_disabled:
+            # Move to another vetoed config after the queued writer reads its first snapshot.
+            live = global_disabled
+        return snapshot
+
+    async def hold_write[Result](operation: Callable[..., Result], *args: object) -> Result:
+        nonlocal handoffs
+        handoffs += 1
+        if handoffs != queued_write:
+            return await run_blocking_until_complete(operation, *args)
+
+        def after_reload() -> Result:
+            # Publish on the event loop after to_thread has captured the request context, but before the writer runs.
+            loop.call_soon_threadsafe(publish_reload)
+            assert published.wait(5)
+            return operation(*args)
+
+        return await run_blocking_until_complete(after_reload)
+
+    path_lookup = Mock(wraps=request_log_stage._daily_log_path)
+    maintenance = Mock()
+    monkeypatch.setattr("mindroom.providers.pipeline.request_log.run_blocking_until_complete", hold_write)
+    monkeypatch.setattr(request_log_stage, "_daily_log_path", path_lookup)
+    monkeypatch.setattr(retention, "schedule_request_log_maintenance", maintenance)
+    response = load_golden(FIXTURE_ROOT / "openai_chat" / "plain_turn.json")["response_raw"]
+    wire.replies.append(lambda _: encoded_response(response))
+    calls: list[ProviderCall] = []
+    with bind_llm_request_log_context(agent_id="normal"), live_config_context(read_live):
+        provider = build_model_provider(config, runtime_paths)
+        turn = await complete(
+            provider,
+            ModelRequest(messages=[_user("queued payload")], provider_call_sink=ProviderCallSink(record=calls.append)),
+        )
+
+    assert published.is_set()
+    if disable == "mixed":
+        assert live is global_disabled
+    assert wire.body()["messages"][-1]["content"] == "queued payload"
+    [usage] = calls
+    assert usage.tokens == turn.message.metrics.tokens
+    assert turn.message.metrics.tokens.input_tokens > 0
+    request_count = queued_write - 1
+    assert [record.get("record", "request") for record in _debug_records(runtime_paths)] == ["request"] * request_count
+    assert path_lookup.call_count == maintenance.call_count == request_count
+    assert not any(path.is_relative_to(runtime_paths.storage_root.resolve()) for path in retention._active_log_paths)
+
+
+@pytest.mark.asyncio
+async def test_lazy_fallback_uses_the_current_caller_instead_of_the_first_caller(
+    runtime_paths: RuntimePaths,
+    wire: Wire,
+) -> None:
+    config = _debug_logging_config()
+    primary = config.models["default"]
+    primary.fallbacks = ["backup"]
+    config.models["backup"] = primary.model_copy(update={"id": "backup", "fallbacks": []})
+    response = load_golden(FIXTURE_ROOT / "openai_chat" / "plain_turn.json")["response_raw"]
+
+    def respond(request: SentRequest) -> httpx.Response:
+        if json.loads(request.content)["model"] == "backup":
+            return encoded_response(response)
+        return httpx.Response(401, json={"error": {"message": "synthetic rejected key"}})
+
+    wire.replies.append(respond)
+    provider = build_model_provider(config, runtime_paths)
+    # The first call opts out and builds the lazily cached fallback. The second still logs.
+    for agent in ("quiet", "normal"):
+        with agent_ai_policy_scope(config, agent):
+            turn = await complete(provider, ModelRequest(messages=[_user(agent)]))
+        assert turn.message.meta.fallback_model == "backup"
+    requests = [record for record in _debug_records(runtime_paths) if "body" in record]
+    assert [record["model_name"] for record in requests if record["model_name"] == "backup"] == ["backup"]
+    assert all(record["body"]["messages"][-1]["content"] == "normal" for record in requests)
 
 
 # --- The refusal and malformed tool-call policies, on real routes -------------------------------------------
