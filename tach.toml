@@ -10809,6 +10809,7 @@ visibility = [
 [[modules]]
 path = "mindroom.tool_system.runtime_context"
 depends_on = [
+    "mindroom.llm",
     "mindroom.message_target",
     "mindroom.runtime_resolution",
     "mindroom.tool_system.context_bound_streams",
@@ -12120,6 +12121,7 @@ depends_on = []
 [[modules]]
 path = "mindroom.post_response_effects"
 depends_on = [
+    "mindroom.llm",
     "mindroom.final_delivery",
     "mindroom.matrix.conversation_reads",
     "mindroom.runtime_protocols",
@@ -12484,6 +12486,7 @@ visibility = ["mindroom.bot"]
 [[modules]]
 path = "mindroom.turns.dispatch"
 depends_on = [
+    "mindroom.llm",
     "mindroom.ai_policy",
     "mindroom.bot_runtime_view",
     "mindroom.constants",
@@ -12537,6 +12540,7 @@ visibility = ["mindroom.turns.dispatch"]
 [[modules]]
 path = "mindroom.inbound_turn_normalizer"
 depends_on = [
+    "mindroom.llm",
     "mindroom.attachments.media",
     "mindroom.constants",
     "mindroom.matrix.client_visible_messages",
@@ -13750,6 +13754,11 @@ expose = [
     "worker_progress_pump_scope",
 ]
 from = ["mindroom.tool_system.runtime_context"]
+
+[[interfaces]]
+from = ["mindroom.tool_system.runtime_context"]
+expose = ["logging_runtime_config"]
+visibility = ["mindroom.ai", "mindroom.providers.registry", "mindroom.tool_system.tool_hooks"]
 
 [[interfaces]]
 expose = ["live_config_context"]

@@ -545,7 +545,7 @@ def pipeline_provider(
             # An authored ``provider`` value, as the registry passes. The usage line reads it only to recognize
             # ``vertexai_claude``, which the adapter's own provider and Claude model id also identify in these tests.
             configured_provider="openai",
-            debug=debug,
+            debug_config=lambda: debug if debug.log_llm_requests else None,
             # Records go to ``log_dir`` or nowhere, so the storage root is never read.
             storage_root=Path("unused"),
         ),

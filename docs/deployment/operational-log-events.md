@@ -439,6 +439,11 @@ A retention edit made while idle takes effect on the next logged request.
 Request logs hold each request as MindRoom hands it to the provider's client library, with its prompts, messages, tools, and attachments (on Gemini, in google-genai's field names and without the settings under `http_options`), beside the model parameters and requester and source Matrix event metadata.
 Credentials such as tokens, cookies, passwords, API keys, authorization headers, and PEM private keys are redacted, but these files can still contain sensitive prompt, argument, and result data, so leave the flag disabled unless you are actively debugging.
 
+Set [`agents.<name>.log_llm_requests: false`](../configuration/agents.md#configuration-options) to omit that agent’s provider request and response records and the full prepared prompt in DEBUG output.
+Its tool records still show timing and outcome but omit arguments, results, and exception text, including from the `tool_call_failed` warning.
+Tool successes are still recorded only when global request logging is enabled, and a team request omits payloads if any participating agent opts out.
+This setting does not change conversation history or remove existing records, and it does not control ordinary provider retry and fallback warnings or third-party diagnostics.
+
 Export `MINDROOM_TIMING=1` before startup to log timing for tool calls and one INFO-level `Dispatch pipeline timing` summary per turn, including `time_to_model_request_ms` and context, queue, payload, agent-build, and model spans.
 A reply whose tool call waited more than 1.5 seconds for a worker to start, or whose worker failed to start, also carries `worker_wait_ms`, the longest such wait, which matches `wait_ms` of that start's [`worker_cold_start`](#worker_cold_start) record; a streamed reply also shows a warmup notice during that wait.
 

@@ -37,7 +37,7 @@ from mindroom.redaction import redact_sensitive_data
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Mapping, Sequence
+    from collections.abc import AsyncIterator, Callable, Mapping, Sequence
     from pathlib import Path
 
     from mindroom.config.models import DebugConfig
@@ -62,7 +62,7 @@ class RequestLog:
 
     model_name: str
     configured_provider: str
-    debug: DebugConfig
+    debug_config: Callable[[], DebugConfig | None]
     storage_root: Path
     codex_usage_scope: str | None = None
     claude_explicit_profile: bool = False
@@ -459,7 +459,8 @@ class _RequestAttempt:
                         "cache_write_tokens": usage.tokens.cache_write_tokens,
                     },
                 }
-                await run_blocking_until_complete(_write_line, active_log_path, response)
+
+                await _write_when_enabled(log, lambda _debug: _write_line(active_log_path, response))
         except Exception:
             logger.exception(
                 "Failed to emit LLM response telemetry",
@@ -472,6 +473,17 @@ class _RequestAttempt:
                     await run_blocking_until_complete(_release_log_path, active_log_path)
                 except RuntimeError:
                     _release_log_path(active_log_path)  # The executor may have already shut down.
+
+
+async def _write_when_enabled(log: RequestLog, write: Callable[[DebugConfig], None]) -> None:
+    """Check before queueing a write, then again when the executor is ready to run it."""
+
+    def guarded_write() -> None:
+        if (debug := log.debug_config()) is not None:
+            write(debug)
+
+    if log.debug_config() is not None:
+        await run_blocking_until_complete(guarded_write)
 
 
 async def logged_stream(inner: ModelProvider, request: ModelRequest, *, log: RequestLog) -> AsyncIterator[StreamEvent]:
@@ -489,11 +501,9 @@ async def logged_stream(inner: ModelProvider, request: ModelRequest, *, log: Req
         attempt.provider_attempt_id = request_log_id = uuid4().hex
         attempt.started_at = time()
         attempt.started_monotonic = monotonic()
-        if not log.debug.log_llm_requests:
-            return
         current_attempt = attempt
 
-        def write() -> None:
+        def write(debug: DebugConfig) -> None:
             # Keep Zstandard out of the provider import path until request logging is used.
             from mindroom.providers.pipeline.request_log_retention import (  # noqa: PLC0415
                 acquire_active_log_path,
@@ -501,7 +511,7 @@ async def logged_stream(inner: ModelProvider, request: ModelRequest, *, log: Req
             )
 
             now = datetime.now().astimezone()
-            log_path = _daily_log_path(log.debug.llm_request_log_dir, log.storage_root, now)
+            log_path = _daily_log_path(debug.llm_request_log_dir, log.storage_root, now)
             # A symlinked directory is fine, but a leaf symlink must not redirect writes or retention elsewhere.
             if log_path.is_symlink():
                 logger.warning("Skipping symlinked LLM request log", path=str(log_path))
@@ -512,8 +522,8 @@ async def logged_stream(inner: ModelProvider, request: ModelRequest, *, log: Req
                 schedule_request_log_maintenance(
                     canonical_path.parent,
                     today=now.date(),
-                    retention_days=log.debug.llm_request_log_retention_days,
-                    policy_generation=log.debug.llm_request_log_policy_generation,
+                    retention_days=debug.llm_request_log_retention_days,
+                    policy_generation=debug.llm_request_log_policy_generation,
                 )
                 _write_request_record(
                     canonical_path,
@@ -532,7 +542,7 @@ async def logged_stream(inner: ModelProvider, request: ModelRequest, *, log: Req
             current_attempt.active_log_path = canonical_path
 
         try:
-            await run_blocking_until_complete(write)
+            await _write_when_enabled(log, write)
         except Exception:
             logger.exception("Failed to persist LLM request log", model_name=log.model_name, model_id=inner.identity.id)
 

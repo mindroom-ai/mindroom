@@ -20,7 +20,7 @@ from mindroom.agent_loop.spec import RunContext
 from mindroom.agent_loop.tools import PreparedTools
 from mindroom.agent_run_context import append_knowledge_availability_enrichment
 from mindroom.agents import agent_build_can_overlap_file_memory, create_agent
-from mindroom.ai_policy import agent_ai_policy_scope
+from mindroom.ai_policy import agent_ai_policy_scope, payload_logging_opted_out
 from mindroom.ai_run_metadata import (
     build_ai_run_metadata_content,
     build_prepared_history_metadata_content,
@@ -162,7 +162,12 @@ from mindroom.tool_system.events import (
     strip_matching_visible_tool_markers,
     with_stored_calls,
 )
-from mindroom.tool_system.runtime_context import current_plugins, detached_tool_scope, tool_runtime_context
+from mindroom.tool_system.runtime_context import (
+    current_plugins,
+    detached_tool_scope,
+    logging_runtime_config,
+    tool_runtime_context,
+)
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT
 from mindroom.turn_model import ModelScope, TurnModel, resolve_turn_model
 from mindroom.turn_restrictions import restamp_derived_turn_restrictions
@@ -1227,11 +1232,8 @@ async def _prepare_agent_and_prompt(  # noqa: PLR0915 - timing marks border the 
         history_message_count=len(execution.history),
         unseen_event_count=len(execution.unseen_event_ids),
     )
-    logger.debug(
-        "Prepared agent full prompt",
-        agent=agent_name,
-        full_prompt=execution.prompt_text,
-    )
+    if not payload_logging_opted_out(config, logging_runtime_config() or config, agent_name):
+        logger.debug("Prepared agent full prompt", agent=agent_name, full_prompt=execution.prompt_text)
     return _PreparedAgentPrompt(
         build=build,
         spec=replace(build.spec, system_messages=system_messages),
