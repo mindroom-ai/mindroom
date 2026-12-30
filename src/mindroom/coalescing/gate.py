@@ -723,23 +723,15 @@ class CoalescingGate:
     def _submission_address(group: list[_QueuedEvent]) -> PendingEvent:
         return submission_address([item.pending_event for item in group])
 
-    def _submission_partition(self, item: _QueuedEvent) -> tuple[bool, bool]:
-        """An already-selected handoff is standalone but does not separate another send's parts."""
-        routed = bool(item.pending_event.facts.routed_event_ids)
-        return item.yields, not routed and self._queued_kind(item) is QueueKind.BYPASS
-
     def _queued_windows(self, gate: _GateEntry, *, include_barriers: bool = True) -> Iterator[list[list[_QueuedEvent]]]:
-        for _, entries in groupby(gate.queue, key=self._submission_partition):
+        # A bypass separates independent sends, not the parts of one send.
+        for _, entries in groupby(gate.queue, key=lambda item: item.yields):
             groups = self._group_submissions(entries)
             for kind, window in groupby(groups, key=lambda group: self._queued_kind(group[0])):
                 if kind is QueueKind.NORMAL:
                     yield list(window)
                 elif include_barriers:
                     yield from ([group] for group in window)
-
-    def _open_submission_boundary(self, gate: _GateEntry, front: _QueuedEvent) -> _QueuedEvent | None:
-        partition = self._submission_partition(front)
-        return next((item for item in gate.queue if self._submission_partition(item) != partition), None)
 
     @staticmethod
     def _events_in_queue_order(
@@ -989,11 +981,10 @@ class CoalescingGate:
         ):
             return False
         earlier = []
-        partition = self._submission_partition(admission)
         for queued in reversed(gate.queue):
             if (queued.yields, queued.receipt_time) > (admission.yields, admission.receipt_time):
                 continue
-            if self._submission_partition(queued) != partition:
+            if queued.yields != admission.yields:
                 break
             earlier.append(queued)
         return any(
@@ -1201,7 +1192,6 @@ class CoalescingGate:
             submission = submission_marker(tail.pending_event)
             if submission is not None and submission.more:
                 quiet_deadline = tail.receipt_time + _SUBMISSION_WAIT_SECONDS
-                boundary = self._open_submission_boundary(gate, front)
             else:
                 count = self._turn_group_count(groups, backlog=backlog)
                 tail = groups[count - 1][-1]
@@ -1224,8 +1214,8 @@ class CoalescingGate:
                         break
                     latest = item.receipt_time
                 quiet_deadline = latest + debounce_seconds
-            if boundary is not None and not boundary.yields:
-                return _DebounceWaitResult(quiet_deadline=quiet_deadline)
+                if boundary is not None and not boundary.yields:
+                    return _DebounceWaitResult(quiet_deadline=quiet_deadline)
             gate.deadline = quiet_deadline
             if not await self._wait_for_deadline(gate, quiet_deadline):
                 return _DebounceWaitResult(
@@ -1562,14 +1552,7 @@ class CoalescingGate:
             lane_key = ReceiptLaneKey(key.room_id, front_tail.pending_event.facts.lane_requester_id)
         elif submission_marker(groups[count - 1][-1].pending_event) is not None:
             lane_key = None  # A completed send does not hold the lane for another send.
-        lane_deadline = deadline
-        if (
-            open_id is not None
-            and (boundary := self._open_submission_boundary(gate, front)) is not None
-            and boundary.yields == front.yields
-        ):
-            lane_deadline = min(deadline, boundary.receipt_time)
-        if lane_key is not None and await self._wait_for_unsettled_window(gate, lane_key, lane_deadline, open_id):
+        if lane_key is not None and await self._wait_for_unsettled_window(gate, lane_key, deadline, open_id):
             return
 
         turn = self._events_in_queue_order(gate.queue, groups[:count])

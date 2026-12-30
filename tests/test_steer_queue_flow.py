@@ -1722,21 +1722,30 @@ async def test_steward_relay_uses_the_completed_sends_mode(
 
 
 @pytest.mark.usefixtures("tools", "enforce_turn_authorization")
-@pytest.mark.parametrize("handoff", [False, True], ids=["direct", "handoff"])
-async def test_unrelated_steward_handoff_keeps_a_submission_together(
+@pytest.mark.parametrize(
+    ("between", "scope"),
+    [
+        ("none", "room"),
+        ("handoff", "room"),
+        *[(case, scope) for case in ("goal", "edit") for scope in ("room", "thread")],
+    ],
+)
+async def test_unrelated_steward_handoff_keeps_a_submission_together(  # noqa: PLR0915 - real command and handoff ingress
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    handoff: bool,
+    between: str,
+    scope: str,
 ) -> None:
-    """Bob's standalone handoff must not split Alice's send or redirect its closing Steer to General."""
+    """Bob's standalone handoff or goal must not split Alice's send or redirect its closing Steer to General."""
     turn = await _flow(tmp_path, monkeypatch, scripts={"default": []})
     router, writer = _thread_observers(turn)
     turn.bot.orchestrator.steward = router.bot.agent_name
     bob = "@bob:localhost"
     config = turn.bot.config
+    config.rooms[_ROOM] = RoomConfig(reply_mode="auto")
     for name in ("general", "writer"):
-        config.agents[name].thread_mode = "room"
+        config.agents[name].thread_mode = scope
         config.agents[name].access = ResponderAccessConfig(users=[_REQUESTER, bob])
     config.agents["research"] = AgentConfig(display_name="Research", access=ResponderAccessConfig(users=[_REQUESTER]))
     persist_entity_accounts(config, turn.bot.runtime_paths)
@@ -1752,6 +1761,8 @@ async def test_unrelated_steward_handoff_keeps_a_submission_together(
         AsyncMock(return_value=ResponderSelection("general")),
     )
     mark = {"id": "photo", "more": True}
+    thread = "$thread" if scope == "thread" else None
+    relation = {"m.relates_to": {"rel_type": "m.thread", "event_id": thread}} if thread else {}
     batches: list[PreparedTurn] = []
     original_dispatch = TurnDispatcher.dispatch_turn
 
@@ -1767,7 +1778,8 @@ async def test_unrelated_steward_handoff_keeps_a_submission_together(
             turn,
             "$photo",
             2,
-            {
+            relation
+            | {
                 "msgtype": "m.image",
                 "body": "photo.png",
                 "url": "mxc://localhost/photo",
@@ -1777,7 +1789,7 @@ async def test_unrelated_steward_handoff_keeps_a_submission_together(
             },
             kind=EventKind.MEDIA,
         )
-        if handoff:
+        if between == "handoff":
             await _dispatch_room_message(
                 router,
                 "$bob",
@@ -1797,11 +1809,25 @@ async def test_unrelated_steward_handoff_keeps_a_submission_together(
             assert route[ROUTE_EVENT_TYPE]["entity"] == _AGENT_ID
             await _deliver_routes(routes, router, turn, writer, timestamp=4)
             assert turn.bot._coalescing_gate.has_pending_source_event("$route0")
+        elif between in {"goal", "edit"}:
+            goal = {"msgtype": "m.text", "body": "/goal status"}
+            original = goal if between == "goal" else goal | {"body": "What's the weather?"}
+            queued = relation | original | {MID_TURN_MODE_KEY: "queue"}
+            await _dispatch_room_message(turn, "$bob", 3, queued, sender=bob)
+            if between == "edit":
+                edit = goal | {
+                    "body": "* /goal status",
+                    "m.new_content": goal,
+                    "m.relates_to": {"rel_type": "m.replace", "event_id": "$bob"},
+                }
+                await _dispatch_room_message(turn, "$bob-edit", 4, edit, sender=bob)
+            assert turn.bot._coalescing_gate.has_pending_source_event("$bob")
         await _dispatch_room_message(
             turn,
             "$caption",
             5,
-            {
+            relation
+            | {
                 "msgtype": "m.text",
                 "body": "Look at the photo",
                 MID_TURN_MODE_KEY: "steer",
@@ -1812,16 +1838,17 @@ async def test_unrelated_steward_handoff_keeps_a_submission_together(
     model = turn.models["default"]
     model.turns.extend([_first_batch_during(arrive), answer("Finished."), answer("Photo."), answer("Weather.")])
     async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
-        await turn.runner.generate_response(_first_request())
+        await turn.runner.generate_response(_first_request(thread_id=thread))
         await drain_coalescing(turn.bot)
 
     final = _last_edit(turn, (await _reply(turn, _SOURCE)).event_id)
     assert _completed_run_metadata(final).get("ended_for") is None
-    assert [batch.handled_turn.source_event_ids for batch in batches] == (
-        [("$photo", "$caption"), ("$route0",)] if handoff else [("$photo", "$caption")]
-    )
+    standalone = {"handoff": [("$route0",)], "goal": [("$bob",)], "edit": [("$bob",)], "none": []}
+    assert [batch.handled_turn.source_event_ids for batch in batches] == [("$photo", "$caption"), *standalone[between]]
     assert [event.event_id for event in batches[0].media_events] == ["$photo"]
     assert batches[0].payload.off_room_address
+    if between in {"goal", "edit"}:
+        assert batches[1].handled_turn.disposition_for() is SourceDisposition.GOAL
 
 
 @pytest.mark.usefixtures("tools", "enforce_turn_authorization")
