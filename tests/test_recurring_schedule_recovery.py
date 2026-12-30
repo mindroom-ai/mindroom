@@ -356,18 +356,27 @@ async def test_cron_overlap_uses_pending_responder_handoff(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("mentions", "pending", "finished", "overlap", "cached"),
+    ("mentions", "pending", "finished", "overlap", "recipient_state"),
     [
-        pytest.param(("human",), ("peer",), None, False, True, id="human-only"),
-        pytest.param(("lead",), ("peer",), None, False, True, id="settled-agent"),
-        pytest.param(("lead",), ("lead", "peer"), None, True, True, id="pending-agent"),
-        pytest.param((), ("peer",), None, True, True, id="ambient-queued"),
-        pytest.param((), ("peer",), "lead", False, True, id="ambient-ended"),
-        pytest.param(("lead", "peer"), ("peer",), "lead", False, True, id="ad-hoc"),
-        pytest.param(("lead", "peer", "ops"), ("peer", "ops"), "lead", False, True, id="mixed-ad-hoc"),
-        pytest.param(("lead", "ops"), ("ops",), "lead", True, True, id="team-and-agent"),
-        pytest.param(("ops", "dev"), ("ops",), "dev", True, True, id="two-teams"),
-        pytest.param(("human",), ("peer",), None, True, False, id="uncached"),
+        pytest.param(("human",), ("peer",), None, False, "ready", id="human-only"),
+        pytest.param(("lead",), ("peer",), None, False, "ready", id="settled-agent"),
+        pytest.param(("lead",), ("lead", "peer"), None, True, "ready", id="pending-agent"),
+        pytest.param((), ("peer",), None, True, "ready", id="ambient-queued"),
+        pytest.param((), ("peer",), "lead", False, "ready", id="ambient-ended"),
+        pytest.param(("lead", "peer"), ("peer",), "lead", False, "ready", id="ad-hoc"),
+        pytest.param(("lead", "peer", "ops"), ("peer", "ops"), "lead", False, "ready", id="mixed-ad-hoc"),
+        pytest.param(("lead", "ops"), ("ops",), "lead", True, "ready", id="team-and-agent"),
+        pytest.param(("ops", "dev"), ("ops",), "dev", True, "ready", id="two-teams"),
+        pytest.param(("human",), ("peer",), None, True, "no-room", id="uncached"),
+        pytest.param(("human",), ("peer",), None, False, "absent", id="absent-human-only"),
+        pytest.param(("human",), ("peer",), None, False, "offline", id="offline-human-only"),
+        pytest.param(("lead",), ("peer",), None, False, "fenced", id="fenced-settled-agent"),
+        pytest.param((), ("peer",), "lead", False, "unsynced", id="unsynced-ambient-ended"),
+        pytest.param(("lead", "ops"), ("peer",), None, False, "no-recipient-room", id="uncached-observer"),
+        pytest.param(("peer",), ("peer",), None, True, "absent", id="absent-pending-agent"),
+        pytest.param(("lead", "ops"), ("ops",), "lead", True, "fenced", id="fenced-team-and-agent"),
+        pytest.param((), ("peer",), None, True, "absent", id="absent-ambient-queued"),
+        pytest.param(("lead", "peer"), ("peer",), "lead", True, "absent", id="absent-ad-hoc"),
     ],
 )
 async def test_cron_overlap_ignores_direct_copies_with_no_reply_owed(
@@ -377,7 +386,7 @@ async def test_cron_overlap_ignores_direct_copies_with_no_reply_owed(
     pending: tuple[str, ...],
     finished: str | None,
     overlap: bool,
-    cached: bool,
+    recipient_state: str,
 ) -> None:
     """A busy observer does not own a reminder or an addressed wake settled without a reply."""
     task = workflow()
@@ -398,7 +407,7 @@ async def test_cron_overlap_ignores_direct_copies_with_no_reply_owed(
     assert task.room_id is not None
     runner = task_runner(client, "daily", task.room_id, config, paths)
     orchestrator = ready_runtime(config, paths, journal_store=journal_store)
-    runner.runtime.bots = lambda: orchestrator.agent_bots
+    bots = dict(runner.runtime.bots())
     room = client.rooms[task.room_id]
     room.add_member(human, human, None)
     room.members_synced = True
@@ -407,7 +416,19 @@ async def test_cron_overlap_ignores_direct_copies_with_no_reply_owed(
         bot = make_test_agent_bot(AgentMatrixUser(name, user, name, None), orchestrator=orchestrator)
         bot.client = client
         bot.running = bot._first_sync_done = True
-    if not cached:
+        bots[name] = bot
+    runner.runtime.bots = lambda: bots
+    recipient = bots[pending[-1]]
+    recipient.running = recipient_state != "offline"
+    recipient._first_sync_done = recipient_state != "unsynced"
+    if recipient_state == "absent":
+        del bots[pending[-1]]
+    elif recipient_state == "fenced":
+        runner.runtime._fenced.add(recipient)
+    elif recipient_state == "no-recipient-room":
+        recipient.client = client_for(task)
+        recipient.client.rooms.clear()
+    elif recipient_state == "no-room":
         client.rooms.clear()
 
     wake = InboundEvent(
@@ -443,7 +464,7 @@ async def test_cron_overlap_ignores_direct_copies_with_no_reply_owed(
             sources=ResponseSources((wake.event_id,), (wake.event_id,)),
             entity_name=finished,
         )
-    assert await runner._has_pending_wake(journal_store) is overlap
+    assert await runner._has_pending_wake(journal_store, sender=bots[ROUTER_AGENT_NAME]) is overlap
 
 
 @pytest.mark.asyncio

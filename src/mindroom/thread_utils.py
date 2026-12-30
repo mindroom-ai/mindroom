@@ -59,6 +59,7 @@ __all__ = [
     "mentions_another_participant",
     "mentions_owner_alone",
     "merge_mention_analyses",
+    "named_team_agents",
     "thread_participation_messages",
     "thread_requires_explicit_agent_targeting",
     "unjoined_mentions_in_sources",
@@ -105,6 +106,13 @@ class RoomMentionAnalysis:
     def empty(cls) -> RoomMentionAnalysis:
         """Return the facts for a message whose mentions are skipped."""
         return cls([], [], [], False, False)
+
+    def direct_addressing(self, *, steering: bool = False) -> bool | None:
+        """Return explicit addressing for this recipient when no ad hoc team was requested."""
+        mentions_agent = self.raw_mentioned_agents if steering else self.mentioned_agents
+        if self.am_i_mentioned or mentions_agent or self.has_non_agent_mentions:
+            return self.am_i_mentioned
+        return None
 
 
 def merge_mention_analyses(facts: Iterable[RoomMentionAnalysis]) -> RoomMentionAnalysis:
@@ -272,6 +280,19 @@ def mentions_owner_alone(content: Mapping[str, Any], config: Config, runtime_pat
     return persisted_owner_matrix_id(runtime_paths) in user_ids and not _agents_from_user_ids(user_ids, registry)
 
 
+def named_team_agents(
+    group: Sequence[MatrixID],
+    config: Config,
+    registry: EntityIdentityRegistry,
+) -> list[MatrixID]:
+    """Return distinct named ordinary agents before eligibility and team ownership checks."""
+    return [
+        agent
+        for agent in dict.fromkeys(group)
+        if registry.current_entity_name_for_user_id(agent.full_id, include_router=False) in config.agents
+    ]
+
+
 def explicit_team_request_members(
     group: Sequence[MatrixID],
     live: Collection[MatrixID],
@@ -287,11 +308,7 @@ def explicit_team_request_members(
     if len(group) < 2:
         return None
     registry = entity_identity_registry(config, runtime_paths)
-    agents = [
-        agent
-        for agent in dict.fromkeys(group)
-        if registry.current_entity_name_for_user_id(agent.full_id, include_router=False) in config.agents
-    ]
+    agents = named_team_agents(group, config, registry)
     # A contact turn runs as the owner. Its counterparty must not learn which off-room agents the owner can address.
     if len(agents) < 2 or contact_room(
         config,

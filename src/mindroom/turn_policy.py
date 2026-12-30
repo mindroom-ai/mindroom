@@ -958,10 +958,7 @@ class TurnPolicy:
         )
         if explicit_members is not None:
             return self._surfaces_requested_team(room, requester_id, explicit_members)
-        mentions_agent = analysis.raw_mentioned_agents if steering else analysis.mentioned_agents
-        if analysis.am_i_mentioned or mentions_agent or analysis.has_non_agent_mentions:
-            return analysis.am_i_mentioned
-        return None
+        return analysis.direct_addressing(steering=steering)
 
     def _surfaces_requested_team(
         self,
