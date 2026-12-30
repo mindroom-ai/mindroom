@@ -131,6 +131,7 @@ class _ClaudeTurn:
     text_parts: list[str] = field(default_factory=list)
     responses: dict[str, AssistantMessage] = field(default_factory=dict)
     result: ResultMessage | None = None
+    has_private_diagnostic: bool = False
 
 
 class _ClaudeSessionManager:
@@ -352,14 +353,14 @@ def _self_started(result: ResultMessage) -> bool:
 
 
 def _turn_text(turn: _ClaudeTurn, *, private: bool) -> str:
-    """Return a turn's text or result summary, omitting raw summaries from private errors."""
+    """Return a turn's text or result summary, omitting raw summaries from private errors and diagnostics."""
     text = "\n".join(part for part in turn.text_parts if part).strip()
     result = turn.result
     if result is None:
         return text
     if private and result.is_error:
         return f"Claude reported an error: {text}" if text else "Claude reported an error."
-    if not text and result.result:
+    if not text and result.result and not turn.has_private_diagnostic:
         text = result.result.strip()
     return f"Claude reported an error: {text or _NO_TEXT}" if result.is_error else text
 
@@ -725,8 +726,10 @@ class ClaudeAgentTools(Toolkit):
                 answered = True
             elif isinstance(message, AssistantMessage):
                 _add_response(turn, message)
+                private_diagnostic = session.key.scope.is_private and message.error is not None
+                turn.has_private_diagnostic |= private_diagnostic
                 for block in message.content:
-                    if isinstance(block, TextBlock) and block.text:
+                    if isinstance(block, TextBlock) and block.text and not private_diagnostic:
                         turn.text_parts.append(block.text)
                     elif isinstance(block, ToolUseBlock):
                         tool_names.append(block.name)

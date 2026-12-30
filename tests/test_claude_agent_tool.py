@@ -822,6 +822,39 @@ async def test_claude_turn_result_preserves_text_and_hides_private_error_summary
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("private", "partial", "is_error", "expected"),
+    [
+        pytest.param(True, True, True, "Claude reported an error: Partial reply.", id="private-mixed"),
+        pytest.param(True, False, True, "Claude reported an error.", id="private-error"),
+        pytest.param(True, False, False, "Claude session completed without text output.", id="private-success-result"),
+        pytest.param(False, False, True, "Claude reported an error: Diagnostic sentinel.", id="shared"),
+    ],
+)
+@pytest.mark.usefixtures("fake_manager")
+async def test_claude_private_turn_does_not_return_assistant_diagnostics(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    private: bool,
+    partial: bool,
+    is_error: bool,
+    expected: str,
+) -> None:
+    """Claude Code can emit diagnostic text as a message and repeat it as the final result."""
+    diagnostic = "Diagnostic sentinel."
+    messages: list[Message] = [_ECHO]
+    if partial:
+        messages.append(_claude_response("claude-sonnet-5-6", "msg-1", 1, text="Partial reply."))
+    messages.append(replace(_claude_response("<synthetic>", "msg-2", 0, text=diagnostic), error="rate_limit"))
+    messages.append(replace(_claude_result(1), is_error=is_error, result=diagnostic, total_cost_usd=None))
+    monkeypatch.setattr(process_module, "ClaudeSDKClient", _ScriptedClaudeSDKClient)
+    monkeypatch.setattr(_ScriptedClaudeSDKClient, "turns", [messages])
+    tools = _build_claude(tmp_path, private_per="user" if private else None)
+
+    assert await _in_call(_CLAUDE_CALL, tools.claude_agent_write(action="send", prompt="hello")) == expected
+
+
+@pytest.mark.asyncio
 async def test_claude_send_reuses_session(fake_manager: claude_agent_module._ClaudeSessionManager) -> None:  # noqa: ARG001
     """Repeated calls in the same run context should reuse one SDK client session."""
     tools = _shared_tools(api_key="sk-test")
