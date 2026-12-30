@@ -49,14 +49,15 @@ Before `create`, choose an unused instance name and verify that `envs/<instance>
 Confirm that the Docker project name is unused and its [named volumes](#data-storage) do not exist, including `<instance>_sandbox-workspace`.
 A missing registry is not evidence of freshness; this is not a migration for an existing instance.
 Leave `MINDROOM_DATA_BASE` unset to preserve your saved custom base, since a nonempty override becomes the default for future creates.
+The upstream tag below is an example; add your API keys when the editor opens.
 
 ```bash
 (
   instance=myapp
   unset MINDROOM_DATA_BASE SYNAPSE_IMAGE INSTANCE_NAME DATA_DIR INSTANCE_ENV_FILE &&
     ./deploy.py create "$instance" --matrix synapse &&
-    printf '%s\n' 'SYNAPSE_IMAGE=matrixdotorg/synapse:v1.167.1' >> "envs/$instance.env" &&  # Example upstream tag
-    nano "envs/$instance.env" &&  # Add API keys
+    printf '%s\n' 'SYNAPSE_IMAGE=matrixdotorg/synapse:v1.167.1' >> "envs/$instance.env" &&
+    nano "envs/$instance.env" &&
     ./deploy.py start "$instance"
 )
 ```
