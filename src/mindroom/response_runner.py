@@ -13,7 +13,6 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from mindroom import reply_lifecycle as rl
 from mindroom.agent_modes import resolve_agent_mode
-from mindroom.agent_run_context import append_knowledge_availability_enrichment
 from mindroom.ai import stream_agent_response
 from mindroom.ai_policy import entity_ai_policy_scope
 from mindroom.ai_run_metadata import (
@@ -59,6 +58,7 @@ from mindroom.history.storage import has_queued_force_compaction, read_scope_sta
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.hooks.execution import bot_judgment_observation
 from mindroom.judgment.cold_cache import idle_seconds_before_turn, select_cold_cache_model
+from mindroom.knowledge.enrichment import append_knowledge_availability_enrichment
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.llm.request_context import bind_logging_config
 from mindroom.matrix.conversation_hydration import ConversationReadError

@@ -967,7 +967,7 @@ depends_on = [
     "mindroom.agent_cli.session",
     "mindroom.agent_loop",
     "mindroom.agent_loop.build",
-    "mindroom.agent_run_context",
+    "mindroom.knowledge.enrichment",
     "mindroom.agents",
     "mindroom.ai_run_metadata",
     "mindroom.ai_runtime",
@@ -1590,7 +1590,7 @@ depends_on = [
 visibility = ["mindroom.usage.stats_storage"]
 
 [[modules]]
-path = "mindroom.agent_run_context"
+path = "mindroom.knowledge.enrichment"
 depends_on = [
     "mindroom.knowledge.utils",
     "mindroom.hooks.types",
@@ -3383,7 +3383,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.api.openai_compat"
 depends_on = [
-    "mindroom.agent_run_context",
+    "mindroom.knowledge.enrichment",
     "mindroom.ai",
     "mindroom.ai_run_metadata",
     "mindroom.api.config_lifecycle",
@@ -7153,7 +7153,7 @@ depends_on = [
     "mindroom.history.session_context",
     "mindroom.providers.registry",
     "mindroom.agent_modes",
-    "mindroom.agent_run_context",
+    "mindroom.knowledge.enrichment",
     "mindroom.ai",
     "mindroom.ai_runtime",
     "mindroom.ai_run_metadata",
@@ -7350,7 +7350,7 @@ depends_on = [
     "mindroom.agent_loop",
     "mindroom.agent_loop.build",
     "mindroom.agent_loop.prompt",
-    "mindroom.agent_run_context",
+    "mindroom.knowledge.enrichment",
     "mindroom.agents",
     "mindroom.ai",
     "mindroom.ai_run_metadata",
@@ -9696,7 +9696,7 @@ depends_on = [
     "mindroom.providers.registry",
     "mindroom.session_storage.agent_storage",
     "mindroom.agent_loop.build",
-    "mindroom.agent_run_context",
+    "mindroom.knowledge.enrichment",
     "mindroom.agents",
     "mindroom.ai",
     "mindroom.config.calls",

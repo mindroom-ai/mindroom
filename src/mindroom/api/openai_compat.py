@@ -25,7 +25,6 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, StrictStr, TypeAdapter
 from starlette.background import BackgroundTask
 
-from mindroom.agent_run_context import append_knowledge_availability_enrichment
 from mindroom.ai import AIStreamChunk, ai_response, stream_agent_response
 from mindroom.ai_run_metadata import reply_cost_usd
 from mindroom.api import config_lifecycle
@@ -60,6 +59,7 @@ from mindroom.config.access import validate_concrete_matrix_user_ids
 from mindroom.constants import TEAM_MODEL_PREFIX
 from mindroom.error_handling import needs_provider_key
 from mindroom.failure_text import failure_text
+from mindroom.knowledge.enrichment import append_knowledge_availability_enrichment
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.provider import TextDelta
