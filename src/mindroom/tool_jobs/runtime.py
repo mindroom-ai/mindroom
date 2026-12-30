@@ -2536,6 +2536,8 @@ class ToolJobRuntime:
             for entry in revoked:
                 # One failed job must not block the rest; it retries on the next pass.
                 try:
+                    if not cache_allowed(entry.job) and self._grant(entry.job) != "denied":
+                        continue  # An earlier cancellation may have yielded across a bot change.
                     await self._request_cancel(entry)
                 except Exception:
                     logger.exception("Tool job revocation failed", job_id=entry.job.job_id)

@@ -82,6 +82,7 @@ async def continued_subagent_job(  # noqa: C901, PLR0911, PLR0912 - one restart 
     runtime: ToolJobRuntime,
     *,
     reconcile_run: Callable[[DelegationChild, RunRecord], Awaitable[None]] | None = None,
+    recovered_join: Callable[[], bool | None] | None = None,
 ) -> JobSpec | BackgroundOutcome | str:
     """Return what subagent job ``job`` runs on as after a restart cut its child's turn short, or why it ends instead.
 
@@ -129,6 +130,7 @@ async def continued_subagent_job(  # noqa: C901, PLR0911, PLR0912 - one restart 
         config=config,
         runtime_paths=runtime_paths,
         depth=job.depth,
+        recovered_join=recovered_join,
     )
     if isinstance(authorized, str):
         return authorized
@@ -250,6 +252,7 @@ def _authorize_continuation(
     config: Config,
     runtime_paths: RuntimePaths,
     depth: int,
+    recovered_join: Callable[[], bool | None] | None,
 ) -> Config | str:
     tools = live_plugins(config, runtime_paths).tools
     refusal = follow_up_refusal(child.persona, owner.agent_name, config, tools, delegation_depth=depth)
@@ -265,6 +268,7 @@ def _authorize_continuation(
         depth=depth,
         saved_model=child.requested_model_name,
         grant=delegation_grant(child),
+        recovered_join=recovered_join,
     )
     if isinstance(authorized, str):
         return authorized

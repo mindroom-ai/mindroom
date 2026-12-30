@@ -63,7 +63,8 @@ What the feature does and how to configure it is on [Agent Orchestration](../too
   A stopped job has no task for a while, so every fact that decides whether it goes on is read from a durable record by the start that would continue it, not kept beside the job.
   The pass waits for the job's bot to complete its first sync and for the room to be ready on that bot's current Matrix session.
   Classic sync supplies joined rooms on the first sync; Sliding Sync may omit them, so the first sync or a cached room alone does not make the job ready.
-  For an unobserved Sliding Sync room, the worker checks joined rooms in the background so a slow roster does not delay unrelated work.
+  The worker checks Sliding Sync membership and retention in the background so slow Matrix reads do not delay unrelated work.
+  A room-only workflow target must independently observe its own join, but its bot need not be ready to deliver the job's reply.
   It requests observation of a retained joined room before continuing the job.
   A confirmed departure or a bot that failed to start for good ends the job interrupted; an unresolved room or a late bot keeps it waiting.
   The runtime rechecks the bot, room, and requester's access before launching the saved continuation.

@@ -12,11 +12,14 @@ from dataclasses import replace
 from threading import Event
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
 
+import nio
 import pytest
 import pytest_asyncio
 
 from mindroom.approval import manager as approval_manager
+from mindroom.config.matrix import MatrixSyncConfig
 from mindroom.delegation import continuation
 from mindroom.delegation.background import delegation_child
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
@@ -37,7 +40,7 @@ from mindroom.workflow_runs.store import WorkflowRunStoreError
 from mindroom.workflow_runs.structured import schema_prompt
 from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
-from tests.tool_job_helpers import JobApprovalCards, wait_for_status
+from tests.tool_job_helpers import JobApprovalCards, stopped_job_coordinator, wait_for_status
 from tests.workflow_helpers import HeldWrite, NodeFailed, WorkflowStack, tool_args, workflow_stack
 
 if TYPE_CHECKING:
@@ -143,6 +146,101 @@ async def test_running_agent_is_continued_not_restarted_and_its_node_attaches(st
         1,
     )
     assert "<interrupted_task>\nDo the long task\n</interrupted_task>" in _sent(stack)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target_membership", ["joined late", "departed", "cached", "invited"])
+async def test_stopped_room_only_workflow_child_requires_its_targets_membership(  # noqa: PLR0915 - one workflow restart.
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    target_membership: str,
+) -> None:
+    """The owner can deliver while the room-only target's membership is unknown, but cannot authorize it."""
+    with workflow_stack(tmp_path, extra_tools=("workflow",), other_agents=("roommate",)) as stack:
+        room_id = stack.context.room_id
+        stack.bot_rooms = {"roommate": (room_id,)}
+        stack._open()
+        await _opened(stack, monkeypatch)
+        prompt = _PROMPT | {"agent": "roommate"}
+        first = stack.child_script([Await(asyncio.Event().wait), *answer("never")], agent="roommate")
+        await stack.submit("@0", "agent", prompt)
+        await stack.until(lambda: len(first.requests) == 1)
+        before = stack.node_job("@0")
+        await stack.restart()
+        model = stack.child_script(answer("done"), agent="roommate")
+        config = stack.context.config
+        config.matrix_sync = MatrixSyncConfig(mode="sliding")
+        coordinator = stopped_job_coordinator(stack.jobs, config, stack.context.runtime_paths, stack.context)
+        recipient = coordinator.bot_provider("watcher")
+        target = stopped_job_coordinator(stack.jobs, config, stack.context.runtime_paths, None).bot_provider("roommate")
+        assert recipient is not None
+        assert recipient.client is not None
+        assert target is not None
+        assert target.client is not None
+        recipient.client.rooms = {room_id: nio.MatrixRoom(room_id, "@watcher:test")}
+        target.client.rooms = (
+            {room_id: nio.MatrixRoom(room_id, "@roommate:test")} if target_membership == "cached" else {}
+        )
+        target.client.invited_rooms = (
+            {room_id: nio.MatrixInvitedRoom(room_id, "@roommate:test")} if target_membership == "invited" else {}
+        )
+        target_roster = AsyncMock(return_value=frozenset({room_id}) if target_membership == "invited" else None)
+        target.current_joined_room_ids = target_roster
+        target.ensure_sliding_room_subscription = AsyncMock()
+        target.is_room_retained = AsyncMock(return_value=True)
+        recipient.has_initial_room_state = AsyncMock(return_value=True)
+        recipient.is_room_retained = AsyncMock(return_value=True)
+        target.observed_sliding_join.return_value = False
+        coordinator.bot_provider = {"watcher": recipient, "roommate": target}.get
+        assert stack.context.orchestrator is not None
+        stack.context.orchestrator.agent_bots["roommate"] = target
+        monkeypatch.setattr(stack.jobs, "_grant", coordinator._grant)
+
+        await stack.jobs.cancel_revoked()
+        await coordinator._continue_stopped_jobs(stack.jobs)
+        assert [job.job_id for job in stack.jobs.awaiting_continuation()] == [before.job_id]
+        assert not model.requests
+
+        if target_membership in {"joined late", "invited"}:
+            # Roster evidence can prompt observation, but cannot authorize a target that still looks invited or absent.
+            await asyncio.gather(
+                *coordinator._room_roster_probes.values(),
+                *coordinator._room_retention_probes.values(),
+            )
+            await stack.jobs.cancel_revoked()
+            await coordinator._continue_stopped_jobs(stack.jobs)
+            assert [job.job_id for job in stack.jobs.awaiting_continuation()] == [before.job_id]
+            assert not model.requests
+
+        if target_membership == "joined late":
+            target_roster.return_value = frozenset({room_id})
+            await stack.jobs.cancel_revoked()
+            await asyncio.gather(*coordinator._room_roster_probes.values())
+            await stack.jobs.cancel_revoked()
+            await asyncio.gather(*coordinator._room_retention_probes.values())
+            target.ensure_sliding_room_subscription.assert_awaited_once_with(room_id)
+            assert [job.job_id for job in stack.jobs.awaiting_continuation()] == [before.job_id]
+            target.client.rooms[room_id] = nio.MatrixRoom(room_id, "@roommate:test")
+            target.observed_sliding_join.return_value = True
+        else:
+            target_roster.return_value = frozenset()
+        for _ in range(4):
+            await asyncio.gather(
+                *coordinator._room_roster_probes.values(),
+                *coordinator._room_retention_probes.values(),
+            )
+            await stack.jobs.cancel_revoked()
+            await coordinator._continue_stopped_jobs(stack.jobs)
+        if target_membership == "joined late":
+            await wait_for_status(stack.jobs, before.job_id, "completed")
+            assert await stack.recover() == [stack.run_id]
+            assert await stack.result("@0", "agent", prompt) == "done"
+            assert stack.node_job("@0").job_id == before.job_id
+            assert len(model.requests) == 1
+        else:
+            await wait_for_status(stack.jobs, before.job_id, "cancelled")
+            assert not model.requests
+        await stack.close()
 
 
 @pytest.mark.asyncio
