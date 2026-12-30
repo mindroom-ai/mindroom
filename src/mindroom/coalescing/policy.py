@@ -107,6 +107,8 @@ def submission_groups[T](
         pending = pending_event(item)
         marker = submission_marker(pending)
         if marker is None or queue_kind(pending) is QueueKind.BYPASS:
+            if marker is not None and not marker.more:
+                open_groups.pop(submission_key(pending, marker), None)
             groups.append([item])
             continue
         key = submission_key(pending, marker)

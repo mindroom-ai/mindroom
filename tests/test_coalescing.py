@@ -1962,27 +1962,94 @@ async def test_final_marked_media_dispatches_without_debounce(thread_id: str | N
 
 
 @pytest.mark.asyncio
-async def test_marked_goal_closer_releases_idle_thread_submission() -> None:
-    """A final command ends the photo's hold but dispatches as its own turn."""
-    gate, batches = _recording_gate(60.0)
+@pytest.mark.parametrize(
+    ("opening_busy", "closing_busy"),
+    [
+        pytest.param(False, False, id="idle"),
+        pytest.param(True, False, id="busy-to-idle"),
+        pytest.param(False, True, id="idle-to-busy"),
+    ],
+)
+async def test_marked_goal_closer_releases_thread_submission(*, opening_busy: bool, closing_busy: bool) -> None:
+    """The goal goes to the photo's queue and ends its hold, but dispatches as its own turn."""
+    idle = asyncio.Event()
+    batches: list[PreparedTurn] = []
     key = requester_coalescing_key("!room:localhost", "$thread:localhost", "@user:localhost")
+    follow_up = active_follow_up_coalescing_key(key.room_id, key.thread_id)
+
+    async def dispatch_batch(batch: PreparedTurn) -> None:
+        batches.append(batch)
+
+    async def wait_for_idle(_room: str, _thread: str | None) -> None:
+        await idle.wait()
+
+    gate = CoalescingGate(
+        dispatch_turn=dispatch_batch,
+        debounce_seconds=lambda: 60.0,
+        is_shutting_down=lambda: False,
+        wait_for_thread_response_idle=wait_for_idle,
+        active_thread_ids_for_room=lambda _: () if idle.is_set() else (key.thread_id,),
+    )
     photo, goal = "$photo:localhost", "$goal:localhost"
     opening = _image_pending(photo, 1_000_000, submission=_open())
     closing = _pending(_text_event(goal, "/goal Review this photo", 1_000_100, submission=_final()))
     for pending in (opening, closing):
         pending.facts = replace(pending.facts, physical_sender_is_human=True)
+    closing.event = replace(closing.event, for_another_participant=False)
+    opening_key = follow_up if opening_busy else key
+    if not opening_busy:
+        idle.set()
 
     try:
         with capture_logs() as logs:
             await _admit_ready(gate, key, opening)
-            await _wait_for(lambda: gate._gates[key].deadline is not None)
+            idle.set()
+            await _wait_for(lambda: gate._gates[opening_key].deadline is not None)
             assert not batches
+            if opening_busy:
+                bob = "@bob:localhost"
+                bob_key = requester_coalescing_key(key.room_id, key.thread_id, bob)
+                other = _pending(
+                    _text_event("$bob:localhost", "/goal Plan this week", 1_000_050, sender=bob, submission=_final()),
+                )
+                other.facts = replace(other.facts, physical_sender_is_human=True)
+                await _admit_ready(gate, bob_key, other)
+                await _wait_for(lambda: len(batches) == 1)
+                unrelated = batches.pop()
+                assert unrelated.handled_turn.source_event_ids == (other.event.event_id,)
+                assert unrelated.coalescing_key == bob_key
+                assert not unrelated.active_follow_up
+            if closing_busy:
+                idle.clear()
             await _admit_ready(gate, key, closing)
+            idle.set()
             await _wait_for(lambda: len(batches) == 2, deadline_seconds=2.0)
 
         assert [batch.handled_turn.source_event_ids for batch in batches] == [(photo,), (goal,)]
+        assert [batch.coalescing_key for batch in batches] == [opening_key, opening_key]
+        assert [batch.active_follow_up for batch in batches] == [opening_busy, opening_busy]
+        assert [batch.event.for_another_participant for batch in batches] == [None, False]
         assert batches[1].handled_turn.disposition_for() is SourceDisposition.GOAL
         assert not any(log["event"] == "coalescing_gate_submission_timed_out" for log in logs)
+    finally:
+        idle.set()
+        await gate.drain_all()
+
+
+@pytest.mark.asyncio
+async def test_marked_goal_closes_submission_before_marker_reuse() -> None:
+    """A later reuse of the marker cannot append to a submission that the command already closed."""
+    gate, batches = _recording_gate(60.0)
+    key = requester_coalescing_key("!room:localhost", "$thread:localhost", "@user:localhost")
+    photo, goal, later = "$photo:localhost", "$goal:localhost", "$later:localhost"
+    await _admit_ready(gate, key, _image_pending(photo, 1_000_000, submission=_open()))
+    closing = _pending(_text_event(goal, "/goal Review this photo", 1_000_100, submission=_final()))
+    await _admit_ready(gate, key, closing)
+    await _admit_ready(gate, key, _image_pending(later, 1_000_200, submission=_final()))
+
+    try:
+        await _wait_for(lambda: len(batches) == 3)
+        assert [batch.handled_turn.source_event_ids for batch in batches] == [(photo,), (goal,), (later,)]
     finally:
         await gate.drain_all()
 

@@ -8,7 +8,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field, replace
 from functools import partial
-from itertools import groupby, islice, takewhile
+from itertools import dropwhile, groupby, islice, takewhile
 from typing import TYPE_CHECKING, Any
 
 from mindroom.cancellation import request_task_cancel
@@ -63,6 +63,7 @@ if TYPE_CHECKING:
     from mindroom.turns.facts import RunIdentity
 
     from .ingress_lanes import LaneDelivery
+    from .policy import SubmissionMarker
 
 __all__ = [
     "CoalescingDrainResult",
@@ -973,25 +974,34 @@ class CoalescingGate:
             timing_scope=event_timing_scope(pending_event.event.event_id),
         )
 
+    @staticmethod
+    def _matching_submission_markers(anchor: _QueuedEvent, queue: Iterable[_QueuedEvent]) -> Iterator[SubmissionMarker]:
+        if (marker := submission_marker(anchor.pending_event)) is None:
+            return
+        identity = submission_key(anchor.pending_event, marker)
+        for item in queue:
+            if (
+                item.yields == anchor.yields
+                and (part := submission_marker(item.pending_event)) is not None
+                and submission_key(item.pending_event, part) == identity
+            ):
+                yield part
+
     def _joins_queued_submission(self, key: CoalescingKey, admission: _QueuedEvent) -> bool:
-        gate = self._gates.get(key)
-        if (
-            gate is None
-            or submission_marker(admission.pending_event) is None
-            or self._queued_kind(admission) is not QueueKind.NORMAL
-        ):
+        if (gate := self._gates.get(key)) is None:
             return False
-        earlier = []
-        for queued in reversed(gate.queue):
-            if (queued.yields, queued.receipt_time) > (admission.yields, admission.receipt_time):
-                continue
-            if queued.yields != admission.yields:
-                break
-            earlier.append(queued)
-        return any(
-            len(group) > 1 and group[-1] is admission
-            for group in self._group_submissions([*reversed(earlier), admission])
-        )
+        earlier = (item for item in reversed(gate.queue) if item.receipt_time <= admission.receipt_time)
+        previous = next(self._matching_submission_markers(admission, earlier), None)
+        return previous is not None and previous.more
+
+    def _open_submission(self, gate: _GateEntry, tail: _QueuedEvent) -> SubmissionMarker | None:
+        marker = submission_marker(tail.pending_event)
+        if marker is not None and marker.more:
+            following = dropwhile(lambda item: item is not tail, gate.queue)
+            # A standalone closer ends the hold without joining the turn.
+            if all(part.more for part in self._matching_submission_markers(tail, following)):
+                return marker
+        return None
 
     @staticmethod
     def _caption_can_follow(upload: PendingEvent, caption: PendingEvent) -> bool:
@@ -1077,7 +1087,11 @@ class CoalescingGate:
         )
         follow_up_key = active_follow_up_coalescing_key(key.room_id, key.thread_id)
         # An idle notification wakes the follow-up drain, but it may not have claimed its queue yet.
-        backlog = self._queued_kind(admission) is QueueKind.NORMAL and bool(self._queued_pending_events(follow_up_key))
+        backlog = (
+            bool(self._queued_pending_events(follow_up_key))
+            if self._queued_kind(admission) is QueueKind.NORMAL
+            else self._joins_queued_submission(follow_up_key, admission)
+        )
         if not (active_response or preparing or backlog):
             return key
         if (
@@ -1190,21 +1204,8 @@ class CoalescingGate:
                 break
             groups = self._front_run(key, gate)
             tail = groups[0][-1]
-            submission = submission_marker(tail.pending_event)
-            # A standalone closer ends the hold without joining the turn.
-            if (
-                submission is not None
-                and submission.more
-                and not any(
-                    item.yields == tail.yields
-                    and item.receipt_time >= tail.receipt_time
-                    and self._queued_kind(item) is QueueKind.BYPASS
-                    and (closer := submission_marker(item.pending_event)) is not None
-                    and not closer.more
-                    and submission_key(item.pending_event, closer) == submission_key(tail.pending_event, submission)
-                    for item in gate.queue
-                )
-            ):
+            submission = self._open_submission(gate, tail)
+            if submission is not None:
                 quiet_deadline = tail.receipt_time + _SUBMISSION_WAIT_SECONDS
             else:
                 count = self._turn_group_count(groups, backlog=backlog)
@@ -1549,11 +1550,11 @@ class CoalescingGate:
             submission_timed_out=debounce_result.submission_timed_out,
         )
         front_tail = groups[0][-1]
-        submission = submission_marker(front_tail.pending_event)
+        submission = self._open_submission(gate, front_tail)
         deadline = debounce_result.quiet_deadline
         lane_key = ReceiptLaneKey.for_coalescing_owner(key.room_id, key.owner)
         open_id = None
-        if submission is not None and submission.more:
+        if submission is not None:
             deadline = front_tail.receipt_time + _SUBMISSION_WAIT_SECONDS
             if (
                 debounce_result.submission_timed_out
