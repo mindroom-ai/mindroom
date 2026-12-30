@@ -2577,6 +2577,33 @@ class TestSidecarResolution:
         assert [message.logical_event_id for message in older.messages] == ["$long6", "$long7"]
         assert len(client.downloads) == first_download_count + 3
 
+    async def test_a_strict_read_retries_if_a_missing_event_may_fall_off_the_page(
+        self,
+        alice: PrincipalStore,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """An older 404 does not doom a changed page: the newest message may fill the page on retry."""
+        monkeypatch.setattr("mindroom.event_journal.reads.PAGE_CONTENT_BUDGET_BYTES", 2_500)
+        monkeypatch.setattr("mindroom.matrix.conversation_hydration.PAGE_CONTENT_BUDGET_BYTES", 2_500)
+        newest = self._sidecar_source("$newest", "preview", "mxc://s/newest", ts=3_000)
+        middle = self._sidecar_source("$middle", "preview", "mxc://s/middle", ts=2_000)
+        older = self._sidecar_source("$older", "preview", "mxc://s/older")
+        await admit_all(alice, [older, middle, newest])
+        client = FakeClient(
+            events={"$newest": newest, "$middle": middle},
+            event_failure_statuses={"$newest": [503], "$older": [404, 404]},
+            sidecars={"mxc://s/newest": self._payload("n" * 1_600), "mxc://s/middle": self._payload("m" * 1_200)},
+        )
+        reader = await self._reader(alice, client)
+
+        page = await reader.read_strict(room_id=ROOM, thread_id=None, limit=10)
+
+        assert [message.content["body"] for message in page.messages] == ["n" * 1_600]
+        assert not page.refresh_pending
+        assert page.next_cursor is not None
+        assert client.event_calls == 5
+        assert client.downloads == ["mxc://s/middle", "mxc://s/newest"]
+
     async def test_a_strict_read_refetches_a_skipped_debt_if_an_edit_makes_room(
         self,
         alice: PrincipalStore,
@@ -2725,18 +2752,25 @@ class TestSidecarResolution:
         assert client.event_calls == (3 if first_pass_fails else 2)
         assert client.downloads == ["mxc://s/v1", "mxc://s/v2"]
 
-    @pytest.mark.parametrize("other_debt", [False, True], ids=["no-page-progress", "other-debt-repaired"])
+    @pytest.mark.parametrize(
+        "other_fetch_status",
+        [
+            pytest.param(None, id="no-other-debt"),
+            pytest.param(200, id="other-repaired"),
+            pytest.param(503, id="other-503"),
+        ],
+    )
     async def test_a_strict_read_retries_a_rejected_fallback_only_after_page_progress(
         self,
         alice: PrincipalStore,
-        other_debt: bool,
+        other_fetch_status: int | None,
     ) -> None:
         """A fallback redacted during download is rejected without moving the original refresh token."""
         await redact_current_edit(alice)
         fallback = self._sidecar_source("$fallback", "preview", "mxc://s/fallback", ts=1_500)
         fallback["content"]["m.relates_to"] = {"rel_type": "m.replace", "event_id": "$m"}
         events = {"$m": raw("$m", "first")}
-        if other_debt:
+        if other_fetch_status is not None:
             events["$other"] = self._sidecar_source("$other", "preview", "mxc://s/other", ts=4_000)
             await admit_all(alice, [events["$other"]])
         debts = await refreshes(alice)
@@ -2755,11 +2789,12 @@ class TestSidecarResolution:
         client = _RedactingClient(
             events=events,
             relations={"$m": [fallback]},
+            event_failure_statuses={"$other": [503]} if other_fetch_status == 503 else {},
             sidecars={"mxc://s/fallback": self._payload("deleted fallback"), "mxc://s/other": self._payload("other")},
         )
         reader = await self._reader(alice, client)
 
-        if other_debt:
+        if other_fetch_status == 200:
             page = await reader.read_strict(room_id=ROOM, thread_id=None, limit=10)
             assert [message.content["body"] for message in page.messages] == ["first", "other"]
             assert not page.refresh_pending
@@ -2769,7 +2804,7 @@ class TestSidecarResolution:
                 await reader.read_strict(room_id=ROOM, thread_id=None, limit=10)
             assert await refreshes(alice) == debts
             assert await bodies(alice) == []
-            assert client.event_calls == 1
+            assert client.event_calls == len(debts)
 
     @pytest.mark.parametrize(
         "sidecar",
@@ -3956,26 +3991,28 @@ class TestReadModes:
         assert client.event_calls == attempts
         assert [request.logical_event_id for request in await refreshes(alice)] == ["$m"]
 
-    async def test_a_strict_read_stops_if_a_permanent_failure_still_blocks_the_page(
+    @pytest.mark.parametrize("unreadable", [False, True], ids=["404", "unreadable"])
+    async def test_a_strict_read_stops_on_an_unchanged_page_with_mixed_failures(
         self,
         alice: PrincipalStore,
+        unreadable: bool,
     ) -> None:
-        """Repairing one message must not cause the permanent or transient failure to be retried."""
+        """One transient failure does not make an otherwise unchanged page worth retrying."""
         await redact_current_edit(alice)
-        source = TestSidecarResolution._sidecar_source
-        await admit_all(
-            alice,
-            [source("$missing", "preview", "mxc://s/missing"), source("$busy", "preview", "mxc://s/busy")],
+        busy = TestSidecarResolution._sidecar_source("$busy", "preview", "mxc://s/busy")
+        await admit_all(alice, [busy])
+        debts = await refreshes(alice)
+        client = FakeClient(
+            events={"$m": encrypted("$m")} if unreadable else {},
+            event_failure_statuses={"$busy": [503]} if unreadable else {"$busy": [503], "$m": [404]},
         )
-        client = FakeClient(events={"$m": raw("$m", "first")}, event_failure_statuses={"$busy": [503]})
         reader = await TestSidecarResolution._reader(alice, client)
 
         with pytest.raises(ConversationReadError, match=r"2 message\(s\) awaiting a server refetch"):
             await reader.read_strict(room_id=ROOM, thread_id=None, limit=10)
 
-        assert client.event_calls == 3
-        assert await bodies(alice) == ["first"]
-        assert {request.logical_event_id for request in await refreshes(alice)} == {"$busy", "$missing"}
+        assert client.event_calls == 2
+        assert await refreshes(alice) == debts
 
     @pytest.mark.parametrize(
         "read",

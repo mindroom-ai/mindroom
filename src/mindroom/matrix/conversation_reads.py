@@ -370,9 +370,9 @@ class ConversationReader:
     ) -> ConversationPage:
         """Return a complete bounded page, hydrating and refetching as needed.
 
-        Retries within a small bound if the outstanding debts change or a
-        fetch fails transiently. Stops early if a nontransient original read
-        failure still blocks the page.
+        Retries within a small bound if the outstanding debts change. If
+        the debts are unchanged, retries only when every original fetch
+        failed transiently.
 
         Raises ``ConversationReadError`` rather than returning a page with
         content missing. A caller building a prompt cannot tell an omitted
@@ -392,14 +392,14 @@ class ConversationReader:
                 return page
             pending = page.refresh_pending
             with _homeserver_failure_fails_the_read(room_id, thread_id):
-                retryable, blocked = await self.hydrator.resolve_refreshes(pending)
+                all_transient = await self.hydrator.resolve_refreshes(pending)
             page = await self.store.read_conversation(
                 room_id=room_id,
                 thread_id=thread_id,
                 limit=limit,
                 before=before,
             )
-            if blocked.intersection(page.refresh_pending) or (page.refresh_pending == pending and not retryable):
+            if page.refresh_pending == pending and not all_transient:
                 break
         if page.refresh_pending:
             msg = (
