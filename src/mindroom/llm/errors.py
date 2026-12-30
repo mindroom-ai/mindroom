@@ -11,7 +11,7 @@ if TYPE_CHECKING:
     from asyncio import Future
     from collections.abc import Callable, Iterable
 
-    from mindroom.llm.provider import ModelIdentity
+    from mindroom.llm.provider import MediaKind, ModelIdentity
     from mindroom.llm.usage import ProviderCall
 
 # MindRoom's own ``ProviderError.code`` markers, which a code the provider sent never matches.
@@ -66,6 +66,16 @@ class ModelStageError(RuntimeError):
     """A selected model stage rejected a request or could not run; never retry or fail over."""
 
 
+@dataclass(frozen=True, slots=True)
+class MediaRejection:
+    """Media retry facts that can survive removal of a provider's private diagnostics."""
+
+    named_kinds: frozenset[MediaKind]
+    learnable_kinds: frozenset[MediaKind]
+    transcode_webp: bool
+    learn_webp: bool
+
+
 class ProviderError(Exception):
     """A model provider rejected or failed a request.
 
@@ -82,6 +92,7 @@ class ProviderError(Exception):
     """
 
     retryable: ClassVar[bool] = False
+    media_rejection: MediaRejection | None = None
 
     def __init__(
         self,
@@ -312,6 +323,7 @@ __all__ = [
     "ContextWindowExceeded",
     "InlineFileRejection",
     "InvalidRequest",
+    "MediaRejection",
     "ModelOutputLimitError",
     "ModelSafeguardRefusal",
     "ModelStageError",

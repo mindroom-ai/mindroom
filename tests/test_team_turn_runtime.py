@@ -49,7 +49,7 @@ from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL, EnrichmentItem
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.media import Video
 from mindroom.llm.messages import Message, system_text
-from mindroom.llm.provider import NativeCompactionReplay, TextDelta, TurnCompleted, UsageReported
+from mindroom.llm.provider import ModelIdentity, NativeCompactionReplay, TextDelta, TurnCompleted, UsageReported
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.matrix.users import AgentMatrixUser
@@ -77,7 +77,7 @@ from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.owner_tools import OwnerToolOffer
 from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tool_system.runtime_context import current_execution_identity, detached_tool_scope
-from mindroom.tool_system.tool_function import ToolFunction
+from mindroom.tool_system.tool_function import ToolFunction, ToolValue
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.turn_record import SourceDisposition
 from tests.access_schema_support import with_responder_access
@@ -232,14 +232,13 @@ async def test_approval_resume_counts_requests_the_team_and_member_started_befor
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("retain_grant", [True, False], ids=["parent-granted", "parent-grant-lost"])
+@pytest.mark.parametrize("source_state", ["granted", "grant-lost", "file-replaced"])
 async def test_team_approval_rechecks_saved_parent_video_for_leader_and_member(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    retain_grant: bool,
+    source_state: str,
 ) -> None:
-    """Neither resumed request can use a stored video when its fork grant wasn't restored."""
+    """Both resumed requests require the saved video's fork grant and original retained content."""
     team = squad_turn(
         tmp_path,
         monkeypatch,
@@ -282,8 +281,12 @@ async def test_team_approval_rechecks_saved_parent_video_for_leader_and_member(
         )
         store.save_run(session, run, record_usage=False)
 
-    if not retain_grant:
+    if source_state == "grant-lost":
         team.runtime = replace(team.runtime, attachment_ids=(), fork_parent_scopes=frozenset())
+    elif source_state == "file-replaced":
+        replacement = tmp_path / "replacement.mp4"
+        replacement.write_bytes(b"replaced")
+        replacement.replace(source.local_path)
     result = await team.resume(
         raised.value.paused,
         approved=True,
@@ -295,7 +298,51 @@ async def test_team_approval_rechecks_saved_parent_video_for_leader_and_member(
     for model in ("default", "checker-model"):
         request = team.models[model].requests[-1]
         videos = [video.id for message in request.messages for video in message.videos or ()]
-        assert videos == ([source.attachment_id] if retain_grant else [])
+        assert videos == ([source.attachment_id] if source_state == "granted" else [])
+
+
+@pytest.mark.asyncio
+async def test_team_approval_preserves_generated_video_on_gemini(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A member's generated inline and URL videos still reach its non-OpenAI provider after approval."""
+    generated = (
+        Video(id="beadc3dd-d626-4e71-8e65-c54f386190b3", content=b"generated", mime_type="video/mp4"),
+        Video(id="f9b647fc-d637-4ebe-9d27-66f3509a44a7", url="https://media.example.test/generated.mp4"),
+    )
+
+    async def dig(_self: ProbeToolkit) -> ToolValue:
+        """Generate two clips."""
+        return ToolValue(content="Generated", videos=generated)
+
+    monkeypatch.setattr(ProbeToolkit, "dig", dig)
+    team = squad_turn(
+        tmp_path,
+        monkeypatch,
+        leader=[delegate("delegate", "checker", "Generate clips and touch it"), answer("Team done.")],
+        checker=[
+            calls(tool_call("dig", "call-generate")),
+            calls(tool_call("touch", "call-touch", label="dangerous")),
+            answer("Member done."),
+        ],
+        approval_rules=_TOUCH_NEEDS_APPROVAL,
+    )
+    checker = team.models["checker-model"]
+    checker.identity = ModelIdentity(id="gemini-resume", provider="Gemini")
+    with pytest.raises(ResponsePausedForApproval) as raised:
+        await team.stream(show_tool_calls=False)
+
+    result = await team.resume(
+        raised.value.paused,
+        approved=True,
+        approvals=(member_approval("call-touch", "dangerous"),),
+    )
+
+    assert isinstance(result, CompletedApprovalRun)
+    assert len(checker.requests) == 3
+    for request in checker.requests[1:]:
+        assert tuple(video for message in request.messages for video in message.videos or ()) == generated
 
 
 @pytest.mark.asyncio

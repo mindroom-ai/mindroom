@@ -104,6 +104,7 @@ from mindroom.providers.openai.video_protocol import (
     is_client_video_item,
     validate_video_batch,
 )
+from mindroom.providers.pipeline.media import remember_media_rejection
 from mindroom.providers.wire_options import merge_headers, non_secret_routing_headers
 from mindroom.token_counting.families import counter_for_model
 from mindroom.token_counting.requests import route_request_tokens
@@ -741,7 +742,7 @@ class ResponsesAdapter:
             reject_client_video=self.wire.client_video or request._reject_client_video_calls,
         )
 
-    async def _stream_video(  # noqa: C901, PLR0912, PLR0915 - own each POST's usage, visibility and cleanup together
+    async def _stream_video(  # noqa: C901, PLR0912 - own each POST's usage, visibility and cleanup together
         self,
         client: AsyncOpenAI,
         kwargs: dict[str, Any],
@@ -756,9 +757,7 @@ class ResponsesAdapter:
         usage = None
         request_tokens: list[TokenCounts] = []
         provider = self.identity.provider
-        post = 0
         while True:  # Each native batch spends a read or uses the single exhaustion grace batch.
-            post += 1
             body = {**kwargs, "input": replay}
             accumulator = ResponsesStream(
                 provider=provider,
@@ -776,17 +775,10 @@ class ResponsesAdapter:
                         usage = add_usage(usage, replace(event.usage, context_unavailable=True))
                         assert usage is not None
                         yield replace(event, usage=usage, request_tokens=tuple(request_tokens))
-                    elif isinstance(event, TextDelta | ReasoningDelta):
-                        # The stream guard sees real activity and repetition without publishing the hidden text.
-                        yield StreamProgress(
-                            produced_work=True,
-                            tool_args=event.text,
-                            tool_call_key=f"video:{post}:{type(event).__name__}",
-                        )
-                    elif isinstance(event, ToolCallReady):
+                    elif isinstance(event, TextDelta | ReasoningDelta | ToolCallReady):
                         yield StreamProgress(produced_work=True)
-                    elif isinstance(event, StreamProgress) and event.tool_args:
-                        yield replace(event, tool_call_key=f"video:{post}:args:{hash(event.tool_call_key)}")
+                    elif isinstance(event, StreamProgress):
+                        yield replace(event, tool_args="", tool_call_key=None)
                     else:
                         yield event
             if not accumulator.ended:
@@ -794,13 +786,11 @@ class ResponsesAdapter:
             parts = accumulator.finish()
             output = accumulator.video_output
             has_video = any(map(is_client_video_item, output))
-            if parts.status != "completed":
-                if has_video:
-                    raise client_video_protocol_error(provider)
-                break
-            calls = validate_video_batch(output, replay[len(original) :], sources, provider)
             if not has_video:
                 break
+            if parts.status != "completed":
+                raise client_video_protocol_error(provider)
+            calls = validate_video_batch(output, replay[len(original) :], sources, provider)
             # No outer retry or route change may restart work after we consume a native batch.
             yield StreamProgress(commits=True, produced_work=True)
             paired = asyncio.create_task(answer_video_batch(calls, budget, provider))
@@ -1039,6 +1029,8 @@ class ResponsesAdapter:
         if private_failure is None:
             raise ProviderError(msg, provider=self.identity.provider)
         if private_failure.code != CLIENT_VIDEO_PROTOCOL_ERROR:
+            if private_video and replay is not None:
+                remember_media_rejection(private_failure, replay.history[replay.sent_from :])
             private_failure.args = (msg,)
         private_failure.provider_code = None
         private_failure.__cause__ = private_failure.__context__ = None

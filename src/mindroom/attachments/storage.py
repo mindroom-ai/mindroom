@@ -89,6 +89,7 @@ __all__ = [
     "register_thread_history_media_attachments",
     "resolve_attachments",
     "resolve_thread_attachment_ids",
+    "retained_attachment_matches",
     "wait_for_attachment_cleanup_tasks",
 ]
 
@@ -817,6 +818,18 @@ def _hash_media_file(
         message = "Attachment file no longer matches its recorded content."
         raise ValueError(message)
     return size_bytes, digest
+
+
+def retained_attachment_matches(record: AttachmentRecord) -> bool:
+    """Check a retained record's bytes without following symlinks or exceeding the storage read cap."""
+    if record.content_sha256 is None:
+        return False
+    try:
+        with open_regular_file_within_root(record.local_path.parent, record.local_path.name) as fd:
+            _hash_media_file(fd, expected_sha256=record.content_sha256)
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 def _retained_media_name(attachment_id: str, mime_type: str | None) -> str:

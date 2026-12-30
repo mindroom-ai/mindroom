@@ -297,12 +297,17 @@ async def test_view_video_retains_original_and_reopens_without_registering_again
 
 @pytest.mark.asyncio
 async def test_video_view_without_room_or_storage_does_not_require_a_handle(tmp_path: Path) -> None:
-    """Headless runs can view a workspace video without registering an attachment."""
+    """An unretained view works immediately but cannot be replayed as a generated video on Matrix resume."""
     (tmp_path / "clip.mp4").write_bytes(data := clip_bytes())
     result = await AttachmentTools(tool_output_workspace_root=tmp_path).view_file(path="clip.mp4")
     assert result.videos
     assert result.videos[0].content == data
     assert "attachment_id" not in json.loads(result.content)
+    with tool_runtime_context(_tool_context(tmp_path)):
+        [resumed] = await media_attachments.reauthorize_resumed_videos(
+            [Message(role="user", videos=list(result.videos))],
+        )
+    assert resumed.videos is None
 
 
 @pytest.mark.asyncio

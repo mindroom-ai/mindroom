@@ -25,6 +25,8 @@ if TYPE_CHECKING:
 # Images that ``attachment(action="get", ..., view=True)`` produced carry ids with this prefix, so a route that rejects image
 # input can mark their tool receipts as unsupported.
 VIEWED_IMAGE_ID_PREFIX = "mindroom_viewed_"
+# A local video view without a retained handle is not a generated video that can be replayed on Matrix resume.
+VIEWED_VIDEO_ID_PREFIX = "mindroom_viewed_video_"
 # How many header bytes identify an image format, and the formats by their header: (offset, signature, format).
 IMAGE_HEADER_BYTES = 12
 _IMAGE_SIGNATURES = (
@@ -535,6 +537,7 @@ __all__ = [
     "IMAGE_HEADER_BYTES",
     "MEDIA_MIME_FAMILIES",
     "VIEWED_IMAGE_ID_PREFIX",
+    "VIEWED_VIDEO_ID_PREFIX",
     "Audio",
     "File",
     "Image",

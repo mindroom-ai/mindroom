@@ -39,6 +39,7 @@ from mindroom.llm.errors import (
     AuthenticationFailed,
     ContextWindowExceeded,
     InvalidRequest,
+    MediaRejection,
     ProviderError,
     ToolFreeRequestUnsupported,
 )
@@ -62,7 +63,7 @@ if TYPE_CHECKING:
 
     type _Media = Image | Audio | Video | File
 
-__all__ = ["media_fallback_projection", "media_fallback_stream", "with_media_omission"]
+__all__ = ["media_fallback_projection", "media_fallback_stream", "remember_media_rejection", "with_media_omission"]
 
 logger = get_logger(__name__)
 
@@ -349,10 +350,37 @@ def _sent_media(messages: Sequence[Message]) -> dict[str, MediaKind]:
     return {item.id: kind for message in messages for kind, item in media_items(message)}
 
 
+def _classify_media_rejection(
+    error: ProviderError,
+    sent: dict[str, MediaKind],
+    local_images: frozenset[str],
+) -> MediaRejection:
+    named = _named_media_kinds(error)
+    transcode = webp.is_webp_transcode_candidate(
+        error,
+        sent,
+        local_images,
+        is_image_capability_gap=bool(_names_capability_gap(error, _IMAGES)),
+        names_image_kind="image" in named,
+    )
+    return MediaRejection(
+        named_kinds=named,
+        learnable_kinds=_names_capability_gap(error, frozenset(sent.values()), for_learning=True),
+        transcode_webp=transcode,
+        learn_webp=transcode and webp.should_learn_webp_unsupported(error),
+    )
+
+
+def remember_media_rejection(error: ProviderError, messages: Sequence[Message]) -> None:
+    """Keep only the media fallback's structured verdict before discarding private error text and codes."""
+    error.media_rejection = _classify_media_rejection(error, _sent_media(messages), webp.local_image_ids(messages))
+
+
 def _narrowed_removal(
     error: ProviderError,
     sent: dict[str, MediaKind],
     remaining: frozenset[MediaKind],
+    named_kinds: frozenset[MediaKind],
     *,
     transcoded_webp: bool,
 ) -> tuple[frozenset[MediaKind], frozenset[str]]:
@@ -369,7 +397,7 @@ def _narrowed_removal(
             removed = _IMAGES if any(mid.startswith(VIEWED_IMAGE_ID_PREFIX) for mid in ids) else frozenset()
             keeps = any(mid not in ids and kind not in removed for mid, kind in sent.items())
             return (removed, ids) if keeps else everything
-        kinds = (_FILES if inline is not None else _named_media_kinds(error)) & remaining
+        kinds = (_FILES if inline is not None else named_kinds) & remaining
         if kinds and kinds != remaining:
             return kinds, frozenset()
     if (
@@ -452,22 +480,23 @@ async def media_fallback_stream(  # noqa: C901, PLR0915 - keep one selective ret
             error=redact_sensitive_text(str(error), max_length=500),
         )
         remaining_local_images = local_images.intersection(sent)
-        if not checked_webp and webp.is_webp_transcode_candidate(
-            error,
-            sent,
-            remaining_local_images,
-            is_image_capability_gap="image" in _names_capability_gap(error, _IMAGES),
-            names_image_kind="image" in _named_media_kinds(error),
-        ):
+        rejection = error.media_rejection or _classify_media_rejection(error, sent, remaining_local_images)
+        if not checked_webp and rejection.transcode_webp:
             checked_webp = True
             base, transcoded_webp = await webp.transcode_webp_if(True, base, image_ids=remaining_local_images)
             if transcoded_webp:
                 inline_retry = None
-                learn_webp = webp.should_learn_webp_unsupported(error)
+                learn_webp = rejection.learn_webp
                 log("Retrying model request after transcoding WebP images")
                 return Retry(replace(request, messages=_without_media(base, removed, ids, fallback_prompt)))
         # Every subsequent retry must remove something the latest attempt still carried.
-        kinds, rejected = _narrowed_removal(error, sent, remaining, transcoded_webp=transcoded_webp)
+        kinds, rejected = _narrowed_removal(
+            error,
+            sent,
+            remaining,
+            rejection.named_kinds,
+            transcoded_webp=transcoded_webp,
+        )
         learn_webp &= "image" not in kinds and all(sent[mid] != "image" for mid in rejected)
         removed |= kinds
         ids |= rejected
@@ -484,7 +513,7 @@ async def media_fallback_stream(  # noqa: C901, PLR0915 - keep one selective ret
         inline_retry = (
             inline if inline is not None and inline.route is not None and rejected and rejected == inline.ids else None
         )
-        learned.update(_names_capability_gap(error, remaining.difference(sent.values()), for_learning=True))
+        learned.update(rejection.learnable_kinds & remaining.difference(sent.values()))
         if inner.capabilities.native_client_video:
             learned.discard("video")
         if route is not None and isinstance(error, InvalidRequest) and error.code == CLIENT_VIDEO_UNSUPPORTED:

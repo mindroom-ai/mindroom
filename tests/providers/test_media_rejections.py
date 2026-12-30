@@ -83,7 +83,13 @@ from tests.providers.golden_support import (
     sse_response,
     streamed_reply,
 )
-from tests.providers.openai_family_support import openai_family_adapter, provider_runtime, unsigned_jwt
+from tests.providers.openai_family_support import (
+    offered_video_ids,
+    openai_family_adapter,
+    provider_runtime,
+    unsigned_jwt,
+    video_adapter,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -2285,6 +2291,37 @@ async def test_responses_rejecting_one_kind_retries_without_that_kind(
 
     assert [part["type"] for part in user_parts(retry)] == kept
     assert prompt_text(retry) == _named(*named)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reject", ["audio", "webp"])
+async def test_private_responses_failure_retries_only_the_bad_media(tmp_path: Path, reject: str) -> None:
+    """Sanitizing a native-video attempt must not drop the healthy video or erase a WebP format code."""
+    error = _RESPONSES_AUDIO_UNSUPPORTED if reject == "audio" else {"message": "Bad input", "code": "image_parse_error"}
+    wire = Wire(_rejected(error), FAMILIES["openai_responses"].reply())
+    provider = pipeline_provider(video_adapter(tmp_path, wire.respond, f"video-with-rejected-{reject}"))
+    message = Message(
+        role="user",
+        content=_PROMPT,
+        images=[_PHOTO if reject == "audio" else _webp_photo()],
+        audio=[_CLIP],
+        videos=[Video(content=b"video")],
+    )
+
+    answer = await complete(provider, ModelRequest(messages=[message]))
+
+    assert (answer.content, len(wire.requests)) == ("ok", 2)
+    first, retry = wire.body(0), wire.body(1)
+    assert offered_video_ids(first) == offered_video_ids(retry) == ["vid_0_0"]
+    assert sends(first, b"RIFF clip")
+    assert sends(retry, b"RIFF clip") is (reject == "webp")
+    [first_image] = [part["image_url"] for part in user_parts(first) if part["type"] == "input_image"]
+    [retry_image] = [part["image_url"] for part in user_parts(retry) if part["type"] == "input_image"]
+    if reject == "audio":
+        assert retry_image == first_image
+    else:
+        assert first_image.startswith("data:image/webp;base64,")
+        assert retry_image.startswith("data:image/png;base64,")
 
 
 @pytest.mark.asyncio

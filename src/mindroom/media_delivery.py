@@ -6,7 +6,6 @@ import io
 import json
 import os
 import warnings
-from dataclasses import replace
 from pathlib import PurePath
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -19,7 +18,14 @@ from mindroom.llm.image_encoding import (
     MAX_INLINE_IMAGE_BYTES,
     encode_png_or_jpeg,
 )
-from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Image, Video, image_format, named_mime_type
+from mindroom.llm.media import (
+    VIEWED_IMAGE_ID_PREFIX,
+    VIEWED_VIDEO_ID_PREFIX,
+    Image,
+    Video,
+    image_format,
+    named_mime_type,
+)
 from mindroom.tool_system.tool_function import ToolValue
 
 if TYPE_CHECKING:
@@ -134,9 +140,12 @@ def video_result(
     if not mime.startswith("video/"):
         mime = "video/unknown"
     receipt = {**metadata, "view_status": "ready", "view_kind": "video", "mime_type": mime, "size_bytes": len(data)}
-    video = Video(content=data, mime_type=mime, format=PurePath(filename).suffix.lstrip(".").lower() or None)
-    if attachment_id is not None:
-        video = replace(video, id=attachment_id)
+    video = Video(
+        id=attachment_id or f"{VIEWED_VIDEO_ID_PREFIX}{uuid4().hex}",
+        content=data,
+        mime_type=mime,
+        format=PurePath(filename).suffix.lstrip(".").lower() or None,
+    )
     return ToolValue(content=json.dumps(receipt, sort_keys=True), videos=(video,))
 
 

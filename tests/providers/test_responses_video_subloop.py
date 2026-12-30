@@ -35,7 +35,7 @@ from mindroom.providers import model_http_client, registry
 from mindroom.providers.openai import responses_wire
 from mindroom.tool_system.runtime_context import live_config_context
 from tests.agent_loop.helpers import collect, context, gated, toolkit
-from tests.providers.golden_support import httpx2_transport, pipeline_provider, streamed_reply
+from tests.providers.golden_support import httpx2_transport, pipeline_provider, responses_events, sse_response
 from tests.providers.openai_family_support import offered_video_ids, video_adapter, video_metadata_call
 from tests.runtime_fixture_helpers import test_runtime_paths
 
@@ -45,8 +45,8 @@ if TYPE_CHECKING:
     from tests.providers.golden_support import SentRequest
 
 
-def _reply(output: list[dict[str, Any]], index: int) -> httpx.Response:
-    return streamed_reply(
+def _reply(output: list[dict[str, Any]], index: int, *, reasoning_delta: str = "") -> httpx.Response:
+    events = responses_events(
         {
             "id": f"resp_{index}",
             "object": "response",
@@ -55,6 +55,9 @@ def _reply(output: list[dict[str, Any]], index: int) -> httpx.Response:
             "usage": {"input_tokens": index * 10, "output_tokens": index},
         },
     )
+    if reasoning_delta:
+        events.insert(2, {"type": "response.reasoning_summary_text.delta", "delta": reasoning_delta})
+    return sse_response(events, named=True)
 
 
 def _function() -> dict[str, Any]:
@@ -171,6 +174,7 @@ async def test_mixed_video_batch_is_deferred_before_normal_handoff(
     admissions: list[bool] = []
     reasoning = {"type": "reasoning", "id": "rs_private", "summary": [], "encrypted_content": "opaque-video"}
     compression = {"type": "compaction", "id": "cmp_private", "encrypted_content": "compressed-video"}
+    deferred = dict(_function(), arguments='{"value":"private function argument"}')
 
     async def read(data: bytes, *_args: object, **_kwargs: object) -> dict[str, float]:
         reads.append(data)
@@ -189,9 +193,10 @@ async def test_mixed_video_batch_is_deferred_before_normal_handoff(
                     _answer("private intermediate"),
                     compression,
                     video_metadata_call(ref, "vmc_one", "call_video"),
-                    _function(),
+                    deferred,
                 ],
                 1,
+                reasoning_delta="private reasoning delta",
             )
         return _reply([dict(_function(), id="fc_reissued", call_id="call_reissued")], 2)
 
@@ -232,13 +237,17 @@ async def test_mixed_video_batch_is_deferred_before_normal_handoff(
         _answer("private intermediate"),
         compression,
         video_metadata_call("vid_2_0", "vmc_one", "call_video"),
-        _function(),
+        deferred,
     ]
     assert [(item["call_id"], item["output"]) for item in replay if item.get("type", "").endswith("_output")] == [
         ("call_video", {"duration_seconds": 1.0}),
         ("call_lookup", "Deferred, not run; call again separately without any video calls."),
     ]
     assert not any(isinstance(event, TextDelta) for event in events)
+    assert all(
+        private not in repr(events)
+        for private in ("private intermediate", "private reasoning delta", "private function argument")
+    )
     [ready] = [event for event in events if isinstance(event, ToolCallReady)]
     [turn] = [event for event in events if isinstance(event, TurnCompleted)]
     assert turn.message.provider_data is None
@@ -251,6 +260,26 @@ async def test_mixed_video_batch_is_deferred_before_normal_handoff(
     assert [tokens.input_tokens for tokens in usage.request_tokens or ()] == [10, 20]
     assert usage.usage.tokens.input_tokens == 30
     assert usage.usage.context_unavailable
+
+
+@pytest.mark.asyncio
+async def test_video_offer_does_not_limit_an_ordinary_batch(tmp_path: Path) -> None:
+    """The native batch cap does not apply to a response with only ordinary calls."""
+    ids = [f"call_lookup_{i}" for i in range(17)]
+
+    def respond(request: SentRequest) -> httpx.Response:
+        assert offered_video_ids(json.loads(request.content)) == ["vid_0_0"]
+        return _reply([dict(_function(), id=f"fc_lookup_{i}", call_id=cid) for i, cid in enumerate(ids)], 1)
+
+    adapter = video_adapter(tmp_path, respond, "video-ordinary-batch")
+    turn = await complete(
+        adapter,
+        ModelRequest(
+            messages=[Message(role="user", videos=[Video(content=b"original")])],
+            tools=(ToolSpec(name="lookup", description="Look up", strict=False, parameters={"type": "object"}),),
+        ),
+    )
+    assert [call["call_id"] for call in turn.message.tool_calls or ()] == ids
 
 
 @pytest.mark.asyncio
@@ -468,6 +497,55 @@ async def test_video_budget_survives_an_ordinary_function_handoff(
     assert reads == [b"original"] * 8
     assert "Unavailable test metadata" not in json.dumps(bodies[2])
     assert "client video budget is exhausted" in json.dumps(bodies[3])
+
+
+@pytest.mark.asyncio
+async def test_exhausted_video_is_not_offered_after_an_ordinary_handoff(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Once the grace notice is spent, discarding the private replay must also retire its tool offer."""
+    posts = 0
+    reads = 0
+
+    def lookup() -> str:
+        """Return a value after the grace notice."""
+        return "found-value"
+
+    async def read(*_args: object, **_kwargs: object) -> str:
+        nonlocal reads
+        reads += 1
+        return "Unavailable test metadata"
+
+    def respond(request: SentRequest) -> httpx.Response:
+        nonlocal posts
+        posts += 1
+        body = json.loads(request.content)
+        if posts == 1:
+            (ref,) = offered_video_ids(body)
+            return _reply([video_metadata_call(ref, f"vmc_{i}", f"call_{i}") for i in range(9)], posts)
+        if posts == 2:
+            assert "client video budget is exhausted" in json.dumps(body)
+            return _reply([{key: value for key, value in _function().items() if key != "namespace"}], posts)
+        assert not offered_video_ids(body)
+        assert all(tool["type"] != "video_read" for tool in body["tools"])
+        assert "client video budget is exhausted" not in json.dumps(body)
+        assert "found-value" in json.dumps(body)
+        return _reply([_answer("Done")], posts)
+
+    monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", read)
+    model = pipeline_provider(video_adapter(tmp_path, respond, "video-exhausted"))
+    agent = AgentSpec(id="code", name="Code", model=model, system_messages=(), toolkits=(toolkit(lookup),))
+    _, record = await collect(
+        run_agent(
+            agent,
+            [Message(role="user", content="Inspect", videos=[Video(content=b"original")])],
+            ctx=context(),
+            persist=None,
+            request_template=ModelRequest(messages=()),
+        ),
+    )
+    assert (posts, reads, record.content) == (3, 8, "Done")
 
 
 @pytest.mark.asyncio

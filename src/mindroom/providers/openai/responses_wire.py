@@ -274,6 +274,7 @@ def request_replay(
     if wire.client_video:
         eligible = (
             not (request._reject_client_video_calls or request.overrides.warm_cache_only or request.compact_on_demand)
+            and not (request._video_budget is not None and request._video_budget.exhausted)
             and not request.tool_free_text
             and request.tool_choice in (None, "auto")
         )
