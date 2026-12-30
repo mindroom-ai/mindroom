@@ -48,6 +48,7 @@ from mindroom.matrix.media import transport_closed_for_shutdown
 from mindroom.matrix.personal_rooms import PersonalRoomService
 from mindroom.matrix.room_membership import ensure_room_membership_synced, room_membership_snapshot
 from mindroom.matrix.state import MatrixState
+from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix_content_keys import (
     ROUTE_EVENT_TYPE,
     SCHEDULED_TASK_ID_KEY,
@@ -65,7 +66,9 @@ from mindroom.scheduling.runtime import ScheduledTaskRuntime
 from mindroom.startup_errors import PermanentStartupError
 from mindroom.turn_record import TurnRecord
 from tests.access_schema_support import refresh_memberships, with_responder_access
-from tests.bot_helpers import _hook_plugin, make_matrix_client_mock
+from tests.bot_helpers import _hook_plugin, make_matrix_client_mock, make_test_agent_bot
+from tests.contacts.test_admission import _setup as _setup_contact_agents
+from tests.contacts.test_turns import _corrupt_store
 from tests.durable_sync_helpers import skip_crypto_maintenance
 from tests.identity_helpers import entity_ids
 from tests.journal_helpers import admit_dispatch_event, membership_position
@@ -1759,10 +1762,10 @@ async def test_a_message_from_before_the_join_gets_no_decrypt_notice(
     assert [call.args[2].event_id for call in notify.await_args_list] == ["$after-join"]
 
 
-async def _admit_schedule_batch(bot: AgentBot, event: SyncRecord) -> None:
-    """Checkpoint one live wake through the real batch pump, before a turn callback runs."""
+async def _admit_schedule_batch(bot: AgentBot, *events: SyncRecord) -> None:
+    """Checkpoint live events through the real batch pump, before a turn callback runs."""
     principal = bot.journal_principal()
-    batch = SyncBatch(uuid4(), 1, (event,))
+    batch = SyncBatch(uuid4(), 1, events)
     consumer = await principal.load_or_create_ingestion_consumer(new_generation=uuid4())
     await principal.bind_ingestion_stream(generation=consumer.generation, stream_id=batch.stream_id)
     await _consume_one_ingestion_batch(
@@ -1897,7 +1900,54 @@ async def test_admit_schedule_response_evidence(tmp_path: Path, case: str) -> No
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
-@pytest.mark.parametrize("case", ["parked", "released-healthy", "released-reject", "released-fenced"])
+async def test_refused_contact_schedule_does_not_block_batch_admission(tmp_path: Path) -> None:
+    """A corrupt contacts store leaves the refused copy unknown without blocking another event in its batch."""
+    config, paths = _setup_contact_agents(tmp_path)
+    ids = entity_ids(config, paths)
+    name = "mind_bob"
+    account = ids[name].full_id
+    bot = make_test_agent_bot(AgentMatrixUser(name, account, "Bob's test agent", None), config, paths, [ROOM])
+    bot.client = make_matrix_client_mock(user_id=account)
+    room = nio.MatrixRoom(ROOM, account)
+    for member in (name, "mind_alice", "creator"):
+        room.add_member(ids[member].full_id, None, None)
+    room.members_synced = True
+    bot.client.rooms[ROOM] = room
+    _corrupt_store(paths)
+    event = message("$refused")
+    event = replace(
+        event,
+        source={
+            **event.source,
+            "sender": ids["creator"].full_id,
+            "content": {
+                "msgtype": "m.text",
+                "body": "Review this",
+                SOURCE_KIND_KEY: SCHEDULED_SOURCE_KIND,
+                SCHEDULED_TASK_ID_KEY: "daily",
+                "m.mentions": {"user_ids": [ids[member].full_id for member in (name, "mind_alice")]},
+            },
+        },
+    )
+
+    await _admit_schedule_batch(bot, event, message("$unrelated"))
+
+    principal = bot.journal_principal()
+    assert await principal.is_pending("$refused")
+    assert await principal.is_pending("$unrelated")
+    row = await bot.orchestrator.event_journal_store().backend.read(
+        lambda tx: tx.fetchone("SELECT work_key, response_role FROM journal_events WHERE event_id = ?", ("$refused",)),
+    )
+    assert row is not None
+    assert (row["work_key"], row["response_role"]) == ("daily", None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize(
+    "case",
+    ["parked", "parked-pending", "released-healthy", "released-pending", "released-reject", "released-fenced"],
+)
 async def test_shared_answer_coverage_for_a_configured_team(tmp_path: Path, case: str) -> None:
     """Keep the rejection owed by a released team, not one still parked at startup."""
     lead = _agent_bot(tmp_path)
@@ -1907,12 +1957,16 @@ async def test_shared_answer_coverage_for_a_configured_team(tmp_path: Path, case
     config.agents["editor"] = AgentConfig(display_name="Editor")
     config.teams["panel"] = TeamConfig(display_name="Panel", role="Review", agents=["code", "research", "editor"])
     requester = "@human:localhost"
-    for name in ("code", "research", "panel"):
+    for name in ("code", "research"):
         with_responder_access(config, name, users=[requester])
+    if case.endswith("-pending"):
+        with_responder_access(config, "panel", current_room_members=True)
+    else:
+        with_responder_access(config, "panel", users=[requester])
     ids = entity_ids(config, lead.runtime_paths)
     panel = _agent_bot(tmp_path, agent_name="panel", orchestrator=runtime)
     assert runtime.turn_recovery._ready_bot("panel", config) is panel
-    if case != "parked":
+    if case.startswith("released-"):
         panel._journal_dispatcher.release_turn_replay()
     if case != "released-healthy":
         runtime.unavailable.add("editor")
@@ -1980,4 +2034,4 @@ async def test_shared_answer_coverage_for_a_configured_team(tmp_path: Path, case
         )
     assert not await lead_principal.is_pending(event_id)
     assert await panel_principal.is_pending(event_id)
-    assert await outstanding() is (case in {"released-reject", "released-fenced"})
+    assert await outstanding() is (case in {"released-pending", "released-reject", "released-fenced"})

@@ -1773,6 +1773,8 @@ class AgentBot:
             room_id=event.room_id,
             event_id=event.event_id,
         )
+        if facts.contact_refused:
+            return None  # Leave refusal to ingress; an unreadable contacts store proves no addressing.
         return self._turn_policy.response_role_at_admission(
             room,
             source,

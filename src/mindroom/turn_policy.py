@@ -923,11 +923,11 @@ class TurnPolicy:
             )
             return ResponseRole.OBSERVER if confirmed else None
         if direct:
-            if self.deps.agent_name in self.deps.runtime.config.teams:
+            # A proven shared request covers a parked team without probing its grant or liveness.
+            if self.deps.agent_name in self.deps.runtime.config.teams and (turn_replay_released or members is None):
                 candidates = self._classify_candidates(room, requester_id, observe_only=True)
                 if self.deps.matrix_id in candidates.pending:
                     return None
-                # A startup-parked team cannot act on a rejection inferred from member liveness.
                 if turn_replay_released and self._explicit_configured_team_rejection_action(
                     candidates.allowed,
                     self._responder_availability(),

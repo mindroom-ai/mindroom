@@ -1570,11 +1570,11 @@ async def test_schedule_admission_leaves_join_grace_to_ingress(
         with pytest.raises(ReplyMembershipPendingError):
             policy.can_reply_to_sender_in_room(_SENDER, room_id, observed_room=joined)
         now[0] += 16.0
-        policy.response_role_at_admission(missing, event.source, _SENDER)
+        policy.response_role_at_admission(missing, event.source, _SENDER, turn_replay_released=True)
         assert not policy.can_reply_to_sender_in_room(_SENDER, room_id, observed_room=joined)
 
     with capture_logs() as logs:
-        assert policy.response_role_at_admission(joined, event.source, _SENDER) is None
+        assert policy.response_role_at_admission(joined, event.source, _SENDER, turn_replay_released=True) is None
 
     if not wait_started:
         now[0] += 16.0  # The schedule's message can stay queued past the ingress grace.
