@@ -1008,6 +1008,28 @@ def test_get_run_returns_a_paused_team_run_with_its_paused_member_runs(team_stor
     assert loaded_team.member_responses[1].to_dict() == loaded["m1"].to_dict()
 
 
+def test_reading_a_paused_team_alone_does_not_copy_its_member_replay(
+    team_store: ConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only a load that exposes both views needs to duplicate a paused member's mutable replay."""
+    team = _team()
+    member = _member("m1", "t0", RunStatus.paused, tools=[_waiting("c1")])
+    _save(team_store, member, _team_run("t0", RunStatus.paused), session=team)
+    copying = Mock(wraps=copy)
+    monkeypatch.setattr(store_module, "copy", copying)
+
+    paused = team_store.get_run("t0")
+    logged, _ = team_store.read_runs_and_redaction_basis(team.session_id, "team:crew")
+
+    assert isinstance(paused, TeamRunRecord)
+    assert paused.member_responses == [member]
+    assert logged[0].run == paused
+    assert isinstance(logged[0].run, TeamRunRecord)
+    assert logged[0].run.member_responses[0] is not paused.member_responses[0]
+    copying.deepcopy.assert_not_called()
+
+
 def test_a_team_run_that_is_not_paused_reads_without_members(team_store: ConversationStore) -> None:
     """Only a paused team run's resume reads its members from the team run, even a member that stayed paused."""
     team = _team()

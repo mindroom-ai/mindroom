@@ -17,7 +17,6 @@ from typing import TYPE_CHECKING
 
 from mindroom.llm.message_meta import EMPTY_META
 from mindroom.llm.messages import is_queued_notice_message, media_items, stable_serialize
-from mindroom.llm.prompt_cache import carried_answered_audio
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
@@ -28,6 +27,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "audio_omission_boundary",
+    "carried_answered_audio",
     "is_v2_stamp",
     "matching_answer_indices",
     "message_digest",
@@ -91,6 +91,17 @@ def audio_omission_boundary(model: ModelProvider, messages: Sequence[Message]) -
         if message.role == "assistant":
             limit = index
     return limit
+
+
+def carried_answered_audio(messages: Sequence[Message], answer_index: int, omission_boundary: int) -> bool:
+    """Return whether ``messages[:answer_index]`` sent inline audio that a request containing ``answer_index`` drops."""
+    for index in range(answer_index - 1, -1, -1):
+        message = messages[index]
+        if message.role == "assistant":
+            return False
+        if index < omission_boundary and message.audio:
+            return True
+    return False
 
 
 def request_prefixes(
