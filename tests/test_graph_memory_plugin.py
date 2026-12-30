@@ -25,6 +25,7 @@ from structlog.testing import capture_logs
 from mindroom import plugin_graph
 from mindroom.agent_loop.helper import HelperResult
 from mindroom.background_tasks import wait_for_background_tasks
+from mindroom.bundled_plugins.graph_memory.memory import create_memory_backend
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.custom_tools.memory import MemoryTools
@@ -182,16 +183,27 @@ async def test_bundled_package_is_strict_opt_in_and_lazy(tmp_path: Path) -> None
         async with _turn(config, paths):
             assert memory.memory_capabilities("alpha", config, paths).stores_conversations
             assert await memory.list_all_agent_memories("alpha", config, paths) == []
-            for prompt in (
-                "   ",
-                "@Alpha Assistant !help",
-                "Alpha Assistant /goal status",
-                "@alpha:example.test /help",
-                "🎤 !help",
-            ):
-                await memory.store_conversation_memory(prompt, "alpha", "session", config, paths)
         install.assert_not_called()
     assert not paths.storage_root.exists()
+
+
+@pytest.mark.asyncio
+async def test_store_ignores_missing_blank_or_non_user_final_message(tmp_path: Path) -> None:
+    """Only the final nonblank user message is eligible for graph ingestion."""
+    config, paths = _config(), test_runtime_paths(tmp_path)
+    backend = await create_memory_backend({}, paths)
+    ctx = replace(_read_context(config, paths), operation="store_conversation")
+    try:
+        with patch.object(ScopedGraph, "ingest") as ingest:
+            await backend.store_conversation(ctx, [])
+            for role, content in [("user", " \n "), ("assistant", "Mira leads Project Atlas")]:
+                await backend.store_conversation(
+                    ctx,
+                    [{"role": "user", "content": "Earlier prompt"}, {"role": role, "content": content}],
+                )
+            ingest.assert_not_awaited()
+    finally:
+        await backend.aclose()
 
 
 @pytest.mark.asyncio
@@ -415,7 +427,7 @@ async def test_scoped_search_cannot_change_serving_embedder_health(tmp_path: Pat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("prompt", ["I lead Project Atlas", "[09:30 UTC] /goal status was printed in the runbook"])
+@pytest.mark.parametrize("prompt", ["I lead Project Atlas", "  /usr/local/bin/tool belongs to Project Atlas  "])
 async def test_completed_handoff_keeps_raw_prompt_without_attribution(tmp_path: Path, prompt: str) -> None:
     """Neither the managed sender nor the requester becomes a person inferred from the handoff."""
     config, paths = _config(), test_runtime_paths(tmp_path)
@@ -551,37 +563,22 @@ async def test_new_client_waits_for_native_close_and_rechecks_scope(tmp_path: Pa
             await first.search(ctx, "", limit=0)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("agent", ["alpha", "private"])
-async def test_current_facts_use_only_the_completed_prompt_and_survive_retirement(  # noqa: PLR0915 - native lifecycle scenario
-    tmp_path: Path,
-    agent: str,
-) -> None:
-    """Run extraction and search against native storage, overlapping two ordinary bindings."""
-    config, paths = _config(), test_runtime_paths(tmp_path)
-    args = (agent, config, paths)
-    extracting = asyncio.Event()
-    resume = asyncio.Event()
-    old_fact = "Mira previously led Project Atlas"
-    fact = "Mira leads Project Atlas"
-    prompt = f"{fact}\npassword: unlogged-synthetic-value"
+_ATLAS_FACT = "Mira leads Project Atlas"
+_OLD_ATLAS_FACT = "Mira previously led Project Atlas"
+
+
+@pytest.fixture
+def atlas_prompt(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    """Use a deterministic extractor with one current and one superseded native graph edge."""
+    seen = AsyncMock()
 
     async def extract(
-        self: graph_clients.MindRoomLLMClient,
+        _client: graph_clients.MindRoomLLMClient,
         messages: list[Message],
         response_model: type[BaseModel] | None,
     ) -> dict[str, object]:
-        del self
         if response_model is ExtractedEntities:
-            text = "\n".join(message.content for message in messages)
-            assert "Always extract the speaker" not in text
-            assert fact in text
-            assert f"password: {REDACTED}" in text
-            assert "unlogged-synthetic-value" not in text
-            assert "Exclude my history" not in text
-            assert "Exclude this assistant response" not in text
-            extracting.set()
-            await resume.wait()
+            await seen("\n".join(message.content for message in messages))
             return {
                 "extracted_entities": [
                     {"name": "Mira", "entity_type_id": 1},
@@ -599,7 +596,10 @@ async def test_current_facts_use_only_the_completed_prompt_and_survive_retiremen
                         "valid_at": datetime(2026, 1, 1, tzinfo=UTC).isoformat(),
                         "invalid_at": invalidated,
                     }
-                    for description, invalidated in ((old_fact, "2026-02-01T00:00:00+00:00"), (fact, None))
+                    for description, invalidated in (
+                        (_OLD_ATLAS_FACT, "2026-02-01T00:00:00+00:00"),
+                        (_ATLAS_FACT, None),
+                    )
                 ],
             }
         return {
@@ -608,53 +608,87 @@ async def test_current_facts_use_only_the_completed_prompt_and_survive_retiremen
             SummarizedEntities: {"summaries": []},
         }[response_model]
 
+    monkeypatch.setattr(graph_store, "create_configured_embedder", lambda *_args, **_kwargs: _HashEmbedder())
+    monkeypatch.setattr(graph_clients.MindRoomLLMClient, "_extract", extract)
+    return seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("agent", ["alpha", "private"])
+async def test_recall_uses_learned_facts_from_the_completed_prompt(
+    tmp_path: Path,
+    agent: str,
+    atlas_prompt: AsyncMock,
+) -> None:
+    """Recall a current native edge without an explicit note that could mask a graph miss."""
+    config, paths = _config(), test_runtime_paths(tmp_path)
+    args = (agent, config, paths)
+    prompt = f"{_ATLAS_FACT}\npassword: unlogged-synthetic-value"
     history = [
         make_visible_message(sender=_ALICE, body="Exclude my history"),
         make_visible_message(sender="@assistant:example.test", body="Exclude this assistant response"),
     ]
-    with (
-        patch.object(graph_store, "create_configured_embedder", return_value=_HashEmbedder()),
-        patch.object(graph_clients.MindRoomLLMClient, "_extract", extract),
-    ):
-        async with _turn(config, paths, agent) as first, asyncio.TaskGroup() as tasks:
-            save = tasks.create_task(
-                memory.store_conversation_memory(prompt, agent, "session", config, paths, history, _ALICE),
-            )
-            try:
-                await asyncio.wait_for(extracting.wait(), timeout=10)
-                await retire_memory(first.plugins.generation)
-                async with _turn(config, paths, agent):
-                    await memory.add_agent_memory(fact, *args)
-                    # Recall while extraction still holds the handle; the retiring instance cannot close it.
-                    before = await memory.search_agent_memories("Project Atlas", *args, limit=2)
-                    assert before.degraded_reason is None
-                    assert [result["memory"] for result in before.results] == [fact]
-                    resume.set()
-                    await save
-                    after = await memory.search_agent_memories("Project Atlas", *args, limit=2)
-                    assert [result["memory"] for result in after.results] == [fact, fact]
-            finally:
-                resume.set()
-        async with _turn(config, paths, agent) as turn:
-            exposures: list[MemoryExposure] = []
-            with tool_runtime_context(replace(turn, _memory_exposures=exposures)):
-                parts = await memory.build_memory_prompt_parts("Project Atlas", *args)
-            assert fact in parts.transient_turn_context
-            assert old_fact not in parts.transient_turn_context
-            assert len({entry.token for entry in exposures}) == 2
-            with patch.object(ScopedGraph, "search", side_effect=AssertionError("editable search called the graph")):
-                [note] = (await memory.search_agent_memories("Project Atlas", *args, editable=True, limit=2)).results
-            await memory.delete_agent_memory(note["id"], *args)
-            assert "[id=?] " + fact in await MemoryTools(*args).memory("search", query="Project Atlas", limit=1)
-            assert (await memory.search_agent_memories("Project Atlas", "beta", config, paths)).results == []
-            if agent == "private":
-                bob = build_requester_execution_identity(agent_name=agent, runtime_paths=paths, requester_id=_BOB)
-                outcome = await memory.search_agent_memories("Project Atlas", *args, execution_identity=bob)
-                assert outcome.results == []
-                assert outcome.degraded_reason is None
-        # Selecting another generation never rewrites the first graph or the independently stored notes.
-        await _assert_generation_reuse(config, paths, agent, fact)
+    exposures: list[MemoryExposure] = []
+    async with _turn(config, paths, agent) as turn:
+        await memory.store_conversation_memory(prompt, agent, "session", config, paths, history, _ALICE)
+        atlas_prompt.assert_awaited_once()
+        (text,) = atlas_prompt.await_args.args
+        assert "Always extract the speaker" not in text
+        assert "speaker listed below as an agent" not in text
+        assert "Do not guess who wrote this text" in text
+        assert _ATLAS_FACT in text
+        assert f"password: {REDACTED}" in text
+        assert "unlogged-synthetic-value" not in text
+        assert "Exclude my history" not in text
+        assert "Exclude this assistant response" not in text
+
+        with tool_runtime_context(replace(turn, _memory_exposures=exposures)):
+            parts = await memory.build_memory_prompt_parts("Project Atlas", *args)
+        assert _ATLAS_FACT in parts.transient_turn_context
+        assert _OLD_ATLAS_FACT not in parts.transient_turn_context
+        [exposure] = exposures
+        assert exposure.backend == _SELECTOR
+        assert exposure.token.startswith("fact:")
+        with patch.object(ScopedGraph, "search", side_effect=AssertionError("editable search called the graph")):
+            assert not (await memory.search_agent_memories("Project Atlas", *args, editable=True)).results
+        assert "[id=?] " + _ATLAS_FACT in await MemoryTools(*args).memory("search", query="Project Atlas", limit=1)
+        assert (await memory.search_agent_memories("Project Atlas", "beta", config, paths)).results == []
+        if agent == "private":
+            bob = build_requester_execution_identity(agent_name=agent, runtime_paths=paths, requester_id=_BOB)
+            outcome = await memory.search_agent_memories("Project Atlas", *args, execution_identity=bob)
+            assert outcome.results == []
+            assert outcome.degraded_reason is None
+    await _assert_generation_reuse(config, paths, agent, _ATLAS_FACT)
     assert not (paths.storage_root / "knowledge_graph").exists()
+
+
+@pytest.mark.asyncio
+async def test_retiring_binding_keeps_graph_write_alive(tmp_path: Path, atlas_prompt: AsyncMock) -> None:
+    """A replacement binding can search while the retiring binding finishes its graph write."""
+    config, paths = _config(), test_runtime_paths(tmp_path)
+    args = ("alpha", config, paths)
+    extracting, resume = asyncio.Event(), asyncio.Event()
+
+    async def pause(_text: str) -> None:
+        extracting.set()
+        await resume.wait()
+
+    atlas_prompt.side_effect = pause
+    async with _turn(config, paths) as first, asyncio.TaskGroup() as tasks:
+        save = tasks.create_task(memory.store_conversation_memory(_ATLAS_FACT, "alpha", "session", config, paths))
+        try:
+            await asyncio.wait_for(extracting.wait(), timeout=10)
+            await retire_memory(first.plugins.generation)
+            async with _turn(config, paths):
+                before = await memory.search_agent_memories("Project Atlas", *args)
+                assert before.results == []
+                assert before.degraded_reason is None
+                resume.set()
+                await save
+                after = await memory.search_agent_memories("Project Atlas", *args)
+                assert after.results == [{"memory": _ATLAS_FACT}]
+        finally:
+            resume.set()
 
 
 async def _assert_generation_reuse(config: Config, paths: RuntimePaths, agent: str, fact: str) -> None:

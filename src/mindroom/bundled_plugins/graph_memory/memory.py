@@ -11,7 +11,6 @@ from uuid import uuid4
 
 # A bundled provider uses the same public facade as an external provider.
 from mindroom.plugin_api import (
-    VOICE_PREFIX,  # privata: ignore
     MemoryAddResult,  # privata: ignore
     MemoryBackendUnavailableError,  # privata: ignore
     MemoryCallContext,  # privata: ignore
@@ -27,23 +26,9 @@ from mindroom.plugin_graph import ScopedGraph, memory_state_root
 
 __all__ = ["create_memory_backend"]
 
-_MATRIX_MENTION = re.compile(r"^@[^\s:]+:[^\s]+\s+")
 _WORD = re.compile(r"[^\W_]+")
 _CREATE_NOTES = "CREATE TABLE IF NOT EXISTS notes (id TEXT PRIMARY KEY, content TEXT NOT NULL UNIQUE)"
 type _NoteMode = Literal["read", "write", "create"]
-
-
-def _final_prompt(ctx: MemoryCallContext, messages: list[dict[str, str]]) -> str:
-    if not messages or messages[-1].get("role") != "user":
-        return ""
-    text = messages[-1]["content"]
-    candidate = text.lstrip().removeprefix(VOICE_PREFIX).lstrip()
-    if ctx.agent_name is not None:
-        names = sorted({ctx.agent_name, ctx.config.entity_display_name(ctx.agent_name)} - {""}, key=len, reverse=True)
-        mention = "|".join(map(re.escape, names))
-        candidate = re.sub(rf"^(?:@?(?:{mention})[:,]?\s+)+", "", candidate, count=1, flags=re.IGNORECASE)
-    candidate = _MATRIX_MENTION.sub("", candidate, count=1)
-    return "" if not candidate or candidate.startswith(("!", "/")) else text
 
 
 def _rows(
@@ -185,7 +170,10 @@ class _GraphMemory:
             raise MemoryNotFoundError(memory_id)
 
     async def store_conversation(self, ctx: MemoryCallContext, messages: list[dict[str, str]]) -> None:
-        if prompt := _final_prompt(ctx, messages):
+        if not messages or messages[-1].get("role") != "user":
+            return
+        prompt = messages[-1]["content"]
+        if prompt.strip():
             await self._graph.ingest(ctx, prompt)
 
     async def load_entrypoint_context(self, ctx: MemoryCallContext) -> MemoryEntrypointContext:

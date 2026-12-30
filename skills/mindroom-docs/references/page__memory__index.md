@@ -85,7 +85,9 @@ The plugin does not probe the embedder at startup, and scoped embedding failures
 
 The provider learns on a best-effort basis from the final redacted user prompt that MindRoom hands off after an eligible reply, not from appended history, assistant replies, or tool output.
 It does not identify a speaker, so it cannot reliably turn a first-person statement into a fact about a particular person unless the text itself names them.
-It skips recognizable slash and bang commands, but it can still learn from ordinary prompts asking to save or delete a note.
+The host decides which turns are eligible, and an eligible prompt can contain commands or ask to save or delete a note.
+The graph learns relationships between identifiable entities, such as “Mira Patel leads Project Atlas,” rather than storing arbitrary strings for exact retrieval.
+Use explicit notes when you want to save exact text, such as a standalone inscription.
 It does not backfill history, guarantee learning, or undo earlier learning after a message is redacted.
 
 Learned facts are read-only through the `memory` tool; search and recall return current matches, not superseded facts.

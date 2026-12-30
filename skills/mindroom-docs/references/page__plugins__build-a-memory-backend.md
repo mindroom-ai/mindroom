@@ -235,6 +235,7 @@ Create `ScopedGraph(runtime_paths)` in the memory factory and await `graph.aclos
 It opens nothing until needed and uses separate physical graphs for individual scopes, disjoint from the historical knowledge graph.
 `await graph.ingest(ctx, text)` learns from the text you supply, using `knowledge_graph.model`, the configured `memory.embedder`, and the conversation's usage attribution.
 Graph ingestion treats the text as unattributed and does not infer an author from the requester or the calling agent.
+It extracts relationships between identifiable entities rather than storing the supplied text for exact recall.
 `await graph.search(ctx, query, limit=...)` returns current `(opaque_reference, text)` matches, using the configured embedder.
 The operations check live AI policy and scope, refuse with `MemoryPolicyError`, and report outages with `MemoryBackendUnavailableError`.
 Scoped graph embedders are not probed at startup, and their failures are local to the operation rather than reported through runtime embedder health.

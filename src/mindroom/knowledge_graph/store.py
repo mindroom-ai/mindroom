@@ -366,7 +366,7 @@ class GraphitiStore:
         self._edit_lock: asyncio.Lock | None = None
         self._released: asyncio.Event | None = None
         self._graphs: OrderedDict[str, _OpenGraph] = OrderedDict()
-        self._ready = False
+        self._scoped_ready = False
         self._embedder: MindRoomEmbedder | None = None
         self._signature: tuple[str, EmbedderHealthRecorder] | None = None
         self._startup_backoff_until: float
@@ -457,22 +457,22 @@ class GraphitiStore:
         return entry
 
     async def _prepare_clients(self, call: GraphCall, config: Config) -> None:
-        health_recorder = None
-        if not self._scoped:
-            health_recorder = capture_embedder_health_recorder(config)
-            signature = embedder_client_signature(config, call.paths), health_recorder
-            if self._signature != signature:
-                self._signature = signature
-                self._embedder = None
-                self._ready = False
-                self._reset_startup_backoff()
-                for key in [key for key, handle in self._graphs.items() if not handle.in_flight]:
-                    await self._evict(key)
-        if not self._ready:
+        if self._scoped:
+            if not self._scoped_ready:
+                await self._prepare()
+                self._scoped_ready = True
+            return
+        health_recorder = capture_embedder_health_recorder(config)
+        signature = embedder_client_signature(config, call.paths), health_recorder
+        if self._signature != signature:
+            self._signature = signature
+            self._embedder = None
+            self._reset_startup_backoff()
+            for key in [key for key, handle in self._graphs.items() if not handle.in_flight]:
+                await self._evict(key)
+        if self._embedder is None:
             await self._prepare()
-            if health_recorder is not None:
-                self._embedder = self._new_embedder(config, health_recorder)
-            self._ready = True
+            self._embedder = self._new_embedder(config, health_recorder)
 
     async def _evict(self, name: str) -> None:
         entry = self._graphs[name]
@@ -655,14 +655,6 @@ class GraphitiStore:
         require_embedder_allowed(self._call().config())
         from graphiti_core.nodes import EpisodeType  # noqa: PLC0415
 
-        instructions = extraction_instructions(
-            self._call().config().knowledge_graph.extraction_instructions,
-            episode.known_entities,
-        )
-        if self._scoped:
-            instructions += (
-                "\nDo not guess who wrote this text or resolve first-person references to an unnamed person."
-            )
         with usage_target(usage):
             await graphiti.add_episode(
                 name=episode.name,
@@ -676,7 +668,11 @@ class GraphitiStore:
                 previous_episode_uuids=[],
                 entity_types=ENTITY_TYPES,
                 excluded_entity_types=EXCLUDED_ENTITY_TYPES,
-                custom_extraction_instructions=instructions,
+                custom_extraction_instructions=extraction_instructions(
+                    self._call().config().knowledge_graph.extraction_instructions,
+                    episode.known_entities,
+                    unattributed=self._scoped,
+                ),
             )
 
     async def _search_facts(self, query: str, limit: int, graphiti: Graphiti) -> list[GraphFact]:
@@ -855,7 +851,7 @@ class GraphitiStore:
                 await self._evict(name)
             except Exception as exc:
                 errors.append(exc)
-        self._ready = False
+        self._scoped_ready = False
         self._embedder = None
         self._signature = None
         self._reset_startup_backoff()
