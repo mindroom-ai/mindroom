@@ -78,6 +78,19 @@ def _normalize_openai_base_url(base_url: str | None) -> str | None:
     return f"{normalized}/v1"
 
 
+def _pin_official_base_url(base_url: str) -> str:
+    """Pin exact HTTPS provider equivalents without discarding userinfo, query, or fragment."""
+    scheme, _, rest = base_url.partition("://")
+    if scheme.lower() == "https":
+        authority, _, path = rest.partition("/")
+        host = authority.lower().removesuffix(":443")
+        candidate = f"https://{host}/{path.removesuffix('/')}"
+        for official in (OPENAI_BASE_URL_DEFAULT, OPENROUTER_BASE_URL_DEFAULT):
+            if candidate == official:
+                return official
+    return base_url
+
+
 def _is_openrouter_base_url(base_url: str | None) -> bool:
     if base_url is None:
         return False
@@ -150,10 +163,9 @@ class MatrixVoiceMessageTools(Toolkit):
     def _api_key_for_context(self, context: ToolRuntimeContext, *, base_url: str, implicit: bool) -> str | None:
         if self._api_key:
             return self._api_key
-        endpoint = base_url.removesuffix("/")
-        if endpoint == OPENROUTER_BASE_URL_DEFAULT:
+        if base_url == OPENROUTER_BASE_URL_DEFAULT:
             return get_api_key_for_provider("openrouter", context.runtime_paths)
-        if endpoint == OPENAI_BASE_URL_DEFAULT:
+        if base_url == OPENAI_BASE_URL_DEFAULT:
             return get_api_key_for_provider("openai", context.runtime_paths)
         if implicit:
             return get_secret_from_env("OPENAI_API_KEY", context.runtime_paths)
@@ -271,10 +283,10 @@ class MatrixVoiceMessageTools(Toolkit):
 
         speech_base_url = self._speech_base_url(context)
         # Resolve the SDK's process-only fallback before choosing which key may reach it.
-        base_url = (
+        base_url = _pin_official_base_url(
             speech_base_url
             if speech_base_url is not None
-            else context.runtime_paths.process_env.get("OPENAI_BASE_URL", OPENAI_BASE_URL_DEFAULT)
+            else context.runtime_paths.process_env.get("OPENAI_BASE_URL", OPENAI_BASE_URL_DEFAULT),
         )
         response_format = self._response_format_for_target(base_url)
         if not can_prepare_voice_audio(response_format):
@@ -305,7 +317,7 @@ class MatrixVoiceMessageTools(Toolkit):
         if not api_key:
             missing_key_message = (
                 "Set an OpenRouter API key in the dashboard or via OPENROUTER_API_KEY to use OpenRouter speech."
-                if base_url.removesuffix("/") == OPENROUTER_BASE_URL_DEFAULT
+                if base_url == OPENROUTER_BASE_URL_DEFAULT
                 else "Set the tool's api_key or OPENAI_API_KEY, or save a dashboard key for the official OpenAI endpoint."
             )
             return self._payload(

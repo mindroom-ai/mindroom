@@ -572,10 +572,13 @@ async def test_matrix_voice_message_explicit_base_url_overrides_openrouter_model
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("provider", "model", "base_url"),
+    ("provider", "model", "base_url", "official_url"),
     [
-        ("openai", "tts-test", OPENAI_BASE_URL_DEFAULT),
-        ("openrouter", "hexgrad/kokoro-82m", OPENROUTER_BASE_URL_DEFAULT),
+        ("openai", "tts-test", None, OPENAI_BASE_URL_DEFAULT),
+        ("openai", "tts-test", "HTTPS://API.OPENAI.COM:443/v1/", OPENAI_BASE_URL_DEFAULT),
+        ("openrouter", "hexgrad/kokoro-82m", OPENROUTER_BASE_URL_DEFAULT, OPENROUTER_BASE_URL_DEFAULT),
+        ("openrouter", "hexgrad/kokoro-82m", "https://openrouter.ai:443/api/v1", OPENROUTER_BASE_URL_DEFAULT),
+        ("openrouter", "hexgrad/kokoro-82m", "HTTPS://OpenRouter.AI:443/api/v1/", OPENROUTER_BASE_URL_DEFAULT),
     ],
 )
 @pytest.mark.parametrize("source", ["env", "file", "dashboard", "dashboard_over_file", "explicit_over_dashboard"])
@@ -585,7 +588,8 @@ async def test_matrix_voice_message_uses_shared_keys_only_at_official_endpoints(
     monkeypatch: pytest.MonkeyPatch,
     provider: str,
     model: str,
-    base_url: str,
+    base_url: str | None,
+    official_url: str,
     source: str,
 ) -> None:
     """Voice uses the shared store without following the chat-only URL or an uncaptured SDK override."""
@@ -606,15 +610,12 @@ async def test_matrix_voice_message_uses_shared_keys_only_at_official_endpoints(
     explicit_key = "synthetic-tool" if source == "explicit_over_dashboard" else None
 
     with tool_runtime_context(context):
-        result = await MatrixVoiceMessageTools(
-            api_key=explicit_key,
-            model=model,
-            base_url=base_url if provider == "openrouter" else None,
-        ).matrix_voice_message("hello")
+        toolkit = MatrixVoiceMessageTools(api_key=explicit_key, model=model, base_url=base_url)
+        result = await toolkit.matrix_voice_message("hello")
 
     expected = explicit_key or f"synthetic-{source.removesuffix('_over_file')}"
     assert _payload(result)["status"] == "ok"
-    speech.openai.assert_called_once_with(api_key=expected, base_url=base_url)
+    speech.openai.assert_called_once_with(api_key=expected, base_url=official_url)
 
 
 @pytest.mark.asyncio
@@ -626,6 +627,10 @@ async def test_matrix_voice_message_uses_shared_keys_only_at_official_endpoints(
         ("base_url", "http://openrouter.ai/api/v1"),
         ("base_url", "https://openrouter.ai:8443/api/v1"),
         ("base_url", "https://openrouter.ai/custom/v1"),
+        ("base_url", "https://openrouter.ai:443/API/v1"),
+        ("base_url", "https://user@openrouter.ai:443/api/v1"),
+        ("base_url", "https://openrouter.ai:443/api/v1?trace=/v1"),
+        ("base_url", "https://openrouter.ai:443/api/v1#fragment/v1"),
     ],
 )
 @pytest.mark.parametrize("explicit_key", [None, "synthetic-tool"])
