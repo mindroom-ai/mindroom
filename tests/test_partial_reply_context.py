@@ -37,7 +37,7 @@ from mindroom.matrix_content_keys import (
     THREAD_SUMMARY_CONTENT_KEY,
     UI_ACTION_CONTENT_KEY,
 )
-from mindroom.prompt_rendering.message_tags import render_msg_tag
+from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.reply_presentation import (
     _CANCELLED_RESPONSE_NOTE,
     _RESTART_INTERRUPTED_RESPONSE_NOTE,

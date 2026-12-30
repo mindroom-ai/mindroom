@@ -24,7 +24,7 @@ from mindroom.history.types import HistoryScope
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
-from mindroom.prompt_rendering.message_tags import render_msg_tag
+from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.session_storage import summary_rows
 from mindroom.session_storage.agent_storage import create_state_storage, state_store_key
 from mindroom.session_storage.dialect import array, relation, stamp, table

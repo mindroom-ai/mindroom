@@ -33,7 +33,7 @@ from mindroom.knowledge_graph.store import (
 )
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
-from mindroom.prompt_rendering.message_tags import render_msg_tag
+from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.run_metadata_keys import MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.schema import quote_identifier

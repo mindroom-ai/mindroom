@@ -26,7 +26,7 @@ from mindroom.knowledge_graph.episodes import (
 from mindroom.knowledge_graph.names import entity_names
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, ToolExecution
-from mindroom.prompt_rendering.message_tags import render_msg_tag
+from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.run_metadata_keys import HOOK_SOURCE_RUN_METADATA_KEY, TURN_INTENT_RUN_METADATA_KEY
 from mindroom.session_storage.store import LoggedRun
 from mindroom.tool_system.registry import builtin_tool_registry

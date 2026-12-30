@@ -30,6 +30,7 @@ on:
       - "src/mindroom/path_confinement.py"
       - "src/mindroom/plugin_api.py"
       - "src/mindroom/cli/plugin_check.py"
+      - "src/mindroom/prompt_message_tags.py"
       - "src/mindroom/providers/registry.py"
       - "src/mindroom/outbound_http/public_fetch.py"
       - "src/mindroom/reactive_triggers/event_sources.py"

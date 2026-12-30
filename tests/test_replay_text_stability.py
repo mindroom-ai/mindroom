@@ -32,7 +32,7 @@ from mindroom.coalescing.batch import (
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
 from mindroom.edit_regenerator import EditRegenerator, EditRegeneratorDeps
 from mindroom.event_journal import turn_rows
-from mindroom.prompt_rendering.message_tags import render_msg_tag
+from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.timestamp_formatting import format_timestamp_ms
 from mindroom.turn_record import TurnRecord
 from tests.support.turn_inputs import make_pending_event

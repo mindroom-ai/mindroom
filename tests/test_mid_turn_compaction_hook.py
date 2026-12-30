@@ -40,7 +40,7 @@ from mindroom.llm.messages import CONTEXT_GAUGE_KEY, Message, is_compaction_stat
 from mindroom.llm.provider import DeferredTools, ModelIdentity, ModelRequest, NativeCompactionReplay, TurnCompleted
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import Decoded, MessageMetrics, ProviderCall, RunMetrics, TokenCounts
-from mindroom.prompt_rendering.message_tags import render_msg_tag
+from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.providers import registry as provider_registry
 from mindroom.providers.identity import model_identity
 from mindroom.providers.openai.responses_wire import ResponsesWire, request_replay, responses_request_kwargs

@@ -5858,7 +5858,7 @@ depends_on = [
     "mindroom.llm",
     "mindroom.matrix.client_visible_messages",
     "mindroom.matrix.event_types",
-    "mindroom.prompt_rendering.message_tags",
+    "mindroom.prompt_message_tags",
     "mindroom.timestamp_formatting",
     "mindroom.tool_system.events",
     "mindroom.token_counting.requests",
@@ -6350,7 +6350,7 @@ depends_on = ["mindroom.run_metadata_keys", "mindroom.history.tool_pruning"]
 path = "mindroom.history.redacted_messages"
 depends_on = [
     "mindroom.history.interrupted_replay",
-    "mindroom.prompt_rendering.message_tags",
+    "mindroom.prompt_message_tags",
     "mindroom.session_storage.codec",
     "mindroom.session_storage.lanes",
     "mindroom.session_storage.summary_rows",
@@ -6364,7 +6364,7 @@ depends_on = [
     "mindroom.run_metadata_keys",
     "mindroom.history.storage",
     "mindroom.history.summary_message",
-    "mindroom.prompt_rendering.message_tags",
+    "mindroom.prompt_message_tags",
     "mindroom.tool_system.events",
     "mindroom.llm",
     "mindroom.redaction",
@@ -7699,7 +7699,7 @@ visibility = [
 ]
 
 [[modules]]
-path = "mindroom.prompt_rendering.message_tags"
+path = "mindroom.prompt_message_tags"
 depends_on = []
 visibility = [
     "mindroom.history.redacted_messages",
@@ -12225,7 +12225,7 @@ depends_on = [
     "mindroom.matrix.event_info",
     "mindroom.mid_turn",
     "mindroom.model_selection",
-    "mindroom.prompt_rendering.message_tags",
+    "mindroom.prompt_message_tags",
     "mindroom.timestamp_formatting",
     "mindroom.turn_record",
     "mindroom.matrix.member_display_names",
@@ -15338,7 +15338,7 @@ depends_on = [
     "mindroom.history.summary_message",
     "mindroom.hooks.enrichment",
     "mindroom.llm",
-    "mindroom.prompt_rendering.message_tags",
+    "mindroom.prompt_message_tags",
     "mindroom.turn_origin",
     "mindroom.turn_restrictions",
 ]
@@ -18219,7 +18219,7 @@ depends_on = [
     "mindroom.ai",
     "mindroom.config.resolution",
     "mindroom.delegation.personas",
-    "mindroom.prompt_rendering.message_tags",
+    "mindroom.prompt_message_tags",
     "mindroom.providers.registry",
     "mindroom.response_turn",
     "mindroom.timestamp_formatting",

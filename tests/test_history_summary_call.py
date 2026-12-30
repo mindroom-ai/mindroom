@@ -34,7 +34,7 @@ from mindroom.llm.messages import Message
 from mindroom.llm.provider import RequestOverrides
 from mindroom.llm.runs import PROVIDER_CALLS_INCOMPLETE, RUN_LOOP_STOP_DETAIL
 from mindroom.llm.usage import MessageMetrics
-from mindroom.prompt_rendering.message_tags import render_msg_tag
+from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.prompts import COMPACTION_SUMMARY_PROMPT
 from mindroom.providers.errors import classify_provider_error, provider_failure
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT

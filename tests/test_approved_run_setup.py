@@ -49,7 +49,7 @@ from mindroom.llm.usage import HelperUsage, MessageMetrics, RunMetrics, TokenCou
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.media_inputs import MediaInputs
 from mindroom.memory.functions import MemoryPromptParts
-from mindroom.prompt_rendering.message_tags import render_msg_tag
+from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.reply_lifecycle import ReplyState
 from mindroom.reply_presentation import decode_presentation
 from mindroom.response_sources import ResponseSources
