@@ -752,10 +752,12 @@ async def test_a_finished_replys_cost_can_apply_the_fallback_without_a_scan(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("in_flight", [False, True], ids=["published", "in-flight"])
+@pytest.mark.parametrize("cost_usd", [0.50, 0.0], ids=["priced", "quoted-before-price-change"])
 async def test_reply_overlapping_a_scan_recounts_without_double_booking(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     in_flight: bool,
+    cost_usd: float,
 ) -> None:
     clock = _Clock()
     config = _config(monthly_limit_usd=0.75)
@@ -774,7 +776,8 @@ async def test_reply_overlapping_a_scan_recounts_without_double_booking(
         if not in_flight:
             await _until(lambda: monitor._spend_usd(ALICE) == 0.375)
             scans.release.clear()
-        monitor.response_finished(ALICE, 0.50, clock.now if in_flight else OCTOBER)
+        # Zero may be a quote under old pricing, not proof that the new scan will find no spend.
+        monitor.response_finished(ALICE, cost_usd, clock.now if in_flight else OCTOBER)
         assert monitor._spend_usd(ALICE) == (0.0 if in_flight else 0.375)
         assert _decide(monitor, ALICE, "astra") == "astra"
         assert monitor._spend_usd(BOB) == 0.25

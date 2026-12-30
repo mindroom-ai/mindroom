@@ -696,6 +696,61 @@ async def test_refusal_pricing_uses_proven_request_boundaries(api: _Api, dispatc
         )
 
 
+@pytest.mark.parametrize("incomplete", [False, True], ids=["exact", "incomplete"])
+async def test_unpriced_fallback_keeps_the_priced_refusals_budget_cost(api: _Api, *, incomplete: bool) -> None:
+    """Count a complete refusal immediately, but recount a partial subtotal even after a free rewrite succeeds."""
+    primary = api.provider
+    primary.steps = [""]
+    primary.identity = replace(primary.identity, provider="GitHub Copilot")
+    tokens = TokenCounts(input_tokens=60_000).with_totals()
+    primary.metrics = MessageMetrics(tokens=tokens + tokens)
+    primary.billed_requests = (tokens, tokens)
+    primary.stop_reason = "content_filter"
+    primary.prior_attempt = tokens if incomplete else None
+    backup = ScriptedModel(
+        [answer("Done.", MessageMetrics(tokens=TokenCounts(input_tokens=10).with_totals()))],
+        identity=replace(primary.identity, id="backup", provider="Synthetic"),
+    )
+    config = api.publish(
+        models={
+            "default": {
+                "provider": "github_copilot",
+                "id": primary.identity.id,
+                "fallbacks": ["backup"],
+                "pricing": {
+                    "input": 1,
+                    "output": 1,
+                    "tiers": [{"above_input_tokens": 100_000, "input": 5, "output": 5}],
+                },
+            },
+            "backup": _PRIMARY | {"id": backup.identity.id},
+            "free": _PRIMARY,
+        },
+        budgets={"monthly_limit_usd": 0.10, "fallback_model": "free"},
+    )
+    api.build.return_value = WrappedProvider(
+        pipeline_provider(primary),
+        partial(
+            fallback_stream,
+            model_name="default",
+            chain=(ChainModel("backup", None, lambda: pipeline_provider(backup), "composer-free-backup"),),
+            cooldown_key="composer-priced-refusal",
+        ),
+    )
+    monitor = BudgetMonitor(runtime_paths=api.paths, config_provider=lambda: config)
+    bind_test_embedded_runtime(main.app, budget_monitor=monitor)
+    await monitor._scan(requested=True)
+
+    response = await api.request("POST")
+    assert response.status_code == 200, response.json()
+    assert response.json()["model"] == "backup"
+    assert monitor._spend_usd(_ALICE) == pytest.approx(0.0 if incomplete else 0.12)
+    assert monitor._wake.is_set() is incomplete
+    assert (await api.request("GET")).json()["model"] == ("default" if incomplete else "free")
+    await monitor._scan(requested=True)
+    assert monitor._spend_usd(_ALICE) == pytest.approx(0.18 if incomplete else 0.12)
+
+
 @pytest.mark.parametrize("failure", ["refusal", "outage", "timeout"])
 async def test_failed_fallback_counts_billed_attempts_once(
     api: _Api,

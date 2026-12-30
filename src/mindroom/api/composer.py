@@ -230,6 +230,7 @@ class _Editor:
                 model_id=usage.model,
                 prices=model_prices(config),
                 requests=usage.requests,
+                unpriced_as_zero=True,
             )
             monitor.response_finished(
                 self.requester_id,

@@ -328,15 +328,18 @@ class BudgetMonitor:
         user_id = budget_user_id(requester_id, config, self.runtime_paths)
         if user_id is None:
             return
-        if cost_usd is None or started_at is None or month_bounds(started_at)[0] != month_bounds(self.clock())[0]:
+        snapshot = self._snapshot
+        # A scan may already have read this turn's usage, or prices may have changed since it began.
+        if (
+            cost_usd is None
+            or started_at is None
+            or month_bounds(started_at)[0] != month_bounds(self.clock())[0]
+            or self._scan_in_flight
+            or (snapshot is not None and started_at < snapshot.generated_at)
+        ):
             self._request_scan()
         elif cost_usd:
-            snapshot = self._snapshot
-            # A scan may already have read part or all of this turn's usage, so let the next scan count it once.
-            if self._scan_in_flight or (snapshot is not None and started_at < snapshot.generated_at):
-                self._request_scan()
-            else:
-                self._costs_since_scan[user_id] = self._costs_since_scan.get(user_id, 0.0) + cost_usd
+            self._costs_since_scan[user_id] = self._costs_since_scan.get(user_id, 0.0) + cost_usd
 
     async def stop(self) -> None:
         """Stop the refresh loop; the last snapshot stays readable."""
