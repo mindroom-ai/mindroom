@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
-from . import approval_calls
+from . import approval_calls, approval_decisions
 from .schema import SQLITE_DIALECT, TOOL_JOB_METADATA_COLUMNS
 from .turn_rows import fetch_in
 
@@ -299,7 +299,7 @@ def save_many(
             (update.job_json, update.result_payload_json, *_extract_metadata(update.job_json), update.job_id),
         )
         if update.approval_end_reason is not None:
-            approval_calls.deny_pending(
+            approval_decisions.deny_pending(
                 transaction,
                 owner_id=approval_calls.tool_job_run_id(update.job_id),
                 reason=update.approval_end_reason,
