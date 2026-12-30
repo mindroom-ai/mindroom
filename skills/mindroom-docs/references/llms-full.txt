@@ -8898,7 +8898,9 @@ matrix_sync:
 
 Choose `mode` before first startup, because each bot's stored sync state stays bound to the mode it first used.
 A Matrix-enabled process refuses live changes to `mode`, even when no bots are running.
-If bots fail to start after a mode change, restore the storage’s original `mode` in YAML and restart MindRoom.
+If existing bots fail to start after restarting with a different mode, restore their stores' original `mode` in YAML and restart MindRoom.
+A bot starting for the first time under the changed mode can bind its new store to that mode.
+Restoring the original mode will not recover that bot, because a single Matrix-enabled process cannot open stores bound to different modes.
 Reloading changes to the sync limits restarts running bots.
 
 If a large initial sync exceeds the response limit, raise `max_response_bytes` enough to fit it.
