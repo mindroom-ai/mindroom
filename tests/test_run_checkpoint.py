@@ -579,6 +579,17 @@ async def test_a_checkpoint_keeps_the_result_of_a_finished_parallel_call(
             await turn
 
 
+def test_checkpoint_hooks_do_not_resolve_the_store_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Installing hooks on the event loop must not resolve the already-open store again."""
+    store = ConversationStore(tmp_path / "session.sqlite3")
+    session = new_scope_session(session_id=_SESSION, scope=_SCOPE)
+    with monkeypatch.context() as patch:
+        resolve = Mock(side_effect=AssertionError("Checkpoint hooks must not resolve paths"))
+        patch.setattr(type(store.path), "resolve", resolve)
+        assert checkpoint_hooks(RunStorage(store, session, _SCOPE)) is not None
+        resolve.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_parallel_results_keep_separate_checkpoints_during_a_write(
     tmp_path: Path,

@@ -74,6 +74,11 @@ def test_sqlite_identity_resolves_at_construction(tmp_path: Path, monkeypatch: p
 
     link.unlink()
     link.symlink_to(right)
+    checkpoint = store.for_checkpoints()
+    assert checkpoint is not store
+    assert checkpoint.identity_key == left
+    resolutions.assert_called_once_with(link)
+
     same_fields = replace(store)
     assert same_fields.identity_key == right
     assert same_fields == store
@@ -783,8 +788,12 @@ def test_checkpoint_payload_reuse_is_bounded_to_one_turn(
     assert session.runs == _loaded(store).runs
 
     hashed.clear()
-    _save(store.for_checkpoints(), run, session=session)
+    _save(checkpoint.for_checkpoints(), run, session=session)
     assert hashed == [first, second]
+
+    hashed.clear()
+    _save(store, run, run, session=session)
+    assert hashed == [first, second, first, second]
 
 
 def test_a_save_writes_only_the_tool_rows_that_changed(store: ConversationStore) -> None:

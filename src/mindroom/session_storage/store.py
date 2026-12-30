@@ -226,7 +226,12 @@ class ConversationStore:
 
     def for_checkpoints(self) -> ConversationStore:
         """Return a handle for one turn's checkpoints, with bounded, private SQLite payload digest reuse."""
-        return self if self.is_postgres else replace(self, _payload_digests=_PayloadDigests())
+        if self.is_postgres:
+            return self
+        # Hook construction runs on the event loop; preserve the identity resolved when the store was opened.
+        store = copy.copy(self)
+        object.__setattr__(store, "_payload_digests", _PayloadDigests())
+        return store
 
     @classmethod
     def open_postgres(cls, path: Path, settings: ResolvedStoreDatabase, key: StoreKey) -> ConversationStore:
