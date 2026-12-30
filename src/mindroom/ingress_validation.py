@@ -324,6 +324,12 @@ class IngressValidator:
         registry = entity_identity_registry(self.deps.runtime.config, self.deps.runtime_paths)
         return registry.current_entity_name_for_user_id(sender_id)
 
+    def ignores_self_echo(self, facts: IngressFacts) -> bool:
+        """Return whether this source kind forbids ingress for the bot's own lane requester."""
+        return facts.lane_requester_id == self.deps.matrix_id.full_id and not source_kind_allows_self_authored_ingress(
+            facts.source_kind,
+        )
+
     async def precheck_event(
         self,
         room: nio.MatrixRoom,
@@ -333,9 +339,7 @@ class IngressValidator:
         is_edit: bool = False,
     ) -> bool:
         """Run shared early-exit checks for inbound text and media events; return whether the event goes on."""
-        if facts.lane_requester_id == self.deps.matrix_id.full_id and not source_kind_allows_self_authored_ingress(
-            facts.source_kind,
-        ):
+        if self.ignores_self_echo(facts):
             return False
 
         if not is_edit and await self.deps.turn_store.is_handled(room.room_id, event.event_id):

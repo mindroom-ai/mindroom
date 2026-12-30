@@ -23,7 +23,14 @@ from mindroom.contacts.turns import contact_room
 from mindroom.email_invites.receiver import revoke_orphaned_sends
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.legacy_ledger import legacy_responses_file_path
-from mindroom.event_journal.models import AdmissionResult, DepartureSource, EventClass, EventKind, InboundEvent
+from mindroom.event_journal.models import (
+    AdmissionResult,
+    DepartureSource,
+    EventClass,
+    EventKind,
+    InboundEvent,
+    ResponseRole,
+)
 from mindroom.hooks.context import AgentLifecycleContext, HookContextSupport
 from mindroom.hooks.execution import emit
 from mindroom.hooks.ingress import IngressHookRunner
@@ -146,7 +153,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.event_journal.approval_signals import EndedApproval
-    from mindroom.event_journal.models import AdmissionFacts, IngestionRecordAdmission, ResponseRole
+    from mindroom.event_journal.models import AdmissionFacts, IngestionRecordAdmission
     from mindroom.event_journal.replies import AppliedTransition
     from mindroom.event_journal.store import PrincipalStore
     from mindroom.hooks.registry import HookRegistry, HookRegistryLifetime
@@ -1775,6 +1782,8 @@ class AgentBot:
         )
         if facts.contact_refused:
             return None  # Leave refusal to ingress; an unreadable contacts store proves no addressing.
+        if self._ingress_validator.ignores_self_echo(facts):
+            return ResponseRole.OBSERVER
         return self._turn_policy.response_role_at_admission(
             room,
             source,

@@ -1812,6 +1812,7 @@ async def test_admit_schedule_response_evidence(tmp_path: Path, case: str) -> No
     unaddressed = case.startswith("unaddressed-")
     if not unaddressed or case == "unaddressed-joined":
         room.add_member(me, None, None)
+        with_responder_access(bot.config, bot.agent_name, users=[human])
     if case != "departed-human":
         room.add_member(human, None, None)
     target = human if case in {"human", "silent-human", "departed-human"} else me
@@ -1829,6 +1830,7 @@ async def test_admit_schedule_response_evidence(tmp_path: Path, case: str) -> No
         "body": "Reminder",
         "msgtype": "m.text",
         SOURCE_KIND_KEY: SCHEDULED_SOURCE_KIND,
+        ORIGINAL_SENDER_KEY: human,
         SCHEDULED_TASK_ID_KEY: work_key,
         "m.mentions": {"user_ids": [] if unaddressed else [target]},
     }
@@ -1946,24 +1948,33 @@ async def test_refused_contact_schedule_does_not_block_batch_admission(tmp_path:
 @pytest.mark.usefixtures("enforce_turn_authorization")
 @pytest.mark.parametrize(
     "case",
-    ["parked", "parked-pending", "released-healthy", "released-pending", "released-reject", "released-fenced"],
+    [
+        "parked",
+        "parked-pending",
+        "parked-self-echo",
+        "released-healthy",
+        "released-pending",
+        "released-reject",
+        "released-fenced",
+    ],
 )
 async def test_shared_answer_coverage_for_a_configured_team(tmp_path: Path, case: str) -> None:
-    """Keep the rejection owed by a released team, not one still parked at startup."""
+    """Keep a separate rejection outstanding, but never count a team's own scheduled echo."""
     lead = _agent_bot(tmp_path)
     runtime = cast("ReadyRuntime", lead.orchestrator)
     config = lead.config
     config.agents["research"] = AgentConfig(display_name="Research")
     config.agents["editor"] = AgentConfig(display_name="Editor")
     config.teams["panel"] = TeamConfig(display_name="Panel", role="Review", agents=["code", "research", "editor"])
-    requester = "@human:localhost"
+    ids = entity_ids(config, lead.runtime_paths)
+    self_echo = case == "parked-self-echo"
+    requester = ids["panel"].full_id if self_echo else "@human:localhost"
     for name in ("code", "research"):
         with_responder_access(config, name, users=[requester])
     if case.endswith("-pending"):
         with_responder_access(config, "panel", current_room_members=True)
     else:
         with_responder_access(config, "panel", users=[requester])
-    ids = entity_ids(config, lead.runtime_paths)
     panel = _agent_bot(tmp_path, agent_name="panel", orchestrator=runtime)
     assert runtime.turn_recovery._ready_bot("panel", config) is panel
     if case.startswith("released-"):
@@ -1976,6 +1987,7 @@ async def test_shared_answer_coverage_for_a_configured_team(tmp_path: Path, case
         assert panel in runtime.scheduled_tasks._fenced
     event = message("$mixed")
     event_id = event.source["event_id"]
+    targets = ("code", "panel") if self_echo else ("code", "research", "panel")
     event = replace(
         event,
         source={
@@ -1987,7 +1999,7 @@ async def test_shared_answer_coverage_for_a_configured_team(tmp_path: Path, case
                 SOURCE_KIND_KEY: SCHEDULED_SOURCE_KIND,
                 ORIGINAL_SENDER_KEY: requester,
                 SCHEDULED_TASK_ID_KEY: "daily",
-                "m.mentions": {"user_ids": [ids[name].full_id for name in ("code", "research", "panel")]},
+                "m.mentions": {"user_ids": [ids[name].full_id for name in targets]},
             },
         },
     )
@@ -2012,14 +2024,15 @@ async def test_shared_answer_coverage_for_a_configured_team(tmp_path: Path, case
             owner_sender=ids["code"].full_id,
         )
 
-    assert await outstanding()
+    if not self_echo:
+        assert await outstanding()
     assert await lead._turn_store.record_pending_turn(
         TurnRecord.create(
             (event_id,),
             completed=False,
             conversation_target=MessageTarget.resolve(ROOM, None, event_id),
         ),
-        independent_schedule_response=False,
+        independent_schedule_response=self_echo,
     )
     async with reply_span(lead_principal, source_event_id=event_id, room_id=ROOM, entity_name="code") as handle:
         await lead_principal.replies.decide(
