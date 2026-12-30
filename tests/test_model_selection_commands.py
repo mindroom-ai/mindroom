@@ -784,13 +784,27 @@ async def test_structured_picker_keeps_the_selection_of_entities_the_requester_c
 def test_model_show_names_the_entities_each_thread_override_governs(tmp_path: Path) -> None:
     """Showing the thread's overrides must not claim one for an entity it does not apply to."""
     config = restricted_config(tmp_path)
-    _run_model_command(config, "expensive", OTHER)
-    _run_model_command(config, "cheap", USER)
+    config.agents["restricted"].allow_ai_tags = ["cloud"]
+    config.models["expensive"].tags = ["cloud"]
+    config.router.access = ResponderAccessConfig(users=[OTHER], current_room_members=False)
+    joined = ("helper",)
+    _run_model_command(config, "expensive", OTHER, joined=joined)
+    _run_model_command(config, "cheap", USER, joined=joined)
 
-    shown = _run_model_command(config, "", USER)
+    shown = _run_model_command(config, "", USER, joined=joined)
 
     assert "- `cheap` (openai cheap-model) for `helper`\n" in shown
     assert "`restricted`" not in shown
+    assert "`router`" not in shown
+
+    assert _run_model_command(config, "reset", USER, joined=joined).startswith("✅")
+    shown = _run_model_command(config, "list", OTHER, joined=joined)
+    assert "- `expensive` (openai expensive-model) for `restricted`, `router`\n" in shown
+    assert "- `cheap` (openai cheap-model)\n" in shown
+    hidden = _run_model_command(config, "show", USER, joined=joined)
+    assert "No thread model override is set for the responders you may address" in hidden
+    assert "`restricted`" not in hidden
+    assert "`router`" not in hidden
 
 
 def test_model_command_sets_a_model_at_a_level_and_lists_the_levels(tmp_path: Path) -> None:

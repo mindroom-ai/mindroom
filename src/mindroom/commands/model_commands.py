@@ -228,21 +228,26 @@ def _show_thread_model(
     config: Config,
     runtime_paths: RuntimePaths,
     thread_id: str | None,
-    entity_names: tuple[str, ...],
+    joined_entities: tuple[str, ...],
+    visible_entities: tuple[str, ...],
 ) -> str:
     overrides = resolve_thread_model_override(runtime_paths, thread_id, config=config).active
     entities_by_model: dict[str, list[str]] = {}
     for entity_name, model_name in sorted(overrides.items()):
-        if entity_name in entity_names:
+        if entity_name in visible_entities:
             entities_by_model.setdefault(model_name, []).append(f"`{entity_name}`")
     if entities_by_model:
-        current = "This thread has model overrides for these agents and teams you may address:"
+        current = "This thread has model overrides for these responders you may address:"
         for model_name, names in entities_by_model.items():
             model = config.models[model_name]
             current += f"\n- `{model_name}` ({model.provider} {model.id}) for {', '.join(names)}"
     else:
-        current = "No thread model override is set; room-level model selection applies."
-    choices = available_models_text(config, selectable_models(config, entity_names) if entity_names else frozenset())
+        current = (
+            "No thread model override is set for the responders you may address; "
+            "room-level model selection applies to them."
+        )
+    allowed = selectable_models(config, joined_entities) if joined_entities else frozenset()
+    choices = available_models_text(config, allowed)
     return (
         f"{current}\n\n**Available models:**\n{choices}\n\n"
         "Use `/model <name>` or `/model <name>@<level>` inside a thread to switch it, "
@@ -280,7 +285,8 @@ def handle_model_command(
     if not named_model and (not requested or requested.lower() in _LIST_ARGUMENTS):
         if not room_membership_is_complete(room):
             return "❌ Room membership is unavailable for model selection.", None
-        return _show_thread_model(config, runtime_paths, thread_id, entity_names), None
+        visible = addressable_responder_names(requester_user_id, room.room_id, config, runtime_paths, membership_index)
+        return _show_thread_model(config, runtime_paths, thread_id, entity_names, visible), None
     if thread_id is None:
         return _THREAD_REQUIRED_MESSAGE, None
     reset = not named_model and requested.lower() in _RESET_ARGUMENTS

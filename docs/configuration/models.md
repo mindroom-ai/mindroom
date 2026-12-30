@@ -1083,7 +1083,8 @@ Show or switch the model that the agents and teams you may address, and routing,
 !model reset
 ```
 
-`!model` and `!model list` show each thread override with the entities it applies to, plus the available model names.
+`!model` and `!model list` report overrides for agents, teams, and routing you may address, including eligible workers that are not joined to the room.
+Available model names still depend on the joined responders you may address.
 The override applies from the next message in the thread to the agents, teams, and routing that your access and the chat policy permit, including eligible workers that are not joined to the room.
 During a configured team's turn, the team's thread override also applies to its member agents, because the team's `access` reaches them.
 `!model reset` removes the override only for the entities you may address.
@@ -1130,7 +1131,8 @@ agents:
 ```
 
 - `thread_model(action="list")` returns each selectable model name with its provider, model ID, and any `reasoning` block, and works outside a thread.
-- `thread_model(action="get")` returns an `overrides` map from each selectable entity with an active thread override to its model, plus the available model names; an override naming a model since removed from `models` is ignored and reported under `stale_overrides`.
+- `thread_model(action="get")` reports active overrides for the entities the requester may address, including unjoined workers, in `overrides`, and reports overrides for removed models in `stale_overrides`.
+  Available model names still depend on the joined responders the requester may address.
 - `thread_model(action="switch", model_name=..., when=...)` accepts a configured model name or `name@level` and rejects unknown or disallowed choices without changing the saved override.
   `when` is `next-turn` (default), which keeps the current response on its model, or `after-toolcall`, which continues the current response with the new model after the tool call.
   An immediate switch is refused if the model the reply would actually use, including a budget fallback, is not allowed for chat.

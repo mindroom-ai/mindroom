@@ -203,7 +203,14 @@ class ThreadModelTools(Toolkit):
         entities = self._selection_entities(context, room, config)
         override = resolve_thread_model_override(context.runtime_paths, thread_id, config=config)
         allowed = self._available_models(context, config, entities, self._child_allowed_models(context))
-        stale = {name: model for name, model in override.stale.items() if name in entities}
+        visible_entities = addressable_responder_names(
+            context.requester_id,
+            context.room_id,
+            config,
+            context.runtime_paths,
+            context.require_agent_reply_memberships(),
+        )
+        stale = {name: model for name, model in override.stale.items() if name in visible_entities}
         stale_fields: dict[str, object] = {}
         if stale:
             stale_fields["stale_overrides"] = stale
@@ -215,7 +222,7 @@ class ThreadModelTools(Toolkit):
             "ok",
             action="get",
             thread_id=thread_id,
-            overrides={name: model for name, model in override.active.items() if name in entities},
+            overrides={name: model for name, model in override.active.items() if name in visible_entities},
             available_models=sorted(allowed),
             **stale_fields,
         )

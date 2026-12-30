@@ -1686,7 +1686,7 @@ async def test_thread_model_tool_switch_get_and_reset(tmp_path: Path) -> None:
     assert switch_payload["status"] == "ok"
     assert switch_payload["model"] == "large"
     assert switch_payload["model_id"] == "large-model"
-    assert get_payload["overrides"] == {"test_agent": "large"}
+    assert get_payload["overrides"] == {"test_agent": "large", "router": "large"}
     assert reset_payload["status"] == "ok"
     assert reset_payload["cleared"] is True
     assert _stored_model(context.runtime_paths, THREAD_ID) is None
@@ -2017,6 +2017,11 @@ async def test_thread_model_tool_switch_leaves_entities_the_requester_cannot_add
 async def test_thread_model_tool_reports_and_resets_only_the_entities_each_override_governs(tmp_path: Path) -> None:
     """Get must name each override's entities, and reset must keep another setter's restricted selection."""
     other_context = _restricted_tool_context(tmp_path, OTHER)
+    other_context.config.agents["restricted"].allow_ai_tags = ["cloud"]
+    other_context.config.models["expensive"].tags = ["cloud"]
+    assert other_context.room is not None
+    registry = entity_identity_registry(other_context.config, other_context.runtime_paths)
+    other_context.room.remove_member(registry.current_id("restricted").full_id)
     context = replace(other_context, requester_id=USER)
     tool = ThreadModelTools()
 
@@ -2033,6 +2038,18 @@ async def test_thread_model_tool_reports_and_resets_only_the_entities_each_overr
         "helper": "default",
         "restricted": "expensive",
     }
+    with tool_runtime_context(other_context):
+        kept = json.loads(await tool.thread_model("get"))
+        assert kept["overrides"] == {"restricted": "expensive"}
+        assert kept["available_models"] == ["cheap", "default", "expensive"]
+        del other_context.config.models["expensive"]
+        stale = json.loads(await tool.thread_model("get"))
+        assert stale["overrides"] == {}
+        assert stale["stale_overrides"] == {"restricted": "expensive"}
+    with tool_runtime_context(context):
+        hidden = json.loads(await tool.thread_model("get"))
+        assert hidden["overrides"] == {}
+        assert "stale_overrides" not in hidden
 
 
 @pytest.mark.parametrize("display_name", [None, "Default Model"])
