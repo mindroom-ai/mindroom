@@ -5,6 +5,7 @@ This directory contains utility scripts for MindRoom self-hosting.
 ## Available Scripts
 
 ### 🧪 Testing
+- **`testing/benchmark_membership_refresh.py`** - Compare serial and four-way membership reads offline
 - **`testing/benchmark_tool_call_overhead.py`** - Benchmark synthetic tool-call bridge overhead
 - **`testing/fuzz_live_matrix.py`** - Replay concurrent Matrix mutations through disposable Tuwunel and MindRoom stacks
 
@@ -60,6 +61,22 @@ For another Docker deployment, set `POSTGRES_CONTAINER` to its PostgreSQL contai
 ```bash
 uv run python scripts/testing/benchmark_tool_call_overhead.py --iterations 1000 --warmup 100
 ```
+
+### Benchmark membership refresh
+
+```bash
+uv run python -m scripts.testing.benchmark_membership_refresh
+```
+
+The script compares the current serial refresh with a benchmark-only four-way reader against matched synthetic Matrix responses.
+It uses temporary synthetic state and makes no network requests.
+The fixed examples cover 20- and 40-room cold snapshots, three and one invalidated rooms in a mostly-ready snapshot, partial readiness with a membership-race retry, a two-request server capacity, and an observer closing during a held read.
+Each example includes two grant keys for one room and checks one observer and one read per distinct room before any scripted retry.
+The JSON reports elapsed refresh time, publication delay, peak in-flight member requests, total requests, retries, simulated throttles, and the grants left unready.
+Publication delay is measured from refresh start through return from the index and is `null` when no refresh result publishes, even if the observer closure itself revokes grants.
+A simulated throttle is a returned `M_LIMIT_EXCEEDED` error, not a membership race, so the refresh leaves that room unready rather than retrying it in the same attempt.
+The timings include a fixed 10 ms per fake member request and the real membership-race backoff, not homeserver or client transport performance.
+Use the results to check the harness and compare these workloads, not to pick a production concurrency limit.
 
 ### Fuzz journal storage and ingestion
 
