@@ -19288,7 +19288,7 @@ When Claude Code reports on its own between calls, such as when a background tas
 `resume` (a Claude session ID) and `fork_session=True` apply only when a session is created; `fork_session` requires `resume`, and passing either for an existing session returns an error asking for another `session_label` or `claude_agent_write(action="end")` first.
 `claude_agent_read()` reports age and idle time, and for shared agents it reports the Claude session ID once Claude has returned a result.
 Private agents keep context while the session stays open, but cannot resume after it closes or MindRoom restarts.
-Private agents do not save Claude session history for later resumption and reject `continue_conversation`, `resume`, and `fork_session`.
+Private agents do not save Claude session history for later resumption and reject explicit `resume` and `fork_session` requests.
 When the CLI connection fails during `send`, the next call starts a new session.
 Failures on shared agents include recent Claude CLI stderr when available, while failures on private agents omit raw diagnostics.
 Through the OpenAI-compatible API, keep the same `X-Session-Id` across requests to reuse one Claude session; see [Session continuity](https://docs.mindroom.chat/openai-api/#session-continuity).
@@ -19302,7 +19302,7 @@ Through the OpenAI-compatible API, keep the same `X-Session-Id` across requests 
 | `cwd` | text | `null` | Working directory for Claude. |
 | `model` | text | `null` | Claude model; defaults to the agent's own model ID. |
 | `permission_mode` | text | `default` | `default`, `acceptEdits`, `plan`, or `bypassPermissions`; other values fall back to `default`. |
-| `continue_conversation` | boolean | `false` | Start from the latest saved Claude conversation in the working directory; shared agents only. |
+| `continue_conversation` | boolean | `false` | Start from the latest saved Claude conversation in the working directory; ignored for private agents. |
 | `allowed_tools` | text | `null` | Comma-separated Claude Code tool names to allow. |
 | `disallowed_tools` | text | `null` | Comma-separated Claude Code tool names to deny. |
 | `max_turns` | number | `null` | Maximum Claude turns per query; minimum 1. |

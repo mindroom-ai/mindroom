@@ -2627,7 +2627,7 @@
         {
           "authored_override": true,
           "default": false,
-          "description": "Continue the same Claude conversation context across queries in a session.",
+          "description": "Start from the latest saved Claude conversation in the working directory (shared agents only).",
           "env": [],
           "label": "Continue Conversation",
           "name": "continue_conversation",

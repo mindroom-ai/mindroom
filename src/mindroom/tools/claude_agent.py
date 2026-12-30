@@ -77,7 +77,7 @@ __all__ = ["claude_agent_tools"]
             "continue_conversation",
             "Continue Conversation",
             default=False,
-            description="Continue the same Claude conversation context across queries in a session.",
+            description="Start from the latest saved Claude conversation in the working directory (shared agents only).",
         ),
         ConfigField(
             name="allowed_tools",

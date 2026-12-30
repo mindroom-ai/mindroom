@@ -680,23 +680,32 @@ async def test_private_claude_lifecycle_is_requester_owned(
     private_per: Literal["user", "user_agent"],
 ) -> None:
     """The same label in the same conversation does not let two requesters share or control a session."""
-    alice = _build_claude(tmp_path, private_per=private_per, max_sessions=1)
-    bob = _build_claude(tmp_path, private_per=private_per, requester="@bob:example.org", max_sessions=1)
+    alice = _build_claude(tmp_path, private_per=private_per, continue_conversation=True, max_sessions=1)
+    bob = _build_claude(
+        tmp_path,
+        private_per=private_per,
+        requester="@bob:example.org",
+        continue_conversation=True,
+        max_sessions=1,
+    )
     call = partial(_in_call, _CLAUDE_CALL)
     label = "work"
+    assert "Started" in await call(alice.claude_agent_write(action="start", session_label=label))
     assert "Echo: alice" in await call(alice.claude_agent_write(action="send", prompt="alice", session_label=label))
     assert "No active" in await call(bob.claude_agent_read(session_label=label))
     for action in ("interrupt", "end"):
         assert "No active" in await call(bob.claude_agent_write(action=action, session_label=label))
     assert "Echo: bob" in await call(bob.claude_agent_write(action="send", prompt="bob", session_label=label))
-    alice_again = _build_claude(tmp_path, private_per=private_per, max_sessions=1)
+    alice_again = _build_claude(tmp_path, private_per=private_per, continue_conversation=True, max_sessions=1)
     assert "Echo: again" in await call(
         alice_again.claude_agent_write(action="send", prompt="again", session_label=label),
     )
     first, second = _FakeClaudeSDKClient.instances
     assert first.queries == ["alice", "again"]
     assert second.queries == ["bob"]
-    assert "no-session-persistence" in first.options.extra_args
+    for client in (first, second):
+        assert not client.options.continue_conversation
+        assert "no-session-persistence" in client.options.extra_args
     status = await call(alice.claude_agent_read(session_label=label))
     assert "is active" in status
     for internal in (str(tmp_path), _CLAUDE_CALL.session_id, "claude-session-123"):
@@ -732,12 +741,10 @@ async def test_detached_claude_shares_only_within_a_shared_agent_and_storage_roo
 @pytest.mark.usefixtures("fake_manager")
 async def test_private_claude_rejects_disk_continuation_before_opening(tmp_path: Path) -> None:
     """Private calls cannot attach to a persisted Claude session of unverified ownership."""
-    continued = _build_claude(tmp_path, private_per="user", continue_conversation=True)
-    fresh = _build_claude(tmp_path, private_per="user")
+    tools = _build_claude(tmp_path, private_per="user", continue_conversation=True)
     call = partial(_in_call, _CLAUDE_CALL)
-    assert "private agents" in await call(continued.claude_agent_write(action="start"))
-    assert "private agents" in await call(fresh.claude_agent_write(action="send", prompt="hello", resume="synthetic"))
-    assert "private agents" in await call(fresh.claude_agent_write(action="start", fork_session=True))
+    assert "private agents" in await call(tools.claude_agent_write(action="send", prompt="hello", resume="synthetic"))
+    assert "private agents" in await call(tools.claude_agent_write(action="start", fork_session=True))
     assert not _FakeClaudeSDKClient.instances
 
 

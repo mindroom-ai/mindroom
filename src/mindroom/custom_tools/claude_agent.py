@@ -407,7 +407,7 @@ class ClaudeAgentTools(Toolkit):
         self.cwd = cwd
         self.model = model
         self.permission_mode = _normalize_permission_mode(permission_mode)
-        self.continue_conversation = continue_conversation
+        self.continue_conversation = continue_conversation and self._scope is not None and not self._scope.is_private
         self.allowed_tools = allowed_tools
         self.disallowed_tools = disallowed_tools
         self.max_turns = max(1, max_turns) if max_turns is not None else None
@@ -542,8 +542,8 @@ class ClaudeAgentTools(Toolkit):
         session_key = self._session_key(session_label=session_label)
         if session_key is None:
             return _NO_SCOPE
-        if session_key.scope.is_private and (self.continue_conversation or resume is not None or fork_session):
-            return "Claude disk continuation (continue_conversation, resume, and fork_session) is unavailable for private agents."
+        if session_key.scope.is_private and (resume is not None or fork_session):
+            return "Claude disk continuation (resume and fork_session) is unavailable for private agents."
         normalized_resume = resume.strip() if resume is not None else None
         if fork_session and not normalized_resume:
             return "Invalid session options: `fork_session` requires a non-empty `resume` session ID."
