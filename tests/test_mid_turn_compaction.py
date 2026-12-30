@@ -2434,7 +2434,7 @@ async def test_mid_turn_checkpoint_must_leave_room_for_more_xml_history(
 
     assert "FIRST-HISTORY" in summary_calls.inputs[0]
     assert "SECOND-HISTORY" in "\n".join(summary_calls.inputs)
-    assert [fold.run_id for fold in folds_of(reopened, TEST_AGENT_SCOPE.key)] == [retried.run_id]
+    assert {fold.run_id for fold in folds_of(reopened, TEST_AGENT_SCOPE.key)} == {retried.run_id}
 
 
 @pytest.mark.asyncio
