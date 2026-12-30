@@ -216,6 +216,8 @@ if TYPE_CHECKING:
     from mindroom.event_journal.views import ApprovalDeliveryView
     from mindroom.matrix.users import AgentMatrixUser
     from mindroom.storage_format import VolumeFormatStatus
+    from mindroom.tool_jobs.execution_authority import JobCall
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
     from .config.main import Config
     from .constants import RuntimePaths
@@ -1223,6 +1225,10 @@ class _MultiAgentOrchestrator:
             msg = "The published configuration is unavailable for this runtime."
             raise ValueError(msg)
         return hold_published_config(runtime_paths, api_enabled=self.api_enabled)
+
+    def authorize_retained_tool_call(self, config: Config, owner: ToolExecutionIdentity, call: JobCall) -> None:
+        """Recheck the call's exact grant against the supplied policy without reading another config."""
+        self._tool_job_runtime.authorize_execution_for_config(config, owner, call.tool, call.arguments)
 
     def _publish_config(self, plan: ConfigUpdatePlan, staged: _StagedPlugins | None) -> None:
         """Make the new config, its plugins, and its hook registry live in one step, with what running bots derive."""

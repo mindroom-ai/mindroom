@@ -21584,7 +21584,14 @@ A shared Google service account (`GOOGLE_SERVICE_ACCOUNT_FILE`) is never injecte
 On the shared static runner, including the hosted `static_runner` sidecar, a scoped call's broker token, valid for the token TTL, lives in a process shared with other users' calls, consistent with the static runner not being an isolation boundary; use dedicated `user` or `user_agent` workers on `private` agents when requesters must not be able to use each other's brokered credentials (see [Shared workspaces on non-private agents](https://docs.mindroom.chat/deployment/egress-broker/#shared-workspaces-on-non-private-agents)), because a dedicated `shared` or unscoped worker also runs every requester's commands in one sandbox.
 Only administrators and an agent's credential managers can change the keys, services, account connection, and account opt-in of a shared or unscoped agent.
 Besides the Agent Keys pages, the requester can set a key through an agent's secret request card in MindRoom Chat over direct HTTPS or device-pinned inline Matrix Olm, under the same rule and only for the scope and service the card names.
-An agent can also propose changing a personal user-authored API-key service's `display_name`, `description`, or `restrict_to_rules` on an explicit-confirmation approval card, without reading or replacing its key or rules.
+A human requester who can manage a personal or named shared Agent Keys store may approve a single rule edit on a user-authored API-key service; unscoped stores are not editable in chat.
+The room can read the exact changed destinations and authentication mechanisms on the card, but not key values, basic usernames, custom templates, or unrelated rules.
+Only the requester's explicit approval counts, and the edit is refused if their authority, the service, or the key file's identity changes while they decide.
+Named rule discovery and both edit checks require the bot’s applied policy and the editor and broker’s published policy to agree on the requester and store and authorize the operation.
+If no valid policy is published, discovery and edits are unavailable.
+A config publication or a key rotation or deletion in the primary cannot take effect between the final check and service write.
+The card refuses overlapping rules in the store's effective broker configuration rather than concealing a change in which rule can send a credential.
+Label and restriction edits remain personal-only, and no edit reads or replaces a key.
 The credential managers of one key scope, and of all unscoped agents, can change each other's keys and services (see [Egress Broker Design Decisions](https://docs.mindroom.chat/architecture/egress-broker-design/#secrets-and-identity)).
 Users can define egress services of their own, which apply only to their own scope, route only that scope's keys and accounts, never widen the administrator's policy, and cannot take a config service's name or set `oauth_on_shared_workers`, `admin_key`, `agents`, or `github_app`.
 A `github_app` service's tokens are minted in the primary from the App private key named by a stored credential, which the primary reads and workers never see; the tokens cover only the listed repositories, and GitHub enforces that scope.
@@ -30512,7 +30519,7 @@ agents:
       - egress_credentials
 ```
 
-`list_egress_credentials` takes no arguments and returns JSON:
+`list_egress_credentials` without arguments returns the service list as JSON:
 
 ```json
 {
@@ -30553,13 +30560,21 @@ agents:
 
 ### Asking in chat
 
-For a personal user-authored API-key service, an agent can call `edit_egress_service(service, edit_service={...})` to propose changing `display_name`, `description`, or `restrict_to_rules`.
-Edits to `display_name` and `description` can share one approval card, but changing `restrict_to_rules` requires its own card.
-The approval card shows exactly what changes; the tool saves only after the requester approves and the service is still unchanged.
-It never reads or replaces the key or changes its destinations.
+Ask your agent to use `edit_egress_service` to add, update, or remove one rule of a user-authored API-key service you manage in a personal or named shared store without re-entering the key.
+For a service you manage, `list_egress_credentials(service=...)` shows its numbered rules.
+For example, ask it to add `/v1/decisions` on a host already used by the service when the existing rules cover other paths.
+The approval card shows where and how the rule permits the broker to send the key, subject to administrator policy.
+The requester must approve each change, even inside an auto-approve window.
+For a personal service, the agent can also propose changing its display name and description together, or its path restriction on a separate card.
+The edit never reads or replaces the key.
 The tool returns `saved` when it applies the edit, `declined` when the requester denies it or the card times out, and `error` for other refusals or failures.
-Turning off `restrict_to_rules` can let other traffic to the same hosts pass; operator restrictions still apply.
-Use the Agent Keys page for other edits or when the chat call cannot run as a managed conversation job.
+Changing a rule can change which paths the store allows on matching hosts and ports, even when another service in that store sets the restriction.
+Turning off `restrict_to_rules` can let other traffic to the same hosts pass.
+Administrator restrictions still apply, so an approved rule on a different path of a restricted host may not let any request through.
+Use the Agent Keys page for changes that cannot be shown safely in chat, such as a rule with a basic username or custom authentication template.
+Use the page also if the rule's old or new destination overlaps another active rule, since a single-rule card cannot show which rule would take precedence for every matching request.
+If the key or service changed while the card was open, make a fresh request.
+If configuration is unavailable, retry after the administrator restores valid configuration.
 
 For a missing key, the agent calls `request_secret` with a `service` (a name from `list_egress_credentials`) and a `reason`, and waits for the answer.
 It can also give the `url` of the page where the user gets or creates the key and a `placeholder` for the empty field.

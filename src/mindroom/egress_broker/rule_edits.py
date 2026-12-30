@@ -7,13 +7,13 @@ import re
 from itertools import chain
 from typing import TYPE_CHECKING
 
-from mindroom.config.egress_broker import EgressRule, EgressService
+from mindroom.config.egress_broker import EgressService
 from mindroom.egress_broker.rules import rule_selectors_overlap
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
-    from mindroom.config.egress_broker import EgressAuth
+    from mindroom.config.egress_broker import EgressAuth, EgressRule
 
 __all__ = ["review_rule_edit"]
 
@@ -106,7 +106,7 @@ def _changed_rules(
     _parse_fields(fields)
     rules = [rule.model_dump(mode="json", exclude_unset=True) for rule in old.rules]
     if action == "add":
-        rules.append(EgressRule.model_validate(fields).model_dump(mode="json", exclude_unset=True))
+        rules.append(fields)
     elif action == "update":
         rules[position] = {**rules[position], **fields}
     else:

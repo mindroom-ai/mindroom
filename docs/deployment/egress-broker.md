@@ -695,7 +695,7 @@ agents:
       - egress_credentials
 ```
 
-`list_egress_credentials` takes no arguments and returns JSON:
+`list_egress_credentials` without arguments returns the service list as JSON:
 
 ```json
 {
@@ -736,7 +736,8 @@ agents:
 
 ### Asking in chat
 
-Ask your agent to add, update, or remove one rule of a personal or named shared API-key service you manage without re-entering the key.
+Ask your agent to use `edit_egress_service` to add, update, or remove one rule of a user-authored API-key service you manage in a personal or named shared store without re-entering the key.
+For a service you manage, `list_egress_credentials(service=...)` shows its numbered rules.
 For example, ask it to add `/v1/decisions` on a host already used by the service when the existing rules cover other paths.
 The approval card shows where and how the rule permits the broker to send the key, subject to administrator policy.
 The requester must approve each change, even inside an auto-approve window.

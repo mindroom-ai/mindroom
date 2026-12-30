@@ -11454,6 +11454,7 @@ depends_on = [
     "mindroom.secret_requests",
     "mindroom.tool_jobs.approvals",
     "mindroom.tool_jobs.control",
+    "mindroom.tool_jobs.execution_authority",
     "mindroom.tool_system.sync_entrypoint",
     "mindroom.tool_system.context_scope",
 ]
@@ -17093,6 +17094,7 @@ depends_on = [
     "mindroom.tool_system.context_scope",
 ]
 visibility = [
+    "mindroom.custom_tools.egress_credentials",
     "mindroom.tool_jobs.execution",
     "mindroom.tool_jobs.consumption",
     "mindroom.tool_system.tool_hooks",

@@ -20,7 +20,8 @@ Chat should show the complete literal edit before the decision controls instead 
 No new card protocol or approval endpoint is needed.
 
 Recheck the human, management authority, store, authored definition, resolved rules, reviewed candidate and current editor policy at apply time.
-Use the editor and broker’s published policy so a comment-only reload or a change not yet applied to the bot cannot make the bot’s config the authority.
+Require both the editor and broker’s published policy and the bot’s applied policy to authorize the operation, so neither a pending grant nor a pending revocation can bypass the other.
+Check the retained function’s configured grant, not whole-config equality, so unrelated changes and comment-only reloads do not block a valid edit.
 Direct YAML edits change that authority at publication, not when file bytes change.
 Serialize the service write with config publication, generated-agent roster edits where applicable, and key writes without holding locks while waiting for approval.
 Never read or rewrite the key value.

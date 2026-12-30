@@ -22,7 +22,6 @@ from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.event_journal.approval_calls import (
     ApprovalCall,
     BackgroundApprovalDecision,
-    approval_arguments_digest,
     tool_job_run_id,
 )
 from mindroom.event_journal.approval_cards import TIMEOUT_REASON
@@ -226,7 +225,7 @@ async def ask_tool_call_review(
     owner, paths = context.execution_identity, context.runtime_paths
     if not approval_manager.exact_approval_preview(arguments):
         return "error", "The approval card cannot show the full details of this call for review."
-    review_digest = approval_arguments_digest({"review": arguments, "approver": approver})
+    review_digest = approval_manager.exact_review_digest(arguments, approver)
     tool = ToolExecution(
         tool_call_id=call_id,
         tool_name=active.function.name,

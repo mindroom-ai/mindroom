@@ -82,6 +82,7 @@ __all__ = [
     "approval_card_store",
     "build_full_event_arguments",
     "exact_approval_preview",
+    "exact_review_digest",
     "get_approval_store",
     "initialize_approval_store",
     "shutdown_approval_manager",
@@ -223,6 +224,11 @@ def exact_approval_preview(arguments: dict[str, object]) -> bool:
     return event_arguments.preview == event_arguments.full == arguments
 
 
+def exact_review_digest(arguments: dict[str, object], approver: str) -> str:
+    """Bind the exact visible review and the independently resolved human to its detached decision."""
+    return approval_arguments_digest({"review": arguments, "approver": approver})
+
+
 def _bind_exact_review(
     reservation: ApprovalCardReservation | None,
     arguments: dict[str, object],
@@ -235,7 +241,7 @@ def _bind_exact_review(
         or reservation.payload.get("arguments") != arguments
     ):
         return None
-    return replace(reservation, arguments_digest=approval_arguments_digest({"review": arguments, "approver": approver}))
+    return replace(reservation, arguments_digest=exact_review_digest(arguments, approver))
 
 
 def _contact_argument_labels(

@@ -964,7 +964,7 @@ async def test_exact_call_reattachment_rejects_changed_arguments(tmp_path: Path)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["current", "legacy", "system", "other-review"])
+@pytest.mark.parametrize("case", ["current", "legacy", "system", "other-review", "other-approver"])
 async def test_managed_review_reattaches_without_store_reads(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -984,7 +984,10 @@ async def test_managed_review_reattaches_without_store_reads(
             None,
             answered_by_user=case != "system",
             arguments_digest=approval_arguments_digest(
-                {"review": {"change": "other" if case == "other-review" else "edit"}, "approver": "@alice:test"},
+                {
+                    "review": {"change": "other" if case == "other-review" else "edit"},
+                    "approver": "@bob:test" if case == "other-approver" else "@alice:test",
+                },
             ),
         )
 
@@ -1012,7 +1015,7 @@ async def test_managed_review_reattaches_without_store_reads(
                 again = await call_job_tool(actor, "review")
         expected = (
             "This exact change needs the requester's explicit approval."
-            if case in {"system", "other-review"}
+            if case in {"system", "other-review", "other-approver"}
             else "approved"
         )
         assert first.content == again.content == expected

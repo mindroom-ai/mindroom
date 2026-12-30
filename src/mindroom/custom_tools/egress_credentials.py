@@ -67,6 +67,7 @@ from mindroom.secret_request_cards import (
 from mindroom.secret_requests import SECRET_REQUEST_TTL_SECONDS, KeyTarget, secret_request_hosts
 from mindroom.tool_jobs.approvals import ask_tool_call_review
 from mindroom.tool_jobs.control import job_checkpoint
+from mindroom.tool_jobs.execution_authority import current_execution_grant
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.sync_entrypoint import run_sync_tool_entrypoint
@@ -311,11 +312,7 @@ class _EditSnapshot:
 
 
 def _edit_labels(old: EgressService, name: str, patch: dict[str, object]) -> tuple[EgressService, dict[str, str]]:
-    previous = {
-        "restrict_to_rules": old.restrict_to_rules,
-        "display_name": old.display_name,
-        "description": old.description,
-    }
+    previous = old.model_dump(include=set(_EDITABLE))
     updates = {key: patch[key] for key in _EDITABLE if key in patch and patch[key] != previous[key]}
     if not updates:
         msg = "There are no changes to approve."
@@ -358,22 +355,40 @@ def _current_edit_scope(
     agent = bound.routing_agent_name
     assert agent is not None
     # Match the broker's store -> API order and the editor's API -> roster order.
-    with consistent_read(), orchestrator.hold_published_config(paths) as config:
-        owners = config.generated_agent_owners(agent)
-        roster = (
-            advisory_file_lock(personal_agent_roster_lock_path(paths), exclusive=False)
-            if owners is not None
-            else nullcontext()
-        )
-        with roster:
-            if owners is not None and tuple(live_generated_agent_owners(paths).get(agent, ())) != owners:
+    with consistent_read():
+        applied = context.current_config  # A context's config reader may itself take the API lock.
+        with orchestrator.hold_published_config(paths) as config:
+            owners = config.generated_agent_owners(agent)
+            if applied.generated_agent_owners(agent) != owners:
                 msg = "The generated agent's ownership changed."
                 raise ValueError(msg)
-            approver = resolve_tool_approval_approver(config, paths, context.requester_id)
-            if approver is None:
-                raise ValueError(_NO_PERSON_NOTE)
-            target = _edit_target(context, config, approver, bound, rule_edit=rule_edit)
-            yield config, approver, target
+            roster = (
+                advisory_file_lock(personal_agent_roster_lock_path(paths), exclusive=False)
+                if owners is not None
+                else nullcontext()
+            )
+            with roster:
+                if owners is not None and tuple(live_generated_agent_owners(paths).get(agent, ())) != owners:
+                    msg = "The generated agent's ownership changed."
+                    raise ValueError(msg)
+                approver = resolve_tool_approval_approver(config, paths, context.requester_id)
+                if approver is None:
+                    raise ValueError(_NO_PERSON_NOTE)
+                if resolve_tool_approval_approver(applied, paths, context.requester_id) != approver:
+                    msg = "The canonical requester changed."
+                    raise ValueError(msg)
+                target = _edit_target(context, config, approver, bound, rule_edit=rule_edit)
+                if (
+                    applied is not config
+                    and _edit_target(context, applied, approver, bound, rule_edit=rule_edit) != target
+                ):
+                    msg = "The agent's key store changed."
+                    raise ValueError(msg)
+                if (grant := current_execution_grant()) is not None:
+                    orchestrator.authorize_retained_tool_call(applied, *grant)
+                    if config is not applied:
+                        orchestrator.authorize_retained_tool_call(config, *grant)
+                yield config, approver, target
 
 
 def _prepare_edit(
@@ -433,6 +448,9 @@ def _prepare_edit(
                 raise ValueError(msg)
             # A Stop can land while this worker waits for the store lock after the approval checkpoint.
             job_checkpoint(approval=True)
+            if (grant := current_execution_grant()) is None or grant[1].tool.function.name != "edit_egress_service":
+                msg = "This edit requires a live tool grant."
+                raise ValueError(msg)
         save_user_service(
             manager,
             target,
