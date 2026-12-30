@@ -20,7 +20,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from mindroom.agent_loop.model_loop import EMPTY_REQUEST, NO_HOOKS, LoopHooks
+from mindroom.agent_loop.model_loop import EMPTY_REQUEST, NO_HOOKS, LoopHooks, SendRequest
 from mindroom.agent_loop.run import resume_agent, resumed_record, run_agent
 from mindroom.agent_loop.spec import AgentSpec, RunContext, UnstoredSession
 from mindroom.custom_tools.calculator import CalculatorTools
@@ -1661,11 +1661,12 @@ async def test_a_run_reports_its_end_before_a_slow_close_finishes_and_the_close_
     assert [saved["status"] for saved in store.saved] == ["COMPLETED"]
 
 
-@pytest.mark.parametrize("ending", ["error", "cancel"])
+@pytest.mark.parametrize("ending", ["error", "cancel", "cancel-before-dispatch"])
 @pytest.mark.asyncio
 async def test_a_run_that_fails_or_is_cancelled_closes_what_it_connected_after_storing_its_record(ending: str) -> None:
     log: list[str] = []
     waiting = asyncio.Event()
+    before_dispatch = ending == "cancel-before-dispatch"
 
     async def end() -> None:
         log.append("request")
@@ -1675,22 +1676,31 @@ async def test_a_run_that_fails_or_is_cancelled_closes_what_it_connected_after_s
         waiting.set()
         await asyncio.Event().wait()
 
+    async def before_request(_state: object) -> SendRequest:
+        log.append("before request")
+        waiting.set()
+        await asyncio.Future()
+        return SendRequest()
+
     async def persist(record: RunRecord) -> None:
+        assert record.model_calls == (None if before_dispatch else 1)
+        assert (record.metadata or {}).get(RUN_SETUP_CANCELLED) == (record.run_id if before_dispatch else None)
         log.append(f"stored {record.status.value}")
 
     model = ScriptedModel([[Await(end)]])
     agent = spec(model, _connecting(log, toolkit(add, name="database")))
-    task = asyncio.create_task(
-        collect(run_agent(agent, _prompt(), ctx=context(), persist=persist, request_template=EMPTY_REQUEST)),
-    )
-    if ending == "cancel":
+    hooks = LoopHooks(before_request=(before_request,)) if before_dispatch else NO_HOOKS
+    events = run_agent(agent, _prompt(), ctx=context(), hooks=hooks, persist=persist, request_template=EMPTY_REQUEST)
+    task = asyncio.create_task(collect(events))
+    if ending != "error":
         await asyncio.wait_for(waiting.wait(), timeout=5)
         task.cancel()
     with pytest.raises(RateLimited if ending == "error" else asyncio.CancelledError):
         await task
 
     status = "ERROR" if ending == "error" else "CANCELLED"
-    assert log == ["database connect", "request", f"stored {status}", "database close"]
+    request = "before request" if before_dispatch else "request"
+    assert log == ["database connect", request, f"stored {status}", "database close"]
 
 
 @pytest.mark.asyncio

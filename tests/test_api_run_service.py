@@ -75,7 +75,7 @@ if TYPE_CHECKING:
     from mindroom.api.run_service import LiveRun
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.api_runs import ApiRun, EndState
-    from mindroom.hooks.context import AfterAnswerContext
+    from mindroom.hooks.context import AfterAnswerContext, BeforeRequestContext
     from mindroom.llm.provider import ModelRequest, StreamEvent
     from mindroom.tool_system.tool_function import ToolFunction
 
@@ -411,27 +411,20 @@ async def test_running_takeover_settles_exact_usage(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["verified-zero", "after-paid-empty-retry", "unknown"])
-async def test_running_takeover_after_toolkit_setup_interruption(
+@pytest.mark.parametrize("mode", ["verified-zero", "after-paid-empty-retry", "before-request", "unknown"])
+async def test_running_takeover_after_predispatch_interruption(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
 ) -> None:
-    """An interrupted setup does not delay enforcement, even after a paid dispatch in the same turn."""
-    retry = mode == "after-paid-empty-retry"
+    """An interruption before dispatch does not delay enforcement after a metered continuation."""
+    retry = mode in {"after-paid-empty-retry", "before-request"}
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
     config = run_config()
     config.models["fallback"] = ModelConfig(provider="ollama", id="fallback")
     config.budgets = BudgetsConfig(monthly_limit_usd=0.10, fallback_model="fallback")
     monitor = BudgetMonitor(runtime_paths=paths, config_provider=lambda: config)
     app = openai_compat_app(paths, budget_monitor=monitor)
-    connecting = asyncio.Event()
-
-    async def hold_connection(*_args: object) -> None:
-        if not retry or primary.requests:
-            connecting.set()
-            await asyncio.Future()
-
     steps = [answer("", usage(10_000, 0))] if retry else []
     primary = ScriptedModel(
         [*steps, answer("Done.", usage(120_000, 0)), answer("Primary.", usage(0, 0))],
@@ -442,25 +435,24 @@ async def test_running_takeover_after_toolkit_setup_interruption(
         identity=ModelIdentity(id="fallback", provider="Ollama"),
     )
     install_model_providers(monkeypatch, {"default": pipeline_provider(primary), "fallback": fallback})
+    held = _hold_predispatch(monkeypatch, config, paths, primary, mode=mode, retry=retry)
     async with (
         api_run_runtime(tmp_path, paths, app=app, config=config) as (_, journal, original),
         AsyncExitStack() as stack,
     ):
         with registered_probe_tools():
-            with monkeypatch.context() as patch:
-                patch.setattr("mindroom.agent_loop.run.connect_toolkits", hold_connection)
-                await original.start()
-                row, _ = await original.submit(PERSON, PERSON, None, "general", "Read the note")
-                await asyncio.wait_for(connecting.wait(), 8)
-                await original.close()
+            await original.start()
+            row, _ = await original.submit(PERSON, PERSON, None, "general", "Read the note")
+            await asyncio.wait_for(held.wait(), 8)
+            await original.close()
             assert len(primary.requests) == int(retry)
             identity = api_execution_identity(row.agent, row.requester_id, row.session_id, paths)
 
-            await detached_run.with_agent_store(
+            marked = await detached_run.with_agent_store(
                 identity,
                 config,
                 paths,
-                lambda store, session_id: _check_setup_checkpoint(store, session_id, int(retry), mode == "unknown"),
+                lambda store, sid: _predispatch_checkpoint(store, sid, int(retry), mode == "unknown"),
             )
             await monitor._scan(requested=True)
             booked = 0.01 if retry else 0.0
@@ -479,22 +471,52 @@ async def test_running_takeover_after_toolkit_setup_interruption(
                 assert (immediate, result.output, wake) == (0.0, "Primary.", True)
             else:
                 assert (immediate, result.output, wake) == (pytest.approx(booked + 0.12), "Fallback.", False)
+            assert marked
             await monitor._scan(requested=True)
             assert monitor._spend_usd(PERSON) == pytest.approx(booked + 0.12)
             await _assert_fallback_dispatch(resumed)
 
 
-def _check_setup_checkpoint(store: ConversationStore, session_id: str, started: int, omit_evidence: bool) -> None:
+def _hold_predispatch(
+    monkeypatch: pytest.MonkeyPatch,
+    config: Config,
+    paths: RuntimePaths,
+    primary: ScriptedModel,
+    *,
+    mode: str,
+    retry: bool,
+) -> asyncio.Event:
+    held = asyncio.Event()
+
+    async def hold(*_args: object) -> None:
+        if not held.is_set() and (not retry or primary.requests):
+            held.set()
+            await asyncio.Future()
+
+    if mode == "before-request":
+
+        @hook("turn:before_request", agents=["general"])
+        async def wait_for_shutdown(_ctx: BeforeRequestContext) -> None:
+            await hold()
+
+        publish_hook_plugin(config, paths, "hold-before-request", [wait_for_shutdown])
+    else:
+        monkeypatch.setattr("mindroom.agent_loop.run.connect_toolkits", hold)
+    return held
+
+
+def _predispatch_checkpoint(store: ConversationStore, session_id: str, started: int, omit_evidence: bool) -> bool:
     [record] = store.list_runs(session_id)
     assert record.status is RunStatus.cancelled
     assert record.model_calls == started
     assert not record.provider_calls
     metadata = dict(record.metadata or {})
-    assert metadata.pop(RUN_SETUP_CANCELLED) == record.run_id
+    marked = metadata.pop(RUN_SETUP_CANCELLED, None) == record.run_id
     if omit_evidence:
         session = store.load_session(session_id)
         assert session is not None
         store.save_interrupted_record(session, replace(record, metadata=metadata))
+    return marked
 
 
 def _hold_running_takeover(monkeypatch: pytest.MonkeyPatch, first: ScriptedModel, *, saved: bool) -> asyncio.Event:

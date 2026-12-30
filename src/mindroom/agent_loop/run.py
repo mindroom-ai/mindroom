@@ -407,20 +407,13 @@ async def drive_run[R: AnyRunRecord](  # noqa: C901, PLR0912
     closes: list[ToolkitClose] = []
     run_closes = AsyncExitStack()
     run_closes.push_async_callback(close_toolkits, closes)  # Toolkit connections close last.
+    initial_model_calls = None
     try:
         hooks = _restore_model_call_budget(spec, record, hooks)
+        initial_model_calls = record.model_calls
         for call in (r.tool_execution.call for r in resumed or () if r.confirmation is False):
             yield ToolCompleted(call)
-        tools, nested_host = await _prepare_run_tools(
-            spec,
-            ctx,
-            record,
-            hooks,
-            closes,
-            run_closes,
-            started=started,
-            fresh=resumed is None and entry is None,
-        )
+        tools, nested_host = await _prepare_run_tools(spec, ctx, record, hooks, closes, run_closes, started=started)
         if entry is not None:
             await entry()
         loop = run_model_loop(
@@ -456,7 +449,15 @@ async def drive_run[R: AnyRunRecord](  # noqa: C901, PLR0912
         # GeneratorExit is the consumer closing the run while it handles an event, where a stop lands when a reply
         # is being sent; the usage the loop settled must reach the stored run before the caller writes its own record.
         _settle_interrupted(hooks, messages, record, ctx)
-        await _store_interrupted(record, messages, started, persist, error=None)
+        await _store_interrupted(
+            record,
+            messages,
+            started,
+            persist,
+            error=None,
+            # The model loop increments this live count before the first dispatch, with or without a shared budget.
+            before_dispatch=resumed is None and entry is None and record.model_calls == initial_model_calls,
+        )
         raise
     except Exception as error:
         _settle_interrupted(hooks, messages, record, ctx)
@@ -483,17 +484,10 @@ async def _prepare_run_tools(
     run_closes: AsyncExitStack,
     *,
     started: float,
-    fresh: bool,
 ) -> tuple[PreparedTools, NestedToolHost | None]:
     if turn_disallows_tools():
         return PreparedTools(functions={}), None
-    try:
-        await connect_toolkits(spec.toolkits, closes)
-    except (asyncio.CancelledError, GeneratorExit):
-        # This fresh root has not entered the model loop, regardless of its inherited request count.
-        if fresh and isinstance(record, RunRecord) and record.parent_run_id is None:
-            record.metadata = {**(record.metadata or {}), RUN_SETUP_CANCELLED: record.run_id}
-        raise
+    await connect_toolkits(spec.toolkits, closes)
     functions = spec.model_functions
     if not (binders := {name: fn.bind_run for name, fn in functions.items() if fn.bind_run is not None}):
         return PreparedTools(functions=functions), None
@@ -524,6 +518,7 @@ async def _store_interrupted[R: AnyRunRecord](
     persist: Persist[R] | None,
     *,
     error: Exception | None,
+    before_dispatch: bool = False,
 ) -> None:
     """End a cancelled (``error`` None) or failed run and store it before its ending propagates.
 
@@ -534,6 +529,8 @@ async def _store_interrupted[R: AnyRunRecord](
     """
     if error is None:
         _end(record, messages, started, RunStatus.cancelled)
+        if before_dispatch and isinstance(record, RunRecord) and record.parent_run_id is None:
+            record.metadata = {**(record.metadata or {}), RUN_SETUP_CANCELLED: record.run_id}
         for tool in record.tools or ():
             if tool.is_paused:
                 tool.requires_confirmation = False
