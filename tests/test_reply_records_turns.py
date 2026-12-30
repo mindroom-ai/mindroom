@@ -2263,11 +2263,16 @@ async def _stopped_in_a_tool(bot: AgentBot, *, runs: bool = True) -> asyncio.Tas
     The tool policy records the call as started when it ``runs``; otherwise the reply stops before the call starts.
     """
     bridge = tool_policy(HookRegistry.empty())
+    tool_entered = asyncio.Event()
+
+    async def counter() -> None:
+        tool_entered.set()
+        await asyncio.Event().wait()
 
     async def stream(*_args: object, **_kwargs: object) -> AsyncIterator[object]:
         yield ToolStarted(ReportedCall(tool_call_id="call-1", tool_name="counter", tool_args={}))
         if runs:
-            await bridge("counter", asyncio.Event().wait, {})
+            await bridge("counter", counter, {})
         await asyncio.Event().wait()
         yield "never"
 
@@ -2281,8 +2286,10 @@ async def _stopped_in_a_tool(bot: AgentBot, *, runs: bool = True) -> asyncio.Tas
         )
 
         async def running() -> None:
-            while not any("🔧 `counter` [1] ⏳" in body for body in _sent_bodies(bot)):  # noqa: ASYNC110
-                await asyncio.sleep(0.01)
+            await _wait_until_sent(bot, "🔧 `counter` [1] ⏳")
+            if runs:
+                # The progress edit can be sent before the bridge records the call as started.
+                await tool_entered.wait()
 
         await asyncio.wait_for(running(), timeout=5)
     return response
