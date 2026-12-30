@@ -34,12 +34,12 @@ from mindroom.history.context_gauge import ContextMeterTelemetry, context_gauge,
 from mindroom.history.conversation_text import is_own_thread_message
 from mindroom.history.message_content import has_in_turn_fallback
 from mindroom.history.policy import resolve_history_preparation_inputs
-from mindroom.history.replay import HistorySummaryBudgetError, scope_visible_runs
+from mindroom.history.replay import HistorySummaryBudgetError, holds_fold_basis, scope_visible_runs
 from mindroom.history.request_size import request_sizer
 from mindroom.history.runtime import compaction_failure_reason, run_scope_compaction_with_lifecycle, try_tier1_prune
 from mindroom.history.storage import new_scope_session, read_fold_basis, read_scope_state
 from mindroom.history.summarizer import load_summarizer, summarize_runs
-from mindroom.history.summary_fork import SummaryFork, holds_fold_basis
+from mindroom.history.summary_fork import SummaryFork
 from mindroom.history.summary_message import (
     compaction_summary_message,
     compaction_summary_text,
@@ -67,6 +67,7 @@ from mindroom.llm.runs import PROVIDER_CALLS_INCOMPLETE, RunRecord, RunStatus, T
 from mindroom.logging_config import get_logger
 from mindroom.run_metadata_keys import (
     AI_RUN_METADATA_KEY,
+    APPROVAL_REPLAY_BOUND_RUN_METADATA_KEY,
     PRIOR_USAGE_BY_RUN_METADATA_KEY,
     PRIOR_USAGE_RUN_METADATA_KEY,
 )
@@ -111,9 +112,15 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-# Run metadata keys holding usage that belongs to the run whose record holds them, which a run seeded from it drops.
-_PRIOR_USAGE_KEYS = (PRIOR_USAGE_RUN_METADATA_KEY, PRIOR_USAGE_BY_RUN_METADATA_KEY)
-_RUN_USAGE_METADATA_KEYS = frozenset({COMPACTED_REQUESTS_METADATA_KEY, PROVIDER_CALLS_INCOMPLETE, *_PRIOR_USAGE_KEYS})
+_RUN_SEED_EXCLUDED_METADATA_KEYS = frozenset(
+    {
+        APPROVAL_REPLAY_BOUND_RUN_METADATA_KEY,
+        COMPACTED_REQUESTS_METADATA_KEY,
+        PRIOR_USAGE_BY_RUN_METADATA_KEY,
+        PRIOR_USAGE_RUN_METADATA_KEY,
+        PROVIDER_CALLS_INCOMPLETE,
+    },
+)
 
 
 @dataclass
@@ -385,14 +392,14 @@ def mid_turn_compaction_hook(
 
 
 def without_run_usage(metadata: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Return a run's metadata for seeding a new run, without the usage and prepared context that belong to that run.
+    """Return a run's metadata for seeding a new run, without its usage, prepared context or replay bound.
 
     That is the usage of the requests its mid-turn folds carried out of its messages, the usage its turn spent before
     it (``with_prior_usage``), its provider-call integrity marker, and the prepared context it published.
     """
     if metadata is None:
         return None
-    seeded = {key: value for key, value in metadata.items() if key not in _RUN_USAGE_METADATA_KEYS}
+    seeded = {key: value for key, value in metadata.items() if key not in _RUN_SEED_EXCLUDED_METADATA_KEYS}
     ai_run = seeded.get(AI_RUN_METADATA_KEY)
     if isinstance(ai_run, dict):
         seeded[AI_RUN_METADATA_KEY] = {key: value for key, value in ai_run.items() if key != "prepared_context"}
@@ -634,6 +641,11 @@ async def _finish_fold(
     if state.run.tool_output_reader is not None:
         # The scoped checkpoint is still cancelled on disk, so only this run can recall its new folds yet.
         state.run.tool_output_reader.remember_folded(folded_messages)
+    if state.request_template.deferred_tools.portable and any(
+        message.role == "tool" and message.tool_name == "tool_search" and not message.tool_call_error
+        for message in folded_messages
+    ):
+        state.run.tool_search_state.clear()
     _disable_native_compaction(
         state,
         requested=requested,
@@ -662,12 +674,9 @@ async def _offer_unread_results(
 ) -> None:
     """Try one extra request size estimate after the baseline fold and all its effects have committed."""
     model = compaction.model
-    capabilities = model.capabilities
     if (
         (offer := compaction.offer_unread_results) is None
-        or capabilities.strict_tool_continuation
-        # A prefix binding can apply on the next request or resume even when it does not apply now.
-        or capabilities.strict_thinking_prefix is not None
+        or model.capabilities.may_bind_prefix
         or original.fallback_model is not None
         or state.staged_message_ids
         or layout.after_summary

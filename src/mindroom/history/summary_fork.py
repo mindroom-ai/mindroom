@@ -1,4 +1,4 @@
-"""Cache-warm fork compaction eligibility, prompt construction, and basis verification."""
+"""Cache-warm fork compaction eligibility and prompt construction."""
 
 from __future__ import annotations
 
@@ -8,13 +8,11 @@ from typing import TYPE_CHECKING
 
 from mindroom.history.policy import fork_input_limit_tokens
 from mindroom.history.request_messages import request_layout, scope_history_messages
-from mindroom.history.summary_message import compaction_summary_text, is_scope_summary
-from mindroom.history.types import replayed_summary_text
 from mindroom.llm.errors import WarmCacheUnavailableError
 from mindroom.llm.messages import Message, render_transient_context
 from mindroom.llm.prompt_cache import prompt_activity_window
 from mindroom.llm.provider import ModelRequest, answering_identity
-from mindroom.llm.request_identity import is_v2_stamp, message_digest
+from mindroom.llm.request_identity import is_v2_stamp
 from mindroom.native_compaction import checkpoint_items
 from mindroom.providers.names import is_unpinned_openrouter_route
 
@@ -60,14 +58,7 @@ def build_scope_fork(
     native_basis: str | None = None,
 ) -> SummaryFork:
     """Build a turn-less whole-history fork candidate covering ``summary`` and ``runs``."""
-    history = scope_history_messages(
-        runs,
-        scope=scope,
-        num_history_runs=None,
-        num_history_messages=None,
-        max_tool_calls_from_history=None,
-        pruned_tool_outputs=pruned_tool_outputs,
-    )
+    history = scope_history_messages(runs, scope=scope, pruned_tool_outputs=pruned_tool_outputs)
     messages = (*system_messages, *request_layout(summary=summary, history=history))
     return SummaryFork(
         sizer=sizer,
@@ -76,42 +67,6 @@ def build_scope_fork(
         reserve_tokens=reserve_tokens,
         mid_turn=False,
         native_basis=native_basis,
-    )
-
-
-def holds_fold_basis(
-    history: Sequence[Message],
-    *,
-    basis_summary: str | None,
-    basis_runs: Sequence[AnyRunRecord],
-    scope: HistoryScope,
-    pruned_tool_outputs: Mapping[str, int] | None = None,
-) -> bool:
-    """Return whether ``history`` carries the exact scope summary and messages of ``basis_runs``."""
-    scope_summaries = [message for message in history if is_scope_summary(message)]
-    expected_summary = replayed_summary_text(basis_summary)
-    if len(scope_summaries) > 1 or bool(scope_summaries) != (expected_summary is not None):
-        return False
-    if scope_summaries:
-        try:
-            rendered = replayed_summary_text(compaction_summary_text(scope_summaries[0]))
-        except ValueError:
-            return False
-        if rendered != expected_summary:
-            return False
-
-    non_summary = [message for message in history if not is_scope_summary(message)]
-    expected = scope_history_messages(
-        basis_runs,
-        scope=scope,
-        num_history_runs=None,
-        num_history_messages=None,
-        max_tool_calls_from_history=None,
-        pruned_tool_outputs=pruned_tool_outputs,
-    )
-    return len(non_summary) == len(expected) and all(
-        (digest := message_digest(actual)) is not None and digest == message_digest(target)
-        for actual, target in zip(non_summary, expected, strict=True)
     )
 
 
@@ -304,7 +259,6 @@ __all__ = [
     "SummaryFork",
     "build_scope_fork",
     "compaction_fork_request",
-    "holds_fold_basis",
     "pin_warm_dispatch",
     "prepare_fork_request",
 ]

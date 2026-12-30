@@ -26,7 +26,7 @@ from mindroom.config.models import CompactionConfig, ModelConfig
 from mindroom.history.compaction import compact_scope_history
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.policy import _resolve_history_execution_plan
-from mindroom.history.replay import configured_replay_plan, estimate_summary_text_tokens
+from mindroom.history.replay import configured_replay_plan, estimate_summary_text_tokens, holds_fold_basis
 from mindroom.history.request_messages import TurnMessages, build_request, scope_history_messages
 from mindroom.history.request_size import RequestFrame, RequestSize, RequestSizer, request_sizer
 from mindroom.history.runtime import compact_scope_now, prepare_scope_history
@@ -49,8 +49,8 @@ from mindroom.history.summary_call import (
     request_compaction_summary,
 )
 from mindroom.history.summary_focus import format_compaction_focus
-from mindroom.history.summary_fork import SummaryFork, build_scope_fork, holds_fold_basis, prepare_fork_request
-from mindroom.history.summary_message import compaction_summary_message, is_compaction_summary
+from mindroom.history.summary_fork import SummaryFork, build_scope_fork, prepare_fork_request
+from mindroom.history.summary_message import compaction_summary_message, is_compaction_summary, mark_summary_follows
 from mindroom.history.types import HistoryPreparationInputs, ScopeSummary
 from mindroom.history.warm_frames import (
     _clear_fork_frames,
@@ -710,6 +710,7 @@ def test_holds_fold_basis_checks_summary_runs_content_and_digests() -> None:
         (hist, None, [r1]),
         (hist[1:], "Prior facts", [r1]),
         ([smsg, smsg, *hist[1:]], "Prior facts", [r1]),
+        ([replace(smsg, content="broken summary"), *hist[1:]], "Prior facts", [r1]),
         (edited, "Prior facts", [r1]),
         ([replace(url_msg, from_history=True), hist[2]], None, [url_run]),
     ]:
@@ -762,6 +763,7 @@ def test_fork_frame_lru_isolation_sanitization_and_eviction(tmp_path: Path) -> N
 
 def test_build_scope_fork_constructs_turnless_whole_history_request() -> None:
     run = _completed_run("r1", messages=[_msg("user", "hello"), _msg("assistant", "world")])
+    mark_summary_follows(run.messages[0])
     summary = ScopeSummary(text="Earlier", updated_at=datetime.now(UTC))
     fork = build_scope_fork(
         sizer=RequestSizer(ScriptedModel([]), "openai"),
@@ -774,9 +776,13 @@ def test_build_scope_fork_constructs_turnless_whole_history_request() -> None:
         runs=[run],
     )
     assert fork.mid_turn is False
-    assert [m.role for m in fork.request.messages] == ["system", "user", "user", "assistant"]
-    assert "Earlier" in str(fork.request.messages[1].content)
-    assert (fork.request.messages[2].content, fork.request.messages[3].content) == ("hello", "world")
+    assert fork.request.messages[: len(_SYS)] == _SYS
+    history = fork.request.messages[len(_SYS) :]
+    stem, rendered, answer = history
+    assert stem == replace(run.messages[0], from_history=True)
+    assert rendered.content == compaction_summary_message("Earlier", run_local=False).content
+    assert answer == replace(run.messages[1], from_history=True)
+    assert holds_fold_basis(history, basis_summary="Earlier", basis_runs=[run], scope=TEST_AGENT_SCOPE)
 
 
 # ---------------------------------------------------------------------------

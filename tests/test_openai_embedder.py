@@ -11,11 +11,13 @@ from unittest.mock import AsyncMock, MagicMock, Mock
 import httpx
 import httpx2
 import pytest
-from openai import AuthenticationError
+from openai import AsyncOpenAI, AuthenticationError, OpenAI
+from openai.types import Embedding
 
 from mindroom.embeddings.errors import (
     EMBEDDER_EMPTY_VECTOR_DETAIL,
     EmbedderRequestError,
+    extract_classified_embedder_detail,
 )
 from mindroom.embeddings.health_state import capture_embedder_health_recorder, get_embedder_failure
 from mindroom.embeddings.openai_embedder import OpenAIEmbedder
@@ -47,32 +49,31 @@ def _auth_error() -> AuthenticationError:
 
 
 def _success_response(*, count: int = 1) -> SimpleNamespace:
-    return SimpleNamespace(data=[SimpleNamespace(embedding=[1.0, 2.0]) for _ in range(count)])
+    return SimpleNamespace(data=[Embedding(index=i, embedding=[1.0, 2.0], object="embedding") for i in range(count)])
+
+
+def _sync_embedder(client: OpenAI | MagicMock) -> OpenAIEmbedder:
+    return OpenAIEmbedder(
+        model="gemini-embedding-2",
+        api_key=SECRET,
+        client=client,
+        health_recorder=capture_embedder_health_recorder(),
+    )
 
 
 def _sync_embedder_returning(response: SimpleNamespace) -> OpenAIEmbedder:
     client = MagicMock()
     client.embeddings.create.return_value = response
-    return OpenAIEmbedder(
-        model="gemini-embedding-2",
-        api_key=SECRET,
-        client=client,
-        health_recorder=capture_embedder_health_recorder(),
-    )
+    return _sync_embedder(client)
 
 
 def _failing_sync_embedder() -> OpenAIEmbedder:
     client = MagicMock()
     client.embeddings.create.side_effect = _auth_error()
-    return OpenAIEmbedder(
-        model="gemini-embedding-2",
-        api_key=SECRET,
-        client=client,
-        health_recorder=capture_embedder_health_recorder(),
-    )
+    return _sync_embedder(client)
 
 
-def _async_embedder(async_client: MagicMock) -> OpenAIEmbedder:
+def _async_embedder(async_client: AsyncOpenAI | MagicMock) -> OpenAIEmbedder:
     return OpenAIEmbedder(
         model="gemini-embedding-2",
         api_key=SECRET,
@@ -157,7 +158,7 @@ def test_empty_data_raises_and_records_cardinality_failure() -> None:
 @pytest.mark.parametrize("purpose", ["query", "document"])
 def test_empty_vector_raises_and_records_failure(purpose: str) -> None:
     """An HTTP 200 with an empty vector raises instead of returning []."""
-    embedder = _sync_embedder_returning(SimpleNamespace(data=[SimpleNamespace(embedding=[])]))
+    embedder = _sync_embedder_returning(SimpleNamespace(data=[Embedding(index=0, embedding=[], object="embedding")]))
 
     with pytest.raises(EmbedderRequestError) as excinfo:
         embedder.embed(["hello"], purpose=purpose)
@@ -183,13 +184,14 @@ async def test_async_empty_data_raises() -> None:
 async def test_async_batch_short_response_raises() -> None:
     """A batch response with fewer vectors than inputs raises loudly."""
     async_client = MagicMock()
-    async_client.embeddings.create = AsyncMock(return_value=SimpleNamespace(data=[SimpleNamespace(embedding=[1.0])]))
+    async_client.embeddings.create = AsyncMock(return_value=_success_response())
     embedder = _async_embedder(async_client)
 
     with pytest.raises(EmbedderRequestError) as excinfo:
         await embedder.aembed(["hello", "world"], purpose="document")
 
     assert str(excinfo.value) == "embedder returned 1 embeddings for 2 inputs"
+    assert excinfo.value.kind == "cardinality"
     assert get_embedder_failure() == "embedder returned 1 embeddings for 2 inputs"
 
 
@@ -197,24 +199,15 @@ async def test_async_batch_short_response_raises() -> None:
 async def test_async_batch_empty_vector_raises() -> None:
     """A batch response containing an empty vector raises loudly."""
     async_client = MagicMock()
-    async_client.embeddings.create = AsyncMock(
-        return_value=SimpleNamespace(data=[SimpleNamespace(embedding=[1.0]), SimpleNamespace(embedding=[])]),
-    )
+    response = _success_response(count=2)
+    response.data[1].embedding = []
+    async_client.embeddings.create = AsyncMock(return_value=response)
     embedder = _async_embedder(async_client)
 
     with pytest.raises(EmbedderRequestError):
         await embedder.aembed(["hello", "world"], purpose="document")
 
     assert get_embedder_failure() == EMBEDDER_EMPTY_VECTOR_DETAIL
-
-
-def test_successful_embedding_clears_recorded_failure() -> None:
-    """A validated response clears an earlier recorded failure."""
-    capture_embedder_health_recorder().record(EMBEDDER_AUTH_FAILED_DETAIL)
-    embedder = _sync_embedder_returning(_success_response())
-
-    assert embedder.embed(["hello"], purpose="query") == [[1.0, 2.0]]
-    assert get_embedder_failure() is None
 
 
 def test_file_reference_like_inputs_are_sent_as_literal_text() -> None:
@@ -237,26 +230,48 @@ def test_file_reference_like_inputs_are_sent_as_literal_text() -> None:
     assert second_request.kwargs["input"] == ["ordinary text", f" {text}"]
 
 
-def test_texts_beyond_one_request_go_in_further_requests() -> None:
-    """A long list is split into requests of at most 100 texts, keeping input order."""
-    texts = [f"text {index}" for index in range(201)]
-    client = MagicMock()
-    client.embeddings.create.side_effect = [
-        _success_response(count=100),
-        _success_response(count=100),
-        _success_response(),
-    ]
-    embedder = OpenAIEmbedder(
-        model="gemini-embedding-2",
-        api_key=SECRET,
-        client=client,
-        health_recorder=capture_embedder_health_recorder(),
-    )
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_shuffled_vectors_are_ordered_in_each_request(*, use_async: bool) -> None:
+    """The SDK can return rows out of order, with indices starting over in each batch."""
+    texts = [str(index) for index in range(201)]
+    inputs: list[str | list[str]] = []
 
-    assert len(embedder.embed(texts, purpose="document")) == 201
+    def reply(request: httpx2.Request) -> httpx2.Response:
+        batch = json.loads(request.content)["input"]
+        inputs.append(batch)
+        items = [batch] if isinstance(batch, str) else batch
+        data = [{"index": i, "embedding": [float(items[i])]} for i in reversed(range(len(items)))]
+        return httpx2.Response(200, json={"data": data})
 
-    inputs = [call.kwargs["input"] for call in client.embeddings.create.call_args_list]
+    transport = httpx2.MockTransport(reply)
+    if use_async:
+        async with AsyncOpenAI(api_key=SECRET, http_client=httpx2.AsyncClient(transport=transport)) as async_client:
+            vectors = await _async_embedder(async_client).aembed(texts, purpose="document")
+    else:
+        with OpenAI(api_key=SECRET, http_client=httpx2.Client(transport=transport)) as client:
+            vectors = _sync_embedder(client).embed(texts, purpose="document")
+
     assert inputs == [texts[:100], texts[100:200], texts[200]]
+    assert vectors == [[float(text)] for text in texts]
+
+
+@pytest.mark.parametrize("index", [{}, {"index": False}, {"index": "0"}, {"index": 0.0}, {"index": 1}, {"index": -1}])
+def test_invalid_indices_fail_closed_and_health_recovers(index: dict[str, object]) -> None:
+    """A malformed same-count SDK response is not evidence that batching is unsupported."""
+    rows = [{**index, "embedding": [1.0]}, {"index": 1, "embedding": [2.0]}]
+    transport = httpx2.MockTransport(lambda _: httpx2.Response(200, json={"data": rows}))
+    with OpenAI(api_key=SECRET, http_client=httpx2.Client(transport=transport)) as client:
+        embedder = _sync_embedder(client)
+        with pytest.raises(EmbedderRequestError, match=r"^embedder returned invalid input indices$") as excinfo:
+            embedder.embed(["one", "two"], purpose="document")
+        assert excinfo.value.kind == "other"
+        assert get_embedder_failure() == str(excinfo.value)
+        assert extract_classified_embedder_detail(f"Last error: {excinfo.value}") == str(excinfo.value)
+
+        rows[0]["index"] = 0
+        assert embedder.embed(["one", "two"], purpose="document") == [[1.0], [2.0]]
+        assert get_embedder_failure() is None
 
 
 @pytest.mark.asyncio
@@ -384,10 +399,14 @@ async def test_pinned_openai_embedder_never_retries_or_follows_redirects(monkeyp
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("indices", [(0, 0), (1, 2), (True, 0), (0,)])
+@pytest.mark.parametrize(
+    ("indices", "kind"),
+    [((0, 0), "other"), ((1, 2), "other"), ((True, 0), "other"), ((0,), "cardinality")],
+)
 async def test_pinned_openai_embedder_rejects_invalid_indices(
     monkeypatch: pytest.MonkeyPatch,
     indices: tuple[int, ...],
+    kind: str,
 ) -> None:
     """Accept no missing, duplicate, non-integer, or out-of-range input positions."""
 
@@ -401,8 +420,9 @@ async def test_pinned_openai_embedder_rejects_invalid_indices(
         health_recorder=capture_embedder_health_recorder(),
         pinned_destination=True,
     )
-    with pytest.raises(EmbedderRequestError):
+    with pytest.raises(EmbedderRequestError) as excinfo:
         await embedder.aembed(["one", "two"], purpose="document")
+    assert excinfo.value.kind == kind
 
 
 @pytest.mark.asyncio

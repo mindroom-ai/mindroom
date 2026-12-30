@@ -120,7 +120,7 @@ from mindroom.reply_turn.request import (
     response_typing_indicator,
 )
 from mindroom.reply_turn.workflow import stream_workflow_reply
-from mindroom.requester_identity import is_human_requester_id
+from mindroom.requester_identity import canonical_human_requester_id, is_human_requester_id
 from mindroom.response_sources import Owned, ResponseSources, SourceFate, Unclaimed, UnclaimedReason
 from mindroom.response_turn import (
     PausedAttempt,
@@ -168,7 +168,7 @@ from mindroom.turn_model import (
     resolve_team_turn_models,
     resolve_turn_model,
 )
-from mindroom.turn_origin import SenderKind, TurnIntent
+from mindroom.turn_origin import SenderKind, TurnIntent, TurnTrust
 from mindroom.turn_plan import has_turn_planners, resolve_turn_plan
 from mindroom.turn_record import FixedReply, RevisionSnapshotChangedError, SourceDisposition
 from mindroom.turn_restrictions import TurnRestrictions, restamp_derived_turn_restrictions
@@ -650,6 +650,26 @@ class ResponseRunner:
             config_provider=lambda: self.deps.runtime.config,
         )
 
+    def _scheduled_steering_requester(self, request: ResponseRequest) -> str | None:
+        """Use the managed fire's stamped human for steering only, not for judgment or execution."""
+        origin = request.response_envelope.origin
+        if (
+            origin.intent is not TurnIntent.SCHEDULED_FIRE
+            or origin.trust is not TurnTrust.TRUSTED_INTERNAL
+            or origin.sender_kind is not SenderKind.MANAGED_ENTITY
+            or origin.requester_kind is not SenderKind.USER
+            or origin.requester_id == origin.transport_sender_id
+            or origin.acts_for_requester
+            or request.contact is not None
+        ):
+            return None
+        requester = canonical_human_requester_id(
+            origin.requester_id,
+            self.deps.runtime.config,
+            self.deps.runtime_paths,
+        )
+        return requester if requester == origin.requester_id else None
+
     async def _run_locked_response_lifecycle(
         self,
         request: ResponseRequest,
@@ -700,6 +720,7 @@ class ResponseRunner:
                             target=request.response_envelope.target,
                             response_envelope=request.response_envelope,
                             pipeline_timing=request.pipeline_timing,
+                            scheduled_steering_requester=self._scheduled_steering_requester(request),
                             mid_turn_gate=(
                                 self._mid_turn_gate(request)
                                 if install_mid_turn_judge

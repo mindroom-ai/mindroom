@@ -100,6 +100,7 @@ Connection names select sign-ins, not data boundaries: configure only destinatio
 In MindRoom Chat, **Usage & Limits → My Codex accounts** shows up to seven days of reported MindRoom use per personal connection, even if you are not an administrator.
 API-equivalent cost estimates what that reported use would cost at the configured API rates; it is not a bill, and attempts without recorded usage or prices can leave totals incomplete.
 Quota readings update with Codex use and can include other Codex clients; reconnecting starts a new quota history but does not erase MindRoom usage for the connection.
+Shared usage reports group Codex tokens and estimated costs that cannot be assigned to one account under **OpenAI Codex**, without exposing personal connections.
 
 ### Stop Codex before continuing on paid credits
 

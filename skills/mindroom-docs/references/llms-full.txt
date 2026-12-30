@@ -2601,6 +2601,7 @@ Connection names select sign-ins, not data boundaries: configure only destinatio
 In MindRoom Chat, **Usage & Limits → My Codex accounts** shows up to seven days of reported MindRoom use per personal connection, even if you are not an administrator.
 API-equivalent cost estimates what that reported use would cost at the configured API rates; it is not a bill, and attempts without recorded usage or prices can leave totals incomplete.
 Quota readings update with Codex use and can include other Codex clients; reconnecting starts a new quota history but does not erase MindRoom usage for the connection.
+Shared usage reports group Codex tokens and estimated costs that cannot be assigned to one account under **OpenAI Codex**, without exposing personal connections.
 
 ### Stop Codex before continuing on paid credits
 
@@ -2759,8 +2760,8 @@ models:
 Each profile is an operator-owned sign-in, not a private connection for the person talking to the agent.
 Each account's extra-usage setting still applies, so a request can incur extra charges on the selected account without trying a fallback.
 Usage shows each profile's subscription windows separately.
-With explicit profiles configured, seven-day Claude Code tokens and costs appear as unattributed because history does not identify the account.
-If you return to the inherited login only, totals that include recorded explicit-profile usage stay unattributed until that usage leaves the seven-day window.
+With explicit profiles configured, seven-day tokens and estimated costs appear under **Anthropic (Claude Code)** rather than under a particular subscription because usage history does not identify the account.
+Returning to the inherited login does not assign recorded explicit-profile usage to it.
 
 ## Models with GitHub Copilot
 
@@ -3965,6 +3966,9 @@ There is no config setting for this; the mode travels on each message.
 
 **Steer** redirects the running reply when the person it answers sends a message that does not address someone else.
 The person being answered can steer without a mention, even when several agents are present or new conversations require a mention.
+The current human requester of a scheduled task can steer its visible or silent run by sending a Steer message in the same conversation.
+A substantive edit through the `scheduler` tool can transfer steering to the human who requested the edit.
+In room mode, even a human reply sent in a thread joins the room conversation and cannot steer a scheduled run in its own thread.
 Other Steer messages are handled as Auto, including an upload without text or a mention, or a voice message without a transcript.
 If the model has not started producing output or doing work, Steer can stop the reply immediately; otherwise it lets the current tool batch finish.
 A reply cut short keeps its text and tool calls so far, with no wrap-up notice or summary.
@@ -15848,14 +15852,18 @@ Each agent, requester, and room combination may send six voice messages per 30 s
 
 | Field | Default | Meaning |
 |-------|---------|---------|
-| `api_key` | none | Speech API key; when empty, OpenAI models use `OPENAI_API_KEY` (or `OPENAI_API_KEY_FILE`, or a stored credential) and OpenRouter models use `OPENROUTER_API_KEY` |
+| `api_key` | none | Speech API key; when empty, only the official OpenAI and OpenRouter endpoints use shared provider credentials |
 | `model` | `gpt-realtime-2.1-mini` | `gpt-realtime` IDs use the OpenAI Realtime API, other plain IDs an OpenAI-compatible `/audio/speech` endpoint, and provider-prefixed IDs such as `hexgrad/kokoro-82m` route through OpenRouter |
 | `base_url` | none | Any OpenAI-compatible speech endpoint, such as a local Kokoro server, with `model` set to one it serves; also settable through the `TTS_URL` secret |
 | `voice` | `alloy` | Voice name; `gpt-realtime` models offer `alloy`, `ash`, `ballad`, `coral`, `echo`, `sage`, `shimmer`, `verse`, `marin`, and `cedar` |
 | `response_format` | `opus` | Format the endpoint returns: `aac`, `flac`, `mp3`, `opus`, or `wav`; OpenRouter always uses `mp3`, and `gpt-realtime` models ignore it |
 
 `base_url` accepts a bare host, a `/v1` URL, or a full `/audio/speech` URL, which is used as given.
-A custom non-OpenRouter `base_url` without `api_key` never receives your OpenAI key.
+At the official endpoint, a dashboard key saved under the canonical service `openai` or `openrouter` takes precedence over the provider's environment variable and its `_FILE` variant.
+A dashboard record saved under the environment variable's name is only a fallback.
+Without `base_url` or `TTS_URL`, non-OpenRouter speech honors an exported `OPENAI_BASE_URL`, not one set only in the config directory's `.env`.
+For a custom exported `OPENAI_BASE_URL`, set the tool's `api_key`, `OPENAI_API_KEY`, or `OPENAI_API_KEY_FILE`; dashboard keys are never used for that proxy.
+For a custom endpoint set with `base_url` or `TTS_URL`, set the tool's `api_key` if the endpoint requires authentication.
 `gpt-realtime` models and formats other than `opus` require `ffmpeg` and `ffprobe` on the backend host; `opus` from a speech endpoint works without them but the voice note then has no duration.
 
 ```yaml
@@ -22445,6 +22453,8 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](https://docs.mindroom.chat/hooks/) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
+Plugin API 1.76 adds [`embed_texts`](https://docs.mindroom.chat/plugins/#embedding-with-a-configured-model).
+
 Plugin API 1.75 adds [model stages](#model-stages), including the `model_module` manifest field and the types and helpers for rewriting requests and streaming events.
 
 Plugin API 1.74 adds the optional `ProviderCall.claude_explicit_profile` flag, which marks usage from an explicitly selected Claude Code login without recording its path or account.
@@ -23065,6 +23075,21 @@ Pass a model name from `config.yaml` to `build_model_provider` instead to call a
 The provider uses the model entry's credentials, base URL, and request settings.
 With `schema`, `result.content` is an instance of that model, or the raw text when the answer does not parse; without it, `result.content` is the answer text.
 Each call is one request with no tools and no conversation history.
+
+### Embedding with a configured model
+
+`await embed_texts(config, runtime_paths, texts, purpose=...)` returns one vector per input text using `memory.embedder`, which supports `openai`, `ollama`, `vertex_ai`, and `sentence_transformers`.
+Each call uses live configuration when available, falling back to the supplied `config`, and raises if the embedding destination is blocked by AI policy for the caller.
+The helper works only in the primary runtime and raises `RuntimeError` in a worker, so a tool that uses it sets [`requires_primary_runtime=True`](#decorator-fields).
+Use `purpose="query"` for search text and `purpose="document"` for content to index.
+The helper does not read or update indexes, so use its vectors with an existing index only if the embedding model and settings match those used to build the index.
+
+```python
+from mindroom.plugin_api import embed_texts
+
+(query,) = await embed_texts(config, runtime_paths, ["When does the library open?"], purpose="query")
+documents = await embed_texts(config, runtime_paths, ["The library opens at 9."], purpose="document")
+```
 
 ### Fetching public URLs
 

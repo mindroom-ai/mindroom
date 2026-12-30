@@ -92,6 +92,11 @@ class Capabilities:
     replay_reset_scope: str | None = None
     prompt_cache: PromptCachePolicy | None = FIXED_5M_PROMPT_CACHE
 
+    @property
+    def may_bind_prefix(self) -> bool:
+        """Return whether tool continuation or signed thinking can bind a request, even if inactive now."""
+        return self.strict_tool_continuation or self.strict_thinking_prefix is not None
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class TokenCounter:
