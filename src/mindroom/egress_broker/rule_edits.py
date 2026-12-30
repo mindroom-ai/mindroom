@@ -8,12 +8,10 @@ from itertools import chain
 from typing import TYPE_CHECKING
 
 from mindroom.config.egress_broker import EgressService
-from mindroom.egress_broker.rules import rule_selectors_overlap
+from mindroom.egress_broker.rules import rule_covers_host_port, rule_host_ports_overlap, rule_selectors_overlap
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
-
-    from mindroom.config.egress_broker import EgressAuth, EgressRule
+    from mindroom.config.egress_broker import EgressAuth, EgressBrokerConfig, EgressRule
 
 __all__ = ["review_rule_edit"]
 
@@ -127,7 +125,9 @@ def review_rule_edit(
     operation: object,
     *,
     key_present: bool,
-    other_rules: Iterable[EgressRule],
+    service_name: str,
+    operator: EgressBrokerConfig,
+    effective: EgressBrokerConfig,
 ) -> tuple[EgressService, str, str]:
     """Return the candidate, exact changed rule and effects; do not describe unrelated auth settings."""
     candidate, action, position = _changed_rules(old, operation)
@@ -135,6 +135,8 @@ def review_rule_edit(
     after = None if action == "remove" else candidate.rules[position]
     # A competing selector can shadow the changed rule, or take over when it moves or goes away.
     # The card describes only this rule; leave overlapping routing decisions to the editor.
+    others = {name: service for name, service in effective.services.items() if name != service_name}
+    other_rules = (rule for service in others.values() for rule in service.rules)
     remaining = chain(old.rules[:position], old.rules[position + 1 :], other_rules)
     if any(
         (before is not None and rule_selectors_overlap(before, other))
@@ -143,6 +145,27 @@ def review_rule_edit(
     ):
         msg = "The edited rule overlaps another active rule; the card cannot show the routing change exactly."
         raise ValueError(msg)
+    if old.restrict_to_rules:
+        # The store's host/port restriction can gate an operator credential even on a disjoint path.
+        siblings = tuple(
+            rule
+            for name, service in others.items()
+            if name not in operator.services and (service.restrict_to_rules or service.restrict_only)
+            for rule in service.rules
+        )
+        if any(
+            changed is not None
+            and not any(rule_covers_host_port(rule, changed) for rule in chain(opposite.rules, siblings))
+            and any(
+                rule_host_ports_overlap(changed, rule)
+                for service in operator.services.values()
+                if not service.restrict_only
+                for rule in service.rules
+            )
+            for changed, opposite in ((before, candidate), (after, old))
+        ):
+            msg = "The edit changes host or port restriction coverage the card cannot show exactly."
+            raise ValueError(msg)
     if before is None:
         assert after is not None
         detail = f"{action.title()} rule {position + 1}: {_rule_details(after)}"

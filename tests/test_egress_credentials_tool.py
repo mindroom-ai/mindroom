@@ -83,7 +83,7 @@ from mindroom.runtime_protocols import OrchestratorRuntime
 from mindroom.secret_requests import SECRET_REQUEST_CONTENT_KEY, secret_request_registry
 from mindroom.tool_jobs.authorization import authority_snapshot
 from mindroom.tool_jobs.control import JobControl, job_control_context
-from mindroom.tool_jobs.execution_authority import JobCall, authorized_tool_call
+from mindroom.tool_jobs.execution_authority import JobCall, authorized_tool_call, check_current_execution_authority
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_jobs.runtime import PRE_EXECUTION_APPROVAL_KEY, BackgroundOutcome, register_background_runtime
@@ -94,6 +94,7 @@ from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
+from mindroom.tool_system.tool_hooks import owned_sync_tool_completion
 from tests.access_schema_support import OBSERVER_USER_ID, joined_members_response, member_event, refresh_memberships
 from tests.api.conftest import make_api_app, request_for, save_config, save_edited_config
 from tests.approval_card_helpers import wait_for_pending_card
@@ -126,6 +127,7 @@ from tests.tool_job_helpers import (
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
+    from concurrent.futures import Future
     from contextlib import AbstractContextManager
     from pathlib import Path
     from typing import Any
@@ -138,6 +140,7 @@ if TYPE_CHECKING:
     from mindroom.credentials.manager import CredentialsManager
     from mindroom.event_journal.approval_cards import ApprovalCardView
     from mindroom.event_journal.models import MatrixDelivery
+    from mindroom.orchestration.config_updates import ConfigUpdatePlan
     from mindroom.tool_jobs.execution_authority import JobTool
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, WorkerScope
 
@@ -1913,6 +1916,8 @@ def _file_config_payload(context: ToolRuntimeContext) -> dict[str, Any]:
 def _with_edit_policy(context: ToolRuntimeContext) -> ToolRuntimeContext:
     """Give unit-only turns an explicit published-policy provider, independent of tool fallback behavior."""
     orchestrator = Mock(spec=OrchestratorRuntime)
+    orchestrator.config = context.config
+    orchestrator.hold_agent_keys_edit_config = Mock(side_effect=nullcontext)
     orchestrator.hold_published_config = Mock(side_effect=lambda _: nullcontext(context.config))
     return replace(context, orchestrator=orchestrator)
 
@@ -3052,3 +3057,297 @@ def test_rule_review_refuses_overlapping_broker_selectors_without_details(
     else:
         assert action.title() in prepare(context, target, "reports", {"rule": patch}).review
     assert load_user_services(manager, target) == before
+
+
+_PUBLIC_RULE = {"host": "api.example.test", "port": 443, "path_prefix": "/public", "auth": {"type": "bearer"}}
+_OTHER_HOST_RULE = {**_PUBLIC_RULE, "host": "other.example.test"}
+
+
+@pytest.mark.parametrize(
+    ("case", "before_blocked", "after_blocked", "refused"),
+    [
+        ("remove", True, False, True),
+        ("move-port", True, False, True),
+        ("add", False, True, True),
+        ("move-host", False, True, True),
+        ("same-host-add", True, True, False),
+        ("sibling-covers", True, True, False),
+        ("path-auth-only", True, True, False),
+        ("non-restricting", False, False, False),
+    ],
+)
+def test_rule_review_checks_store_restriction_coverage(
+    tmp_path: Path,
+    case: str,
+    before_blocked: bool,
+    after_blocked: bool,
+    refused: bool,
+) -> None:
+    """Even a disjoint path can gain or lose a different credential when host coverage changes."""
+    operator = {"rules": [{**_PUBLIC_RULE, "host": "*.example.test", "path_prefix": "/private"}]}
+    _, context = _asking(tmp_path, services={"invented-hidden-operator": operator})
+    context = _with_edit_policy(context)
+    manager = get_runtime_credentials_manager(context.runtime_paths)
+    broker = context.config.egress_broker
+    target = worker_target()
+    rules = [_OTHER_HOST_RULE, _PUBLIC_RULE] if case not in {"add", "move-host"} else [_OTHER_HOST_RULE]
+    if case == "move-host":
+        rules.append({**_PUBLIC_RULE, "host": "third.example.test"})
+    start = {"rules": rules, "restrict_to_rules": case != "non-restricting"}
+    _save_service(manager, "reports", start, broker.services)
+    if case == "sibling-covers":
+        sibling = {**_PUBLIC_RULE, "path_prefix": "/sibling"}
+        _save_service(manager, "sibling", {"rules": [sibling], "restrict_to_rules": True}, broker.services)
+    if case in {"add", "same-host-add"}:
+        added = _PUBLIC_RULE if case == "add" else {**_PUBLIC_RULE, "path_prefix": "/extra"}
+        operation = {"action": "add", **added}
+        changed = [*rules, added]
+    elif case in {"move-host", "move-port", "path-auth-only"}:
+        fields = {
+            "move-host": {"host": "api.example.test"},
+            "move-port": {"port": 8443},
+            "path-auth-only": {"path_prefix": "/updated", "auth": {"type": "header", "name": "X-Invented"}},
+        }[case]
+        operation = {"action": "update", "number": 2, **fields}
+        changed = [rules[0], {**rules[1], **fields}]
+    else:
+        operation = {"action": "remove", "number": 2}
+        changed = rules[:1]
+
+    effective = effective_config(broker, manager, target)
+    candidate = EgressService.model_validate({**start, "rules": changed})
+    edited = effective.model_copy(update={"services": {**effective.services, "reports": candidate}})
+    for config, blocked in [(effective, before_blocked), (edited, after_blocked)]:
+        route = route_request(EgressRules(broker, config), "api.example.test", 443, "/private", agent_name="code")
+        if blocked:
+            assert route.refusal == "path_not_allowed"
+            assert not route.restricted_by_operator
+        else:
+            assert route.refusal is None
+            assert route.match is not None
+            assert route.match.service == "invented-hidden-operator"
+
+    prepare = egress_credentials_module._prepare_edit
+    if refused:
+        with pytest.raises(ValueError, match="restriction coverage") as result:
+            prepare(context, target, "reports", {"rule": operation})
+        assert "invented-hidden-operator" not in str(result.value)
+        assert "/private" not in str(result.value)
+    else:
+        assert (
+            prepare(context, target, "reports", {"rule": operation}).candidate_effective == candidate.model_dump_json()
+        )
+    assert effective_config(broker, manager, target).services["reports"] == effective.services["reports"]
+
+
+async def _run_retained_edit(
+    context: ToolRuntimeContext,
+    target: ResolvedWorkerTarget,
+    *,
+    executor: ThreadPoolExecutor | None = None,
+) -> dict[str, object]:
+    """Enter the exact configured call using its registered live execution authorizer."""
+    runtime = context.orchestrator
+    assert isinstance(runtime, _MultiAgentOrchestrator)
+    retained = _configured_egress_tools(context, target)["edit_egress_service"]
+    tool = retained.toolkit
+    assert isinstance(tool, EgressCredentialsTools)
+    runtime._tool_job_runtime.publish_authorizer()
+    try:
+        with (
+            tool_runtime_context(context),
+            _bound_egress_call(
+                context,
+                retained,
+                service="github-acme",
+                edit_service=_ADD_PATH,
+            ),
+        ):
+            check_current_execution_authority(require_live=True)
+            async with owned_sync_tool_completion(executor):
+                return json.loads(await tool.edit_egress_service("github-acme", _ADD_PATH))
+    finally:
+        runtime._tool_job_runtime.release_instance()
+
+
+@pytest.mark.asyncio
+async def test_approved_edit_refuses_admitted_bot_reload_after_dashboard_restore(  # noqa: PLR0915 - one coordinated reload and edit
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An admitted A-to-B bot transition still owns publication after the dashboard restores A."""
+    _, context = _asking(tmp_path, services={}, worker_scope="shared", agent_fields={"credential_managers": [_ALICE]})
+    context, app = _with_embedded_policy(context, monkeypatch)
+    runtime = context.orchestrator
+    assert isinstance(runtime, _MultiAgentOrchestrator)
+    paths = context.runtime_paths
+    target = worker_target(scope="shared")
+    manager = get_runtime_credentials_manager(paths)
+    _save_service(manager, "github-acme", _GITHUB_ACME, target=target)
+    save_secret(manager, target, "github-acme", _SECRET)
+    key_path = egress_key_path(manager, target, "github-acme")
+    assert key_path is not None
+    prior_key = (key_path.read_bytes(), key_path.stat().st_mtime_ns)
+    review_ready, approve = asyncio.Event(), asyncio.Event()
+    admitted, publish = asyncio.Event(), asyncio.Event()
+
+    async def review(*_args: object, **_kwargs: object) -> tuple[str, None]:
+        review_ready.set()
+        await approve.wait()
+        return "approved", None
+
+    async def apply(_old: Config, plan: ConfigUpdatePlan) -> bool:
+        assert not plan.new_config.agents["code"].credential_managers
+        admitted.set()
+        await publish.wait()
+        runtime._publish_config(plan, None)
+        return False
+
+    monkeypatch.setattr(egress_credentials_module, "ask_tool_call_review", review)
+    monkeypatch.setattr(runtime.config_reload, "apply_update_plan", apply)
+    monkeypatch.setattr(runtime.config_reload, "after_reload", AsyncMock())
+    payload = _file_config_payload(context)
+    reply = asyncio.create_task(_run_retained_edit(context, target))
+    reload = None
+    try:
+        await asyncio.wait_for(review_ready.wait(), JOB_TEST_TIMEOUT)
+        save_edited_config(request_for(app), lambda data: data["agents"]["code"].pop("credential_managers"))
+        reload = asyncio.create_task(runtime.config_reload._update_config())
+        await asyncio.wait_for(admitted.wait(), JOB_TEST_TIMEOUT)
+        save_config(request_for(app), payload)
+        dashboard, _ = config_lifecycle.read_app_committed_runtime_config(app)
+        assert (
+            dashboard.agents["code"].credential_managers
+            == runtime.config.agents["code"].credential_managers
+            == [_ALICE]
+        )
+        approve.set()
+        result = await asyncio.wait_for(reply, JOB_TEST_TIMEOUT)
+        assert result["status"] == "error"
+        assert "Use the Agent Keys page instead" in str(result["message"])
+        assert runtime.config is context.config
+    finally:
+        publish.set()
+        approve.set()
+        if reload is not None:
+            await asyncio.wait_for(reload, JOB_TEST_TIMEOUT)
+        await asyncio.gather(reply, return_exceptions=True)
+    assert not runtime.config.agents["code"].credential_managers
+    assert len(load_user_services(manager, target)["github-acme"].rules) == 1
+    assert (key_path.read_bytes(), key_path.stat().st_mtime_ns) == prior_key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_approved_edit_holds_bot_publication_until_leaf_completion(  # noqa: PLR0915 - one coordinated reload and edit
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cancel: bool,
+) -> None:
+    """Bot publication cannot land after the final checks, even if the tool task is cancelled."""
+    _, context = _asking(tmp_path, services={}, worker_scope="shared", agent_fields={"credential_managers": [_ALICE]})
+    context, _ = _with_embedded_policy(context, monkeypatch)
+    runtime = context.orchestrator
+    assert isinstance(runtime, _MultiAgentOrchestrator)
+    target = worker_target(scope="shared")
+    manager = get_runtime_credentials_manager(context.runtime_paths)
+    _save_service(manager, "github-acme", _GITHUB_ACME, target=target)
+    leaf_started, attempted, publishing = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    finish = Event()
+    loop = asyncio.get_running_loop()
+    old = runtime.config
+    new = old.model_copy(deep=True)
+    new.agents["code"].credential_managers = []
+
+    def save(
+        manager: CredentialsManager,
+        target: ResolvedWorkerTarget | None,
+        name: str,
+        document: dict[str, Any],
+    ) -> None:
+        loop.call_soon_threadsafe(leaf_started.set)
+        assert finish.wait(10)
+        assert runtime.config is old
+        save_egress_document(manager, target, name, document)
+
+    async def apply(_old: Config, plan: ConfigUpdatePlan) -> bool:
+        publishing.set()
+        runtime._publish_config(plan, None)
+        return False
+
+    async def reload() -> bool:
+        attempted.set()
+        return await runtime.config_reload._apply_config_update_steps(
+            fully_applied_config=old,
+            requested_config=new,
+            repair_config=None,
+            requested_plan=None,
+        )
+
+    monkeypatch.setattr(egress_credentials_module, "ask_tool_call_review", AsyncMock(return_value=("approved", None)))
+    monkeypatch.setattr(user_services, "save_egress_document", save)
+    monkeypatch.setattr(runtime.config_reload, "apply_update_plan", apply)
+    reply = asyncio.create_task(_run_retained_edit(context, target))
+    update = None
+    try:
+        await asyncio.wait_for(leaf_started.wait(), JOB_TEST_TIMEOUT)
+        if cancel:
+            reply.cancel()
+        update = asyncio.create_task(reload())
+        await asyncio.wait_for(attempted.wait(), JOB_TEST_TIMEOUT)
+        assert not publishing.is_set()
+        assert runtime.config is old
+        assert not reply.done()
+    finally:
+        finish.set()
+        [outcome] = await asyncio.wait_for(asyncio.gather(reply, return_exceptions=True), JOB_TEST_TIMEOUT)
+        if update is not None:
+            await asyncio.wait_for(update, JOB_TEST_TIMEOUT)
+    if cancel:
+        assert isinstance(outcome, asyncio.CancelledError)
+    else:
+        assert outcome == {"status": "saved", "service": "github-acme"}
+    assert publishing.is_set()
+    assert runtime.config is new
+    assert len(load_user_services(manager, target)["github-acme"].rules) == 2
+
+
+@pytest.mark.asyncio
+async def test_cancelled_approved_edit_does_not_start_a_queued_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Draining a cancelled tool must not let its queued synchronous leaf start."""
+    _, context = _asking(tmp_path, services={}, worker_scope="shared", agent_fields={"credential_managers": [_ALICE]})
+    context, _ = _with_embedded_policy(context, monkeypatch)
+    target = worker_target(scope="shared")
+    manager = get_runtime_credentials_manager(context.runtime_paths)
+    _save_service(manager, "github-acme", _GITHUB_ACME, target=target)
+    release = Event()
+    queued = asyncio.Event()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        submit = pool.submit
+
+        def submit_write(fn: Callable[..., object], *args: object, **kwargs: object) -> Future[object]:
+            future = submit(fn, *args, **kwargs)
+            queued.set()
+            return future
+
+        async def approve(*_args: object, **_kwargs: object) -> tuple[str, None]:
+            submit(release.wait, 10)
+            monkeypatch.setattr(pool, "submit", submit_write)
+            return "approved", None
+
+        monkeypatch.setattr(egress_credentials_module, "ask_tool_call_review", approve)
+        reply = asyncio.create_task(_run_retained_edit(context, target, executor=pool))
+        try:
+            await asyncio.wait_for(queued.wait(), JOB_TEST_TIMEOUT)
+            reply.cancel()
+            # The tool should unwind while the sole worker is still occupied.
+            with pytest.raises(asyncio.CancelledError):
+                async with asyncio.timeout(JOB_TEST_TIMEOUT):
+                    await asyncio.shield(reply)
+        finally:
+            release.set()
+            await asyncio.gather(reply, return_exceptions=True)
+    assert len(load_user_services(manager, target)["github-acme"].rules) == 1

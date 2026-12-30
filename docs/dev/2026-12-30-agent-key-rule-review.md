@@ -23,11 +23,15 @@ Recheck the human, management authority, store, authored definition, resolved ru
 Require both the editor and broker’s published policy and the bot’s applied policy to authorize the operation, so neither a pending grant nor a pending revocation can bypass the other.
 Check the retained function’s configured grant, not whole-config equality, so unrelated changes and comment-only reloads do not block a valid edit.
 Direct YAML edits change that authority at publication, not when file bytes change.
-Serialize the service write with config publication, generated-agent roster edits where applicable, and key writes without holding locks while waiting for approval.
+Acquire the bot's existing config update lock without waiting after approval, then keep it through the offloaded final check and write even if the tool is cancelled.
+Under it, take the store, published API policy, and applicable roster locks in that order and read the bot policy only under the API lock.
+If the bot lock is busy, refuse and direct the requester to the editor rather than blocking a reload that might be draining the job.
+Hold no lock while waiting for approval.
 Never read or rewrite the key value.
 Reject a changed key file using non-secret file identity where available, without treating the file as an input to the rule edit.
 No approval survives a changed proposal or grants future edits.
 Describe the rule as a permission, not a promise of routing: operator restrictions may still deny matching requests, and a rule can change which paths other user-service restrictions permit in the same store.
+Fall back to the editor if the old or new rule overlaps another active rule, or if the edit may change which host or port the store restricts where an operator rule can select a credential.
 Leave routing decisions to the broker, as described in [Security posture](../architecture/security-posture.md).
 
 ## Verification

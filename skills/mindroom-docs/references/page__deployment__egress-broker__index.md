@@ -745,7 +745,9 @@ Turning off `restrict_to_rules` can let other traffic to the same hosts pass.
 Administrator restrictions still apply, so an approved rule on a different path of a restricted host may not let any request through.
 Use the Agent Keys page for changes that cannot be shown safely in chat, such as a rule with a basic username or custom authentication template.
 Use the page also if the rule's old or new destination overlaps another active rule, since a single-rule card cannot show which rule would take precedence for every matching request.
+Use the page also when the edit may change which hosts or ports the store restricts where an operator rule can select a credential, even if the paths are disjoint.
 If the key or service changed while the card was open, make a fresh request.
+If a config update is already in progress when you approve, the edit is not saved; use the page or make a fresh request after the update.
 If configuration is unavailable, retry after the administrator restores valid configuration.
 
 For a missing key, the agent calls `request_secret` with a `service` (a name from `list_egress_credentials`) and a `reason`, and waits for the answer.

@@ -28,6 +28,8 @@ __all__ = [
     "inject_credentials",
     "read_only_allows",
     "route_request",
+    "rule_covers_host_port",
+    "rule_host_ports_overlap",
     "rule_selectors_overlap",
     "strip_hop_by_hop",
 ]
@@ -157,12 +159,22 @@ def _path_matches(prefix: str, path: str) -> bool:
     return path == prefix or path.startswith(f"{prefix}/")
 
 
+def rule_covers_host_port(covering: EgressRule, rule: EgressRule) -> bool:
+    """Return whether `covering` matches every host and port that `rule` matches."""
+    return (covering.port is None or covering.port == rule.port) and _host_matches(covering.host, rule.host)
+
+
+def rule_host_ports_overlap(left: EgressRule, right: EgressRule) -> bool:
+    """Return whether any single host and port matches both rules."""
+    return (left.port is None or right.port is None or left.port == right.port) and (
+        _host_matches(left.host, right.host) or _host_matches(right.host, left.host)
+    )
+
+
 def rule_selectors_overlap(left: EgressRule, right: EgressRule) -> bool:
     """Whether some host, port, and raw path can match both selectors, regardless of priority or auth."""
-    return (
-        (left.port is None or right.port is None or left.port == right.port)
-        and (_host_matches(left.host, right.host) or _host_matches(right.host, left.host))
-        and (_path_matches(left.path_prefix, right.path_prefix) or _path_matches(right.path_prefix, left.path_prefix))
+    return rule_host_ports_overlap(left, right) and (
+        _path_matches(left.path_prefix, right.path_prefix) or _path_matches(right.path_prefix, left.path_prefix)
     )
 
 
@@ -247,9 +259,7 @@ def config_covers_rule(config: EgressBrokerConfig, rule: EgressRule) -> bool:
     A wildcard rule is covered only by the same wildcard, and a rule for any port only by a rule for any port.
     """
     return any(
-        (covering.port is None or covering.port == rule.port) and _host_matches(covering.host, rule.host)
-        for service in config.services.values()
-        for covering in service.rules
+        rule_covers_host_port(covering, rule) for service in config.services.values() for covering in service.rules
     )
 
 

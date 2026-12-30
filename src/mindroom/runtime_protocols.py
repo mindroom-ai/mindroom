@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Mapping
-    from contextlib import AbstractContextManager
+    from contextlib import AbstractAsyncContextManager, AbstractContextManager
 
     import nio
 
@@ -71,6 +71,10 @@ class OrchestratorRuntime(SupportsRunningState, Protocol):
 
     def hold_published_config(self, runtime_paths: RuntimePaths) -> AbstractContextManager[Config]:
         """Hold the embedded API's published config for a synchronous Agent Keys operation."""
+        ...
+
+    def hold_agent_keys_edit_config(self) -> AbstractAsyncContextManager[None]:
+        """Fence bot config publication or refuse immediately if the lock is busy."""
         ...
 
     def authorize_retained_tool_call(self, config: Config, owner: ToolExecutionIdentity, call: JobCall) -> None:

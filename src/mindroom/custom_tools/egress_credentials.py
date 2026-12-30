@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING
 from pydantic import ValidationError
 
 from mindroom.approval.tool_approval import resolve_tool_approval_approver
+from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.config.egress_broker import EGRESS_SERVICE_NAME_PATTERN, EgressService
 from mindroom.config.main import validation_issue_message
 from mindroom.config.personal_agents import live_generated_agent_owners, personal_agent_roster_lock_path
@@ -70,7 +71,7 @@ from mindroom.tool_jobs.control import job_checkpoint
 from mindroom.tool_jobs.execution_authority import current_execution_grant
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.context_scope import get_tool_runtime_context
-from mindroom.tool_system.sync_entrypoint import run_sync_tool_entrypoint
+from mindroom.tool_system.sync_entrypoint import current_sync_tool_completion, run_sync_tool_entrypoint
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -355,40 +356,37 @@ def _current_edit_scope(
     agent = bound.routing_agent_name
     assert agent is not None
     # Match the broker's store -> API order and the editor's API -> roster order.
-    with consistent_read():
-        applied = context.current_config  # A context's config reader may itself take the API lock.
-        with orchestrator.hold_published_config(paths) as config:
-            owners = config.generated_agent_owners(agent)
-            if applied.generated_agent_owners(agent) != owners:
+    with consistent_read(), orchestrator.hold_published_config(paths) as config:
+        # Use the bot's own config, not a provider that may reenter the publication lock.
+        applied = orchestrator.config
+        owners = config.generated_agent_owners(agent)
+        if applied.generated_agent_owners(agent) != owners:
+            msg = "The generated agent's ownership changed."
+            raise ValueError(msg)
+        roster = (
+            advisory_file_lock(personal_agent_roster_lock_path(paths), exclusive=False)
+            if owners is not None
+            else nullcontext()
+        )
+        with roster:
+            if owners is not None and tuple(live_generated_agent_owners(paths).get(agent, ())) != owners:
                 msg = "The generated agent's ownership changed."
                 raise ValueError(msg)
-            roster = (
-                advisory_file_lock(personal_agent_roster_lock_path(paths), exclusive=False)
-                if owners is not None
-                else nullcontext()
-            )
-            with roster:
-                if owners is not None and tuple(live_generated_agent_owners(paths).get(agent, ())) != owners:
-                    msg = "The generated agent's ownership changed."
-                    raise ValueError(msg)
-                approver = resolve_tool_approval_approver(config, paths, context.requester_id)
-                if approver is None:
-                    raise ValueError(_NO_PERSON_NOTE)
-                if resolve_tool_approval_approver(applied, paths, context.requester_id) != approver:
-                    msg = "The canonical requester changed."
-                    raise ValueError(msg)
-                target = _edit_target(context, config, approver, bound, rule_edit=rule_edit)
-                if (
-                    applied is not config
-                    and _edit_target(context, applied, approver, bound, rule_edit=rule_edit) != target
-                ):
-                    msg = "The agent's key store changed."
-                    raise ValueError(msg)
-                if (grant := current_execution_grant()) is not None:
-                    orchestrator.authorize_retained_tool_call(applied, *grant)
-                    if config is not applied:
-                        orchestrator.authorize_retained_tool_call(config, *grant)
-                yield config, approver, target
+            approver = resolve_tool_approval_approver(config, paths, context.requester_id)
+            if approver is None:
+                raise ValueError(_NO_PERSON_NOTE)
+            if resolve_tool_approval_approver(applied, paths, context.requester_id) != approver:
+                msg = "The canonical requester changed."
+                raise ValueError(msg)
+            target = _edit_target(context, config, approver, bound, rule_edit=rule_edit)
+            if applied is not config and _edit_target(context, applied, approver, bound, rule_edit=rule_edit) != target:
+                msg = "The agent's key store changed."
+                raise ValueError(msg)
+            if (grant := current_execution_grant()) is not None:
+                orchestrator.authorize_retained_tool_call(applied, *grant)
+                if config is not applied:
+                    orchestrator.authorize_retained_tool_call(config, *grant)
+            yield config, approver, target
 
 
 def _prepare_edit(
@@ -413,17 +411,13 @@ def _prepare_edit(
         authored, old = stored
         key = _key_identity(slot)
         if rule_edit:
-            other_rules = (
-                rule
-                for other_name, service in effective_config(broker, manager, target).services.items()
-                if other_name != name
-                for rule in service.rules
-            )
             candidate, rule, effect = review_rule_edit(
                 old,
                 patch["rule"],
                 key_present=key is not None,
-                other_rules=other_rules,
+                service_name=name,
+                operator=broker,
+                effective=effective_config(broker, manager, target),
             )
             review = {"target": _rule_review_target(target, name), "rule": rule, "effect": effect}
         else:
@@ -586,7 +580,20 @@ class EgressCredentialsTools(Toolkit):
                 timeout_seconds=SECRET_REQUEST_TTL_SECONDS,
             )
             if status == "approved":
-                await run_sync_tool_entrypoint(functools.partial(prepare, baseline=baseline))
+                orchestrator = context.orchestrator
+                assert orchestrator is not None
+                tracker = current_sync_tool_completion()
+
+                # Shield an accepted leaf, but preserve cancellation before it starts.
+                def cancel_queued_leaves() -> None:
+                    if tracker is not None:
+                        tracker.settle()
+
+                async with orchestrator.hold_agent_keys_edit_config():
+                    await run_coroutine_until_complete(
+                        run_sync_tool_entrypoint(functools.partial(prepare, baseline=baseline)),
+                        on_cancelled=cancel_queued_leaves,
+                    )
                 return json.dumps({"status": "saved", "service": service})
         except OSError:
             reason = "Could not save the service change."

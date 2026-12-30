@@ -222,8 +222,10 @@ The room can read the exact changed destinations and authentication mechanisms o
 Only the requester's explicit approval counts, and the edit is refused if their authority, the service, or the key file's identity changes while they decide.
 Named rule discovery and both edit checks require the bot’s applied policy and the editor and broker’s published policy to agree on the requester and store and authorize the operation.
 If no valid policy is published, discovery and edits are unavailable.
-A config publication or a key rotation or deletion in the primary cannot take effect between the final check and service write.
-The card refuses overlapping rules in the store's effective broker configuration rather than concealing a change in which rule can send a credential.
+The final save holds the bot's config update lock through the offloaded check and write, even if the tool is cancelled, and refuses rather than waiting if a reload holds it.
+Under that lock, the final check takes the store, API publication, and applicable roster locks in that order, reading bot policy only once the API policy is pinned.
+No lock is held while waiting for the requester.
+Use the Agent Keys page if the old or new rule overlaps another active rule, or if the edit may change the store's host or port restriction coverage where an operator rule can select a credential.
 Label and restriction edits remain personal-only, and no edit reads or replaces a key.
 The credential managers of one key scope, and of all unscoped agents, can change each other's keys and services (see [Egress Broker Design Decisions](https://docs.mindroom.chat/architecture/egress-broker-design/#secrets-and-identity)).
 Users can define egress services of their own, which apply only to their own scope, route only that scope's keys and accounts, never widen the administrator's policy, and cannot take a config service's name or set `oauth_on_shared_workers`, `admin_key`, `agents`, or `github_app`.

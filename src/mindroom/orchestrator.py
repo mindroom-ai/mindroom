@@ -1226,6 +1226,21 @@ class _MultiAgentOrchestrator:
             raise ValueError(msg)
         return hold_published_config(runtime_paths, api_enabled=self.api_enabled)
 
+    @asynccontextmanager
+    async def hold_agent_keys_edit_config(self) -> AsyncIterator[None]:
+        """Fence bot config publication for one approved Agent Keys write on the runtime loop."""
+        # Reload may be draining this job, so refuse rather than waiting behind it.
+        try:
+            async with asyncio.timeout(0):
+                await self._config_update_lock.acquire()
+        except TimeoutError:
+            msg = "Runtime configuration is being updated; the edit was not saved."
+            raise ValueError(msg) from None
+        try:
+            yield
+        finally:
+            self._config_update_lock.release()
+
     def authorize_retained_tool_call(self, config: Config, owner: ToolExecutionIdentity, call: JobCall) -> None:
         """Recheck the call's exact grant against the supplied policy without reading another config."""
         self._tool_job_runtime.authorize_execution_for_config(config, owner, call.tool, call.arguments)

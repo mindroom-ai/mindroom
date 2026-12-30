@@ -11434,6 +11434,7 @@ depends_on = []
 [[modules]]
 path = "mindroom.custom_tools.egress_credentials"
 depends_on = [
+    "mindroom.background_tasks",
     "mindroom.file_locks",
     "mindroom.config.personal_agents",
     "mindroom.egress_broker.rule_edits",
@@ -14103,7 +14104,7 @@ visibility = ["mindroom.tool_system.tool_hooks", "mindroom.tool_system.toolkit_c
 [[interfaces]]
 expose = ["current_sync_tool_completion"]
 from = ["mindroom.tool_system.sync_entrypoint"]
-visibility = ["mindroom.tool_system.tool_hooks"]
+visibility = ["mindroom.custom_tools.egress_credentials", "mindroom.tool_system.tool_hooks"]
 
 [[interfaces]]
 expose = ["build_tool_hook_middleware", "dispatch_external_tool_hooks", "owned_sync_tool_completion", "run_async_entrypoint_blocking_call"]
