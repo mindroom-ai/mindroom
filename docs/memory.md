@@ -88,16 +88,19 @@ The same [AI Policy & Trust Zones](ai-policy.md#tagging-destinations) apply to t
 The plugin does not probe the embedder at startup, and scoped embedding failures affect the operation, not `/api/health`.
 
 The provider learns on a best-effort basis from the final redacted user prompt that MindRoom hands off after an eligible reply, not from appended history, assistant replies, or tool output.
+It does not identify a speaker, so it cannot reliably turn a first-person statement into a fact about a particular person unless the text itself names them.
 It skips recognizable slash and bang commands, but it can still learn from ordinary prompts asking to save or delete a note.
 It does not backfill history, guarantee learning, or undo earlier learning after a message is redacted.
 
 Learned facts are read-only through the `memory` tool; search and recall return current matches, not superseded facts.
+When both notes and learned facts match, search and recall make room for both, giving the note priority when there is only one slot.
 Use `memory` add, list, get, update, or delete for exact editable notes; identical text can exist independently as a note and a fact.
 Saving or editing a note does not submit it for extraction, and deleting it does not delete an independent fact.
 
 A shared agent shares its facts and notes across requesters and conversations; private instances keep their own, and the plugin does not save team turns or share team memory.
 The learned graphs live separately from historical knowledge graphs under `graph_memory/relate/` in the storage directory.
-Changing the embedding configuration or `knowledge_graph.generation` selects a different learned graph without backfilling; returning to an earlier combination reopens its graph.
+Changing settings that affect the stored vectors, such as the embedding model, or changing `knowledge_graph.generation` selects a different learned graph without backfilling; returning to an earlier combination reopens its graph.
+Vector-compatible changes such as credential rotation keep using the same graph.
 Explicit notes and their IDs are unchanged.
 
 ## Find Anything Embeddings

@@ -27,8 +27,6 @@ from mindroom.plugin_graph import ScopedGraph, memory_state_root
 
 __all__ = ["create_memory_backend"]
 
-# Match the host's model-facing time prefix when present; this is not proof of authored command provenance.
-_TIME_PREFIX = re.compile(r"^\[(?:\d{4}-\d{2}-\d{2} )?\d{2}:\d{2} [^\]\n]+\](?:\s+|$)")
 _MATRIX_MENTION = re.compile(r"^@[^\s:]+:[^\s]+\s+")
 _WORD = re.compile(r"[^\W_]+")
 _CREATE_NOTES = "CREATE TABLE IF NOT EXISTS notes (id TEXT PRIMARY KEY, content TEXT NOT NULL UNIQUE)"
@@ -38,8 +36,8 @@ type _NoteMode = Literal["read", "write", "create"]
 def _final_prompt(ctx: MemoryCallContext, messages: list[dict[str, str]]) -> str:
     if not messages or messages[-1].get("role") != "user":
         return ""
-    text = _TIME_PREFIX.sub("", messages[-1]["content"].strip(), count=1)
-    candidate = text.removeprefix(VOICE_PREFIX).lstrip()
+    text = messages[-1]["content"]
+    candidate = text.lstrip().removeprefix(VOICE_PREFIX).lstrip()
     if ctx.agent_name is not None:
         names = sorted({ctx.agent_name, ctx.config.entity_display_name(ctx.agent_name)} - {""}, key=len, reverse=True)
         mention = "|".join(map(re.escape, names))
@@ -137,18 +135,20 @@ class _GraphMemory:
         )
         facts: list[tuple[str, str]] = []
         reason = None
-        if not editable and (remaining := limit - len(notes)):
+        if not editable:
             # Keep the notes only on a graph outage, never on a policy refusal.
             try:
-                facts = await self._graph.search(ctx, query, limit=remaining)
+                facts = await self._graph.search(ctx, query, limit=limit)
             except MemoryBackendUnavailableError:
                 reason = (
                     "Learned graph facts could not be searched; do not assume they were checked."
                     if recall
                     else "Learned graph facts could not be searched."
                 )
+        if facts and limit > 1:
+            notes = notes[: limit - 1]
         _expose_notes(ctx, notes)
-        for fact_id, text in facts:
+        for fact_id, text in facts[: limit - len(notes)]:
             ctx.expose(f"fact:{fact_id}")
             notes.append({"memory": text})
         return MemorySearchOutcome(notes, reason)

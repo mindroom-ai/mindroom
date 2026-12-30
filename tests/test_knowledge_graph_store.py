@@ -1235,20 +1235,9 @@ async def test_extraction_goes_to_the_owners_loop_whoever_calls_first(store: Gra
 
 
 @pytest.mark.asyncio
-async def test_closing_an_unused_store_starts_no_thread(tmp_path: Path) -> None:
+async def test_closing_an_unused_store_starts_no_thread(store: GraphitiStore) -> None:
     """A runtime whose store never ran anything does not start the graph thread to close it."""
-    config = Config(
-        agents={"mind": AgentConfig(display_name="Mind", knowledge_graph=True)},
-        models={"luna": ModelConfig(provider="openai", id="gpt-6-luna")},
-        knowledge_graph={"model": "luna"},
-    )
-    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path)
-    graph_store = GraphitiStore(
-        paths.storage_root / "knowledge_graph" / "relate",
-        GraphCall(lambda: config, paths, asyncio.get_running_loop()),
-    )
-
-    await graph_store.close()
+    await store.close()
 
     assert not any(thread.name == "mindroom-knowledge-graph" for thread in threading.enumerate())
 
@@ -1343,9 +1332,11 @@ for call in (
         asyncio.run(call)
     except ClientReached:
         pass
+    else:
+        raise AssertionError(f"{call.cr_code.co_name} did not reach the Graphiti client")
 assert "graphiti_core" not in sys.modules, "Graphiti was imported before its client was built"
 """
-    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False, timeout=15)
 
     assert result.returncode == 0, result.stderr
 
@@ -1486,7 +1477,7 @@ async def test_a_scope_queued_at_the_pool_lock_checks_the_live_embedder(store: G
     config = call.config()
     config.memory.embedder.config.dimensions = 32
     config.memory.embedder.tags = ["local"]
-    scope = graph_scope("mind", config, store._call().paths, None)
+    scope = graph_scope("mind", config, call.paths, None)
     original = await _opened_client(store, BETA)
     updated = config.model_copy(deep=True)
     if compatible:

@@ -655,23 +655,28 @@ class GraphitiStore:
         require_embedder_allowed(self._call().config())
         from graphiti_core.nodes import EpisodeType  # noqa: PLC0415
 
+        instructions = extraction_instructions(
+            self._call().config().knowledge_graph.extraction_instructions,
+            episode.known_entities,
+        )
+        if self._scoped:
+            instructions += (
+                "\nDo not guess who wrote this text or resolve first-person references to an unnamed person."
+            )
         with usage_target(usage):
             await graphiti.add_episode(
                 name=episode.name,
                 episode_body=episode.body,
                 source_description=episode.source_description,
                 reference_time=episode.reference_time,
-                source=EpisodeType.message if episode.kind == "conversation" else EpisodeType.text,
+                source=EpisodeType.message if episode.kind == "conversation" and not self._scoped else EpisodeType.text,
                 group_id=scope.graph_name,
                 # Graphiti otherwise adds the graph's ten newest episodes, from any conversation, to every prompt,
                 # which multiplies extraction cost and overflows smaller context windows; an episode carries its own context.
                 previous_episode_uuids=[],
                 entity_types=ENTITY_TYPES,
                 excluded_entity_types=EXCLUDED_ENTITY_TYPES,
-                custom_extraction_instructions=extraction_instructions(
-                    self._call().config().knowledge_graph.extraction_instructions,
-                    episode.known_entities,
-                ),
+                custom_extraction_instructions=instructions,
             )
 
     async def _search_facts(self, query: str, limit: int, graphiti: Graphiti) -> list[GraphFact]:

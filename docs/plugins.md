@@ -1931,8 +1931,6 @@ Each operation gets a fresh `MemoryCallContext`; `ctx.backend` is the full selec
 `ctx.team_name` is the configured team name supplied for a team save, not inferred from the roster, and is `None` for an agent's own operations, including member tools.
 Use `ctx.agent_name` for a solo caller and `ctx.identity`, `ctx.requester_id`, `ctx.room_id`, `ctx.thread_id`, and `ctx.session_id` for the supplied execution facts.
 The requester is not necessarily the calling agent, and absent facts are `None`, not values to infer from the session ID.
-For a completed prompt passed to `store_conversation`, `ctx.speaker_id` supplies the prompt's speaker when known and is `None` otherwise.
-Treat the speaker as source context, not as authorization, verified authorship, or a synonym for the requester.
 Treat `ctx.config` and `ctx.runtime_paths` as read-only.
 
 `await ctx.query_room_state_events(room_id, event_type)` reads current Matrix state as a mapping of state keys to `RoomStateEvent` objects, with `{}` for a successful empty read, `None` if the read is unavailable, and a raised exception for transport failure.
@@ -2002,6 +2000,7 @@ Use a unique filename for your own records within that directory.
 Create `ScopedGraph(runtime_paths)` in the memory factory and await `graph.aclose()` when the provider closes, after all graph operations finish.
 It opens nothing until needed and uses separate physical graphs for individual scopes, disjoint from the historical knowledge graph.
 `await graph.ingest(ctx, text)` learns from the text you supply, using `knowledge_graph.model`, the configured `memory.embedder`, and the conversation's usage attribution.
+Graph ingestion treats the text as unattributed and does not infer an author from the requester or the calling agent.
 `await graph.search(ctx, query, limit=...)` returns current `(opaque_reference, text)` matches, using the configured embedder.
 The operations check live AI policy and scope, refuse with `MemoryPolicyError`, and report outages with `MemoryBackendUnavailableError`.
 Scoped graph embedders are not probed at startup, and their failures are local to the operation rather than reported through runtime embedder health.

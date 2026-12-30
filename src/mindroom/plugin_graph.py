@@ -148,17 +148,13 @@ class ScopedGraph:
                 raise MemoryBackendUnavailableError
             require_model_policy(config, model, purpose="memory")
             _check_embedding(config)
-            names = entity_names(config, {})
-            speaker = names.speaker(ctx.speaker_id, {}, scope.agent_name) if ctx.speaker_id else None
             episode = EpisodeInput(
                 kind="conversation",
                 name=uuid4().hex,
-                body=(f"{speaker.name}: {text}" if speaker else text)[
-                    : config.knowledge_graph.ingest.max_episode_chars
-                ],
+                body=text[: config.knowledge_graph.ingest.max_episode_chars],
                 source_description="conversation: memory",
                 reference_time=datetime.now(UTC),
-                known_entities=names.known_entities(scope.agent_name, (speaker,) if speaker else ()),
+                known_entities=entity_names(config, {}).known_entities(scope.agent_name, ()),
             )
             store = await self._acquire()
             await store.add_episode(

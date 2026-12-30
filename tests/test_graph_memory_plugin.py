@@ -57,9 +57,8 @@ from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.runtime_context import live_config_context, tool_runtime_context
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
-from mindroom.user_turn_time import prefix_user_turn_time
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.memory_plugin_support import bound_memory_plugins, loaded_plugins
+from tests.memory_plugin_support import bound_memory_plugins
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.support.sessions import seed_session_row
 from tests.support.turn_inputs import message_origin
@@ -115,6 +114,18 @@ def _read_context(config: Config, paths: RuntimePaths) -> MemoryCallContext:
     )
 
 
+def _empty_graph(config: Config, paths: RuntimePaths) -> None:
+    scope = graph_scope("alpha", config, paths, None)
+    (paths.storage_root / "graph_memory" / "relate" / scope.graph_name).mkdir(parents=True)
+
+
+async def _matching_notes(config: Config, paths: RuntimePaths, *, count: int = 3) -> list[MemoryResult]:
+    args = ("alpha", config, paths)
+    for text in ("Project Atlas note", "Project grocery note", "Project calendar note")[:count]:
+        await memory.add_agent_memory(text, *args)
+    return await memory.list_all_agent_memories(*args)
+
+
 @asynccontextmanager
 async def _turn(config: Config, paths: RuntimePaths, agent: str = "alpha") -> AsyncIterator[ToolRuntimeContext]:
     async with bound_memory_plugins(config, paths) as plugins:
@@ -163,16 +174,21 @@ async def test_bundled_package_is_strict_opt_in_and_lazy(tmp_path: Path) -> None
 
     paths = test_runtime_paths(tmp_path)
     unselected = _config(selected=False)
-    assert [plugin.name for plugin in loaded_plugins(unselected, paths).loaded_plugins] == ["graph_memory"]
     with patch.object(graph_store, "ensure_tool_deps", side_effect=ImportError("optional dependency")) as install:
         async with bound_memory_plugins(unselected, paths) as plugins:
+            assert [plugin.name for plugin in plugins.loaded_plugins] == ["graph_memory"]
             assert plugins.generation.memory is None
         config = _config(with_model=False)
         async with _turn(config, paths):
             assert memory.memory_capabilities("alpha", config, paths).stores_conversations
             assert await memory.list_all_agent_memories("alpha", config, paths) == []
-            command = prefix_user_turn_time("@Alpha Assistant !help", timezone="UTC", timestamp_ms=1768000000000)
-            for prompt in ("   ", command, "Alpha Assistant /goal status", "@alpha:example.test /help", "🎤 !help"):
+            for prompt in (
+                "   ",
+                "@Alpha Assistant !help",
+                "Alpha Assistant /goal status",
+                "@alpha:example.test /help",
+                "🎤 !help",
+            ):
                 await memory.store_conversation_memory(prompt, "alpha", "session", config, paths)
         install.assert_not_called()
     assert not paths.storage_root.exists()
@@ -275,6 +291,37 @@ async def test_graph_preflight_reports_filesystem_outages(tmp_path: Path) -> Non
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("limit", "note_count", "notes_returned"), [(3, 3, 2), (1, 3, 1), (3, 1, 1), (3, 0, 0)])
+async def test_search_balances_notes_and_facts_before_exposing(
+    tmp_path: Path,
+    limit: int,
+    note_count: int,
+    notes_returned: int,
+) -> None:
+    """Even a full page of loose note matches leaves room for learned facts, unless there is just one slot."""
+    config, paths = _config(), test_runtime_paths(tmp_path)
+    exposures: list[MemoryExposure] = []
+    facts = [(f"f{i}", f"Learned fact {i}") for i in range(limit)]
+    async with _turn(config, paths) as turn:
+        notes = await _matching_notes(config, paths, count=note_count)
+        with (
+            patch.object(ScopedGraph, "search", return_value=facts) as search_graph,
+            tool_runtime_context(replace(turn, _memory_exposures=exposures)),
+        ):
+            result = await memory.search_agent_memories("Project Borealis", "alpha", config, paths, limit=limit)
+        search_graph.assert_awaited_once()
+        assert search_graph.call_args.kwargs["limit"] == limit
+    shown_notes = notes[:notes_returned]
+    shown_facts = facts[: limit - notes_returned]
+    assert result.results == [*shown_notes, *({"memory": text} for _, text in shown_facts)]
+    assert result.degraded_reason is None
+    assert exposures == [
+        *(MemoryExposure(_SELECTOR, note["id"]) for note in shown_notes),
+        *(MemoryExposure(_SELECTOR, f"fact:{fact_id}") for fact_id, _ in shown_facts),
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("deny", ["notes", "graph"])
 @pytest.mark.parametrize("recall", [False, True])
 async def test_search_denial_is_not_partial_success(tmp_path: Path, deny: str, recall: bool) -> None:
@@ -284,9 +331,8 @@ async def test_search_denial_is_not_partial_success(tmp_path: Path, deny: str, r
     live = config.model_copy(deep=True)
     exposures: list[MemoryExposure] = []
     async with _turn(config, paths) as turn:
-        await memory.add_agent_memory("Project Atlas note", *args)
-        graph = graph_scope("alpha", config, paths, None)
-        (paths.storage_root / "graph_memory" / "relate" / graph.graph_name).mkdir(parents=True)
+        await _matching_notes(config, paths)
+        _empty_graph(config, paths)
         if deny == "notes":
             del live.agents["alpha"]
         else:
@@ -296,7 +342,7 @@ async def test_search_denial_is_not_partial_success(tmp_path: Path, deny: str, r
             with pytest.raises(MemoryPolicyError):
                 await search("Project Atlas", *args)
             if not recall:
-                assert await MemoryTools(*args).memory("search", query="Project Atlas") == (
+                assert await MemoryTools(*args).memory("search", query="Project Atlas", limit=1) == (
                     "Failed to search memories: Memory access denied."
                 )
     assert exposures == []
@@ -310,21 +356,20 @@ async def test_search_reports_graph_outage_but_not_total_note_outage(tmp_path: P
     exposures: list[MemoryExposure] = []
     ctx = _read_context(config, paths)
     async with _turn(config, paths) as turn:
-        await memory.add_agent_memory("Project Atlas note", *args)
-        graph = graph_scope("alpha", config, paths, None)
-        (paths.storage_root / "graph_memory" / "relate" / graph.graph_name).mkdir(parents=True)
+        notes = await _matching_notes(config, paths)
+        _empty_graph(config, paths)
         with (
             patch.object(graph_store, "ensure_tool_deps", side_effect=ImportError),
             tool_runtime_context(replace(turn, _memory_exposures=exposures)),
         ):
-            result = await MemoryTools(*args).memory("search", query="Project Atlas")
+            result = await MemoryTools(*args).memory("search", query="Project Atlas", limit=1)
             assert "Learned graph facts could not be searched" in result
             assert "Project Atlas note" in result
             parts = await memory.build_memory_prompt_parts("Project Atlas", *args)
             assert "do not assume they were checked" in parts.transient_turn_context
             assert "Project Atlas note" in parts.transient_turn_context
-            first, second = exposures
-            assert first == second
+            expected = [MemoryExposure(_SELECTOR, note["id"]) for note in notes]
+            assert exposures == [expected[0], *expected]
 
             (memory_state_root(ctx) / "graph-memory-notes.sqlite3").write_text("broken database", encoding="utf-8")
             assert await MemoryTools(*args).memory("search", query="Project Atlas") == (
@@ -332,7 +377,7 @@ async def test_search_reports_graph_outage_but_not_total_note_outage(tmp_path: P
             )
             with pytest.raises(MemoryBackendUnavailableError):
                 await memory.build_memory_prompt_parts("Project Atlas", *args)
-            assert len(exposures) == 2
+            assert exposures == [expected[0], *expected]
 
 
 @pytest.mark.asyncio
@@ -341,8 +386,7 @@ async def test_scoped_search_cannot_change_serving_embedder_health(tmp_path: Pat
     """A detached graph with an equal config neither sets nor clears serving health."""
     config, paths = _config(), test_runtime_paths(tmp_path / "detached")
     ctx = _read_context(config, paths)
-    scope = graph_scope("alpha", config, paths, None)
-    (paths.storage_root / "graph_memory" / "relate" / scope.graph_name).mkdir(parents=True)
+    _empty_graph(config, paths)
     graph = ScopedGraph(paths)
     serving = config.model_copy(deep=True)
     publish_embedder_health_config(serving, new_lifetime=True)
@@ -371,19 +415,11 @@ async def test_scoped_search_cannot_change_serving_embedder_health(tmp_path: Pat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("kind", "body"),
-    [("direct", "Alice: hello"), ("handoff", "Beta: hello"), ("unknown", "hello")],
-)
-async def test_completed_prompt_labels_its_speaker_not_its_requester(tmp_path: Path, kind: str, body: str) -> None:
-    """The ordinary completion handoff separates speaker labeling from accounting and private routing."""
+@pytest.mark.parametrize("prompt", ["I lead Project Atlas", "[09:30 UTC] /goal status was printed in the runbook"])
+async def test_completed_handoff_keeps_raw_prompt_without_attribution(tmp_path: Path, prompt: str) -> None:
+    """Neither the managed sender nor the requester becomes a person inferred from the handoff."""
     config, paths = _config(), test_runtime_paths(tmp_path)
-    config.knowledge_graph.aliases = {"Alice": [_ALICE], "Beta": ["beta", _BOB]}
-    origin = message_origin(sender_id=_ALICE)
-    if kind == "direct":
-        origin = replace(origin, _human_authored=True)
-    elif kind == "handoff":
-        origin = message_origin(sender_id=_BOB, requester_id=_ALICE, sender_entity_name="beta")
+    origin = message_origin(sender_id=_BOB, requester_id=_ALICE, sender_entity_name="beta")
 
     async with _turn(config, paths, "private") as turn:
         locked = LockedTurns(MagicMock(runtime_paths=paths))
@@ -396,7 +432,7 @@ async def test_completed_prompt_labels_its_speaker_not_its_requester(tmp_path: P
             memory_exposures=None,
             session_id="session",
             execution_identity=turn.execution_identity,
-            prompt="hello",
+            prompt=prompt,
             thread_history=(),
             user_id=_ALICE,
             hook_source=None,
@@ -408,7 +444,8 @@ async def test_completed_prompt_labels_its_speaker_not_its_requester(tmp_path: P
             assert await wait_for_background_tasks(timeout=5, owner=locked.deps.runtime)
         add.assert_awaited_once()
         _, scope, episode, usage = add.await_args.args
-        assert episode.body == body
+        assert episode.body == prompt
+        assert all(entity.kind != "person" for entity in episode.known_entities)
         assert scope == graph_scope("private", config, paths, turn.execution_identity)
         assert (usage.requester_id, usage.execution_identity, usage.session_id) == (
             _ALICE,
@@ -429,8 +466,7 @@ async def test_scoped_vertex_attempts_recheck_policy(
     config, paths = _config(), test_runtime_paths(tmp_path)
     config.memory.embedder.provider = "vertex_ai"
     ctx = _read_context(config, paths)
-    scope = graph_scope("alpha", config, paths, None)
-    (paths.storage_root / "graph_memory" / "relate" / scope.graph_name).mkdir(parents=True)
+    _empty_graph(config, paths)
     live = config
     denied = config.model_copy(update={"ai_policy": AIPolicyConfig(default="any", purposes={"embedding": []})})
     send = AsyncMock()
@@ -471,8 +507,7 @@ async def test_new_client_waits_for_native_close_and_rechecks_scope(tmp_path: Pa
     """Even a cancelled close drains the native handle before any same-path client can reopen it."""
     config, paths = _config(), test_runtime_paths(tmp_path)
     ctx = _read_context(config, paths)
-    scope = graph_scope("alpha", config, paths, None)
-    (paths.storage_root / "graph_memory" / "relate" / scope.graph_name).mkdir(parents=True)
+    _empty_graph(config, paths)
     first, second = ScopedGraph(paths), ScopedGraph(paths)
     closing, release = threading.Event(), threading.Event()
     live = config
@@ -539,6 +574,7 @@ async def test_current_facts_use_only_the_completed_prompt_and_survive_retiremen
         del self
         if response_model is ExtractedEntities:
             text = "\n".join(message.content for message in messages)
+            assert "Always extract the speaker" not in text
             assert fact in text
             assert f"password: {REDACTED}" in text
             assert "unlogged-synthetic-value" not in text
@@ -606,7 +642,8 @@ async def test_current_facts_use_only_the_completed_prompt_and_survive_retiremen
             assert fact in parts.transient_turn_context
             assert old_fact not in parts.transient_turn_context
             assert len({entry.token for entry in exposures}) == 2
-            [note] = (await memory.search_agent_memories("Project Atlas", *args, editable=True, limit=2)).results
+            with patch.object(ScopedGraph, "search", side_effect=AssertionError("editable search called the graph")):
+                [note] = (await memory.search_agent_memories("Project Atlas", *args, editable=True, limit=2)).results
             await memory.delete_agent_memory(note["id"], *args)
             assert "[id=?] " + fact in await MemoryTools(*args).memory("search", query="Project Atlas", limit=1)
             assert (await memory.search_agent_memories("Project Atlas", "beta", config, paths)).results == []
