@@ -456,6 +456,16 @@ async def test_cron_overlap_uses_pending_responder_handoff(
             None,
             id="untagged-fallback",
         ),
+        pytest.param(
+            ("lead", "peer", "ops"),
+            ("dev",),
+            "ops",
+            False,
+            "absent",
+            "teams-only",
+            "dev",
+            id="tagged-team-fallback",
+        ),
         pytest.param(("lead", "peer"), ("peer",), None, True, "absent", "joined", None, id="absent-ad-hoc-queued"),
         pytest.param(("ops", "dev"), ("ops",), "dev", True, "offline", "joined", None, id="offline-two-teams"),
         pytest.param(
@@ -531,7 +541,13 @@ async def test_cron_overlap_ignores_direct_copies_with_no_reply_owed(
         bot.client = client
         bot.running = bot._first_sync_done = True
         bots[name] = bot
-    for name in {"both-offroom": ("lead", "peer"), "visible": ("peer",), "hidden": ("peer",)}.get(peer_visibility, ()):
+    offroom = {
+        "both-offroom": ("lead", "peer"),
+        "teams-only": ("lead", "peer", "backup"),
+        "visible": ("peer",),
+        "hidden": ("peer",),
+    }
+    for name in offroom.get(peer_visibility, ()):
         room.remove_member(users[name])
     runner.runtime.bots = lambda: bots
     recipient = bots[pending[-1]]

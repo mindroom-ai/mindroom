@@ -976,6 +976,9 @@ class TurnPolicy:
                 # An untagged responder can finish the ad hoc request; a tagged team can instead reject on its own.
                 if finished_responders.difference(named_teams):
                     return False
+                # An unaddressed offline copy cannot claim a wake that already got a terminal reply.
+                if finished_responders and offline_recipient is not None and not analysis.am_i_mentioned:
+                    return False
             return offline_recipient is not None or self._surfaces_requested_team(room, requester_id, explicit_members)
         return analysis.direct_addressing(steering=steering)
 
