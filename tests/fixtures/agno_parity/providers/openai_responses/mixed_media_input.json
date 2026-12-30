@@ -94,30 +94,12 @@
     "message": {
       "content": "Pack a light rain jacket and comfortable shoes.",
       "provider_data": {
-        "mindroom_conversation_sha256": "9cc64438617df5a494b2521a5eadfecc28ff73651f6ae8de53d69fb6789bb952",
         "mindroom_model": {
           "id": "gpt-6-astra",
           "provider": "OpenAI"
         },
         "mindroom_native_compaction": null,
-        "mindroom_portable_replay": false,
-        "mindroom_response_output": [
-          {
-            "content": [
-              {
-                "annotations": [],
-                "text": "Pack a light rain jacket and comfortable shoes.",
-                "type": "output_text"
-              }
-            ],
-            "id": "msg_parity",
-            "role": "assistant",
-            "status": "completed",
-            "type": "message"
-          }
-        ],
-        "mindroom_response_stored": true,
-        "response_id": "resp_parity"
+        "mindroom_portable_replay": false
       },
       "role": "assistant"
     },
@@ -132,6 +114,9 @@
     "body": {
       "model": "gpt-6-astra",
       "stream": true,
+      "include": [
+        "reasoning.encrypted_content"
+      ],
       "input": [
         {
           "role": "developer",
@@ -150,7 +135,7 @@
           "content": [
             {
               "type": "input_text",
-              "text": "Use the attached media to plan my packing.\n\n[Inline media unavailable for this model]\nThe model or provider adapter could not accept some inline attachments for this request. Their content was not inspected. Do not claim to have seen, heard, or read the removed media. Do not repeat attachment(action=\"get\", ..., view=True) for it on this model. Use attachment(action=\"get\", ...) without view to inspect metadata or save the file with mindroom_output_path. Then use other available tools to extract or interpret its content. If no suitable tool is available, explain the limitation to the user."
+              "text": "Use the attached media to plan my packing."
             },
             {
               "type": "input_image",
@@ -167,6 +152,11 @@
             {
               "type": "input_audio",
               "audio_url": "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA="
+            },
+            {
+              "type": "input_video_reference",
+              "execution": "client",
+              "video_id": "vid_414d2632d387cfb65ab06b80c6a1b95a"
             },
             {
               "type": "input_file",
@@ -196,7 +186,13 @@
         }
       ],
       "reasoning": {},
-      "store": true
+      "store": true,
+      "tools": [
+        {
+          "type": "video_read",
+          "execution": "client"
+        }
+      ]
     },
     "headers": {
       "accept": "application/json",

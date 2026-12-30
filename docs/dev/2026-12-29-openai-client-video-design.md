@@ -24,10 +24,12 @@ Uploading a second copy, choosing a sampling strategy in advance or duplicating 
   Keep ordinary functions on the normal execution and approval path, including mixed batches and resumed turns.
   Each completed native call needs a result tied to its call ID before another inference or compaction, without repeating an ordinary action.
   Account for each inference and bound or cancel further work even if the model requests only reads.
-- A stored continuation sends only new results with the previous response ID when the existing prefix checks pass.
-  Stateless continuation retains ordered output, encrypted reasoning, compression and matching results, including when the model returns no reasoning.
-  Preserve the sent prefix within the active exchange and keep extracted payloads out of durable history.
-  Responses verifies the exact projected prefix and source stamps; only the portable tool resolver and its wire projection can translate a bound turn, without rewriting its recorded wire items.
+- A stored continuation sends only new results with the previous response ID when the exact effective prefix and route still match.
+  If only the narrowly normalized prefix matches, replay the current history and the original ordered output and results explicitly rather than using the stored response ID.
+  Normalization ignores only runtime-marked media-free queue notices and admitted one-shot unread-tool-result packets, never arbitrary ephemeral prompts or changed media.
+  Explicit replay keeps valid encrypted reasoning with its required items and works even when the model returns no reasoning.
+  Recheck source authority and stamps before replay, and keep extracted payloads out of durable history.
+  Only the portable tool resolver and its wire projection can translate a bound turn without rewriting its recorded wire items.
   Pending results defer compaction for delivery, while an already-delivered read only raises the discretionary screenshot budget to two cumulative batches; real context sizing and compaction keep running.
   Later replay without the source must not resurrect grants, orphan native calls or separate signed reasoning from required items.
 - Both metadata and decoding operate on untrusted input.
