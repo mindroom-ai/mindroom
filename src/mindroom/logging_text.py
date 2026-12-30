@@ -33,15 +33,16 @@ def _ordinary_text_allowed(*, allow_team: bool) -> bool:
         return False
     if live is None or not live.debug.log_llm_requests or any(name not in live.agents for name in scope.principals):
         return False
+    attributed = set(scope.principals)
     for name, roster in scope.team_rosters:
         team = live.teams.get(name) if name is not None else None
         if not roster or (name is not None and (team is None or set(team.agents) != set(roster))):
             return False
+        if name is not None:
+            attributed.add(name)
     identity = current_execution_identity()
     return (
-        identity is None
-        or identity.agent_name in scope.principals
-        or any(name == identity.agent_name for name, _ in scope.team_rosters)
+        identity is None or {identity.agent_name, identity.recipient} <= attributed
     ) and not payload_logging_opted_out(live, live, None)
 
 
