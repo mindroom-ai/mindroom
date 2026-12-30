@@ -44,6 +44,8 @@ __all__ = [
 VIDEO_TOOL = {"type": "video_read", "execution": "client"}
 VIDEO_CALL_TYPES = frozenset({"video_metadata_call", "video_read_call"})
 _MAX_CALLS = 8
+# One metadata call and one read per work slot may arrive in the same response.
+_MAX_BATCH_CALLS = 2 * _MAX_CALLS
 
 
 def is_client_video_item(item: Mapping[str, Any]) -> bool:
@@ -143,7 +145,7 @@ def _validated_calls(
     provider: str,
 ) -> list[dict[str, Any]]:
     calls = [item for item in output if isinstance(kind := item.get("type"), str) and kind in VIDEO_CALL_TYPES]
-    if len(calls) > _MAX_CALLS:
+    if len(calls) > _MAX_BATCH_CALLS:
         msg = "The model exceeded the client video call limit for one batch."
         raise ProviderError(msg, provider=provider, code=CLIENT_VIDEO_PROTOCOL_ERROR)
     if not calls:

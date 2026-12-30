@@ -11,7 +11,7 @@ import pytest
 from PIL import Image
 from pydantic import ValidationError
 
-from mindroom.providers.openai.client_video import VideoRead, read_video
+from mindroom.providers.openai.client_video import VideoRead, _run, read_video
 from tests.support.video import clip_bytes
 
 _linux_decoder = pytest.mark.skipif(sys.platform != "linux", reason="The decoder requires the Linux process sandbox")
@@ -111,15 +111,24 @@ async def test_video_decoder_rejects_unknown_container_without_host_details(bad_
 
 @_linux_decoder
 @pytest.mark.asyncio
-async def test_video_decoder_never_returns_partial_over_budget_output() -> None:
+async def test_video_decoder_never_returns_partial_over_budget_output(monkeypatch: pytest.MonkeyPatch) -> None:
     """The decoder stops before carrying even one image over the caller's remaining budget."""
+    child_results = []
+
+    async def run(source: bytes, header: bytes, limit: int) -> tuple[int, bytes]:
+        result = await _run(source, header, limit)
+        child_results.append(result)
+        return result
+
+    monkeypatch.setattr("mindroom.providers.openai.client_video._run", run)
     result = await read_video(
         clip_bytes(),
         _read(start_seconds=0, end_seconds=2, modalities=["frames"], frames={"fps": 4}),
-        limit=100,
+        limit=300,
     )
     assert isinstance(result, str)
     assert "shorter" in result
+    assert child_results == [(0, b'"limits"')]
 
 
 @_linux_decoder

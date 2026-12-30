@@ -855,7 +855,7 @@ def _accept_turn(
         _add_text(message.get_content_string(), state, progress)
 
 
-async def _run_tool_batch(
+async def _run_tool_batch(  # noqa: C901
     turn: TurnCompleted,
     state: LoopState,
     progress: _Progress,
@@ -891,12 +891,13 @@ async def _run_tool_batch(
             failing_tools=record.failing_tools,
             definitions=request.tools,
         )
-        message.tool_calls = [
-            clear_tool_call_arguments(call)
-            if isinstance(planned_call, RefusedCall) and planned_call.malformed_arguments
-            else call
-            for call, planned_call in zip(message.tool_calls, batch.calls, strict=True)
-        ]
+        if malformed := {
+            i for i, call in enumerate(batch.calls) if isinstance(call, RefusedCall) and call.malformed_arguments
+        }:
+            message.tool_calls = [
+                clear_tool_call_arguments(call) if i in malformed else call for i, call in enumerate(message.tool_calls)
+            ]
+            message.provider_exchange = None  # Its wire output still carries the original arguments.
         if hooks.plan_tool_batch is not None and batch.planned:
             batch = await _plan_with_hook(hooks.plan_tool_batch, state, batch)
     _record_batch(record, batch)

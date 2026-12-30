@@ -19,7 +19,7 @@ from openai.types.responses.response_input_item_param import ResponseInputItemPa
 from PIL import Image as PILImage
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
-from mindroom.agent_loop.model_loop import LoopHooks, ModelCallBudget
+from mindroom.agent_loop.model_loop import LoopHooks, ModelCallBudget, SendRequest
 from mindroom.agent_loop.run import resume_agent, run_agent
 from mindroom.agent_loop.spec import AgentSpec
 from mindroom.ai_runtime import (
@@ -79,6 +79,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
 
+    from mindroom.agent_loop.model_loop import LoopState
     from mindroom.llm.provider import NativeCompactionReplay
     from mindroom.llm.usage import MessageMetrics
     from mindroom.providers.openai import client_video
@@ -1470,10 +1471,15 @@ async def test_retired_native_video_replay_does_not_refund_paid_work(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("visible_text", [False, True])
+@pytest.mark.parametrize(
+    ("split", "count", "visible_text"),
+    [(True, 10, False), (True, 10, True), (False, 9, False), (False, 10, True)],
+)
 async def test_mixed_native_video_budget_serves_remaining_reads_in_the_pipeline(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    split: bool,
+    count: int,
     *,
     visible_text: bool,
 ) -> None:
@@ -1496,29 +1502,33 @@ async def test_mixed_native_video_budget_serves_remaining_reads_in_the_pipeline(
         tools.append("lookup")
         return "ordinary test result"
 
+    last_call_phase = 2 if split else 1
+
     def respond(request: httpx.Request) -> httpx.Response:
         sent.append(body := json.loads(request.content))
         phase = len(sent)
-        if phase > 2:
+        if phase > last_call_phase:
             output = [_ANSWER]
         else:
             refs = [part["video_id"] for part in body["input"][0]["content"] if part["type"] == "input_video_reference"]
             assert len(refs) == 5
-            read = phase == 2
+            read = phase == last_call_phase
+            kinds = (read,) if split else (False, True)
             output = [
                 {
-                    "type": "video_read_call" if read else "video_metadata_call",
+                    "type": "video_read_call" if sample else "video_metadata_call",
                     "execution": "client",
-                    "id": f"video_{phase}_{index}",
-                    "call_id": f"call_{phase}_{index}",
+                    "id": f"video_{int(sample)}_{index}",
+                    "call_id": f"call_{int(sample)}_{index}",
                     "video_id": ref,
                     **(
                         {"status": "completed", "start_seconds": 0.0, "end_seconds": 1.0, "modalities": ["audio"]}
-                        if read
+                        if sample
                         else {}
                     ),
                 }
-                for index, ref in enumerate(refs)
+                for sample in kinds
+                for index, ref in enumerate(refs[: count - 5] if sample else refs)
             ]
             if read:
                 output = ([{**_ANSWER, "id": "msg_first"}] if visible_text else []) + output + [_CALL]
@@ -1558,16 +1568,88 @@ async def test_mixed_native_video_budget_serves_remaining_reads_in_the_pipeline(
     assert record.content == ("Ready\n\nReady" if visible_text else "Ready")
     assert tools == ["lookup"]
     assert decoded == clips + clips[:3]
-    assert len(sent) == 3
+    assert len(sent) == last_call_phase + 1
     items = sent[-1]["input"]
     assert any(part.get("image_url") == screenshot for part in items[0]["content"])
     assert "not inspected" not in json.dumps(items)
     assert len([item for item in items if item.get("type") == "video_metadata_call_output"]) == 5
     reads = [item for item in items if item.get("type") == "video_read_call_output"]
-    assert [item["call_id"] for item in reads] == [f"call_2_{i}" for i in range(5)]
+    assert [item["call_id"] for item in reads] == [f"call_1_{i}" for i in range(count - 5)]
     assert all(isinstance(item["output"], dict) for item in reads[:3])
     assert all("call limit" in item["output"] for item in reads[3:])
     assert [item["output"] for item in items if item.get("type") == "function_call_output"] == ["ordinary test result"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limited", [False, True])
+async def test_malformed_ordinary_arguments_do_not_retain_a_paid_native_exchange(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    limited: bool,
+) -> None:
+    """Sanitized calls cannot replay the original arguments or keep the now-unusable samples pending."""
+    charged = []
+    sent: list[dict[str, Any]] = []
+    malformed = '{"broken":'
+
+    async def metadata(_source: bytes, *_args: object, **_kwargs: object) -> dict[str, float]:
+        charged.append(True)
+        return {"duration_seconds": 1.0}
+
+    monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", metadata)
+
+    def lookup() -> str:
+        """A malformed call cannot invoke this tool."""
+        pytest.fail("Malformed arguments must not execute")
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(body := json.loads(request.content))
+        if len(sent) > 1:
+            return streamed_reply({**_response([]).model_dump(mode="json"), "output": [_ANSWER]})
+        ref = body["input"][0]["content"][1]["video_id"]
+        native = {
+            "type": "video_metadata_call",
+            "id": "vmc_bad",
+            "call_id": "call_bad",
+            "execution": "client",
+            "video_id": ref,
+        }
+        reply = _response([], status="incomplete" if limited else "completed").model_dump(mode="json")
+        if limited:
+            reply["incomplete_details"] = {"reason": "max_output_tokens"}
+        return streamed_reply({**reply, "output": [native, {**_CALL, "arguments": malformed}]})
+
+    async def before_request(state: LoopState) -> SendRequest:
+        if sent:
+            assert all(message.provider_exchange is None for message in state.messages)
+        return SendRequest()
+
+    model = openai_family_adapter(
+        {
+            "provider": "openai",
+            "id": "video-malformed-args",
+            "api": "responses",
+            "api_key": "test-key",
+            "extra_kwargs": {"store": False},
+        },
+        tmp_path,
+        respond,
+    )
+    _, record = await collect(
+        run_agent(
+            AgentSpec(id="code", name="Code", model=model, system_messages=(), toolkits=(toolkit(lookup),)),
+            [Message(role="user", content="Inspect", videos=[Video(content=b"clip")])],
+            ctx=context(),
+            persist=None,
+            request_template=ModelRequest(messages=()),
+            hooks=LoopHooks(before_request=(before_request,)),
+        ),
+    )
+    assert len(sent) == 2
+    assert "vmc_bad" not in json.dumps(sent[-1]["input"])
+    assert not any(item.get("arguments") == malformed for item in sent[-1]["input"])
+    assert record.video_budget.calls == len(charged) == int(not limited)
 
 
 @pytest.mark.asyncio
@@ -1782,7 +1864,7 @@ async def test_native_video_calls_fail_closed_without_reading(
             "file_id": [call, {**call, "file_id": "file_bad", "id": "vmc_two", "call_id": "call_two"}],
             "server": [{**call, "execution": "server"}],
             "incomplete": [call],
-            "excess": [{**call, "id": f"vmc_{i}", "call_id": f"call_{i}"} for i in range(9)],
+            "excess": [{**call, "id": f"vmc_{i}", "call_id": f"call_{i}"} for i in range(17)],
         }
         reply = _response([], status="incomplete" if invalid == "incomplete" else "completed").model_dump(mode="json")
         return streamed_reply({**reply, "output": cases[invalid]})
