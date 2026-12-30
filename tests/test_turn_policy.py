@@ -95,12 +95,14 @@ def _policy_for(
     *,
     steward: str | None = ROUTER_AGENT_NAME,
     journal_store: EventJournalStore | None = None,
+    unavailable: tuple[str, ...] = (),
 ) -> TurnPolicy:
     """Return one bot's policy in a process whose rooms have ``steward`` as their steward."""
     runtime_paths = runtime_paths_for(config)
     registry = entity_identity_registry(config, runtime_paths)
     orchestrator = ready_runtime(config, runtime_paths, journal_store=journal_store)
     orchestrator.steward = steward
+    orchestrator.unavailable.update(unavailable)
     return TurnPolicy(
         make_test_turn_policy_deps(
             runtime=BotRuntimeState(
@@ -1409,6 +1411,38 @@ async def test_an_absent_mention_follows_the_rooms_ordinary_reply_rules(
     if plan.kind == "respond":
         assert plan.response_action is not None
         assert plan.response_action.kind == "individual"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("unavailable", [(), ("backup",)], ids=["healthy", "unavailable-member"])
+async def test_configured_team_can_only_reject_alongside_an_ad_hoc_team(
+    config: Config,
+    unavailable: tuple[str, ...],
+) -> None:
+    """Text planning can reject independently even when the earlier notice check selects the ad hoc owner."""
+    config.agents["backup"] = AgentConfig(display_name="Backup")
+    config.teams["panel"] = TeamConfig(display_name="Panel", role="Review", agents=["general", "backup"])
+    names = ("panel", "general", "research")
+    for name in names:
+        with_responder_access(config, name, users=[_SENDER])
+    persist_entity_accounts(config, runtime_paths_for(config))
+    ids = [_entity_id(config, name).full_id for name in names]
+    room = _room_with_members(_SENDER, *ids)
+    room.members_synced = True
+    policy = _policy_for(config, "panel", unavailable=unavailable)
+    event = _text_event("Compare the results")
+    event.source["content"]["m.mentions"] = {"user_ids": ids}
+    dispatch = _dispatch(_with_event_mentions(policy, room, event, _context()), agent_name="panel")
+
+    assert policy.not_for_this_agent(room, event.source, dispatch.target, dispatch.envelope)
+    plan = await policy.plan_turn(room, dispatch, has_active_response_for_target=lambda _: False)
+    if unavailable:
+        assert plan.kind == "respond"
+        assert plan.response_action is not None
+        assert plan.response_action.kind == "reject"
+    else:
+        assert plan.kind == "ignore"
 
 
 @pytest.mark.asyncio

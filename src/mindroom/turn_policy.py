@@ -446,17 +446,18 @@ class TurnPolicy:
 
     def _configured_team_response_action(
         self,
+        team_name: str,
         availability: _ResponderAvailability,
     ) -> ResponseAction | None:
-        """Return the configured-team response action for this bot when it represents a team."""
-        team_config = self.deps.runtime.config.teams.get(self.deps.agent_name)
+        """Return the named configured team's response action, if any."""
+        team_config = self.deps.runtime.config.teams.get(team_name)
         if team_config is None:
             return None
         configured_mode = TeamMode(team_config.mode)
         registry = entity_identity_registry(self.deps.runtime.config, self.deps.runtime_paths)
         team_agents = [registry.current_id(agent_name) for agent_name in team_config.agents]
         team_resolution = resolve_configured_team(
-            self.deps.agent_name,
+            team_name,
             team_agents,
             configured_mode,
             self.deps.runtime.config,
@@ -477,33 +478,23 @@ class TurnPolicy:
         """Apply configured-team execution behavior before running one response action."""
         if action.kind != "individual":
             return action
-        configured_team_action = self._configured_team_response_action(self._responder_availability())
-        return configured_team_action or action
+        return self._configured_team_response_action(self.deps.agent_name, self._responder_availability()) or action
 
     def _explicit_configured_team_rejection_action(
         self,
-        context: MessageContext,
+        team_name: str,
         sender_visible_responders: list[MatrixID],
         availability: _ResponderAvailability,
     ) -> ResponseAction | None:
-        """Return the explicit configured-team rejection action for this live team bot."""
-        if self.deps.agent_name not in self.deps.runtime.config.teams:
+        """Return the independent rejection a named, sender-visible configured team can owe."""
+        config, paths = self.deps.runtime.config, self.deps.runtime_paths
+        if (
+            team_name not in config.teams
+            or entity_identity_registry(config, paths).current_id(team_name) not in sender_visible_responders
+        ):
             return None
-        if not context.am_i_mentioned:
-            return None
-        if self.deps.agent_name not in availability.live_entity_names:
-            return None
-
-        registry = entity_identity_registry(self.deps.runtime.config, self.deps.runtime_paths)
-        team_matrix_id = registry.current_id(self.deps.agent_name)
-        sender_visible_ids = {responder.full_id for responder in sender_visible_responders}
-        if team_matrix_id.full_id not in sender_visible_ids:
-            return None
-
-        configured_team_action = self._configured_team_response_action(availability)
-        if configured_team_action is None or configured_team_action.kind != "reject":
-            return None
-        return configured_team_action
+        action = self._configured_team_response_action(team_name, availability)
+        return action if action is not None and action.kind == "reject" else None
 
     def _explicit_team_mentions(
         self,
@@ -951,7 +942,7 @@ class TurnPolicy:
         *,
         steering: bool = False,
         offline_recipient: MatrixID | None = None,
-        finished_responders: frozenset[str] = frozenset(),
+        finished_responders: frozenset[str] | None = None,
     ) -> bool | None:
         """Return True for an explicit responder, False for an observer, or None for ambient addressing."""
         explicit_members = self._explicit_team_mentions(
@@ -962,9 +953,29 @@ class TurnPolicy:
             recipient=offline_recipient,
         )
         if explicit_members is not None:
-            # A finished member proves the shared request was answered without re-electing an owner.
-            if any(member.full_id in finished_responders for member in explicit_members):
-                return False
+            if finished_responders is not None:
+                config = self.deps.runtime.config
+                registry = entity_identity_registry(config, self.deps.runtime_paths)
+                named_teams = {
+                    agent.full_id: name
+                    for agent in analysis.raw_mentioned_agents
+                    if (name := registry.entity_name_or_username(agent)) in config.teams
+                }
+                recipient = offline_recipient or self.deps.matrix_id
+                if team_name := named_teams.get(recipient.full_id):
+                    candidates = self._classify_candidates(room, requester_id)
+                    if (
+                        self._explicit_configured_team_rejection_action(
+                            team_name,
+                            [*candidates.allowed, *candidates.pending],
+                            self._responder_availability(),
+                        )
+                        is not None
+                    ):
+                        return True
+                # An untagged responder can finish the ad hoc request; a tagged team can instead reject on its own.
+                if finished_responders.difference(named_teams):
+                    return False
             return offline_recipient is not None or self._surfaces_requested_team(room, requester_id, explicit_members)
         return analysis.direct_addressing(steering=steering)
 
@@ -1119,10 +1130,10 @@ class TurnPolicy:
         # Pending members remain possible for team intent and definitive rejection.
         # They never authorize execution; the team action validates that below.
         sender_visible_responders_in_room = [*candidates.allowed, *candidates.pending]
-        team_action = self._explicit_configured_team_rejection_action(
-            context,
-            candidates.allowed,
-            availability,
+        team_action = (
+            self._explicit_configured_team_rejection_action(self.deps.agent_name, candidates.allowed, availability)
+            if context.am_i_mentioned and self.deps.agent_name in availability.live_entity_names
+            else None
         )
         if context.planning_thread_history_unavailable and self._is_unmentioned(context) and explicit_members is None:
             should_continue_active_thread = agent_is_responder_candidate and (

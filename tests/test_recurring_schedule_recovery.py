@@ -357,34 +357,53 @@ async def test_cron_overlap_uses_pending_responder_handoff(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
 @pytest.mark.parametrize(
-    ("mentions", "pending", "finished", "overlap", "recipient_state", "peer_visibility"),
+    ("mentions", "pending", "finished", "overlap", "recipient_state", "peer_visibility", "unavailable"),
     [
-        pytest.param(("human",), ("peer",), None, False, "ready", "joined", id="human-only"),
-        pytest.param(("lead",), ("peer",), None, False, "ready", "joined", id="settled-agent"),
-        pytest.param(("lead",), ("lead", "peer"), None, True, "ready", "joined", id="pending-agent"),
-        pytest.param((), ("peer",), None, True, "ready", "joined", id="ambient-queued"),
-        pytest.param((), ("peer",), "lead", False, "ready", "joined", id="ambient-ended"),
-        pytest.param(("lead", "peer"), ("peer",), "lead", False, "ready", "joined", id="ad-hoc"),
-        pytest.param(("lead", "peer", "ops"), ("peer", "ops"), "lead", False, "ready", "joined", id="mixed-ad-hoc"),
-        pytest.param(("lead", "ops"), ("ops",), "lead", True, "ready", "joined", id="team-and-agent"),
-        pytest.param(("ops", "dev"), ("ops",), "dev", True, "ready", "joined", id="two-teams"),
-        pytest.param(("human",), ("peer",), None, True, "no-room", "joined", id="uncached"),
-        pytest.param(("human",), ("peer",), None, False, "absent", "joined", id="absent-human-only"),
-        pytest.param(("human",), ("peer",), None, False, "offline", "joined", id="offline-human-only"),
-        pytest.param(("lead",), ("peer",), None, False, "fenced", "joined", id="fenced-settled-agent"),
-        pytest.param((), ("peer",), "lead", False, "unsynced", "joined", id="unsynced-ambient-ended"),
-        pytest.param(("lead", "ops"), ("peer",), None, False, "no-recipient-room", "joined", id="uncached-observer"),
-        pytest.param(("peer",), ("peer",), None, True, "absent", "joined", id="absent-pending-agent"),
-        pytest.param(("lead", "ops"), ("ops",), "lead", True, "fenced", "joined", id="fenced-team-and-agent"),
-        pytest.param((), ("peer",), None, True, "absent", "joined", id="absent-ambient-queued"),
-        pytest.param(("lead", "peer"), ("peer",), "lead", False, "absent", "joined", id="absent-ad-hoc"),
+        pytest.param(("human",), ("peer",), None, False, "ready", "joined", None, id="human-only"),
+        pytest.param(("lead",), ("peer",), None, False, "ready", "joined", None, id="settled-agent"),
+        pytest.param(("lead",), ("lead", "peer"), None, True, "ready", "joined", None, id="pending-agent"),
+        pytest.param((), ("peer",), None, True, "ready", "joined", None, id="ambient-queued"),
+        pytest.param((), ("peer",), "lead", False, "ready", "joined", None, id="ambient-ended"),
+        pytest.param(("lead", "peer"), ("peer",), "lead", False, "ready", "joined", None, id="ad-hoc"),
+        pytest.param(
+            ("lead", "peer", "ops"),
+            ("peer", "ops"),
+            "lead",
+            False,
+            "ready",
+            "joined",
+            None,
+            id="mixed-ad-hoc",
+        ),
+        pytest.param(("lead", "ops"), ("ops",), "lead", True, "ready", "joined", None, id="team-and-agent"),
+        pytest.param(("ops", "dev"), ("ops",), "dev", True, "ready", "joined", None, id="two-teams"),
+        pytest.param(("human",), ("peer",), None, True, "no-room", "joined", None, id="uncached"),
+        pytest.param(("human",), ("peer",), None, False, "absent", "joined", None, id="absent-human-only"),
+        pytest.param(("human",), ("peer",), None, False, "offline", "joined", None, id="offline-human-only"),
+        pytest.param(("lead",), ("peer",), None, False, "fenced", "joined", None, id="fenced-settled-agent"),
+        pytest.param((), ("peer",), "lead", False, "unsynced", "joined", None, id="unsynced-ambient-ended"),
+        pytest.param(
+            ("lead", "ops"),
+            ("peer",),
+            None,
+            False,
+            "no-recipient-room",
+            "joined",
+            None,
+            id="uncached-observer",
+        ),
+        pytest.param(("peer",), ("peer",), None, True, "absent", "joined", None, id="absent-pending-agent"),
+        pytest.param(("lead", "ops"), ("ops",), "lead", True, "fenced", "joined", None, id="fenced-team-and-agent"),
+        pytest.param((), ("peer",), None, True, "absent", "joined", None, id="absent-ambient-queued"),
+        pytest.param(("lead", "peer"), ("peer",), "lead", False, "absent", "joined", None, id="absent-ad-hoc"),
         pytest.param(
             ("lead", "peer"),
             ("peer",),
             "lead",
             False,
-            "finished-offline",
+            "ready",
             "joined",
+            "lead",
             id="ad-hoc-no-reelection",
         ),
         pytest.param(
@@ -394,13 +413,71 @@ async def test_cron_overlap_uses_pending_responder_handoff(
             False,
             "fenced",
             "joined",
+            None,
             id="fenced-mixed-ad-hoc",
         ),
-        pytest.param(("lead", "peer", "ops"), ("peer",), "ops", True, "absent", "joined", id="mixed-other-reply"),
-        pytest.param(("lead", "peer"), ("peer",), None, True, "absent", "joined", id="absent-ad-hoc-queued"),
-        pytest.param(("ops", "dev"), ("ops",), "dev", True, "offline", "joined", id="offline-two-teams"),
-        pytest.param(("lead", "peer", "ops"), ("ops",), "lead", False, "fenced", "visible", id="visible-offroom-peer"),
-        pytest.param(("lead", "peer", "ops"), ("ops",), "lead", True, "fenced", "hidden", id="hidden-offroom-peer"),
+        pytest.param(
+            ("lead", "peer", "ops"),
+            ("peer",),
+            "ops",
+            True,
+            "absent",
+            "joined",
+            "backup",
+            id="mixed-other-reply",
+        ),
+        pytest.param(
+            ("lead", "peer", "ops"),
+            ("ops",),
+            "lead",
+            True,
+            "ready",
+            "joined",
+            "backup",
+            id="mixed-reject-owed",
+        ),
+        pytest.param(
+            ("lead", "peer", "ops"),
+            ("ops",),
+            "lead",
+            True,
+            "fenced",
+            "joined",
+            "backup",
+            id="mixed-reject-fenced",
+        ),
+        pytest.param(
+            ("lead", "peer"),
+            ("ops",),
+            "backup",
+            False,
+            "absent",
+            "both-offroom",
+            None,
+            id="untagged-fallback",
+        ),
+        pytest.param(("lead", "peer"), ("peer",), None, True, "absent", "joined", None, id="absent-ad-hoc-queued"),
+        pytest.param(("ops", "dev"), ("ops",), "dev", True, "offline", "joined", None, id="offline-two-teams"),
+        pytest.param(
+            ("lead", "peer", "ops"),
+            ("ops",),
+            "lead",
+            False,
+            "fenced",
+            "visible",
+            None,
+            id="visible-offroom-peer",
+        ),
+        pytest.param(
+            ("lead", "peer", "ops"),
+            ("ops",),
+            "lead",
+            True,
+            "fenced",
+            "hidden",
+            None,
+            id="hidden-offroom-peer",
+        ),
     ],
 )
 async def test_cron_overlap_ignores_direct_copies_with_no_reply_owed(
@@ -412,6 +489,7 @@ async def test_cron_overlap_ignores_direct_copies_with_no_reply_owed(
     overlap: bool,
     recipient_state: str,
     peer_visibility: str,
+    unavailable: str | None,
 ) -> None:
     """A busy observer does not own a reminder or an addressed wake settled without a reply."""
     task = workflow()
@@ -421,11 +499,17 @@ async def test_cron_overlap_ignores_direct_copies_with_no_reply_owed(
     config = Config.model_validate(
         {
             "agents": {
+                "backup": {"display_name": "Backup", "access": {"users": [human]}},
                 "lead": {"display_name": "Lead", "access": {"users": [human]}},
                 "peer": {"display_name": "Peer", "access": {"users": [] if peer_visibility == "hidden" else [human]}},
             },
             "teams": {
-                name: {"display_name": name, "role": name, "agents": ["lead", "peer"], "access": {"users": [human]}}
+                name: {
+                    "display_name": name,
+                    "role": name,
+                    "agents": ["lead", "peer", "backup"],
+                    "access": {"users": [human]},
+                }
                 for name in ("ops", "dev")
             },
         },
@@ -447,12 +531,12 @@ async def test_cron_overlap_ignores_direct_copies_with_no_reply_owed(
         bot.client = client
         bot.running = bot._first_sync_done = True
         bots[name] = bot
-    if peer_visibility != "joined":
-        room.remove_member(users["peer"])
+    for name in {"both-offroom": ("lead", "peer"), "visible": ("peer",), "hidden": ("peer",)}.get(peer_visibility, ()):
+        room.remove_member(users[name])
     runner.runtime.bots = lambda: bots
     recipient = bots[pending[-1]]
     recipient.running = recipient_state != "offline"
-    orchestrator.unavailable.update([finished] if recipient_state == "finished-offline" and finished else [])
+    orchestrator.unavailable.update((unavailable,) if unavailable else ())
     recipient._first_sync_done = recipient_state != "unsynced"
     if recipient_state == "absent":
         del bots[pending[-1]]
