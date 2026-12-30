@@ -119,6 +119,7 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
   Committed checkpoints remain ordinary saved summaries; later run or message caps limit raw history, not the saved summary.
   Intermediate rows are also disabled when the request has a native checkpoint or enables native replay, the primary can bind pending tool calls or signed thinking to the replayed prefix, the turn has used a fallback, or the primary has configured fallbacks.
   A route that manages its own history also blocks intermediate rows unless the request uses explicit portable replay without a native checkpoint.
+  When a model stage hides an explicitly stored Responses route, even the outer request's portable replay flag does not permit intermediate rows, because the stage can rebuild the request without that flag.
   An approval resume rebuilds history from storage, so replacing the prefix could invalidate a native checkpoint or signed thinking, or prevent continuation of provider-stored history or a parked session.
   Saving stops at the first chunk that cannot be saved independently, including a chunk with a budget-truncated run or a replayed pruned inline result that an approval resume might no longer be able to look up.
   That chunk and all later chunks stay in memory until the final fold.

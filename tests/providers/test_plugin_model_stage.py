@@ -302,6 +302,7 @@ def create_model_stage(settings, state_root):
         bound = build_model_provider(config, paths)
         excluded = build_model_provider(config, paths, "unstaged")
         for provider, stored in [(bound, store is True), (excluded, route == "openai" and store is not False)]:
+            assert provider.capabilities.explicitly_stored_continuation is (store is True)
             turn = await complete(provider, first)
             assert wire.body()["store"] is stored
             metadata = turn.message.provider_data or {}

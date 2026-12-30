@@ -215,6 +215,7 @@ def fold_replay_facts(
         scope=scope,
         pruned_tool_outputs=basis.pruned_tool_outputs,
     )
+    native_route = model.native_history_route
     # Approval replay can move a finite window or be bound to the original request prefix.
     if (
         not matches
@@ -225,7 +226,9 @@ def fold_replay_facts(
         or basis.has_paused_run
         or request.native_compaction is not None
         or any(native_checkpoint_id(message) is not None for message in request.messages)
-        or (model.native_history_route is not None and not request.portable_replay)
+        or (native_route is not None and not request.portable_replay)
+        # A stage hiding the route can also rebuild the request without its portable replay flag.
+        or (native_route is None and model.capabilities.explicitly_stored_continuation)
         or model.capabilities.may_bind_prefix
         or has_fallback
     ):

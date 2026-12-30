@@ -798,6 +798,7 @@ def _build_responses(
         native_tool_search=openai_native_tool_search_supported(wire_route, fixed_model_id, base_url=base_url),
         native_compaction=native_compaction,
         native_compaction_on_demand=on_demand,
+        explicitly_stored_continuation=store is True,
         provider_default_sampling=_provider_default_sampling(sent_model_id or model_id),
         replay_reset_scope=reset_scope,
         prompt_cache=configured_prompt_cache_policy(model_config),
