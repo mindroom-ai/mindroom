@@ -1846,17 +1846,18 @@ class CallManager:
     def _replay_pending_keys(self, room_call: _RoomCall, session: CallSession) -> None:
         """Replay bounded keys after the session receives an authoritative roster."""
         pending = room_call.pending_keys
-        if not pending:
+        if not pending or session.stopped:
             return
         retained: dict[tuple[str, str, int], _PendingFrameKey] = {}
         cutoff = self._clock_ms() - _PENDING_KEY_TTL_MS
         for identity, queued in pending.items():
             received = queued.received
-            if (
-                received.received_at_ms < cutoff
-                or not authenticated_sender_is_current(self._client, queued.event)
-                or session.on_key_received(received, sender=queued.event.authenticated_sender)
-            ):
+            if received.received_at_ms < cutoff or not authenticated_sender_is_current(self._client, queued.event):
+                continue
+            admitted = session.on_key_received(received, sender=queued.event.authenticated_sender)
+            if session.stopped:
+                return  # Leave the batch queued for the replacement session.
+            if admitted:
                 continue
             retained[identity] = queued
             logger.warning(
@@ -1981,7 +1982,7 @@ class CallManager:
             screen_pair=pair,
         )
 
-    async def _join(  # noqa: C901, PLR0911, PLR0915 - keep shutdown and startup checks next to bridge allocation.
+    async def _join(  # noqa: C901, PLR0911, PLR0912, PLR0915 - keep startup checks next to bridge allocation.
         self,
         room: nio.MatrixRoom,
         room_call: _RoomCall,
@@ -2099,10 +2100,12 @@ class CallManager:
             return "retry"
         # A started session awaited its agent's preparation.
         assert prepared is not None
+        self._replay_pending_keys(room_call, session)
+        if session.stopped:
+            return "retry"
         room_call.session = session
         logical_call.session_started_ms = self._clock_ms()
         self._start_call_clock(room_id, requester_id, prepared.transcript)
-        self._replay_pending_keys(room_call, session)
         logger.info(
             "call_join_timing",
             room_id=room_id,

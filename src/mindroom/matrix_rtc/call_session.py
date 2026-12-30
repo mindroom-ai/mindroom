@@ -209,6 +209,11 @@ class CallSession:
         """Return the Matrix call roster this session last applied."""
         return tuple(self._members)
 
+    @property
+    def stopped(self) -> bool:
+        """Whether the session has begun stopping, even if cleanup is still running."""
+        return self._stopped
+
     def exclusive_sender_key(self, member: CallMember) -> bool:
         """No screen-derived speech while a previously shared voice key could still be active."""
         return not self._stopped and self._key_manager.exclusive_to(member, self._applied_key_generation)

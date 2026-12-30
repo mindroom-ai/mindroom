@@ -122,7 +122,7 @@ from mindroom.matrix_rtc.events import (
     parse_membership_event,
 )
 from mindroom.matrix_rtc.focus import SfuGrant
-from mindroom.matrix_rtc.frame_keys import _SharedWith
+from mindroom.matrix_rtc.frame_keys import FrameKeyManager, _SharedWith
 from mindroom.matrix_rtc.screen_share import NATIVE_SCREEN_SHARE_EVENT, SCREEN_SHARE_EVENT, ScreenShare
 from mindroom.matrix_rtc.screen_track import LatestScreenFrame
 from mindroom.matrix_rtc.transcript import CallTranscript
@@ -5646,6 +5646,94 @@ async def test_manager_replays_a_key_received_before_startup_reconciliation(tmp_
     await manager.reconcile_joined_rooms()
 
     assert ("@alice:example.org:ALICEDEV", b"A" * 16, 2) in bridge.frame_keys
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_edge", ["handoff", "replay"])
+async def test_fatal_media_failure_before_promotion_retries_with_buffered_event(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    failure_edge: str,
+) -> None:
+    """Do not publish the stopped attempt or consume an event needed by its replacement."""
+    client = _client()
+    room = _room(encrypted=True)
+    client.rooms = {ROOM_ID: room}
+    client.room_send.return_value = nio.RoomSendResponse("$notice", ROOM_ID)
+    payload = b"buffered"
+    monkeypatch.setattr(CallSession, "_distribute_keys", AsyncMock())
+    monkeypatch.setattr(
+        FrameKeyManager,
+        "receive",
+        lambda _self, received, *, participant_identity: SimpleNamespace(
+            participant_identity=participant_identity,
+            key=payload,
+            key_index=received.key_index,
+        ),
+    )
+    monkeypatch.setattr("mindroom.matrix_rtc.call_manager.authenticated_sender_is_current", lambda *_: True)
+
+    class FailingBridge(FakeBridge):
+        async def start_agent(self, options: CallVoiceAgentOptions) -> None:
+            await super().start_agent(options)
+            if failure_edge == "handoff":
+                asyncio.get_running_loop().call_soon(self.fail_after_start, asyncio.current_task())
+
+        def fail_after_start(self, task: asyncio.Task[None] | None) -> None:
+            assert task is not None
+            assert task.done()
+            assert room_call.starting_call is not None
+            assert room_call.starting_call.task is task
+            self.fail()
+
+        def set_frame_key(self, participant_identity: str, key: bytes, key_index: int) -> None:
+            assert failure_edge == "replay"
+            assert (participant_identity, key, key_index) == ("@alice:example.org:ALICEDEV", payload, 2)
+            self.fail()
+
+        def fail(self) -> None:
+            assert self.on_own_key_failure is not None
+            self.on_own_key_failure()
+
+    failed, fresh = FailingBridge(), FakeBridge()
+    bridges = iter((failed, fresh))
+    manager = _manager(client, failed, tmp_path, bridge_factory=lambda *_: next(bridges), clock_ms=lambda: 1_000)
+    room_call = manager._observe(room)
+    received = ReceivedFrameKey("@alice:example.org", "ALICEDEV", "unused", 2, 1_000)
+    event = cast("AuthenticatedToDeviceEvent", SimpleNamespace(authenticated_sender=object()))
+    _queue_pending_key(room_call.pending_keys, received, event)
+    start_clock = Mock(wraps=manager._start_call_clock)
+    monkeypatch.setattr(manager, "_start_call_clock", start_clock)
+    retry_delays: list[float] = []
+    release_retry = asyncio.Event()
+    retry = manager._retry_reconcile
+
+    async def hold_retry(room: nio.MatrixRoom, delay: float) -> None:
+        retry_delays.append(delay)
+        await release_retry.wait()
+        await retry(room, 0)
+
+    monkeypatch.setattr(manager, "_retry_reconcile", hold_retry)
+    try:
+        await _reconcile_roster(manager, client, room, _remote_member_event())
+        await _wait_until(lambda: failed.closed and bool(retry_delays) and not manager._stopping_sessions)
+        start_clock.assert_not_called()
+        assert room_call.session is None
+        assert [queued.event for queued in room_call.pending_keys.values()] == [event]
+
+        release_retry.set()
+        await _settle_call_recovery(manager)
+        assert room_call.session is not None
+        assert room_call.session.deps.bridge is fresh
+        assert fresh.frame_keys == [("@alice:example.org:ALICEDEV", payload, 2)]
+        assert not room_call.pending_keys
+        assert failed.close_count == 1
+        assert retry_delays == [1.0]
+        assert client.room_send.await_count == 1
+        start_clock.assert_called_once()
+    finally:
+        release_retry.set()
+        await manager.shutdown()
 
 
 @pytest.mark.asyncio
