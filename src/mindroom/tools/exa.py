@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
-from mindroom.logging_config import get_logger, text_log_field
+from mindroom.logging_config import get_logger
+from mindroom.logging_text import text_log_field
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.declarations import (
     ConfigField,

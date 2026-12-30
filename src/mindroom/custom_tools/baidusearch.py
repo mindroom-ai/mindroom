@@ -8,7 +8,8 @@ from typing import Any
 import pycountry
 from baidusearch.baidusearch import search
 
-from mindroom.logging_config import get_logger, text_log_field
+from mindroom.logging_config import get_logger
+from mindroom.logging_text import text_log_field
 from mindroom.tool_system.authoring import Toolkit, tool
 
 __all__ = ["BaiduSearchTools"]

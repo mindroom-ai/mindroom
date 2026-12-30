@@ -11,11 +11,13 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 from contextlib import aclosing
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
+import httpx
 import pytest
 from structlog.testing import capture_logs
 
@@ -68,6 +70,7 @@ from mindroom.timing import DispatchPipelineTiming
 from mindroom.tool_system.events import FailedReply
 from mindroom.tool_system.runtime_context import current_execution_identity
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from mindroom.tools.serper import serper_tools
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call
 from tests.history_helpers import _completed_team_run, _team_session
 from tests.providers.anthropic_family_support import (
@@ -130,11 +133,12 @@ def _team(
     general: Sequence[Sequence[ScriptStep]] = (),
     research: Sequence[Sequence[ScriptStep]] = (),
     members: Sequence[str] = ("general",),
+    team_name: str | None = None,
     mode: TeamMode = TeamMode.COORDINATE,
     approval_rules: Sequence[ApprovalRuleConfig] = (),
     agents: dict[str, dict[str, Any]] | None = None,
 ) -> TeamTurn:
-    """Build an ad hoc team of ``members``: ``general`` runs on ``general-model``, ``research`` on ``research-model``.
+    """Build a team of ``members``: ``general`` runs on ``general-model``, ``research`` on ``research-model``.
 
     The leader of an ad hoc team runs on ``default``; ``agents`` adds or replaces agent configs.
     """
@@ -154,6 +158,9 @@ def _team(
             },
             **(agents or {}),
         },
+        teams={team_name: {"display_name": "Squad", "role": "Answers.", "agents": list(members)}}
+        if team_name
+        else None,
         models=("default", "general-model", "research-model"),
     )
     team = build_team_turn(
@@ -161,6 +168,7 @@ def _team(
         monkeypatch,
         authored,
         members=members,
+        team_name=team_name,
         scripts={"default": leader, "general-model": general, "research-model": research},
         mode=mode,
     )
@@ -278,6 +286,7 @@ async def test_a_member_that_fails_to_build_is_a_failed_delegation_the_leader_re
         members=("general", "research"),
     )
 
+    team.config.debug.log_llm_requests = True
     with capture_logs() as logs, patch("mindroom.teams.members.create_agent", side_effect=_research_fails_to_build):
         text = await team.reply(stream=stream, show_tool_calls=False)
 
@@ -294,6 +303,10 @@ async def test_a_member_that_fails_to_build_is_a_failed_delegation_the_leader_re
     assert any(frame.endswith("(_research_fails_to_build)") for frame in warning["error_frames"])
     assert "exc_info" not in warning
     assert "research is misconfigured" not in repr(warning)
+
+    [finished] = [event for event in logs if event["event"] == "team_response_completed"]
+    assert "response_shape" in finished
+    assert "response_text" not in finished
 
 
 @pytest.mark.asyncio
@@ -1573,6 +1586,63 @@ async def test_ordinary_team_logs_keep_the_prompt_and_reply_shapes(
             "response_shape": {"chars": len(reply), "lines": 9, "triple_backticks": 2, "ascii": False},
         },
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("team_name", [None, "squad"], ids=["ad-hoc", "configured"])
+@pytest.mark.parametrize("veto", [False, True], ids=["permitted", "mixed"])
+async def test_ordinary_team_text_requires_every_member_to_allow_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    team_name: str | None,
+    *,
+    veto: bool,
+) -> None:
+    """Even a member who never runs can veto the team's text and tools under its policy scope."""
+    prompt = "Synthetic team prompt api_key=synthetic-input-secret"
+    answer_text = "Synthetic team reply api_key=synthetic-output-secret"
+    query = "Synthetic search query"
+
+    async def touch(_self: ProbeToolkit, label: str) -> str:
+        return serper_tools()(api_key="test-key").serper("web", query=label)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert json.loads(request.content)["q"] == query
+        return httpx.Response(200, json={})
+
+    monkeypatch.setattr(ProbeToolkit, "touch", touch)
+    team = _team(
+        tmp_path,
+        monkeypatch,
+        leader=[delegate("member", "general", "Search."), answer(answer_text)],
+        general=[calls(tool_call("touch", "call-search", label=query)), answer("Searched.")],
+        members=("general", "research"),
+        team_name=team_name,
+    )
+    team.config.debug.log_llm_requests = True
+    team.config.agents["research"].log_llm_requests = not veto
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client, capture_logs() as logs:
+        monkeypatch.setattr(httpx, "post", client.post)
+        reply = await team.respond(message=prompt)
+
+    assert reply.endswith(answer_text)
+    [searched] = [event for event in logs if event["event"] == "Searching via Serper"]
+    [started] = [event for event in logs if event["event"] == "executing_team_response"]
+    [finished] = [event for event in logs if event["event"] == "team_response_completed"]
+    assert "synthetic-input-secret" not in repr(started)
+    assert "synthetic-output-secret" not in repr(finished)
+    for event, field, text in (
+        (searched, "query", query),
+        (started, "prompt", "Synthetic team prompt api_key=***redacted***"),
+        (finished, "response", "Synthetic team reply api_key=***redacted***"),
+    ):
+        if veto:
+            assert f"{field}_shape" in event
+            assert f"{field}_text" not in event
+        else:
+            assert f"{field}_shape" not in event
+            assert text in event[f"{field}_text"]
 
 
 @pytest.mark.asyncio

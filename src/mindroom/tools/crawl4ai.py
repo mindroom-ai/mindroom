@@ -13,7 +13,8 @@ from mindroom.browser.destination_proxy import (
     browser_egress,
 )
 from mindroom.browser.fetch_guard import continue_or_abort_browser_fetch
-from mindroom.logging_config import get_logger, text_log_field
+from mindroom.logging_config import get_logger
+from mindroom.logging_text import text_log_field
 from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
 from mindroom.server_fetch_url import validate_server_fetch_url
 from mindroom.tool_system.authoring import Toolkit

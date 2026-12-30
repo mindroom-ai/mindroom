@@ -9,7 +9,7 @@ leader hooks and storage, yielding raw events rather than a reply document.
 
 from __future__ import annotations
 
-from contextlib import aclosing, contextmanager
+from contextlib import aclosing, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -39,9 +39,15 @@ from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.hooks.enrichment import render_enrichment_block, render_system_enrichment_block
 from mindroom.llm.messages import Message, render_transient_context, wake_prompt_event
 from mindroom.llm.provider import ModelRequest, RequestOverrides
-from mindroom.llm.request_context import RequestAttribution, bind_llm_request_log_context
+from mindroom.llm.request_context import (
+    RequestAttribution,
+    bind_llm_request_log_context,
+    bind_logging_config,
+    has_bound_logging_config,
+)
 from mindroom.llm.runs import RunStatus, TeamRunRecord, run_tool_executions
-from mindroom.logging_config import exception_log_fields, get_logger, text_log_field
+from mindroom.logging_config import exception_log_fields, get_logger
+from mindroom.logging_text import text_log_field
 from mindroom.loop_hooks import HookTurn, leader_loop_hooks, offered_tool_output_version
 from mindroom.metadata_merge import deep_merge_metadata
 from mindroom.model_usage import context_input_tokens_from_counts
@@ -878,10 +884,14 @@ class _TeamTurn:
             replayable_text = silent_answer
         elif self.ctx.owner_run is not None:
             replayable_text = attempt.presentation.without_no_report_labels(replayable_text)
+        # A successful leader can render a failed member's exception in the reply document.
+        has_failure = record.status is not RunStatus.completed or any(
+            member.status is not RunStatus.completed for member in record.ended_member_runs
+        )
         logger.info(
             "team_response_completed",
             agents=attempt.members.display_names,
-            **text_log_field("response", rendered),
+            **text_log_field("response", rendered, shape_only=has_failure),
         )
         return CompletedAttempt(
             response_text=terminal if terminal and terminal != shown else ("" if shown is not None else rendered),
@@ -1029,6 +1039,7 @@ def team_response_stream(
     def turn_scope() -> Iterator[None]:
         with (
             live_config_context(lambda: spec.orchestrator.config),
+            nullcontext() if has_bound_logging_config() else bind_logging_config(lambda: spec.orchestrator.config),
             team_ai_policy_scope(config, spec.agent_names, team_name=spec.configured_team_name),
         ):
             yield

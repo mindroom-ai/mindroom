@@ -7400,6 +7400,7 @@ depends_on = [
     "mindroom.background_tasks",
     "mindroom.error_handling",
     "mindroom.logging_config",
+    "mindroom.logging_text",
     "mindroom.system_prompt",
     "mindroom.timing",
     "mindroom.history.tool_output_lookup",
@@ -7443,6 +7444,7 @@ depends_on = [
     "mindroom.providers.registry",
     "mindroom.teams.spec",
     "mindroom.logging_config",
+    "mindroom.logging_text",
 ]
 visibility = [
     "mindroom.response_runner",
@@ -8243,6 +8245,7 @@ depends_on = [
     "mindroom.matrix.client_delivery",
     "mindroom.matrix.message_builder",
     "mindroom.logging_config",
+    "mindroom.logging_text",
     "mindroom.matrix.provenance",
 ]
 
@@ -11531,6 +11534,7 @@ depends_on = ["mindroom.tool_system.events", "mindroom.tool_system.tool_function
 visibility = [
     "mindroom.api.run_service",
     "mindroom.custom_tools.code_mode",
+    "mindroom.logging_text",
     "mindroom.reply_scope",
     "mindroom.tool_jobs.execution",
     "mindroom.tool_jobs.runtime",
@@ -13760,7 +13764,7 @@ from = ["mindroom.tool_system.runtime_context"]
 [[interfaces]]
 from = ["mindroom.tool_system.runtime_context"]
 expose = ["logging_runtime_config"]
-visibility = ["mindroom.ai", "mindroom.providers.registry", "mindroom.tool_system.tool_hooks"]
+visibility = ["mindroom.ai", "mindroom.logging_text", "mindroom.providers.registry", "mindroom.tool_system.tool_hooks"]
 
 [[interfaces]]
 expose = ["live_config_context"]
@@ -19760,6 +19764,7 @@ depends_on = [
     "mindroom.tool_system.tool_function",
     "mindroom.tools.native_helpers",
     "mindroom.logging_config",
+    "mindroom.logging_text",
 ]
 
 [[modules]]
@@ -19871,6 +19876,7 @@ depends_on = [
     "mindroom.tool_system.registration",
     "mindroom.browser.fetch_guard",
     "mindroom.logging_config",
+    "mindroom.logging_text",
     "mindroom.runtime_env_policy",
     "mindroom.server_fetch_url",
     "mindroom.browser.destination_proxy",
@@ -20002,6 +20008,7 @@ depends_on = [
     "mindroom.tool_system.registration",
     "mindroom.tools.native_helpers",
     "mindroom.logging_config",
+    "mindroom.logging_text",
 ]
 
 [[modules]]
@@ -20608,6 +20615,7 @@ depends_on = [
     "mindroom.tool_system.registration",
     "mindroom.tools.native_helpers",
     "mindroom.logging_config",
+    "mindroom.logging_text",
 ]
 
 [[modules]]
@@ -20896,7 +20904,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.custom_tools.arxiv"
-depends_on = ["mindroom.tool_system.authoring", "mindroom.logging_config"]
+depends_on = ["mindroom.tool_system.authoring", "mindroom.logging_config", "mindroom.logging_text"]
 
 [[modules]]
 path = "mindroom.custom_tools.atlassian"
@@ -20942,7 +20950,7 @@ visibility = ["mindroom.custom_tools.atlassian", "mindroom.tool_system.atlassian
 
 [[modules]]
 path = "mindroom.custom_tools.baidusearch"
-depends_on = ["mindroom.tool_system.authoring", "mindroom.logging_config"]
+depends_on = ["mindroom.tool_system.authoring", "mindroom.logging_config", "mindroom.logging_text"]
 
 [[modules]]
 path = "mindroom.custom_tools.browser"
@@ -21060,7 +21068,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.custom_tools.ddgs_search"
-depends_on = ["mindroom.tool_system.authoring", "mindroom.tools.native_helpers", "mindroom.logging_config"]
+depends_on = ["mindroom.tool_system.authoring", "mindroom.tools.native_helpers", "mindroom.logging_config", "mindroom.logging_text"]
 visibility = ["mindroom.tools.duckduckgo", "mindroom.tools.googlesearch"]
 
 [[modules]]
@@ -21416,7 +21424,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.custom_tools.pubmed"
-depends_on = ["mindroom.tool_system.authoring", "mindroom.logging_config"]
+depends_on = ["mindroom.tool_system.authoring", "mindroom.logging_config", "mindroom.logging_text"]
 
 [[modules]]
 path = "mindroom.custom_tools.code_mode"
@@ -21512,11 +21520,11 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.custom_tools.serpapi"
-depends_on = ["mindroom.tool_system.authoring", "mindroom.logging_config"]
+depends_on = ["mindroom.tool_system.authoring", "mindroom.logging_config", "mindroom.logging_text"]
 
 [[modules]]
 path = "mindroom.custom_tools.serper"
-depends_on = ["mindroom.tool_system.authoring", "mindroom.tools.native_helpers", "mindroom.logging_config"]
+depends_on = ["mindroom.tool_system.authoring", "mindroom.tools.native_helpers", "mindroom.logging_config", "mindroom.logging_text"]
 
 [[modules]]
 path = "mindroom.custom_tools.shared_directories"
@@ -21733,7 +21741,7 @@ depends_on = ["mindroom.tool_system.authoring", "mindroom.logging_config", "mind
 
 [[modules]]
 path = "mindroom.custom_tools.wikipedia"
-depends_on = ["mindroom.tool_system.authoring", "mindroom.logging_config"]
+depends_on = ["mindroom.tool_system.authoring", "mindroom.logging_config", "mindroom.logging_text"]
 
 [[modules]]
 path = "mindroom.custom_tools.youtube"
@@ -22797,6 +22805,16 @@ depends_on = [
 [[modules]]
 path = "mindroom.logging_config"
 depends_on = ["mindroom.redaction"]
+
+[[modules]]
+path = "mindroom.logging_text"
+depends_on = [
+    "mindroom.ai_policy",
+    "mindroom.logging_config",
+    "mindroom.redaction",
+    "mindroom.tool_system.call_record",
+    "mindroom.tool_system.runtime_context",
+]
 
 [[modules]]
 path = "mindroom.managed_avatars"

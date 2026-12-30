@@ -16,7 +16,7 @@ from mindroom.hooks.context import CustomEventContext, HookBindings, HookContext
 from mindroom.hooks.execution import emit, judgment_observation
 from mindroom.hooks.types import validate_event_name
 from mindroom.judgment.observation import bind_judgment_observer
-from mindroom.llm.request_context import current_logging_config
+from mindroom.llm.request_context import current_logging_config, has_bound_logging_config
 from mindroom.logging_config import get_logger
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.context_bound_streams import context_bound_async_stream
@@ -785,9 +785,12 @@ def live_runtime_config() -> Config | None:
     return provider() if provider is not None else None
 
 
-def logging_runtime_config() -> Config | None:
+def logging_runtime_config(*, fallback_if_unpublished: bool = True) -> Config | None:
     """Read the current logging policy without changing which config authorizes the operation."""
-    return current_logging_config() or live_runtime_config()
+    published = current_logging_config()
+    if published is not None or (not fallback_if_unpublished and has_bound_logging_config()):
+        return published
+    return live_runtime_config()
 
 
 def require_tool_runtime_context() -> ToolRuntimeContext:

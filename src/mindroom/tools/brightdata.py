@@ -9,7 +9,8 @@ from urllib.parse import quote
 from uuid import uuid4
 
 from mindroom.llm.media import Image
-from mindroom.logging_config import get_logger, text_log_field
+from mindroom.logging_config import get_logger
+from mindroom.logging_text import text_log_field
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.declarations import (
     ConfigField,
