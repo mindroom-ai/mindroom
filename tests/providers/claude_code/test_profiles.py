@@ -29,6 +29,7 @@ from mindroom.usage.provider_analytics import attribute_7d_usage
 from mindroom.usage.provider_limits import get_provider_usage_snapshot
 from mindroom.usage.provider_usage_scan import scan_provider_usage
 from mindroom.usage.stats import UsageDailyBreakdownRow, UsageModelBreakdownRow
+from tests.fakes.summary_model import formatted_summary
 from tests.providers.claude_code.support import CONVERSATION, fake_cli, text_turn, user
 from tests.support.sessions import persist_runs
 
@@ -162,7 +163,7 @@ async def test_compaction_only_switches_profiles_with_an_authored_fallback(
         tmp_path,
         profiles={
             str(primary): {"account": {"tokenSource": "none"}},
-            str(backup): {"turns": [text_turn("Backup summary.")]},
+            str(backup): {"turns": [text_turn(formatted_summary("Backup summary."))]},
         },
     )
     summary = cli.model(config_dir=str(primary)).model_copy(
@@ -204,7 +205,7 @@ async def test_compaction_only_switches_profiles_with_an_authored_fallback(
     )
     runs = [RunRecord(run_id="run", status=RunStatus.completed, messages=[user("Summarize this.")])]
     if authored:
-        assert await summarize_runs(summarizer, None, runs) == ("Backup summary.", "reply")
+        assert await summarize_runs(summarizer, None, runs) == (formatted_summary("Backup summary."), "reply")
     else:
         with pytest.raises(AuthenticationFailed, match="not signed in"):
             await summarize_runs(summarizer, None, runs)
