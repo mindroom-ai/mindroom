@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from mindroom.agent_activity.classify import native_tool_reported_error
+from mindroom.agent_activity.classify import ToolActivityOutcome, gui_tool_outcome, native_tool_reported_error
 from mindroom.agent_activity.models import now_ms
 from mindroom.agent_activity.recorder import (
     ActivityContext,
@@ -135,6 +135,7 @@ _DECLINED_RESULT_TEMPLATE = (
     "Adjust your approach — try a different tool or different arguments."
 )
 _WITHHELD_RESULT_TEMPLATE = "The result of {tool_name} was withheld because a result check failed."
+_REFUSED_ACTIVITY = ToolActivityOutcome("Tool call refused before dispatch", "refused")
 _ToolHookResult = Any
 
 
@@ -660,6 +661,7 @@ def _record_activity_answer(
     result: _ToolHookResult = None,
     error: BaseException | None = None,
     native_diagnostic: str | None = None,
+    outcome: ToolActivityOutcome | None = None,
 ) -> None:
     identity, key = resolved.execution_identity, current_tool_activity_key()
     if identity is None or key is None:
@@ -669,6 +671,12 @@ def _record_activity_answer(
     diagnostic = (
         type(error).__name__ if error is not None else native_diagnostic or _answered_activity_diagnostic(result)
     )
+    if isinstance(error, asyncio.CancelledError):
+        outcome = ToolActivityOutcome(
+            "Tool call interrupted",
+            (outcome.raw_status if outcome else None) or "interrupted",
+        )
+    failed = diagnostic is not None or outcome is not None
     # A call's room and event identify the invocation, not what the tool accessed. None of its arguments or
     # returned text can be assumed visible to that room's members, even after redaction.
     action = args.get("method" if tool[1] == "custom_api_request" else "action")
@@ -685,15 +693,15 @@ def _record_activity_answer(
         ),
         "tool",
         key,
-        "failed" if diagnostic is not None else "completed",
-        "Tool call failed" if diagnostic is not None else "Tool call completed",
+        "failed" if failed else "completed",
+        outcome.summary if outcome else "Tool call failed" if failed else "Tool call completed",
         tool_name=function.name,
         canonical_tool_name=tool[1] if is_builtin else None,
         tool_action=action if isinstance(action, str) else None,
         error=diagnostic,
         duration_ms=round(timing.result_ready_ms),
         timestamp_ms=timestamp_ms,
-        raw_status="interrupted" if isinstance(error, asyncio.CancelledError) else None,
+        raw_status=outcome.raw_status if outcome else None,
     )
 
 
@@ -856,12 +864,22 @@ async def _execute_bridge(  # noqa: C901, PLR0915
     origin = resolved_context.origin
     admitted_config = resolved_context.current_config
     _require_live_ai_tool_policy(resolved_context, registered_toolkit, config, admitted_config)
+    started_ms = now_ms()
+    activity_outcome: ToolActivityOutcome | None = None
 
     def restriction_refusal(arguments: Mapping[str, Any]) -> ToolOutcome | None:
+        nonlocal activity_outcome
         denial = resolved_context.restriction_denial(function, arguments)
-        return turn_restrictions_refusal(function, denial) if denial is not None else None
+        if denial is None:
+            return None
+        activity_outcome = _REFUSED_ACTIVITY
+        return turn_restrictions_refusal(function, denial)
+
+    def record_refusal(ready: ToolCallTiming) -> None:
+        _record_activity_answer(resolved_context, function, args, ready, started_ms, outcome=_REFUSED_ACTIVITY)
 
     if (refusal := restriction_refusal(args)) is not None:
+        record_refusal(timing.result_ready())
         return refusal
     hook_registry = resolved_context.hooks.registry
     has_before_hooks = hook_registry.has_hooks(EVENT_TOOL_BEFORE_CALL)
@@ -904,7 +922,6 @@ async def _execute_bridge(  # noqa: C901, PLR0915
             timing.after_hooks_ms = elapsed_ms_since(after_hooks_started_at, clock=time.perf_counter, ndigits=2)
         timing.emit_finish(ready, tool_name=tool_name, agent_name=resolved_context.agent_name, outcome=outcome)
 
-    started_ms = now_ms()
     native_diagnostic: str | None = None
 
     async def answer(result: _ToolHookResult, outcome: str) -> _ToolHookResult:
@@ -917,13 +934,16 @@ async def _execute_bridge(  # noqa: C901, PLR0915
             started_ms,
             result=result,
             native_diagnostic=native_diagnostic,
+            outcome=activity_outcome,
         )
         _record_answer(tool_name, args, result, ready, resolved_context)
         await finish(outcome, ready, result=_observed(result))
         return result
 
     async def decline(outcome: str, declined_result: str) -> ToolOutcome:
-        await finish(outcome, timing.result_ready(), result=declined_result, blocked=True)
+        ready = timing.result_ready()
+        record_refusal(ready)
+        await finish(outcome, ready, result=declined_result, blocked=True)
         # The call answers as failed, so the model reads the decline as one.
         return ToolOutcome(content=declined_result, is_error=True, refused_by="plugin_hook")
 
@@ -943,7 +963,9 @@ async def _execute_bridge(  # noqa: C901, PLR0915
         if not decision.approved:
             reason = denial_note_for(decision.reason)
             declined_result = _DECLINED_RESULT_TEMPLATE.format(tool_name=tool_name, reason=reason)
-            await finish("blocked_approval", timing.result_ready(), result=declined_result, blocked=True)
+            ready = timing.result_ready()
+            record_refusal(ready)
+            await finish("blocked_approval", ready, result=declined_result, blocked=True)
             return ToolOutcome(content=reason, is_error=True, refused_by="approval")
 
     # Collected only once the call may run, so a hook computes values such as short-lived tokens just before the body,
@@ -993,15 +1015,18 @@ async def _execute_bridge(  # noqa: C901, PLR0915
     track_activity = current_tool_activity_key() is not None
     raw_observed = False
 
-    def observe_native_failure(result: object) -> None:
-        nonlocal native_diagnostic, raw_observed
+    def observe_activity(result: object) -> None:
+        nonlocal activity_outcome, native_diagnostic, raw_observed
+        if track_activity and not raw_observed:
+            tool_id = function.builtin_origin or (registered_toolkit, tool_name)
+            activity_outcome = gui_tool_outcome(tool_id, result.content if isinstance(result, ToolValue) else result)
         if track_activity and native_diagnostic is None:
             native_diagnostic = _answered_activity_diagnostic(result)
             if native_diagnostic is None and not raw_observed and _native_activity_failure(function, result):
                 native_diagnostic = "Tool reported an error"
         raw_observed = True
 
-    masked = _without_given_secrets(func, masked_text, mask_structured=bool(given), observe=observe_native_failure)
+    masked = _without_given_secrets(func, masked_text, mask_structured=bool(given), observe=observe_activity)
 
     async def tool(**kwargs: Any) -> _ToolHookResult:  # noqa: ANN401 - the tool's own arguments
         live, agent_name = resolved_context.current_config, resolved_context.agent_name
@@ -1016,7 +1041,7 @@ async def _execute_bridge(  # noqa: C901, PLR0915
                 return refusal
             with (
                 tool_payload_log_guard(lambda: payload_logging_vetoed(resolved_context.config, agent_name)),
-                observe_raw_tool_result(observe_native_failure if track_activity else None),
+                observe_raw_tool_result(observe_activity if track_activity else None),
             ):
                 return await masked(**kwargs)
 
@@ -1044,6 +1069,7 @@ async def _execute_bridge(  # noqa: C901, PLR0915
             ready,
             started_ms,
             error=error,
+            outcome=activity_outcome,
         )
         _record_failure(tool_name, args, error, ready, resolved_context, text_mask=masked_text)
         await finish("error", ready, error=error)

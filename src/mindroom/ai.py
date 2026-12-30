@@ -53,7 +53,7 @@ from mindroom.entity_resolution import entity_identity_registry
 from mindroom.error_handling import empty_response_error_info, log_reply_error, model_error_labels
 from mindroom.execution_preparation import (
     prepare_execution_context,
-    prepared_history_with_scheduled_limit,
+    restore_prepared_history,
     transient_turn_messages,
 )
 from mindroom.failure_text import failure_text
@@ -62,7 +62,7 @@ from mindroom.history.context_gauge import context_meter_instructions
 from mindroom.history.interrupted_replay import TurnInput, stored_turn_input
 from mindroom.history.mid_turn_compaction import without_run_usage
 from mindroom.history.native import restore_native_history, with_native_history
-from mindroom.history.replay import compaction_marker, configured_replay_plan
+from mindroom.history.replay import compaction_marker
 from mindroom.history.runtime import note_prepared_history_timing
 from mindroom.history.session_context import ScopeSessionContext, load_scope_session
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
@@ -1394,19 +1394,13 @@ async def _prepare_paused_agent_run(
         restamp_derived_turn_restrictions(metadata, tool_context.turn_restrictions)
         record = replace(record, metadata=metadata)
     turn_input = stored_turn_input(record.messages)
-    history = PreparedHistoryState(
-        replay_plan=configured_replay_plan(
-            history_settings=build.history_settings,
-            estimated_tokens=0,
-            add_history_to_context=paused.replay_history,
-        ),
-        replays_persisted_history=paused.replay_history,
-        native_history=None,
-        prepared_context_tokens=prepared_context_tokens_from_metadata(metadata),
-        pruned_tool_output_version=offered_tool_output_version(build.spec),
+    history = restore_prepared_history(
+        build.history_settings,
+        metadata,
+        turn_input,
+        replay_history=paused.replay_history,
+        scheduled_history_budget=ctx.scheduled_history_budget,
     )
-    if (budget := ctx.scheduled_history_budget) is not None:
-        history = prepared_history_with_scheduled_limit(history, budget.limit - len(turn_input.context))
     native = restore_native_history(
         build.spec.model,
         persisted_run=record,
@@ -1460,9 +1454,14 @@ async def _prepare_paused_agent_run(
             build=build,
             spec=build.spec,
             runtime_model_name=model_name,
-            prepared_history=replace(history, native_history=native),
+            prepared_history=replace(
+                history,
+                native_history=native,
+                prepared_context_tokens=prepared_context_tokens_from_metadata(metadata),
+                pruned_tool_output_version=offered_tool_output_version(build.spec),
+            ),
             turn_input=turn_input,
-            prompt_id=None,
+            prompt_id=turn_input.prompt.id if turn_input.prompt is not None else None,
             prompt_text=turn_input.prompt_text or "",
             cli_context=minimal_context_documents(
                 build,

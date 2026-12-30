@@ -1660,19 +1660,26 @@ async def test_startup_adopts_attachments_without_loading_current_records(tmp_pa
     good = _write(attachments / "good.json", legacy)
     bad = _write(attachments / "bad.json", {**legacy, "content_sha256": "wrong"})
     current = _write(attachments / "current.json", {**legacy, "local_path": str(root / "incoming_media" / "current")})
-    broken = attachments / "broken.json"
-    broken.write_text("{", encoding="utf-8")
+    malformed = {
+        "broken": b"{",
+        "invalid_utf8": b"\xff",
+        "array_kind": json.dumps({**legacy, "kind": []}).encode(),
+        "object_kind": json.dumps({**legacy, "kind": {}}).encode(),
+    }
+    for name, data in malformed.items():
+        (attachments / f"{name}.json").write_bytes(data)
     outside = _write(tmp_path / "outside.json", legacy)
     (attachments / "linked.json").symlink_to(outside)
 
     with patch("mindroom.attachments.storage._recover_attachment_record", wraps=_recover_attachment_record) as recover:
-        await prepare_runtime_storage(paths)
+        assert not await prepare_runtime_storage(paths)
     assert {call.args[1] for call in recover.call_args_list} == {"good", "bad"}
     retained = Path(json.loads(good.read_bytes())["local_path"])
     assert retained.parent == root / "incoming_media"
     assert retained.read_bytes() == source.read_bytes()
     assert not bad.exists()
-    assert broken.read_bytes() == b"{"
+    for name, data in malformed.items():
+        assert (attachments / f"{name}.json").read_bytes() == data
     assert json.loads(outside.read_bytes()) == legacy
     mtimes = [path.stat().st_mtime_ns for path in (good, current, outside)]
     _attachment_receipt(root).unlink()

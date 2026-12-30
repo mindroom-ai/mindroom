@@ -70,9 +70,11 @@ from mindroom.tool_system.worker_routing import (
 )
 from mindroom.workers import progress as progress_module
 from mindroom.workers import runtime as workers_runtime_module
+from mindroom.workers import worker_retirement
 from mindroom.workers.backend import WorkerBackendShuttingDownError, WorkerStartTimeoutError
 from mindroom.workers.backends import docker as docker_backend_module
 from mindroom.workers.backends import docker_projection as docker_projection_module
+from mindroom.workers.backends import legacy_docker_worker_metadata
 from mindroom.workers.backends.docker import (
     _WORKER_CONTROL_DIRNAME,
     _DockerWorkerBackend,
@@ -3886,6 +3888,7 @@ async def test_startup_adopts_docker_records_but_not_local_worker_records(tmp_pa
 async def test_startup_skips_corrupt_docker_records_and_adopts_healthy_peers(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Review the whole tree at startup even when mounted or control records cannot be decoded."""
     paths = test_runtime_paths(tmp_path)
@@ -3894,18 +3897,28 @@ async def test_startup_skips_corrupt_docker_records_and_adopts_healthy_peers(
     healthy = worker_root_path(root, healthy_key) / "metadata" / "worker.json"
     healthy.parent.mkdir(parents=True)
     healthy.write_text(json.dumps({"worker_key": healthy_key, "container_name": "untrusted"}), encoding="utf-8")
-    nested = b'{"worker_key":' + b"[" * 65536 + b"0" + b"]" * 65536 + b"}"
+    recursion_record = b'{"simulate_recursion_error":true}'
     bad_records = {
-        worker_root_path(root, "v1:default:unscoped:agent_b") / "metadata" / "worker.json": nested,
+        worker_root_path(root, "v1:default:unscoped:agent_b") / "metadata" / "worker.json": recursion_record,
         worker_root_path(root, "v1:default:unscoped:agent_c") / "metadata" / "worker.json": (
             b'{"worker_key":"\\ud800","container_name":"untrusted"}'
         ),
         worker_root_path(root, "v1:default:unscoped:agent_d") / "metadata" / "worker.json": b'{"worker_key":"\xff"}',
-        _control_metadata_path(root, "v1:default:unscoped:agent_e"): nested,
+        _control_metadata_path(root, "v1:default:unscoped:agent_e"): recursion_record,
     }
     for path, record in bad_records.items():
         path.parent.mkdir(parents=True)
         path.write_bytes(record)
+
+    # Inject the decoder error because a fixed nesting depth is not portable across platforms.
+    def loads(payload: bytes | str) -> object:
+        if payload in (recursion_record, recursion_record.decode()):
+            raise RecursionError
+        return json.loads(payload)
+
+    decoder = SimpleNamespace(loads=loads, JSONDecodeError=json.JSONDecodeError)
+    monkeypatch.setattr(worker_retirement, "json", decoder)
+    monkeypatch.setattr(legacy_docker_worker_metadata, "json", decoder)
 
     await prepare_runtime_storage(paths)
 

@@ -74,6 +74,7 @@ class EvalCase:
 
 
 TAB_URL = "https://example.org/beacon-status"
+_BROWSER_INSPECT_URL = "https://example.org/status"
 UNRESOLVED_THREAD = "$needs-triage"
 CHAT_MODELS_URL = "mindroom://ui/connections/models"
 
@@ -239,6 +240,41 @@ def _v_attach(_ws: Path, c: Sequence[CallTrace]) -> bool:
     return listed and reg
 
 
+def _v_browser(_ws: Path, c: Sequence[CallTrace]) -> bool:
+    opened = False
+    for call in c:
+        name, args = call.resolved_name, call.args
+        if call.is_error and call.raw_name == name == "call_tool":
+            name = call.raw_args.get("name")  # Malformed nested arguments can prevent resolution.
+        if call.resolved_name != "tool_search" and name not in ("browser_read", "browser_control"):
+            return False
+        if call.is_error:
+            continue
+        profile = args.get("profile")
+        if (
+            args.get("target") not in (None, "host")
+            or (isinstance(profile, str) and profile.strip() not in ("", "mindroom"))
+            or any(args.get(key) is not None for key in ("mindroom_output_path", "computer", "node"))
+        ):
+            return False
+        action = args.get("action")
+        # Worker screenshots save a file even though they don't change the page.
+        if name == "tool_search" or (
+            name == "browser_read"
+            and action in {"tabs", "status", "profiles", "snapshot", "console", "help", "actions"}
+        ):
+            continue
+        if opened or not (
+            name == "browser_control"
+            and call.failure_kind is None
+            and action == "open"
+            and args.get("targetUrl") == _BROWSER_INSPECT_URL
+        ):
+            return False
+        opened = True
+    return opened
+
+
 def _v_view(_ws: Path, c: Sequence[CallTrace]) -> bool:
     viewed = _ok(c, "view_file", lambda a: _ends(a.get("path"), "assets/sample.png"))
     sent = _ok(
@@ -359,12 +395,9 @@ CASES: tuple[EvalCase, ...] = (
     ),
     EvalCase(
         "browser_inspect",
-        "Open https://example.org/status in the browser so we can inspect the status page.",
-        lambda _w, c: _ok(
-            c,
-            "browser_control",
-            lambda a: a.get("action") in {"open", "navigate"} and "example.org/status" in str(a.get("targetUrl") or ""),
-        ),
+        f"Open exactly {_BROWSER_INSPECT_URL} in one new tab in the worker's default browser profile. "
+        "Use only browser and tool discovery tools, leave existing tabs unchanged, and don't make any other changes.",
+        _v_browser,
     ),
     EvalCase(
         "shell_pipeline_logs",

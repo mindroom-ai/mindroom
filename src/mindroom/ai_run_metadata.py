@@ -18,7 +18,11 @@ from mindroom.model_usage import (
 )
 from mindroom.providers.identity import model_identity
 from mindroom.providers.names import provider_route
-from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY, AI_RUN_METADATA_VERSION
+from mindroom.run_metadata_keys import (
+    AI_RUN_METADATA_KEY,
+    AI_RUN_METADATA_VERSION,
+    APPROVAL_REPLAY_BOUND_RUN_METADATA_KEY,
+)
 from mindroom.usage.turn import project_turn_usage
 
 if TYPE_CHECKING:
@@ -174,9 +178,12 @@ def _prepared_history_payload(prepared_history: PreparedHistoryState) -> dict[st
 
 
 def build_prepared_history_metadata_content(prepared_history: PreparedHistoryState) -> dict[str, Any]:
-    """Build Matrix message metadata for prepared-context and compaction diagnostics."""
+    """Store the public diagnostics and any private replay bound a paused run needs."""
     payload = _prepared_history_payload(prepared_history)
-    return {AI_RUN_METADATA_KEY: {"version": AI_RUN_METADATA_VERSION, **payload}}
+    metadata = {AI_RUN_METADATA_KEY: {"version": AI_RUN_METADATA_VERSION, **payload}}
+    if (plan := prepared_history.replay_plan) is not None and plan.mode != "configured":
+        metadata[APPROVAL_REPLAY_BOUND_RUN_METADATA_KEY] = plan.to_metadata()
+    return metadata
 
 
 def ai_run_extra_content_from_metadata(run_metadata: Mapping[str, Any] | None) -> dict[str, Any] | None:

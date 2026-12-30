@@ -27,7 +27,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from mindroom import runtime_env_policy as _runtime_env_policy
 from mindroom.atomic_file import atomic_write_bytes_at
-from mindroom.credentials.environment import declared_credentials
+from mindroom.credentials.environment import declared_credentials, get_secret_from_env
 from mindroom.credentials.legacy_env_credentials import remove_environment_copies
 from mindroom.credentials.policy import CredentialPlacement, CredentialServicePolicy, credential_service_policy
 from mindroom.credentials.service_names import SERVICE_NAME_PATTERN, validate_service_name
@@ -626,6 +626,7 @@ class CredentialsManager:
         credentials_path: Path,
         *,
         fail_on_unreadable: bool = False,
+        live_env: tuple[str, RuntimePaths] | None = None,
     ) -> dict[str, Any] | None:
         try:
             saved = self._read_saved(normalized_service, credentials_path)
@@ -645,6 +646,15 @@ class CredentialsManager:
         if saved is not None:
             return saved
         declared = self._declared.get(normalized_service)
+        if live_env is not None:
+            variable, runtime_paths = live_env
+            key = runtime_credentials_manager_key(runtime_paths)
+            if (
+                key.declaring_env_digest is not None
+                and self.base_path == key.base_path
+                and (declared is None or declared.variable == f"{variable}_FILE")
+            ):
+                return {"api_key": get_secret_from_env(variable, runtime_paths)}
         return dict(declared.credentials) if declared is not None else None
 
     def save_credentials(self, service: str, credentials: dict[str, Any], *, replace_unreadable: bool = False) -> None:
@@ -741,18 +751,29 @@ class CredentialsManager:
                 removed.append(service)
         return _SavedDocumentsRemoval(removed=tuple(removed), unreadable=unreadable)
 
-    def get_api_key(self, service: str, key_name: str = "api_key") -> str | None:
-        """Get an API key for a service.
+    def get_api_key(
+        self,
+        service: str,
+        key_name: str = "api_key",
+        *,
+        live_env: tuple[str, RuntimePaths] | None = None,
+    ) -> str | None:
+        """Get an API key for a service, optionally rereading its mounted key file.
 
         Args:
             service: Name of the service (e.g., 'openai', 'anthropic')
             key_name: Name of the key field (default: 'api_key')
+            live_env: Provider variable and runtime context to use for a live mounted-key read.
 
         Returns:
             API key string, or None if not found or not stored as a string
 
         """
-        credentials = self.load_credentials(service)
+        if live_env is None:
+            credentials = self.load_credentials(service)
+        else:
+            normalized = validate_service_name(service)
+            credentials = self._load_credentials_file(normalized, self._credentials_file(normalized), live_env=live_env)
         if not credentials:
             return None
         value = credentials.get(key_name)
