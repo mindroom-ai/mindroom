@@ -197,14 +197,22 @@ def test_sandbox_runner_logs_uvicorn_info_to_stdout_and_warnings_to_stderr() -> 
     probe = """
 import logging.config
 
-from mindroom.api.sandbox_runner_app import _uvicorn_log_config
+from unittest.mock import patch
 
-logging.config.dictConfig(_uvicorn_log_config())
-logging.getLogger("uvicorn.error").info("Uvicorn running on http://0.0.0.0:8766")
-logging.getLogger("uvicorn.error").warning("Invalid HTTP request received.")
-logging.getLogger("uvicorn.error").error("Exception in ASGI application")
-logging.getLogger("uvicorn.access").info('%s - "%s %s HTTP/%s" %d', "10.0.0.1:5000", "GET", "/healthz?token=http-token", "1.1", 200)
-logging.getLogger("uvicorn.error").info('%s - "WebSocket %s" [accepted]', "10.0.0.1:5001", "/stream?token=ws-token")
+from mindroom.api import sandbox_runner_app
+
+
+def run(_app, *, log_config, **_kwargs):
+    logging.config.dictConfig(log_config)
+    logging.getLogger("uvicorn.error").info("Uvicorn running on http://0.0.0.0:8766")
+    logging.getLogger("uvicorn.error").warning("Invalid HTTP request received.")
+    logging.getLogger("uvicorn.error").error("Exception in ASGI application")
+    logging.getLogger("uvicorn.access").info('%s - "%s %s HTTP/%s" %d', "10.0.0.1:5000", "GET", "/healthz?token=http-token", "1.1", 200)
+    logging.getLogger("uvicorn.error").info('%s - "WebSocket %s" [accepted]', "10.0.0.1:5001", "/stream?token=ws-token")
+
+
+with patch.object(sandbox_runner_app.uvicorn, "run", run):
+    sandbox_runner_app._main()
 """
     result = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=True, timeout=120)
 

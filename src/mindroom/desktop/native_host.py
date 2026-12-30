@@ -58,7 +58,7 @@ from mindroom.desktop.native_protocol import (
 from mindroom.desktop.overlay import OverlayHost
 from mindroom.desktop.shell import DesktopApprovalInterlock
 from mindroom.file_locks import async_exclusive_file_lock
-from mindroom.logging_config import get_logger
+from mindroom.logging_config import get_logger, install_nio_log_filter
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
@@ -1880,6 +1880,7 @@ async def run_native_stdio(runtime_paths: RuntimePaths, *, helper_version: str) 
     """Run the packaged helper over inherited standard streams."""
     protocol_output = sys.stdout.buffer
     sys.stdout = sys.stderr
+    install_nio_log_filter()
     await _serve_native_stream(
         _NativeDesktopHost(runtime_paths, helper_version=helper_version),
         input_stream=sys.stdin.buffer,

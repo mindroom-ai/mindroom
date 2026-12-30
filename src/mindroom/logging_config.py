@@ -36,6 +36,7 @@ __all__ = [
     "current_log_file",
     "exception_frames",
     "get_logger",
+    "install_nio_log_filter",
     "setup_logging",
     "setup_stdout_logging",
     "setup_subprocess_logging",
@@ -227,6 +228,11 @@ def _install_runtime_log_filters() -> None:
     # Logger filters survive later dictConfig calls, including Uvicorn's own logging setup.
     logging.getLogger("uvicorn.access").addFilter(_scrub_request_record)
     logging.getLogger("uvicorn.error").addFilter(_scrub_request_record)
+    install_nio_log_filter()
+
+
+def install_nio_log_filter() -> None:
+    """Scrub nio's Olm diagnostics in a MindRoom-owned process without changing where it logs."""
     logging.getLogger("nio.crypto.log").addFilter(_scrub_olm_validation_record)
 
 
