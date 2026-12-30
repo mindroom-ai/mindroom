@@ -4079,7 +4079,12 @@ async def test_an_edit_of_a_queued_message_changes_what_its_turn_answers() -> No
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("original_mode", "raw_audio", "expected_mode"),
-    [(None, False, MidTurnMode.STEER), ("queue", False, MidTurnMode.QUEUE), ("steer", True, MidTurnMode.AUTO)],
+    [
+        (None, False, MidTurnMode.STEER),
+        ("queue", False, MidTurnMode.QUEUE),
+        (None, True, MidTurnMode.AUTO),
+        ("steer", True, MidTurnMode.STEER),
+    ],
 )
 @pytest.mark.parametrize("edited_mode", [None, "steer"])
 async def test_an_edit_of_a_queued_message_keeps_its_original_mid_turn_mode(
@@ -4127,18 +4132,33 @@ async def test_an_edit_of_a_queued_message_keeps_its_original_mid_turn_mode(
     assert dispatch.await_args.args[0].mid_turn_mode is expected_mode
 
 
-def test_textless_upload_keeps_auto_for_handoff() -> None:
-    """The steward's relay must not make a captionless upload directly steer its recipient."""
+@pytest.mark.parametrize(
+    ("sent_mode", "submission", "expected_mode"),
+    [
+        (None, None, MidTurnMode.AUTO),
+        ("unknown", None, MidTurnMode.AUTO),
+        ("steer", None, MidTurnMode.STEER),
+        ("steer", {"id": "album", "more": True}, MidTurnMode.AUTO),
+        ("queue", {"id": "album", "more": True}, MidTurnMode.QUEUE),
+    ],
+)
+def test_textless_upload_resolves_its_mode_for_handoff(
+    sent_mode: str | None,
+    submission: dict[str, object] | None,
+    expected_mode: MidTurnMode,
+) -> None:
+    """The batch carries each image's explicit mode or default, without steering for an open submission."""
     room = nio.MatrixRoom("!room:localhost", "@mindroom:localhost")
-    image = _image_event("$image:localhost", 1_774_019_700_000)
-    image.source["content"][MID_TURN_MODE_KEY] = "steer"
+    image = _image_event("$image:localhost", 1_774_019_700_000, submission=submission)
+    if sent_mode is not None:
+        image.source["content"][MID_TURN_MODE_KEY] = sent_mode
     facts = replace(make_ingress_facts(image.sender, source_kind=IMAGE_SOURCE_KIND), physical_sender_is_human=True)
     batch = build_prepared_turn(
         requester_coalescing_key(room.room_id, None, image.sender),
         [make_pending_event(image, room, source_kind=IMAGE_SOURCE_KIND, facts=facts)],
         queues_other_run=nothing_else_queued,
     )
-    assert batch.mid_turn_mode is MidTurnMode.AUTO
+    assert batch.mid_turn_mode is expected_mode
 
 
 def test_batch_facts_take_latest_evidence_priority_modality_and_deepest_hook_chain() -> None:
