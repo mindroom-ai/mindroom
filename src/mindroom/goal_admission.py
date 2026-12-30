@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from mindroom.event_journal.goals import Goal, GoalStore
     from mindroom.final_delivery import TurnEnding
     from mindroom.history.turn_recorder import TurnRecorder
-    from mindroom.participation import ParticipationGate
+    from mindroom.participation.gate import ParticipationGate
     from mindroom.reply_turn.request import ResponseRequest
 
 __all__ = ["admit_goal", "finish_goal_turn", "goal_eligible", "goal_start_refusal", "pause_interrupted_question"]

@@ -20,7 +20,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from mindroom.agent_loop.model_loop import EMPTY_REQUEST, NO_HOOKS, LoopHooks, SendRequest
+from mindroom.agent_loop.model_loop import EMPTY_REQUEST, NO_HOOKS, LoopHooks
 from mindroom.agent_loop.run import resume_agent, resumed_record, run_agent
 from mindroom.agent_loop.spec import AgentSpec, RunContext, UnstoredSession
 from mindroom.custom_tools.calculator import CalculatorTools
@@ -35,10 +35,10 @@ from mindroom.llm.errors import RateLimited
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.messages import COMPACTION_STATUS_KEY, CONTEXT_GAUGE_KEY, Message
 from mindroom.llm.provider import ModelIdentity, TextDelta, TurnCompleted, UsageReported
-from mindroom.llm.runs import RUN_SETUP_CANCELLED, RunRecord, RunStatus, ToolExecution
+from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.llm.usage import RunMetrics, TokenCounts
 from mindroom.media_inputs import MediaInputs
-from mindroom.providers.openai.responses_wire import ResponsesWire, conversation_digest, responses_request_kwargs
+from mindroom.providers.openai.responses_wire import ConversationDigest, ResponsesWire, responses_request_kwargs
 from mindroom.providers.openai.settings import ResponsesSettings
 from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.store import persist_to
@@ -452,15 +452,12 @@ async def test_cancellation_mid_stream_stores_a_cancelled_record_once_before_the
         saved.append(record.to_dict())
         writes.append("loop")
 
-    ctx = context()
-
     async def consume() -> None:
         try:
             async for _ in run_agent(
                 spec(model, toolkit(add)),
                 _prompt(),
-                ctx=ctx,
-                metadata={RUN_SETUP_CANCELLED: ctx.run_id},
+                ctx=context(),
                 persist=persist,
                 request_template=EMPTY_REQUEST,
             ):
@@ -478,7 +475,6 @@ async def test_cancellation_mid_stream_stores_a_cancelled_record_once_before_the
     assert writes == ["loop", "caller"]
     [stored] = saved
     assert stored["status"] == "CANCELLED"
-    assert RUN_SETUP_CANCELLED not in (stored.get("metadata") or {})
     assert "content" not in stored  # Nothing completed; no boilerplate text replaces the partial stream.
     assert [message["role"] for message in stored["messages"]] == ["system", "user", "assistant", "tool", "assistant"]
     assert stored["messages"][-1]["metrics"] == {"input_tokens": 50, "output_tokens": 2, "total_tokens": 52}
@@ -1438,7 +1434,7 @@ async def test_a_run_that_stopped_after_a_call_keeps_the_sent_meter_and_scope_su
     async def stamp_response() -> None:
         completed.message.provider_data = {
             "response_id": "resp_switch",
-            "mindroom_conversation_sha256": conversation_digest(model.requests[-1].messages),
+            "mindroom_conversation_sha256": ConversationDigest().through(model.requests[-1].messages),
         }
 
     model = ScriptedModel([[Await(stamp_response), *reply]])
@@ -1661,12 +1657,11 @@ async def test_a_run_reports_its_end_before_a_slow_close_finishes_and_the_close_
     assert [saved["status"] for saved in store.saved] == ["COMPLETED"]
 
 
-@pytest.mark.parametrize("ending", ["error", "cancel", "cancel-before-dispatch"])
+@pytest.mark.parametrize("ending", ["error", "cancel"])
 @pytest.mark.asyncio
 async def test_a_run_that_fails_or_is_cancelled_closes_what_it_connected_after_storing_its_record(ending: str) -> None:
     log: list[str] = []
     waiting = asyncio.Event()
-    before_dispatch = ending == "cancel-before-dispatch"
 
     async def end() -> None:
         log.append("request")
@@ -1676,31 +1671,22 @@ async def test_a_run_that_fails_or_is_cancelled_closes_what_it_connected_after_s
         waiting.set()
         await asyncio.Event().wait()
 
-    async def before_request(_state: object) -> SendRequest:
-        log.append("before request")
-        waiting.set()
-        await asyncio.Future()
-        return SendRequest()
-
     async def persist(record: RunRecord) -> None:
-        assert record.model_calls == (None if before_dispatch else 1)
-        assert (record.metadata or {}).get(RUN_SETUP_CANCELLED) == (record.run_id if before_dispatch else None)
         log.append(f"stored {record.status.value}")
 
     model = ScriptedModel([[Await(end)]])
     agent = spec(model, _connecting(log, toolkit(add, name="database")))
-    hooks = LoopHooks(before_request=(before_request,)) if before_dispatch else NO_HOOKS
-    events = run_agent(agent, _prompt(), ctx=context(), hooks=hooks, persist=persist, request_template=EMPTY_REQUEST)
-    task = asyncio.create_task(collect(events))
-    if ending != "error":
+    task = asyncio.create_task(
+        collect(run_agent(agent, _prompt(), ctx=context(), persist=persist, request_template=EMPTY_REQUEST)),
+    )
+    if ending == "cancel":
         await asyncio.wait_for(waiting.wait(), timeout=5)
         task.cancel()
     with pytest.raises(RateLimited if ending == "error" else asyncio.CancelledError):
         await task
 
     status = "ERROR" if ending == "error" else "CANCELLED"
-    request = "before request" if before_dispatch else "request"
-    assert log == ["database connect", request, f"stored {status}", "database close"]
+    assert log == ["database connect", "request", f"stored {status}", "database close"]
 
 
 @pytest.mark.asyncio

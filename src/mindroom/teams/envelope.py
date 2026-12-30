@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from mindroom.agent_loop.model_loop import ModelCallBudget
-from mindroom.agent_run_context import append_knowledge_availability_enrichment
 from mindroom.ai_policy import team_ai_policy_scope, with_ai_policy_scope
 from mindroom.ai_run_metadata import build_prepared_history_metadata_content, model_payload
 from mindroom.ai_runtime import reply_ended_for_follow_up
@@ -37,6 +36,7 @@ from mindroom.history.runtime import note_prepared_history_timing
 from mindroom.history.session_context import load_bound_scope_session
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.hooks.enrichment import render_enrichment_block, render_system_enrichment_block
+from mindroom.knowledge.enrichment import append_knowledge_availability_enrichment
 from mindroom.llm.messages import Message, render_transient_context, wake_prompt_event
 from mindroom.llm.provider import ModelRequest, RequestOverrides
 from mindroom.llm.request_context import RequestAttribution, bind_llm_request_log_context
@@ -93,7 +93,7 @@ from mindroom.tool_system.events import FailedReply, StructuredStreamChunk
 from mindroom.tool_system.runtime_context import detached_tool_scope, live_config_context
 from mindroom.tool_system.worker_routing import execution_channel
 from mindroom.turn_model import ModelScope, TurnModel, resolve_team_turn_models, resolve_turn_model
-from mindroom.usage.turn import turn_budget_quote, turn_members, with_prior_usage
+from mindroom.usage.turn import own_turn_budget_cost_usd, turn_members, with_prior_usage
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Mapping, Sequence
@@ -483,9 +483,9 @@ def detached_team_token_counts(record: TeamRunRecord) -> tuple[int, int]:
     return input_tokens, output_tokens
 
 
-def detached_team_budget_quote(record: TeamRunRecord | None, config: Config) -> Callable[[Config], float | None] | None:
-    """Report team-turn budget spend, treating unpriced models as free only for a completed turn."""
-    return turn_budget_quote(record, config, completed=record is not None and record.status is RunStatus.completed)
+def detached_team_cost_usd(record: TeamRunRecord | None, config: Config) -> float | None:
+    """Report completed team-turn budget spend, including its members but not delegated agents."""
+    return own_turn_budget_cost_usd(record, config)
 
 
 # ---------------------------------------------------------------------------
@@ -776,7 +776,6 @@ class _TeamTurn:
                         error_info=error_info,
                     ),
                     error_info=error_info,
-                    record=attempt.records.record,
                 ),
             )
             return
@@ -1097,7 +1096,7 @@ async def _team_response_stream(
 __all__ = [
     "TeamStreamChunk",
     "TeamTurnSpec",
-    "detached_team_budget_quote",
+    "detached_team_cost_usd",
     "detached_team_events",
     "detached_team_token_counts",
     "team_response_stream",

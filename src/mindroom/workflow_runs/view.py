@@ -17,7 +17,6 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from mindroom.live_frames.subagents import stop_stream
-from mindroom.live_frames.workflow import publish_run
 from mindroom.logging_config import get_logger
 from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
 from mindroom.redaction import redact_sensitive_text
@@ -35,6 +34,7 @@ from mindroom.workflow_runs.graph import (
 )
 from mindroom.workflow_runs.interactions import retry_question_cards
 from mindroom.workflow_runs.limits import run_usage
+from mindroom.workflow_runs.live_publisher import publish_run
 from mindroom.workflow_runs.models import (
     TERMINAL_RUN_STATES,
     UNSETTLED_NODE_STATES,

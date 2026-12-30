@@ -18,9 +18,8 @@ from mindroom.agent_loop.model_loop import ModelCallBudget
 from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import RunContext
 from mindroom.agent_loop.tools import PreparedTools
-from mindroom.agent_run_context import append_knowledge_availability_enrichment
 from mindroom.agents import agent_build_can_overlap_file_memory, create_agent
-from mindroom.ai_policy import agent_ai_policy_scope
+from mindroom.ai_policy import agent_ai_policy_scope, payload_logging_opted_out
 from mindroom.ai_run_metadata import (
     build_ai_run_metadata_content,
     build_prepared_history_metadata_content,
@@ -69,6 +68,7 @@ from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.history.types import HistoryScope, PreparedHistoryState
 from mindroom.hooks.context import HookBindings
 from mindroom.hooks.enrichment import render_enrichment_block, render_system_enrichment_block
+from mindroom.knowledge.enrichment import append_knowledge_availability_enrichment
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.messages import Message, is_parent_steering_message, render_transient_context, wake_prompt_event
@@ -112,7 +112,6 @@ from mindroom.response_turn import (
     TurnPartialSnapshot,
     TurnResume,
     TurnSinks,
-    attempt_budget_quote,
     build_llm_request_log_context,
     build_matrix_run_metadata,
     collect_streamed_response_content,
@@ -163,7 +162,12 @@ from mindroom.tool_system.events import (
     strip_matching_visible_tool_markers,
     with_stored_calls,
 )
-from mindroom.tool_system.runtime_context import current_plugins, detached_tool_scope, tool_runtime_context
+from mindroom.tool_system.runtime_context import (
+    current_plugins,
+    detached_tool_scope,
+    logging_runtime_config,
+    tool_runtime_context,
+)
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT
 from mindroom.turn_model import ModelScope, TurnModel, resolve_turn_model
 from mindroom.turn_restrictions import restamp_derived_turn_restrictions
@@ -274,14 +278,9 @@ class _AgentAttempt:
     metadata: dict[str, Any] | None
     prior_provider_calls: Decoded[ProviderCalls] = EMPTY_PROVIDER_CALLS
 
-    def preflight_record(self, session_id: str) -> RunRecord:
+    def preflight_record(self) -> RunRecord:
         """Expose carried usage without claiming this attempt sent a request."""
-        return RunRecord(
-            run_id=self.run_id,
-            session_id=session_id,
-            metadata=self.metadata,
-            prior_provider_calls=self.prior_provider_calls,
-        )
+        return RunRecord(run_id=self.run_id, metadata=self.metadata, prior_provider_calls=self.prior_provider_calls)
 
     def partial_snapshot(self) -> TurnPartialSnapshot:
         """Return what an interruption records of this attempt: its partial output, its run id, and its run's input.
@@ -316,7 +315,6 @@ class _StreamingAttemptState:
     finished: bool = False
     # Until a continued run passes on an event, its paused row stays its record.
     snapshot_ready: bool = True
-    refusal_metadata_record: RunRecord | None = None
     streamed_text: bool = False
     error: Exception | None = None
     login_fallback: FallbackLoginCapture = field(default_factory=FallbackLoginCapture)
@@ -1234,11 +1232,8 @@ async def _prepare_agent_and_prompt(  # noqa: PLR0915 - timing marks border the 
         history_message_count=len(execution.history),
         unseen_event_count=len(execution.unseen_event_ids),
     )
-    logger.debug(
-        "Prepared agent full prompt",
-        agent=agent_name,
-        full_prompt=execution.prompt_text,
-    )
+    if not payload_logging_opted_out(config, logging_runtime_config() or config, agent_name):
+        logger.debug("Prepared agent full prompt", agent=agent_name, full_prompt=execution.prompt_text)
     return _PreparedAgentPrompt(
         build=build,
         spec=replace(build.spec, system_messages=system_messages),
@@ -1437,19 +1432,14 @@ async def _prepare_paused_agent_run(
     ) -> AsyncIterator[RunEvent]:
         if paused.before_resume is not None:
             await paused.before_resume(build)
-        try:
-            validate_approval_tool_owners(
-                tool_owners_by_agent(build),
-                tuple(call for call in paused.calls if call.approved),
-                record.requirements,
-                runtime_paths,
-            )
-        except RuntimeError:
-            # Keep the existing failure metadata for a refused tool approval.
-            state.refusal_metadata_record = record
-            raise
+        validate_approval_tool_owners(
+            tool_owners_by_agent(build),
+            tuple(call for call in paused.calls if call.approved),
+            record.requirements,
+            runtime_paths,
+        )
         decisions = approval_decisions(paused.calls, record.requirements, runtime_paths)
-        events = resume_from_session(
+        return resume_from_session(
             inputs.spec,
             record,
             decisions,
@@ -1464,8 +1454,6 @@ async def _prepare_paused_agent_run(
             compaction_requests=inputs.run.compaction_requests,
             tool_output_reader=inputs.run.tool_output_reader,
         )
-        run.paused_resume_entered = True
-        return events
 
     return _AgentRunContext(
         turn=replace(ctx, agent_mode=build.surface.mode),
@@ -1721,10 +1709,6 @@ class TurnResult:
     subagent_cost: SubagentCost = field(default_factory=SubagentCost)
     stop_reason: LoopStopReason | Literal["completed", "error"] = "completed"
     model_calls: int = 0
-
-    def budget_quote(self, config: Config) -> Callable[[Config], float | None] | None:
-        """Prepare a live quote for the turn's own spend, without reading its reporting metadata."""
-        return attempt_budget_quote(self.completed or self.failed, config)
 
     @cached_property
     def run_metadata(self) -> dict[str, Any]:
@@ -2069,7 +2053,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
             sinks.live_ai_run if ctx.delegation_depth == 0 else None,
             config=config,
             prepared=prepared_run,
-            preflight=attempt.preflight_record(session_id) if paused is None else None,
+            preflight=attempt.preflight_record() if paused is None else None,
         )
         attempt_stream = _stream_agent_attempt_chunks(
             run_context=run_context,
@@ -2113,21 +2097,16 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                 )
                 # Below the text this attempt already streamed, the error starts a paragraph of its own.
                 shown = state.assistant_text
-                spent = record or (attempt.preflight_record(session_id) if paused is None else None)
-                metadata_record = spent or state.refusal_metadata_record
                 yield AttemptResolved(
                     HandledAttempt(
                         FailedReply(append_stream_text(shown, failure_text, separate=True)[len(shown) :], state.error),
                         build_run_metadata=_attempt_run_metadata_builder(
                             run_context,
-                            metadata_record,
+                            record if record is not None else attempt.preflight_record(),
                             RunStatus.error,
                             error_info=error_info,
-                        )
-                        if metadata_record is not None
-                        else None,
+                        ),
                         error_info=error_info,
-                        record=spent,
                     ),
                 )
             return

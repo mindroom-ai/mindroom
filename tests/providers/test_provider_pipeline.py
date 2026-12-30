@@ -2178,7 +2178,7 @@ async def test_request_log_records_the_request_and_its_usage(tmp_path: Path, *, 
     log = RequestLog(
         model_name="default",
         configured_provider="openai",
-        debug=DebugConfig(log_llm_requests=True, llm_request_log_dir=str(tmp_path)),
+        debug_config=lambda: DebugConfig(log_llm_requests=True, llm_request_log_dir=str(tmp_path)),
         storage_root=tmp_path / "unused",
     )
     request = ModelRequest(messages=[Message(role="system", content="Be brief."), _user()], tools=[_tool("search")])
@@ -2289,7 +2289,7 @@ def _request_log(tmp_path: Path, *, enabled: bool = True, provider: str = "opena
     return RequestLog(
         model_name="default",
         configured_provider=provider,
-        debug=DebugConfig(log_llm_requests=enabled, llm_request_log_dir=str(tmp_path) if enabled else None),
+        debug_config=lambda: DebugConfig(log_llm_requests=True, llm_request_log_dir=str(tmp_path)) if enabled else None,
         storage_root=tmp_path / "default",
     )
 

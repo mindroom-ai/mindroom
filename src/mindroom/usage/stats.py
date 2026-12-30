@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from functools import cache
 from typing import TYPE_CHECKING, Literal
 
+from mindroom.budgets.pricing import model_prices
 from mindroom.llm.usage import TokenCounts
 from mindroom.requester_identity import resolve_human_requester_alias
 from mindroom.usage.evidence import UNKNOWN_MODEL, BillableEvidence, ModelKey, stored_token_counts
@@ -29,7 +30,6 @@ from mindroom.usage.storage import SYSTEM_USAGE_ENTITY
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Mapping
-    from datetime import date
 
     from mindroom.budgets.pricing import PricedModel
     from mindroom.config.main import Config
@@ -477,12 +477,9 @@ class _DailyUsageAccumulator:
     buckets: dict[str, _Aggregate] = dataclass_field(default_factory=dict)
     model_buckets: dict[str, dict[tuple[str, str], _Aggregate]] = dataclass_field(default_factory=dict)
     unavailable_sources: set[str] = dataclass_field(default_factory=set)
-    booked_period: tuple[str, str] | None = None
-    booked: defaultdict[tuple[str, str], float] = dataclass_field(default_factory=lambda: defaultdict(float))
 
-    def add_run(self, entry: _ModelUsageEntry, *, source_path: str, session_id: str | None = None) -> None:
+    def add_run(self, entry: _ModelUsageEntry, *, source_path: str) -> None:
         run, evidence = entry
-        root_id = run.parent_run_id or run.run_id
         counted_models: set[tuple[str, str]] = set()
         for piece in evidence.dated_totals:
             if piece.created_at is None:
@@ -511,15 +508,6 @@ class _DailyUsageAccumulator:
             self.buckets.setdefault(day, _Aggregate())
             bucket = self.model_buckets.setdefault(day, {}).setdefault(piece.model, _Aggregate())
             bucket.cost_usd = (bucket.cost_usd or 0.0) + amount
-            if (
-                self.booked_period is not None
-                and self.booked_period[0] <= day < self.booked_period[1]
-                and session_id is not None
-                and run.kind == "run"
-                and root_id is not None
-                and run.requester_id is not None
-            ):
-                self.booked[session_id, root_id] += amount
             if savings is None:
                 bucket.cache_savings_incomplete = True
             else:
@@ -868,23 +856,18 @@ def collect_requester_daily_usage(
     config: Config,
     runtime_paths: RuntimePaths,
     since: float,
-    prices: Mapping[tuple[str, str], PricedModel],
-    period: tuple[date, date],
-) -> tuple[
-    dict[str | None, tuple[UsageDailyBreakdownRow, ...]],
-    UsageCoverage,
-    dict[str, dict[tuple[str, str], float]],
-]:
+    prices: Mapping[tuple[str, str], PricedModel] | None = None,
+) -> tuple[dict[str | None, tuple[UsageDailyBreakdownRow, ...]], UsageCoverage]:
     """Collect each canonical requester's daily usage by model across admin sources, with the scan's daily coverage.
 
     The rows and coverage equal the ``user_breakdown`` daily rows and the ``daily_coverage`` of
     ``collect_admin_usage(include_daily=True, since=since)``, without computing the report's other views.
-    Index only booked USD for ordinary runs in the requested period, grouped by session and root run.
+    ``prices`` overrides the config-derived rates applied to those rows.
     """
     scanned_sources: set[str] = set()
     unavailable_sources: set[str] = set()
     requester_days: dict[str | None, _DailyUsageAccumulator] = {}
-    booked_period = (period[0].isoformat(), period[1].isoformat())
+    prices = model_prices(config) if prices is None else prices
     for row, entries in _dated_admin_rows(
         discover_admin_usage_sources(config=config, runtime_paths=runtime_paths),
         since,
@@ -893,17 +876,16 @@ def collect_requester_daily_usage(
         canonical_requester=_canonical_requester_resolver(config, runtime_paths),
     ):
         for entry in entries:
-            requester_days.setdefault(
-                entry[0].requester_id,
-                _DailyUsageAccumulator(prices, booked_period=booked_period),
-            ).add_run(entry, source_path=row.source.path_label, session_id=row.row_key)
+            requester_days.setdefault(entry[0].requester_id, _DailyUsageAccumulator(prices)).add_run(
+                entry,
+                source_path=row.source.path_label,
+            )
     # The report's days and these requesters' days together take the same admitted runs, so they miss the same sources.
     for days in requester_days.values():
         unavailable_sources |= days.unavailable_sources
     return (
         {requester_id: days.rows() for requester_id, days in requester_days.items()},
         UsageCoverage(len(scanned_sources), len(unavailable_sources), _DAILY_COVERAGE_NOTE),
-        {user: dict(days.booked) for user, days in requester_days.items() if user is not None and days.booked},
     )
 
 

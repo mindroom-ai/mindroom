@@ -6,7 +6,8 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
-from datetime import UTC, date, datetime
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
@@ -106,7 +107,7 @@ class _Scans:
         if self.error is not None:
             raise self.error
         start = now.date().replace(day=1)
-        return _snapshot(self.spend, start=start, unavailable=self.unavailable)
+        return replace(_snapshot(self.spend, start=start, unavailable=self.unavailable), generated_at=now)
 
 
 def _monitor(
@@ -353,7 +354,13 @@ async def test_scan_failure_keeps_previous_snapshot_and_reply_costs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monitor, scans, _current = await _started(tmp_path, monkeypatch, {ALICE: 12.0})
+    clock = _Clock()
+    config = _config()
+    scans = _Scans(monkeypatch, {ALICE: 12.0})
+    monitor, _current = _monitor(tmp_path, config, clock)
+    await monitor.sync(config)
+    await _until(lambda: monitor.status().snapshot is not None)
+    clock.now += timedelta(seconds=1)
     scans.error = RuntimeError("database locked")
     monitor.response_finished(ALICE, 1.0, OCTOBER)
 
@@ -639,10 +646,7 @@ async def test_a_reply_that_started_last_month_adds_nothing_and_requests_a_scan(
     await monitor.sync(_config())
     await _until(lambda: monitor.status().snapshot is not None)
 
-    def quote(_config: Config) -> float:
-        pytest.fail("A previous month's usage must be recounted, not quoted")
-
-    monitor.response_finished(ALICE, quote, datetime(2026, 10, 31, 23, 50, tzinfo=UTC))
+    monitor.response_finished(ALICE, 6.0, datetime(2026, 10, 31, 23, 50, tzinfo=UTC))
 
     assert monitor._spend_usd(ALICE) == 1.0
     await _until(lambda: scans.calls == 2)
@@ -747,24 +751,44 @@ async def test_a_finished_replys_cost_can_apply_the_fallback_without_a_scan(
 
 
 @pytest.mark.asyncio
-async def test_a_rescan_replaces_the_costs_recorded_before_it_started_and_keeps_later_ones(
+@pytest.mark.parametrize("in_flight", [False, True], ids=["published", "in-flight"])
+async def test_reply_overlapping_a_scan_recounts_without_double_booking(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    in_flight: bool,
 ) -> None:
-    monitor, scans, _current = await _started(tmp_path, monkeypatch, {ALICE: 5.0})
-    monitor.response_finished(ALICE, 2.0, OCTOBER)
-    scans.release.clear()
-    scans.spend = {ALICE: 6.5}
-
-    monitor.response_finished(BOB, None, OCTOBER)
-    await _until(lambda: scans.calls == 2)
-    monitor.response_finished(ALICE, 1.0, OCTOBER)
-
-    # Until the scan completes, the last scan and both replies count.
-    assert monitor._spend_usd(ALICE) == 8.0
-    scans.release.set()
-    await _until(lambda: monitor._spend_usd(ALICE) == 7.5)
-    await monitor.stop()
+    clock = _Clock()
+    config = _config(monthly_limit_usd=0.75)
+    scans = _Scans(monkeypatch, {})
+    monitor, _current = _monitor(tmp_path, config, clock)
+    await monitor.sync(config)
+    try:
+        await _until(lambda: monitor.status().snapshot is not None)
+        monitor.response_finished(BOB, 0.25, OCTOBER)
+        clock.now += timedelta(seconds=1)
+        scans.spend = {ALICE: 0.375, BOB: 0.25}
+        if in_flight:
+            scans.release.clear()
+        monitor.response_finished(BOB, None, None)
+        await _until(lambda: scans.calls == 2)
+        if not in_flight:
+            await _until(lambda: monitor._spend_usd(ALICE) == 0.375)
+            scans.release.clear()
+        monitor.response_finished(ALICE, 0.50, clock.now if in_flight else OCTOBER)
+        assert monitor._spend_usd(ALICE) == (0.0 if in_flight else 0.375)
+        assert _decide(monitor, ALICE, "astra") == "astra"
+        assert monitor._spend_usd(BOB) == 0.25
+        scans.spend[ALICE] = 0.50
+        scans.release.set()
+        await _until(lambda: scans.calls == 3 and monitor._spend_usd(ALICE) == 0.50)
+        await _quiet()
+        assert scans.calls == 3
+        # A new turn at the published scan timestamp can still book immediately.
+        monitor.response_finished(ALICE, 0.25, clock.now)
+        assert _decide(monitor, ALICE, "astra") == "luna"
+    finally:
+        scans.release.set()
+        await monitor.stop()
 
 
 @pytest.mark.asyncio
@@ -793,32 +817,17 @@ async def test_a_reply_counts_for_the_person_a_scan_charges(tmp_path: Path, monk
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("undated", [False, True], ids=["dated", "undated"])
-async def test_a_fresh_quote_uses_live_config_only_for_dated_human_usage(
+async def test_a_completed_unpriced_reply_neither_adds_nor_scans(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    undated: bool,
 ) -> None:
-    monitor, scans, current = await _started(tmp_path, monkeypatch, {ALICE: 3.0})
-    quoted = []
+    monitor, scans, _current = await _started(tmp_path, monkeypatch, {ALICE: 3.0})
 
-    def quote(config: Config) -> float:
-        quoted.append(config)
-        return 0.0
+    monitor.response_finished(ALICE, 0.0, OCTOBER)
+    monitor.response_finished(BOB, 0.0, OCTOBER)
+    await _quiet()
 
-    current[0] = current[0].model_copy(deep=True)
-    monitor.response_finished(None, quote, OCTOBER)
-    monitor.response_finished(ALICE, quote, None if undated else OCTOBER)
-    if undated:
-        await _until(lambda: scans.calls == 2)
-    else:
-        await _quiet()
-    assert scans.calls == (2 if undated else 1)
-    if undated:
-        assert not quoted
-    else:
-        [config] = quoted
-        assert config is current[0]
+    assert scans.calls == 1
     assert [(user.user_id, user.spend_usd) for user in monitor.status().users] == [(ALICE, 3.0)]
     await monitor.stop()
 

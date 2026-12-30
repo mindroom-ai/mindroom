@@ -25,10 +25,10 @@ from mindroom.response_lifecycle import _Conversation
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.run_telemetry import project_run_telemetry
 from mindroom.teams.attempt import TeamAttempt
-from mindroom.teams.envelope import detached_team_budget_quote
+from mindroom.teams.envelope import detached_team_cost_usd
 from mindroom.teams.presentation import TeamStreamPresentation
 from mindroom.tool_system.events import FailedReply
-from mindroom.usage.turn import project_turn_usage, turn_budget_quote
+from mindroom.usage.turn import project_turn_usage
 from tests.fakes.scripted_model import Await, ScriptStep, answer, calls, tool_call, usage
 from tests.team_turn_helpers import (
     PROBE_TOOL,
@@ -372,9 +372,7 @@ def test_a_team_reply_on_priced_models_publishes_its_cost_at_each_model_s_prices
     # The leader pays base rates, while the member's request qualifies for the long-context rates.
     assert content[AI_RUN_METADATA_KEY]["cost"] == {"usd": "0.01708"}
     assert "cost_unknown" not in content[AI_RUN_METADATA_KEY]
-    quote = detached_team_budget_quote(leader, config)
-    assert quote is not None
-    assert quote(config) == pytest.approx(0.01708)
+    assert detached_team_cost_usd(leader, config) == pytest.approx(0.01708)
 
     # While the same member run is still live, its cumulative snapshot overrides the paused one.
     [member] = leader.ended_member_runs
@@ -452,9 +450,7 @@ def test_detached_team_budget_counts_unpriced_models_as_zero_only_with_complete_
         ended_member_runs=[member],
     )
 
-    quote = detached_team_budget_quote(record, config)
-    assert quote is not None
-    assert quote(config) == (None if expected is None else pytest.approx(expected))
+    assert detached_team_cost_usd(record, config) == (None if expected is None else pytest.approx(expected))
     assert project_turn_usage(record, config, scope="turn").cost_unknown  # Reporting still marks unpriced usage.
 
 
@@ -501,67 +497,7 @@ def test_detached_team_budget_when_member_reports_no_usage(
         ended_member_runs=[RunRecord(run_id="member", status=RunStatus.completed, provider_calls=[call])],
     )
 
-    quote = detached_team_budget_quote(record, config)
-    assert quote is not None
-    assert quote(config) == (None if expected is None else pytest.approx(expected))
+    assert detached_team_cost_usd(record, config) == (None if expected is None else pytest.approx(expected))
     telemetry = project_run_telemetry(record, config, model_name="leader", budget_fallback_from=None)
     assert telemetry.cost_unknown
     assert telemetry.provider_calls == (replace(call, cost_unknown=True),)
-
-
-@pytest.mark.parametrize(
-    ("live_rate", "settled", "expected"),
-    [(2, 0.25, 0.25), (20, 0.25, 0.02), (None, 0.25, 0.0), (20, None, 0.02)],
-    ids=["same-tariff", "changed-tariff", "removed-tariff", "added-tariff"],
-)
-def test_budget_reprices_only_the_used_tariff(
-    live_rate: float | None,
-    settled: float | None,
-    expected: float,
-) -> None:
-    """Private spend follows live rates without mutating the generation's settled USD."""
-    generation = Config(models={"default": ModelConfig(provider="openai", id="former")})
-    if settled is not None:
-        generation.models["default"].pricing = ModelPricing(input=2, output=8)
-    live = Config(
-        models={"default": ModelConfig(provider="openai", id="replacement", pricing=ModelPricing(input=90, output=0))},
-    )
-    if live_rate is not None:
-        live.models["former"] = ModelConfig(
-            provider="openai",
-            id="former",
-            pricing=ModelPricing(input=live_rate, output=8),
-        )
-    tokens = TokenCounts(input_tokens=1_000)
-    attempt = ProviderCall(
-        provider_attempt_id="member-dispatch",
-        provider="OpenAI",
-        model_id="former",
-        started_at=1,
-        duration_ms=1,
-        outcome="completed",
-        tokens=tokens,
-        cost_usd=settled,
-    )
-    metrics = RunMetrics()
-    metrics.add(MessageMetrics(tokens=tokens), model_id="former", provider="OpenAI")
-    member = RunRecord(run_id="member", metrics=metrics, provider_calls=[attempt])
-    record = TeamRunRecord(run_id="leader", team_id="team", ended_member_runs=[member])
-
-    quote = turn_budget_quote(record, generation, completed=True)
-    assert quote is not None
-    assert quote(live) == pytest.approx(expected)
-    assert member.provider_calls[0].cost_usd == settled
-    assert project_turn_usage(record, generation, scope="turn").cost_usd == settled
-
-
-def test_budget_pins_fallback_model_identity_for_legacy_counters() -> None:
-    """An in-flight alias edit cannot assign unattributed counters to the replacement identity."""
-    old = Config(models={"default": ModelConfig(provider="openai", id="old", pricing=ModelPricing(input=5, output=0))})
-    new = Config(models={"default": ModelConfig(provider="openai", id="new", pricing=ModelPricing(input=50, output=0))})
-    new.models["previous"] = ModelConfig(provider="openai", id="old", pricing=ModelPricing(input=10, output=0))
-    record = RunRecord(run_id="run", model_name="default", metrics=RunMetrics(tokens=TokenCounts(input_tokens=1_000)))
-
-    quote = turn_budget_quote(record, old, completed=True)
-    assert quote is not None
-    assert quote(new) == pytest.approx(0.01)

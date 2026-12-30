@@ -15,7 +15,6 @@ from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from mindroom.budgets.monitor import BudgetCost
     from mindroom.cancellation import CancelSource
     from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.hooks.types import TurnOutcome
@@ -178,8 +177,8 @@ class FinalDeliveryOutcome:
     # Best-effort follow-up for a live reply; never part of its Matrix payload or durable delivery.
     login_fallback: FallbackLoginNotice | None = None
     revision_event_id: str | None = None
-    # Exact own-turn budget amount, or None to request reconciliation. Not part of the Matrix payload.
-    response_cost_usd: BudgetCost = field(default=None, repr=False)
+    # Exact own-turn spend for budgets, or None to recount; never part of the Matrix payload.
+    response_cost_usd: float | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:  # noqa: D105
         object.__setattr__(self, "tool_trace", tuple(self.tool_trace or ()))

@@ -21,8 +21,8 @@ from mindroom.tool_system.declarations import (
     ToolStatus,
     bool_config_field,
 )
+from mindroom.tool_system.native_helpers import reject_unexpected_args, require_enabled_action, restrict_actions
 from mindroom.tool_system.registration import register_tool_with_metadata
-from mindroom.tools.native_helpers import reject_unexpected_args, require_enabled_action, restrict_actions
 from mindroom.trafilatura_call_limit import CALL_SECONDS
 
 if TYPE_CHECKING:
@@ -449,8 +449,7 @@ class _TrafilaturaTools(Toolkit):
 
                 trafilatura.reset_caches()
                 batch_results = {
-                    "successful_extractions": len(results)
-                    - len([value for value in results.values() if str(value).startswith("Error:")]),
+                    "successful_extractions": len(urls) - len(failed_urls),
                     "failed_extractions": len(failed_urls),
                     "total_urls": len(urls),
                     "results": results,

@@ -27,14 +27,7 @@ from mindroom.failure_text import failure_text
 from mindroom.goal_mode import persist_goal_outcome
 from mindroom.llm.events import RunFinished, ToolCompleted
 from mindroom.llm.messages import is_own_model_message, is_point_in_time_notice
-from mindroom.llm.runs import (
-    EMPTY_PROVIDER_CALLS,
-    RUN_LOOP_STOP_REASON,
-    RUN_SETUP_CANCELLED,
-    RunRecord,
-    RunStatus,
-    run_tool_executions,
-)
+from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, RUN_LOOP_STOP_REASON, RunRecord, RunStatus, run_tool_executions
 from mindroom.llm.usage import RunMetrics
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
@@ -400,17 +393,12 @@ async def drive_run[R: AnyRunRecord](  # noqa: C901, PLR0912
     carried = record.metrics.duration if record.metrics is not None else None
     started = time.monotonic() - (carried or 0.0)
     paused = False
-    # This is evidence of an earlier execution, not input to this one, even when it reuses a run ID.
-    if record.metadata is not None and RUN_SETUP_CANCELLED in record.metadata:
-        record.metadata = {key: value for key, value in record.metadata.items() if key != RUN_SETUP_CANCELLED}
     hooks = _with_once_loop_end(hooks)
     closes: list[ToolkitClose] = []
     run_closes = AsyncExitStack()
     run_closes.push_async_callback(close_toolkits, closes)  # Toolkit connections close last.
-    initial_model_calls = None
     try:
         hooks = _restore_model_call_budget(spec, record, hooks)
-        initial_model_calls = record.model_calls
         for call in (r.tool_execution.call for r in resumed or () if r.confirmation is False):
             yield ToolCompleted(call)
         tools, nested_host = await _prepare_run_tools(spec, ctx, record, hooks, closes, run_closes, started=started)
@@ -449,15 +437,7 @@ async def drive_run[R: AnyRunRecord](  # noqa: C901, PLR0912
         # GeneratorExit is the consumer closing the run while it handles an event, where a stop lands when a reply
         # is being sent; the usage the loop settled must reach the stored run before the caller writes its own record.
         _settle_interrupted(hooks, messages, record, ctx)
-        await _store_interrupted(
-            record,
-            messages,
-            started,
-            persist,
-            error=None,
-            # The model loop increments this live count before the first dispatch, with or without a shared budget.
-            before_dispatch=resumed is None and entry is None and record.model_calls == initial_model_calls,
-        )
+        await _store_interrupted(record, messages, started, persist, error=None)
         raise
     except Exception as error:
         _settle_interrupted(hooks, messages, record, ctx)
@@ -518,7 +498,6 @@ async def _store_interrupted[R: AnyRunRecord](
     persist: Persist[R] | None,
     *,
     error: Exception | None,
-    before_dispatch: bool = False,
 ) -> None:
     """End a cancelled (``error`` None) or failed run and store it before its ending propagates.
 
@@ -529,8 +508,6 @@ async def _store_interrupted[R: AnyRunRecord](
     """
     if error is None:
         _end(record, messages, started, RunStatus.cancelled)
-        if before_dispatch and isinstance(record, RunRecord) and record.parent_run_id is None:
-            record.metadata = {**(record.metadata or {}), RUN_SETUP_CANCELLED: record.run_id}
         for tool in record.tools or ():
             if tool.is_paused:
                 tool.requires_confirmation = False

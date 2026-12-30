@@ -36,6 +36,7 @@ __all__ = [
     "is_model_allowed",
     "model_tags",
     "narrowed_ai_policy",
+    "payload_logging_opted_out",
     "rebind_ai_policy_scope",
     "refresh_active_ai_policy_scope",
     "require_embedder_allowed",
@@ -116,6 +117,24 @@ def _narrow_ai_policy_scope(
 
 def _principal_allowlist(config: Config, names: Sequence[str]) -> frozenset[str] | None:
     return intersect_allowlists(*(config.agents[name].allow_ai_tags for name in names if name in config.agents))
+
+
+def payload_logging_opted_out(
+    config: Config,
+    live: Config,
+    agent_name: str | None,
+    *,
+    bound: AIPolicyScope | None = None,
+) -> bool:
+    """Honor the active and bound principals before falling back to a named agent or team."""
+    names = tuple(name for scope in (current_ai_policy_scope(), bound) if scope for name in scope.principals)
+    if not names and agent_name is not None:
+        team = live.teams.get(agent_name) or config.teams.get(agent_name)
+        names = tuple(team.agents) if team is not None else (agent_name,)
+    return any(
+        agent.log_llm_requests is False if (agent := live.agents.get(name)) is not None else name in config.agents
+        for name in names
+    )
 
 
 def refresh_active_ai_policy_scope(config: Config) -> _Scope:

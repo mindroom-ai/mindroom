@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from itertools import chain
-from math import isfinite
 from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.budgets.pricing import model_prices
-from mindroom.llm.runs import PROVIDER_CALLS_INCOMPLETE, TeamRunRecord
+from mindroom.llm.runs import PROVIDER_CALLS_INCOMPLETE, RunStatus, TeamRunRecord
 from mindroom.llm.usage import Decoded, RunMetrics, team_run_usage
 from mindroom.providers.identity import model_identity
 from mindroom.run_metadata_keys import (
@@ -18,18 +16,14 @@ from mindroom.run_metadata_keys import (
     PRIOR_USAGE_BY_RUN_METADATA_KEY,
     PRIOR_USAGE_RUN_METADATA_KEY,
 )
-from mindroom.usage.evidence import live_evidence, usage_model_key
-from mindroom.usage.settlement import budget_evidence_quote, price_run_usage
+from mindroom.usage.settlement import price_run_usage
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-    from datetime import date
+    from collections.abc import Callable, Iterable, Mapping, Sequence
 
     from mindroom.config.main import Config
     from mindroom.llm.runs import AnyRunRecord, ProviderCalls, RunRecord
     from mindroom.llm.usage import ProviderCall
-    from mindroom.usage.evidence import BillableEvidence
-    from mindroom.usage.settlement import BudgetQuote
 
 __all__ = [
     "TurnUsage",
@@ -40,12 +34,11 @@ __all__ = [
     "dispatch_order",
     "merge_by_key",
     "merge_usage",
+    "own_turn_budget_cost_usd",
     "predecessor_run_ids",
     "prior_usage_by_run",
     "project_turn_usage",
-    "retained_predecessor_calls",
     "stored_by_id",
-    "turn_budget_quote",
     "turn_members",
     "turn_metrics",
     "turn_metrics_by_run",
@@ -135,46 +128,6 @@ def _turn_calls(record: AnyRunRecord, runs: Sequence[AnyRunRecord]) -> Decoded[P
     )
 
 
-def retained_predecessor_calls(
-    records: Sequence[RunRecord],
-    run_ids: Collection[str],
-) -> Decoded[ProviderCalls]:
-    """Recover named predecessors from exact replay evidence when the ledger cannot be read."""
-    covered = {
-        record.run_id: calls
-        for record in records
-        if record.run_id in run_ids and (calls := _covered_own_provider_calls(record))
-    }
-    ordered = sorted(chain.from_iterable(covered.values()), key=dispatch_order)
-    return Decoded(tuple(ordered), all(run_id in covered for run_id in run_ids))
-
-
-def _covered_own_provider_calls(record: RunRecord) -> ProviderCalls:
-    """Use a replay row only when its own dispatch snapshots cover its recorded usage."""
-    if not record.provider_calls or not carry_provider_calls(record).complete:
-        return ()
-    evidence = live_evidence(
-        record.metrics,
-        record.provider_calls,
-        model_provider=record.model_provider,
-        model_id=record.model,
-    )
-    if (
-        evidence.residual
-        or evidence.counters_incomplete
-        or any(
-            attempt.partial
-            or attempt.call.cost_unknown
-            or attempt.call.run_id != record.run_id
-            or attempt.call.parent_run_id is not None
-            or attempt.call.workflow_run_id is not None
-            for attempt in evidence.attempts
-        )
-    ):
-        return ()
-    return tuple(record.provider_calls)
-
-
 def project_turn_usage(
     record: AnyRunRecord,
     config: Config,
@@ -182,6 +135,7 @@ def project_turn_usage(
     scope: UsageScope,
     model_name: str | None = None,
     live_elapsed_seconds: float | None = None,
+    unpriced_as_zero: bool = False,
 ) -> TurnUsage:
     """Quote one run or its full turn. Live elapsed time already includes paused legs of the same run."""
     members = turn_members(record) if scope == "turn" else ()
@@ -192,7 +146,9 @@ def project_turn_usage(
         if live_elapsed_seconds is not None:
             live_elapsed_seconds += sum(leg.duration or 0.0 for key, leg in legs.items() if key != record.run_id)
         metrics = _sum_legs(tuple(legs.values()))
-    provider, model_id = _turn_model_identity(record, config, model_name)
+    name = record.model_name or model_name
+    configured = config.models.get(name) if name is not None else None
+    identity = model_identity(configured) if configured is not None else None
     evidence = (
         _turn_calls(record, runs)
         if scope == "turn"
@@ -201,96 +157,22 @@ def project_turn_usage(
     cost, unknown, calls = price_run_usage(
         metrics,
         evidence.value,
-        model_provider=provider,
-        model_id=model_id,
+        model_provider=record.model_provider or (identity.provider if identity else None),
+        model_id=record.model or (identity.id if identity else None),
         prices=model_prices(config),
         attempts_complete=evidence.complete,
+        unpriced_as_zero=unpriced_as_zero,
     )
     elapsed = live_elapsed_seconds if live_elapsed_seconds is not None else (metrics.duration if metrics else None)
     return TurnUsage(metrics, elapsed, cost, unknown, tuple(sorted(calls, key=dispatch_order)))
 
 
-def _turn_model_identity(
-    record: AnyRunRecord,
-    config: Config,
-    model_name: str | None = None,
-) -> tuple[str | None, str | None]:
-    name = record.model_name or model_name
-    configured = config.models.get(name) if name is not None else None
-    identity = model_identity(configured) if configured is not None else None
-    return record.model_provider or (identity.provider if identity else None), record.model or (
-        identity.id if identity else None
-    )
-
-
-def turn_budget_quote(
-    record: AnyRunRecord | None,
-    generation: Config,
-    *,
-    completed: bool,
-    require_dated: bool = False,
-    zero_dispatch_roots: frozenset[str] = frozenset(),
-) -> BudgetQuote | None:
-    """Project only own usage, pinning its identity before the monitor quotes it with live rates."""
-    if record is None:
+def own_turn_budget_cost_usd(record: AnyRunRecord | None, config: Config) -> float | None:
+    """Return exact spend for a completed turn's own usage, excluding delegated work, or None for a recount."""
+    if record is None or record.status is not RunStatus.completed:
         return None
-    prior = prior_usage_by_run(record.metadata)
-    if LEGACY_COST_ID in prior or record.parent_run_id is not None:
-        # A legacy aggregate has no ledger identity, and a member alone does not own its team's spend.
-        return None
-    calls = carry_provider_calls(record)
-    provider, model_id = _turn_model_identity(record, generation)
-    evidence = live_evidence(
-        turn_metrics(record),
-        calls.value,
-        model_provider=provider,
-        model_id=model_id,
-        attempts_complete=calls.complete,
-    )
-    # History links can name runs whose spend is not carried into this quote.
-    run_ids = frozenset({record.run_id, *prior})
-    month = _dated_dispatch_month(evidence, run_ids, zero_dispatch_roots) if require_dated else None
-    if require_dated and month is None:
-        return None
-    return budget_evidence_quote(
-        evidence,
-        generation,
-        completed=completed,
-        session_id=record.session_id,
-        run_ids=run_ids,
-        usage_month=month,
-    )
-
-
-def _dated_dispatch_month(
-    evidence: BillableEvidence,
-    roots: frozenset[str],
-    zero_dispatch_roots: frozenset[str],
-) -> date | None:
-    """Date every spending root, without dropping proven non-dispatch roots from replacement."""
-    if not evidence.attempts_complete or evidence.counters_incomplete or evidence.residual:
-        return None
-    calls = tuple(item.call for item in evidence.attempts)
-    covered = {call.run_id for call in calls}
-    if not calls or not covered <= roots <= covered | zero_dispatch_roots:
-        return None
-    for call in calls:
-        if (
-            "unknown" in usage_model_key(call.provider, call.model_id)
-            or call.parent_run_id is not None
-            or call.workflow_run_id is not None
-            or not (
-                call.started_at > 0 and call.duration_ms >= 0 and isfinite(call.started_at + call.duration_ms / 1000)
-            )
-        ):
-            return None
-    # The scan dates dispatch usage by matching requests within the dispatch, or by its start when unmatched.
-    try:
-        start = datetime.fromtimestamp(min(call.started_at for call in calls), UTC).date().replace(day=1)
-        end = datetime.fromtimestamp(max(call.started_at + call.duration_ms / 1000 for call in calls), UTC).date()
-    except (OSError, OverflowError, ValueError):
-        return None
-    return start if start == end.replace(day=1) else None
+    usage = project_turn_usage(record, config, scope="turn", unpriced_as_zero=True)
+    return None if usage.cost_unknown else (usage.cost_usd or 0.0)
 
 
 def dispatch_order(call: ProviderCall) -> tuple[float, str]:

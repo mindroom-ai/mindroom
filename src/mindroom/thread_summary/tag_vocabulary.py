@@ -45,7 +45,7 @@ __all__ = [
     "maybe_rebuild_tag_vocabulary",
 ]
 
-logger = get_logger(__name__)
+logger = get_logger("mindroom.thread_tag_vocabulary")
 
 _VOCABULARY_TAG_LIMIT = 20
 _REBUILD_BOUNDARY_HOUR = 0

@@ -38,11 +38,13 @@ from mindroom.history.storage import read_scope_seen_event_ids, read_scope_state
 from mindroom.history.summary_input import build_summary_input
 from mindroom.history.summary_message import is_compaction_summary
 from mindroom.history.types import HistoryPolicy, HistoryScope, PreparedHistoryState, with_force_compaction
+from mindroom.llm.errors import ProviderError
 from mindroom.llm.events import RunFinished
 from mindroom.llm.media import Audio, File, Image, Video
-from mindroom.llm.message_meta import MessageMeta
-from mindroom.llm.messages import Message, render_transient_context, stable_serialize, system_text
+from mindroom.llm.message_meta import InvalidStamp, MessageMeta
+from mindroom.llm.messages import MEDIA_FOLLOW_UP_TEXT, Message, render_transient_context, stable_serialize, system_text
 from mindroom.llm.provider import TokenCounter, TurnCompleted
+from mindroom.llm.request_identity import request_prefixes
 from mindroom.llm.runs import RunStatus
 from mindroom.media_inputs import MediaInputs
 from mindroom.memory.functions import MemoryPromptParts
@@ -76,8 +78,11 @@ from tests.support.turn_preparation import prepare_agent_and_prompt_for_test
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
     from mindroom.constants import RuntimePaths
-    from mindroom.llm.provider import ModelProvider, ModelRequest
+    from mindroom.llm.events import RunEvent
+    from mindroom.llm.provider import ModelProvider, ModelRequest, StreamEvent
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 
 _SCOPE = HistoryScope(kind="agent", scope_id="test_agent")
@@ -1269,6 +1274,100 @@ async def test_prepare_agent_and_prompt_uses_native_history_with_unseen_thread_c
 
 
 @pytest.mark.asyncio
+async def test_fresh_attempt_replays_pristine_history_after_a_provider_edits_its_request_and_fails(
+    tmp_path: Path,
+    provider: _Provider,
+) -> None:
+    config, paths = _make_config(tmp_path, num_history_runs=1)
+    storage = create_session_storage("test_agent", config, paths, execution_identity=None)
+    call = Message(
+        role="assistant",
+        content=[{"type": "text", "text": "original"}],
+        tool_calls=[tool_call("view", "old-call", path="original")],
+        meta=MessageMeta(native_compaction=InvalidStamp([{"state": "original"}])),
+    )
+    result = Message(role="tool", tool_call_id="old-call", content="viewed")
+    follow_up = Message(
+        role="user",
+        content=MEDIA_FOLLOW_UP_TEXT,
+        images=[Image(content=b"image", metadata={"labels": ["original"]})],
+    )
+    session = _session("session-1", runs=[_completed_run("previous", messages=[call, result, follow_up])])
+    seed_session(storage, session)
+    scope_context = _scope_context(config, paths)
+    assert scope_context.session is not None
+    original_rows = stable_serialize([m.to_dict() for m in scope_context.session.runs[0].messages])
+    prefixes: list[list[str | None]] = []
+
+    class MutatingModel(ScriptedModel):
+        """A provider that edits the outbound message graph before rejecting its first request."""
+
+        async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+            """Reject the first request after mutating it; answer the fresh request normally."""
+            prefixes.append(request_prefixes(self, request))
+            if len(prefixes) == 1:
+                old_call, _, media = [message for message in request.messages if message.from_history]
+                assert isinstance(old_call.content, list)
+                assert old_call.tool_calls
+                assert media.images
+                old_call.content[0]["text"] = "changed"
+                old_call.tool_calls[0]["function"]["arguments"] = "{}"
+                stamp = old_call.meta.native_compaction
+                assert isinstance(stamp, InvalidStamp)
+                assert isinstance(stamp.raw, list)
+                metadata = media.images[0].metadata
+                assert metadata is not None
+                stamp.raw[0]["state"] = "changed"
+                metadata["labels"].append("changed")
+                old_call.metrics.duration = 42
+                msg = "synthetic provider rejection"
+                raise ProviderError(msg, provider=self.identity.provider)
+            async for event in super().stream(request):
+                yield event
+
+    provider.model = MutatingModel([answer("ok")])
+    with _no_memory():
+        prepared = await prepare_agent_and_prompt_for_test(
+            make_turn_context("test_agent"),
+            prompt="Next question",
+            runtime_paths=paths,
+            config=config,
+            scope_context=scope_context,
+        )
+    execution = prepared.execution
+    expected = stable_serialize([m.to_dict() for m in execution.history])
+
+    def attempt(run_id: str) -> AsyncIterator[RunEvent]:
+        return run_agent(
+            prepared.spec,
+            execution.run_input(),
+            ctx=RunContext(run_id=run_id, session=UnstoredSession("session-1")),
+            persist=None,
+            request_template=EMPTY_REQUEST,
+        )
+
+    with pytest.raises(ProviderError, match="synthetic provider rejection"):
+        async for _ in attempt("failed"):
+            pass
+    events = [event async for event in attempt("fresh")]
+
+    assert isinstance(events[-1], RunFinished)
+    assert events[-1].record.content == "ok"
+    assert prefixes[0][-1] is not None
+    assert prefixes[0] == prefixes[1]
+    [request] = provider.model.requests
+    replay = [m for m in request.messages if m.from_history]
+    assert stable_serialize([m.to_dict() for m in replay]) == expected
+    assert replay[0].tool_calls
+    assert replay[0].tool_calls[0]["id"] == replay[1].tool_call_id == "old-call"
+    assert stable_serialize([m.to_dict() for m in execution.history]) == expected
+    assert stable_serialize([m.to_dict() for m in scope_context.session.runs[0].messages]) == original_rows
+    reloaded = storage.load_session("session-1")
+    assert reloaded is not None
+    assert stable_serialize([m.to_dict() for m in reloaded.runs[0].messages]) == original_rows
+
+
+@pytest.mark.asyncio
 async def test_memory_md_reloads_in_the_request_that_carries_a_compaction(
     tmp_path: Path,
     provider: _Provider,
@@ -1620,7 +1719,7 @@ async def test_each_turn_replays_its_previous_request_whole_and_keeps_turn_conte
         "ok",
     ]
 
-    summary_input, included_runs = build_summary_input(
+    summary_input, included_runs, _ = build_summary_input(
         previous_summary=None,
         compacted_runs=persisted.runs,
         max_input_tokens=10_000,

@@ -47,7 +47,7 @@ from mindroom.loop_hooks import HookTurn, agent_loop_hooks
 from mindroom.matrix.identity import MatrixID
 from mindroom.mid_turn import QueuedMessage
 from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
-from mindroom.participation_hook import participation_hook
+from mindroom.participation.hook import participation_hook
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.store import persist_to
@@ -95,7 +95,7 @@ if TYPE_CHECKING:
     from mindroom.history.tool_output_lookup import ToolOutputReader
     from mindroom.llm.provider import ModelProvider
     from mindroom.llm.runs import RunRecord
-    from mindroom.participation import ParticipationGate
+    from mindroom.participation.gate import ParticipationGate
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_jobs.execution_authority import JobTool
     from mindroom.tool_system.invocation import ToolMiddleware

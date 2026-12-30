@@ -13,7 +13,6 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from mindroom import reply_lifecycle as rl
 from mindroom.agent_modes import resolve_agent_mode
-from mindroom.agent_run_context import append_knowledge_availability_enrichment
 from mindroom.ai import stream_agent_response
 from mindroom.ai_policy import entity_ai_policy_scope
 from mindroom.ai_run_metadata import (
@@ -59,7 +58,9 @@ from mindroom.history.storage import has_queued_force_compaction, read_scope_sta
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.hooks.execution import bot_judgment_observation
 from mindroom.judgment.cold_cache import idle_seconds_before_turn, select_cold_cache_model
+from mindroom.knowledge.enrichment import append_knowledge_availability_enrichment
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
+from mindroom.llm.request_context import bind_logging_config
 from mindroom.matrix.conversation_hydration import ConversationReadError
 from mindroom.matrix.guarded_rooms import allowed_send, guarded_room
 from mindroom.matrix.presence import should_use_streaming
@@ -76,8 +77,8 @@ from mindroom.message_target import MessageTarget
 from mindroom.mid_turn_judgment import create_mid_turn_gate
 from mindroom.orchestration.runtime import log_cancelled_response
 from mindroom.owner_run_options import can_offer_goal_start
-from mindroom.participation import ParticipationGate
-from mindroom.participation_judgment import create_participation_decider, live_participation_settings
+from mindroom.participation.gate import ParticipationGate
+from mindroom.participation.judgment import create_participation_decider, live_participation_settings
 from mindroom.post_response_effects import ResponseOutcome
 from mindroom.providers import registry as provider_registry
 from mindroom.reply_presentation import AGENT_PLACEHOLDER, TEAM_PLACEHOLDER, Presentation
@@ -123,12 +124,10 @@ from mindroom.reply_turn.workflow import stream_workflow_reply
 from mindroom.requester_identity import canonical_human_requester_id, is_human_requester_id
 from mindroom.response_sources import Owned, ResponseSources, SourceFate, Unclaimed, UnclaimedReason
 from mindroom.response_turn import (
-    CompletedAttempt,
     PausedAttempt,
     ResponsePausedForApproval,
     ResponseTurnContext,
     TurnSinks,
-    attempt_budget_quote,
     collect_streamed_response_content,
 )
 from mindroom.room_activity.note import room_activity_context_message
@@ -174,6 +173,7 @@ from mindroom.turn_origin import SenderKind, TurnIntent, TurnTrust
 from mindroom.turn_plan import has_turn_planners, resolve_turn_plan
 from mindroom.turn_record import FixedReply, RevisionSnapshotChangedError, SourceDisposition
 from mindroom.turn_restrictions import TurnRestrictions, restamp_derived_turn_restrictions
+from mindroom.usage.turn import own_turn_budget_cost_usd
 from mindroom.usage.turn_storage import prior_provider_calls
 
 from .delivery_gateway import (
@@ -204,7 +204,7 @@ if TYPE_CHECKING:
     from mindroom.mid_turn import MidTurnGate
     from mindroom.post_response_effects import PostResponseEffectsDeps
     from mindroom.reply_turn.inbox import InboxResponses
-    from mindroom.response_turn import HandledAttempt
+    from mindroom.response_turn import CompletedAttempt
     from mindroom.tool_jobs.conversation_key import ConversationKey
     from mindroom.tool_system.events import StreamInputChunk, ToolTraceEntry
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
@@ -474,7 +474,7 @@ class _LockedTurn:
     replaces_text: bool = False
     team_member_names: tuple[str, ...] = ()
     team_mode: str | None = None
-    workflow_reply: bool = False
+    collect_only: bool = False
 
 
 def _skill_learning_enabled(config: Config, agent_name: str) -> bool:
@@ -708,6 +708,7 @@ class ResponseRunner:
                 # A contact turn reaches its contact room only through sends its message policy approved.
                 with (
                     entity_ai_policy_scope(self.deps.runtime.config, self.deps.agent_name, member_names),
+                    bind_logging_config(lambda: self.deps.runtime.config),
                     bot_judgment_observation(
                         self.deps.tool_runtime.hook_context,
                         correlation_id=correlation_id_for_request(request),
@@ -2448,7 +2449,6 @@ class ResponseRunner:
             compaction_lifecycle: CompactionLifecycle | None,
             sinks: TurnSinks,
         ) -> AsyncIterator[StreamInputChunk]:
-            self._generation_config(sinks)
             return team_response_stream(
                 team_spec,
                 replace(
@@ -2524,7 +2524,7 @@ class ResponseRunner:
     async def _generate_and_settle(self, turn: _LockedTurn) -> None:
         """Generate a prepared turn's reply, streamed or delivered whole, and settle its lifecycle once."""
         request = turn.request
-        if turn.workflow_reply or not self.deps.delivery_gateway.allows_live_answer(
+        if turn.collect_only or not self.deps.delivery_gateway.allows_live_answer(
             request.response_envelope.origin,
             contact_turn=request.contact is not None,
         ):
@@ -2668,13 +2668,6 @@ class ResponseRunner:
         ) as runtime:
             yield replace(turn, runtime=runtime)
 
-    def _generation_config(self, sinks: TurnSinks) -> Config:
-        """Use the same config for generation, telemetry, and the reply's budget quote."""
-        config = self.deps.runtime.config
-        if (recorder := sinks.turn_recorder) and recorder.telemetry is not None:
-            recorder.telemetry.config = config
-        return config
-
     async def _deliver_turn(  # noqa: C901
         self,
         turn: _LockedTurn,
@@ -2711,10 +2704,9 @@ class ResponseRunner:
                 return None
             return current_reply_event_id()
 
-        finished: list[CompletedAttempt | HandledAttempt] = []
+        completed: list[CompletedAttempt] = []
         sinks = TurnSinks(
-            on_completed=finished.append,
-            on_failed=finished.append,
+            on_completed=completed.append,
             turn_recorder=recorder,
             run_metadata_collector=run_metadata_content,
             on_model_resolved=note_resolved_model,
@@ -2787,20 +2779,15 @@ class ResponseRunner:
                 tool_trace=outcome.tool_trace,
                 extra_content=outcome.extra_content,
             )
-        if turn.workflow_reply and outcome.completed:
-            return replace(outcome, response_cost_usd=0.0)
-        if not finished:
-            return outcome
-        attempt = finished[-1]
-        return replace(
-            outcome,
-            response_cost_usd=attempt_budget_quote(
-                attempt,
-                recorder.telemetry.config if recorder.telemetry is not None else self.deps.runtime.config,
-            ),
-            login_fallback=(attempt.login_fallback if isinstance(attempt, CompletedAttempt) else None)
-            or outcome.login_fallback,
-        )
+        cost = None
+        # A CLI tool approval can resume inside this same span.
+        if outcome.completed and not (handle.span.approval_id or handle.replayed_approval):
+            if completed:
+                cost = own_turn_budget_cost_usd(completed[-1].record, self.deps.runtime.config)
+            elif turn.collect_only:
+                cost = 0.0  # A workflow reply did not run a model in this turn.
+        login_fallback = completed[-1].login_fallback if completed else None
+        return replace(outcome, response_cost_usd=cost, login_fallback=login_fallback or outcome.login_fallback)
 
     async def _deliver_generated_final(
         self,
@@ -3275,8 +3262,7 @@ class ResponseRunner:
             )
             ctx = await self._with_room_activity(ctx)
             mark_pipeline_timing(pipeline_timing, "room_context_ready")
-            config = self._generation_config(sinks)
-            response_stream = stream_agent_response(ctx, self.deps.runtime_paths, config, sinks=sinks)
+            response_stream = stream_agent_response(ctx, self.deps.runtime_paths, self.deps.runtime.config, sinks=sinks)
             async with closing_async_stream(response_stream):
                 async for chunk in response_stream:
                     yield chunk
@@ -3300,7 +3286,7 @@ class ResponseRunner:
                 matrix_metadata=_turn_run_metadata(request),
                 storage=partial(self.deps.state_writer.create_storage, execution_identity, scope=history_scope),
             ),
-            workflow_reply=selection is not None,
+            collect_only=selection is not None,
             post_response_deps=lambda: self.locked.post_response_deps(
                 request,
                 queue_memory_persistence=queue_memory_persistence,

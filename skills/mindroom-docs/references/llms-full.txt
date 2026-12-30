@@ -1838,6 +1838,7 @@ agents:
 | `role` | string | `""` | System prompt describing the agent's purpose and expertise |
 | `model` | string | `"default"` | Key of an entry under `models:` |
 | `allow_ai_tags` | list of tags, `"any"`, or `null` | `null` | Restrict AI destinations for this agent; see [Agent Trust Zones](https://docs.mindroom.chat/ai-policy/#agent-trust-zones-allow_ai_tags) |
+| `log_llm_requests` | bool or `null` | `null` | Set `false` to omit this agent’s payloads from [debug logging](https://docs.mindroom.chat/deployment/operational-log-events/#debug-logging); `true` and `null` follow global settings |
 | `cheap_model` | string or null | `null` | Cheaper model key this agent may switch to; used by `cold_cache`. Inherits `defaults.cheap_model`. See [Cold-Cache Model](https://docs.mindroom.chat/configuration/models/#cold-cache-model) |
 | `default_subagent_model` | string or null | `null` | Alias under `models:` (optionally `name@level`) for new self-copies started by `run_subagent` (when the agent lists itself in `delegate_to`) or workflow `agent()` when neither the call nor its profile specifies a model. Delegations to other named agents are unaffected, `continue_subagent` keeps the child's saved model, and changes apply only to new self-copies |
 | `allowed_subagent_models` | list of strings or null | `null` | Nonempty list of distinct aliases under `models:` (without `@<level>`) that this agent may select for subagents and workflow `agent()` calls, including follow-ups; `null` allows all configured models. If this agent can run self-copies, include its own model alias or set `default_subagent_model` to an allowed model. To delegate to a named agent whose own model is outside the list, pass an allowed `model` explicitly |
@@ -4167,7 +4168,9 @@ On direct Anthropic, once the current turn has an assistant exchange to fold, th
 After that compaction the model sees its system prompt, the user's current message, the current turn's context, and a summary that records the progress made so far; earlier conversation and the reply's own earlier tool calls and results are replaced by that summary.
 The tool calls still appear in the reply.
 A reply that restarts after such a compaction, for example after a crash, continues from the summary, so it knows which tool calls already ran.
-If the summary model fails, or its summary would not fit beside the system prompt, tools, current message, and current turn's context in the replay window minus `reserve_tokens`, nothing is saved and the reply continues without compacting; it may then fail with a provider error.
+If the summary model fails, or its summary would not fit beside the system prompt, tools, current message, and current turn's context in the replay window minus `reserve_tokens`, the live request stays unchanged and may then fail with a provider error.
+Earlier stored history may already have been compacted for later requests that reload it.
+When a later request rebuilds history, such as after a tool approval, a replay limit can trim raw history without removing a saved summary.
 For team members, workflow participants, and scheduled tasks with a `history_limit` of `0`, a summary that does not fit beside the system prompt, tools, current message, and current turn's context in the model's `context_window` minus `reserve_tokens` fails the reply with `Saved conversation summary exceeds the available history budget` (see [Compacted history and redaction](#compacted-history-and-redaction)).
 With compaction disabled, or with a summary model too small to compact, nothing bounds the requests of a reply, and one that outgrows the model's window fails with a provider error.
 
@@ -5758,8 +5761,8 @@ agents:
 
 | Function | Notes |
 | --- | --- |
-| `scheduler(action="create", message, new_thread, execute_at=None, delay_seconds=None, cron=None, description=None, timezone=None, history_limit=None, silent=False, model=None)` | Provide `new_thread` and exactly one of `execute_at`, `delay_seconds`, or `cron` |
-| `scheduler(action="edit", task_id, message=None, description=None, execute_at=None, delay_seconds=None, cron=None, timezone=None, history_limit=None, clear_history_limit=False, silent=None, model=None)` | Patch semantics: omitted arguments keep current values; schedule type (`once` vs `cron`) cannot change |
+| `scheduler(action="create", message, new_thread, execute_at=None, delay_seconds=None, cron=None, description=None, timezone=None, history_limit=None, silent=False, model=None, skip_if_running=None)` | Provide `new_thread` and exactly one of `execute_at`, `delay_seconds`, or `cron` |
+| `scheduler(action="edit", task_id, message=None, description=None, execute_at=None, delay_seconds=None, cron=None, timezone=None, history_limit=None, clear_history_limit=False, silent=None, model=None, skip_if_running=None)` | Patch semantics: omitted arguments keep current values; schedule type (`once` vs `cron`) cannot change |
 | `scheduler(action="list")` | Lists pending tasks in the current room or thread |
 | `scheduler(action="cancel", task_id)` | Cancels one pending task by ID |
 | `schedule_tool_call(tool_name, arguments_json, execute_at, description)` | Offered when the agent has an approval-gated tool (or via `include_tools`); see [Pre-Approved Tool Calls](#pre-approved-tool-calls) |
@@ -5774,6 +5777,17 @@ agents:
 - `description` sets a short label for listings and defaults to the trimmed `message`.
 - `timezone` accepts an IANA timezone name and defaults to the scheduling agent's configured timezone.
 - `history_limit` caps how many recent messages each run sees: `0` for none, a positive integer for that many, unset for unlimited history; on edits, pass `clear_history_limit=True` to remove an existing limit.
+- `skip_if_running=True` skips a recurring wake when MindRoom can see still-pending work from an earlier wake of that same schedule.
+  A skipped occurrence advances the schedule without posting or being replayed.
+  New recurring schedules skip overlaps by default; pass `skip_if_running=False` on creation or edit to allow overlapping runs.
+  Stored recurring schedules without this setting allow overlaps.
+  This setting does not block unrelated schedules or a first wake behind other work.
+  Only work admitted for processing counts, not a wake or responder handoff still in transit through Matrix.
+  Selected or approval-paused work counts regardless of bot readiness.
+  A queued wake counts for a clear, ready responder or for an ordinary posting agent's own unmentioned wake when that agent is ready.
+  A queued handoff requires a ready, joined recipient and a sender that is still managed, even if the room's steward changed.
+  This is best effort: a wake with several possible responders and no selected turn may overlap.
+  Retries of an already-prepared Matrix transaction do not check for overlap again.
 - `silent=True` turns on [silent delivery](#silent-delivery); defaults to `False`.
 - `model` picks a model alias (or `name@level`) for each run; see [Model selection](#model-selection).
 
@@ -5957,7 +5971,9 @@ scheduler_catch_up_grace_seconds: 3600  # default; 0 disables catch-up
 ```
 
 Recurring progress is kept in `tracking/recurring_schedules/` under the storage directory, which must persist across restarts.
-Without it, or after a schedule edit, MindRoom resumes from the next future occurrence without replaying past ones.
+Without it, MindRoom resumes from the next future occurrence without replaying past ones.
+Schedule edits reset progress, including when a different editor takes over as creator.
+Changing only `skip_if_running` with the same creator preserves progress and any already-prepared delivery.
 Restarts do not post the same trigger twice.
 For `schedule:fired` hooks that run more than once for the same occurrence, see [Hooks](https://docs.mindroom.chat/hooks/#event-notes).
 
@@ -8620,14 +8636,11 @@ Live cost displays can mark such spend as partial if the combined prompt tokens 
 Reasoning and thinking tokens are charged at the output price.
 Audio tokens count at the model's text prices.
 Internal work with no requester (`system:internal`) and usage without a date or requester are not charged.
-A fresh agent or team reply's own cost counts at the budget's current prices as soon as the reply finishes if the full amount is known, in Matrix and on the [API](https://docs.mindroom.chat/openai-api/).
-If a scan already counted the turn, its finished cost replaces what the scan counted for that turn.
-This does not change the prices used for public quotes, which reflect the configuration used to generate the reply.
-Replies with only a subtotal, replies resumed after Matrix approval, and recovered replies without complete same-month usage request a recount from recorded usage instead.
-Stopped or failed replies can also request a recount when their spend is unknown.
-Composer edits (`composer_edit`) also count toward the requester's cap immediately when the provider reports usage, including on model refusals.
+A completed agent or team reply with a known cost usually counts as soon as it finishes, in chat and on the [OpenAI-compatible API](https://docs.mindroom.chat/openai-api/).
+A reply that stops, fails, resumes after approval or restart, overlaps a recount, or has incomplete cost details counts once spend is recounted from recorded usage soon after it ends.
+The same rules apply to composer edits (`composer_edit`), which count reported usage even on model refusals.
 Other usage, such as delegated agents, voice calls, and other helper work, counts at the next recount: at startup, about every six hours, when the month starts, when budgets are turned on, and after a config change that adds or removes agents or teams, makes an agent private or shared, or changes model prices, bot accounts, the internal user, or bridge aliases.
-A reply that already started finishes on its model, so the reply that reaches the cap still uses its model and the user's next reply uses the fallback.
+A reply that already started finishes on its model; once the spend reaches the cap, subsequent replies use the fallback.
 
 ## Over-Budget Replies
 
@@ -25611,8 +25624,8 @@ async def stop_when_checked(ctx: AfterAnswerContext) -> None:
 | `bot:ready` | Observer | `AgentLifecycleContext` | After the bot finishes room joins and initial sync | None | 5000 |
 | `agent:stopped` | Observer | `AgentLifecycleContext` | During orderly shutdown | None | 5000 |
 | `session:started` | Observer | `SessionHookContext` | Once per new persisted session, when the reply that created it ends, even a failed or stopped one, and before that reply's `message:after_response` or `message:cancelled` | None | 5000 |
-| `compaction:before` | Observer | `CompactionHookContext` | After the messages to compact are chosen; before the compacted session is saved or a run-local rewrite is applied (not emitted for checkpoints returned during an ordinary provider reply) | None | 15000 |
-| `compaction:after` | Observer | `CompactionHookContext` | After compaction is saved, applied run-locally, or checkpointed natively by the provider, with token counts and the summary (`None` for encrypted native checkpoints); the counts size the conversation history for `pre_reply` compactions and the whole compacted request for `mid_turn`, `run_local`, and native compactions | None | 5000 |
+| `compaction:before` | Observer | `CompactionHookContext` | After the messages to compact are chosen; before the compacted session is saved, including each scoped mid-turn historical checkpoint, or a run-local rewrite is applied (not emitted for checkpoints returned during an ordinary provider reply) | None | 15000 |
+| `compaction:after` | Observer | `CompactionHookContext` | After compaction is saved, applied run-locally, or checkpointed natively by the provider, with token counts and the summary (`None` for encrypted native checkpoints); the counts size the conversation history for `pre_reply` compactions and the whole compacted request for `mid_turn`, `run_local`, and native compactions; a scoped `mid_turn` event fires only after the live fold commits, not for historical checkpoints alone | None | 5000 |
 | `schedule:fired` | Observer | `ScheduleFiredContext` | Before a scheduled task posts its message | `message_text`, `suppress` | 1000 |
 | `reaction:received` | Observer | `ReactionReceivedContext` | For reactions not consumed by a built-in handler (tool approval, stop, config confirmation, interactive question) | None | 500 |
 | `room:member_joined` | Observer | `RoomMemberJoinedContext` | Once per join, after a human joins a room | None | 3000 |
@@ -32197,6 +32210,12 @@ A retention edit made while idle takes effect on the next logged request.
 
 Request logs hold each request as MindRoom hands it to the provider's client library, with its prompts, messages, tools, and attachments (on Gemini, in google-genai's field names and without the settings under `http_options`), beside the model parameters and requester and source Matrix event metadata.
 Credentials such as tokens, cookies, passwords, API keys, authorization headers, and PEM private keys are redacted, but these files can still contain sensitive prompt, argument, and result data, so leave the flag disabled unless you are actively debugging.
+
+Set [`agents.<name>.log_llm_requests: false`](https://docs.mindroom.chat/configuration/agents/#configuration-options) to omit that agent’s provider request and response records and the full prepared prompt in DEBUG output.
+Its tool records still show timing and outcome but omit arguments, results, and exception text, including from the `tool_call_failed` warning.
+Tool successes are still recorded only when global request logging is enabled, and a team request omits payloads if any participating agent opts out.
+This setting does not change conversation history or remove existing records, and it does not control ordinary provider retry and fallback warnings or third-party diagnostics.
+Team prompt and reply previews still appear in the `team_prompt_preview` and `team_response_preview` INFO events, and the full text of long team replies still appears in the `team_response_full` DEBUG event.
 
 Export `MINDROOM_TIMING=1` before startup to log timing for tool calls and one INFO-level `Dispatch pipeline timing` summary per turn, including `time_to_model_request_ms` and context, queue, payload, agent-build, and model spans.
 A reply whose tool call waited more than 1.5 seconds for a worker to start, or whose worker failed to start, also carries `worker_wait_ms`, the longest such wait, which matches `wait_ms` of that start's [`worker_cold_start`](#worker_cold_start) record; a streamed reply also shows a warmup notice during that wait.

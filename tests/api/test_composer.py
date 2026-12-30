@@ -672,10 +672,15 @@ async def test_refusal_pricing_uses_proven_request_boundaries(api: _Api, dispatc
     response = await api.request("POST")
     assert (response.status_code, response.json()) == (502, {"detail": "Could not rewrite the draft."})
     expected = pytest.approx({"redispatched": 0.18, "native-singleton": 0.60}.get(dispatch, 0.12))
+    if dispatch in {"redispatched", "unwrapped"}:
+        assert not monitor.status().users
+        assert monitor._wake.is_set()
+    else:
+        [user] = monitor.status().users
+        assert (user.user_id, user.spend_usd) == (_ALICE, expected)
+    await monitor._scan(requested=True)
     [user] = monitor.status().users
     assert (user.user_id, user.spend_usd) == (_ALICE, expected)
-    await monitor._scan(requested=True)
-    assert monitor.status().users == (user,)
     [usage] = api.usage_rows()
     row = json.loads(usage)
     assert not row.get("requests")
@@ -824,8 +829,8 @@ async def test_pricing_hot_reload_waits_for_a_matching_spend_scan(api: _Api) -> 
 
 
 @pytest.mark.parametrize("enable_budgets", [False, True], ids=["add-price", "enable-budgets"])
-async def test_in_flight_rewrite_counts_at_current_prices(api: _Api, *, enable_budgets: bool) -> None:
-    """Count a billed refusal and its fallback even if the reload scan finished before the usage was saved."""
+async def test_rewrite_overlapping_reload_recounts_at_current_prices(api: _Api, *, enable_budgets: bool) -> None:
+    """Recount a billed refusal and its fallback when a reload scanned before their usage was saved."""
     prior = MessageMetrics(tokens=TokenCounts(input_tokens=10).with_totals())
     primary = ScriptedModel([[UsageReported(prior), raising(ModelSafeguardRefusal(provider="Synthetic", usage=prior))]])
     arrived = asyncio.Event()
@@ -874,11 +879,12 @@ async def test_in_flight_rewrite_counts_at_current_prices(api: _Api, *, enable_b
 
     response = rewrite.result()
     assert (response.status_code, response.json()["model"]) == (200, "backup")
+    assert (await api.request("GET")).json()["model"] == "default"
+    assert monitor._wake.is_set()
+    await monitor._scan(requested=True)
     assert (await api.request("GET")).json()["model"] == "free"
     [spent] = monitor.status().users
     assert (spent.user_id, spent.spend_usd) == (_ALICE, pytest.approx(0.0021))
-    await monitor._scan(requested=True)
-    assert monitor.status().users == (spent,)
 
 
 async def test_reenabled_budgets_wait_for_a_new_spend_scan(api: _Api, monkeypatch: pytest.MonkeyPatch) -> None:

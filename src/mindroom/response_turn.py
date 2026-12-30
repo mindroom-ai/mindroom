@@ -75,14 +75,7 @@ from mindroom.tool_system.events import (
 from mindroom.tool_system.runtime_context import retained_runtime_attachment_ids
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT, continuation_decision_from_tools, stopped_calls
 from mindroom.usage.storage import carry_request_usage
-from mindroom.usage.turn import (
-    attempt_metrics,
-    carry_provider_calls,
-    carry_usage,
-    merge_usage,
-    prior_usage_by_run,
-    turn_budget_quote,
-)
+from mindroom.usage.turn import attempt_metrics, carry_provider_calls, carry_usage, merge_usage, prior_usage_by_run
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
@@ -90,7 +83,6 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.build import AgentBuild, InlineToolApproval
     from mindroom.agent_loop.model_loop import ModelCallBudget, TurnLoopControl
     from mindroom.agent_modes import AgentMode
-    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.state import SubagentPersona
     from mindroom.dispatch_source import ScheduledHistoryBudget
@@ -109,7 +101,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.memory.contracts import MemoryExposure
     from mindroom.owner_run_options import OwnerRun
-    from mindroom.participation import ParticipationGate
+    from mindroom.participation.gate import ParticipationGate
     from mindroom.providers.login_notices import FallbackLoginNotice
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
     from mindroom.timing import DispatchPipelineTiming
@@ -142,7 +134,6 @@ __all__ = [
     "TurnRunState",
     "TurnSinks",
     "apply_exact_approval_decisions",
-    "attempt_budget_quote",
     "build_llm_request_log_context",
     "build_matrix_run_metadata",
     "collect_streamed_response_content",
@@ -629,7 +620,6 @@ class TurnRunState:
     retry_messages: tuple[Message, ...] = ()
     attempt: _LiveAttempt | None = None
     paused: PausedRun | None = None
-    paused_resume_entered: bool = False
     prior_login_fallback: FallbackLoginNotice | None = None
 
     @property
@@ -814,15 +804,6 @@ class HandledAttempt:
     build_run_metadata: Callable[[], dict[str, Any]] | None = None
     # Structured ``io.mindroom.ai_run["error"]`` payload when no run-record metadata builder carries it.
     error_info: Mapping[str, Any] | None = None
-    record: AnyRunRecord | None = None
-
-
-def attempt_budget_quote(
-    ending: CompletedAttempt | HandledAttempt | None,
-    config: Config,
-) -> Callable[[Config], float | None] | None:
-    """Quote own spend using generation completion, regardless of answer delivery."""
-    return turn_budget_quote(ending.record if ending else None, config, completed=isinstance(ending, CompletedAttempt))
 
 
 @dataclass(frozen=True)
@@ -1038,9 +1019,6 @@ async def _settle_failure(
         recover_failure=is_recoverable_failure_error(failure.reply.error),
     )
     if sinks.on_failed is not None:
-        # Keep the exact saved pause only while no continuation has entered its execution stream.
-        if failure.record is None and run.paused is not None and not run.paused_resume_entered:
-            failure = replace(failure, record=run.paused.record)
         sinks.on_failed(failure)
     return failure.reply
 

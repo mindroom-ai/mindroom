@@ -414,7 +414,7 @@ def test_plugin_api_defers_memory_storage_and_embedder_construction() -> None:
 def test_participation_state_has_no_framework_dependencies() -> None:
     """Using turn participation state must not load execution or provider integration."""
     _assert_probe_clean(
-        "mindroom.participation",
+        "mindroom.participation.gate",
         ("agno", "mindroom.providers.tool_policy", "mindroom.hooks"),
     )
 
@@ -422,7 +422,7 @@ def test_participation_state_has_no_framework_dependencies() -> None:
 @pytest.mark.parametrize(
     ("statement", "extra_blocked"),
     [
-        ("from mindroom import _headless_approvals", ()),
+        ("import mindroom.headless_runtime.approvals", ()),
         ("from mindroom.approval import policy", ("mindroom.matrix", "mindroom.config.main", "mindroom.constants")),
     ],
 )
@@ -577,6 +577,11 @@ print(json.dumps({"exports": module.__all__, "loaded": loaded}))
         ],
         "loaded": ["mindroom.workers.worker_retirement"],
     }
+
+
+def test_custom_calculator_does_not_load_builtin_tools() -> None:
+    """Importing a standalone toolkit must not register the built-in catalog."""
+    _assert_probe_clean("mindroom.custom_tools.calculator", ("mindroom.tools",))
 
 
 def test_builtin_tool_manifest_does_not_import_tool_metadata() -> None:

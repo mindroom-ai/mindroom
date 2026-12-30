@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from mindroom import interactive
 from mindroom.background_tasks import create_background_task
 from mindroom.final_delivery import FinalDeliveryOutcome, Owed
+from mindroom.llm.request_context import bind_logging_config
 from mindroom.matrix.conversation_reads import DeliveredResponse
 from mindroom.runtime_protocols import SupportsClientConfigMemberships  # noqa: TC001
 from mindroom.thread_summary import schedule
@@ -23,7 +24,6 @@ if TYPE_CHECKING:
     import nio
     import structlog
 
-    from mindroom.budgets.monitor import BudgetCost
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.store import PrincipalStore
     from mindroom.matrix.conversation_reads import ConversationReader
@@ -62,7 +62,7 @@ class PostResponseEffectsDeps:
     queue_memory_persistence: Callable[[], None] | None = None
     queue_skill_review: Callable[[str], Awaitable[None]] | None = None
     # Receives the reply's cost (zero for no priced model, None if unknown) and whether it succeeded.
-    notify_response_finished: Callable[[BudgetCost, bool], None] | None = None
+    notify_response_finished: Callable[[float | None, bool], None] | None = None
     persist_response_event_id: Callable[[str, str], Awaitable[None]] | None = None
     should_queue_thread_summary: Callable[[str, str, int | None], bool] | None = None
     queue_thread_summary: Callable[[str, str, str | None, DeliveredResponse], None] | None = None
@@ -109,7 +109,8 @@ class PostResponseEffectsSupport:
         summary_coro: Awaitable[None],
     ) -> None:
         """Run thread-summary generation with duration logging."""
-        await summary_coro
+        with bind_logging_config(lambda: self.runtime.config):
+            await summary_coro
 
     def _queue_thread_summary(
         self,
@@ -171,7 +172,7 @@ class PostResponseEffectsSupport:
         membership_turn_id: str,
         queue_memory_persistence: Callable[[], None] | None = None,
         queue_skill_review: Callable[[str], Awaitable[None]] | None = None,
-        notify_response_finished: Callable[[BudgetCost, bool], None] | None = None,
+        notify_response_finished: Callable[[float | None, bool], None] | None = None,
         persist_response_event_id: Callable[[str, str], Awaitable[None]] | None = None,
     ) -> PostResponseEffectsDeps:
         """Build the per-response post-effect dependency surface."""

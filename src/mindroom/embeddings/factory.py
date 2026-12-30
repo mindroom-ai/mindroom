@@ -11,7 +11,7 @@ from mindroom.ai_policy import allowed_tags, require_embedder_allowed
 from mindroom.constants import runtime_env_path
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.credentials.sync import get_embedder_api_key, get_ollama_api_key, get_ollama_host, get_openai_base_url
-from mindroom.embeddings.health_state import capture_embedder_health_recorder
+from mindroom.embeddings.health_state import INERT_EMBEDDER_HEALTH_RECORDER, capture_embedder_health_recorder
 from mindroom.embeddings.sentence_transformers_embedder import create_sentence_transformers_embedder
 from mindroom.embeddings.signatures import effective_knowledge_embedder_signature
 from mindroom.model_defaults import OPENAI_EMBEDDING_DIMENSIONS
@@ -135,6 +135,7 @@ def create_configured_embedder(
     retries a whole file. The Ollama and local embedders do not retry on their own.
     """
     require_embedder_allowed(config)
+    health_recorder = health_recorder or capture_embedder_health_recorder(config)
     settings = resolve_embedder_settings(config, runtime_paths)
 
     if settings.provider == "openai":
@@ -157,7 +158,7 @@ def create_configured_embedder(
         credentials = load_google_application_credentials(str(credentials_path)) if credentials_path else None
         return VertexAIEmbedder(
             model=settings.model,
-            health_recorder=capture_embedder_health_recorder() if health_recorder is None else health_recorder,
+            health_recorder=health_recorder,
             # A service account key names its own project; user credentials name none.
             project=get_secret_from_env("GOOGLE_CLOUD_PROJECT", runtime_paths=runtime_paths)
             or getattr(credentials, "project_id", None),
@@ -183,7 +184,7 @@ def create_configured_embedder(
 def _create_openai_embedder(
     settings: _ResolvedEmbedderSettings,
     *,
-    health_recorder: EmbedderHealthRecorder | None = None,
+    health_recorder: EmbedderHealthRecorder,
     caller_retries: bool = False,
     pinned_destination: bool = False,
 ) -> Embedder:
@@ -197,7 +198,7 @@ def _create_openai_embedder(
         query_prefix=settings.query_prefix,
         document_prefix=settings.document_prefix,
         max_retries=0 if caller_retries else None,
-        health_recorder=capture_embedder_health_recorder() if health_recorder is None else health_recorder,
+        health_recorder=health_recorder,
         pinned_destination=pinned_destination,
     )
 
@@ -215,7 +216,11 @@ class PreparedRecallEmbedder:
 
     def create_embedder(self) -> Embedder:
         """Construct the embedder without consulting runtime settings again."""
-        return _create_openai_embedder(self._settings, pinned_destination=True)
+        return _create_openai_embedder(
+            self._settings,
+            health_recorder=INERT_EMBEDDER_HEALTH_RECORDER,
+            pinned_destination=True,
+        )
 
 
 def _recall_base_url(host: str) -> str | None:

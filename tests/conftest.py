@@ -490,6 +490,16 @@ def _isolate_loaded_module_state(
 
 
 @pytest.fixture(autouse=True)
+def _reset_embedder_health(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
+    """Isolate the process-wide embedder diagnostic and its config binding."""
+    with (
+        _isolate_loaded_module_state(monkeypatch, "mindroom.embeddings.health_state", "_active_config", lambda: None),
+        _isolate_loaded_module_state(monkeypatch, "mindroom.embeddings.health_state", "_current_failure", lambda: None),
+    ):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _reset_livekit_service_discovery(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
     """Keep a LiveKit service URL one test discovered from answering a later test's discovery."""
     with _isolate_loaded_module_state(monkeypatch, "mindroom.matrix_rtc.focus", "_discovered_service_urls", dict):

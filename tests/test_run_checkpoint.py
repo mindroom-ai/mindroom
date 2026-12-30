@@ -11,6 +11,7 @@ import threading
 from contextlib import suppress
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -88,6 +89,7 @@ from mindroom.run_metadata_keys import (
     MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
 )
 from mindroom.run_storage import RunStorage
+from mindroom.session_storage import store as store_module
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.store import ConversationStore, persist_to
 from mindroom.session_storage.summary_rows import Fold, StoredPrefixProof, append_summary
@@ -577,6 +579,17 @@ async def test_a_checkpoint_keeps_the_result_of_a_finished_parallel_call(
             await turn
 
 
+def test_checkpoint_hooks_do_not_resolve_the_store_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Installing hooks on the event loop must not resolve the already-open store again."""
+    store = ConversationStore(tmp_path / "session.sqlite3")
+    session = new_scope_session(session_id=_SESSION, scope=_SCOPE)
+    with monkeypatch.context() as patch:
+        resolve = Mock(side_effect=AssertionError("Checkpoint hooks must not resolve paths"))
+        patch.setattr(type(store.path), "resolve", resolve)
+        assert checkpoint_hooks(RunStorage(store, session, _SCOPE)) is not None
+        resolve.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_parallel_results_keep_separate_checkpoints_during_a_write(
     tmp_path: Path,
@@ -592,6 +605,9 @@ async def test_parallel_results_keep_separate_checkpoints_during_a_write(
     second_finished = threading.Event()
     results: list[list[str | None]] = []
     media: list[Image] = []
+    payload = "synthetic receipt " * 4096
+    digest = Mock(wraps=store_module._digest)
+    monkeypatch.setattr(store_module, "_digest", digest)
 
     async def read(name: str) -> str | ToolValue:
         """Return the name when this call is ready."""
@@ -600,10 +616,12 @@ async def test_parallel_results_keep_separate_checkpoints_during_a_write(
             task = asyncio.current_task()
             assert task is not None
             task.add_done_callback(lambda _: second_finished.set())
+            # Produce an equal value independently, not the first call's object.
+            return payload.encode().decode()
         if name == "last":
             await both_saved.wait()
         if name == "first":
-            return ToolValue(content=name, images=(Image(content=b"picture", mime_type="image/png"),))
+            return ToolValue(content=payload, images=(Image(content=b"picture", mime_type="image/png"),))
         return name
 
     save_run = ConversationStore.save_run
@@ -643,8 +661,9 @@ async def test_parallel_results_keep_separate_checkpoints_during_a_write(
                 after_partial_dispatch=checkpoint.after_partial_dispatch,
             ),
         )
-    assert results == [[None, None, None], ["first", None, None], ["first", "second", None]]
+    assert results == [[None, None, None], [payload, None, None], [payload, payload, None]]
     assert [image.content for image in media] == [b"picture"]
+    assert digest.call_args_list.count(call(payload)) == 1
 
 
 @pytest.mark.asyncio

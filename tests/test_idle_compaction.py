@@ -971,7 +971,7 @@ async def test_text_idle_reports_when_stopped_during_the_summary_write(
     after_events: list[CompactionHookContext] = []
     lock_held_at_marker: list[bool] = []
 
-    def held_write(opened: ConversationStore, **kwargs: Any) -> bool:  # noqa: ANN401
+    def held_write(opened: ConversationStore, **kwargs: Any) -> int | None:  # noqa: ANN401
         loop.call_soon_threadsafe(writing.set)
         assert release.wait(timeout=10)
         return append(opened, **kwargs)

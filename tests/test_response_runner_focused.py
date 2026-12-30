@@ -133,12 +133,12 @@ from mindroom.reply_presentation import (
     Segment,
     encode_presentation,
 )
+from mindroom.reply_turn.attempt import ResponseAttemptDeps, ResponseAttemptRequest, ResponseAttemptRunner, SpanAttempt
 from mindroom.reply_turn.enrichment import interrupted_attempt_model_prompt
 from mindroom.reply_turn.inbox import InboxResponses
 from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.reply_turn.request import PreparedResponseRuntime, ResponseRequest, response_typing_indicator
 from mindroom.response_admission import ResponseAdmissionRefusedError
-from mindroom.response_attempt import ResponseAttemptDeps, ResponseAttemptRequest, ResponseAttemptRunner, SpanAttempt
 from mindroom.response_lifecycle import ResponseLifecycleCoordinator, response_lifecycle_reservation_context
 from mindroom.response_payload_preparation import (
     DispatchPayloadInputs,
@@ -7352,24 +7352,6 @@ async def test_landed_terminal_interruption_settles_the_turn(
 
 
 @pytest.mark.asyncio
-async def test_terminal_note_preserves_the_returned_budget_quote(tmp_path: Path) -> None:
-    """The note supplies the authoritative ending and presentation, not a new usage quote."""
-    coordinator = unwrap_extracted_collaborator(_bot(tmp_path)._response_runner)
-    request = _plain_request(_target(thread_id="$thread"))
-    progress = TurnProgress()
-    progress.note_delivery_started("$thinking")
-    cancelled = FinalDeliveryOutcome(ending=Cancelled("interrupted"), response_cost_usd=0.125)
-
-    async with _in_reply_span(coordinator, request):
-        with patch.object(LockedTurns, "_run_cancellable_response", new=AsyncMock(return_value=cancelled)):
-            outcome = await _settle(coordinator, request, progress)
-
-    assert outcome.ending == cancelled.ending
-    assert outcome.final_visible_body == INTERRUPTED_RESPONSE_NOTE
-    assert outcome.response_cost_usd == 0.125
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "delivery_outcome",
     [
@@ -9187,33 +9169,17 @@ async def test_a_finished_approval_continuation_links_its_reply_event_onto_the_r
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("delivery", "succeeded", "expected_cost"),
-    [
-        pytest.param(
-            FinalDeliveryOutcome(ending=Completed(), response_cost_usd=0.0),
-            True,
-            0.0,
-            id="completed-known-zero",
-        ),
-        pytest.param(FinalDeliveryOutcome(ending=Completed()), True, None, id="completed-unknown"),
-        pytest.param(FinalDeliveryOutcome(ending=Failed(FailureCause.ERROR)), False, None, id="failed"),
-    ],
-)
-async def test_automations_hear_of_every_final_response(
-    delivery: FinalDeliveryOutcome,
-    succeeded: bool,
-    expected_cost: float | None,
-) -> None:
+@pytest.mark.parametrize("succeeded", [True, False])
+async def test_automations_hear_of_every_final_response(succeeded: bool) -> None:
     """A failed run must still reach verify, which asks for a re-check when a broken run left the files off."""
     finished = Mock()
 
     await apply_post_response_effects(
-        delivery,
+        FinalDeliveryOutcome(ending=Completed() if succeeded else Failed(FailureCause.ERROR)),
         ResponseOutcome(response_run_id="run-1", run_succeeded=succeeded),
         PostResponseEffectsDeps(logger=MagicMock(), notify_response_finished=finished),
     )
-    finished.assert_called_once_with(expected_cost, succeeded)
+    finished.assert_called_once_with(0.0 if succeeded else None, succeeded)
 
 
 @pytest.mark.asyncio

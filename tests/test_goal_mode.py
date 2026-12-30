@@ -40,7 +40,7 @@ from mindroom.owner_run_options import (
     resolve_owner_run,
     restore_owner_run,
 )
-from mindroom.participation_hook import _external_decision_messages
+from mindroom.participation.hook import _external_decision_messages
 from mindroom.providers.identity import model_identity
 from mindroom.response_lifecycle import QueuedHumanNoticeReservation, _Conversation
 from mindroom.run_metadata_keys import OWNER_RUN_METADATA_KEY
@@ -511,7 +511,7 @@ async def test_a_goal_notice_replays_to_the_model_but_not_as_conversation_text()
         JudgmentMessage("user", _GOAL),
         JudgmentMessage("assistant", "Checking."),
     )
-    summary, included = build_summary_input(
+    summary, included, _ = build_summary_input(
         previous_summary=None,
         compacted_runs=[public_record],
         max_input_tokens=4_000,

@@ -1,4 +1,4 @@
-"""Approval cards and receipts: their rows, events, reservation, terminal edits, retirement, and reads.
+"""Approval card and receipt rows, including event aliases and terminal edits.
 
 A card is one Matrix event showing one call: a ``request`` that asks for its
 decision, or a receipt that shows a call a timed grant or a scheduled approval
@@ -18,9 +18,8 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 from mindroom.matrix_content_keys import DURABLE_DELIVERY_ID_KEY, is_tool_approval_notice
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
-from mindroom.tool_approval_grants import ApprovalGrantScope
 
-from . import approval_calls, approval_continuations, approval_grants, approval_signals, membership_state, outbox
+from . import approval_calls, approval_continuations, outbox
 from .identity import decode_thread_id, encode_thread_id
 
 if TYPE_CHECKING:
@@ -41,16 +40,12 @@ __all__ = [
     "card_for_delivery",
     "card_for_event",
     "decode_object_payload",
-    "deny_for_departed_card_owner",
-    "expire_for_departed_responder",
     "pending_cards",
     "pending_room_ids",
     "queue_terminal_edit",
     "remember_alias",
     "request_card",
     "reserve",
-    "reserve_detached_card",
-    "reserve_reply_cards",
     "retire",
     "retire_completed_for_departure",
     "retire_receipts",
@@ -299,206 +294,6 @@ def reserve(
             sender_principal_id,
         ),
     )
-
-
-def _reserve_card(
-    transaction: Transaction,
-    principal_id: str,
-    *,
-    call: CallKey,
-    card: ApprovalCardReservation,
-    scope: ApprovalGrantScope | None,
-    room_id: str,
-    thread_id: str | None,
-    membership_epoch: int,
-) -> None:
-    """Reserve one call's request card, or the receipt of an active timed grant that approves it at once."""
-    offer = (
-        None if scope is None else approval_grants.offer(transaction, card, scope, membership_epoch=membership_epoch)
-    )
-    if offer is not None and approval_grants.apply_active(
-        transaction,
-        principal_id,
-        call=call,
-        offer=offer,
-        room_id=room_id,
-        thread_id=thread_id,
-        membership_epoch=membership_epoch,
-    ):
-        return
-    reserved = card if offer is None else offer.card
-    reserve(
-        transaction,
-        principal_id,
-        kind="request",
-        call=call,
-        delivery_id=reserved.delivery_id,
-        event_type=reserved.event_type,
-        payload=reserved.payload,
-        room_id=room_id,
-        thread_id=thread_id,
-        membership_epoch=membership_epoch,
-        approvable=reserved.approvable,
-        sender_principal_id=card.sender_principal_id,
-    )
-    if offer is not None and offer.scope is not None:
-        approval_grants.insert_scope(transaction, principal_id, delivery_id=card.delivery_id, scope=offer.scope)
-
-
-def reserve_reply_cards(
-    transaction: Transaction,
-    card_principal_id: str,
-    *,
-    continuation_principal_id: str,
-    continuation_id: str,
-    expected_generation: int,
-    cards: tuple[ApprovalCardReservation, ...],
-) -> bool:
-    """Reserve every undecided call's card of one paused generation and release its publication lease, atomically."""
-    approval_grants.lock(transaction, card_principal_id)
-    # Reservation and a failure fence can arrive through different stores.
-    # Lock the paused reply before reading its publication lease so either
-    # every card and activation wins, or the failure wins without orphan deliveries.
-    continuation = approval_continuations.get_locked(
-        transaction,
-        continuation_principal_id,
-        approval_id=continuation_id,
-    )
-    if (
-        continuation is None
-        or continuation.state != "waiting"
-        or continuation.generation != expected_generation
-        or continuation.runtime_generation is None
-        or not cards
-    ):
-        return False
-    required = approval_calls.undecided_tool_call_ids(
-        transaction,
-        approval_id=continuation_id,
-        generation=expected_generation,
-    )
-    reserved = tuple(card.tool_call_id for card in cards)
-    if len(set(reserved)) != len(reserved) or set(reserved) != set(required):
-        return False
-    for card in cards:
-        if _reply_identity(card.payload) != (continuation_id, expected_generation, card.tool_call_id):
-            msg = f"Approval delivery {card.delivery_id!r} changed exact-call identity"
-            raise ValueError(msg)
-    sender = cards[0].sender_principal_id
-    membership_epoch = _claim_membership(transaction, card_principal_id, continuation.room_id, sender)
-    if membership_epoch is None:
-        return False
-    invoking_agents = {call.tool_call_id: call.invoking_agent for call in continuation.calls}
-    for card in cards:
-        call = approval_calls.CallKey(continuation_id, expected_generation, card.tool_call_id)
-        approval_calls.set_approver(transaction, call, card.approver_user_id)
-        _reserve_card(
-            transaction,
-            card_principal_id,
-            call=call,
-            card=card,
-            scope=ApprovalGrantScope(
-                room_id=continuation.room_id,
-                thread_id=continuation.thread_id,
-                requester_id=continuation.requester_id,
-                entity_name=continuation.entity_name,
-                responder_principal_id=continuation_principal_id,
-                invoking_agent=invoking_agents[card.tool_call_id],
-            ),
-            room_id=continuation.room_id,
-            thread_id=continuation.thread_id,
-            membership_epoch=membership_epoch,
-        )
-    return (
-        approval_continuations.activate(
-            transaction,
-            continuation_principal_id,
-            approval_id=continuation_id,
-            expected_generation=expected_generation,
-        )
-        is not None
-    )
-
-
-def _reply_identity(payload: Mapping[str, object]) -> tuple[str, int, str] | None:
-    """Return the paused call a request card's payload names, which its reservation checks against the call."""
-    continuation_id = payload.get("continuation_id")
-    generation = payload.get("continuation_generation")
-    tool_call_id = payload.get("tool_call_id")
-    if (
-        not isinstance(continuation_id, str)
-        or not isinstance(generation, int)
-        or isinstance(generation, bool)
-        or not isinstance(tool_call_id, str)
-    ):
-        return None
-    return continuation_id, generation, tool_call_id
-
-
-def _claim_membership(transaction: Transaction, principal_id: str, room_id: str, sender: str | None) -> int | None:
-    """Hold the ledger's epoch of a room for a reservation, or None once the account that sends the card left it."""
-    claim_active = membership_state.claim_active_membership_epoch
-    if sender is not None and claim_active(transaction, sender, room_id=room_id) is None:
-        return None
-    return claim_active(transaction, principal_id, room_id=room_id)
-
-
-def reserve_detached_card(
-    transaction: Transaction,
-    principal_id: str,
-    *,
-    call: CallKey,
-    owner_kind: OwnerKind,
-    tool_name: str,
-    toolkit_name: str | None,
-    invoking_agent: str,
-    room_id: str,
-    thread_id: str | None,
-    expires_at_ns: int,
-    card: ApprovalCardReservation,
-    grant_scope: ApprovalGrantScope | None = None,
-) -> bool:
-    """Reserve one detached call with its card, or apply an active grant in the card's place.
-
-    A call already reserved reserves nothing more and still succeeds; a departed membership refuses.
-    """
-    if card.tool_call_id != call.tool_call_id:
-        msg = f"Detached approval delivery {card.delivery_id!r} changed exact-call identity"
-        raise ValueError(msg)
-    if grant_scope is not None:
-        approval_grants.lock(transaction, principal_id)
-    membership_epoch = _claim_membership(transaction, principal_id, room_id, card.sender_principal_id)
-    if membership_epoch is None:
-        return False
-    if not approval_calls.insert_detached(
-        transaction,
-        principal_id,
-        call=call,
-        owner_kind=owner_kind,
-        tool_name=tool_name,
-        invoking_agent=invoking_agent,
-        toolkit_name=toolkit_name,
-        approver_user_id=card.approver_user_id,
-        expires_at_ns=expires_at_ns,
-        arguments_digest=card.arguments_digest,
-    ):
-        return approval_calls.detached_arguments_match(
-            transaction,
-            principal_id,
-            call=call,
-            arguments_digest=card.arguments_digest,
-        )
-    _reserve_card(
-        transaction,
-        principal_id,
-        call=call,
-        card=card,
-        scope=grant_scope,
-        room_id=room_id,
-        thread_id=thread_id,
-        membership_epoch=membership_epoch,
-    )
-    return True
 
 
 def request_card(transaction: Transaction, call: CallKey) -> _RequestCard | None:
@@ -943,133 +738,3 @@ def retire_completed_for_departure(transaction: Transaction, principal_id: str, 
     )
     for row in rows:
         _retire(transaction, str(row["principal_id"]), str(row["delivery_id"]))
-
-
-def deny_for_departed_card_owner(
-    transaction: Transaction,
-    sender_principal_id: str,
-    *,
-    room_id: str,
-    reason: str,
-) -> None:
-    """Fail the paused replies a departed sender's cards wait on, and deny every call those cards show.
-
-    A card never attempted is deleted outright; an attempted one keeps its
-    terminal-edit debt, as the ledger that holds it never leaves a room.
-    """
-    # LEGACY_COMPAT: Approval cards the router sent, stored without a sender; see legacy_approval_records.py.
-    failed = transaction.fetchall(
-        """
-        UPDATE approval_continuations
-        SET state = 'failing', failure_kind = 'error', failure_detail = ?, runtime_generation = NULL
-        WHERE state = 'waiting'
-          AND EXISTS (
-              SELECT 1 FROM approval_cards AS cards
-              JOIN approval_calls AS calls
-                ON calls.owner_id = cards.owner_id
-               AND calls.generation = cards.generation
-               AND calls.tool_call_id = cards.tool_call_id
-              WHERE COALESCE(cards.sender_principal_id, cards.principal_id) = ? AND cards.room_id = ?
-                AND cards.kind = 'request' AND cards.retired = 0
-                AND calls.owner_kind = 'reply' AND calls.owner_id = approval_continuations.approval_id
-                AND calls.decision IS NULL
-          )
-        RETURNING principal_id, approval_id
-        """,
-        (reason, sender_principal_id, room_id),
-    )
-    # A failing reply's sources are runnable again, and its own principal is not the one writing this.
-    for row in failed:
-        approval_signals.freed(transaction, str(row["principal_id"]), str(row["approval_id"]))
-    # LEGACY_COMPAT: Approval cards the router sent, stored without a sender; see legacy_approval_records.py.
-    rows = transaction.fetchall(
-        """
-        SELECT cards.principal_id, cards.delivery_id, cards.owner_id, cards.generation, cards.tool_call_id,
-               initial.attempted
-        FROM approval_cards AS cards
-        JOIN matrix_delivery_outbox AS initial
-          ON initial.principal_id = cards.principal_id
-         AND initial.delivery_id = cards.delivery_id
-         AND initial.stage = 'initial'
-        WHERE COALESCE(cards.sender_principal_id, cards.principal_id) = ? AND cards.room_id = ?
-          AND cards.kind = 'request' AND cards.retired = 0
-        """,
-        (sender_principal_id, room_id),
-    )
-    for row in rows:
-        card_principal_id, delivery_id = str(row["principal_id"]), str(row["delivery_id"])
-        approval_calls.resolve_call(
-            transaction,
-            approval_calls.CallKey.of_row(row),
-            requested="denied",
-            reason=reason,
-            metadata=None,
-        )
-        if not bool(row["attempted"]):
-            _delete_unattempted(transaction, card_principal_id, delivery_id)
-
-
-def expire_for_departed_responder(
-    transaction: Transaction,
-    continuation_principal_id: str,
-    *,
-    room_id: str,
-    reason: str,
-) -> None:
-    """Expire every call a departed responder's paused replies still wait on, keeping the router's terminal-edit debt."""
-    # A decision locks its paused reply before the card delivery shared with
-    # this cleanup. Keep the same order before fencing the deliveries and
-    # deleting the paused reply, otherwise the two transactions can deadlock.
-    transaction.execute(
-        f"""
-        UPDATE approval_continuations SET state = state
-        WHERE principal_id = ?
-          AND {approval_continuations.holds_source_in_room("approval_continuations")}
-        """,  # noqa: S608 - a fixed SQL fragment, not input
-        (continuation_principal_id, room_id),
-    )
-    rows = transaction.fetchall(
-        f"""
-        SELECT cards.principal_id, cards.delivery_id, cards.owner_id, cards.generation, cards.tool_call_id,
-               initial.attempted
-        FROM approval_cards AS cards
-        JOIN approval_calls AS calls
-          ON calls.owner_id = cards.owner_id
-         AND calls.generation = cards.generation
-         AND calls.tool_call_id = cards.tool_call_id
-        JOIN approval_continuations AS continuations
-          ON continuations.approval_id = calls.owner_id
-        JOIN matrix_delivery_outbox AS initial
-          ON initial.principal_id = cards.principal_id
-         AND initial.delivery_id = cards.delivery_id
-         AND initial.stage = 'initial'
-        WHERE cards.kind = 'request' AND cards.retired = 0 AND calls.owner_kind = 'reply'
-          AND continuations.principal_id = ?
-          AND {approval_continuations.holds_source_in_room("continuations")}
-        """,  # noqa: S608 - a fixed SQL fragment, not input
-        (continuation_principal_id, room_id),
-    )
-    for row in rows:
-        if not bool(row["attempted"]):
-            _delete_unattempted(transaction, str(row["principal_id"]), str(row["delivery_id"]))
-            continue
-        approval_calls.resolve_call(
-            transaction,
-            approval_calls.CallKey.of_row(row),
-            requested="expired",
-            reason=reason,
-            metadata=None,
-        )
-
-
-def _delete_unattempted(transaction: Transaction, principal_id: str, delivery_id: str) -> None:
-    """Delete a card, its scope, and every stage that provably never reached Matrix."""
-    for table in ("approval_cards", "approval_card_scopes"):
-        transaction.execute(
-            f"DELETE FROM {table} WHERE principal_id = ? AND delivery_id = ?",  # noqa: S608 - a fixed table list
-            (principal_id, delivery_id),
-        )
-    transaction.execute(
-        "DELETE FROM matrix_delivery_outbox WHERE principal_id = ? AND delivery_id = ? AND attempted = 0",
-        (principal_id, delivery_id),
-    )

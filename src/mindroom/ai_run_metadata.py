@@ -48,6 +48,7 @@ __all__ = [
     "model_payload",
     "prepared_context_tokens_from_metadata",
     "prompt_input_tokens",
+    "published_run_cost_usd",
     "streaming_ai_run_content",
 ]
 
@@ -212,6 +213,14 @@ def prepared_context_tokens_from_metadata(run_metadata: Mapping[str, Any] | None
     prepared = ai_run_metadata.get("prepared_context") if isinstance(ai_run_metadata, Mapping) else None
     tokens = prepared.get("tokens") if isinstance(prepared, Mapping) else None
     return tokens if isinstance(tokens, int) and not isinstance(tokens, bool) else None
+
+
+def published_run_cost_usd(content: Mapping[str, Any] | None) -> float | None:
+    """Return the USD amount published in AI run metadata, which may be a partial subtotal."""
+    ai_run_metadata = (content or {}).get(AI_RUN_METADATA_KEY)
+    cost = ai_run_metadata.get("cost") if isinstance(ai_run_metadata, dict) else None
+    usd = cost.get("usd") if isinstance(cost, dict) else None
+    return float(usd) if isinstance(usd, str) else None
 
 
 def _reply_context_tokens_from_messages(

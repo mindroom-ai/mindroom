@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from mindroom.llm.errors import ProviderError
     from mindroom.llm.live_vision import LiveVision
     from mindroom.llm.messages import Message
+    from mindroom.llm.request_identity import RequestDigestMemo
     from mindroom.llm.usage import MessageMetrics, ProviderCall, RunMetrics, TokenCounts
 
 type MediaKind = Literal["audio", "image", "file", "video"]
@@ -66,6 +67,7 @@ class Capabilities:
     example on prefix-checked Claude routes without ``drop_block``). ``prompt_cache`` brackets the route's cache lifetime,
     or is None when caching is disabled or unsupported. ``strict_tool_continuation`` marks live sessions that accept
     only the tool results while waiting for calls, not new user input in that same request.
+    ``explicitly_stored_continuation`` marks routes explicitly configured to store responses for continuation.
     """
 
     structured_output: StructuredOutput = "json_mode"
@@ -82,6 +84,7 @@ class Capabilities:
     native_compaction: bool = False
     native_compaction_on_demand: bool = False
     native_compaction_client_triggered: bool = False
+    explicitly_stored_continuation: bool = False
     provider_default_sampling: bool = False
     strict_tool_continuation: bool = False
     system_updates: Callable[[ModelRequest], bool] | None = None
@@ -286,6 +289,8 @@ class ModelRequest:
     deadline_error: AttemptDeadlineError | None = field(default=None, compare=False, repr=False)
     force_fresh_allowance: bool = field(default=False, compare=False, repr=False)
     refused_routes: set[str] | None = field(default=None, compare=False, repr=False)
+    # Sizing and answering share message digest pieces only while one model loop owns the request.
+    _request_digest_memo: RequestDigestMemo | None = field(default=None, compare=False, repr=False)
     # Model-loop-local inline file omissions, keyed by dispatch route and fallback alias (None for the primary).
     rejected_inline_files: dict[tuple[str, str | None], frozenset[str]] | None = field(
         default=None,

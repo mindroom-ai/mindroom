@@ -60,13 +60,7 @@ from mindroom.providers.login_notices import (
     mark_disconnected_notice_sent,
 )
 from mindroom.reply_scope import current_span, release_decision, suppress_decision
-from mindroom.reply_turn.request import (
-    correlation_id_for_request,
-    reply_authorization_entity_names,
-    requester_remains_authorized,
-)
-from mindroom.requester_identity import canonical_human_requester_id
-from mindroom.response_attempt import (
+from mindroom.reply_turn.attempt import (
     ResponseAttemptDeps,
     ResponseAttemptRequest,
     ResponseAttemptRunner,
@@ -74,6 +68,12 @@ from mindroom.response_attempt import (
     add_stop_button_if_wanted,
     run_cancellable_span_work,
 )
+from mindroom.reply_turn.request import (
+    correlation_id_for_request,
+    reply_authorization_entity_names,
+    requester_remains_authorized,
+)
+from mindroom.requester_identity import canonical_human_requester_id
 from mindroom.response_lifecycle import ResponseLifecycle, ResponseLifecycleDeps
 from mindroom.response_turn import ResponsePausedForApproval
 from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY
@@ -89,7 +89,6 @@ if TYPE_CHECKING:
     import structlog
 
     from mindroom.bot_runtime_view import BotRuntimeView
-    from mindroom.budgets.monitor import BudgetCost
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.conversation_resolver import ConversationResolver
@@ -106,7 +105,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.memory.contracts import MemoryExposure
     from mindroom.message_target import MessageTarget
-    from mindroom.participation import ParticipationGate
+    from mindroom.participation.gate import ParticipationGate
     from mindroom.post_response_effects import PostResponseEffectsDeps, PostResponseEffectsSupport, ResponseOutcome
     from mindroom.reply_scope import ReplyRuntime, SpanHandle
     from mindroom.reply_turn.request import ResponseRequest
@@ -247,7 +246,7 @@ class LockedTurns:
         source_event_ids: Sequence[str],
         requester_id: str | None,
         started_at: datetime | None,
-    ) -> Callable[[BudgetCost, bool], None]:
+    ) -> Callable[[float | None, bool], None]:
         """Return the callback that lets automations verify their runs and budgets add the reply's cost.
 
         ``requester_id`` is the requester the turn ran for, which its stored run names and whose spend the cost adds to.
@@ -255,7 +254,7 @@ class LockedTurns:
         """
         orchestrator = self.deps.runtime.orchestrator
 
-        def notify(cost_usd: BudgetCost, succeeded: bool) -> None:
+        def notify(cost_usd: float | None, succeeded: bool) -> None:
             try:
                 orchestrator.automations.response_finished(source_event_ids, succeeded=succeeded)
             finally:
@@ -810,7 +809,7 @@ class LockedTurns:
                     delivery_started=delivery_started,
                     contact_turn=contact_turn,
                 )
-                return outcome if noted is None else replace(noted, response_cost_usd=outcome.response_cost_usd)
+                return outcome if noted is None else noted
 
     def build_lifecycle(
         self,

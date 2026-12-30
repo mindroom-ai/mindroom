@@ -39,7 +39,7 @@ from mindroom.history.summary_call import (
 from mindroom.history.summary_focus import focused_summary_budget, format_compaction_focus, format_summary_body_budget
 from mindroom.history.summary_fork import prepare_fork_request
 from mindroom.history.summary_input import build_summary_input, minimum_summary_input_tokens, whole_run_input_tokens
-from mindroom.history.types import COMPACTION_SUMMARY_MIN_INPUT_TOKENS
+from mindroom.history.types import COMPACTION_SUMMARY_MIN_INPUT_TOKENS, replayed_summary_text
 from mindroom.llm.errors import (
     NOT_REROUTABLE_CODES,
     AuthenticationFailed,
@@ -55,9 +55,10 @@ from mindroom.prompts import COMPACTION_SUMMARY_PROMPT
 from mindroom.providers import registry as provider_registry
 from mindroom.timing import timed
 from mindroom.token_counting.counts import count, utf8_byte_bound
+from mindroom.token_counting.families import family_token_upper_bound
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Awaitable, Callable, Iterator, Sequence
 
     from mindroom.ai_policy import AIPolicyScope
     from mindroom.config.main import Config
@@ -124,6 +125,8 @@ class Summarizer:
     model: SummaryModel
     # The configured primary's budget after focus, even if a fallback was promoted.
     primary_input_budget_tokens: int = field(kw_only=True)
+    # The smallest planned budget, even if that route isn't available to this attempt.
+    checkpoint_input_budget_tokens: int | None = field(default=None, kw_only=True)
     prompt: str
     timeout_seconds: float
     history_settings: ResolvedHistorySettings
@@ -186,6 +189,7 @@ class SummaryChunk:
     included_runs: list[AnyRunRecord]
     model_name: str
     model_id: str
+    whole_run_xml: bool
 
 
 class _SummarySource(NamedTuple):
@@ -197,6 +201,7 @@ class _BuiltInput(NamedTuple):
     text: str
     included_runs: list[AnyRunRecord]
     source: _SummarySource
+    whole_run_xml: bool
 
 
 @timed("system_prompt_assembly.history_prepare.compaction_model_init")
@@ -342,6 +347,10 @@ def load_summarizer(  # noqa: C901 - Keep route planning and initial provider pr
         scope,
         on_usage,
         primary_input_budget_tokens=primary_budget,
+        checkpoint_input_budget_tokens=focused_summary_budget(
+            min([plan.summary_input_budget_tokens, *(fb.input_budget_tokens for fb in plan.compaction_fallbacks)]),
+            steer,
+        ),
         fallbacks=tuple(fallbacks),
         on_model_attempt=on_model_attempt,
         focus_tokens=plan.summary_input_budget_tokens - primary_budget,
@@ -530,7 +539,7 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
         return None
 
     log_outcome("Compaction fork completed", info=True, compaction_strategy="fork")
-    return SummaryChunk(summary, list(runs), candidate.name, fork.sizer.model.identity.id)
+    return SummaryChunk(summary, list(runs), candidate.name, fork.sizer.model.identity.id, whole_run_xml=False)
 
 
 def _terminal_summary_error(error: Exception) -> bool:
@@ -602,7 +611,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
 
     async def build(budget: int, estimate: Callable[[str], int]) -> _BuiltInput:
         for source in sources:
-            text, included = await asyncio.to_thread(
+            xml = await asyncio.to_thread(
                 build_summary_input,
                 previous_summary=source.previous_summary,
                 compacted_runs=source.runs,
@@ -610,9 +619,11 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                 max_input_tokens=budget,
                 token_estimator=estimate,
             )
-            if included or (not source.runs and runs and await asyncio.to_thread(estimate, text) <= budget):
-                return _BuiltInput(text, included, source)
-        return _BuiltInput("", [], original)
+            if xml.included_runs or (
+                not source.runs and runs and await asyncio.to_thread(estimate, xml.text) <= budget
+            ):
+                return _BuiltInput(xml.text, xml.included_runs, source, xml.whole_runs and source is original)
+        return _BuiltInput("", [], original, False)
 
     first = st.current_model
     last_error: Exception | None = (
@@ -674,7 +685,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
         await refresh_xml_wrapper()
         tighter_guidance = None
         for attempt in range(1, retry.max_attempts + 1):
-            summary_input, included_runs, source = xml
+            summary_input, included_runs, source, whole_run_xml = xml
             input_est = await asyncio.to_thread(estimate, summary_input)
             covered = len(runs) - len(source.runs)
             folded_count = covered + len(included_runs)
@@ -771,7 +782,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
             logger.info("Compaction summary chunk completed", **fields, compaction_strategy="xml")
             st.current_model, st.shrunk_budget_tokens = candidate, shrunk_budget
             st.warm_failure = None
-            return SummaryChunk(summary, list(runs[:folded_count]), candidate.name, provider.identity.id)
+            return SummaryChunk(summary, list(runs[:folded_count]), candidate.name, provider.identity.id, whole_run_xml)
 
     if last_error is not None:
         raise last_error
@@ -791,8 +802,11 @@ async def summarize_runs(
     model: ModelProvider | None = None,
     enforce_xml_budget: bool = False,
     validate_final_summary: Callable[[str], None] | None = None,
+    on_intermediate_chunk: Callable[[SummaryChunk], Awaitable[bool]] | None = None,
 ) -> tuple[str, str]:
-    """Return the cumulative summary and its final serving model name without writing anything.
+    """Return the cumulative summary and its final serving model name.
+
+    The callback sees nonterminal chunks in order until it declines one; the in-memory summary still progresses.
 
     When ``enforce_xml_budget`` is False (run-local mid-turn compaction), ``max_summary_tokens`` still gates the warm
     fork so an oversized fork falls back to XML. ``validate_final_summary`` can reject a complete summary before
@@ -817,6 +831,20 @@ async def summarize_runs(
             raise RuntimeError(msg)
         summary, serving_name = chunk.summary, chunk.model_name
         remaining = remaining[len(chunk.included_runs) :]
+        if remaining and on_intermediate_chunk is not None:
+            # A restart can select another route or start with a cold tokenizer.
+            route = state.current_model
+            budget = summarizer.checkpoint_input_budget_tokens
+            next_input = await asyncio.to_thread(
+                build_summary_input,
+                previous_summary=replayed_summary_text(summary),
+                compacted_runs=remaining[:1],
+                max_input_tokens=route.input_budget_tokens if budget is None else budget,
+                history_settings=summarizer.history_settings,
+                token_estimator=lambda text, route=route: max(route.estimate(text), family_token_upper_bound(text)),
+            )
+            if not next_input.included_runs or not await on_intermediate_chunk(chunk):
+                on_intermediate_chunk = None
     assert summary is not None
     return summary, serving_name
 

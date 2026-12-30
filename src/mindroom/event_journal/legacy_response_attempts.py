@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.logging_config import get_logger
 
-from . import journal
+from . import journal_rows
 
 if TYPE_CHECKING:
     from .backend import Transaction
@@ -79,5 +79,5 @@ def _cancel(transaction: Transaction, principal_id: str, approval_id: str, *, ca
         "DELETE FROM approval_continuations WHERE principal_id = ? AND approval_id = ?",
         (principal_id, approval_id),
     )
-    journal.settle_many(transaction, principal_id, pending)
+    journal_rows.settle_many(transaction, principal_id, pending)
     logger.warning("legacy_approval_cancelled", principal_id=principal_id, approval_id=approval_id)

@@ -39,7 +39,7 @@ from mindroom.requester_identity import (
 )
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.events import tool_markers_in_text
-from mindroom.tools.native_helpers import validate_action_params
+from mindroom.tool_system.native_helpers import validate_action_params
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

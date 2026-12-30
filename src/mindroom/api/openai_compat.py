@@ -25,7 +25,6 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, StrictStr, TypeAdapter
 from starlette.background import BackgroundTask
 
-from mindroom.agent_run_context import append_knowledge_availability_enrichment
 from mindroom.ai import AIStreamChunk, ai_response, stream_agent_response
 from mindroom.api import config_lifecycle
 from mindroom.api.app_state import app_state
@@ -59,6 +58,7 @@ from mindroom.config.access import validate_concrete_matrix_user_ids
 from mindroom.constants import TEAM_MODEL_PREFIX
 from mindroom.error_handling import needs_provider_key
 from mindroom.failure_text import failure_text
+from mindroom.knowledge.enrichment import append_knowledge_availability_enrichment
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.provider import TextDelta
@@ -68,11 +68,11 @@ from mindroom.model_usage import context_input_tokens_from_counts
 from mindroom.redaction import redact_sensitive_text
 from mindroom.requester_identity import is_human_requester_id, resolve_human_requester_alias
 from mindroom.response_activity import ActiveResponseIdentity  # noqa: TC001 - FastAPI evaluates dependency annotations.
-from mindroom.response_turn import ResponseTurnContext, TurnSinks, attempt_budget_quote, detached_turn_context
-from mindroom.routing import suggest_responder
+from mindroom.response_turn import ResponseTurnContext, TurnSinks, detached_turn_context
+from mindroom.router.selection import suggest_responder
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.run_storage import TerminalRecord
-from mindroom.teams.envelope import detached_team_budget_quote, detached_team_events, detached_team_token_counts
+from mindroom.teams.envelope import detached_team_cost_usd, detached_team_events, detached_team_token_counts
 from mindroom.teams.runtime import MemberEvent
 from mindroom.tool_system.context_bound_streams import closing_async_stream, context_bound_async_stream
 from mindroom.tool_system.context_scope import detached_requester_context
@@ -85,6 +85,7 @@ from mindroom.tool_system.runtime_context import (
 )
 from mindroom.tool_system.worker_routing import build_tool_execution_identity
 from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
+from mindroom.usage.turn import own_turn_budget_cost_usd
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Iterator, Sequence
@@ -94,11 +95,11 @@ if TYPE_CHECKING:
     from mindroom.api.app_state import EmbeddedRuntime
     from mindroom.api.openai_request_parsing import ChatCompletionRequest
     from mindroom.api.openai_streaming_protocol import ToolStreamState
-    from mindroom.budgets.monitor import BudgetCost, BudgetMonitor
+    from mindroom.budgets.monitor import BudgetMonitor
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
-    from mindroom.response_turn import CompletedAttempt, HandledAttempt
+    from mindroom.response_turn import CompletedAttempt
     from mindroom.teams.runtime import TeamRunEvent
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -153,9 +154,9 @@ def _release_openai_completion_lock(completion_lock: asyncio.Lock) -> None:
 
 @dataclass
 class _CompletionCost:
-    """The completion's own cost or deferred quote and the start time used for settlement."""
+    """The USD cost of one completion's turn: zero when it used no priced model, None until known."""
 
-    quote: BudgetCost = field(default=None, repr=False)
+    usd: float | None = None
     started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
@@ -167,7 +168,7 @@ async def _finish_openai_completion(
 ) -> None:
     """Release the session lock and add the finished completion's cost to its requester's spend."""
     _release_openai_completion_lock(completion_lock)
-    budget_monitor.response_finished(requester_id, cost.quote, cost.started_at)
+    budget_monitor.response_finished(requester_id, cost.usd, cost.started_at)
 
 
 def _attach_openai_completion_lock_release(
@@ -776,7 +777,8 @@ async def _non_stream_completion(
     """Handle non-streaming chat completion: the streamed turn, collected into one answer."""
     agent_name, session_id = turn.entity_label, turn.session_id
     result = await ai_response(replace(turn, show_tool_calls=False), runtime_paths, config)
-    cost.quote = result.budget_quote(config)
+    if result.completed is not None:
+        cost.usd = own_turn_budget_cost_usd(result.completed.record, config)
     failed = result.failed
 
     # A failed turn completes no attempt, also when it failed after part of its answer, which its text then holds. One
@@ -829,7 +831,7 @@ async def _stream_completion(  # noqa: C901, PLR0915
 ) -> StreamingResponse | JSONResponse:
     """Handle streaming chat completion via SSE."""
     agent_name, session_id = turn.entity_label, turn.session_id
-    finished: list[CompletedAttempt | HandledAttempt] = []
+    completed: list[CompletedAttempt] = []
     stream = cast(
         "AsyncGenerator[AIStreamChunk]",
         context_bound_async_stream(
@@ -838,7 +840,7 @@ async def _stream_completion(  # noqa: C901, PLR0915
                 turn,
                 runtime_paths,
                 config,
-                sinks=TurnSinks(on_completed=finished.append, on_failed=finished.append),
+                sinks=TurnSinks(on_completed=completed.append),
             ),
         ),
     )
@@ -913,7 +915,9 @@ async def _stream_completion(  # noqa: C901, PLR0915
             stream_completed = failure_body is None
         finally:
             await stream.aclose()
-            cost.quote = attempt_budget_quote(finished[-1] if finished else None, config)
+            cost.usd = (
+                own_turn_budget_cost_usd(completed[-1].record, config) if stream_completed and completed else None
+            )
 
     response = OpenAIStreamingResponse(
         event_generator(),
@@ -945,9 +949,8 @@ async def _non_stream_team_completion(
     except Exception:
         logger.exception("Team execution failed", team=team_name)
         return error_response(500, "Team execution failed", error_type="server_error")
-    finally:
-        cost.quote = detached_team_budget_quote(records.record, config)
     record = records.terminal(team_name)
+    cost.usd = detached_team_cost_usd(record, config)
     # The leader's answer, the text a streamed team completion sends; members' text reaches the client through it. A
     # failed team run raises above after it hands over its record, so this one's text is never a failure's.
     response_text = record.handover_content or ""
@@ -1035,7 +1038,7 @@ async def _stream_team_completion(  # noqa: C901
             stream_completed = not failed
         finally:
             await stream.aclose()
-            cost.quote = detached_team_budget_quote(records.record, config)
+            cost.usd = detached_team_cost_usd(records.record, config) if stream_completed else None
 
     response = OpenAIStreamingResponse(
         _event_generator(),

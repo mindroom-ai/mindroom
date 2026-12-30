@@ -11,14 +11,14 @@ import httpx
 
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.declarations import ConfigField, SetupType, ToolCategory, ToolFileAccess, ToolStatus
-from mindroom.tool_system.registration import register_tool_with_metadata
-from mindroom.tools.native_helpers import (
+from mindroom.tool_system.native_helpers import (
     error_json,
     json_dumps,
     require_non_empty,
     safe_host_label,
     safe_path_segment,
 )
+from mindroom.tool_system.registration import register_tool_with_metadata
 
 __all__ = ["shopify_tools"]
 
@@ -364,6 +364,7 @@ class _ShopifyTools(Toolkit):
     def _top_selling(orders: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
         sales: dict[str, dict[str, Any]] = {}
         for order in orders:
+            seen_pids: set[str] = set()
             for item in _edges_nodes(order, "lineItems"):
                 product = (item.get("variant") or {}).get("product")
                 if not product:
@@ -376,7 +377,9 @@ class _ShopifyTools(Toolkit):
                 )
                 entry["total_quantity"] += qty
                 entry["total_revenue"] += qty * _shop_amount(item, "originalUnitPriceSet")
-                entry["order_count"] += 1
+                if pid not in seen_pids:
+                    entry["order_count"] += 1
+                    seen_pids.add(pid)
         ranked = sorted(sales.values(), key=lambda item: item["total_quantity"], reverse=True)[:limit]
         for idx, product in enumerate(ranked, start=1):
             product["rank"] = idx

@@ -14,10 +14,11 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom import _headless_config, headless, orchestrator
+from mindroom import headless, orchestrator
 from mindroom.cli import headless as headless_cli
 from mindroom.constants import tracking_dir
 from mindroom.file_locks import file_lock_is_held
+from mindroom.headless_runtime import config as _headless_config
 from mindroom.plugin_testing import load_plugin
 from mindroom.tool_system import tool_calls
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call

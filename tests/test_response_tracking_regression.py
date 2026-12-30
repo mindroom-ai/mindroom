@@ -19,8 +19,8 @@ from mindroom.config.models import ModelConfig
 from mindroom.conversation_resolver import MessageContext
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
+from mindroom.router.judgment import ResponderSelection
 from mindroom.router.relay import execute_router_relay
-from mindroom.routing_judgment import ResponderSelection
 from mindroom.turn_record import TurnRecord
 from mindroom.turn_restrictions import TurnRestrictions
 from tests.bot_helpers import make_test_agent_bot

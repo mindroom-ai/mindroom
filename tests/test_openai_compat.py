@@ -109,7 +109,7 @@ from mindroom.memory.functions import MemoryPromptParts
 from mindroom.plugin_api import RequestMessage
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.response_turn import CompletedAttempt, detached_turn_context
-from mindroom.routing_judgment import ResponderSelection
+from mindroom.router.judgment import ResponderSelection
 from mindroom.teams import envelope as team_envelope
 from mindroom.teams.runtime import MemberEvent, run_team
 from mindroom.teams.spec import TeamMode, TeamSpec
@@ -2959,11 +2959,7 @@ async def test_an_agent_stream_the_client_left_tells_budgets_its_cost_is_unknown
     with suppress(ClientDisconnect, OSError):
         await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
 
-    monitor.response_finished.assert_called_once_with(
-        "@alice:localhost",
-        None,
-        cost.started_at,
-    )
+    monitor.response_finished.assert_called_once_with("@alice:localhost", None, cost.started_at)
     assert not completion_lock.locked()
 
 
@@ -3022,10 +3018,7 @@ async def test_detached_team_finishes_budget_with_only_a_complete_quote(partial:
         pass
 
     await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
-    monitor.response_finished.assert_called_once()
-    requester, quote, started_at = monitor.response_finished.call_args.args
-    assert (requester, started_at) == ("@alice:localhost", cost.started_at)
-    assert quote(config) == (None if partial else 0.25)
+    monitor.response_finished.assert_called_once_with("@alice:localhost", None if partial else 0.25, cost.started_at)
     assert not lock.locked()
 
 
@@ -3033,13 +3026,8 @@ def test_a_team_completion_without_a_run_record_has_an_unknown_cost(test_config:
     """A team run that failed before handing over its record leaves stored usage no completion can price."""
     record = TeamRunRecord(run_id="team-run", team_id="test-team", status=RunStatus.completed)
 
-    assert team_envelope.detached_team_budget_quote(None, test_config) is None
-    quote = team_envelope.detached_team_budget_quote(record, test_config)
-    assert quote is not None
-    assert quote(test_config) == 0.0
-    quote = team_envelope.detached_team_budget_quote(replace(record, status=RunStatus.cancelled), test_config)
-    assert quote is not None
-    assert quote(test_config) is None
+    assert team_envelope.detached_team_cost_usd(None, test_config) is None
+    assert team_envelope.detached_team_cost_usd(record, test_config) == 0.0
 
 
 @pytest.mark.asyncio

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
@@ -223,7 +224,7 @@ def test_build_summary_input_accounts_for_wrappers_separators_and_run_indexes() 
         )
         for index in range(300)
     ]
-    full_input, full_runs = build_summary_input(
+    full_input, full_runs, _ = build_summary_input(
         previous_summary="existing summary",
         compacted_runs=runs,
         max_input_tokens=1_000_000,
@@ -233,7 +234,7 @@ def test_build_summary_input_accounts_for_wrappers_separators_and_run_indexes() 
     assert len(full_runs) == len(runs)
 
     tight_budget = quarter_tokens(full_input) - 50
-    summary_input, included_runs = build_summary_input(
+    summary_input, included_runs, _ = build_summary_input(
         previous_summary="existing summary",
         compacted_runs=runs,
         max_input_tokens=tight_budget,
@@ -1275,10 +1276,10 @@ async def test_compact_scope_history_emits_before_hook_for_each_persisted_chunk(
 
     appended: list[bool] = []
 
-    def append_chunk(*args: object, **kwargs: object) -> bool:
+    def append_chunk(*args: object, **kwargs: object) -> int | None:
         # The second chunk can lose its compare-and-append to a concurrent writer.
-        stored = append_compaction_chunk(*args, **kwargs) if second_chunk_stored or not appended else False
-        appended.append(stored)
+        stored = append_compaction_chunk(*args, **kwargs) if second_chunk_stored or not appended else None
+        appended.append(stored is not None)
         return stored
 
     with (
@@ -1341,11 +1342,10 @@ async def test_compaction_reports_success_for_committed_prefix_when_tighter_retr
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("observer_cancelled", [False, True], ids=["observer-completes", "observer-cancels"])
+@pytest.mark.parametrize("reporting", ["observer-completes", "observer-cancels", "owner-cancels"])
 async def test_compaction_reports_the_committed_prefix_when_a_later_summary_fails(
     tmp_path: Path,
-    *,
-    observer_cancelled: bool,
+    reporting: str,
 ) -> None:
     config, runtime_paths = _make_config(tmp_path)
     storage = create_session_storage("test_agent", config, runtime_paths, execution_identity=None)
@@ -1374,11 +1374,16 @@ async def test_compaction_reports_the_committed_prefix_when_a_later_summary_fail
     summarizer = _summarizer(primary, 1_200, fallback=SummaryModel(fallback, "backup", 1_200))
     history_budget = 200
     observed: list[CompactionHookContext] = []
+    owner = asyncio.current_task()
+    assert owner is not None
 
     @hook(EVENT_COMPACTION_AFTER)
     async def after(ctx: CompactionHookContext) -> None:
+        if reporting == "owner-cancels":
+            owner.cancel()
+            await asyncio.sleep(0)  # The owner receives cancellation while the shielded hook is still running.
         observed.append(ctx)
-        if observer_cancelled:
+        if reporting == "observer-cancels":
             raise asyncio.CancelledError
 
     runtime_context = _hook_runtime_context(
@@ -1409,7 +1414,9 @@ async def test_compaction_reports_the_committed_prefix_when_a_later_summary_fail
         )
 
     lifecycle = RecordingCompactionLifecycle()
-    with tool_runtime_context(runtime_context):
+    result = None
+    cancellation = pytest.raises(asyncio.CancelledError) if reporting == "owner-cancels" else nullcontext()
+    with tool_runtime_context(runtime_context), cancellation:
         result = await run_scope_compaction_with_lifecycle(
             mode="auto",
             session_id=session.session_id,
@@ -1426,15 +1433,18 @@ async def test_compaction_reports_the_committed_prefix_when_a_later_summary_fail
     assert len(fallback.requests) == 1
     assert folded_run_ids(storage) == ["run-1"]
     assert [run.run_id for run in session.runs] == ["run-2"]
-    assert result.outcome is None
-    assert result.reply_outcome == "failed"
-    start, progress, failure = lifecycle.events
-    assert isinstance(start, CompactionLifecycleStart)
-    assert isinstance(progress, CompactionLifecycleProgress)
-    assert isinstance(failure, CompactionLifecycleFailure)
-    assert failure.summary_model == "backup"
-    assert failure.failure_reason is not None
-    assert "hit configured output token limit" in failure.failure_reason
+    if result is None:
+        assert [type(event) for event in lifecycle.events] == [CompactionLifecycleStart, CompactionLifecycleProgress]
+    else:
+        assert result.outcome is None
+        assert result.reply_outcome == "failed"
+        start, progress, failure = lifecycle.events
+        assert isinstance(start, CompactionLifecycleStart)
+        assert isinstance(progress, CompactionLifecycleProgress)
+        assert isinstance(failure, CompactionLifecycleFailure)
+        assert failure.summary_model == "backup"
+        assert failure.failure_reason is not None
+        assert "hit configured output token limit" in failure.failure_reason
     [after_event] = observed
     assert after_event.compacted_run_count == 1
     assert after_event.compaction_summary == "First chunk summary"
@@ -2454,10 +2464,10 @@ async def test_a_fallback_chunk_that_was_not_stored_does_not_name_the_serving_mo
     )
     appended: list[bool] = []
 
-    def append_chunk(*args: object, **kwargs: object) -> bool:
+    def append_chunk(*args: object, **kwargs: object) -> int | None:
         # The fallback's chunk loses its compare-and-append to a concurrent writer.
-        stored = append_compaction_chunk(*args, **kwargs) if not appended else False
-        appended.append(stored)
+        stored = append_compaction_chunk(*args, **kwargs) if not appended else None
+        appended.append(stored is not None)
         return stored
 
     with (

@@ -30,13 +30,14 @@ from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
 from mindroom.history.replay import configured_replay_plan
 from mindroom.history.request_messages import TurnMessages, build_request, replayed_history
-from mindroom.history.storage import new_scope_session
-from mindroom.history.summary_message import is_compaction_summary
+from mindroom.history.storage import new_scope_session, update_pruned_tool_outputs
+from mindroom.history.summary_message import compaction_summary_text, is_compaction_summary
+from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.history.types import MID_TURN_COMPACTION_QUEUED_TEXT, CompactionOutcome
 from mindroom.llm.errors import ModelSafeguardRefusal
 from mindroom.llm.events import RunFinished
 from mindroom.llm.messages import Message, is_compaction_status_message
-from mindroom.llm.provider import TurnCompleted
+from mindroom.llm.provider import Capabilities, TokenCounter, TurnCompleted
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.loop_hooks import HookTurn, agent_loop_hooks
@@ -72,6 +73,7 @@ from tests.history_helpers import (
     seeded_storage,
     summary_rows_of,
 )
+from tests.providers.openai_family_support import responses_adapter
 from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 from tests.scripted_agent_helpers import registered_toolkit
 from tests.support.sessions import seed_session
@@ -207,10 +209,12 @@ def _resumable(
     model: ToolLoopModel | ScriptedModel,
     *,
     context_window: int | None = 4000,
+    summary_context_window: int = 100_000,
     replays_history: bool = False,
     with_compaction_tool: bool = False,
     deferred_compaction_tool: bool = False,
     with_code_mode: bool = False,
+    with_fallback: bool = False,
 ) -> _Resumable:
     tools: list[object] = [RESUME_PROBE_TOOL]
     if with_compaction_tool:
@@ -223,12 +227,15 @@ def _resumable(
         "memory": {"backend": "none"},
         "models": {
             "default": {"provider": "openai", "id": "test-model", "context_window": context_window},
-            "summary": {"provider": "openai", "id": "summary-model", "context_window": 100_000},
+            "summary": {"provider": "openai", "id": "summary-model", "context_window": summary_context_window},
         },
         "tool_approval": {"rules": [{"match": "approve_me", "action": "require_approval"}]},
         "background_tool_jobs": {"enabled": False},
         "timezone": "UTC",
     }
+    if with_fallback:
+        authored["models"]["default"]["fallbacks"] = ["strict-backup"]
+        authored["models"]["strict-backup"] = {"provider": "anthropic", "id": "strict-model"}
     paths = test_runtime_paths(tmp_path)
     config = bind_runtime_paths(Config.model_validate(authored), paths)
     install_model_providers(monkeypatch, {"default": model})
@@ -794,6 +801,271 @@ async def test_approval_resume_after_mid_turn_compaction(
     assert summary.content == paused_summary.content
     paused_contents = [str(message.content) for message in paused_request.messages]
     assert [str(message.content) for message in resumed.messages][: len(paused_contents)] == paused_contents
+
+
+def _pad_checkpoint_history(agent: _Resumable, *, start: int = 0) -> None:
+    """Give stored runs enough replay text that an ordinary summary could replace one without growing history."""
+    for run in agent.session.runs[start:]:
+        question, reply = run.messages
+        question = replace(question, content=f"{question.content} " + "Invented detail. " * 55)
+        padded = replace(run, messages=[question, reply])
+        assert agent.store.save_interrupted_record(agent.session, padded) == "written"
+
+
+def _install_checkpoint_summary_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Size XML so each padded historical run fits whole but two do not fit together."""
+    counter = TokenCounter(estimate=lambda text: len(text) + 2_000 * text.count("<run "))
+    install_model_providers(monkeypatch, {"summary": summary_model(token_counter=counter)})
+
+
+_SIGNED_APPROVAL_BINDINGS = {"primary", "fallback", "possible primary", "configured fallback"}
+_STAGED_STORED_BINDINGS = {"staged stored history", "staged stored history with portable request"}
+_SIGNED_APPROVAL_THINKING = {
+    "claude_blocks": [{"type": "thinking", "thinking": "Check the measurement.", "signature": "synthetic"}],
+}
+
+
+def _checkpoint_approval_model(tmp_path: Path, binding: str) -> ScriptedModel:
+    """Script the fold request and the approval with the selected binding evidence."""
+    fold = calls(tool_call("compact_context", "fold"))
+    gate = calls(tool_call("approve_me", "gate"))
+    assert isinstance(fold[-1], TurnCompleted)
+    assert isinstance(gate[-1], TurnCompleted)
+    staged = binding in _STAGED_STORED_BINDINGS
+    if staged or binding in {"provider-managed history", "portable provider history"}:
+        responses = responses_adapter(tmp_path, store=True)
+        gate[-1].message.meta = replace(gate[-1].message.meta, portable_replay=binding == "portable provider history")
+        return ScriptedModel(
+            [fold, gate, answer("Done")],
+            capabilities=responses.capabilities,
+            native_history_route=None if staged else responses.native_history_route,
+        )
+    if binding in _SIGNED_APPROVAL_BINDINGS:
+        gate[-1].message.provider_data = _SIGNED_APPROVAL_THINKING
+    if binding == "fallback":
+        for turn in (fold[-1], gate[-1]):
+            turn.message.meta = replace(turn.message.meta, fallback_model="strict-backup")
+    return ScriptedModel(
+        [fold, gate, answer("Done")],
+        capabilities=Capabilities(
+            strict_tool_continuation=binding == "strict tool continuation",
+            strict_thinking_prefix=(
+                (lambda _: binding == "primary") if binding in {"primary", "possible primary"} else None
+            ),
+        ),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("resume_probe")
+@pytest.mark.parametrize(
+    "binding",
+    [
+        "primary",
+        "fallback",
+        "possible primary",
+        "configured fallback",
+        "strict tool continuation",
+        "provider-managed history",
+        "portable provider history",
+        "staged stored history",
+        "staged stored history with portable request",
+        "expanding recap",
+    ],
+)
+async def test_failed_mid_turn_compaction_checkpoints_only_safe_approval_replay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    summary_calls: SummaryCalls,
+    binding: str,
+) -> None:
+    model = _checkpoint_approval_model(tmp_path, binding)
+    nonportable_history = binding == "provider-managed history"
+    portable_replay = binding == "portable provider history"
+    portable_request = portable_replay or binding == "staged stored history with portable request"
+    expanding = binding == "expanding recap"
+    agent = _resumable(
+        tmp_path,
+        monkeypatch,
+        model,
+        context_window=None if nonportable_history else 100_000,
+        summary_context_window=7_500,
+        replays_history=True,
+        with_compaction_tool=True,
+        with_fallback=binding == "configured fallback",
+    )
+    if portable_request:
+        agent.build = replace(agent.build, request_template=replace(agent.build.request_template, portable_replay=True))
+    # In the expansion case the recap is smaller than all history, but larger than the run it replaces.
+    _pad_checkpoint_history(agent, start=int(expanding))
+    if expanding:
+        summary_calls.summary = formatted_summary("Verbose historical recap. " * 18)
+    _install_checkpoint_summary_model(monkeypatch)
+
+    async def fail_second_chunk(**kwargs: Any) -> str:  # noqa: ANN401
+        summary_calls.fail = bool(summary_calls.inputs)
+        return await summary_calls(**kwargs)
+
+    monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", fail_second_chunk)
+    paused = await _pause(agent)
+    assert "q1" in summary_calls.inputs[0]
+    assert "q2" not in summary_calls.inputs[0]
+    assert "Run truncated to fit compaction budget." not in summary_calls.inputs[0]
+    assert "q2" in summary_calls.inputs[1]
+    if expanding:
+        assert "Verbose historical recap." in summary_calls.inputs[1]
+    finished = await _resume(agent, paused)
+
+    assert finished.status is RunStatus.completed
+    _, paused_request, resumed = model.requests
+    original = [m.content for m in model.requests[0].messages if m.from_history]
+    assert len(original) == 4
+    assert [m.content for m in paused_request.messages if m.from_history] == original
+    if binding in _SIGNED_APPROVAL_BINDINGS:
+        assert any(m.provider_data == _SIGNED_APPROVAL_THINKING for m in resumed.messages)
+    if nonportable_history or portable_replay or binding in _STAGED_STORED_BINDINGS:
+        assert paused_request.portable_replay is portable_request
+        assert resumed.portable_replay is portable_replay
+        assert paused_request.native_compaction is None
+        assert resumed.native_compaction is None
+    expected_summaries = [formatted_summary("SUMMARY-1")] if portable_replay else []
+    assert [row.summary for row in summary_rows_of(agent.store, TEST_AGENT_SCOPE.key)] == expected_summaries
+    assert [compaction_summary_text(m) for m in _summaries(resumed.messages) if m.from_history] == expected_summaries
+    resumed_history = [m.content for m in resumed.messages if m.from_history and not is_compaction_summary(m)]
+    assert resumed_history == (original[2:] if portable_replay else original)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("resume_probe")
+async def test_approval_resume_keeps_saved_checkpoint_beside_newly_capped_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    summary_calls: SummaryCalls,
+) -> None:
+    model = _checkpoint_approval_model(tmp_path, "unbound")
+    agent = _resumable(
+        tmp_path,
+        monkeypatch,
+        model,
+        context_window=100_000,
+        summary_context_window=7_500,
+        replays_history=True,
+        with_compaction_tool=True,
+    )
+    _pad_checkpoint_history(agent)
+    newest = _completed_run(
+        "run-3",
+        messages=[Message(role="user", content="q3"), Message(role="assistant", content="a3")],
+    )
+    agent.store.save_run(agent.session, newest, record_usage=False)
+    _install_checkpoint_summary_model(monkeypatch)
+    current = agent.config
+    reloaded = agent.config.model_copy(deep=True)
+    reloaded.agents["test_agent"].num_history_runs = 1
+
+    async def reload_and_fail_second_chunk(**kwargs: Any) -> str:  # noqa: ANN401
+        nonlocal current
+        if summary_calls.inputs:
+            current = reloaded
+            summary_calls.fail = True
+        return await summary_calls(**kwargs)
+
+    monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", reload_and_fail_second_chunk)
+    with live_config_context(lambda: current):
+        paused = await _pause(agent)
+    expected_summary = formatted_summary("SUMMARY-1")
+    assert expected_summary in summary_calls.inputs[1]
+    assert "q2" in summary_calls.inputs[1]
+    assert [row.summary for row in summary_rows_of(agent.store, TEST_AGENT_SCOPE.key)] == [expected_summary]
+    assert folds_of(agent.store, TEST_AGENT_SCOPE.key) == []
+
+    finished = await _resume(replace(agent, config=current), paused)
+
+    assert finished.status is RunStatus.completed
+    [summary] = _summaries(model.requests[-1].messages)
+    assert compaction_summary_text(summary) == expected_summary
+    assert [m.content for m in model.requests[-1].messages if m.from_history and m is not summary] == ["q3", "a3"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("resume_probe")
+@pytest.mark.parametrize("fold_before_approval", [False, True])
+async def test_failed_mid_turn_compaction_keeps_pruned_output_recallable_on_approval_resume(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    summary_calls: SummaryCalls,
+    *,
+    fold_before_approval: bool,
+) -> None:
+    gate = calls(tool_call("approve_me", "gate"))
+    fold = calls(tool_call("compact_context", "fold"))
+    model = ScriptedModel(
+        [
+            *([fold, gate] if fold_before_approval else [gate, fold]),
+            calls(tool_call("read_tool_output", "recall", tool_call_id="original", message_id="original-result")),
+            answer("Done"),
+        ],
+    )
+    agent = _resumable(
+        tmp_path,
+        monkeypatch,
+        model,
+        context_window=100_000,
+        summary_context_window=8_000,
+        replays_history=True,
+        with_compaction_tool=True,
+    )
+    _pad_checkpoint_history(agent)
+    raw = "Original exact value " * 110
+    past = _completed_run(
+        "run-with-output",
+        messages=[
+            Message(role="user", content="Measure it"),
+            Message(role="assistant", tool_calls=[tool_call("probe", "original")]),
+            Message(role="tool", id="original-result", tool_name="probe", tool_call_id="original", content=raw),
+            Message(role="assistant", content="Measured"),
+        ],
+    )
+    agent.store.save_run(agent.session, past, record_usage=False)
+    update_pruned_tool_outputs(agent.store, session=agent.session, add_ids=["original-result"])
+    counter = TokenCounter(estimate=lambda text: len(text) // 4 + 3_100 * text.count("<run "))
+    install_model_providers(monkeypatch, {"summary": summary_model(token_counter=counter)})
+
+    async def fail_after_history(**kwargs: Any) -> str:  # noqa: ANN401
+        summary_calls.fail = len(summary_calls.inputs) >= 3
+        return await summary_calls(**kwargs)
+
+    monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", fail_after_history)
+    storage = RunStorage(agent.store, agent.session, TEST_AGENT_SCOPE)
+    paused = await _pause(
+        agent,
+        ctx=RunContext(
+            run_id=str(uuid4()),
+            session=agent.session,
+            tool_output_reader=bind_tool_output_reader(storage, include_folded=True),
+        ),
+    )
+    identity = replace(
+        build_requester_execution_identity(
+            agent_name="test_agent",
+            runtime_paths=agent.runtime_paths,
+            requester_id=None,
+        ),
+        session_id=agent.session.session_id,
+    )
+    finished = await _resume(agent, paused, identity=identity)
+
+    assert finished.status is RunStatus.completed
+    assert len(summary_calls.inputs) >= 4
+    assert raw in summary_calls.inputs[2]
+    _, next_request, after_resume, after_lookup = model.requests
+    after_failure = next_request if fold_before_approval else after_resume
+    [placeholder] = [m for m in after_failure.messages if m.id == "original-result"]
+    assert "read_tool_output" in placeholder.get_content_string()
+    [recall] = [m for m in after_lookup.messages if m.role == "tool" and m.tool_call_id == "recall"]
+    assert raw in recall.get_content_string()
+    expected = [formatted_summary(f"SUMMARY-{number}") for number in (1, 2)] if fold_before_approval else []
+    assert [row.summary for row in summary_rows_of(agent.store, TEST_AGENT_SCOPE.key)] == expected
 
 
 @pytest.mark.asyncio
