@@ -80,10 +80,17 @@ def plain_context_key(cache_route_key: str, request: ModelRequest, *, flags: Seq
 
 
 def audio_omission_boundary(model: ModelProvider, messages: Sequence[Message]) -> int:
-    """Return the index before which media fallback replaces audio with a note, apart from replayed audio."""
+    """Omit answered audio only before the last assistant that preceded the first live native exchange."""
     if "audio" in model.capabilities.omitted_media:
         return len(messages)
-    return max((index for index, message in enumerate(messages) if message.role == "assistant"), default=-1)
+    native_video = model.capabilities.native_client_video
+    limit = -1
+    for index, message in enumerate(messages):
+        if native_video and message.provider_exchange is not None:
+            break
+        if message.role == "assistant":
+            limit = index
+    return limit
 
 
 def request_prefixes(
@@ -123,7 +130,7 @@ def matching_answer_indices(
 ) -> Iterator[int]:
     """Yield newest first the replayed answers whose recorded requests match this request's prefix."""
     messages = request.messages
-    sends_audio = "audio" not in model.capabilities.omitted_media
+    audio_boundary = audio_omission_boundary(model, messages) if "audio" not in model.capabilities.omitted_media else -1
     for index in range(len(messages) - 1, boundary, -1):
         message = messages[index]
         recorded = message.meta.request_identity
@@ -131,7 +138,7 @@ def matching_answer_indices(
             message.role != "assistant"
             or recorded is None
             or recorded != prefixes[index]
-            or (sends_audio and carried_answered_audio(messages, index))
+            or carried_answered_audio(messages, index, audio_boundary)
         ):
             continue
         routing = message.meta.cache_routing
@@ -150,6 +157,8 @@ def message_digest(message: Message, *, count_queued_notices: bool = False, omit
             return b""
         message = replace(message, provider_data=None, meta=EMPTY_META)
     fields = message.to_dict(for_identity=True)
+    if message.provider_exchange is not None:
+        fields["provider_exchange"] = message.provider_exchange.identity
     media: list[object] = []
     for kind, item in media_items(message):
         identity = item.id if kind == "audio" and (message.from_history or omit_audio) else _media_identity(item)

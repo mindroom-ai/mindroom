@@ -163,12 +163,13 @@ def assess_idle_prompt_cache(
     return PromptCacheState(status=status, reason=reason, policy=policy)
 
 
-def carried_answered_audio(messages: Sequence[Message], answer_index: int) -> bool:
+def carried_answered_audio(messages: Sequence[Message], answer_index: int, omission_boundary: int) -> bool:
     """Return whether ``messages[:answer_index]`` sent inline audio that a request containing ``answer_index`` drops."""
-    for message in reversed(messages[:answer_index]):
+    for index in range(answer_index - 1, -1, -1):
+        message = messages[index]
         if message.role == "assistant":
             return False
-        if message.audio:
+        if index < omission_boundary and message.audio:
             return True
     return False
 
@@ -242,14 +243,18 @@ def assess_request_prompt_cache(
     if newest_index is None:
         return PromptCacheState(status=PromptCacheStatus.UNKNOWN, reason="no_history", policy=policy)
     # Importing the provider protocol must not load message serialization in slim entry points.
-    from mindroom.llm.request_identity import is_v2_stamp, request_prefixes  # noqa: PLC0415
+    from mindroom.llm.request_identity import audio_omission_boundary, is_v2_stamp, request_prefixes  # noqa: PLC0415
 
     routing = model.cache_route_key
     prefixes = request_prefixes(model, request) if prefixes is None else prefixes
     prefix = prefixes[newest_index]
     newest = messages[newest_index]
     meta = newest.meta
-    answered_audio = "audio" not in model.capabilities.omitted_media and carried_answered_audio(messages, newest_index)
+    answered_audio = "audio" not in model.capabilities.omitted_media and carried_answered_audio(
+        messages,
+        newest_index,
+        audio_omission_boundary(model, messages),
+    )
     if (
         is_v2_stamp(meta.request_identity)
         and prefix == meta.request_identity

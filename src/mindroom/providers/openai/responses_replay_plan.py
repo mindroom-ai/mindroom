@@ -9,6 +9,7 @@ from collections import Counter
 from dataclasses import dataclass, field, replace
 from itertools import takewhile
 from typing import TYPE_CHECKING, Any, Literal
+from uuid import uuid4
 
 from mindroom.llm.errors import RequestAnchorUnavailableError
 from mindroom.llm.messages import is_queued_notice_message, media_items
@@ -111,6 +112,7 @@ class VideoExchange:
     results: list[dict[str, Any]]
     result_bytes: int
     retains_prefix: bool
+    identity: str = field(default_factory=lambda: uuid4().hex, repr=False)
 
     @property
     def pending(self) -> bool:

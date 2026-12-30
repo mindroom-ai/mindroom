@@ -36,8 +36,9 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
 from mindroom.history.request_messages import TurnMessages, build_request, build_resume_request, scope_history_messages
+from mindroom.history.request_size import RequestSizer
 from mindroom.history.summary_call import CompactionForkToolCallError, request_compaction_summary
-from mindroom.history.summary_fork import compaction_fork_request
+from mindroom.history.summary_fork import SummaryFork, compaction_fork_request, prepare_fork_request
 from mindroom.history.types import HistoryScope
 from mindroom.history.unread_tool_results import sized_unread_results, unread_tool_result_hooks
 from mindroom.llm.errors import ProviderError, fails_over
@@ -46,6 +47,7 @@ from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Audio, File, Image, Video
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import DeferredTools, ModelRequest, RequestOverrides, TurnCompleted, UsageReported
+from mindroom.llm.request_identity import message_digest, request_prefixes
 from mindroom.llm.runs import RunRecord, VideoBudget
 from mindroom.llm.tool_search import resolve_call_tool_calls
 from mindroom.loop_hooks import _prune_in_turn_tool_images_hook
@@ -1759,6 +1761,132 @@ async def test_native_video_anchor_delta_prices_post_anchor_frame(
     assert delta >= 1300 + 10 + 256
     assert abs(delta - extra) < 30
     assert delta < 2400  # Not the sample's base64 transport, or the source allowance again.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("store", [False, True])
+@pytest.mark.parametrize("scenario", ["active", "new_video", "evicted", "invalid"])
+async def test_native_video_warm_fork_and_sizing_follow_the_sent_prefix(  # noqa: C901, PLR0915
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    store: bool,
+    scenario: str,
+) -> None:
+    """Use real loop stamps, media projection, replay, sizing and summary gating, not authored cache stamps."""
+    sent: list[dict[str, Any]] = []
+    accepted: list[ModelRequest] = []
+    clip = Message(role="user", content="Inspect", videos=[Video(content=b"clip")], audio=[Audio(content=b"audio")])
+
+    async def metadata(*_args: object, **_kwargs: object) -> dict[str, float]:
+        return {"duration_seconds": 1.0}
+
+    monkeypatch.setattr("mindroom.providers.openai.video_protocol.read_video", metadata)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(body := json.loads(request.content))
+        ordinal = len(sent)
+        output = [_CALL] if ordinal == 1 else [_ANSWER]
+        if ordinal in {2, 3}:
+            ref = next(
+                part["video_id"]
+                for item in sent[1]["input"]
+                for part in item.get("content", ())
+                if isinstance(part, dict) and part.get("type") == "input_video_reference"
+            )
+            output = [
+                {
+                    "type": "video_metadata_call",
+                    "id": f"vmc_{ordinal}",
+                    "call_id": f"call_video_{ordinal}",
+                    "execution": "client",
+                    "video_id": ref,
+                },
+            ]
+        if ordinal == 2 or (not store and ordinal in {3, 4, 5}):
+            assert "data:audio/wav;base64,YXVkaW8=" in json.dumps(body["input"])
+        return streamed_reply({**_response([]).model_dump(mode="json"), "output": output, "id": f"resp_{ordinal}"})
+
+    async def lookup() -> str:
+        return "Original result"
+
+    async def offer_clip(messages: list[Message], _results: Sequence[Message]) -> None:
+        messages.append(clip)
+
+    async def capture(state: LoopState, request: ModelRequest, _answer: Message) -> None:
+        accepted.append(replace(request, messages=tuple(state.messages)))
+
+    model = pipeline_provider(
+        openai_family_adapter(
+            {
+                "provider": "openai",
+                "id": "gpt-5.4",
+                "api": "responses",
+                "api_key": "test-key",
+                "extra_kwargs": {"store": store},
+            },
+            tmp_path,
+            respond,
+        ),
+    )
+    await collect(
+        run_agent(
+            AgentSpec(id="code", name="Code", model=model, system_messages=(), toolkits=(toolkit(lookup),)),
+            [Message(role="user", content="Lookup and inspect")],
+            ctx=context(),
+            persist=None,
+            request_template=ModelRequest(messages=()),
+            hooks=LoopHooks(after_tool_batch=(offer_clip,), after_turn=(capture,)),
+        ),
+    )
+    before_video, first_video_answer, second_video_answer, _ = accepted
+    sizer = RequestSizer(model, "openai")
+    if scenario == "active":
+        # The sibling audio sent on this request wasn't replaced when the first exchange was appended.
+        request = first_video_answer
+    elif scenario == "new_video":
+        assert sizer.size(before_video).cache.is_warm
+        request = replace(before_video, messages=(*before_video.messages, clip))
+    else:
+        request = second_video_answer
+        messages = list(request.messages)
+        owner = next(i for i, message in enumerate(messages) if message.provider_exchange is not None)
+        messages[owner] = replace(messages[owner], provider_exchange=None)
+        if scenario == "evicted":
+            prior = message_digest(messages[-1])
+            messages[-1] = replace(messages[-1], provider_exchange=None)
+            assert message_digest(messages[-1]) != prior
+        request = replace(request, messages=messages)
+
+    fork, reason = prepare_fork_request(
+        SummaryFork(sizer, request, 200_000, 4096, True),
+        summary_prompt="Summarize",
+        summary_model_identity=model.identity,
+    )
+    sized = sizer.size_from_anchor(request)
+    if scenario == "active":
+        assert reason is None
+        assert fork is not None
+        assert sized is not None
+        assert sized.anchor_index == len(request.messages) - 1
+        assert (
+            await request_compaction_summary(
+                model=model,
+                request=fork,
+                timeout_seconds=3,
+                on_usage=None,
+                reject_tool_calls=True,
+            )
+            == "Ready"
+        )
+        assert (sent[-1].get("previous_response_id") == "resp_2") is store
+        assert sum(item.get("type") == "video_metadata_call_output" for item in sent[-1]["input"]) == 1
+    else:
+        assert fork is None
+        assert reason is not None
+        assert sized is None or sized.anchor_index != len(request.messages) - (2 if scenario == "new_video" else 1)
+        if scenario == "invalid":
+            assert request_prefixes(model, request) == [None] * (len(request.messages) + 1)
 
 
 @pytest.mark.asyncio

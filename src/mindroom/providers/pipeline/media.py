@@ -46,6 +46,7 @@ from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, File, rendered_label
 from mindroom.llm.messages import media_items
 from mindroom.llm.provider import TurnCompleted
 from mindroom.llm.request_context import has_bound_request_headers
+from mindroom.llm.request_identity import audio_omission_boundary
 from mindroom.logging_config import get_logger
 from mindroom.providers.pipeline import webp
 from mindroom.providers.pipeline.wrapped import RequestProjection, Retry, attempts
@@ -138,13 +139,8 @@ def _note(
     return f"{marker}\nNot sent: {labels}.\n{prompt}"
 
 
-def _without_answered_audio(messages: Sequence[Message], *, native_video: bool) -> list[Message]:
-    """Omit answered audio, holding the same omission boundary during a native client exchange."""
-    first_exchange = next(
-        (i for i, message in enumerate(messages) if native_video and message.provider_exchange is not None),
-        len(messages),
-    )
-    last_assistant = max((i for i in range(first_exchange) if messages[i].role == "assistant"), default=-1)
+def _without_answered_audio(messages: Sequence[Message], boundary: int) -> list[Message]:
+    """Omit answered audio before the replay's omission boundary."""
     return [
         replace(
             message,
@@ -158,7 +154,7 @@ def _without_answered_audio(messages: Sequence[Message], *, native_video: bool) 
                 ),
             ),
         )
-        if message.audio and (message.from_history or index < last_assistant)
+        if message.audio and (message.from_history or index < boundary)
         else message
         for index, message in enumerate(messages)
     ]
@@ -174,7 +170,7 @@ def _prepared_messages(
     base = (
         messages
         if "audio" in unsupported
-        else _without_answered_audio(messages, native_video=inner.capabilities.native_client_video)
+        else _without_answered_audio(messages, audio_omission_boundary(inner, messages))
     )
     present = _media_kinds(base, ids)
     return base, present, unsupported & present

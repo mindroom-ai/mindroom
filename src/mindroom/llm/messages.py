@@ -169,6 +169,10 @@ class ProviderExchange(Protocol):
     """Transient adapter state required to continue a completed provider turn."""
 
     @property
+    def identity(self) -> str:
+        """Opaque per-exchange identity, retained across trusted projections but never written to history."""
+
+    @property
     def pending(self) -> bool:
         """Whether this assistant turn still needs to send native results."""
 

@@ -414,19 +414,25 @@ class ResponsesAdapter:
             return None
         cache_route_key = self.cache_route_key
         encrypted_owner = self._planned_encrypted_owner()
-        if (
-            not request.portable_replay
-            and self.settings.has_body_overrides(("previous_response_id",))
-            and (
-                self.settings.effective_body_field("previous_response_id")
-                or self._possible_replay(request, encrypted_owner=encrypted_owner).previous_response_id
-            )
-        ):
-            # An authored continuation can point outside the typed history or detach a typed history suffix.
-            return None
+        authored_continuation = not request.portable_replay and self.settings.has_body_overrides(
+            ("previous_response_id",),
+        )
+        # Plan the real request first: its video declaration and suppression of native compaction affect the context.
+        exchanges = sum(message.provider_exchange is not None for message in request.messages)
+        if authored_continuation or exchanges or (self.wire.client_video and any(m.videos for m in request.messages)):
+            replay = self._possible_replay(request, encrypted_owner=encrypted_owner)
+            if len(replay.video_frames) != exchanges or (
+                authored_continuation
+                and (self.settings.effective_body_field("previous_response_id") or replay.previous_response_id)
+            ):
+                # A retired exchange or an authored continuation doesn't identify the replayed prefix.
+                return None
+            static_replay = replace(replay, history=[], sent_from=0, previous_response_id=None, video_frames={})
+        else:
+            static_replay = None
         rendered = replace(request, messages=(), portable_replay=True, compact_on_demand=False)
-        body = sdk_request_body(self._request_kwargs(rendered), SDK_OPTION_KEYS)
-        if request.native_compaction is not None:
+        body = sdk_request_body(self._request_kwargs(rendered, static_replay), SDK_OPTION_KEYS)
+        if request.native_compaction is not None and not (static_replay and static_replay.videos):
             # The replay route identifies the prefix, not the threshold of a future checkpoint.
             if self.settings.has_body_overrides(("context_management",)):
                 body["context_management"] = self.settings.effective_body_field("context_management")
