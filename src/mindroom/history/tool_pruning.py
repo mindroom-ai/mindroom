@@ -24,6 +24,7 @@ __all__ = [
     "SUPPORTED_PRUNED_TOOL_OUTPUT_VERSIONS",
     "apply_pruned_tool_outputs",
     "can_prune_tool_outputs",
+    "checkpoint_limit_before_pruned_outputs",
     "is_inline_prunable_tool_output",
     "is_live_inline_tool_output",
     "is_prunable_tool_output",
@@ -255,6 +256,24 @@ def apply_pruned_tool_outputs(messages: Sequence[Message], pruned_versions: Mapp
         else message
         for message in messages
     ]
+
+
+def checkpoint_limit_before_pruned_outputs(
+    runs: Sequence[AnyRunRecord],
+    history: Sequence[Message],
+    pruned_versions: Mapping[str, int],
+) -> int:
+    """Stop before a pruned inline result whose disk recall an approval resume may not allow once folded."""
+    if pruned_versions:
+        replayed = {
+            msg.id
+            for msg in history
+            if msg.role == "tool" and pruned_versions.get(msg.id) in SUPPORTED_PRUNED_TOOL_OUTPUT_VERSIONS
+        }
+        for index, run in enumerate(runs):
+            if any(msg.id in replayed and is_inline_prunable_tool_output(msg) for msg in run.messages):
+                return index
+    return len(runs)
 
 
 def _prune_ids(messages: Iterable[Message], already_pruned: Mapping[str, int]) -> tuple[str, ...]:

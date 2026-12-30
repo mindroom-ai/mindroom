@@ -2065,8 +2065,11 @@ async def test_find_ui_returns_room_bound_markdown_without_sending(tmp_path: Pat
     """The agent can copy a link into an ordinary reply instead of sending an active notice."""
     context = _context(tmp_path)
     with tool_runtime_context(context):
-        result = json.loads(await ChatUITools().find_ui("members", kind="room_panel", limit=1))
+        payload = await ChatUITools().find_ui("members", kind="room_panel", limit=1)
+    result = json.loads(payload)
     assert result["status"] == "ok"
+    assert any("“Find anything”" in group.get("summary", "") for group in result["topics"]["guides"])
+    assert payload == json.dumps(result, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     (match,) = result["results"]
     assert match["markdown"] == (
         f"[{match['title']}](mindroom://ui/room/panel/members?room=%21room%3Aexample.org&thread=%24root)"
@@ -2081,7 +2084,9 @@ async def test_canvas_panel_is_discoverable_but_cannot_be_opened_by_open_ui(tmp_
     toolkit = ChatUITools()
     with tool_runtime_context(context):
         found = json.loads(await toolkit.find_ui("room/panel/canvas", limit=1))
-        denied = json.loads(await toolkit.open_ui("room/panel/canvas"))
+        denied_payload = await toolkit.open_ui("room/panel/canvas")
+    denied = json.loads(denied_payload)
+    assert denied_payload == json.dumps(denied, sort_keys=True)
     assert found["status"] == "ok"
     (match,) = found["results"]
     assert match["destination"] == "room/panel/canvas"

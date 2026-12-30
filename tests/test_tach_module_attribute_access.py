@@ -20,6 +20,8 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
+from tests.reexport_ratchet_helpers import is_type_checking_guard, owning_module
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -37,18 +39,6 @@ def _module_name(path: Path, source_root: Path) -> str:
     return ".".join(parts)
 
 
-def _owning_module(name: str, declared: set[str]) -> str | None:
-    """Return the declared Tach module a source module belongs to, as Tach assigns it."""
-    candidates = [module for module in declared if name == module or name.startswith(f"{module}.")]
-    return max(candidates, key=len) if candidates else None
-
-
-def _is_type_checking_guard(test: ast.expr) -> bool:
-    return (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
-        isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
-    )
-
-
 def _module_level_runtime_imports(statements: list[ast.stmt]) -> list[ast.Import | ast.ImportFrom]:
     """Return module-level imports that run at import time.
 
@@ -60,7 +50,7 @@ def _module_level_runtime_imports(statements: list[ast.stmt]) -> list[ast.Import
         if isinstance(statement, (ast.Import, ast.ImportFrom)):
             imports.append(statement)
         elif isinstance(statement, ast.If):
-            if not _is_type_checking_guard(statement.test):
+            if not is_type_checking_guard(statement.test):
                 imports.extend(_module_level_runtime_imports(statement.body))
             imports.extend(_module_level_runtime_imports(statement.orelse))
         elif isinstance(statement, ast.Try):
@@ -114,7 +104,7 @@ def _attribute_violations(config: dict[str, list[dict]], source_root: Path) -> l
     violations: list[str] = []
     for path in sorted(source_root.rglob("*.py")):
         name = _module_name(path, source_root)
-        importer = _owning_module(name, declared)
+        importer = owning_module(name, declared)
         if importer is None:
             continue
         package = name if path.name == "__init__.py" else name.rpartition(".")[0]

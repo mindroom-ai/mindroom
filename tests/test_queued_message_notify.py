@@ -3775,9 +3775,9 @@ async def test_lock_acquisition_releases_turn_notices_before_binding_requester()
     pending_when_binding: list[tuple[str | None, int]] = []
     real_bind = conversation.bind_active_requester
 
-    def spy_bind(requester_id: str | None) -> None:
+    def spy_bind(requester_id: str | None, *, scheduled_steering: bool = False) -> None:
         pending_when_binding.append((requester_id, conversation.pending_human_messages))
-        real_bind(requester_id)
+        real_bind(requester_id, scheduled_steering=scheduled_steering)
 
     async def locked_op() -> str:
         assert conversation.active_requester_id == alice

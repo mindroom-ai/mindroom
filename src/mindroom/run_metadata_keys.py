@@ -4,6 +4,7 @@ __all__ = [
     "ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY",
     "AI_RUN_METADATA_KEY",
     "AI_RUN_METADATA_VERSION",
+    "APPROVAL_REPLAY_BOUND_RUN_METADATA_KEY",
     "AUTOMATION_ORIGIN_RUN_METADATA_KEY",
     "CONTINUED_RUNS_METADATA_KEY",
     "DIRECT_CHILD_RUNS_KEY",
@@ -33,6 +34,8 @@ __all__ = [
 
 AI_RUN_METADATA_VERSION = 1
 AI_RUN_METADATA_KEY = "io.mindroom.ai_run"
+# A prepared replay restriction needed to resume this run, not a Matrix diagnostic.
+APPROVAL_REPLAY_BOUND_RUN_METADATA_KEY = "mindroom_approval_replay_bound"
 HEADLESS_PROMPT_DIGEST_METADATA_KEY = "headless_prompt_digest"
 HEADLESS_RESULT_METADATA_KEY = "headless_result"
 

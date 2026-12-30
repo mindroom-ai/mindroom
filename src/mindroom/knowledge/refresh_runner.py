@@ -28,11 +28,12 @@ from mindroom.constants import (
     runtime_env_values,
 )
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
-from mindroom.embeddings.embedder_health import check_embedder_health, embedder_in_use
+from mindroom.embeddings.embedder_health import check_embedder_health
 from mindroom.embeddings.errors import extract_classified_embedder_detail
 from mindroom.embeddings.health_state import (
     EmbedderHealthRecorder,
     capture_embedder_health_recorder,
+    embedder_in_use,
     get_embedder_failure,
 )
 from mindroom.github_app_auth import (
@@ -240,6 +241,7 @@ async def refresh_knowledge_binding_in_subprocess(
     control-plane event loop and its shared thread pool while preserving the
     last-good published index semantics.
     """
+    recorder = health_recorder or capture_embedder_health_recorder(config)
     key = resolve_published_index_key(
         base_id,
         config=config,
@@ -247,7 +249,6 @@ async def refresh_knowledge_binding_in_subprocess(
         execution_identity=execution_identity,
         create=True,
     )
-    recorder = health_recorder or capture_embedder_health_recorder()
     storage = published_index_storage_path(key)
     reason_generation = await asyncio.to_thread(refresh_reason_generation, key)
     publication_before = await asyncio.to_thread(load_publication, storage)

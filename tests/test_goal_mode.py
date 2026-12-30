@@ -511,7 +511,7 @@ async def test_a_goal_notice_replays_to_the_model_but_not_as_conversation_text()
         JudgmentMessage("user", _GOAL),
         JudgmentMessage("assistant", "Checking."),
     )
-    summary, included = build_summary_input(
+    summary, included, _ = build_summary_input(
         previous_summary=None,
         compacted_runs=[public_record],
         max_input_tokens=4_000,

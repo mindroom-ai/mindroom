@@ -18,7 +18,7 @@ from mindroom.agent_cli.session import CONFIG_RELOAD_CALL
 from mindroom.agent_loop.model_loop import ContinueText, EndRun, PassText, SendRequest, StopText
 from mindroom.ai_policy import subagent_ai_policy_scope, subagent_widens_ai_policy_scope
 from mindroom.ai_run_metadata import model_payload, prompt_input_tokens
-from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder
+from mindroom.authorization import ReplyMembershipPendingError, accessed_entities, is_sender_allowed_for_responder
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.budgets.limits import validate_max_cost_usd
 from mindroom.budgets.run_budget import (
@@ -31,7 +31,7 @@ from mindroom.budgets.run_budget import (
     run_cost_budget_scope,
 )
 from mindroom.config.models import split_model_reference, unsupported_level_message
-from mindroom.constants import MAX_DELEGATION_DEPTH, runtime_matrix_homeserver, subagent_sessions_dir
+from mindroom.constants import MAX_DELEGATION_DEPTH, TEAM_MODEL_PREFIX, runtime_matrix_homeserver, subagent_sessions_dir
 from mindroom.delegation.activity import ActivityFeed
 from mindroom.delegation.audit import (
     ChildAudit,
@@ -107,7 +107,7 @@ from mindroom.workflow_constants import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+    from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Sequence
     from pathlib import Path
     from typing import TypeGuard
 
@@ -115,6 +115,7 @@ if TYPE_CHECKING:
 
     from mindroom.agent_loop.model_loop import BeforeRequestHook, ContinueAfterTextHook, LoopState, TextContinuation
     from mindroom.agent_modes import AgentMode
+    from mindroom.agent_reply_membership import AgentReplyMembershipIndex
     from mindroom.bot import AgentBot
     from mindroom.budgets.monitor import BudgetMonitor
     from mindroom.budgets.run_budget import BudgetStatus, PendingReceipts
@@ -130,7 +131,7 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_jobs.control import JobControl
-    from mindroom.tool_jobs.runtime import ToolJobRuntime
+    from mindroom.tool_jobs.runtime import JobGrant, ToolJobRuntime
     from mindroom.tool_system.output_files import ToolOutputFileRequest
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -159,6 +160,7 @@ __all__ = [
     "delegation_cost_limit",
     "delegation_grant",
     "detached_child_run_scope",
+    "execution_caller_access",
     "finish_child_turn",
     "live_delegation_config",
     "note_child_run_id",
@@ -173,6 +175,7 @@ __all__ = [
     "remind_lead_about_jobs",
     "report_child_approval_wait",
     "reported_context_peak",
+    "requester_access",
     "reserve_child_turn",
     "retained_child_own_usage",
     "running_child_id",
@@ -180,6 +183,7 @@ __all__ = [
     "running_child_run",
     "settle_child_response",
     "start_child_turn",
+    "transport_allows_actor",
     "workflow_call_prompt",
     "workflow_node_admission",
     "workflow_runs_agent",
@@ -189,6 +193,7 @@ __all__ = [
 logger = get_logger(__name__)
 
 type _DelegationGrant = Literal["delegate", "workflow"]
+type _DelegationPurpose = Literal["admission", "live_shell"]
 
 
 @dataclass
@@ -387,6 +392,77 @@ def active_delegation_edges(owner: ToolExecutionIdentity) -> tuple[tuple[str, st
         edges.append((child.caller_agent_name, child.child_agent_name, delegation_grant(child)))
         observation = observation.parent
     return tuple(reversed(edges))
+
+
+def execution_caller_access(
+    config: Config,
+    owner: ToolExecutionIdentity,
+    edges: tuple[tuple[str, str, _DelegationGrant], ...],
+    runtime_paths: RuntimePaths,
+    membership_index: AgentReplyMembershipIndex,
+) -> tuple[str | None, JobGrant | None]:
+    """Return an execution refusal reason and any requester decision for the current caller chain."""
+    root = edges[0][0] if edges else owner.agent_name
+    recipient = owner.transport_agent_name or root
+    # The /v1 transport keeps its model ID, but only the configured team grants access.
+    if owner.channel == "openai_compat" and recipient.startswith(TEAM_MODEL_PREFIX):
+        recipient = recipient.removeprefix(TEAM_MODEL_PREFIX)
+        if recipient not in config.teams:
+            return "invalid_transport", None
+    if not transport_allows_actor(config, recipient, root):
+        return "invalid_transport", None
+    if not all(caller_grants_child(caller, child, config, grant) for caller, child, grant in edges):
+        return "delegation_revoked", None
+    if owner.requester_id is None:
+        return "missing_requester", None
+    if owner.agent_name not in config.agents:
+        return None, None  # The tool's binding/availability check handles a removed agent.
+
+    # A team can grant root dispatch, but only workflow self-copies inherit their caller's grant.
+    entities = accessed_entities(config, recipient, root)
+    entities.update(child for caller, child, grant in edges if grant != "workflow" or child != caller)
+    access = requester_access(config, owner.requester_id, owner.room_id, entities, runtime_paths, membership_index)
+    # Accepted work keeps executing while membership resolves; only a proven denial stops it.
+    return ("requester_denied" if access == "denied" else None), access
+
+
+def transport_allows_actor(config: Config, recipient: str, actor: str) -> bool:
+    """Validate a runtime-owned actor against its configured or ad hoc transport."""
+    if recipient == actor:
+        return True
+    team = config.teams.get(recipient)
+    if team is not None:
+        return actor in team.agents
+    # Ad hoc teams use an ordinary agent's Matrix account. Their actual members
+    # are materialized by the team driver; requester access is rechecked below.
+    return recipient in config.agents and actor in config.agents
+
+
+def requester_access(
+    config: Config,
+    requester_id: str,
+    room_id: str | None,
+    entities: Iterable[str],
+    runtime_paths: RuntimePaths,
+    membership_index: AgentReplyMembershipIndex,
+) -> JobGrant:
+    """Whether the requester may still converse with every entity, or membership is still resolving."""
+    pending = False
+    for entity_name in entities:
+        try:
+            if not is_sender_allowed_for_responder(
+                requester_id,
+                entity_name,
+                room_id,
+                config,
+                runtime_paths,
+                membership_index,
+                require_resolved_membership=True,
+            ):
+                return "denied"
+        except ReplyMembershipPendingError:
+            pending = True
+    return "pending" if pending else "allowed"
 
 
 def child_tool_runtime_context(
@@ -1363,6 +1439,7 @@ def reauthorize_child(
     config: Config,
     runtime_paths: RuntimePaths,
     execution_identity: ToolExecutionIdentity | None,
+    purpose: _DelegationPurpose = "admission",
 ) -> Config | str:
     """Recheck a started child's saved model, storage scope, and caller's grant against live policy."""
     authorized = authorize_delegation(
@@ -1375,13 +1452,15 @@ def reauthorize_child(
         depth=child.depth - 1,
         saved_model=child.requested_model_name,
         grant=delegation_grant(child),
+        purpose=purpose,
     )
     if isinstance(authorized, str):
         return authorized
     if not delegation_storage_matches(authorized, child.storage_bindings):
         return SUBAGENT_STORAGE_CHANGED
     if child.worker_sandbox is not None and child.worker_sandbox.network is not None:
-        return validate_sandbox_child(child, authorized, runtime_paths) or authorized
+        check_mount = purpose != "live_shell"
+        return validate_sandbox_child(child, authorized, runtime_paths, check_mount=check_mount) or authorized
     return authorized
 
 
@@ -1439,8 +1518,13 @@ def bot_in_room(bot: AgentBot | None, room_id: str | None) -> bool | None:
     return room_id in client.rooms
 
 
-def _run_runs_agent(caller_name: str, agent_name: str, config: Config, context: ToolRuntimeContext | None) -> bool:
-    """Return whether a workflow run of the caller may run the agent now; raise while its bot cannot say yet.
+def _workflow_runs_agent_in_context(
+    caller_name: str,
+    agent_name: str,
+    config: Config,
+    context: ToolRuntimeContext | None,
+) -> bool | None:
+    """Check the workflow grant using the bot's room roster in this context.
 
     Where no orchestrator holds the bots, nobody can say whether the agent's own bot is in the room, which is no.
     """
@@ -1450,7 +1534,12 @@ def _run_runs_agent(caller_name: str, agent_name: str, config: Config, context: 
         if context is not None and orchestrator is not None
         else False
     )
-    runs = workflow_runs_agent(caller_name, agent_name, config, joined)
+    return workflow_runs_agent(caller_name, agent_name, config, joined)
+
+
+def _run_runs_agent(caller_name: str, agent_name: str, config: Config, context: ToolRuntimeContext | None) -> bool:
+    """At admission, retry while the workflow participant's bot cannot yet say whether it joined."""
+    runs = _workflow_runs_agent_in_context(caller_name, agent_name, config, context)
     if runs is None:
         msg = f"The bot of '{agent_name}' is still starting. Try again in a moment."
         raise DelegationPendingError(msg)
@@ -1484,6 +1573,39 @@ def _target_refusal(
         # Which agents a workflow may run depends on the requester and the room, which `authorize_delegation` sees.
         return None
     return f"Cannot delegate to '{agent_name}'. Allowed subagents: {', '.join(allowed_targets)}."
+
+
+def _running_local_child_denied(
+    caller_name: str,
+    agent_name: str,
+    execution_identity: ToolExecutionIdentity,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    membership_index: AgentReplyMembershipIndex,
+    context: ToolRuntimeContext | None,
+) -> bool:
+    """Return whether no local directory child of this caller runs here, or its caller chain lost access."""
+    observation = running_child_run()
+    if (
+        observation is None
+        or delegation_grant(child := observation.child) != "delegate"
+        or child.worker_sandbox is None
+        or child.worker_sandbox.network is None
+        or (child.caller_agent_name, child.child_agent_name) != (caller_name, agent_name)
+        or execution_identity != replace(owner := child_execution_identity(child), agent_name=caller_name)
+    ):
+        return True
+    # The chain check covers this edge's grant and requester, and keeps accepted work running while membership resolves.
+    edges = active_delegation_edges(owner)
+    failure, _ = execution_caller_access(config, owner, edges, runtime_paths, membership_index)
+    return failure is not None or (
+        context is not None
+        and context.orchestrator is not None
+        and any(
+            grant == "workflow" and _workflow_runs_agent_in_context(caller, agent, config, context) is False
+            for caller, agent, grant in edges
+        )
+    )
 
 
 def live_delegation_config(config: Config) -> Config:
@@ -1538,16 +1660,12 @@ def authorize_delegation(  # noqa: PLR0911
     model: str | None = None,
     saved_model: str | None = None,
     grant: _DelegationGrant = "delegate",
+    purpose: _DelegationPurpose = "admission",
 ) -> Config | str:
     """Recheck the caller's current grant and requester authority, returning the live config."""
-    refusal = _target_refusal(
-        caller_name,
-        agent_name,
-        task,
-        config=config,
-        grant=grant,
-    )
-    if refusal is not None:
+    if purpose == "admission" and (
+        refusal := _target_refusal(caller_name, agent_name, task, config=config, grant=grant)
+    ):
         return refusal
 
     runtime_context = get_tool_runtime_context()
@@ -1572,21 +1690,47 @@ def authorize_delegation(  # noqa: PLR0911
         return f"Cannot delegate to '{agent_name}': requester authorization is unavailable."
     if active_config is None or agent_name not in active_config.agents:
         return f"Cannot delegate to '{agent_name}': that agent is not allowed to reply to you."
-    if not caller_grants_child(caller_name, agent_name, active_config, grant) or (
-        grant == "workflow" and not _run_runs_agent(caller_name, agent_name, active_config, runtime_context)
+    # A command runs only for the requester, room, and transport that its running child was accepted on. The detached
+    # branch above matched its own channel and runtime, and a Matrix turn serves only Matrix owners.
+    if purpose == "live_shell" and (
+        grant != "delegate"
+        or execution_identity is None
+        or (requester_id, authorization_room_id) != (execution_identity.requester_id, execution_identity.room_id)
+        or (
+            runtime_context is not None
+            and (execution_identity.channel != "matrix" or runtime_context.runtime_paths != runtime_paths)
+        )
+        or _running_local_child_denied(
+            caller_name,
+            agent_name,
+            execution_identity,
+            active_config,
+            runtime_paths,
+            membership_index,
+            runtime_context,
+        )
+    ):
+        return "Cannot authorize a live shell: its local directory delegation is not running or no longer allowed."
+    if purpose == "admission" and (
+        not caller_grants_child(caller_name, agent_name, active_config, grant)
+        or (grant == "workflow" and not _run_runs_agent(caller_name, agent_name, active_config, runtime_context))
     ):
         return f"Cannot delegate to '{agent_name}': it is no longer an allowed target."
     # A workflow participant is the caller's own copy inside the caller's tool call, so the requester
     # the caller already serves, possibly only through a team's access, keeps that access. So does the copy of
     # itself that a workflow run's script runs; any other agent of a run must answer the requester, as a subagent.
-    if (grant == "delegate" or (grant == "workflow" and agent_name != caller_name)) and not _answers_requester(
-        grant,
-        requester_id,
-        agent_name,
-        authorization_room_id,
-        active_config,
-        runtime_paths,
-        membership_index,
+    if (
+        purpose == "admission"
+        and (grant == "delegate" or (grant == "workflow" and agent_name != caller_name))
+        and not _answers_requester(
+            grant,
+            requester_id,
+            agent_name,
+            authorization_room_id,
+            active_config,
+            runtime_paths,
+            membership_index,
+        )
     ):
         return f"Cannot delegate to '{agent_name}': that agent is not allowed to reply to you."
     if active_config.agents[agent_name].private is not None and not is_access_checked_requester_id(

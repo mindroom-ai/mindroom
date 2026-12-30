@@ -25,8 +25,8 @@ __all__ = ["chat_ui_tools"]
     file_access=ToolFileAccess.AGENT,
     display_name="Chat UI",
     description=(
-        "Find or open MindRoom Chat destinations (Computer/Members panels, Settings, Connections); "
-        "show interactive canvases when enabled"
+        "Look here before explaining how MindRoom Chat works; "
+        "open destinations (Computer/Members panels, Settings, Connections) or show canvases."
     ),
     category=ToolCategory.COMMUNICATION,
     status=ToolStatus.AVAILABLE,

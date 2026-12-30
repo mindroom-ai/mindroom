@@ -18,9 +18,11 @@ import tiktoken.model
 
 from mindroom.llm.provider import ModelIdentity, TokenCounter
 from mindroom.logging_config import get_logger
+from mindroom.token_counting.counts import utf8_byte_bound
 
 __all__ = [
     "counter_for_model",
+    "family_token_upper_bound",
     "finish_loading",
     "load_o200k",
     "o200k_counter",
@@ -38,6 +40,7 @@ _CLAUDE_MARGIN = 1.8
 _GEMINI_MARGIN = 1.35
 _OPENAI_MARGIN = 1.0
 _OTHER_MARGIN = 1.25
+_MAX_FAMILY_MARGIN = max(_CLAUDE_MARGIN, _GEMINI_MARGIN, _OPENAI_MARGIN, _OTHER_MARGIN)
 _OPENAI_PREFIXES = ("gpt-", "o1", "o3", "o4", "chatgpt-", "codex-")
 # What Gemini charges for a PDF page, on any route that serves it: at most 1,120 tokens for the page's image, by its
 # media resolution, plus the page's native text, under 900 on a typical page of prose.
@@ -166,6 +169,13 @@ def _encoding_tokens(name: str, text: str) -> int | None:
 def _scaled_o200k_tokens(margin: float, text: str) -> int | None:
     tokens = _encoding_tokens(_O200K, text)
     return None if tokens is None else math.ceil(tokens * margin)
+
+
+def family_token_upper_bound(text: str) -> int:
+    """Bound the local family estimates even if the shared encoder has yet to load."""
+    bytes_bound = utf8_byte_bound(text)
+    tokens = _encoding_tokens(_O200K, text)
+    return max(bytes_bound, math.ceil(_MAX_FAMILY_MARGIN * (bytes_bound if tokens is None else tokens)))
 
 
 def _own_encoding(name: str) -> str | None:

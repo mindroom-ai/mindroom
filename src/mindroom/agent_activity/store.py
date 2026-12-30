@@ -44,6 +44,8 @@ CREATE INDEX IF NOT EXISTS actions_agent ON agent_actions (agent_name, timestamp
 CREATE INDEX IF NOT EXISTS actions_event ON agent_actions (event_id);
 CREATE INDEX IF NOT EXISTS actions_running_automation ON agent_actions (timestamp_ms)
     WHERE source_kind = 'automation' AND status = 'running';
+CREATE INDEX IF NOT EXISTS idx_agent_actions_approval_cleanup ON agent_actions (source_kind, status)
+    WHERE source_kind = 'approval' AND (redacted_args_preview IS NOT NULL OR status = 'denied');
 """
 _INSERT = f"INSERT INTO agent_actions ({_COLUMNS}) VALUES ({', '.join('?' for _ in _COLUMNS.split(','))})"  # noqa: S608
 _UPSERT = f"""{_INSERT}

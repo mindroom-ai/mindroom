@@ -69,6 +69,7 @@ from mindroom.voice.handler import _process_transcription
 from tests.agno_parity.golden_files import sorted_keys, turn_message
 from tests.api.conftest import publish_api_config
 from tests.authorization_helpers import make_test_tool_runtime_context
+from tests.fakes.summary_model import formatted_summary
 from tests.identity_helpers import entity_ids
 from tests.runtime_fakes import openai_compat_app
 from tests.runtime_fixture_helpers import (
@@ -1016,7 +1017,9 @@ async def _run_participation_decision(root: Path) -> ScenarioOutput:
 
 
 _COMPACT_PROMPT = "Please compact our conversation before we continue."
-_COMPACTION_SUMMARY_TEXT = "Alice asked the assistant to compact the conversation; it scheduled compaction."
+_COMPACTION_SUMMARY_TEXT = formatted_summary(
+    "Alice asked the assistant to compact the conversation; it scheduled compaction.",
+)
 
 
 def answer_compaction(call: ModelCall) -> OwnedMessage:

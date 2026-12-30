@@ -14,7 +14,7 @@ import ssl
 from contextlib import suppress
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import httpx
 
@@ -85,8 +85,20 @@ _BAD_REQUEST_STATUS = 400
 # also sends one with a ``Retry-After`` header when the requests it is still settling fill a low balance's in-flight
 # spending budget, which a wait can let through; that one is final too.
 _PAYMENT_REQUIRED_STATUS = 402
-_INVALID_REQUEST_STATUSES = frozenset({_BAD_REQUEST_STATUS, 404, 413, 422})
+_INVALID_REQUEST_STATUSES = frozenset({_BAD_REQUEST_STATUS, 404, 413, 415, 422})
 _HTTP_CLIENT_ERROR_RANGE = range(400, 500)
+# llama-server throws these request rejections as HTTP 500 on both native Ollama and compatible OpenAI endpoints.
+_LLAMA_MEDIA_REJECTIONS = frozenset(
+    {
+        "multimodal data provided, but model does not support multimodal requests.",
+        *(
+            f"{kind} input is not supported - hint: if this is unexpected, you may need to provide the mmproj"
+            for kind in ("audio", "image", "video")
+        ),
+    },
+)
+# Native Ollama also reports an attachment its runner cannot decode as an HTTP 500.
+_OLLAMA_MEDIA_REJECTIONS = _LLAMA_MEDIA_REJECTIONS | {"failed to load image or audio file"}
 # The names providers give a throttled request: Anthropic's error type and the Responses code.
 _RATE_LIMIT_NAMES = frozenset({"rate_limit_error", "rate_limit_exceeded"})
 # The names of a refusal that only a change to the account's billing or limits lets through, whatever its status.
@@ -305,6 +317,7 @@ def classify_provider_error(  # noqa: C901, PLR0911 - one rule per provider fail
     error_type: str | None = None,
     stream_code: str | None = None,
     retry_after_seconds: float | None = None,
+    media_http: Literal["ollama", "llama_cpp"] | None = None,
 ) -> ProviderError:
     """Return the normalized error of one failed provider response; the first rule that matches decides.
 
@@ -317,9 +330,9 @@ def classify_provider_error(  # noqa: C901, PLR0911 - one rule per provider fail
        request alone is larger than the account's tokens-per-minute limit, which makes it ``ContextWindowExceeded``
        marked ``TOKENS_PER_MINUTE``: only a smaller request passes. A rate-limit name with that wording decides on any
        status, as Groq sends it with a 413; otherwise a status other than 429 outranks a rate-limit name.
-    2. A transient status, 408, 409, or any 5xx, is ``ProviderUnavailable``, unless its wording is llama.cpp's for an
-       input larger than the server's physical batch, which makes it ``ContextWindowExceeded``: only a smaller input
-       passes.
+    2. A transient status, 408, 409, or any 5xx, is ``ProviderUnavailable``, except for llama-server's exact media
+       rejections on HTTP 500 (``InvalidRequest``) on native Ollama or compatible Chat routes, and physical batch size
+       errors (``ContextWindowExceeded``).
     3. A 401 status or Anthropic's ``authentication_error`` is ``AuthenticationFailed``.
     4. Wording or a code that names the context window, on a client error or an event without a status, is
        ``ContextWindowExceeded``: a retry cannot make the request fit. A 5xx that mentions it stays transient.
@@ -363,6 +376,12 @@ def classify_provider_error(  # noqa: C901, PLR0911 - one rule per provider fail
     over_tokens_per_minute = _REQUEST_TOO_LARGE in lowered
     if status == _RATE_LIMIT_STATUS or (names & _RATE_LIMIT_NAMES and (status is None or over_tokens_per_minute)):
         return typed(ContextWindowExceeded, marker=TOKENS_PER_MINUTE) if over_tokens_per_minute else typed(RateLimited)
+    if (
+        status_code == 500
+        and media_http is not None
+        and lowered in (_OLLAMA_MEDIA_REJECTIONS if media_http == "ollama" else _LLAMA_MEDIA_REJECTIONS)
+    ):
+        return typed(InvalidRequest)
     if is_transient_status(status):
         too_large = _PHYSICAL_BATCH_TOO_SMALL in lowered
         return typed(ContextWindowExceeded) if too_large else typed(ProviderUnavailable)

@@ -29,7 +29,7 @@ from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.config.voice import SpeechServiceConfig
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.credentials.manager import CredentialsManager
-from mindroom.embeddings.embedder_health import embedder_in_use
+from mindroom.embeddings.health_state import embedder_in_use
 from mindroom.knowledge import utils as knowledge_utils
 from mindroom.knowledge.file_memory_knowledge import resolve_agent_file_memory_knowledge
 from mindroom.knowledge.utils import _agent_knowledge_base_ids, _resolve_agent_knowledge_access

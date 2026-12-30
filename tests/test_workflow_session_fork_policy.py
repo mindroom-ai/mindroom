@@ -26,7 +26,7 @@ from mindroom.workers.placements import placement_for_session
 from mindroom.workers.runtime import idle_worker_cleanup_owner
 from tests.delegation_helpers import _runtime_paths
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
-from tests.fakes.summary_model import summary_model
+from tests.fakes.summary_model import formatted_summary, summary_model
 from tests.support.turn_mocks import install_model_providers
 from tests.workflow_fork_helpers import ask, configure_model_switch, fork
 from tests.workflow_fork_helpers import stack as stack  # noqa: PLC0414 - pytest registers the imported fixture
@@ -443,7 +443,7 @@ async def test_fork_compaction_uses_only_pinned_destinations(
     )
     config.models["summary-backup"] = ModelConfig(provider="openai", id="backup-model", context_window=16_000)
     config.defaults.compaction = CompactionConfig(model="summary", replay_window_tokens=4_000, reserve_tokens=0)
-    summary = summary_model("Condensed finding", default=None)
+    summary = summary_model(formatted_summary("Condensed finding"), default=None)
     install_model_providers(monkeypatch, {"summary": summary})
     live = config
     stack.context = replace(stack.context, config_provider=lambda: live)

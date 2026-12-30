@@ -54,6 +54,7 @@ from mindroom.desktop.identity import controller_identity_for_live_bot
 from mindroom.desktop.share_publication import run_desktop_pairing_share_publication
 from mindroom.egress_broker.env import egress_broker_enabled
 from mindroom.embeddings.embedder_health import check_embedder_health, handle_embedder_config_reload
+from mindroom.embeddings.health_state import publish_embedder_health_config
 from mindroom.event_journal.approval_signals import DecidedCard
 from mindroom.event_journal.identity import agent_of_principal, journal_principal_id
 from mindroom.event_journal.legacy_ledger import import_all_legacy_ledger_files
@@ -531,7 +532,11 @@ class _MultiAgentOrchestrator:
             self._computer_runtime,
             self._call_transcripts_runtime,
         )
-        self._skill_reviews = SkillReviewRunner(self.runtime_paths, lambda agent_name: self.agent_bots.get(agent_name))
+        self._skill_reviews = SkillReviewRunner(
+            self.runtime_paths,
+            lambda agent_name: self.agent_bots.get(agent_name),
+            logging_config_provider=lambda: self.config,
+        )
         self._automations = AutomationRunner(
             runtime_paths=self.runtime_paths,
             config_provider=lambda: self.config,
@@ -1212,7 +1217,7 @@ class _MultiAgentOrchestrator:
         if self.config_reload.shutting_down:
             msg = "Cannot publish configuration during shutdown."
             raise RuntimeError(msg)
-        new_config = plan.new_config
+        current_config, new_config = self.config, plan.new_config
         if staged is None:
             self.config = new_config
             # Equal plugin entries compose the hooks already live.
@@ -1220,6 +1225,7 @@ class _MultiAgentOrchestrator:
             reset_worker_launch_config()
         else:
             self._commit_plugins(staged, new_config)
+        handle_embedder_config_reload(current_config, new_config, self.runtime_paths)
         if plan.reply_membership_policy_changed:
             self.agent_reply_membership_sync.invalidate(new_config, reason="config_reload")
         for bot in self.agent_bots.values():
@@ -1815,7 +1821,6 @@ class _MultiAgentOrchestrator:
         changed_entities: set[str],
     ) -> None:
         """Publish post-reload runtime services and external trigger delivery binding."""
-        handle_embedder_config_reload(current_config, plan.new_config, self.runtime_paths)
         await self._sync_runtime_support_services(plan.new_config, previous_config=current_config)
         await self._approval_recovery.mark_startup_runtime_support_ready()
         self._bind_trigger_runtimes()
@@ -2057,6 +2062,7 @@ class _MultiAgentOrchestrator:
             agent_call_room=self._call_transcripts_runtime.agent_call_room,
             reactive_triggers=self.reactive_triggers,
             reminders=self._reminders,
+            active_config=lambda: self.config,
             owner_client=lambda: self.running_entity_client(ROUTER_AGENT_NAME),
             activity_store=None if self._activity is None else self._activity.store,
             redacted_event_ids=self._audit_redactions,
@@ -2796,20 +2802,31 @@ async def _run_runtime(  # noqa: C901, PLR0915
             async def before_conversion() -> None:
                 nonlocal startup_config
                 startup_config = await load_startup_config(runtime_paths, api_enabled=api)
+                # Legacy store preparation can already use this embedder.
+                publish_embedder_health_config(startup_config, new_lifetime=True)
                 try:
                     pin_database_settings(startup_config, runtime_paths)
                 except ValueError as exc:
                     raise PermanentStartupError(str(exc)) from exc
                 runtime_lifetime.callback(clear_pinned_database_settings, runtime_paths)
 
+            completed_conversations: set[Path] = set()
             pre_blockers = await prepare_runtime_storage(
                 runtime_paths,
                 start_probes=start_probes if api else None,
                 before_conversion=before_conversion,
+                initial_statuses=initial_statuses,
+                completed_conversations=completed_conversations,
             )
             if startup_config is None:
                 raise agent_state_prerequisites_error(pre_blockers)  # noqa: TRY301 - keep the startup failure inside runtime cleanup.
-            post_blockers = await prepare_configured_storage(runtime_paths, startup_config)
+            post_blockers = await prepare_configured_storage(
+                runtime_paths,
+                startup_config,
+                initial_statuses=initial_statuses,
+                completed_conversations=completed_conversations,
+            )
+            completed_conversations.clear()
 
             logger.info("Starting orchestrator...")
             orchestrator = _MultiAgentOrchestrator(

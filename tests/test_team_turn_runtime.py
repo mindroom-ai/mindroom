@@ -90,7 +90,7 @@ from tests.approval_continuation_helpers import (
 )
 from tests.bot_helpers import make_test_agent_bot, unique_room_send_responses
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
-from tests.fakes.summary_model import summary_model
+from tests.fakes.summary_model import formatted_summary, summary_model
 from tests.history_helpers import _completed_team_run, _team_session
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.runtime_fixture_helpers import make_matrix_client_mock, test_runtime_paths
@@ -1416,6 +1416,46 @@ async def test_a_member_first_run_after_an_approval_resume_holds_the_resume_s_sy
     assert isinstance(result, CompletedApprovalRun)
     [request] = team.models["writer-model"].requests
     assert instruction.text in system_text(request.messages)
+
+
+@pytest.mark.asyncio
+async def test_unbudgeted_team_approval_fold_keeps_the_task_verbatim(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    check = tool_call("delegate_task_to_member", "call-team", member_id="checker", task="Check it")
+    team = squad_turn(
+        tmp_path,
+        monkeypatch,
+        leader=[calls(check, metrics=usage(1_000_000, 1)), answer("Consensus.")],
+        checker=[calls(tool_call("touch", "call-touch", label="sample")), answer("Checked.")],
+        approval_rules=_TOUCH_NEEDS_APPROVAL,
+        context_window=16_000,
+    )
+    install_model_providers(
+        monkeypatch,
+        {
+            "summary": summary_model(
+                "## Goal\nReport the forecast's daily high temperature in Celsius.\n\n"
+                "## Progress\nThe team leader delegated the forecast lookup to the checker.",
+            ),
+        },
+    )
+    request = _request("Check the forecast and report the high in Celsius.")
+
+    async with _approving_team_bot(team, streaming=False) as (bot, cards):
+        await _start_team_reply_with_older_history(bot, team, request)
+        assert _card_calls(cards) == [("touch", "call-touch")]
+        await _approve(bot, "$card-1")
+
+    first, resumed = team.models["default"].requests
+    initial = [message.get_content_string() for message in first.messages if message.role == "user"]
+    [older, task] = [text for text in initial if "older text" in text or request.prompt in text]
+    assert "older text" in older
+    assert request.prompt in task
+    assert any(message.meta.compaction_summary for message in resumed.messages)
+    assert task in [message.get_content_string() for message in resumed.messages if message.role == "user"]
+    assert all("older text" not in message.get_content_string() for message in resumed.messages)
 
 
 @pytest.mark.asyncio
@@ -2800,7 +2840,7 @@ async def test_the_next_team_turn_reads_a_leader_fold_s_summary_in_place_of_what
         writer=[answer("Draft.")],
         context_window=4000,
     )
-    install_model_providers(monkeypatch, {"summary": summary_model("SUMMARY")})
+    install_model_providers(monkeypatch, {"summary": summary_model(formatted_summary("SUMMARY"))})
     earlier = make_visible_message(
         sender="@alice:localhost",
         body="The deploy key is in vault slot 7.",
@@ -3273,6 +3313,15 @@ def _card_calls(cards: list[MatrixDelivery]) -> list[tuple[object, object]]:
     return [(card.payload["tool_name"], card.payload["tool_call_id"]) for card in cards]
 
 
+async def _start_team_reply_with_older_history(bot: AgentBot, team: TeamTurn, request: ResponseRequest) -> None:
+    with _older_thread_history(bot):
+        await bot._response_runner.generate_team_response_helper(
+            request,
+            member_names=team.member_names,
+            team_mode="coordinate",
+        )
+
+
 async def _approve(bot: AgentBot, card_event_id: str) -> None:
     """Approve one card as the requester does, then hand the request's source to the readied resume, as the journal does."""
     manager = get_approval_store()
@@ -3326,7 +3375,7 @@ async def test_team_approval_keeps_the_scheduled_history_budget(
         approval_rules=_TOUCH_NEEDS_APPROVAL,
         context_window=4000 if folding else None,
     )
-    summary = "Folded earlier context."
+    summary = formatted_summary("Folded earlier context.")
     if folding:
         install_model_providers(monkeypatch, {"summary": summary_model(summary)})
     team.config.teams["squad"].num_history_runs = 2
@@ -3336,12 +3385,7 @@ async def test_team_approval_keeps_the_scheduled_history_budget(
     request = replace(_request("Check the forecast."), scheduled_history_budget=budget)
 
     async with _approving_team_bot(team, streaming=False) as (bot, cards):
-        with _older_thread_history(bot):
-            await bot._response_runner.generate_team_response_helper(
-                request,
-                member_names=team.member_names,
-                team_mode="coordinate",
-            )
+        await _start_team_reply_with_older_history(bot, team, request)
         assert _card_calls(cards) == [("touch", "call-touch")]
         continuation = await bot.journal_principal().approvals.approval_continuation_for_source(EVENT_ID)
         assert continuation is not None

@@ -368,7 +368,7 @@ async def test_shared_slot_bypasses_user_cap_and_disconnect_drains_publication(
         *,
         credentials_manager: CredentialsManager,
         before_write: Callable[[], bool] | None,
-    ) -> bool:
+    ) -> str | None:
         if home == shared_codex_home(paths.storage_root):
             started.set()
             assert release.wait(5)

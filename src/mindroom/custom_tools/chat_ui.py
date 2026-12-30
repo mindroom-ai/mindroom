@@ -234,7 +234,10 @@ class ChatUITools(Toolkit):
         enabled = set(function_names)
         lines: list[str] = []
         if "find_ui" in enabled:
-            lines.append("Use find_ui to include copyable in-app links in ordinary replies.")
+            lines.append(
+                "Use find_ui before answering how MindRoom Chat works or where something is. "
+                "Paste its links when helpful; if nothing fits, say you don't know rather than guessing buttons.",
+            )
         if "show_canvas" in enabled:
             lines.append(_CANVAS_EXAMPLES_HINT)
             if "open_ui" in enabled:
@@ -435,12 +438,14 @@ class ChatUITools(Toolkit):
 
     @tool(offer_background_after=False, read_only=True)
     async def find_ui(self, query: str = "", kind: str | None = None, limit: int = 10) -> str:
-        """Find Chat destinations and ready-to-use Markdown links, e.g. for Connections models. Does not open anything.
+        """Look up how MindRoom Chat works, with copyable links to its views and settings. Does not open anything.
+
+        Pass the question. If the guides and results do not answer it, query the closest topic verbatim.
 
         Args:
-            query: Words or a destination ID.
-            kind: Filter by destination kind.
-            limit: Maximum matches (1 to 25).
+            query: Question, keywords, or destination ID.
+            kind: Filter destinations by kind.
+            limit: Maximum destinations (1 to 25).
 
         """
         context = get_tool_runtime_context()
@@ -451,7 +456,7 @@ class ChatUITools(Toolkit):
             room_id=context.room_id if context is not None else None,
             thread_id=context.resolved_thread_id if context is not None else None,
         )
-        return self._payload("ok", action="find_ui", **matches)
+        return custom_tool_payload("chat_ui", "ok", True, True, action="find_ui", **matches)
 
     @tool(offer_background_after=False)
     async def open_ui(self, destination: str, params: dict[str, str] | None = None) -> str:

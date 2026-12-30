@@ -52,7 +52,7 @@ The backend packages the checked-in copy at `src/mindroom/custom_tools/ui_destin
 Cross-repo contract CI (`sharedFixturesParity.test.ts` and `chatUiBackendContract.test.ts`) validates compatibility rather than rigid byte equality across repos: when the backend catalog file is present, Chat validates `schema_version === 1` and asserts that every backend destination, alias, parameter spec, plugin pattern, and legacy wire downgrade resolves cleanly in Chat's live `resolveDestination`.
 Allowing Chat to add new settings or reword English labels without failing backend `main` CI prevents cross-repo lockstep breaks and allows either repository to merge first cleanly while capability-gated contract assertions test both legacy and `open_destination` wire payloads independently.
 
-The catalog contains only static OSS built-in declarations and parameterized plugin destination patterns (`room/panel/plugin/{pluginId}/{panelId}` and `page/plugin/{pluginId}`).
+The catalog contains only built-in destinations, how-to guides, and parameterized plugin destination patterns (`room/panel/plugin/{pluginId}/{panelId}` and `page/plugin/{pluginId}`).
 Clients never broadcast enabled plugins, server origins, account flags, or local capabilities per message or per turn.
 
 Rejected alternatives:
@@ -144,6 +144,8 @@ The following surfaces are intentionally excluded from `mindroom://ui/` and enfo
 - **Session-ephemeral or entity-parameterized surfaces** (room panels `call`, `transcript`, `attachments`, split-pane `thread`; `UserRoomProfileRenderer`; parameterized room, space, event, and server routes `/home/:room`, `/room/:room`, `/:space/*`, `/explore/:server/`; legacy `/inbox/*` redirect; plugin panels with `placement: 'none'` unless `navigable: true`; dynamic plugin pages with `:param` segments): Matrix permalinks (`matrix.to` and canonical room routes) already own room, thread, event, and user navigation, while session-only panels have no stable cross-session identity.
 
 ## Delivery and cross-repo handoff
+
+MindRoom Chat owns the guide text and publishes it in its [destination catalog export](https://github.com/mindroom-ai/mindroom-chat/blob/main/src/app/destinations/__fixtures__/ui-destinations-catalog-v1.json), which `sync-chat-ui-catalog.yml` copies into the backend through a pull request.
 
 1. **Sync the catalog**: Use Chat's `scripts/export-ui-destinations-catalog.mjs --out` to write the backend's `src/mindroom/custom_tools/ui_destinations_catalog_v1.json`, refresh Chat's fixture from the backend's `tests.chat_ui_contract_fixture` exporter, and check both with `sharedFixturesParity.test.ts` and `chatUiBackendContract.test.ts`.
 2. **Verify the backend against Chat main first**: The reusable workflow on Chat main exports the default 30-case legacy fixture, even with a branch override.

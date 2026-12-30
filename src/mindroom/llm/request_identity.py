@@ -17,7 +17,6 @@ from typing import TYPE_CHECKING
 
 from mindroom.llm.message_meta import EMPTY_META
 from mindroom.llm.messages import is_queued_notice_message, media_items, stable_serialize
-from mindroom.llm.prompt_cache import carried_answered_audio
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
@@ -28,6 +27,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "audio_omission_boundary",
+    "carried_answered_audio",
     "is_v2_stamp",
     "matching_answer_indices",
     "message_digest",
@@ -38,9 +38,6 @@ __all__ = [
 ]
 
 _STAMP_VERSION = "v2:"
-
-# The message fields no route sends.
-_UNSENT_FIELDS = frozenset({"id", "created_at", "from_history", "metrics"})
 
 
 def v2_digest(payload: object) -> str:
@@ -87,6 +84,16 @@ def audio_omission_boundary(model: ModelProvider, messages: Sequence[Message]) -
     if "audio" in model.capabilities.omitted_media:
         return len(messages)
     return max((index for index, message in enumerate(messages) if message.role == "assistant"), default=-1)
+
+
+def carried_answered_audio(messages: Sequence[Message], answer_index: int) -> bool:
+    """Return whether ``messages[:answer_index]`` sent inline audio that a request containing ``answer_index`` drops."""
+    for message in reversed(messages[:answer_index]):
+        if message.role == "assistant":
+            return False
+        if message.audio:
+            return True
+    return False
 
 
 def request_prefixes(
@@ -152,8 +159,7 @@ def message_digest(message: Message, *, count_queued_notices: bool = False, omit
         if not count_queued_notices:
             return b""
         message = replace(message, provider_data=None, meta=EMPTY_META)
-    without_media = replace(message, images=None, audio=None, videos=None, files=None)
-    fields = {key: value for key, value in without_media.to_dict().items() if key not in _UNSENT_FIELDS}
+    fields = message.to_dict(for_identity=True)
     media: list[object] = []
     for kind, item in media_items(message):
         identity = item.id if kind == "audio" and (message.from_history or omit_audio) else _media_identity(item)

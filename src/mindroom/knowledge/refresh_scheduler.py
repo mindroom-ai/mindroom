@@ -269,6 +269,7 @@ class KnowledgeRefreshScheduler:
         if self._shutting_down:
             logger.debug("Skipping knowledge refresh schedule after shutdown", base_id=base_id)
             return
+        health_recorder = capture_embedder_health_recorder(config)
         try:
             target = resolve_refresh_target(
                 base_id,
@@ -289,7 +290,7 @@ class KnowledgeRefreshScheduler:
             config=config,
             runtime_paths=runtime_paths,
             execution_identity=execution_identity,
-            health_recorder=capture_embedder_health_recorder(),
+            health_recorder=health_recorder,
             force_reindex=force_reindex,
             policy_agent=policy_agent,
             waiters=() if waiter is None else (waiter,),
@@ -348,7 +349,9 @@ class KnowledgeRefreshScheduler:
                     execution_identity=request.execution_identity,
                     force_reindex=request.force_reindex,
                     health_recorder=(
-                        request.health_recorder if config is request.config else capture_embedder_health_recorder()
+                        request.health_recorder
+                        if config is request.config
+                        else capture_embedder_health_recorder(config)
                     ),
                 )
         except Exception as exc:

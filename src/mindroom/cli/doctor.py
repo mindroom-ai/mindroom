@@ -16,16 +16,17 @@ from urllib.parse import urlparse
 import httpx
 import typer
 
-from mindroom import constants
+from mindroom import constants, storage_format
 from mindroom.ai_policy import check_tags_allowed
 from mindroom.config.resolution import memory_backend
 from mindroom.constants import RuntimePaths, env_key_for_provider
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.credentials.sync import provider_key_with_source
-from mindroom.embeddings.embedder_health import probe_embedder, semantic_embedder_configured
+from mindroom.embeddings.embedder_health import probe_embedder
 from mindroom.embeddings.errors import EMBEDDER_UNREACHABLE_DETAIL
 from mindroom.embeddings.factory import resolve_embedder_settings
+from mindroom.embeddings.health_state import semantic_embedder_configured
 from mindroom.embeddings.sentence_transformers_embedder import create_sentence_transformers_embedder
 from mindroom.llm.errors import AuthenticationFailed, ProviderError
 from mindroom.llm.messages import Message
@@ -54,7 +55,6 @@ from mindroom.providers.ollama.settings import ollama_client_options
 from mindroom.providers.reasoning import apply_reasoning_level
 from mindroom.runtime_env_policy import VERTEXAI_CLAUDE_ENV_BY_KEY
 from mindroom.startup_errors import PermanentStartupError
-from mindroom.storage_format import CURRENT_STORAGE_FORMAT_VERSION, StorageFormatError, check_storage_format
 
 from .config import (
     activate_cli_runtime,
@@ -148,12 +148,12 @@ def doctor(config_path: Path | None = None, storage_path: Path | None = None) ->
 def _check_storage_format(runtime_paths: RuntimePaths) -> tuple[bool, int, int, int]:
     """Report the read-only storage-format inspection before any other diagnostics."""
     try:
-        statuses = check_storage_format(runtime_paths)
-    except StorageFormatError as exc:
+        statuses = storage_format.check_storage_format(runtime_paths)
+    except storage_format.StorageFormatError as exc:
         print_literal("[red]✗[/red] ", exc)
         return False, 0, len(exc.volumes), 0
 
-    target = CURRENT_STORAGE_FORMAT_VERSION
+    target = storage_format.CURRENT_STORAGE_FORMAT_VERSION
     summaries = []
     for volume in statuses:
         label = "Storage format" if len(statuses) == 1 else f"Storage format ({volume.label})"

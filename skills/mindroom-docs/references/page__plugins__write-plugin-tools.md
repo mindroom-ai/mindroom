@@ -530,6 +530,21 @@ The provider uses the model entry's credentials, base URL, and request settings.
 With `schema`, `result.content` is an instance of that model, or the raw text when the answer does not parse; without it, `result.content` is the answer text.
 Each call is one request with no tools and no conversation history.
 
+### Embedding with a configured model
+
+`await embed_texts(config, runtime_paths, texts, purpose=...)` returns one vector per input text using `memory.embedder`, which supports `openai`, `ollama`, `vertex_ai`, and `sentence_transformers`.
+Each call uses live configuration when available, falling back to the supplied `config`, and raises if the embedding destination is blocked by AI policy for the caller.
+The helper works only in the primary runtime and raises `RuntimeError` in a worker, so a tool that uses it sets [`requires_primary_runtime=True`](#decorator-fields).
+Use `purpose="query"` for search text and `purpose="document"` for content to index.
+The helper does not read or update indexes, so use its vectors with an existing index only if the embedding model and settings match those used to build the index.
+
+```python
+from mindroom.plugin_api import embed_texts
+
+(query,) = await embed_texts(config, runtime_paths, ["When does the library open?"], purpose="query")
+documents = await embed_texts(config, runtime_paths, ["The library opens at 9."], purpose="document")
+```
+
 ### Fetching public URLs
 
 To download a page or file from a URL a model or user supplied, use `fetch_public_url` from `mindroom.plugin_api` in async code, or `fetch_public_url_sync` in synchronous code that runs off the event loop, such as a synchronous tool:

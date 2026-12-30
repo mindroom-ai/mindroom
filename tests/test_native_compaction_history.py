@@ -28,6 +28,7 @@ from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.native import (
     configure_native_history,
     native_history_route,
+    rebase_resumed_native_history,
     restore_native_history,
     with_native_history,
 )
@@ -50,6 +51,7 @@ from mindroom.history.types import (
     CompactionLifecycleStart,
     CompactionOutcome,
     HistoryScope,
+    ResolvedReplayPlan,
     ScopeSummary,
     with_force_compaction,
 )
@@ -100,6 +102,7 @@ from tests.history_helpers import (
     compact_runs,
     completed_outcome,
     record_native_checkpoint,
+    replay_settings,
     stamp_request_identity,
 )
 from tests.providers.anthropic_family_support import (
@@ -397,6 +400,55 @@ def test_restore_native_policy_requires_latest_compatible_response(tmp_path: Pat
     else:
         assert restored.native_compaction is None
         assert replay[0] == {"role": "user", "content": "Canonical facts"}
+
+
+@pytest.mark.parametrize(
+    ("plan", "tool_limit", "keeps_native"),
+    [
+        pytest.param(None, None, True, id="missing-plan"),
+        pytest.param(ResolvedReplayPlan("configured", 0, True), None, True, id="whole-history"),
+        pytest.param(ResolvedReplayPlan("disabled", 0, False), None, False, id="disabled"),
+        pytest.param(ResolvedReplayPlan("disabled", 0, True, num_history_runs=0), None, False, id="summary-only"),
+        pytest.param(ResolvedReplayPlan("limited", 0, True, num_history_runs=1), None, False, id="finite-runs"),
+        pytest.param(ResolvedReplayPlan("limited", 0, True, num_history_messages=3), None, False, id="finite-messages"),
+        pytest.param(ResolvedReplayPlan("configured", 0, True), 1, False, id="authored-tool-limit"),
+    ],
+)
+def test_resume_native_policy_distinguishes_missing_and_bounded_replay(
+    tmp_path: Path,
+    plan: ResolvedReplayPlan | None,
+    tool_limit: int | None,
+    keeps_native: bool,
+) -> None:
+    """With no replay plan, restore keeps the checkpoint but rebase drops it."""
+    model = responses_adapter(tmp_path, store=False)
+    native = model.native_compaction_settings(threshold=1024, history_generation="", allow_authored=False)
+    assert native is not None
+    answer = Message(role="assistant", content="Waiting for approval")
+    record_native_checkpoint(answer, _CHECKPOINT, native)
+    run = _completed_run("paused", messages=[Message(role="user", content="Canonical facts"), answer])
+    session = _session("session", runs=[run])
+    settings = replay_settings(max_tool_calls_from_history=tool_limit)
+
+    restored = restore_native_history(
+        model,
+        persisted_run=run,
+        session=session,
+        replay_plan=plan,
+        history_settings=settings,
+    )
+    assert restored is not None
+    assert (restored.native_compaction is not None) is keeps_native
+
+    rebased = rebase_resumed_native_history(
+        model,
+        ModelRequest(messages=tuple(run.messages), native_compaction=native),
+        persisted_run=run,
+        session=session,
+        replay_plan=plan,
+        history_settings=settings,
+    )
+    assert (rebased.native_compaction is not None) is (keeps_native and plan is not None)
 
 
 @pytest.mark.asyncio

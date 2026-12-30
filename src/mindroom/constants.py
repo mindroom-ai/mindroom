@@ -89,6 +89,7 @@ __all__ = [
     "STARTUP_MANIFEST_SANDBOX_MOUNT",
     "SUBMISSION_CONTENT_KEY",
     "TEAM_MEMBERS_CONTENT_KEY",
+    "TEAM_MODEL_PREFIX",
     "TURN_RESTRICTIONS_KEY",
     "VISIBLE_ROUTER_VOICE_ECHO_KEY",
     "VOICE_PREFIX",
@@ -164,6 +165,7 @@ __all__ = [
 # Agent names
 ROUTER_AGENT_NAME = "router"
 ROUTER_DISPLAY_NAME = "MindRoom"
+TEAM_MODEL_PREFIX = "team/"
 AGENT_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9_]+$")
 # "_shared" is the requester-store directory part for `user` scope in CredentialsManager.for_primary_runtime_scope.
 RESERVED_ENTITY_NAMES = frozenset({ROUTER_AGENT_NAME, "user", "_shared"})

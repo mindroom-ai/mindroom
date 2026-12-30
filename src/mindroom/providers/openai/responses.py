@@ -15,6 +15,7 @@ from mindroom.llm.errors import (
     ENCRYPTED_REPLAY_REJECTED,
     QUOTA_EXHAUSTED,
     AuthenticationFailed,
+    CodexIncludedUsageExhausted,
     InvalidRequest,
     ProviderError,
     RateLimited,
@@ -514,6 +515,7 @@ class ResponsesAdapter:
             chat=False,
             provider=self.identity.provider,
             endpoint=self.identity.endpoint,
+            typed_content=not self.settings.has_body_overrides(("input",)),
         )
 
     def _request_kwargs(
@@ -553,14 +555,40 @@ class ResponsesAdapter:
             return None, 0
         if auth is None or auth.manager is None:
             raise login_required_error()
-        generation = await require_included_usage(
-            client.api_key,
-            auth.account_id,
-            provider=self.identity.provider,
-            deadline_error=request.deadline_error,
-            scope_key=scope,
-            force_fresh=force_fresh or request.force_fresh_allowance or request.overrides.transient_retries == "caller",
-        )
+        fresh = force_fresh or request.force_fresh_allowance or request.overrides.transient_retries == "caller"
+        try:
+            generation = await require_included_usage(
+                client.api_key,
+                auth.account_id,
+                provider=self.identity.provider,
+                deadline_error=request.deadline_error,
+                scope_key=scope,
+                force_fresh=fresh,
+            )
+        except CodexIncludedUsageExhausted as failure:
+            # The borrowed snapshot can outlive a reconnect; do not install its cooldown on the replacement.
+            if (recovered := failure.allowance_recovered) is None or recovered():
+                raise
+            # A deadline can report this denial before validation finishes, but it must not cache it.
+            failure.allowance_recovered = lambda: True
+            deadline = request.deadline_error
+            if deadline is not None:
+                deadline.error = failure
+            try:
+                current_owner = await asyncio.to_thread(
+                    codex_login_owner,
+                    codex_home=auth.home,
+                    credentials_manager=auth.manager,
+                )
+            except asyncio.CancelledError:
+                deadline = None  # Leave the verified denial armed for the deadline owner.
+                raise
+            finally:
+                if deadline is not None:
+                    deadline.error = None
+            if auth.owner == current_owner:
+                failure.allowance_recovered = recovered
+            raise
         return scope, generation
 
     async def _streamed(

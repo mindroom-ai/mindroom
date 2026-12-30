@@ -1,31 +1,25 @@
-"""One row per gated tool call, whatever owns it, and the one writer of its decision.
+"""The durable row and identity of every gated tool call.
 
 A paused reply owns the calls of each of its generations; a detached run (a
 background job, a background script, or a scheduled task) owns its calls at
 generation 0. A policy decision is stored with the call when a paused generation
-is inserted; every later decision goes through ``resolve_call``: card clicks,
-timed grants, deadlines, failure settlement, detached settlement, scheduled
-withdrawal, and both departure paths, so a card's terminal edit and its call's
-decision cannot disagree.
+is inserted; every later decision goes through ``approval_decisions.resolve_call``:
+card clicks, timed grants, deadlines, failure settlement, detached settlement,
+scheduled withdrawal, and both departure paths, so a card's terminal edit and
+its call's decision cannot disagree.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
-import time
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Literal, cast
-
-from mindroom.tool_approval_grants import EXACT_ARGUMENTS
-
-from . import approval_cards, approval_continuations, approval_signals
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from .approval_cards import ApprovalDecisionMetadata, RecordedApprovalDecision
     from .backend import Row, Transaction
 
 __all__ = [
@@ -41,7 +35,6 @@ __all__ = [
     "OwnerKind",
     "approval_arguments_digest",
     "delete_reply_calls",
-    "deny_pending",
     "detached_arguments_match",
     "detached_decision",
     "insert_detached",
@@ -49,7 +42,6 @@ __all__ = [
     "prune",
     "reply_call",
     "reply_call_rows",
-    "resolve_call",
     "set_approver",
     "tool_job_run_id",
     "undecided_tool_call_ids",
@@ -342,29 +334,6 @@ def detached_decision(transaction: Transaction, principal_id: str, call: CallKey
     )
 
 
-def deny_pending(transaction: Transaction, *, owner_id: str, reason: str) -> tuple[RecordedApprovalDecision, ...]:
-    """Deny every pending call of one detached run, returning the decisions this recorded."""
-    rows = transaction.fetchall(
-        """
-        SELECT tool_call_id FROM approval_calls
-        WHERE owner_id = ? AND generation = 0 AND decision IS NULL
-        ORDER BY tool_call_id/*bytes*/
-        """,
-        (owner_id,),
-    )
-    decisions = [
-        resolve_call(
-            transaction,
-            CallKey.detached(owner_id, str(row["tool_call_id"])),
-            requested="denied",
-            reason=reason,
-            metadata=None,
-        )
-        for row in rows
-    ]
-    return tuple(decision for decision in decisions if decision.recorded)
-
-
 def prune(transaction: Transaction, principal_id: str, *, owner_id: str) -> bool:
     """Delete a detached run's calls once every one is decided and none has a live card."""
     blocked = transaction.fetchone(
@@ -383,173 +352,3 @@ def prune(transaction: Transaction, principal_id: str, *, owner_id: str) -> bool
         (principal_id, owner_id),
     )
     return True
-
-
-def resolve_call(
-    transaction: Transaction,
-    call: CallKey,
-    *,
-    requested: DecisionStatus,
-    reason: str | None,
-    metadata: ApprovalDecisionMetadata | None,
-    grant_id: str | None = None,
-    now_ns: int | None = None,
-) -> RecordedApprovalDecision:
-    """Decide one call unless it is decided already, and queue its live request card's terminal edit.
-
-    A reply-owned call is decided only while its paused reply is ``waiting`` or
-    ``failing`` at the call's generation, and a failing reply turns an approval
-    into a denial. The deadline always wins, judged at ``now_ns`` when a caller
-    already judged the call's eligibility at that instant. A paused reply whose
-    calls are all decided becomes ready once its publication lease is released.
-    """
-    owner = transaction.fetchone(
-        "SELECT owner_kind FROM approval_calls WHERE owner_id = ? AND generation = ? AND tool_call_id = ?",
-        (call.owner_id, call.generation, call.tool_call_id),
-    )
-    if owner is None:
-        return approval_cards.RecordedApprovalDecision(resolution=None)
-    owner_kind = cast("OwnerKind", str(owner["owner_kind"]))
-    if owner_kind == "reply":
-        # A failure fence and a decision can arrive through different stores.
-        # Lock their paused reply before trusting its state, then the call.
-        transaction.execute(
-            "UPDATE approval_continuations SET state = state WHERE approval_id = ?",
-            (call.owner_id,),
-        )
-    transaction.execute(
-        "UPDATE approval_calls SET decision = decision WHERE owner_id = ? AND generation = ? AND tool_call_id = ?",
-        (call.owner_id, call.generation, call.tool_call_id),
-    )
-    row = transaction.fetchone(
-        """
-        SELECT calls.expires_at_ns, calls.decision,
-               continuations.principal_id AS continuation_principal_id, continuations.state,
-               continuations.generation AS continuation_generation,
-               continuations.failure_kind, continuations.failure_detail
-        FROM approval_calls AS calls
-        LEFT JOIN approval_continuations AS continuations
-          ON calls.owner_kind = 'reply' AND continuations.approval_id = calls.owner_id
-        WHERE calls.owner_id = ? AND calls.generation = ? AND calls.tool_call_id = ?
-        """,
-        (call.owner_id, call.generation, call.tool_call_id),
-    )
-    assert row is not None, "a call locked in this transaction exists"
-    card = approval_cards.request_card(transaction, call)
-    delivery_id = None if card is None else card.delivery_id
-    card_event_id = None if card is None else card.card_event_id
-    if row["decision"] is not None:
-        return approval_cards.RecordedApprovalDecision(
-            resolution=None if card is None else approval_cards.terminal_resolution(transaction, card),
-            delivery_id=delivery_id,
-            card_event_id=card_event_id,
-        )
-    if owner_kind == "reply" and (
-        row["state"] not in {"waiting", "failing"} or int(row["continuation_generation"]) != call.generation
-    ):
-        return approval_cards.RecordedApprovalDecision(resolution=None)
-    # Only a paused reply joins a continuation, so only a reply-owned call can carry a failure.
-    failure = approval_continuations.failure_of_row(row)
-    now = time.time_ns() if now_ns is None else now_ns
-    decision, decision_reason = _effective_decision(
-        requested=requested,
-        reason=reason,
-        expired=now >= int(row["expires_at_ns"]),
-        failure_reason=None if failure is None else failure.reason,
-    )
-    decided_by = metadata.resolved_by if metadata is not None and decision == requested else None
-    approved_scope = (
-        (None if metadata is None else metadata.scheduled_scope) or EXACT_ARGUMENTS
-        if owner_kind == "scheduled" and decision == "approved" and decided_by is not None
-        else None
-    )
-    transaction.execute(
-        """
-        UPDATE approval_calls
-        SET decision = ?, reason = ?, resolved_by = ?, resolved_at_ns = ?, approved_scope = ?, grant_id = ?
-        WHERE owner_id = ? AND generation = ? AND tool_call_id = ? AND decision IS NULL
-        """,
-        (
-            decision,
-            decision_reason,
-            decided_by,
-            now,
-            approved_scope,
-            grant_id if decision == "approved" else None,
-            call.owner_id,
-            call.generation,
-            call.tool_call_id,
-        ),
-    )
-    resolution = None
-    decided_card = None
-    if card is not None:
-        resolution = approval_cards.queue_terminal_edit(
-            transaction,
-            card,
-            status=decision,
-            reason=decision_reason,
-            metadata=metadata if decision == requested else None,
-        )
-        decided_card = approval_signals.DecidedCard(
-            card.delivery_id,
-            card.card_event_id,
-            card.room_id,
-            status=decision,
-            reason=decision_reason,
-            resolved_by=decided_by,
-            created_grant=decided_by is not None and "auto_approval" in resolution,
-            payload=approval_cards.decode_object_payload(card.payload_json, description="approval card"),
-            principal_id=card.principal_id,
-            sender_principal_id=card.sender_principal_id,
-        )
-    # Its waiter wakes, and its card's terminal edit is sent, as this commits, whoever decided it.
-    approval_signals.decided(transaction, call, decided_card)
-    recorded = approval_cards.RecordedApprovalDecision(
-        resolution=resolution,
-        recorded_status=decision,
-        delivery_id=delivery_id,
-        card_event_id=card_event_id,
-    )
-    if owner_kind != "reply":
-        return recorded
-    continuation_principal_id = str(row["continuation_principal_id"])
-    ready = transaction.fetchone(
-        """
-        UPDATE approval_continuations SET state = 'ready'
-        WHERE principal_id = ? AND approval_id = ? AND generation = ? AND state = 'waiting'
-          AND runtime_generation IS NULL
-          AND NOT EXISTS (
-              SELECT 1 FROM approval_calls
-              WHERE owner_id = ? AND generation = ? AND decision IS NULL
-          )
-        RETURNING approval_id
-        """,
-        (continuation_principal_id, call.owner_id, call.generation, call.owner_id, call.generation),
-    )
-    continuation = approval_continuations.get(transaction, continuation_principal_id, approval_id=call.owner_id)
-    assert continuation is not None, "a paused reply decided in this transaction exists"
-    return replace(
-        recorded,
-        continuation_ready=ready is not None,
-        continuation_entity_name=continuation.entity_name,
-        continuation_room_id=continuation.room_id,
-        source_event_ids=continuation.source_event_ids,
-    )
-
-
-def _effective_decision(
-    *,
-    requested: DecisionStatus,
-    reason: str | None,
-    expired: bool,
-    failure_reason: str | None,
-) -> tuple[DecisionStatus, str | None]:
-    """Apply the deadline and failure fences to one requested decision."""
-    if expired:
-        return "expired", approval_cards.TIMEOUT_REASON
-    if requested == "expired":
-        return "expired", reason or approval_cards.TIMEOUT_REASON
-    if requested == "approved" and failure_reason is not None:
-        return "denied", failure_reason
-    return requested, reason

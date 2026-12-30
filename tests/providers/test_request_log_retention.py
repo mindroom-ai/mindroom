@@ -225,10 +225,11 @@ def test_release_without_work_does_not_create_a_lock(tmp_path: Path) -> None:
 
 
 def _request_log(log_dir: Path, days: int) -> RequestLog:
+    debug = DebugConfig(log_llm_requests=True, llm_request_log_dir=str(log_dir), llm_request_log_retention_days=days)
     return RequestLog(
         model_name="default",
         configured_provider="openai",
-        debug=DebugConfig(log_llm_requests=True, llm_request_log_dir=str(log_dir), llm_request_log_retention_days=days),
+        debug_config=lambda: debug,
         storage_root=log_dir,
     )
 
@@ -356,7 +357,7 @@ async def test_lazy_fallback_cannot_reinstate_its_retention_policy(
     fallback_log = RequestLog(
         model_name="fallback",
         configured_provider=older_log.configured_provider,
-        debug=older_log.debug,
+        debug_config=older_log.debug_config,
         storage_root=tmp_path,
     )
     events = [event async for event in logged_stream(fallback, _request(), log=fallback_log)]

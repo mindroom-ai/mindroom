@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from mindroom.llm.media import (
+    audio_format_for_mime,
     canonical_mime_type,
     file_text,
     image_mime_type,
@@ -76,11 +77,12 @@ def responses_image_part(image: Image, *, provider: str) -> dict[str, Any] | Non
 
 def chat_audio_part(audio: Audio, *, provider: str) -> dict[str, Any] | None:
     """Return a Chat Completions ``input_audio`` part, or None for audio without bytes or a format."""
+    audio_format = audio.format or audio_format_for_mime(audio.mime_type)
     if audio.content:
-        data, audio_format = audio.content, audio.format or "wav"
+        data, audio_format = audio.content, audio_format or "wav"
     elif audio.filepath is not None:
         data = read_media_bytes(audio.filepath, media_id=audio.id, kind="audio", provider=provider)
-        audio_format = audio.format or Path(audio.filepath).suffix.lstrip(".")
+        audio_format = audio_format or Path(audio.filepath).suffix.lstrip(".")
     else:
         return None
     if data is None or not audio_format:

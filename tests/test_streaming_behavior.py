@@ -2536,9 +2536,23 @@ class TestStreamingBehavior:
 
         assert fate == Owned()
         send_streaming_response.assert_awaited_once()
-        assert "placeholder_sent" in pipeline_timing.marks
-        assert "streaming_complete" in pipeline_timing.marks
-        assert pipeline_timing.marks["placeholder_sent"] <= pipeline_timing.marks["streaming_complete"]
+        phases = (
+            "placeholder_send_start",
+            "placeholder_sent",
+            "claimed_prepare_start",
+            "thread_refresh_start",
+            "system_enrichment_start",
+            "system_enrichment_ready",
+            "turn_plan_start",
+            "response_runtime_start",
+            "response_runtime_ready",
+            "knowledge_access_start",
+            "knowledge_access_ready",
+            "room_context_ready",
+            "streaming_complete",
+        )
+        marks = pipeline_timing.marks
+        assert [phase for phase in marks if phase in phases] == list(phases)
 
     @pytest.mark.asyncio
     async def test_fresh_turn_does_zero_freshness_work_on_request_path(
