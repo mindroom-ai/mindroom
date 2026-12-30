@@ -15,18 +15,18 @@ import { STACKED, STACKED_CELL, STACKED_LABEL } from "./stackedTable";
 import type { EgressCredentialService } from "./types";
 
 // The named container follows the workspace pane rather than the viewport.
-const SERVICE_STACK = "@max-3xl/agent-keys:block";
-const LABELED_CELL = `px-4 py-3 ${STACKED_CELL} ${STACKED_LABEL} max-sm:py-1 ${SERVICE_STACK} @max-3xl/agent-keys:py-1 @max-3xl/agent-keys:before:mb-0.5 @max-3xl/agent-keys:before:block @max-3xl/agent-keys:before:text-xs @max-3xl/agent-keys:before:font-medium @max-3xl/agent-keys:before:text-muted-foreground @max-3xl/agent-keys:before:content-[attr(data-label)]`;
+const SERVICE_STACK = "@max-4xl/agent-keys:block";
+const LABELED_CELL = `px-4 py-3 ${STACKED_CELL} ${STACKED_LABEL} max-sm:py-1 ${SERVICE_STACK} @max-4xl/agent-keys:py-1 @max-4xl/agent-keys:before:mb-0.5 @max-4xl/agent-keys:before:block @max-4xl/agent-keys:before:text-xs @max-4xl/agent-keys:before:font-medium @max-4xl/agent-keys:before:text-muted-foreground @max-4xl/agent-keys:before:content-[attr(data-label)]`;
 
 /** The cells of one service row, in the table's column order. */
 export const SERVICE_CELL = {
-  name: `px-5 py-3 text-left font-normal ${STACKED_CELL} max-sm:px-4 max-sm:py-1 ${SERVICE_STACK} @max-3xl/agent-keys:px-4 @max-3xl/agent-keys:py-1 @max-3xl/agent-keys:text-start`,
+  name: `px-5 py-3 text-left font-normal ${STACKED_CELL} max-sm:px-4 max-sm:py-1 ${SERVICE_STACK} @max-4xl/agent-keys:px-4 @max-4xl/agent-keys:py-1 @max-4xl/agent-keys:text-start`,
   hosts: LABELED_CELL,
   status: LABELED_CELL,
-  actions: `px-5 py-3 text-right ${STACKED_CELL} max-sm:px-4 max-sm:py-2 max-sm:text-left ${SERVICE_STACK} @max-3xl/agent-keys:px-4 @max-3xl/agent-keys:py-2 @max-3xl/agent-keys:text-start @max-3xl/agent-keys:[&>div.flex]:flex-wrap @max-3xl/agent-keys:[&>div.flex]:justify-start`,
+  actions: `px-5 py-3 text-right ${STACKED_CELL} max-sm:px-4 max-sm:py-2 max-sm:text-left ${SERVICE_STACK} @max-4xl/agent-keys:px-4 @max-4xl/agent-keys:py-2 @max-4xl/agent-keys:text-start @max-4xl/agent-keys:[&>div.flex]:flex-wrap @max-4xl/agent-keys:[&>div.flex]:justify-start`,
 } as const;
 
-export const SERVICE_ROW = `border-t border-border/60 ${STACKED.row} max-sm:py-2 ${SERVICE_STACK} @max-3xl/agent-keys:py-2`;
+export const SERVICE_ROW = `border-t border-border/60 ${STACKED.row} max-sm:py-2 ${SERVICE_STACK} @max-4xl/agent-keys:py-2`;
 
 /** A table of an agent's services; its children are the row groups, such as `EgressServiceRows`. */
 export function EgressServiceTable({
@@ -47,10 +47,10 @@ export function EgressServiceTable({
       <table
         aria-label={label}
         // Fixed widths, so a long description or button cannot starve the status column.
-        className={`w-full text-sm sm:table-fixed ${STACKED.table} ${!dashboard ? `${SERVICE_STACK} @max-3xl/agent-keys:[&>tbody]:block @max-3xl/agent-keys:[&>tbody>tr>td:empty]:hidden` : "sm:min-w-[720px]"}`}
+        className={`w-full text-sm sm:table-fixed ${STACKED.table} ${!dashboard ? `${SERVICE_STACK} @max-4xl/agent-keys:[&>tbody]:block @max-4xl/agent-keys:[&>tbody>tr>td:empty]:hidden` : "sm:min-w-[720px]"}`}
       >
         <thead
-          className={`text-left text-xs text-muted-foreground ${STACKED.head} @max-3xl/agent-keys:sr-only`}
+          className={`text-left text-xs text-muted-foreground ${STACKED.head} @max-4xl/agent-keys:sr-only`}
         >
           <tr>
             <th scope="col" className="px-5 py-3 font-medium">
@@ -84,7 +84,7 @@ export function ServiceGroupHeading({ label }: { label: string }) {
       <th
         colSpan={4}
         scope="rowgroup"
-        className={`px-5 pb-2 pt-5 text-left font-normal ${STACKED_CELL} max-sm:px-4 ${SERVICE_STACK} @max-3xl/agent-keys:px-4 @max-3xl/agent-keys:text-start`}
+        className={`px-5 pb-2 pt-5 text-left font-normal ${STACKED_CELL} max-sm:px-4 ${SERVICE_STACK} @max-4xl/agent-keys:px-4 @max-4xl/agent-keys:text-start`}
       >
         <h3 className="text-xs font-semibold text-muted-foreground">{label}</h3>
       </th>
