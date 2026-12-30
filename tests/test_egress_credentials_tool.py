@@ -7,18 +7,22 @@ import base64
 import errno
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import timedelta
+from threading import Event
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock
 
 import nio
 import pytest
+import yaml
 from structlog.testing import capture_logs
 
 from mindroom import secret_request_cards
 from mindroom import secret_requests as secret_requests_module
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.api import config_lifecycle
 from mindroom.approval import manager as approval_manager
 from mindroom.approval.auto_approve_windows import start_auto_approve
 from mindroom.approval.response import plan_approval_calls, publish_generation
@@ -27,13 +31,15 @@ from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.egress_broker import EgressService
 from mindroom.config.egress_presets import EGRESS_PRESETS
 from mindroom.config.main import Config
+from mindroom.config.personal_agents import personal_agent_roster_path
+from mindroom.config.runtime import load_config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.custom_tools import egress_credentials as egress_credentials_module
 from mindroom.custom_tools.egress_credentials import EgressCredentialsTools
 from mindroom.egress_broker import user_services
 from mindroom.egress_broker.rules import EgressRules, Route, inject_credentials, route_request
-from mindroom.egress_broker.secrets import egress_key_path, load_egress_document, save_secret
+from mindroom.egress_broker.secrets import delete_secret, egress_key_path, load_egress_document, save_secret
 from mindroom.egress_broker.user_services import (
     _USER_SERVICES_CREDENTIAL_SERVICE,
     effective_config,
@@ -50,6 +56,7 @@ from mindroom.oauth.credential_lifecycle import resolve_oauth_credential_context
 from mindroom.oauth.credential_store import _oauth_credential_database_path
 from mindroom.oauth.github import github_oauth_provider
 from mindroom.oauth.google import google_oauth_provider
+from mindroom.personal_agents import delete_created_agent
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.requester_identity import managed_entity_user_ids
 from mindroom.response_sources import ResponseSources
@@ -63,6 +70,7 @@ from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
+from tests.api.conftest import make_api_app, request_for, save_config, save_edited_config
 from tests.approval_card_helpers import wait_for_pending_card
 from tests.approval_continuation_helpers import approval_continuation
 from tests.egress_broker.conftest import account_store, allow_oauth_reuse, connect_account, worker_target
@@ -93,13 +101,15 @@ from tests.tool_job_helpers import (
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
     from pathlib import Path
+    from typing import Any
 
     from mindroom.approval.manager import ApprovalManager
+    from mindroom.config.commit import ConfigCommit
     from mindroom.constants import RuntimePaths
     from mindroom.credentials.manager import CredentialsManager
     from mindroom.event_journal.approval_cards import ApprovalCardView
     from mindroom.event_journal.models import MatrixDelivery
-    from mindroom.tool_system.worker_routing import WorkerScope
+    from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, WorkerScope
 
 # The responder access checks of a secret request run for real.
 pytestmark = pytest.mark.usefixtures("enforce_turn_authorization")
@@ -1851,6 +1861,10 @@ _ADD_PATH = {
 }
 
 
+def _file_config_payload(context: ToolRuntimeContext) -> dict[str, Any]:
+    return context.config.authored_model_dump() | {"models": {"default": {"provider": "ollama", "id": "test-model"}}}
+
+
 async def _edit_turn(tool: EgressCredentialsTools, service: str, patch: dict[str, object]) -> dict[str, object]:
     authored = toolkit_job_tools(tool, authored_name="egress_credentials")
     model = ScriptedModel(
@@ -1971,6 +1985,7 @@ async def _settle_edit(approvals: ApprovalManager, card: ApprovalCardView, decis
         "stale-preset",
         "preset-add",
         "revoked-manager",
+        "committed-revocation",
         "policy-changed",
     ],
 )
@@ -1980,7 +1995,7 @@ async def test_service_edit_requires_an_exact_job_approval(  # noqa: C901, PLR09
     decision: str,
 ) -> None:
     """The generic card reviews the exact edits; approval saves them without touching the key."""
-    shared = decision in {"shared-add", "revoked-manager"}
+    shared = decision in {"shared-add", "revoked-manager", "committed-revocation"}
     scope = "shared" if shared else ("user" if decision == "personal-update" else "user_agent")
     tool, context = _asking(
         tmp_path,
@@ -1990,6 +2005,12 @@ async def test_service_edit_requires_an_exact_job_approval(  # noqa: C901, PLR09
         MINDROOM_PUBLIC_URL="https://mindroom.example",
         **_PAGE_SERVED,
     )
+    app = None
+    if decision == "committed-revocation":
+        app = make_api_app(context.runtime_paths)
+        save_config(request_for(app), _file_config_payload(context))
+        old_config = load_config(context.runtime_paths)
+        context = replace(context, config=old_config, config_provider=lambda: old_config)
     manager = get_runtime_credentials_manager(context.runtime_paths)
     target = worker_target(scope=scope)
     started = {**_GITHUB_ACME}
@@ -2011,10 +2032,20 @@ async def test_service_edit_requires_an_exact_job_approval(  # noqa: C901, PLR09
             restrict_to_rules="false → true",
             effect="On matching hosts and ports, requests not covered by any of your personal rules will be blocked.",
         )
-    if decision in {"shared-add", "revoked-manager", "stale-key", "stale-preset", "preset-add", "policy-changed"}:
+    if decision in {
+        "shared-add",
+        "revoked-manager",
+        "committed-revocation",
+        "stale-key",
+        "stale-preset",
+        "preset-add",
+        "policy-changed",
+    }:
         patch = _ADD_PATH
+    added_host = "reports.ops.example.test" if decision in {"stale-preset", "preset-add"} else "api.github.com"
     if decision in {"stale-preset", "preset-add"}:
         started.pop("rules")
+        patch = {"rule": {**_ADD_PATH["rule"], "host": added_host}}
     if decision == "personal-update":
         patch = _UPDATE_AUTH
         started["rules"] = [*started["rules"], _PRIVATE_AUTH]
@@ -2051,10 +2082,10 @@ async def test_service_edit_requires_an_exact_job_approval(  # noqa: C901, PLR09
     assert key_path is not None
     key_bytes, mtime = key_path.read_bytes(), key_path.stat().st_mtime_ns
 
-    def route(path: str, port: int = 443) -> Route:
+    def route(path: str, port: int = 443, host: str = "api.github.com") -> Route:
         operator = context.current_config.egress_broker
         broker = effective_config(operator, manager, target)
-        return route_request(EgressRules(operator=operator, effective=broker), "api.github.com", port, path)
+        return route_request(EgressRules(operator=operator, effective=broker), host, port, path)
 
     initial_route = route("/rate_limit")
     assert initial_route.refusal == (
@@ -2131,7 +2162,7 @@ async def test_service_edit_requires_an_exact_job_approval(  # noqa: C901, PLR09
                     assert set(review) == {"target", "rule", "effect"}
                     assert ("Shared" if shared else "Personal") in review["target"]
                     assert 'service "github-acme" on agent "code"' in review["target"]
-                    assert "api.github.com" in review["rule"]
+                    assert added_host in review["rule"]
                     assert "saved key is unchanged" in review["effect"]
                     if decision == "personal-update":
                         assert review["rule"] == (
@@ -2156,6 +2187,14 @@ async def test_service_edit_requires_an_exact_job_approval(  # noqa: C901, PLR09
                     monkeypatch.setattr(user_services, "save_egress_document", failed_write)
                 if decision == "revoked-manager":
                     context.config.agents["code"].credential_managers = [_BOB]
+                if decision == "committed-revocation":
+                    assert app is not None
+                    save_edited_config(
+                        request_for(app),
+                        lambda payload: payload["agents"]["code"].pop("credential_managers"),
+                    )
+                    assert not load_config(context.runtime_paths).agents["code"].credential_managers
+                    assert context.current_config.agents["code"].credential_managers == [_ALICE]
                 if decision == "policy-changed":
                     context.config.egress_broker.unmatched_hosts = "deny"
                 if decision == "stale-key":
@@ -2197,7 +2236,7 @@ async def test_service_edit_requires_an_exact_job_approval(  # noqa: C901, PLR09
                     assert recorded.arguments_digest == approval_arguments_digest(
                         {"review": content["arguments"], "approver": _ALICE},
                     )
-                    if decision in {"stale", "stale-key", "stale-preset"}:
+                    if decision in {"stale", "stale-key", "stale-preset", "committed-revocation"}:
                         assert "changed" in str(result["message"])
                     if decision == "revoked-manager":
                         assert "credential managers" in str(result["message"])
@@ -2220,10 +2259,10 @@ async def test_service_edit_requires_an_exact_job_approval(  # noqa: C901, PLR09
             **before,
             "rules": [
                 *[rule.model_dump(exclude_unset=True) for rule in prior_rules],
-                {"host": "api.github.com", "path_prefix": "/v1/decisions", "auth": {"type": "bearer"}},
+                {"host": added_host, "path_prefix": "/v1/decisions", "auth": {"type": "bearer"}},
             ],
         }
-        match = route("/v1/decisions").match
+        match = route("/v1/decisions", host=added_host).match
         assert match is not None
         assert match.service == "github-acme"
         assert match.auth.type == "bearer"
@@ -2276,6 +2315,18 @@ async def test_service_edit_requires_an_exact_job_approval(  # noqa: C901, PLR09
         ("own", {"rule": {"action": "replace", "number": 1}}, "one rule action"),
         ("own", {"rule": {"action": "remove", "number": True}}, "integer"),
         ("own", {"rule": {"action": "remove", "number": 1}}, "last rule"),
+        (
+            "own",
+            {
+                "rule": {
+                    "action": "add",
+                    "host": "API.GITHUB.COM.",
+                    "path_prefix": "/repos/mindroom-ai/",
+                    "auth": {"type": "query", "name": "key"},
+                },
+            },
+            "overlaps",
+        ),
         ("own", {"rule": {"action": "update", "number": 1, "host": "API.GITHUB.COM."}}, "no changes"),
         ("own", {"rule": {"action": "update", "number": 1, "auth": {"type": "header"}}}, "invalid"),
         ("own", {"rule": {"action": "update", "number": 1, "host": "api.github.com@other.test"}}, "review"),
@@ -2420,3 +2471,256 @@ def test_rule_discovery_is_on_demand_and_for_the_current_store_manager(tmp_path:
     assert "rules" not in denied
     [agent_id] = sorted(managed_entity_user_ids("code", context.config, context.runtime_paths))
     assert "rules" not in _list(tool, replace(context, requester_id=agent_id), "github-acme")
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["remove-manager", "missing", "unreadable", "changed-include", "new-include", "deleted-generated"],
+)
+def test_disk_backed_rule_discovery_and_prepare_refuse_stale_policy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """An old bot cannot disclose rule summaries or prepare a card from a stale policy."""
+    tool, context = _asking(
+        tmp_path,
+        services={},
+        worker_scope="shared",
+        agent_fields={"credential_managers": [_ALICE]},
+    )
+    paths = context.runtime_paths
+    app = make_api_app(paths)
+    payload = _file_config_payload(context)
+    if change == "deleted-generated":
+        payload["agents"]["creator"] = {**payload["agents"].pop("code"), "created_agents_per_owner": 1}
+        roster = personal_agent_roster_path(paths)
+        roster.parent.mkdir(parents=True, exist_ok=True)
+        roster.write_text(
+            json.dumps(
+                {
+                    "created": [
+                        {
+                            "agent_name": "code",
+                            "creator": "creator",
+                            "owner": _ALICE,
+                            "edits": {},
+                        },
+                    ],
+                },
+            ),
+            encoding="utf-8",
+        )
+    if change.endswith("include"):
+        agents = tmp_path / "agents"
+        agents.mkdir()
+        (agents / "code.yaml").write_text(yaml.safe_dump(payload.pop("agents")), encoding="utf-8")
+        paths.config_path.write_text(
+            "agents: !include_dir_merge_named agents/\n" + yaml.safe_dump(payload),
+            encoding="utf-8",
+        )
+        assert config_lifecycle.load_config_into_app(paths, app).loaded
+    else:
+        save_config(request_for(app), payload)
+    old_config = load_config(paths)
+    context = replace(context, config=old_config, config_provider=lambda: old_config)
+    manager = get_runtime_credentials_manager(paths)
+    target = worker_target(scope="shared")
+    save_user_service(
+        manager,
+        target,
+        "github-acme",
+        EgressService.model_validate(_GITHUB_ACME),
+        config_services={},
+        oauth_providers=(),
+    )
+    assert "rules" in _list(tool, context, "github-acme")
+    if change == "remove-manager":
+        save_edited_config(request_for(app), lambda data: data["agents"]["code"].pop("credential_managers"))
+        assert not load_config(paths).agents["code"].credential_managers
+    elif change == "deleted-generated":
+        assert old_config.generated_agent_owners("code") == (_ALICE,)
+        delete_created_agent(old_config, paths, agent_name="code", requester_id=_ALICE)
+    elif change == "missing":
+        paths.config_path.unlink()
+    elif change == "unreadable":
+        read_bytes = type(paths.config_path).read_bytes
+
+        def unreadable(path: Path) -> bytes:
+            if path == paths.config_path:
+                msg = "invented-private-config-detail"
+                raise PermissionError(msg)
+            return read_bytes(path)
+
+        monkeypatch.setattr(type(paths.config_path), "read_bytes", unreadable)
+    elif change == "changed-include":
+        (tmp_path / "agents" / "code.yaml").write_text("invented-private-config-detail: [", encoding="utf-8")
+    else:
+        (tmp_path / "agents" / "new.yaml").write_text("other: {display_name: Other}\n", encoding="utf-8")
+    assert context.current_config.agents["code"].credential_managers == [_ALICE]
+    result = _list(tool, context, "github-acme")
+    assert result["status"] == "error"
+    assert "rules" not in result
+    with pytest.raises(ValueError, match="configuration file changed") as refused:
+        egress_credentials_module._prepare_edit(context, target, "github-acme", _ADD_PATH)
+    assert "invented-private-config-detail" not in str(refused.value)
+
+
+@pytest.mark.parametrize("mutation", ["config", "rotate", "delete"])
+def test_approved_rule_write_excludes_concurrent_policy_commit_or_key_write(  # noqa: PLR0915 - two real writers
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mutation: str,
+) -> None:
+    """A competing writer cannot land in the final approval-check-to-save window."""
+    _, context = _asking(
+        tmp_path,
+        services={},
+        worker_scope="shared",
+        agent_fields={"credential_managers": [_ALICE]},
+    )
+    paths = context.runtime_paths
+    app = make_api_app(paths)
+    save_config(request_for(app), _file_config_payload(context))
+    old_config = load_config(paths)
+    context = replace(context, config=old_config, config_provider=lambda: old_config)
+    manager = get_runtime_credentials_manager(paths)
+    target = worker_target(scope="shared")
+    save_user_service(
+        manager,
+        target,
+        "github-acme",
+        EgressService.model_validate(_GITHUB_ACME),
+        config_services={},
+        oauth_providers=(),
+    )
+    save_secret(manager, target, "github-acme", _SECRET)
+    key_path = egress_key_path(manager, target, "github-acme")
+    assert key_path is not None
+    prior_key = key_path.stat()
+    prepare = egress_credentials_module._prepare_edit
+    baseline = prepare(context, target, "github-acme", _ADD_PATH)
+    checked, finish_edit, attempting, wrote = Event(), Event(), Event(), Event()
+
+    def delayed_save(
+        manager: CredentialsManager,
+        target: ResolvedWorkerTarget | None,
+        name: str,
+        document: dict[str, Any],
+    ) -> None:
+        checked.set()
+        assert finish_edit.wait(10)
+        assert not wrote.is_set()
+        assert key_path.stat() == prior_key
+        save_egress_document(manager, target, name, document)
+
+    if mutation == "config":
+        write_config_commit = config_lifecycle.write_config_commit
+
+        def mark_commit_attempt(
+            paths: RuntimePaths,
+            commit: ConfigCommit,
+            *,
+            loaded: Config | None,
+            committed_uses_includes: bool,
+        ) -> None:
+            attempting.set()
+            write_config_commit(paths, commit, loaded=loaded, committed_uses_includes=committed_uses_includes)
+
+        monkeypatch.setattr(config_lifecycle, "write_config_commit", mark_commit_attempt)
+
+    def competing_write() -> None:
+        if mutation != "config":
+            attempting.set()
+        if mutation == "config":
+            save_edited_config(request_for(app), lambda data: data["agents"]["code"].pop("credential_managers"))
+        elif mutation == "rotate":
+            save_secret(manager, target, "github-acme", "invented-rotated-key")
+        else:
+            delete_secret(manager, target, "github-acme")
+        wrote.set()
+
+    save_egress_document = user_services.save_egress_document
+    monkeypatch.setattr(user_services, "save_egress_document", delayed_save)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        edit = pool.submit(prepare, context, target, "github-acme", _ADD_PATH, baseline=baseline)
+        try:
+            assert checked.wait(5)
+            writer = pool.submit(competing_write)
+            assert attempting.wait(5)
+            assert not wrote.wait(0.3)
+        finally:
+            finish_edit.set()
+        edit.result(timeout=5)
+        writer.result(timeout=5)
+    assert wrote.is_set()
+    assert len(load_user_services(manager, target)["github-acme"].rules) == 2
+    if mutation == "config":
+        assert not load_config(paths).agents["code"].credential_managers
+        assert key_path.stat() == prior_key
+    elif mutation == "rotate":
+        assert key_path.stat() != prior_key
+    else:
+        assert not key_path.exists()
+
+
+_BEARER_REPORTS = {"host": "reports.ops.example.test", "path_prefix": "/reports", "auth": {"type": "bearer"}}
+_QUERY_REPORTS = {"host": "reports.ops.example.test", "auth": {"type": "query", "name": "invented-private-param"}}
+
+
+@pytest.mark.parametrize(
+    ("action", "fields", "other_service", "other_selector", "refused"),
+    [
+        ("add", {"path_prefix": "/reports"}, "same", {}, True),  # same selector, different auth
+        ("remove", {}, "same", {}, True),  # uncovers query fallback
+        ("update", {"path_prefix": "/archive"}, "same", {}, True),  # moving away uncovers fallback
+        ("update", {"path_prefix": "/"}, "same", {}, True),  # moving onto identical selector
+        ("update", {"path_prefix": "/archive/daily"}, "same", {"path_prefix": "/archive"}, True),
+        ("add", {"path_prefix": "/reports/monthly"}, "user", {}, True),
+        ("remove", {}, "operator", {"host": "*.ops.example.test", "port": 443}, True),
+        ("add", {"path_prefix": "/reports-old"}, "operator", {"path_prefix": "/reports"}, False),
+        ("remove", {}, "user", {"host": "*.ops.example.test", "port": 8443}, False),
+        ("remove", {}, "user", {"host": "*.example.test"}, False),  # exactly one wildcard label
+        ("remove", {}, "disabled", {}, False),
+    ],
+)
+def test_rule_review_refuses_overlapping_broker_selectors_without_details(
+    tmp_path: Path,
+    action: str,
+    fields: dict[str, object],
+    other_service: str,
+    other_selector: dict[str, object],
+    refused: bool,
+) -> None:
+    """A one-rule card must not conceal a competing way the broker could send a credential."""
+    competing = {**_QUERY_REPORTS, **other_selector}
+    # An add starts without the bearer rule, except in the duplicate-selector case.
+    first = {**_BEARER_REPORTS, "port": 443}
+    patch: dict[str, object] = {"action": action, **fields}
+    if action == "add":
+        patch |= {"host": first["host"], "port": first["port"], "auth": {"type": "header", "name": "X-Key"}}
+    else:
+        patch["number"] = 1
+    quiet = {**_BEARER_REPORTS, "host": "other.example.test"}
+    rules = [quiet] if action == "add" and other_service != "same" else [first, quiet]
+    if other_service == "same":
+        rules.append(competing)
+    other: dict[str, object] = {"rules": [competing]}
+    if other_service == "disabled":
+        other["enabled"] = False
+    _, context = _asking(tmp_path, services={"other": other} if other_service == "operator" else {})
+    manager = get_runtime_credentials_manager(context.runtime_paths)
+    target = worker_target()
+    _save_mine(manager, "reports", {"rules": rules}, context.config.egress_broker.services)
+    if other_service in {"user", "disabled"}:
+        _save_mine(manager, "other", other, {})
+    save_secret(manager, target, "reports", _SECRET)
+    before = load_user_services(manager, target)
+    prepare = egress_credentials_module._prepare_edit
+    if refused:
+        with pytest.raises(ValueError, match="overlaps") as result:
+            prepare(context, target, "reports", {"rule": patch})
+        assert "invented-private-param" not in str(result.value)
+    else:
+        assert action.title() in prepare(context, target, "reports", {"rule": patch}).review
+    assert load_user_services(manager, target) == before

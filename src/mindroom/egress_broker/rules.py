@@ -28,6 +28,7 @@ __all__ = [
     "inject_credentials",
     "read_only_allows",
     "route_request",
+    "rule_selectors_overlap",
     "strip_hop_by_hop",
 ]
 
@@ -154,6 +155,15 @@ def _path_matches(prefix: str, path: str) -> bool:
     if prefix.endswith("/"):
         return path.startswith(prefix)
     return path == prefix or path.startswith(f"{prefix}/")
+
+
+def rule_selectors_overlap(left: EgressRule, right: EgressRule) -> bool:
+    """Whether some host, port, and raw path can match both selectors, regardless of priority or auth."""
+    return (
+        (left.port is None or right.port is None or left.port == right.port)
+        and (_host_matches(left.host, right.host) or _host_matches(right.host, left.host))
+        and (_path_matches(left.path_prefix, right.path_prefix) or _path_matches(right.path_prefix, left.path_prefix))
+    )
 
 
 def _has_dot_segment(path: str) -> bool:

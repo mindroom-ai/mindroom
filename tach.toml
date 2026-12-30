@@ -11303,7 +11303,7 @@ visibility = [
 
 [[modules]]
 path = "mindroom.egress_broker.rule_edits"
-depends_on = ["mindroom.config.egress_broker"]
+depends_on = ["mindroom.config.egress_broker", "mindroom.egress_broker.rules"]
 visibility = ["mindroom.custom_tools.egress_credentials"]
 
 [[modules]]
@@ -11319,7 +11319,7 @@ visibility = [
 [[modules]]
 path = "mindroom.egress_broker.rules"
 depends_on = ["mindroom.config.egress_broker", "mindroom.egress_broker.secrets"]
-visibility = ["mindroom.egress_broker", "mindroom.egress_broker.user_services"]
+visibility = ["mindroom.egress_broker", "mindroom.egress_broker.rule_edits", "mindroom.egress_broker.user_services"]
 
 [[modules]]
 path = "mindroom.egress_broker.secrets"
@@ -11434,6 +11434,8 @@ depends_on = []
 [[modules]]
 path = "mindroom.custom_tools.egress_credentials"
 depends_on = [
+    "mindroom.config.commit",
+    "mindroom.config.personal_agents",
     "mindroom.egress_broker.rule_edits",
     "mindroom.egress_broker.rule_summaries",
     "mindroom.redaction",

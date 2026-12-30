@@ -21,14 +21,17 @@ import copy
 import functools
 import json
 import stat
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from pydantic import ValidationError
 
 from mindroom.approval.tool_approval import resolve_tool_approval_approver
+from mindroom.config.commit import guard_current_config_source
 from mindroom.config.egress_broker import EGRESS_SERVICE_NAME_PATTERN, EgressService
-from mindroom.config.main import validation_issue_message
+from mindroom.config.main import ConfigFileChangedError, validation_issue_message
+from mindroom.config.personal_agents import live_generated_agent_owners
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.egress_broker.agent_scope import egress_agent_scope
 from mindroom.egress_broker.env import personal_page_served
@@ -69,6 +72,7 @@ from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.sync_entrypoint import run_sync_tool_entrypoint
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
     from mindroom.config.main import Config
@@ -259,9 +263,6 @@ def _edit_target(
     paths = context.runtime_paths
     agent = bound.routing_agent_name
     assert agent is not None
-    if resolve_tool_approval_approver(config, paths, context.requester_id) != approver:
-        msg = "The requester changed."
-        raise ValueError(msg)
     identity = replace(context.execution_identity, requester_id=approver)
     target = resolve_agent_execution(agent, config, paths, execution_identity=identity).worker_target
     if target is None or not (is_personal_target(target) or (rule_edit and target.worker_scope == "shared")):
@@ -298,6 +299,7 @@ def _key_identity(path: Path) -> tuple[int, ...] | None:
 
 @dataclass(frozen=True, slots=True, repr=False)
 class _EditSnapshot:
+    approver: str
     target: ResolvedWorkerTarget
     slot: Path
     key: tuple[int, ...] | None
@@ -341,19 +343,41 @@ def _rule_review_target(target: ResolvedWorkerTarget, name: str) -> str:
     return f"{scope}; service {_review_value(name)} on agent {_review_value(target.routing_agent_name)}"
 
 
+@contextmanager
+def _current_edit_scope(
+    context: ToolRuntimeContext,
+    bound: ResolvedWorkerTarget,
+    *,
+    rule_edit: bool,
+) -> Iterator[tuple[Config, str, ResolvedWorkerTarget]]:
+    with consistent_read():
+        # A config provider can take the API publication lock. Never call it inside the config file fence.
+        config = context.current_config
+        paths = context.runtime_paths
+        approver = resolve_tool_approval_approver(config, paths, context.requester_id)
+        if approver is None:
+            raise ValueError(_NO_PERSON_NOTE)
+        target = _edit_target(context, config, approver, bound, rule_edit=rule_edit)
+        with guard_current_config_source(paths, config):
+            agent = bound.routing_agent_name
+            assert agent is not None
+            owners = config.generated_agent_owners(agent)
+            # A created agent can be deleted from the roster without changing the YAML source.
+            if owners is not None and tuple(live_generated_agent_owners(paths).get(agent, ())) != owners:
+                raise ConfigFileChangedError
+            yield config, approver, target
+
+
 def _prepare_edit(
     context: ToolRuntimeContext,
-    approver: str,
     bound: ResolvedWorkerTarget,
     name: str,
     patch: dict[str, object],
     *,
     baseline: _EditSnapshot | None = None,
 ) -> _EditSnapshot:
-    with consistent_read():
-        config = context.current_config
-        rule_edit = "rule" in patch
-        target = _edit_target(context, config, approver, bound, rule_edit=rule_edit)
+    rule_edit = "rule" in patch
+    with _current_edit_scope(context, bound, rule_edit=rule_edit) as (config, approver, target):
         manager = get_runtime_credentials_manager(context.runtime_paths)
         broker = config.egress_broker
         if name in broker.services:
@@ -366,7 +390,18 @@ def _prepare_edit(
         authored, old = stored
         key = _key_identity(slot)
         if rule_edit:
-            candidate, rule, effect = review_rule_edit(old, patch["rule"], key_present=key is not None)
+            other_rules = (
+                rule
+                for other_name, service in effective_config(broker, manager, target).services.items()
+                if other_name != name
+                for rule in service.rules
+            )
+            candidate, rule, effect = review_rule_edit(
+                old,
+                patch["rule"],
+                key_present=key is not None,
+                other_rules=other_rules,
+            )
             review = {"target": _rule_review_target(target, name), "rule": rule, "effect": effect}
         else:
             candidate, review = _edit_labels(old, name, patch)
@@ -374,6 +409,7 @@ def _prepare_edit(
             # A rule proposal or an unrelated stored rule can contain private text in a host field.
             raise ValueError("The service destinations are not allowed by the administrator." if rule_edit else refusal)
         snapshot = _EditSnapshot(
+            approver=approver,
             target=target,
             slot=slot,
             key=key,
@@ -384,7 +420,7 @@ def _prepare_edit(
             review=json.dumps(review),
         )
         if baseline is not None:
-            if snapshot != baseline or _key_identity(slot) != key:
+            if snapshot != baseline:
                 msg = "The service, key store, or reviewed change changed while awaiting approval."
                 raise ValueError(msg)
             # A Stop can land while this worker waits for the store lock after the approval checkpoint.
@@ -402,15 +438,11 @@ def _prepare_edit(
 
 
 def _list_rules(context: ToolRuntimeContext, bound: ResolvedWorkerTarget, name: str) -> str:
-    with consistent_read():
-        paths = context.runtime_paths
-        config = context.current_config
-        approver = resolve_tool_approval_approver(config, paths, context.requester_id)
-        if approver is None or not EGRESS_SERVICE_NAME_PATTERN.fullmatch(name) or name in config.egress_broker.services:
+    with _current_edit_scope(context, bound, rule_edit=True) as (config, _, target):
+        if not EGRESS_SERVICE_NAME_PATTERN.fullmatch(name) or name in config.egress_broker.services:
             msg = "No editable API-key service is available for this requester."
             raise ValueError(msg)
-        target = _edit_target(context, config, approver, bound, rule_edit=True)
-        stored = load_authored_user_service(get_runtime_credentials_manager(paths), target, name)
+        stored = load_authored_user_service(get_runtime_credentials_manager(context.runtime_paths), target, name)
         if stored is None or not _is_api_key_service(stored[1]):
             msg = "Unknown service or not an editable API-key service."
             raise ValueError(msg)
@@ -518,16 +550,13 @@ class EgressCredentialsTools(Toolkit):
             return error(_NO_WORKER_NOTE if context is not None else "This edit needs a managed conversation job.")
         if refusal := _edit_input_refusal(service, edit_service):
             return error(refusal)
-        approver = resolve_tool_approval_approver(context.current_config, context.runtime_paths, context.requester_id)
-        if approver is None:
-            return error(_NO_PERSON_NOTE)
-        prepare = functools.partial(_prepare_edit, context, approver, target, service, copy.deepcopy(edit_service))
+        prepare = functools.partial(_prepare_edit, context, target, service, copy.deepcopy(edit_service))
         status = "error"
         try:
             baseline = await run_sync_tool_entrypoint(prepare)
             status, reason = await ask_tool_call_review(
                 json.loads(baseline.review),
-                approver=approver,
+                approver=baseline.approver,
                 timeout_seconds=SECRET_REQUEST_TTL_SECONDS,
             )
             if status == "approved":

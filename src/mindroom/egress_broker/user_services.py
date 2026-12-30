@@ -33,6 +33,7 @@ from mindroom.egress_broker.rules import config_covers_rule
 from mindroom.egress_broker.secrets import (
     delete_egress_document,
     delete_secret,
+    egress_store_write_lock,
     is_personal_target,
     load_egress_document,
     save_egress_document,
@@ -227,7 +228,7 @@ def save_user_service(
     _check_user_service(service)
     if service.enabled:
         _check_service_credentials(service, target, oauth_providers)
-    with _write_lock:
+    with egress_store_write_lock:
         stored = _stored_services(manager, target)
         new = name not in stored
         if only_new and not new:
@@ -264,7 +265,7 @@ def delete_user_service(
     the document with it. The key stays when `config_services` has the name: that config service shadows the entry
     and uses the key in this scope.
     """
-    with _write_lock:
+    with egress_store_write_lock:
         stored = _stored_services(manager, target)
         if name not in stored:
             return False
@@ -299,7 +300,7 @@ def add_user_service(
     taken back, which removes only this entry, since no other write could land meanwhile. Raises as
     `save_user_service(only_new=True)` does before adding anything.
     """
-    with _write_lock:
+    with egress_store_write_lock:
         save_user_service(
             manager,
             target,
@@ -320,14 +321,11 @@ def add_user_service(
 
 @contextlib.contextmanager
 def consistent_read() -> Iterator[None]:
-    """Hold off this process's user-service writes while the caller reads a scope's services and keys.
+    """Hold off this process's user-service and API-key writes while the caller reads or updates a scope.
 
-    `save_user_service` and `delete_user_service` write under the same lock, so no service changes while it is held:
-    a key read inside belongs to the definition read inside. Saving a key with `secrets.save_secret` does not take
-    it, since that key is for the service as it is then. Deleting a key only removes a credential and config
-    reloads are trusted, so neither takes it either. This blocks, so callers on an event loop run it in a thread.
+    Config commits are separate. This blocks, so callers on an event loop run it in a thread.
     """
-    with _write_lock:
+    with egress_store_write_lock:
         yield
 
 
@@ -599,7 +597,3 @@ class _EffectiveConfigCache:
 
 
 _cache = _EffectiveConfigCache()
-# Serializes read-modify-write of the services documents in this process, so concurrent saves lose nothing;
-# `consistent_read` holds it too, so the broker checks a routed service and reads its key in one state. Reentrant, so
-# `add_user_service` holds it across its own save, key, and take-back.
-_write_lock = threading.RLock()

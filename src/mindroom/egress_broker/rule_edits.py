@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import json
 import re
+from itertools import chain
 from typing import TYPE_CHECKING
 
 from mindroom.config.egress_broker import EgressRule, EgressService
+from mindroom.egress_broker.rules import rule_selectors_overlap
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from mindroom.config.egress_broker import EgressAuth
 
 __all__ = ["review_rule_edit"]
@@ -114,20 +118,31 @@ def _changed_rules(
     if action == "update" and _routing_fields(candidate.rules[position]) == _routing_fields(old.rules[position]):
         msg = "There are no changes to approve."
         raise ValueError(msg)
-    if action == "add" and any(
-        _routing_fields(rule) == _routing_fields(candidate.rules[position]) for rule in old.rules
-    ):
-        msg = "There are no changes to approve: that rule already exists."
-        raise ValueError(msg)
     assert isinstance(action, str)
     return candidate, action, position
 
 
-def review_rule_edit(old: EgressService, operation: object, *, key_present: bool) -> tuple[EgressService, str, str]:
+def review_rule_edit(
+    old: EgressService,
+    operation: object,
+    *,
+    key_present: bool,
+    other_rules: Iterable[EgressRule],
+) -> tuple[EgressService, str, str]:
     """Return the candidate, exact changed rule and effects; do not describe unrelated auth settings."""
     candidate, action, position = _changed_rules(old, operation)
     before = None if action == "add" else old.rules[position]
     after = None if action == "remove" else candidate.rules[position]
+    # A competing selector can shadow the changed rule, or take over when it moves or goes away.
+    # The card describes only this rule; leave overlapping routing decisions to the editor.
+    remaining = chain(old.rules[:position], old.rules[position + 1 :], other_rules)
+    if any(
+        (before is not None and rule_selectors_overlap(before, other))
+        or (after is not None and rule_selectors_overlap(after, other))
+        for other in remaining
+    ):
+        msg = "The edited rule overlaps another active rule; the card cannot show the routing change exactly."
+        raise ValueError(msg)
     if before is None:
         assert after is not None
         detail = f"{action.title()} rule {position + 1}: {_rule_details(after)}"
