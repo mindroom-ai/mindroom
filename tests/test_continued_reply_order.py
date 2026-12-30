@@ -20,6 +20,7 @@ from mindroom.hooks.context import ResponseDraft
 from mindroom.matrix.journal_ingress import _inbound_event
 from mindroom.matrix.media import MATRIX_MEDIA_EVENT_TYPES
 from mindroom.matrix.projected_events import projected_event
+from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix_content_keys import COMPACTIONS_CONTENT_KEY, STREAM_STATUS_COMPLETED, STREAM_STATUS_KEY
 from mindroom.response_lifecycle import ResponseHookService
 from mindroom.response_payload_preparation import _STEER_CONTINUATION_LINE
@@ -32,12 +33,14 @@ from mindroom.tool_jobs.runtime import BackgroundOutcome
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.voice import handler as voice_handler
 from tests.access_schema_support import with_responder_access
-from tests.bot_helpers import _matrix_room, _room_audio_event, unique_room_send_responses
+from tests.bot_helpers import _matrix_room, _room_audio_event, make_test_agent_bot, unique_room_send_responses
 from tests.response_runner_helpers import _noop_typing
-from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import make_matrix_client_mock, runtime_paths_for
+from tests.support.common import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD
 from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_mocks import patch_response_runner_module
-from tests.test_live_message_coalescing import _image_event, _make_bot, _text_event, _wait_for
+from tests.test_live_message_coalescing import _image_event, _make_bot, _make_config, _text_event, _wait_for
 from tests.test_reply_compactions import _start as _compaction_started
 from tests.test_reply_records_approvals import (
     _configure_approval_test_transport,
@@ -56,13 +59,15 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
     from mindroom.coalescing.batch import PreparedTurn
+    from mindroom.config.main import Config
     from mindroom.conversation_resolver import MessageContext
     from mindroom.delivery_gateway import ResponseIdentity
+    from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
     from mindroom.dispatch_handoff import DispatchEvent, DispatchPayloadMetadata
     from mindroom.matrix.media import MatrixMediaEvent
     from mindroom.response_turn import ResponseTurnContext
     from mindroom.runtime_shutdown import RuntimeShutdownIntent
-    from mindroom.turn_policy import PreparedDispatch
+    from mindroom.turn_policy import DispatchPlan, PreparedDispatch, TurnPolicy
 
 _ROOM = "!room:localhost"
 _USER = "@user:localhost"
@@ -847,3 +852,224 @@ async def test_managed_chatter_does_not_join_addressed_replay_follow_up(
             assert record.source_event_ids == (_NEXT,)
             assert order == [_ROOT, _NEXT]
             await _assert_idle(bot, _ROOT, _ROOT, chatter.event_id, _NEXT)
+
+
+class _AddressedAskDroppedError(AssertionError):
+    """Replay settled ASK without its addressed bot answering."""
+
+
+class _QueueFollowAnsweredTwiceError(AssertionError):
+    """Replay completed two replies crediting the same Queue follow-up."""
+
+
+_ASK, _PEER, _FOLLOW = "$ask", "$peer", "$follow"
+_PEER_BOT = "@mindroom_peer:localhost"
+
+
+@asynccontextmanager
+async def _replay_pair(config: Config) -> AsyncIterator[tuple[AgentBot, AgentBot]]:
+    """Open two responder principals on the same durable journal."""
+    runtime = ready_runtime(config, runtime_paths_for(config))
+    bots = []
+    for name, user_id in (("test_agent", _BOT), ("peer", _PEER_BOT)):
+        user = AgentMatrixUser(agent_name=name, display_name=name, password=TEST_PASSWORD, user_id=user_id)
+        bot = make_test_agent_bot(user, rooms=[_ROOM], orchestrator=runtime)
+        bot.client = make_matrix_client_mock(user_id=user_id)
+        bot.client.rooms[_ROOM] = _matrix_room(_ROOM, user_id, user_ids=(_USER, _BOT, _PEER_BOT))
+        unique_room_send_responses(bot.client, prefix=f"${name}-")
+        bots.append(bot)
+    journal = runtime._open_journal
+    assert journal is not None
+    try:
+        await bots[0]._journal_store.load_approval_signals()
+        for bot in bots:
+            await bot._take_over_replies()
+        yield bots[0], bots[1]
+    finally:
+        try:
+            await asyncio.gather(*(bot.stop(shutdown_intent=SYNC_RESTART_SHUTDOWN) for bot in bots))
+        finally:
+            await journal.close()
+
+
+def _hold_replay_gate(
+    bot: AgentBot,
+    monkeypatch: pytest.MonkeyPatch,
+    drain: asyncio.Event,
+    release_peer: asyncio.Event,
+) -> set[str]:
+    """Observe real callback completion while controlling when the gate and PEER may run."""
+    ready: set[str] = set()
+    callbacks = bot._journal_dispatcher.callbacks
+    run_gate = bot._coalescing_gate._drain_gate
+
+    async def on_message(room: nio.MatrixRoom, event: nio.RoomMessageFormatted) -> TurnDispatchOutcome:
+        if event.event_id == _PEER:
+            await release_peer.wait()
+        result = await callbacks.on_message(room, event)
+        ready.add(event.event_id)
+        return result
+
+    async def drain_gate(*args: object) -> None:
+        await drain.wait()
+        await run_gate(*args)
+
+    monkeypatch.setattr(bot._journal_dispatcher, "callbacks", replace(callbacks, on_message=on_message))
+    monkeypatch.setattr(bot._coalescing_gate, "_drain_gate", drain_gate)
+    return ready
+
+
+async def _completed_sources(bot: AgentBot, source: str) -> tuple[str, ...]:
+    replies = bot.journal_principal().replies
+    reply = await replies.for_sources((source,))
+    if reply is None:
+        return ()
+    assert reply.state is rl.ReplyState.COMPLETED
+    assert reply.event_id is not None
+    [span] = [span for span in await replies.spans(reply.reply_id) if source in span.sources.logical_source_event_ids]
+    assert span.outcome is rl.SpanOutcome.COMPLETED
+    return span.sources.logical_source_event_ids
+
+
+def _hold_replay_output(
+    monkeypatch: pytest.MonkeyPatch,
+    publish: asyncio.Event,
+    policy_type: type[TurnPolicy],
+) -> set[str]:
+    decisions: set[str] = set()
+    plan_turn = policy_type.plan_turn
+    send_placeholder = ResponseRunner._send_placeholder
+
+    async def observe_plan(
+        policy: TurnPolicy,
+        room: nio.MatrixRoom,
+        dispatch: PreparedDispatch,
+        **kwargs: object,
+    ) -> DispatchPlan:
+        plan = await plan_turn(policy, room, dispatch, **kwargs)
+        if dispatch.envelope.source_event_id == _FOLLOW:
+            decisions.add(dispatch.envelope.agent_name)
+        return plan
+
+    async def hold_placeholder(runner: ResponseRunner, *args: object, **kwargs: object) -> str | None:
+        await publish.wait()
+        return await send_placeholder(runner, *args, **kwargs)
+
+    monkeypatch.setattr(policy_type, "plan_turn", observe_plan)
+    monkeypatch.setattr(ResponseRunner, "_send_placeholder", hold_placeholder)
+    return decisions
+
+
+async def _replay_pending_pair(
+    bots: tuple[AgentBot, AgentBot],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    late_peer: bool,
+) -> None:
+    run_a, run_b, release_peer, publish = (asyncio.Event() for _ in range(4))
+    a, b = bots
+    sources = (_ASK, _PEER, _FOLLOW)
+    for bot in bots:
+        for source in sources:
+            assert await bot.journal_principal().is_pending(source)
+            assert await bot.journal_principal().replies.for_sources((source,)) is None
+    a_ready = _hold_replay_gate(a, monkeypatch, run_a, release_peer)
+    b_ready = _hold_replay_gate(b, monkeypatch, run_b, release_peer)
+    decisions = _hold_replay_output(monkeypatch, publish, type(a._turn_policy))
+    try:
+        for bot in bots:
+            bot.release_pending_turn_journal_replay()
+        if late_peer:
+            # PEER is journaled, but not in A's ready queue when A handles ASK.
+            await _wait_for(lambda: _ASK in a_ready)
+            publish.set()
+            run_a.set()
+            await _settled(a, _ASK)
+        release_peer.set()
+        await _wait_for(lambda: all(source in a_ready and source in b_ready for source in sources))
+        run_a.set()
+        run_b.set()
+        if not late_peer:
+            # Keep both placeholders off Matrix until FOLLOW has a plan or was dropped.
+            await _wait_for(
+                lambda: all(
+                    bot.agent_name in decisions or not bot._coalescing_gate._gate_owns_source_event(_FOLLOW)
+                    for bot in bots
+                ),
+            )
+        publish.set()
+        for bot in bots:
+            await _settled(bot, *sources)
+            await _assert_idle(bot, _ROOT, *sources)
+    finally:
+        for barrier in (run_a, run_b, release_peer, publish):
+            barrier.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "schedule",
+    [
+        pytest.param(
+            "peer-not-ready",
+            marks=pytest.mark.xfail(strict=True, raises=_AddressedAskDroppedError, reason="#3631: ASK dropped"),
+        ),
+        pytest.param(
+            "all-ready",
+            marks=pytest.mark.xfail(
+                strict=True,
+                raises=_QueueFollowAnsweredTwiceError,
+                reason="#3631: duplicate FOLLOW",
+            ),
+        ),
+        "addressed-follow",
+    ],
+)
+async def test_restart_preserves_addressed_ask_and_answers_queue_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    schedule: str,
+) -> None:
+    """An addressed ASK survives replay, and one queued follow-up cannot get two replies."""
+    config = _make_config(tmp_path, debounce_ms=0, other_agent_names=("peer",))
+    for name, agent in config.agents.items():
+        with_responder_access(config, name, users=(_USER,))
+        agent.rooms = [_ROOM]
+        agent.thread_mode = "thread"
+    root = _text_event(event_id=_ROOT, body="Inventory", server_timestamp=_AT)
+    ask = _text_event(event_id=_ASK, body="Count crates", thread_id=_ROOT, server_timestamp=_AT + 1)
+    peer = _text_event(event_id=_PEER, body="Check pallets", thread_id=_ROOT, server_timestamp=_AT + 2)
+    follow = _text_event(event_id=_FOLLOW, body="Check bins", thread_id=_ROOT, server_timestamp=_AT + 3)
+    ask.source["content"]["m.mentions"] = {"user_ids": [_BOT]}
+    peer.source["content"]["m.mentions"] = {"user_ids": [_PEER_BOT]}
+    follow.source["content"][MID_TURN_MODE_KEY] = "queue"
+    if schedule == "addressed-follow":
+        follow.source["content"]["m.mentions"] = {"user_ids": [_PEER_BOT]}
+    async with _replay_pair(config) as before:
+        for bot in before:
+            await _admit(bot, root, actionable=False)
+            await seed_hydrated_conversation(bot, room_id=_ROOM, thread_id=_ROOT)
+            await _admit(bot, ask, peer, follow)
+            bot.client.room_send.assert_not_awaited()
+
+    async def stream(*_args: object, **_kwargs: object) -> AsyncIterator[str]:
+        yield "An inventory answer."
+
+    with patch_response_runner_module(stream_agent_response=stream, typing_indicator=_noop_typing):
+        async with _replay_pair(config) as bots:
+            late_peer = schedule == "peer-not-ready"
+            await _replay_pending_pair(bots, monkeypatch, late_peer=late_peer)
+            a, b = bots
+            a_ask = await _completed_sources(a, _ASK)
+            assert not await _completed_sources(b, _ASK)
+            assert not await _completed_sources(a, _PEER)
+            assert _PEER in await _completed_sources(b, _PEER)
+            a_follow, b_follow = await _completed_sources(a, _FOLLOW), await _completed_sources(b, _FOLLOW)
+            if late_peer and not a_ask and not a_follow and b_follow == (_PEER, _FOLLOW):
+                raise _AddressedAskDroppedError(a_ask, b_follow)
+            assert a_ask == (_ASK,)
+            if schedule == "all-ready" and a_follow == (_FOLLOW,) and b_follow == (_PEER, _FOLLOW):
+                raise _QueueFollowAnsweredTwiceError(a_follow, b_follow)
+            assert bool(a_follow) != bool(b_follow), (a_follow, b_follow)
+            if schedule == "addressed-follow":
+                assert b_follow
