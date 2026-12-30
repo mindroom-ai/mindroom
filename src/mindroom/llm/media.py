@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 # input can mark their tool receipts as unsupported.
 VIEWED_IMAGE_ID_PREFIX = "mindroom_viewed_"
 # A local video view without a retained handle is not a generated video that can be replayed on Matrix resume.
-VIEWED_VIDEO_ID_PREFIX = "mindroom_viewed_video_"
+VIEWED_VIDEO_ID_PREFIX = "mindroom_video_view_"
 # How many header bytes identify an image format, and the formats by their header: (offset, signature, format).
 IMAGE_HEADER_BYTES = 12
 _IMAGE_SIGNATURES = (

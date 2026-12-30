@@ -41,6 +41,7 @@ from mindroom.llm.media import Audio, File, Image, Video, image_format
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, ToolSpec, complete
 from mindroom.llm.request_context import bind_request_headers
+from mindroom.media_delivery import image_result, video_result
 from mindroom.model_defaults import GROQ_HOST_DEFAULT, OPENAI_BASE_URL_DEFAULT, OPENROUTER_BASE_URL_DEFAULT
 from mindroom.prompts import INLINE_MEDIA_FALLBACK_PROMPT
 from mindroom.providers.anthropic import messages as claude_messages
@@ -592,6 +593,40 @@ async def test_client_video_tool_rejection_retries_only_video_and_learns_the_exa
     assert statuses == {"call_image": "ready", "call_video": "unsupported"}
     assert ("input_video_reference" in json.dumps(following)) == (param != "tools")
     assert json.loads(receipts[-1].content)["view_status"] == "ready"
+
+
+@pytest.mark.asyncio
+async def test_rejected_unretained_video_view_keeps_the_image_and_its_receipt(tmp_path: Path) -> None:
+    """An exact video rejection must not invalidate a successful image view in the same request."""
+    spec = replace(
+        FAMILIES["openai_chat"],
+        config={"provider": "llama_cpp", "id": "viewed-media", "extra_kwargs": {"base_url": "http://llama.test/v1"}},
+    )
+    fixture = load_golden(FIXTURE_ROOT / "openai_chat" / "image_input.json")["input"]["messages"][-1]["images"][0]
+    image = image_result(base64.b64decode(fixture["content"]), metadata={"path": "photo.png"})
+    video = video_result(b"video", filename="clip.mp4", metadata={"path": "clip.mp4"})
+    assert image.images
+    assert video.videos
+    error = {"message": "Unsupported video content", "param": "messages[3].content[2].video_url"}
+    wire = Wire(_rejected(error), spec.reply())
+    provider = pipeline_provider(spec.adapter(tmp_path, wire))
+    messages = [
+        Message(role="user", content=_PROMPT),
+        Message(
+            role="assistant",
+            tool_calls=[{"id": "call_view", "function": {"name": "view_file", "arguments": '{"path":"photo.png"}'}}],
+        ),
+        Message(role="tool", tool_call_id="call_view", content=image.content),
+        Message(role="user", content="Opened files", images=list(image.images), videos=list(video.videos)),
+    ]
+
+    answer = await complete(provider, ModelRequest(messages=messages))
+
+    assert (answer.content, len(wire.requests)) == ("ok", 2)
+    first, retry = wire.body(0), wire.body(1)
+    assert [part["type"] for part in user_parts(first)] == ["text", "image_url", "video_url"]
+    assert user_parts(retry)[1:] == [user_parts(first)[1]]
+    assert json.loads(retry["messages"][2]["content"])["view_status"] == "ready"
 
 
 @pytest.mark.asyncio
