@@ -1248,7 +1248,10 @@ async def test_off_room_marked_caption_cannot_supersede_the_neighboring_photo(
     ) is (following != "joined")
 
 
-@pytest.mark.parametrize("earlier", ["legacy", "marked", "marked-before-voice", "superseded-by-text"])
+@pytest.mark.parametrize(
+    "earlier",
+    ["legacy", "legacy-with-prompt-close", "marked", "marked-before-voice", "superseded-by-text"],
+)
 @pytest.mark.parametrize("degraded", [False, True], ids=["full-history", "journal-fallback"])
 async def test_queued_media_caption_cannot_supersede_an_in_flight_photo(  # noqa: C901, PLR0915 - real dispatch and journal
     tmp_path: Path,
@@ -1257,7 +1260,7 @@ async def test_queued_media_caption_cannot_supersede_an_in_flight_photo(  # noqa
     *,
     degraded: bool,
 ) -> None:
-    """A caption closes its own upload; only an independent request can supersede this earlier photo."""
+    """Batch a prompt close with a debouncing photo; once flushed, only independent text can supersede it."""
     turn = await _turn(
         tmp_path,
         monkeypatch,
@@ -1275,6 +1278,8 @@ async def test_queued_media_caption_cannot_supersede_an_in_flight_photo(  # noqa
         make_visible_message(sender=_AGENT_ID, body="Earlier reply", thread_id=thread),
     ]
     photos = {"first": image_bytes(), "second": image_bytes((80, 61))}
+    prompt_close = earlier == "legacy-with-prompt-close"
+    turn.bot.config.defaults.coalescing.debounce_ms = 200 if earlier == "legacy" else 1_000
     voice = earlier == "marked-before-voice"
     transcript = "Synthetic voice opener transcript"
     if voice:
@@ -1290,6 +1295,17 @@ async def test_queued_media_caption_cannot_supersede_an_in_flight_photo(  # noqa
     gate = turn.bot._coalescing_gate
     queued, reading_history, release_history = asyncio.Event(), asyncio.Event(), asyncio.Event()
     wait_for_debounce = gate._wait_for_debounce
+    wait_for_deadline = gate._wait_for_deadline
+    waiting_or_dispatching, elapsed = asyncio.Event(), asyncio.Event()
+
+    async def wait(entry: gate_module._GateEntry, deadline: float) -> bool:
+        if not waiting_or_dispatching.is_set() and earlier in {"legacy", "legacy-with-prompt-close"}:
+            assert deadline == entry.queue[0].receipt_time + turn.bot.config.defaults.coalescing.debounce_ms / 1_000
+        waiting_or_dispatching.set()
+        woke = await wait_for_deadline(entry, deadline)
+        if not woke:
+            elapsed.set()
+        return woke
 
     async def debounce(key: CoalescingKey, entry: gate_module._GateEntry) -> gate_module._DebounceWaitResult:
         await queued.wait()  # Let the first photo and the next opener enter within the same debounce window.
@@ -1310,11 +1326,13 @@ async def test_queued_media_caption_cannot_supersede_an_in_flight_photo(  # noqa
         return thread_history_result(visible, is_full_history=True)
 
     async def dispatch_history(*_args: object, **_kwargs: object) -> ThreadHistoryResult:
+        waiting_or_dispatching.set()
         reading_history.set()
         await release_history.wait()
         return await fetch_history(include_cross_room_forks=False)
 
     monkeypatch.setattr(gate, "_wait_for_debounce", debounce)
+    monkeypatch.setattr(gate, "_wait_for_deadline", wait)
     monkeypatch.setattr(ConversationResolver, "_dispatch_thread_snapshot", dispatch_history)
     monkeypatch.setattr(ConversationResolver, "fetch_thread_history", fetch_history)
     journal_guard = AsyncMock(wraps=has_newer_unresponded_journal_thread_event)
@@ -1323,7 +1341,9 @@ async def test_queued_media_caption_cannot_supersede_an_in_flight_photo(  # noqa
     mark = {"id": "second-send", "more": True}
 
     async def arrive(source: str, timestamp: int, content: dict[str, object], kind: EventKind) -> None:
-        content |= {"m.relates_to": {"rel_type": "m.thread", "event_id": thread}, MID_TURN_MODE_KEY: "queue"}
+        content["m.relates_to"] = {"rel_type": "m.thread", "event_id": thread}
+        if not prompt_close:
+            content[MID_TURN_MODE_KEY] = "queue"
         visible.append(make_visible_message(event_id=source, content=content, timestamp=timestamp, thread_id=thread))
         await _dispatch_room_message(turn, source, timestamp, content, kind=kind)
         while gate.lanes.has_pending_source_event(source):  # noqa: ASYNC110 - wait for the event to join its gate
@@ -1342,14 +1362,27 @@ async def test_queued_media_caption_cannot_supersede_an_in_flight_photo(  # noqa
             await arrive("$second", 3, second, EventKind.MEDIA)
             caption[SUBMISSION_CONTENT_KEY] = mark | {"more": False}
         queued.set()
-        await reading_history.wait()
+        if prompt_close:
+            await waiting_or_dispatching.wait()
+        else:
+            await reading_history.wait()
+            if earlier == "legacy":
+                assert elapsed.is_set()  # The photo must leave its original quiet window before the caption arrives.
         await arrive("$caption", 4, caption, EventKind.MESSAGE)
         assert gate.has_pending_source_event("$caption")
         release_history.set()
         await drain_coalescing(turn.bot)
 
-    assert any(call.kwargs["event"].event_id == "$first" for call in journal_guard.await_args_list) is degraded
     requests = turn.models["default"].requests
+    if prompt_close:
+        assert [_current_images(request) for request in requests] == [list(photos.values())]
+        record = await turn.bot._turn_store.get_turn_record("$caption")
+        assert record is not None
+        assert record.completed
+        assert record.source_event_ids == ("$first", "$second", "$caption")
+        return
+
+    assert any(call.kwargs["event"].event_id == "$first" for call in journal_guard.await_args_list) is degraded
     assert [_current_images(request) for request in requests] == (
         [[]] if fresh_text else [[photos["first"]], [] if voice else [photos["second"]]]
     )

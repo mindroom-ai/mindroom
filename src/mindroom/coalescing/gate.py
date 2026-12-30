@@ -1210,6 +1210,21 @@ class CoalescingGate:
             return gate.queue[0]
         return None
 
+    def _open_successor_can_join_upload(
+        self,
+        gate: _GateEntry,
+        upload: PendingEvent,
+        successor: list[_QueuedEvent],
+    ) -> bool:
+        """An open send may still close into the unmarked upload's live turn."""
+        return (
+            not pending_event_is_text(upload)
+            and pending_event_addressing(upload) is not True
+            and self._caption_can_follow(upload, successor[0].pending_event)
+            and not self._submission_for_another(successor)
+            and self._open_submission(gate, successor[-1]) is not None
+        )
+
     async def _wait_for_debounce(self, key: CoalescingKey, gate: _GateEntry) -> _DebounceWaitResult:
         """Use one submission hold in both live and follow-up queues; other busy follow-ups are ready at idle."""
         gate.phase = _GatePhase.DEBOUNCE
@@ -1228,7 +1243,14 @@ class CoalescingGate:
                 count = self._turn_group_count(groups, backlog=backlog)
                 tail = groups[count - 1][-1]
                 submission = submission_marker(tail.pending_event)
-                if backlog or submission is not None or count < len(groups):
+                if (
+                    backlog
+                    or submission is not None
+                    or (
+                        count < len(groups)
+                        and not self._open_successor_can_join_upload(gate, tail.pending_event, groups[count])
+                    )
+                ):
                     break
                 debounce_seconds = (
                     tail.pending_event.text_debounce_seconds
@@ -1237,11 +1259,11 @@ class CoalescingGate:
                 )
                 if debounce_seconds <= 0:
                     break
-                run = self._events_in_queue_order(gate.queue, groups)
-                selected = {id(item) for item in run}
+                selected = {id(item) for group in groups for item in group}
                 boundary = next((item for item in gate.queue if id(item) not in selected), None)
                 latest = front.receipt_time
-                for item in run[1:]:
+                # An open successor can close into this turn, but cannot extend the preceding upload's window.
+                for item in self._events_in_queue_order(gate.queue, groups[:count])[1:]:
                     if item.receipt_time > latest + debounce_seconds:
                         break
                     latest = item.receipt_time
