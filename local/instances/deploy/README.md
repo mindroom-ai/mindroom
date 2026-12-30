@@ -22,8 +22,7 @@ All commands below are run from `local/instances/deploy/`.
 
 ### 1. Create an Instance
 
-Choose one of these `create` commands for a new instance.
-For Synapse, follow the [fresh upstream Synapse setup](#fresh-upstream-synapse-setup) instead.
+Choose one `create` example below, or follow the [fresh upstream Synapse setup](#fresh-upstream-synapse-setup).
 
 ```bash
 cd local/instances/deploy
@@ -46,51 +45,24 @@ cd local/instances/deploy
 
 #### Fresh upstream Synapse setup
 
-Before running `create`, choose an unused instance name and confirm that its env files, data directory, Docker project containers, and [named volumes](#data-storage) do not already exist.
-A missing or empty registry does not make retained data safe to reuse.
-Do not switch an existing instance to upstream without checking compatibility, backing up its data and volumes, and planning the migration.
-
-Run the Bash recipe from `local/instances/deploy/` to create, configure, and start Synapse with PostgreSQL and Redis.
-The recipe uses `instance_data` in this directory; if you use a custom data base, set `data_base` to that absolute path before running it.
-The upstream tag is an example; use an appropriate versioned upstream image when adding `SYNAPSE_IMAGE` to the generated `envs/<instance>.env` before first start.
+Before `create`, choose an unused instance name and verify that `envs/<instance>.env`, `envs/<instance>.matrix-hosts.yml`, and the instance directory under `defaults.data_dir_base` in `instances.json` (or `instance_data/` beside `deploy.py` if no base is saved) do not exist.
+Confirm that the Docker project name is unused and its [named volumes](#data-storage) do not exist, including `<instance>_sandbox-workspace`.
+A missing registry is not evidence of freshness; this is not a migration for an existing instance.
+Leave `MINDROOM_DATA_BASE` unset to preserve your saved custom base, since a nonempty override becomes the default for future creates.
 
 ```bash
 (
   instance=myapp
-  data_base="$PWD/instance_data"
-  unset SYNAPSE_IMAGE INSTANCE_NAME DATA_DIR INSTANCE_ENV_FILE || exit 1
-
-  for path in "envs/$instance.env" "envs/$instance.matrix-hosts.yml" "$data_base/$instance"; do
-    if [[ -e "$path" || -L "$path" ]]; then
-      printf 'Already exists: %s\n' "$path" >&2
-      exit 1
-    fi
-  done
-
-  containers=$(docker ps -aq --filter "label=com.docker.compose.project=$instance") || exit 1
-  if [[ -n "$containers" ]]; then
-    printf 'Docker project already exists: %s\n' "$instance" >&2
-    exit 1
-  fi
-  volumes=$(docker volume ls --format '{{.Name}}') || exit 1
-  for volume in "$instance-postgres-data" "$instance-redis-data" "${instance}_sandbox-workspace"; do
-    if [[ $'\n'$volumes$'\n' == *$'\n'"$volume"$'\n'* ]]; then
-      printf 'Volume already exists: %s\n' "$volume" >&2
-      exit 1
-    fi
-  done
-
-  MINDROOM_DATA_BASE="$data_base" ./deploy.py create "$instance" --matrix synapse &&
-    printf '%s\n' 'SYNAPSE_IMAGE=matrixdotorg/synapse:v1.167.1' >> "envs/$instance.env" &&
+  unset MINDROOM_DATA_BASE SYNAPSE_IMAGE INSTANCE_NAME DATA_DIR INSTANCE_ENV_FILE &&
+    ./deploy.py create "$instance" --matrix synapse &&
+    printf '%s\n' 'SYNAPSE_IMAGE=matrixdotorg/synapse:v1.167.1' >> "envs/$instance.env" &&  # Example upstream tag
     nano "envs/$instance.env" &&  # Add API keys
     ./deploy.py start "$instance"
 )
 ```
 
-The subshell clears shell overrides without changing your interactive shell.
-An exported `SYNAPSE_IMAGE` takes precedence over `--env-file`, and even an empty export masks the value in the file.
-Run `unset SYNAPSE_IMAGE` before starting or restarting this instance outside the recipe so Compose uses the env file.
-If the effective value is unset or empty, the multi-instance overlay still falls back to the older fork image `ghcr.io/mindroom-ai/mindroom-synapse:develop`.
+Run the same `unset` before each later `start` or `restart` so Compose uses the instance env file.
+Even an empty exported `SYNAPSE_IMAGE` overrides `--env-file`; an effective unset or empty value selects the older fork image `ghcr.io/mindroom-ai/mindroom-synapse:develop`.
 
 ### 2. Configure Your Instance
 
@@ -387,21 +359,25 @@ The system uses parameterized Docker Compose files:
 
 Container names use `${INSTANCE_NAME}` prefix to avoid conflicts.
 
+### Direct Docker Compose Usage
+For an already initialized Tuwunel instance, you can also use Docker Compose directly:
+```bash
+# From project root
+docker compose --env-file local/instances/deploy/envs/myapp.env \
+  -f local/instances/deploy/docker-compose.yml \
+  -f local/instances/deploy/docker-compose.tuwunel.yml \
+  -f local/instances/deploy/docker-compose.wellknown.yml \
+  -p myapp up -d
+```
+
 ### Check the Synapse Compose Image
 
-After setting the image in the generated instance env file, you can render the image list without starting any services.
-For first startup, use `deploy.py start` as in the [fresh upstream Synapse setup](#fresh-upstream-synapse-setup); it prepares the runtime config and data directories and creates the external Docker network `mynetwork` if needed.
+From `local/instances/deploy/`, inspect Synapse's images without starting services (replace `myapp` with your instance name); use `deploy.py start` for first startup so it prepares the runtime config, data directories, and external `mynetwork`.
 
 ```bash
-# From the repository root; replace myapp with your instance name
-(
-  unset SYNAPSE_IMAGE INSTANCE_NAME DATA_DIR INSTANCE_ENV_FILE || exit 1
-  docker compose --env-file local/instances/deploy/envs/myapp.env \
-    -f local/instances/deploy/docker-compose.yml \
-    -f local/instances/deploy/docker-compose.synapse.yml \
-    -f local/instances/deploy/docker-compose.wellknown.yml \
-    -p myapp config --images
-)
+env -u SYNAPSE_IMAGE -u INSTANCE_NAME -u DATA_DIR -u INSTANCE_ENV_FILE \
+  docker compose --env-file envs/myapp.env -f docker-compose.yml \
+  -f docker-compose.synapse.yml -f docker-compose.wellknown.yml -p myapp config --images
 ```
 
 ## Environment Variables
