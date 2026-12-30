@@ -12,6 +12,7 @@ import nio
 import pytest
 
 from mindroom.call_transcripts.access import CallRefusedError
+from mindroom.call_transcripts.nemotron import Nemotron
 from mindroom.call_transcripts.segments import SpeechResult
 from mindroom.call_transcripts.service import CallTranscript, CallTranscriptService, TranscriptMessage
 from mindroom.call_transcripts.store import CallTranscriptStore
@@ -1010,9 +1011,9 @@ async def test_api_shutdown_fences_remote_speakers_without_unbinding_transcripts
             call_id = await _end_timed_capture(service, clock, personal_only=True)
         assert not service._remote_speech.collects(call_id, clock())
         agent.client.room_send.return_value = nio.RoomSendResponse("$sent", ROOM)
-        with patch("mindroom.call_transcripts.nemotron._run_worker", return_value=bytes([7] * 400)) as worker:
+        with patch.object(Nemotron, "__call__", return_value=[(1,)]) as detector:
             await _settle_capture(service)
-        worker.assert_not_awaited()
+        detector.assert_not_awaited()
         _assert_capture_posted_once(CallTranscriptStore(paths.storage_root), call_id, agent)
     finally:
         await runtime.stop()
@@ -1078,7 +1079,7 @@ async def test_private_recheck_after_diarization_distinguishes_reload_from_failu
         assert service is not None
         call_id = await _end_timed_capture(service, clock, personal_only=True)
         agent.client.room_get_visibility.side_effect = visibility
-        with patch("mindroom.call_transcripts.nemotron._run_worker", return_value=bytes([7] * 400)) as worker:
+        with patch.object(Nemotron, "__call__", return_value=[(1,)]) as detector:
             async with asyncio.timeout(5):
                 await service.tick()
                 await checking.wait()
@@ -1089,7 +1090,7 @@ async def test_private_recheck_after_diarization_distinguishes_reload_from_failu
                     runtime.apply_published_config(config)
                 release.set()
                 await asyncio.wait([settling])
-            worker.assert_awaited_once()
+            detector.assert_awaited_once()
         store = CallTranscriptStore(paths.storage_root)
         pending = store.call(call_id)
         assert pending is not None
@@ -1156,7 +1157,7 @@ async def test_temporary_unbind_does_not_restart_native_notes(tmp_path: Path, mo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("phase", ["preflight", "worker", "recheck"])
+@pytest.mark.parametrize("phase", ["preflight", "provider", "recheck"])
 async def test_unbinding_during_diarization_does_not_postpone_transcript(  # noqa: PLR0915
     tmp_path: Path,
     phase: str,
@@ -1188,10 +1189,10 @@ async def test_unbinding_during_diarization_does_not_postpone_transcript(  # noq
         finally:
             stopped.set()
 
-    async def worker(*_args: object) -> bytes:
-        if phase == "worker":
+    async def detect(*_args: object) -> list[tuple[int]]:
+        if phase == "provider":
             await wait_for_unbind()
-        return bytes([7] * 400)
+        return [(1,)]
 
     checks = 0
 
@@ -1207,13 +1208,13 @@ async def test_unbinding_during_diarization_does_not_postpone_transcript(  # noq
         assert service is not None
         call_id = await _end_timed_capture(service, clock)
         before.client.room_get_state.side_effect = room_state
-        with patch("mindroom.call_transcripts.nemotron._run_worker", side_effect=worker) as infer:
+        with patch.object(Nemotron, "__call__", side_effect=detect) as infer:
             async with asyncio.timeout(5):
                 await service.tick()
                 await started.wait()
                 [settling] = service._settling.values()
                 runtime.unbind()
-                if phase != "worker":
+                if phase != "provider":
                     _bind(runtime, config, _bots(after))  # Rebind before the old Matrix read unwinds.
                 await asyncio.wait([settling])
             assert infer.await_count == (phase != "preflight")
@@ -1223,7 +1224,7 @@ async def test_unbinding_during_diarization_does_not_postpone_transcript(  # noq
         assert pending.retry_at is None
         assert pending.transcript_done_at is None
 
-        if phase == "worker":
+        if phase == "provider":
             _bind(runtime, config, _bots(after))
         await _settle_capture(service)
         _assert_capture_posted_once(store, call_id, after)

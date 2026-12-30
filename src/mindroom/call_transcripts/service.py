@@ -20,7 +20,7 @@ from mindroom.ai_policy import retained_destination
 from mindroom.background_tasks import create_background_task, run_coroutine_until_complete
 from mindroom.call_transcripts import access
 from mindroom.call_transcripts.access import CallRefusedError
-from mindroom.call_transcripts.diarization import REMOTE_PASS_SECONDS, RemoteClip
+from mindroom.call_transcripts.diarization import RemoteClip
 from mindroom.call_transcripts.external_access import ExternalAccess, ExternalRoomReader
 from mindroom.call_transcripts.hints import participant_prompt
 from mindroom.call_transcripts.nemotron import Nemotron
@@ -86,6 +86,7 @@ _SPEAKING_RETRY_AFTER_SECONDS = 3
 # written. A slot whose audio is still arriving stays held, so nobody has more than one upload's audio arriving at once.
 _UPLOAD_SLOT_SECONDS = 25.0
 _TRANSCRIBE_TIMEOUT_SECONDS = 60.0
+_REMOTE_PASS_SECONDS = 40.0
 # Notes not written in this long count as failed notes, so a model that never answers holds up no other call for long.
 _NOTES_TIMEOUT_SECONDS = 90.0
 _MIN_TICK_SECONDS = 1.0
@@ -715,9 +716,9 @@ class CallTranscriptService:
         names = await self._room.display_names(room_id, people)
         if viewer_id is None:
             fresh = await self._external.require_unrevoked(call)
-            if fresh.ended_at is not None:
-                return LiveCall(call=None, lines=(), names={})
-        elif (await self._external.require(call, viewer_id=viewer_id)).ended_at is not None:
+        else:
+            fresh = await self._external.require(call, viewer_id=viewer_id)
+        if fresh.ended_at is not None:
             return LiveCall(call=None, lines=(), names={})
         return LiveCall(call=view, lines=lines, names=dict.fromkeys(people) if names is None else names)
 
@@ -1172,7 +1173,7 @@ class CallTranscriptService:
         """Authorize external settlement, with a bounded optional speaker pass outside the room lock."""
         assert call.ended_at is not None
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + REMOTE_PASS_SECONDS
+        deadline = loop.time() + _REMOTE_PASS_SECONDS
         splits = None
         try:
             await self._external.require(call, deadline=deadline)

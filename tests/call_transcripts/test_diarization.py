@@ -9,7 +9,6 @@ import os
 import signal
 import struct
 import sys
-import wave
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -23,6 +22,7 @@ from mindroom.call_transcripts.ogg_opus import ogg_opus_seconds
 from mindroom.call_transcripts.store import StoredLine
 from mindroom.voice.word_times import transcription_words
 from tests.call_transcripts.test_ogg_opus import _many_packets
+from tests.call_transcripts.test_service import _wav
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -111,9 +111,7 @@ async def test_off_phase_activity_vetoes_a_short_word(
     clip = _clip("a", 0, "Before word? After.", ("Before", 0.2, 0.4), ("word", 1.01, 1.06), ("After", 2, 2.2))
 
     async def frames(_model: Path, _chunks: list[nemotron._AudioChunk]) -> bytes:
-        # Match the worker's output length on either frame grid. The old 80 ms stride misses 1.02 s.
-        native = bytes([7] * 102 + [interference] + [7] * 297)
-        return native[:: nemotron_worker.FRAME_SAMPLES // 160]
+        return bytes([7] * 102 + [interference] + [7] * 297)
 
     monkeypatch.setattr(nemotron, "_run_worker", frames)
     result = await attribute_remote(Nemotron("/model"), [clip])
@@ -229,11 +227,7 @@ def test_worker_decodes_synthetic_wav_and_trimmed_ogg_in_memory() -> None:
     """One second in each admitted format gives exactly 16,000 mono samples, not encoder padding."""
     pytest.importorskip("av")
     pytest.importorskip("numpy")
-    stream = io.BytesIO()
-    with wave.open(stream, "wb") as writer:
-        writer.setparams((1, 2, 16_000, 0, "NONE", "not compressed"))
-        writer.writeframes(bytes(32_000))
-    wav = stream.getvalue()
+    wav = _wav(1)
     opus = _many_packets(count=51, final=48_312)
     assert ogg_opus_seconds(opus) == 1
     for audio in (wav, opus):
@@ -274,6 +268,20 @@ def test_worker_scores_all_valid_logits_and_rejects_a_nonprefix_mask() -> None:
     mask[0, -1] = True  # Right number of valid rows, but not a prefix.
     with pytest.raises(ValueError, match="Unexpected Nemotron output"):
         nemotron_worker._score_frames(logits, mask, 11)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("empty", [True, False], ids=["empty", "over-frame-bound"])
+async def test_worker_rejects_bad_extent_before_launch(monkeypatch: pytest.MonkeyPatch, *, empty: bool) -> None:
+    """Do not start the child if the batch is empty or requires more frames than the pipe permits."""
+
+    async def reject_spawn(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("invalid frame extent started the worker")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", reject_spawn)
+    samples = (nemotron._MAX_OUTPUT_FRAMES + 1) * nemotron_worker.FRAME_SAMPLES
+    chunks = [] if empty else [nemotron._AudioChunk(b"audio", samples, 0)]
+    assert await nemotron._run_worker(Path("/model"), chunks) is None
 
 
 @pytest.mark.asyncio

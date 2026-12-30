@@ -8,10 +8,11 @@ import threading
 from contextlib import closing
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock
 
 import pytest
 
-from mindroom.call_transcripts import diarization, store
+from mindroom.call_transcripts import diarization, service, store
 from mindroom.call_transcripts.access import CallRefusedError, ExternalRoom
 from mindroom.call_transcripts.nemotron import Nemotron
 from mindroom.call_transcripts.segments import SpeechResult
@@ -127,12 +128,21 @@ async def _remote_speech(world: World, call_id: str, *, seconds: float = 4, owne
     return line
 
 
+async def _ended_remote_call(world: World, *, seconds: float = 4, personal_only: bool = False) -> StoredLine:
+    call = await world.service.join(ROOM, ANN, source_kind="external", personal_only=personal_only)
+    world.clock.advance(seconds + 2)
+    original = await _remote_speech(world, call.id, seconds=seconds)
+    await world.service.leave(call.id, ANN)
+    await world.settled()
+    return original
+
+
 @pytest.mark.asyncio
 async def test_late_remote_speakers_are_final_only_and_stable_after_restart(  # noqa: PLR0915
     meeting: tuple[World, _TimedSTT, _Provider],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Keep live text and mic untouched; settle late speech before notes, and retry the persisted G1 split."""
+    """Keep live text and mic untouched; settle late speech before notes, and retry the persisted speaker-labeled split."""
     world, stt, provider = meeting
     call = await world.service.join(ROOM, ANN, source_kind="external")
     world.clock.advance(5)
@@ -207,18 +217,15 @@ async def test_zero_duration_word_keeps_touching_confident_neighbors(
 ) -> None:
     """Persist an anonymous boundary without using any of the adjacent measured speech for it."""
     world, stt, _ = meeting
-    call = await world.service.join(ROOM, ANN, source_kind="external")
-    world.clock.advance(6)
     stt.text = "Go, go? Home!"
     stt.timings = [(0.08, 0.48), (0.48, 0.48), (0.48, 1.2)]
-    original = await _remote_speech(world, call.id)
-    await world.service.leave(call.id, ANN)
-    await world.settled()
+    original = await _ended_remote_call(world)
     world.room.failed_transcript_posts = 1
     world.clock.advance(DELAY)
     await world.tick()
 
-    first, boundary, last = world.store.lines(call.id)
+    first, boundary, last = world.store.lines(original.call_id)
+    assert first.id == original.id
     assert first.said_at == original.said_at
     assert boundary.said_at == last.said_at == original.said_at + 0.48
     assert first.seconds > 0
@@ -324,13 +331,9 @@ async def test_inflight_attribution_is_fenced_by_lifecycle_and_fresh_privacy(
     world, _, provider = meeting
     world.room.known_personal = True
     world.room.members = {ANN, world.room.personal_assistant}
-    call = await world.service.join(ROOM, ANN, source_kind="external", personal_only=True)
-    world.clock.advance(6)
-    await _remote_speech(world, call.id)
-    await world.service.leave(call.id, ANN)
-    await world.settled()
+    call_id = (await _ended_remote_call(world, personal_only=True)).call_id
     if event == "timeout":
-        monkeypatch.setattr("mindroom.call_transcripts.service.REMOTE_PASS_SECONDS", 0.15)
+        monkeypatch.setattr(service, "_REMOTE_PASS_SECONDS", 0.15)
     provider.gate = asyncio.Event()
     world.clock.advance(DELAY)
     await world.service.tick()
@@ -340,7 +343,7 @@ async def test_inflight_attribution_is_fenced_by_lifecycle_and_fresh_privacy(
             world.room.members.add(BOB)
             if event == "revoke":
                 with pytest.raises(CallRefusedError, match="private assistant"):
-                    await _remote_speech(world, call.id)
+                    await _remote_speech(world, call_id)
             elif event == "recheck":
                 provider.gate.set()
         elif event == "reload":
@@ -360,7 +363,7 @@ async def test_inflight_attribution_is_fenced_by_lifecycle_and_fresh_privacy(
         if event in {"revoke", "recheck", "timeout"}:
             assert not world.room.transcripts
             assert not world.notes.transcripts
-            assert world.store.lines(call.id) == []
+            assert world.store.lines(call_id) == []
         else:
             world.publish_config(_config())
             await world.tick()
@@ -382,12 +385,8 @@ async def test_confirmed_revocation_survives_cancellation_waiting_for_room_lock(
     world, _, provider = meeting
     world.room.known_personal = True
     world.room.members = {ANN, world.room.personal_assistant}
-    call = await world.service.join(ROOM, ANN, source_kind="external", personal_only=True)
-    world.clock.advance(6)
-    await _remote_speech(world, call.id)
-    await world.service.leave(call.id, ANN)
-    await world.settled()
-    ended = await world.service._fresh(call.id)
+    call_id = (await _ended_remote_call(world, personal_only=True)).call_id
+    ended = await world.service._fresh(call_id)
     lock = _ObservedLock()
     monkeypatch.setitem(world.service._room_locks, ROOM, lock)
     provider.gate = asyncio.Event()
@@ -420,10 +419,10 @@ async def test_confirmed_revocation_survives_cancellation_waiting_for_room_lock(
             await asyncio.wait([settling])
             if checking is not None:
                 await checking
-        stored = world.store.call(call.id)
+        stored = world.store.call(call_id)
         assert stored is not None
         assert stored.privacy_revoked
-        assert world.store.lines(call.id) == []
+        assert world.store.lines(call_id) == []
 
         world.room.members.remove(BOB)
         world.publish_config(_config())
@@ -446,11 +445,7 @@ async def test_other_calls_do_not_queue_and_running_media_counts_against_the_glo
     world, _, provider = meeting
     if cap:
         monkeypatch.setattr("mindroom.call_transcripts.remote_speech._TOTAL_BYTES", len(_wav(4)) + 1500)
-    first = await world.service.join(ROOM, ANN, source_kind="external")
-    world.clock.advance(6)
-    await _remote_speech(world, first.id)
-    await world.service.leave(first.id, ANN)
-    await world.settled()
+    first_id = (await _ended_remote_call(world)).call_id
     provider.gate = asyncio.Event()
     world.clock.advance(DELAY)
     await world.service.tick()
@@ -460,13 +455,13 @@ async def test_other_calls_do_not_queue_and_running_media_counts_against_the_glo
         world.clock.advance(6)
         await _remote_speech(world, second.id, owner=BOB)
         await world.service.leave(second.id, BOB)
-        await world.settled(besides=[first.id])
+        await world.settled(besides=[first_id])
         if cap:
             provider.gate.set()
             await world.settled()
         world.clock.advance(DELAY)
         await world.service.tick()
-        await world.settled(besides=[first.id])
+        await world.settled(besides=[first_id])
         [message] = [message for message in world.room.transcripts if message.call_id == second.id]
         assert [turn.remote_speaker for turn in message.transcript.turns] == [None]
         assert len(provider.calls) == 1
@@ -496,18 +491,14 @@ async def test_pass_adds_only_a_bounded_preflight_to_ordinary_authorization(
         if not world.notes.started.is_set():
             pre_notes_checks += 1
             if pre_notes_checks == (1 if slow_check == "before-provider" else 2):
-                offset = diarization.REMOTE_PASS_SECONDS + 1
+                offset = service._REMOTE_PASS_SECONDS + 1
                 outer.reschedule(real_deadline + offset)  # Keep the test's real-time guard unchanged.
                 if slow_check == "before-provider":
                     await asyncio.Event().wait()  # Only the preflight timeout can end this read.
                 slow_check_completed = True
         return await external_room(room_id, user_id, viewer_id=viewer_id)
 
-    call = await world.service.join(ROOM, ANN, source_kind="external")
-    world.clock.advance(6)
-    await _remote_speech(world, call.id)
-    await world.service.leave(call.id, ANN)
-    await world.settled()
+    await _ended_remote_call(world)
     monkeypatch.setattr(world.room, "external_room", slow)
     world.clock.advance(DELAY)
     real_deadline = real_time() + 5
@@ -529,11 +520,7 @@ async def test_model_removed_during_preflight_never_starts_worker(
 ) -> None:
     """A published model-only change fences retained audio even before the runtime rebinds."""
     world, _, provider = meeting
-    call = await world.service.join(ROOM, ANN, source_kind="external")
-    world.clock.advance(6)
-    await _remote_speech(world, call.id)
-    await world.service.leave(call.id, ANN)
-    await world.settled()
+    await _ended_remote_call(world)
 
     checking, release = asyncio.Event(), asyncio.Event()
     external_room = world.room.external_room
@@ -574,7 +561,15 @@ async def test_published_model_removal_stops_work_before_rebinding(
     """Run config publication while the pass is gated, without allowing a tick or runtime rebind to cancel it."""
     world, _, provider = meeting
     orchestrator = _MultiAgentOrchestrator(runtime_paths=test_runtime_paths(world.tmp_path), config=world.config)
-    orchestrator._call_transcripts_runtime._service = world.service
+    runtime = orchestrator._call_transcripts_runtime
+    runtime._service = world.service
+    parked = asyncio.Event()
+
+    async def park(_: float) -> None:
+        parked.set()
+        await asyncio.Event().wait()
+
+    runtime.sleep = park
     pack_started, pack_release = asyncio.Event(), threading.Event()
     loop = asyncio.get_running_loop()
     pack = diarization._pack
@@ -589,22 +584,28 @@ async def test_published_model_removal_stops_work_before_rebinding(
     if phase == "pack":
         monkeypatch.setattr(diarization, "_pack", gated_pack)
     provider.gate = asyncio.Event()
-    call = await world.service.join(ROOM, ANN, source_kind="external")
-    world.clock.advance(6)
-    await _remote_speech(world, call.id)
-    await world.service.leave(call.id, ANN)
-    await world.settled()
-    world.clock.advance(DELAY)
-    await world.service.tick()
+    runtime.bind_if_ready(world.config, {"router": Mock(running=True)})
     try:
+        await asyncio.wait_for(parked.wait(), 5)
+        assert runtime._bound
+        await _ended_remote_call(world)
+        world.clock.advance(DELAY)
+        await world.service.tick()
         await asyncio.wait_for((pack_started if phase == "pack" else provider.started).wait(), 5)
         [settling] = world.service._settling.values()
+
+        lease = world.service._remote_speech.lease
+        assert lease is not None
+        assert not lease.is_set()
+        orchestrator._publish_config(ConfigUpdatePlan(new_config=world.config), None)
+        assert world.service._remote_speech.lease is lease
+        assert not lease.is_set()
+
         world.config = _config(None)
         orchestrator._publish_config(ConfigUpdatePlan(new_config=world.config), None)
+        assert lease.is_set()
         pack_release.set()
-        if phase == "pack":
-            provider.gate.set()
-        else:
+        if phase == "provider":
             await asyncio.wait_for(provider.stopped.wait(), 2)
         await asyncio.wait_for(asyncio.wait([settling]), 5)
         assert provider.started.is_set() == (phase == "provider")
@@ -614,8 +615,7 @@ async def test_published_model_removal_stops_work_before_rebinding(
         assert [(turn.remote_speaker, turn.text) for turn in message.transcript.turns] == [(None, "Hello!")]
     finally:
         pack_release.set()
-        provider.gate.set()
-        await world.service.stop()
+        await runtime.stop()
 
 
 @pytest.mark.asyncio
@@ -658,14 +658,18 @@ async def test_cancelled_leave_expires_audio_even_without_a_poster(
     assert ended.ended_at == world.clock()
 
     world.clock.advance(91)
+    remote = world.service._remote_speech
+    assert call.id in remote._pending
+    assert remote._used > 0
     await world.tick()
+    assert call.id not in remote._pending
+    assert remote._used == 0
     assert not world.room.transcripts
     assert not provider.started.is_set()
-    retained = world.service._remote_speech.collects(call.id, world.clock())
     world.room.ready = True
     await world.tick()
 
-    assert (retained, provider.started.is_set()) == (False, False)
+    assert not provider.started.is_set()
     [message] = world.room.transcripts
     assert [(turn.remote_speaker, turn.text) for turn in message.transcript.turns] == [(None, "Hello!")]
 
@@ -782,12 +786,8 @@ async def test_invalidated_split_write_preserves_only_accepted_rows(
 ) -> None:
     """A retired lease vetoes writes before commit, but cancellation cannot undo an accepted commit."""
     world, stt, _ = meeting
-    call = await world.service.join(ROOM, ANN, source_kind="external")
-    world.clock.advance(14)
     stt.text = "Hello, Second? Back!"
-    original = await _remote_speech(world, call.id, seconds=12)
-    await world.service.leave(call.id, ANN)
-    await world.settled()
+    original = await _ended_remote_call(world, seconds=12)
     world.clock.advance(DELAY)
     waiting, release = asyncio.Event(), threading.Event()
     loop = asyncio.get_running_loop()
@@ -824,7 +824,7 @@ async def test_invalidated_split_write_preserves_only_accepted_rows(
         release.set()
         await asyncio.gather(settling, return_exceptions=True)
     assert not world.room.transcripts
-    durable = world.store.lines(call.id)
+    durable = world.store.lines(original.call_id)
     if phase == "committed":
         assert [line.remote_speaker for line in durable] == [1, 2, 1]
         assert durable[0].id == original.id
@@ -832,6 +832,6 @@ async def test_invalidated_split_write_preserves_only_accepted_rows(
         assert durable == [original]
     world.room.failed_transcript_posts = 1  # Keep rows available to check their IDs after ordinary settlement.
     await world.tick()
-    assert world.store.lines(call.id) == durable
+    assert world.store.lines(original.call_id) == durable
     [notes] = world.notes.transcripts
     assert [turn.remote_speaker for turn in notes.turns] == [line.remote_speaker for line in durable]

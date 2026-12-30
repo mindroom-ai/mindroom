@@ -15,7 +15,7 @@ This does not identify people, change live text, or apply to mic or native calls
 - Keep detection separate from text reconstruction so a detector needs only audio and relative timing, and cannot rewrite words or depend on transcript or participant metadata.
 - Any future networked detector requires explicit authorization for its own destination and handling of audio and timing data; the local opt-in does not extend to it.
 - Use distinct exclusive media support and conservative word-level projection, with no attribution on detected overlap or competing evidence.
-- Commit the validated G1 lines atomically before notes and publication, retaining the same content on retries without retaining the audio.
+- Commit the validated speaker-labeled lines atomically before notes and publication, retaining the same content on retries without retaining the audio.
 - Limit the pass to one service slot and at most 40 additional seconds, leaving the ordinary transcript on any diarization failure.
 
 ## Alternatives

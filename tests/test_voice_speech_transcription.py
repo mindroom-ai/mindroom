@@ -343,6 +343,17 @@ async def test_transcribe_speech_omits_response_text_from_error_logs(
     assert private_phrase not in str(logs)
 
 
+async def _transcribe_timed(tmp_path: Path, *, config: Config | None = None, seconds: float = 2) -> SpeechResult | None:
+    return await SpeechTranscriber(test_runtime_paths(tmp_path)).transcribe(
+        b"audio",
+        config=_config() if config is None else config,
+        call_id="c",
+        user_id="u",
+        seconds=seconds,
+        word_times=True,
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("bad_time", ["true", "9" * 5000, "1e500", "-0.1", '"0.1"'])
 async def test_call_word_metadata_cannot_break_plain_stt(
@@ -354,14 +365,7 @@ async def test_call_word_metadata_cannot_break_plain_stt(
     body = f'{{"text":"still here!","words":[{{"word":"still","start":{bad_time},"end":1}}]}}'
     reply = httpx.Response(200, content=body)
     requests = _patch_stt(monkeypatch, lambda _: reply)
-    assert await SpeechTranscriber(test_runtime_paths(tmp_path)).transcribe(
-        b"audio",
-        config=_config(),
-        call_id="c",
-        user_id="u",
-        seconds=2,
-        word_times=True,
-    ) == SpeechResult("still here!")
+    assert await _transcribe_timed(tmp_path) == SpeechResult("still here!")
     assert len(requests) == 1
 
 
@@ -423,14 +427,7 @@ async def test_zero_duration_word_stays_anonymous_between_reliable_words(
         return bytes([7] * 400)
 
     monkeypatch.setattr(nemotron, "_run_worker", frames)
-    result = await SpeechTranscriber(test_runtime_paths(tmp_path)).transcribe(
-        b"audio",
-        config=_config(model="whisper-1"),
-        call_id="c",
-        user_id="u",
-        seconds=4,
-        word_times=True,
-    )
+    result = await _transcribe_timed(tmp_path, config=_config(model="whisper-1"), seconds=4)
     assert result is not None
     assert result == SpeechResult("Go, go? Home!", words=(SpeechWord(0, 3, 0.08, 0.48), SpeechWord(8, 13, 1, 1.2)))
     line = StoredLine("clip", "c", "u", 0, 4, "speech", result.text, None, "remote")
@@ -464,14 +461,7 @@ async def test_top_level_words_take_precedence_over_nested_words(
         "segments": [{"words": [{"word": "still", "start": 0, "end": 0.5}]}],
     }
     _patch_stt(monkeypatch, lambda _: httpx.Response(200, json=reply))
-    result = await SpeechTranscriber(test_runtime_paths(tmp_path)).transcribe(
-        b"audio",
-        config=_config(),
-        call_id="c",
-        user_id="u",
-        seconds=2,
-        word_times=True,
-    )
+    result = await _transcribe_timed(tmp_path)
     assert result == SpeechResult("still here!", words=expected)
 
 
@@ -497,12 +487,5 @@ async def test_bad_nested_word_metadata_keeps_plain_call_text(
     """Malformed or unordered nested metadata cannot leave a partially accepted timing sequence."""
     reply = {"text": "still here!", "segments": [{"words": [{"word": "still", "start": 0, "end": 0.5}]}, segment]}
     _patch_stt(monkeypatch, lambda _: httpx.Response(200, json=reply))
-    result = await SpeechTranscriber(test_runtime_paths(tmp_path)).transcribe(
-        b"audio",
-        config=_config(),
-        call_id="c",
-        user_id="u",
-        seconds=2,
-        word_times=True,
-    )
+    result = await _transcribe_timed(tmp_path)
     assert result == SpeechResult("still here!")

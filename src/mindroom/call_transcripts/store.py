@@ -11,7 +11,7 @@ import sqlite3
 import time
 import uuid
 from contextlib import closing, contextmanager, suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, cast
 
 from mindroom.call_transcripts.segments import MAX_REMOTE_SPEAKER, SpeechResult, validated_segments
@@ -323,22 +323,7 @@ class CallTranscriptStore:
         segments: Sequence[SpeechSegment],
     ) -> StoredLine | None:
         """Write one upload's validated remote segments together, returning the first persisted line."""
-        lines = [
-            StoredLine(
-                id=uuid.uuid4().hex,
-                call_id=call_id,
-                user_id=user_id,
-                said_at=start,
-                seconds=seconds,
-                kind="speech",
-                text=segment.text,
-                reason=None,
-                speaker_role="remote",
-                remote_speaker=segment.remote_speaker,
-            )
-            for segment in segments
-            for start, seconds in [_time_remote_segment(said_at, segment)]
-        ]
+        lines = _remote_segment_lines(call_id, user_id, said_at, segments)
         with suppress(_SpeechBatchRefusedError), self._transaction() as connection:
             for line in lines:
                 if not _insert_line(connection, line):
@@ -573,8 +558,29 @@ def _end_pause(connection: sqlite3.Connection, call_id: str, *, at: float) -> No
     )
 
 
-def _time_remote_segment(said_at: float, segment: SpeechSegment) -> tuple[float, float]:
-    return said_at + segment.start_ms / 1000, (segment.end_ms - segment.start_ms) / 1000
+def _remote_segment_lines(
+    call_id: str,
+    user_id: str,
+    said_at: float,
+    segments: Sequence[SpeechSegment],
+    *,
+    first_id: str | None = None,
+) -> list[StoredLine]:
+    return [
+        StoredLine(
+            id=first_id if part == 0 and first_id is not None else uuid.uuid4().hex,
+            call_id=call_id,
+            user_id=user_id,
+            said_at=said_at + segment.start_ms / 1000,
+            seconds=(segment.end_ms - segment.start_ms) / 1000,
+            kind="speech",
+            text=segment.text,
+            reason=None,
+            speaker_role="remote",
+            remote_speaker=segment.remote_speaker,
+        )
+        for part, segment in enumerate(segments)
+    ]
 
 
 def _expand_remote_splits(
@@ -596,18 +602,7 @@ def _expand_remote_splits(
         if index + 1 < len(ordered) and line.said_at + validated[-1].start_ms / 1000 > ordered[index + 1].said_at:
             updated.append(line)  # A split must not insert a later upload between this upload's words.
             continue
-        updated.extend(
-            replace(
-                line,
-                id=uuid.uuid4().hex if part else line.id,
-                said_at=start,
-                seconds=seconds,
-                text=segment.text,
-                remote_speaker=segment.remote_speaker,
-            )
-            for part, segment in enumerate(validated)
-            for start, seconds in [_time_remote_segment(line.said_at, segment)]
-        )
+        updated.extend(_remote_segment_lines(line.call_id, line.user_id, line.said_at, validated, first_id=line.id))
     return updated
 
 

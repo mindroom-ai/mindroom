@@ -88,6 +88,8 @@ def _pack(clips: Sequence[DiarizationClip]) -> tuple[list[_AudioChunk], list[tup
 
 async def _run_worker(model_dir: Path, chunks: Sequence[_AudioChunk]) -> bytes | None:
     length = sum(chunk.samples + chunk.separator for chunk in chunks) // FRAME_SAMPLES
+    if not chunks or length > _MAX_OUTPUT_FRAMES:
+        return None
     launch = asyncio.create_task(
         asyncio.create_subprocess_exec(
             sys.executable,
@@ -116,10 +118,7 @@ async def _run_worker(model_dir: Path, chunks: Sequence[_AudioChunk]) -> bytes |
             worker.stdin.write(chunk.audio)
             await worker.stdin.drain()
         worker.stdin.close()
-        # Bound the pipe read by the child's protocol as well as requiring the exact geometry for this job.
-        frames = await worker.stdout.readexactly(min(length, _MAX_OUTPUT_FRAMES))
-        if len(frames) != length:
-            return None
+        frames = await worker.stdout.readexactly(length)
         if await worker.stdout.read(1) or await worker.wait() or max(frames, default=0) > OVERLAP:
             return None
     except (OSError, asyncio.IncompleteReadError):

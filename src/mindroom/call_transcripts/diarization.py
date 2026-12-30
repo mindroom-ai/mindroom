@@ -19,9 +19,8 @@ if TYPE_CHECKING:
     from mindroom.call_transcripts.store import StoredLine
     from mindroom.voice.word_times import SpeechWord
 
-__all__ = ["REMOTE_PASS_SECONDS", "DiarizationClip", "DiarizationProvider", "RemoteClip", "attribute_remote"]
+__all__ = ["DiarizationClip", "DiarizationProvider", "RemoteClip", "attribute_remote"]
 
-REMOTE_PASS_SECONDS = 40.0
 # Exclude uploads too short to yield one playable sample at the 16 kHz speech resolution.
 _MIN_CLIP_SECONDS = 1 / 32_000
 
