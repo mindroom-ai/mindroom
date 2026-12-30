@@ -39,7 +39,14 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
-__all__ = ["BudgetMonitor", "budget_allows_model_fallback", "budget_fallback_model", "budget_model", "budget_user_id"]
+__all__ = [
+    "BudgetMonitor",
+    "budget_allows_model_fallback",
+    "budget_fallback_model",
+    "budget_model",
+    "budget_user_id",
+    "resolve_budget_fallback",
+]
 
 logger = get_logger(__name__)
 
@@ -122,6 +129,52 @@ def _spend_at_cap(
     return (user_id, spend, limit) if limit_reached(spend, limit) else None
 
 
+@dataclass(frozen=True, slots=True)
+class _BudgetFallback:
+    """An actual swap and the spend at the time of the decision."""
+
+    requested_model: str
+    model_name: str
+    requester_id: str
+    spend_usd: float
+    limit_usd: float
+
+    def log(self) -> None:
+        """Record the decision once the caller commits to using it."""
+        logger.info(
+            "budget_fallback_applied",
+            requester_id=self.requester_id,
+            model=self.requested_model,
+            fallback_model=self.model_name,
+            spend_usd=round(self.spend_usd, 4),
+            limit_usd=self.limit_usd,
+        )
+
+
+def resolve_budget_fallback(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    monitor: BudgetMonitor | None,
+    requester_id: str | None,
+    model_name: str,
+) -> _BudgetFallback | None:
+    """Decide whether to swap the reply model, without logging.
+
+    ``config`` is the snapshot ``model_name`` was resolved from, so the fallback names a model it defines.
+    Without a monitor neither spend nor per-user caps are known, so the default cap applies against zero spend.
+    """
+    budgets = config.budgets
+    if budgets is None or requester_id is None:
+        return None
+    fallback = budgets.fallback_model
+    # A fallback that names no level is that model at any level, so a reference to one keeps the level it names.
+    # Unpriced models add no tracked spend, so swapping them could only raise cost.
+    if _is_budget_fallback_ref(config, model_name, fallback) or not is_priced_model(config, model_name):
+        return None
+    cap = _spend_at_cap(config, runtime_paths, monitor, requester_id)
+    return _BudgetFallback(model_name, fallback, *cap) if cap is not None else None
+
+
 def budget_model(
     config: Config,
     runtime_paths: RuntimePaths,
@@ -131,33 +184,13 @@ def budget_model(
     *,
     log_fallback: bool = True,
 ) -> str:
-    """Return the model a reply for this requester should use under their budget.
-
-    ``config`` is the snapshot ``model_name`` was resolved from, so the fallback names a model it defines.
-    Without a monitor neither spend nor per-user caps are known, so the default cap applies against zero spend.
-    Callers that only check, without choosing a reply model, pass ``log_fallback=False``.
-    """
-    budgets = config.budgets
-    if budgets is None or requester_id is None:
-        return model_name
-    # A fallback that names no level is that model at any level, so a reference to one keeps the level it names.
-    # Unpriced models add no tracked spend, so swapping them could only raise cost.
-    if _is_budget_fallback_ref(config, model_name, budgets.fallback_model) or not is_priced_model(config, model_name):
-        return model_name
-    cap = _spend_at_cap(config, runtime_paths, monitor, requester_id)
-    if cap is None:
+    """Return the reply model under the requester's budget; previews pass ``log_fallback=False``."""
+    fallback = resolve_budget_fallback(config, runtime_paths, monitor, requester_id, model_name)
+    if fallback is None:
         return model_name
     if log_fallback:
-        canonical_requester_id, spend, limit = cap
-        logger.info(
-            "budget_fallback_applied",
-            requester_id=canonical_requester_id,
-            model=model_name,
-            fallback_model=budgets.fallback_model,
-            spend_usd=round(spend, 4),
-            limit_usd=limit,
-        )
-    return budgets.fallback_model
+        fallback.log()
+    return fallback.model_name
 
 
 def budget_fallback_model(config: Config, monitor: BudgetMonitor | None, model_name: str) -> str | None:

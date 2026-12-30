@@ -74,6 +74,7 @@ if TYPE_CHECKING:
     from mindroom.orchestrator import (
         _MultiAgentOrchestrator,
     )
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.turn_policy import ResponseAction
     from mindroom.turn_store import TurnStore
 
@@ -339,6 +340,13 @@ def _matrix_room(
     for user_id in invited_user_ids:
         room.add_member(user_id, None, None, invited=True)
     return room
+
+
+def with_joined_tool_room(context: ToolRuntimeContext) -> ToolRuntimeContext:
+    """Give a test Matrix tool turn a complete room with its answering account and requester joined."""
+    account = entity_ids(context.config, context.runtime_paths)[context.recipient].full_id
+    room = _matrix_room(context.room_id, account, user_ids=(account, context.requester_id))
+    return replace(context, room=room)
 
 
 def _policy_dispatch(

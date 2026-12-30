@@ -251,6 +251,7 @@ async def test_a_child_resumed_after_approval_keeps_its_turn_id_when_a_model_swi
                     runtime_paths=paths,
                     identity=jobs.owner,
                     hook_registry=registry,
+                    joined_room=True,
                 ),
             )
             _, card = await jobs.next_card()

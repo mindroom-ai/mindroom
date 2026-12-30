@@ -492,6 +492,7 @@ async def write_room_setting[T: str](
     *,
     put_state: _PutState | None = None,
     moves_read: int | None = None,
+    write_allowed: Callable[[], bool] | None = None,
 ) -> bool | None:
     """Set one of the room's settings, or clear it given None, and return whether the room took it.
 
@@ -501,6 +502,7 @@ async def write_room_setting[T: str](
     was pending: then which is newer is unknown, so reads started before the acknowledgement change nothing and the
     room is read again. ``moves_read`` numbers the read that moves an older runtime's override: once its turn comes,
     it writes nothing if the override left the file or the runtime knows a newer result.
+    ``write_allowed`` can veto a pending write when it acquires the lock, before handing off to Matrix.
     """
     import nio  # noqa: PLC0415 - config reads the copy above without loading the Matrix client
 
@@ -510,6 +512,8 @@ async def write_room_setting[T: str](
             _legacy_override(setting, runtime_paths, room_id) != value
             or _known.get(key, _NEVER_READ).order > moves_read
         ):
+            return False
+        if write_allowed is not None and not write_allowed():
             return False
         started = next(_order)
         content = {} if value is None else {"value": value}

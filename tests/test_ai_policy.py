@@ -8,11 +8,11 @@ from structlog.testing import capture_logs
 
 from mindroom.ai_policy import (
     AIPolicyError,
+    _model_tags,
     _reset_reported_blocks,
     allowed_tags,
     check_tags_allowed,
     check_tool_allowed,
-    model_tags,
     require_tags_allowed,
 )
 from mindroom.config.ai_policy import AI_PURPOSES, AIPolicyConfig, AITags
@@ -67,7 +67,7 @@ def test_destination_fields_and_inheritance() -> None:
         },
     )
     assert (
-        model_tags(config.models, "default@high") == tuple(config.models["default@high"].tags) == ("eu-zdr", "a" * 64)
+        _model_tags(config.models, "default@high") == tuple(config.models["default@high"].tags) == ("eu-zdr", "a" * 64)
     )
     assert ModelConfig(provider="openai", id="test-model").tags == []
     memory = MemoryConfig.model_validate({"embedder": {"tags": ["local"]}, "llm": {"tags": ["local"]}})

@@ -69,7 +69,7 @@ from mindroom.tool_system.tool_hooks import dispatch_external_tool_hooks
 from mindroom.usage.turn import merge_by_key, merge_usage, prior_usage_by_run, with_prior_usage
 from mindroom.workflow_constants import JOB_ACKNOWLEDGED_BY_KEY
 from tests.access_schema_support import with_current_room_member_access
-from tests.bot_helpers import make_test_agent_bot, unique_room_send_responses
+from tests.bot_helpers import _matrix_room, make_test_agent_bot, unique_room_send_responses
 from tests.delegation_helpers import CostProbeTools, replay_run_metadata
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.providers.golden_support import pipeline_provider
@@ -186,6 +186,11 @@ def _priced_bot(
     bot = make_test_agent_bot(agent_user, config, rooms=["!room:localhost"])
     install_direct_response_admission(bot)
     bot.client = make_matrix_client_mock(user_id="@mindroom_general:localhost")
+    bot.client.rooms["!room:localhost"] = _matrix_room(
+        "!room:localhost",
+        agent_user.user_id,
+        user_ids=(agent_user.user_id, "@user:localhost"),
+    )
     unique_room_send_responses(bot.client)
     install_runtime_journal_support(bot)
     wrap_extracted_collaborators(bot)

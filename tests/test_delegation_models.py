@@ -25,6 +25,7 @@ from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
 from mindroom.workers.runtime import idle_worker_cleanup_owner
 from tests.agent_tool_helpers import toolkit_offers
+from tests.bot_helpers import _matrix_room
 from tests.delegation_helpers import (
     ScriptedAgents,
     _delegate_runtime_context,
@@ -221,8 +222,14 @@ async def test_delegate_checks_explicit_profile_and_inherited_models(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("when", "allowed_ref", "caller_removed"),
-    [("after-toolcall", "fast@high", False), ("next-turn", "fast", False), ("next-turn", "fast", True)],
+    ("when", "allowed_ref", "caller_removed", "worker_restricted"),
+    [
+        ("after-toolcall", "fast@high", False, False),
+        ("next-turn", "fast", False, False),
+        ("next-turn", "fast", True, False),
+        ("after-toolcall", "fast@high", False, True),
+        ("next-turn", "fast", False, True),
+    ],
 )
 async def test_running_child_can_switch_only_to_allowed_models(
     tmp_path: Path,
@@ -231,6 +238,7 @@ async def test_running_child_can_switch_only_to_allowed_models(
     when: str,
     allowed_ref: str,
     caller_removed: bool,
+    worker_restricted: bool,
 ) -> None:
     """The live caller's allowlist governs the child's catalog and thread writes, not just admission."""
     config, paths, identity = restricted_config, _runtime_paths(tmp_path), _identity()
@@ -239,10 +247,17 @@ async def test_running_child_can_switch_only_to_allowed_models(
     )
     config.agents["worker"].tools = ["thread_model"]
     live = config
-    entity_ids(config, paths)
+    ids = entity_ids(config, paths)
+    leader = ids["leader"].full_id
+    still_joined = (ids["worker"].full_id,) if caller_removed else ()
+    room = _matrix_room(identity.room_id, leader, user_ids=(leader, identity.requester_id, *still_joined))
+    if worker_restricted:
+        for name in ("fast", "plain"):
+            config.models[name].tags = ["local"]
     context = replace(
         _delegate_runtime_context(config, paths, execution_identity=identity),
         config_provider=lambda: live,
+        room=room,
     )
 
     async def reload() -> None:
@@ -250,6 +265,8 @@ async def test_running_child_can_switch_only_to_allowed_models(
         live = config.model_copy(deep=True)
         if caller_removed:
             del live.agents["leader"]
+        elif worker_restricted:
+            live.agents["worker"].allow_ai_tags = ["local"]
         else:
             live.agents["leader"].allowed_subagent_models = ["fast", "plain"]
 
@@ -321,10 +338,11 @@ async def test_a_child_of_a_resumed_team_reply_continues_on_the_model_it_switche
     config, paths, identity = restricted_config, _runtime_paths(tmp_path), _identity()
     config.agents["leader"].allowed_subagent_models = ["fast", "plain"]
     config.agents["worker"].tools = ["thread_model"]
-    entity_ids(config, paths)
+    leader = entity_ids(config, paths)["leader"].full_id
     context = replace(
         _delegate_runtime_context(config, paths, execution_identity=identity),
         _resumed_team_reply=True,
+        room=_matrix_room(identity.room_id, leader, user_ids=(leader, identity.requester_id)),
     )
     switch = tool_call("thread_model", "switch", action="switch", model_name="fast", when="after-toolcall")
     providers = ScriptedAgents({"worker": ScriptedModel([calls(switch), answer("Switched")])})

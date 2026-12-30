@@ -19,6 +19,7 @@ from unittest.mock import MagicMock
 
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
+from mindroom.entity_resolution import entity_identity_registry
 from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
 from mindroom.history.session_context import create_scope_session_storage, resolve_bound_team_scope
 from mindroom.history.turn_recorder import TurnRecorder
@@ -37,6 +38,7 @@ from tests.access_schema_support import with_current_room_member_access, with_re
 from tests.ai_user_id_helpers import team_orchestrator
 from tests.approval_continuation_helpers import decided_calls
 from tests.authorization_helpers import make_test_tool_runtime_context
+from tests.bot_helpers import _matrix_room
 from tests.fakes.scripted_model import ScriptedModel, ScriptStep, calls, tool_call, usage
 from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
@@ -422,6 +424,9 @@ def build_team_turn(
         if name != compaction_model
     }
     install_model_providers(monkeypatch, models)
+    registry = entity_identity_registry(config, runtime_paths)
+    account = registry.current_id(team_name or members[0]).full_id
+    joined = tuple(registry.current_id(name).full_id for name in (*config.agents, *config.teams))
     runtime = make_test_tool_runtime_context(
         agent_name=team_name or members[0],
         target=MessageTarget(
@@ -432,7 +437,8 @@ def build_team_turn(
             session_id=SESSION_ID,
         ),
         requester_id=REQUESTER_ID,
-        client=SimpleNamespace(user_id=f"@mindroom_{team_name or members[0]}:localhost"),
+        client=SimpleNamespace(user_id=account),
+        room=_matrix_room(ROOM_ID, account, user_ids=(REQUESTER_ID, *joined)),
         config=config,
         runtime_paths=runtime_paths,
         relations=make_relation_lookup(),

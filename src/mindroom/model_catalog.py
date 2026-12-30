@@ -151,11 +151,18 @@ class ModelCatalog:
                     for entry in entries:
                         entry["icon_url"] = uri
 
-    async def snapshot(self, config: Config) -> tuple[list[ModelCatalogEntry], str]:
+    async def snapshot(
+        self,
+        config: Config,
+        *,
+        only: frozenset[str] | None = None,
+    ) -> tuple[list[ModelCatalogEntry], str]:
         """Publish only model labels/identifiers and Matrix-hosted icon references."""
         entries: list[ModelCatalogEntry] = []
         entries_by_icon: dict[str, list[ModelCatalogEntry]] = {}
         for key, model in sorted(config.models.items()):
+            if only is not None and key not in only:
+                continue
             entry: ModelCatalogEntry = {
                 "key": key,
                 "display_name": model.display_name or key,

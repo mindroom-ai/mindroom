@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
@@ -241,6 +242,77 @@ async def test_a_config_reload_mid_turn_does_not_reach_the_rebuilt_members(
     assert "Answers." in first
     assert "Answers." in rebuilt
     assert "Reloaded role." not in rebuilt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["before-stream", "added-member", "tightened-member"])
+async def test_team_budget_fallback_uses_live_caps_of_running_members(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """An added member doesn't cap the running turn, but a retained member's live restriction does."""
+    authored = authored_team_config(
+        {
+            "a": {
+                "display_name": "A",
+                "allow_ai_tags": ["shared", "local"],
+                "model": "member",
+                "tools": ["thread_model"],
+            },
+            "b": {"display_name": "B", "allow_ai_tags": ["shared", "local"]},
+            "c": {"display_name": "C", "allow_ai_tags": ["shared"]},
+        },
+        teams={"pair": {"display_name": "Pair", "role": "Work together", "agents": ["a", "b"]}},
+        models=("default", "member", "shared", "local"),
+    )
+    for name, model in authored["models"].items():
+        model["id"] = f"test-{name}"
+        model["tags"] = ["local" if name == "local" else "shared"]
+    authored["models"]["shared"]["pricing"] = {"input": 1, "output": 1}
+    authored["budgets"] = {"fallback_model": "local", "monthly_limit_usd": 0}
+
+    async def reload_the_config() -> None:
+        live = team.config.model_copy(deep=True)
+        if change == "tightened-member":
+            live.agents["b"].allow_ai_tags = ["shared"]
+        else:
+            live.teams["pair"].agents.append("c")
+        team.orchestrator.config = live
+
+    switch = calls(_switch("after-toolcall", model_name="shared"))
+    if change != "before-stream":
+        switch.insert(0, Await(reload_the_config))
+    team = build_team_turn(
+        tmp_path,
+        monkeypatch,
+        authored,
+        members=("a", "b"),
+        team_name="pair",
+        scripts={
+            "default": [delegate("delegate-a", "a", "Switch"), answer("Initial attempt finished.")],
+            "member": [switch, answer("Refused.")],
+            "local": [answer("Continued on local.")],
+        },
+    )
+    team.runtime = replace(team.runtime, config_provider=lambda: team.orchestrator.config)
+    if change == "before-stream":
+        await reload_the_config()
+
+    text = await team.respond(message="Switch to shared and continue.")
+    active = resolve_thread_model_override(team.runtime_paths, THREAD_ID, config=team.orchestrator.config).active
+    if change == "tightened-member":
+        followup = team.models["member"].requests[-1]
+        [rejection] = [item for item in followup.messages if item.tool_call_id == "call-switch"]
+        assert json.loads(rejection.get_content_string())["message"] == (
+            "The budget-adjusted model is not allowed for this response."
+        )
+        assert not active
+        assert not team.models["local"].requests
+    else:
+        assert text.endswith("Continued on local.")
+        assert "**Team Response** (A, B)" in text
+        assert active["pair"] == "shared"
 
 
 @pytest.mark.asyncio

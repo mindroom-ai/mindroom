@@ -689,11 +689,12 @@ async def handle_command(  # noqa: C901, PLR0912, PLR0915
 
     elif command.type == CommandType.MODEL:
         content = event.source.get("content", {})
+        get_config = context.current_config or (lambda: context.config)
         if MODEL_SELECTION_CONTENT_KEY in content:
             response_text, result_extra_content = await handle_structured_model_command(
                 content,
                 client=context.client,
-                config=context.config,
+                get_config=get_config,
                 runtime_paths=context.runtime_paths,
                 membership_index=context.agent_reply_memberships,
                 room_id=room.room_id,
@@ -705,10 +706,10 @@ async def handle_command(  # noqa: C901, PLR0912, PLR0915
             response_text, result_extra_content = handle_model_command(
                 command.args.get("args_text", ""),
                 client=context.client,
-                config=context.config,
+                config=get_config(),
                 runtime_paths=context.runtime_paths,
                 membership_index=context.agent_reply_memberships,
-                room_id=room.room_id,
+                room=room,
                 thread_id=effective_thread_id,
                 requester_user_id=requester_user_id,
                 command_event_id=event.event_id,
@@ -718,9 +719,9 @@ async def handle_command(  # noqa: C901, PLR0912, PLR0915
         response_text = await handle_room_model_command(
             command.args.get("args_text", ""),
             client=context.client,
-            config=context.config,
+            get_config=context.current_config or (lambda: context.config),
             runtime_paths=context.runtime_paths,
-            room_id=room.room_id,
+            room=room,
             requester_user_id=requester_user_id,
             sender_user_id=_room_admin_sender(context, event, requester_user_id),
             put_state=context.room_state_response,
