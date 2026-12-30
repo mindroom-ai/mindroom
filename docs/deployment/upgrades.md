@@ -8,6 +8,30 @@ Use this page when upgrading an existing deployment across a release that needs 
 Each section names the change, what to do before or after the upgrade, and what does not carry over.
 Always back up configuration and persistent storage before replacing the running version, and never run two backend versions against the same storage at once.
 
+## OpenAI audio model retirements in early 2027
+
+Update explicit pins that use OpenAI before the shutdown dates in the [OpenAI deprecation calendar](https://developers.openai.com/api/docs/deprecations); upgrading MindRoom does not replace those pins.
+Leave self-hosted model IDs such as `whisper-1` and custom aliases unchanged; if a proxy forwards an alias to OpenAI, check the model it maps to upstream.
+
+### Where to check
+
+- In the dashboard's [Tools tab](../dashboard.md#tools), check saved settings in each applicable scope, then check inline overrides in [`defaults.tools` and `agents.<name>.tools`](../tools/index.md#how-settings-combine): [`matrix_voice_message`](../tools/matrix-and-attachments.md#matrix_voice_message) `model`, and [`openai`](../tools/ai-and-generation.md#openai) `text_to_speech_model` and `transcription_model`.
+  The dashboard edits those inline settings under [Settings → Tools and workers](../dashboard.md#settings) for defaults and under [Agents → Tools](../dashboard.md#agents) for individual agents.
+- In the dashboard's [Voice tab](../dashboard.md#voice) or YAML, check [`voice.stt.model`](../voice.md#configuration-reference) and `calls.profiles.<name>`: `model` on [Realtime profiles](../voice-calls.md#realtime-profile-fields), and `stt.model` and `tts.model` on [cascaded profiles](../voice-calls.md#cascaded-profile-fields), not the cascaded profile's top-level `model` (the chat model alias).
+
+### What to replace
+
+| OpenAI shutdown | Use | Retiring OpenAI IDs | Replacement |
+| --- | --- | --- | --- |
+| Jan 6, 2027 | Text-to-speech | `tts-1`, `tts-1-hd`, `gpt-4o-mini-tts`, `gpt-4o-mini-tts-2025-03-20`, `gpt-4o-mini-tts-2025-12-15` | `gpt-realtime-2.1-mini` |
+| Jan 20, 2027 | Realtime | `gpt-realtime`, `gpt-realtime-2025-08-28`, `gpt-4o-realtime` | `gpt-realtime-2.1` |
+| Jan 20, 2027 | Realtime | `gpt-realtime-mini`, `gpt-realtime-mini-2025-12-15`, `gpt-4o-mini-realtime` | `gpt-realtime-2.1-mini` |
+| Jan 20, 2027 | Transcription | `gpt-4o-mini-transcribe-2025-03-20` | `gpt-transcribe` |
+| Feb 26, 2027 | Transcription | `whisper-1`, `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`, `gpt-4o-mini-transcribe-2025-12-15`, `gpt-4o-transcribe-diarize` | `gpt-transcribe` |
+
+Use [`gpt-transcribe`](https://developers.openai.com/api/docs/models/gpt-transcribe) for these transcription settings rather than `gpt-live-transcribe`, which does not support the `/v1/audio/transcriptions` endpoint they use.
+When moving TTS to Realtime, check the [OpenAI tool's supported formats and voices](../tools/ai-and-generation.md#openai), [Matrix voice-note formats, voices, and `ffmpeg`/`ffprobe` requirements](../tools/matrix-and-attachments.md#matrix_voice_message), and [cascaded TTS options and speaking-rate limits](../voice-calls.md#cascaded-profile-fields).
+
 ## Requester-only goal waits
 
 On first startup, the new backend adds goal-wait columns and builds a receipt index in the SQLite or PostgreSQL event journal.
