@@ -5747,6 +5747,7 @@ agents:
 - `skip_if_running=True` skips a recurring wake while an earlier wake of that same schedule is queued or running; skipped wakes are not replayed.
   It defaults to `False` and does not block unrelated schedules or a first wake behind other work.
   Only work admitted for processing counts, not a wake or responder handoff still in transit through Matrix.
+  A wake waiting for classification in the room queue can count until it is processed.
   Retries of an already-prepared Matrix transaction do not check for overlap again.
 - `silent=True` turns on [silent delivery](#silent-delivery); defaults to `False`.
 - `model` picks a model alias (or `name@level`) for each run; see [Model selection](#model-selection).
@@ -5931,7 +5932,8 @@ scheduler_catch_up_grace_seconds: 3600  # default; 0 disables catch-up
 ```
 
 Recurring progress is kept in `tracking/recurring_schedules/` under the storage directory, which must persist across restarts.
-Without it, or after a schedule edit, MindRoom resumes from the next future occurrence without replaying past ones.
+Without it, MindRoom resumes from the next future occurrence without replaying past ones.
+Schedule edits also reset progress, except that changing only `skip_if_running` preserves progress and any already-prepared delivery.
 Restarts do not post the same trigger twice.
 For `schedule:fired` hooks that run more than once for the same occurrence, see [Hooks](https://docs.mindroom.chat/hooks/#event-notes).
 

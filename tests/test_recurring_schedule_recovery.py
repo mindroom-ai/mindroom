@@ -786,11 +786,18 @@ async def test_policy_edit_preserves_frozen_transaction_and_device_hold(
     updated_task = task.model_copy(update={"skip_if_running": True})
     edited = client_for(updated_task)
     edited.room_get_state_event.return_value.content["revision"] = "edited"
+    assert updated_task.room_id is not None
+    runner = task_runner(edited, "daily", updated_task.room_id, Config(), runtime_paths(tmp_path))
+    journal = Mock(spec=EventJournalStore)
+    runner.runtime.event_journal = lambda: journal
     edited.device_id = "REPLACEMENT_DEVICE"
-    await run_until_wait(updated_task, edited, tmp_path)
+    with suppress(asyncio.CancelledError):
+        await runner.run_cron(updated_task)
     assert sent.await_count == 1
     edited.device_id = client.device_id
-    await run_until_wait(updated_task, edited, tmp_path)
+    with suppress(asyncio.CancelledError):
+        await runner.run_cron(updated_task)
+    journal.scheduled_wake_evidence.assert_not_awaited()
     assert sent.await_count == 2
     first, retry = sent.await_args_list
     assert first.kwargs["transaction_id"] == retry.kwargs["transaction_id"]
