@@ -22,7 +22,7 @@ from mindroom.usage.evidence import live_evidence, usage_model_key
 from mindroom.usage.settlement import budget_evidence_quote, price_run_usage
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
     from datetime import date
 
     from mindroom.config.main import Config
@@ -43,6 +43,7 @@ __all__ = [
     "predecessor_run_ids",
     "prior_usage_by_run",
     "project_turn_usage",
+    "retained_predecessor_calls",
     "stored_by_id",
     "turn_budget_quote",
     "turn_members",
@@ -132,6 +133,46 @@ def _turn_calls(record: AnyRunRecord, runs: Sequence[AnyRunRecord]) -> Decoded[P
         tuple(chain(prior.value, *(run.provider_calls for run in runs))),
         prior.complete and all(map(_own_calls_complete, runs)),
     )
+
+
+def retained_predecessor_calls(
+    records: Sequence[RunRecord],
+    run_ids: Collection[str],
+) -> Decoded[ProviderCalls]:
+    """Recover named predecessors from exact replay evidence when the ledger cannot be read."""
+    covered = {
+        record.run_id: calls
+        for record in records
+        if record.run_id in run_ids and (calls := _covered_own_provider_calls(record))
+    }
+    ordered = sorted(chain.from_iterable(covered.values()), key=dispatch_order)
+    return Decoded(tuple(ordered), all(run_id in covered for run_id in run_ids))
+
+
+def _covered_own_provider_calls(record: RunRecord) -> ProviderCalls:
+    """Use a replay row only when its own dispatch snapshots cover its recorded usage."""
+    if not record.provider_calls or not carry_provider_calls(record).complete:
+        return ()
+    evidence = live_evidence(
+        record.metrics,
+        record.provider_calls,
+        model_provider=record.model_provider,
+        model_id=record.model,
+    )
+    if (
+        evidence.residual
+        or evidence.counters_incomplete
+        or any(
+            attempt.partial
+            or attempt.call.cost_unknown
+            or attempt.call.run_id != record.run_id
+            or attempt.call.parent_run_id is not None
+            or attempt.call.workflow_run_id is not None
+            for attempt in evidence.attempts
+        )
+    ):
+        return ()
+    return tuple(record.provider_calls)
 
 
 def project_turn_usage(

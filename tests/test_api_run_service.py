@@ -49,7 +49,7 @@ from mindroom.providers import registry as provider_registry
 from mindroom.response_turn import PausedAttempt
 from mindroom.run_metadata_keys import MATRIX_SOURCE_EVENT_IDS_METADATA_KEY, PRIOR_USAGE_BY_RUN_METADATA_KEY
 from mindroom.session_storage.agent_storage import create_session_storage
-from mindroom.session_storage.store import ConversationStore
+from mindroom.session_storage.store import ConversationStore, persist_to
 from mindroom.session_storage.types import ConversationSession
 from mindroom.shell import policy as shell_policy
 from mindroom.tool_system.authoring import Toolkit, tool
@@ -619,6 +619,112 @@ async def test_recovered_cost_requests_a_recount(
         assert ended.cost_usd == (pytest.approx(0.25) if mode == "exact" else None)
         await monitor._scan(requested=True)
         assert monitor._spend_usd(PERSON) == pytest.approx(0.25)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "retained",
+        "omitted",
+        "ledger-enriched",
+        "incomplete",
+        "omitted-unreadable",
+        "partial-unreadable",
+        "incomplete-unreadable",
+    ],
+)
+async def test_saved_answer_recovers_predecessor_usage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """Only missing evidence needs the supplemental ledger to recover a saved answer's cost."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
+    config = run_config()
+    config.budgets = BudgetsConfig(fallback_model="default")
+    monitor = BudgetMonitor(runtime_paths=paths, config_provider=lambda: config)
+    app = openai_compat_app(paths, budget_monitor=monitor)
+    model = ScriptedModel([], identity=IDENTITY)
+    install_model_providers(monkeypatch, {"default": model})
+    async with api_run_runtime(tmp_path, paths, app=app, config=config) as (_, journal, service):
+        row, _ = await journal.api_runs.submit("old", PERSON, PERSON, None, "general", "Work")
+        await _seed_recovered_answer(config, paths, row, mode=mode)
+        if mode == "retained" or mode.endswith("unreadable"):
+            monkeypatch.setattr(ConversationStore, "run_provider_calls", _unreadable_predecessors)
+        set_month_spend(monitor, {})
+        await service.start()
+        live = service.live(row.id)
+        assert live is not None
+        await asyncio.wait_for(live.task, 8)
+        ended = await wait_ended(journal.api_runs, row)
+        assert ended.state == "completed", ended.error
+        assert ended.output == "A result."
+        assert not model.requests
+        known = not mode.endswith("unreadable")
+        expected = 0.625 if mode == "ledger-enriched" else 0.5
+        assert ended.cost_usd == (pytest.approx(expected) if known else None)
+        exact_budget = known and mode != "ledger-enriched"
+        assert monitor._spend_usd(PERSON) == pytest.approx(0.5 if exact_budget else 0)
+        assert monitor._wake.is_set() is not exact_budget
+        await monitor._scan(requested=True)
+        assert monitor._spend_usd(PERSON) == pytest.approx(0.5)
+
+
+async def _seed_recovered_answer(config: Config, paths: RuntimePaths, row: ApiRun, *, mode: str) -> None:
+    """Persist a saved answer and independently populate its predecessor ledger and replay views."""
+    identity = api_execution_identity("general", PERSON, row.session_id, paths)
+    storage = create_session_storage("general", config, paths, identity)
+    session = ConversationSession(kind="agent", session_id=row.session_id, owner_id="general")
+    metrics = RunMetrics()
+    metrics.add(usage(250_000, 0), model_id=IDENTITY.id, provider=IDENTITY.provider)
+
+    call = ProviderCall(
+        provider_attempt_id="first",
+        run_id="first",
+        provider=IDENTITY.provider,
+        model_id=IDENTITY.id,
+        started_at=datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0).timestamp(),
+        duration_ms=100,
+        outcome="completed",
+        tokens=metrics.tokens,
+    )
+    first = RunRecord(
+        run_id="first",
+        agent_id="general",
+        session_id=row.session_id,
+        user_id=PERSON,
+        status=RunStatus.completed,
+        metrics=metrics,
+        provider_calls=[call],
+        metadata={MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [row.id]},
+    )
+    replay = first
+    if mode == "ledger-enriched":
+        extra = replace(call, provider_attempt_id="extra", outcome="failed", cost_usd=0.125, tokens=None)
+        first = replace(first, provider_calls=[call, extra])
+    elif mode == "partial-unreadable":
+        half = replace(call, tokens=usage(125_000, 0).tokens)
+        first = replace(first, provider_calls=[half, replace(half, provider_attempt_id="second")])
+    await persist_to(storage, session, replays=lambda _: False)(first)
+    if mode.startswith("omitted"):
+        replay = replace(first, provider_calls=[])
+    elif mode == "partial-unreadable":
+        replay = replace(first, provider_calls=first.provider_calls[:1])
+    elif mode.startswith("incomplete"):
+        replay = replace(first, metadata={**(first.metadata or {}), PROVIDER_CALLS_INCOMPLETE: True})
+    assert storage.save_run(session, replay, record_usage=False) == "written"
+    final = replace(
+        first,
+        run_id="final",
+        content="A result.",
+        provider_calls=[replace(call, provider_attempt_id="final", run_id="final", started_at=call.started_at + 1)],
+        metadata={
+            **(first.metadata or {}),
+            PRIOR_USAGE_BY_RUN_METADATA_KEY: {first.run_id: metrics.to_dict()},
+        },
+    )
+    await persist_to(storage, session)(final)
 
 
 @pytest.mark.asyncio

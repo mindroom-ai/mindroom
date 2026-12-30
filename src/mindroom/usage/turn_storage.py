@@ -8,12 +8,12 @@ from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, TeamRunRecord
 from mindroom.llm.usage import Decoded
 from mindroom.logging_config import get_logger
 from mindroom.session_storage.lanes import run_session_storage_operation
-from mindroom.usage.turn import dispatch_order, predecessor_run_ids
+from mindroom.usage.turn import dispatch_order, predecessor_run_ids, retained_predecessor_calls
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Mapping
+    from collections.abc import Callable, Collection, Mapping, Sequence
 
-    from mindroom.llm.runs import AnyRunRecord, ProviderCalls
+    from mindroom.llm.runs import AnyRunRecord, ProviderCalls, RunRecord
     from mindroom.session_storage.store import ConversationStore
 
 __all__ = ["prior_approval_provider_calls", "prior_provider_calls", "read_prior_provider_calls"]
@@ -39,14 +39,15 @@ def read_prior_provider_calls(
     run_ids: Collection[str],
     *,
     include_members: bool,
+    retained_runs: Sequence[RunRecord] = (),
 ) -> Decoded[ProviderCalls]:
-    """Best-effort read of named predecessor attempts inside an already open storage lane."""
+    """Read the ledger first: it can hold attempts absent from otherwise complete replay rows."""
     try:
         evidence = store.run_provider_calls(session_id, tuple(run_ids), include_members=include_members)
         return Decoded(tuple(sorted(evidence.value, key=dispatch_order)), evidence.complete)
     except Exception:
         logger.exception("prior_provider_calls_unavailable", session_id=session_id)
-        return Decoded((), False)
+        return retained_predecessor_calls(retained_runs, run_ids)
 
 
 async def prior_provider_calls(

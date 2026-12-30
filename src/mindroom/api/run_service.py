@@ -273,7 +273,7 @@ async def _recover(row: ApiRun, config: Config, paths: RuntimePaths, paused: Run
         records = recovered.records
         zero_dispatch_roots = frozenset(record.run_id for record in records if _zero_dispatch_checkpoint(record))
         latest = records[-1] if records else RunRecord(run_id=row.id)
-        # Empty retries have ledger entries but no replay rows. Keep the latest run's own calls on its record.
+        # Keep the latest run's own calls on its record. Empty retries may only exist in the ledger.
         predecessors = {record.run_id for record in records[:-1]}
         for record in records:
             predecessors.update(predecessor_run_ids(record.metadata))
@@ -281,7 +281,13 @@ async def _recover(row: ApiRun, config: Config, paths: RuntimePaths, paused: Run
         # Setup-only checkpoints have no usage row to recover.
         predecessors.difference_update(zero_dispatch_roots)
         if predecessors:
-            prior = read_prior_provider_calls(store, session_id, predecessors, include_members=False)
+            prior = read_prior_provider_calls(
+                store,
+                session_id,
+                predecessors,
+                include_members=False,
+                retained_runs=records[:-1],
+            )
             latest = replace(latest, prior_provider_calls=prior)
         return recovered, latest, zero_dispatch_roots
 
