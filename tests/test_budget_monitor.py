@@ -575,7 +575,7 @@ async def test_reconciliation_interval_schedules_scans_and_finished_replies_do_n
     scans = _Scans(monkeypatch, {ALICE: 1.0})
     replies_only, _current = _monitor(tmp_path, _config(), tick_seconds=0.01)
     await replies_only.sync(_config())
-    await _until(lambda: scans.calls == 1)
+    await _until(lambda: replies_only.status().snapshot is not None)
 
     for _ in range(5):
         replies_only.response_finished(ALICE, 1.0, OCTOBER)
