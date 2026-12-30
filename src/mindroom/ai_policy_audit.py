@@ -20,7 +20,7 @@ from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.knowledge import KnowledgeRerankerConfig
 from mindroom.config.personal_agents import AI_ZONE, apply_user_overrides
 from mindroom.config.resolution import memory_backend, memory_search, team_uses_mem0
-from mindroom.embeddings.embedder_health import semantic_embedder_configured
+from mindroom.embeddings.health_state import semantic_embedder_configured
 from mindroom.history.policy import static_compaction_fallbacks
 from mindroom.matrix_identifiers import authored_rooms_match
 from mindroom.providers.key_checks import authored_gemini_upload_endpoint, authored_model_endpoint
