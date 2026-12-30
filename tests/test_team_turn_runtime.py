@@ -1432,7 +1432,15 @@ async def test_unbudgeted_team_approval_fold_keeps_the_task_verbatim(
         approval_rules=_TOUCH_NEEDS_APPROVAL,
         context_window=16_000,
     )
-    install_model_providers(monkeypatch, {"summary": summary_model("Folded earlier context.")})
+    install_model_providers(
+        monkeypatch,
+        {
+            "summary": summary_model(
+                "## Goal\nReport the forecast's daily high temperature in Celsius.\n\n"
+                "## Progress\nThe team leader delegated the forecast lookup to the checker.",
+            ),
+        },
+    )
     request = _request("Check the forecast and report the high in Celsius.")
 
     async with _approving_team_bot(team, streaming=False) as (bot, cards):
