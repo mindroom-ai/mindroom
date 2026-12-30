@@ -7,8 +7,8 @@ from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol
 
+from mindroom.approval.card_actions import is_process_active_approval_card
 from mindroom.approval.inbound import maybe_handle_tool_approval_reply
-from mindroom.approval.tool_approval import is_process_active_approval_card
 from mindroom.coalescing.batch import (
     CoalescingKey,
     PendingEvent,
@@ -20,6 +20,7 @@ from mindroom.coalescing.ingress_ticket import IngressTicket
 from mindroom.coalescing.policy import submission_marker_from_source
 from mindroom.commands.parsing import CommandType, command_input
 from mindroom.config.judgment_resolution import participation as agent_participation
+from mindroom.constants import INTERACTIVE_ANSWER_TARGET_KEY
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_handoff import (
     DispatchEvent,
@@ -59,7 +60,6 @@ from mindroom.matrix.room_membership import ensure_room_membership_synced
 from mindroom.matrix.thread_membership import RelatedEventUnavailableError, ThreadMembershipLookupError
 from mindroom.matrix.transport_progress import is_unfinished_reply
 from mindroom.matrix_content_keys import ROUTE_REVISION_KEY, ROUTE_TEAM_OWNER_KEY
-from mindroom.mid_turn import mid_turn_mode
 from mindroom.model_selection import model_selection_names_runtime, model_selection_targets_other_runtime
 from mindroom.thread_utils import (
     analyze_message_mentions,
@@ -68,6 +68,7 @@ from mindroom.thread_utils import (
 from mindroom.timing import (
     attach_dispatch_pipeline_timing,
     create_dispatch_pipeline_timing,
+    elapsed_ms_since,
     emit_elapsed_timing,
     event_timing_scope,
     get_dispatch_pipeline_timing,
@@ -276,13 +277,20 @@ class TurnIngress:
                 conversations.hold_interrupted_replay(ticket.claim, room.room_id, event.event_id)
         # A message for someone else, or one the room's reply mode leaves to nobody, must not cut this agent's running
         # response short or show that it waits for this agent.
-        may_be_for_me = not self.deps.turn_policy.not_for_this_agent(room, event.source, target, envelope)
+        mode = facts.mid_turn_mode(event)
+        may_be_for_me = not self.deps.turn_policy.not_for_this_agent(
+            room,
+            event.source,
+            target,
+            envelope,
+            steering=conversations.is_requester_steer(envelope, mode),
+        )
         if may_be_for_me:
             ticket.notice = conversations.reserve_waiting_human_message(
                 target=target,
                 response_envelope=envelope,
                 mentions_nobody=self._mentions_another_participant(room, event.source, facts) is None,
-                mode=mid_turn_mode(event.source.get("content")),
+                mode=mode,
                 visible_event_ids=facts.routed_event_ids or None,
             )
         await self._enqueue_for_dispatch(
@@ -353,6 +361,8 @@ class TurnIngress:
                     source_event_id=prepared_event.event_id,
                 )
                 return TurnDispatchOutcome.DEFERRED
+        if facts.trusted_user_relay and isinstance(content, dict) and INTERACTIVE_ANSWER_TARGET_KEY in content:
+            return TurnDispatchOutcome.INTENTIONALLY_IGNORED
         command_text = dispatch_prompt_for_event(prepared_event)
         is_command = command_for(facts, command_text) is not None
         if (
@@ -491,7 +501,14 @@ class TurnIngress:
             event_source=event.source,
         )
         envelope = self.deps.resolver.build_envelope(event=event, facts=pending_event.facts, target=target)
-        if self.deps.turn_policy.not_for_this_agent(room, event.source, target, envelope):
+        mode = pending_event.facts.mid_turn_mode(event)
+        if self.deps.turn_policy.not_for_this_agent(
+            room,
+            event.source,
+            target,
+            envelope,
+            steering=conversations.is_requester_steer(envelope, mode),
+        ):
             if (notice := pending_event.notice) is not None:
                 if notice.active:
                     notice.release()
@@ -507,7 +524,7 @@ class TurnIngress:
                 response_envelope=envelope,
                 mentions_nobody=mentions_nobody,
                 # The gate kept the mode the message was sent with on its edited content.
-                mode=mid_turn_mode(event.source.get("content")),
+                mode=mode,
                 visible_event_ids=pending_event.facts.routed_event_ids or None,
             )
         else:
@@ -840,6 +857,8 @@ class TurnIngress:
             event_id=event.event_id,
             room_id=room.room_id,
         )
+        if dispatch_timing is not None:
+            dispatch_timing.note(diag_callback_to_tracker_ms=elapsed_ms_since(receipt_time, clock=time.monotonic))
         attach_dispatch_pipeline_timing(event.source, dispatch_timing)
         if ticket is None:
             ticket = self.reserve_prompt_ingress_order(

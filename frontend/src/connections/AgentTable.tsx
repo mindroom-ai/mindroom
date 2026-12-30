@@ -4,6 +4,7 @@ import { Input } from "@/components/ui/input";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { AgentTools, type AgentToolsProps } from "./AgentTools";
 import { AgentAvatar } from "./AgentAvatar";
+import { EncryptedRooms } from "./EncryptedRooms";
 import {
   DirectoryDisclosure,
   IssueBadge,
@@ -78,13 +79,22 @@ function AgentSummary({ agent }: { agent: AgentConnections }) {
 function AgentDetails(props: AgentToolsProps) {
   const { agent } = props;
   const services = agent.egress_services;
-  const { navigation } = useConnectionsHost();
+  const { navigation, agentDevice } = useConnectionsHost();
   return (
     <section
       id={`agent-tools-${agent.agent_name}`}
       aria-labelledby={`agent-${agent.agent_name}`}
     >
       <AgentTools {...props} />
+      {agentDevice &&
+        !agent.is_shared &&
+        agent.tools.some(({ name }) => name === "matrix_user") && (
+          <EncryptedRooms
+            agent={agent.agent_name}
+            name={props.agentLabel}
+            host={agentDevice}
+          />
+        )}
       {Array.isArray(services) && (
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-border/60 px-4 py-3">
           <h3 className="text-sm font-medium">API keys and accounts</h3>

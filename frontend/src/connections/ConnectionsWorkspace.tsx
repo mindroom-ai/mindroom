@@ -23,6 +23,7 @@ import { cn } from "@/lib/utils";
 import { AgentsPanel, useAgentCatalog } from "./AgentsPanel";
 import {
   ConnectionsHostContext,
+  type AgentDeviceHost,
   type ConnectionsView,
   type NavigateConnections,
   type OpenExternalLink,
@@ -32,6 +33,7 @@ import { useConnectionsConsent } from "./ConnectionsConsent";
 import { ContactsPanel } from "./ContactsPanel";
 import { EgressCredentialsPanel } from "./EgressCredentialsPanel";
 import { ExternalApps, McpSelectionFeedback } from "./ExternalApps";
+import { MatrixAccount, type MatrixAccountOptions } from "./MatrixAccount";
 import { ModelAccountsPanel, useModelAccounts } from "./ModelAccountsPanel";
 import { adaptConnectionsRequest, type ConnectionsRequest } from "./request";
 import type { ConnectionsIdentity } from "./types";
@@ -46,6 +48,8 @@ export interface ConnectionsWorkspaceProps {
   view: ConnectionsView;
   navigate: NavigateConnections;
   agentName?: string;
+  agentDevice?: AgentDeviceHost;
+  matrixAccount?: MatrixAccountOptions;
   onBack: () => void;
   serverPicker?: ReactNode;
   browserAction?: ReactNode;
@@ -116,6 +120,8 @@ export function ConnectionsWorkspace(props: ConnectionsWorkspaceProps) {
 
 function WorkspaceScope({
   request,
+  agentDevice,
+  matrixAccount,
   onExternalLink,
   ...layoutProps
 }: WorkspaceScopeProps) {
@@ -147,6 +153,7 @@ function WorkspaceScope({
     <ConnectionsHostContext
       value={{
         request: send,
+        agentDevice,
         connect,
         authFlow: "return-code",
         subscribeConnected,
@@ -155,7 +162,12 @@ function WorkspaceScope({
         navigation: { keysEnabled: identity.egress_enabled, navigate },
       }}
     >
-      <WorkspaceLayout {...layoutProps} dialog={dialog} heading={heading} />
+      <WorkspaceLayout
+        {...layoutProps}
+        dialog={dialog}
+        heading={heading}
+        overviewEntry={matrixAccount && <MatrixAccount {...matrixAccount} />}
+      />
     </ConnectionsHostContext>
   );
 }
@@ -172,11 +184,16 @@ export function WorkspaceLayout({
   preferenceScope,
   dialog,
   notice,
+  overviewEntry,
   heading: sectionHeading,
-}: Omit<WorkspaceScopeProps, "request" | "onExternalLink" | "onBack"> & {
+}: Omit<
+  WorkspaceScopeProps,
+  "request" | "onExternalLink" | "onBack" | "matrixAccount"
+> & {
   onBack?: () => void;
   dialog?: ReactNode;
   notice?: ReactNode;
+  overviewEntry?: ReactNode;
   heading?: RefObject<HTMLHeadingElement | null>;
 }) {
   const localHeading = useRef<HTMLHeadingElement>(null);
@@ -393,6 +410,7 @@ export function WorkspaceLayout({
                   </p>
                 )}
               </header>
+              {active === "agents" && !scopedAgentName && overviewEntry}
               {active === "agents" && mcp.error && (
                 <McpSelectionFeedback mcp={mcp} />
               )}

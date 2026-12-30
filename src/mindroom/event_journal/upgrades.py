@@ -16,6 +16,7 @@ from .legacy_approval_failures import upgrade_failure_kind
 from .legacy_approval_records import upgrade_approval_records
 from .legacy_response_attempts import upgrade_continuation_identity
 from .legacy_schema import (
+    upgrade_hydration_recovery_revision,
     upgrade_hydration_walk_version,
     upgrade_legacy_journal,
     upgrade_outbox_reply_rows,
@@ -102,10 +103,36 @@ def _upgrade_projected_event_type(transaction: Transaction, inspector: SchemaIns
     transaction.execute("ALTER TABLE unresolved_edits_with_type RENAME TO unresolved_edits")
 
 
+# LEGACY_COMPAT: room tenures written without a history import counter.
+# Legacy format: room_membership had no history_generation column.
+# Last legacy release: v2026.12.655, before room history sharing.
+# Handling: add the column in place; existing rooms have not consumed any imports.
+# Coverage: tests/test_journal_upgrade_boundary.py::test_upgrade_adds_room_history_generation.
+def _upgrade_history_generation(transaction: Transaction, inspector: SchemaInspector) -> None:
+    columns = inspector.columns("room_membership")
+    if columns and "history_generation" not in columns:
+        transaction.execute("ALTER TABLE room_membership ADD COLUMN history_generation BIGINT NOT NULL DEFAULT 0")
+
+
+# LEGACY_COMPAT: persistent goals written before requester-only waits.
+# Legacy format: conversation_goals stored event waits and pauses without a receipt boundary.
+# Last legacy release: v2026.12.671 (branch point 64f105fb667765a09734280b920ef33742db17bd).
+# The replacement is unreleased; recovery checks for the column, not a release tag.
+# Handling: add nullable receipt and reply-sequence boundaries; do not reclassify existing waits or alter paused goals.
+# Coverage: tests/test_journal_upgrade_boundary.py::test_upgrade_preserves_legacy_goal_states.
+def _upgrade_goal_wait_receipt(transaction: Transaction, inspector: SchemaInspector) -> None:
+    columns = inspector.columns("conversation_goals")
+    if columns and "requester_wait_after_receipt" not in columns:
+        transaction.execute("ALTER TABLE conversation_goals ADD COLUMN requester_wait_after_receipt BIGINT")
+    if columns and "requester_wait_reply_sequence" not in columns:
+        transaction.execute("ALTER TABLE conversation_goals ADD COLUMN requester_wait_reply_sequence BIGINT")
+
+
 type _JournalUpgrade = Callable[[Transaction, SchemaInspector], None]
 
 _JOURNAL_UPGRADES: tuple[_JournalUpgrade, ...] = (
     upgrade_legacy_journal,
+    upgrade_hydration_recovery_revision,
     upgrade_hydration_walk_version,
     upgrade_outbox_reply_rows,
     upgrade_outbox_response_intent,
@@ -117,6 +144,8 @@ _JOURNAL_UPGRADES: tuple[_JournalUpgrade, ...] = (
     _upgrade_turn_media_provenance,
     _upgrade_source_disposition,
     _upgrade_projected_event_type,
+    _upgrade_history_generation,
+    _upgrade_goal_wait_receipt,
 )
 
 

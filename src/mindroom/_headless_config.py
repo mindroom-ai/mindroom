@@ -21,7 +21,7 @@ from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.constants import resolve_runtime_paths
 from mindroom.hooks.decorators import get_hook_metadata
 from mindroom.logging_config import use_library_logging
-from mindroom.matrix.state import matrix_state_for_runtime
+from mindroom.matrix.state import has_real_matrix_accounts
 from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.authoring import Toolkit
@@ -209,10 +209,7 @@ def _problems(
         problems.append("administrators is empty; add the requester to it")
     elif requester_id not in config.administrators:
         problems.append(f"requester {requester_id!r} is not in administrators")
-    if any(
-        account.password or account.access_token
-        for account in matrix_state_for_runtime(runtime_paths).accounts.values()
-    ):
+    if has_real_matrix_accounts(runtime_paths):
         problems.append(
             f"storage {runtime_paths.storage_root} holds a MindRoom instance's Matrix accounts; "
             "give headless runs a storage of their own",

@@ -118,8 +118,8 @@ def test_an_empty_media_list_adds_nothing_to_a_message_estimate() -> None:
 
 
 def test_history_estimate_projects_bounded_viewed_images_without_mutating_session() -> None:
-    """The planner sizes the same bounded newest-first media replay a request sends."""
-    messages = [_viewed_image_message(index) for index in range(6)]
+    """The planner sizes the same batch-pruned media replay a request sends."""
+    messages = [_viewed_image_message(index) for index in range(10)]
     session = _session("viewed-images", runs=[_completed_run("run-1", messages=messages)])
     before = deepcopy(session)
     model = _RecordingModel([])
@@ -132,8 +132,8 @@ def test_history_estimate_projects_bounded_viewed_images_without_mutating_sessio
 
     [request] = [sized for sized in model.sized if sized.messages]
     replayed_ids = [image.id for message in request.messages for image in message.images or []]
-    assert replayed_ids == ["mindroom_viewed_2", "mindroom_viewed_3", "mindroom_viewed_4", "mindroom_viewed_5"]
-    assert sum("omitted from replay" in str(message.content) for message in request.messages) == 2
+    assert replayed_ids == [f"mindroom_viewed_{index}" for index in range(5, 10)]
+    assert sum("omitted from replay" in str(message.content) for message in request.messages) == 5
     assert session == before
 
 
@@ -1190,6 +1190,7 @@ def test_plan_replay_that_fits_reduces_replay_for_non_authored_scope() -> None:
     assert replay_plan.mode == "limited"
     assert replay_plan.num_history_runs == 1
     assert replay_plan.num_history_messages is None
+    assert replay_plan.cut_to_fit
 
 
 @pytest.mark.asyncio
@@ -1427,6 +1428,7 @@ def test_a_history_size_that_fits_replays_even_where_the_summary_estimate_does_n
     )
 
     assert (plan.mode, plan.estimated_tokens) == ("configured", 4_000)
+    assert not plan.cut_to_fit
 
 
 def test_replay_planner_rejects_summary_that_exceeds_budget_without_changing_history() -> None:
@@ -1486,6 +1488,7 @@ def test_replay_planner_retains_fitting_summary_when_raw_history_cannot_fit() ->
     )
     assert plan.mode == "disabled"
     assert 0 < plan.estimated_tokens <= 100
+    assert plan.cut_to_fit
     assert session.summary.text == "Project facts"
 
 

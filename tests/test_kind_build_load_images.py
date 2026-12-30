@@ -79,8 +79,9 @@ def phase(name, *, after=(), alongside=()):
         detached.touch()
     if mode == "smoke-cancel" and name == "shell-reach":
         signal.signal(signal.SIGINT, signal.SIG_IGN)
-    (state / f"{name}.started").touch()
     try:
+        # A peer may cancel us as soon as this file exists, so cleanup must already be armed.
+        (state / f"{name}.started").touch()
         await_started(*alongside)
         if mode == "smoke-cancel" and name in {"instance", "compose", "shell-reach"}:
             if name == "instance":

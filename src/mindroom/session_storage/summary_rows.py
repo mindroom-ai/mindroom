@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.history.run_visibility import replays_in_scope
 from mindroom.history.types import (
+    HistoricalCheckpointBlockedError,
     HistoryScopeState,
     history_scope_state_from_metadata,
     owner_scope,
@@ -45,6 +46,7 @@ from mindroom.session_storage.redaction import (
 )
 from mindroom.session_storage.schema import NON_VISIBLE_RUN_STATUS_SQL, NON_VISIBLE_RUN_STATUS_VALUES
 from mindroom.session_storage.store import (
+    database_owner,
     delete_runs_in_transaction,
     ensure_session_row,
     is_removed,
@@ -55,7 +57,7 @@ from mindroom.session_storage.store import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.session_storage.redaction import LogKey
@@ -78,6 +80,7 @@ __all__ = [
     "legacy_event_ids",
     "read_fold_basis",
     "read_prefix_proof",
+    "redaction_candidates",
     "retire",
     "summarized_tool_call_ids",
 ]
@@ -131,6 +134,7 @@ class FoldBasis:
     summary: str | None
     runs: tuple[AnyRunRecord, ...]
     pruned_tool_outputs: dict[str, int]
+    has_paused_run: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -280,11 +284,13 @@ def read_fold_basis(storage: ConversationStore, *, session: ConversationSession)
             if loaded is not None
             else {}
         )
+        has_paused_run = _has_paused_run(connection, names, session_id)
     return FoldBasis(
         proof=StoredPrefixProof(based_on=based_on, covered=tuple(covered)),
         summary=latest_summary,
         runs=runs,
         pruned_tool_outputs=pruned_tool_outputs,
+        has_paused_run=has_paused_run,
     )
 
 
@@ -387,11 +393,17 @@ def append_summary(
     fold: Fold | None = None,
     session: ConversationSession | None = None,
     initial_session: ConversationSession | None = None,
+    checkpoint_for: tuple[str, str | None] | None = None,
+    checkpoint_allowed: Callable[[], bool] | None = None,
 ) -> int | None:
-    """Append one summary row after the newest covered run, unless ``proof`` went stale; return its id."""
+    """Append a summary unless its proof or fence failed; raise if a pause or reload blocks a historical checkpoint."""
     names = storage.names
 
+    fence_run = (fold.run.run_id, fold.run.parent_run_id) if fold is not None else checkpoint_for
+
     def write(connection: Connection) -> tuple[int | None, bool]:
+        if fence_run is not None and is_removed(connection, names, session_id, *fence_run):
+            return None, False
         validated = _validate_prefix_proof(connection, names, session_id=session_id, scope_key=scope_key, proof=proof)
         if validated is None:
             return None, False
@@ -399,8 +411,6 @@ def append_summary(
         empty = [] if isinstance(connection, PostgresSession) else None
         provenance = (None, empty, empty)
         if fold is not None:
-            if is_removed(connection, names, session_id, fold.run.run_id, fold.run.parent_run_id):
-                return None, False
             live = fold.run.metadata
             # The running run's events count even when it later ends paused, cancelled, or failed.
             run_metadata.append(live)
@@ -413,6 +423,12 @@ def append_summary(
         created = initial_session is not None and ensure_session_row(connection, names, initial_session) is not None
         column, value = stamp(connection)
         event_ids, seen = summary_event_sets(run_metadata)
+        # Recheck live config after the storage queue and transaction lock, without masking a stale proof.
+        if checkpoint_for is not None and (
+            _has_paused_run(connection, names, session_id)
+            or (checkpoint_allowed is not None and not checkpoint_allowed())
+        ):
+            raise HistoricalCheckpointBlockedError
         inserted = connection.execute(
             f"INSERT INTO {table(connection, names.log_summaries)} ({column}session_id, scope_key, through, summary, "  # noqa: S608
             "event_ids, seen_event_ids, created_at, fold_run_id, fold_event_ids, fold_seen_event_ids) "
@@ -531,6 +547,14 @@ def history_event_ids(
             (session_id, scope_key, session_id, scope_key),
         ).fetchall()
     return {row[0] for row in rows}
+
+
+def redaction_candidates(storage: ConversationStore, *, session_id: str) -> set[str]:
+    """Read the events a redaction could cut at without loading any runs' messages."""
+    names = storage.names
+    with storage.transaction(write=False) as connection:
+        scope = database_owner(connection, names)
+        return read_redaction_basis(connection, names, session_id=session_id, scope_key=scope.key).candidates()
 
 
 def cut_at_event(

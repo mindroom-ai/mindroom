@@ -2155,7 +2155,12 @@ def _offer_cut(
     if skipped_group is not None and not _proved_skip_cut(cut, skipped_group):
         return None
     if (missing := next((row for row in cut if not has_amendment_proof(row)), None)) is not None:
-        _close_amendments(connection, run.run_id, "rejected", f"Cannot verify the original request of n{missing.seq}.")
+        _close_amendments(
+            connection,
+            run.run_id,
+            "rejected",
+            f"Cannot verify the original request of {missing.public_id}.",
+        )
         return None
     seqs = [n.seq for n in cut if n.protected is not NodeProtection.SEALED]
     _set_protection(connection, run.run_id, seqs, NodeProtection.SEALED)

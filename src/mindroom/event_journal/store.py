@@ -20,12 +20,14 @@ from . import (
     approval_signals,
     interactive_questions,
     journal,
+    journal_rows,
     reads,
     replies,
     room_claims,
     tool_jobs,
     turn_rows,
 )
+from .api_runs import ApiRunStore
 from .approval_signals import ApprovalSignals
 from .goals import GoalStore
 from .identity import agent_of_principal
@@ -49,15 +51,14 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.interactive_models import InteractivePrompt, InteractiveSelection
-    from mindroom.turn_record import TurnRecord
     from mindroom.turn_restrictions import TurnRestrictions
 
     from .approval_continuations import ApprovalContinuation
     from .backend import Backend, Transaction, TransactionBackend
+    from .interactive_questions import AnswerableQuestion
     from .models import (
         AdmissionResult,
         InboundEvent,
-        ResponseRecoveryState,
         RoomMembershipPosition,
     )
     from .projection import ProjectedEvent
@@ -145,11 +146,7 @@ class PrincipalStore(
         restrictions: TurnRestrictions,
     ) -> TurnRestrictions:
         """Persist and return the combined restrictions for a pending job follow-up."""
-        return await self._write(journal.record_follow_up_turn_restrictions, event_id, restrictions)
-
-    async def response_recovery_state(self, turn_record: TurnRecord) -> ResponseRecoveryState:
-        """Read one response's durable handoff through the reserved recovery lane."""
-        return await self._recovery_read(journal.response_recovery_state, turn_record)
+        return await self._write(journal_rows.record_follow_up_turn_restrictions, event_id, restrictions)
 
     async def ingestion_membership_position(self, room_id: str) -> RoomMembershipPosition | None:
         """Return the producer position, or None until its first membership admission."""
@@ -231,6 +228,11 @@ class EventJournalStore:
         """The conversation slot is shared across all responders."""
         return GoalStore(self.backend)
 
+    @property
+    def api_runs(self) -> ApiRunStore:
+        """The journal tables owned by the detached run API."""
+        return ApiRunStore(self.backend)
+
     def principal(self, principal_id: str) -> PrincipalStore:
         """Return the bound view for one bot."""
         if not principal_id:
@@ -260,6 +262,23 @@ class EventJournalStore:
                 selection_key=selection_key,
                 source_event_id=source_event_id,
                 eligible_principal_ids=eligible_principal_ids,
+            ),
+        )
+
+    async def answerable_interactive_question(
+        self,
+        question_event_id: str,
+        *,
+        revision_event_id: str,
+        principal_ids: tuple[str, ...],
+    ) -> AnswerableQuestion | None:
+        """Return the named revision if it is still visible to its owner."""
+        return await self.backend.read(
+            partial(
+                interactive_questions.answerable_question,
+                question_event_id=question_event_id,
+                revision_event_id=revision_event_id,
+                principal_ids=principal_ids,
             ),
         )
 

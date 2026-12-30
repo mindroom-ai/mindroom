@@ -3100,6 +3100,53 @@
         "name"
       ]
     },
+    "GeminiDecisionsJudgmentConfig": {
+      "additionalProperties": false,
+      "description": "Use Gemini Decisions API probabilities.",
+      "properties": {
+        "tags": {
+          "default": [],
+          "description": "AI policy tags for this judgment backend",
+          "items": {
+            "type": "string"
+          },
+          "title": "Tags",
+          "type": "array"
+        },
+        "timeout_seconds": {
+          "default": 1.5,
+          "description": "Seconds to wait for the judgment before falling back",
+          "exclusiveMinimum": 0.0,
+          "maximum": 30.0,
+          "title": "Timeout Seconds",
+          "type": "number"
+        },
+        "provider": {
+          "const": "gemini_decisions",
+          "description": "Judge with the Gemini Decisions API",
+          "title": "Provider",
+          "type": "string"
+        },
+        "credentials_service": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Credential service holding the Gemini API key; defaults to the Google provider credential",
+          "title": "Credentials Service"
+        }
+      },
+      "required": [
+        "provider"
+      ],
+      "title": "GeminiDecisionsJudgmentConfig",
+      "type": "object"
+    },
     "GitHubEventSourceConfig": {
       "additionalProperties": false,
       "description": "Shared GitHub webhook event source configuration.",
@@ -3433,6 +3480,7 @@
     "JudgmentConfig": {
       "discriminator": {
         "mapping": {
+          "gemini_decisions": "#/$defs/GeminiDecisionsJudgmentConfig",
           "llm": "#/$defs/LLMJudgmentConfig",
           "openai_decisions": "#/$defs/OpenAIDecisionsJudgmentConfig",
           "typesafe": "#/$defs/TypeSafeJudgmentConfig"
@@ -3448,6 +3496,9 @@
         },
         {
           "$ref": "#/$defs/OpenAIDecisionsJudgmentConfig"
+        },
+        {
+          "$ref": "#/$defs/GeminiDecisionsJudgmentConfig"
         }
       ]
     },
@@ -4637,6 +4688,20 @@
       "title": "MatrixSyncConfig",
       "type": "object"
     },
+    "MatrixUserConfig": {
+      "additionalProperties": false,
+      "description": "Deployment settings for Matrix access as a personal agent's owner.",
+      "properties": {
+        "encrypted_rooms": {
+          "default": false,
+          "description": "Allow owners to enable encrypted rooms for matrix_user",
+          "title": "Encrypted Rooms",
+          "type": "boolean"
+        }
+      },
+      "title": "MatrixUserConfig",
+      "type": "object"
+    },
     "MemoryAutoFlushConfig": {
       "additionalProperties": false,
       "description": "Background memory auto-flush configuration.",
@@ -5421,7 +5486,7 @@
             "type": "object"
           },
           "default": {},
-          "description": "Per-user agent field overrides as YAML, such as model: opus, keyed by concrete Matrix user ID; each replaces the template field whole, so a list or object is not merged",
+          "description": "Per-user agent field overrides as YAML, such as model: opus, keyed by concrete Matrix user ID; each replaces the template field whole, so a list or object is not merged, except allow_ai_tags, which only narrows the template's",
           "title": "Users",
           "type": "object",
           "x-mindroom": {
@@ -5938,6 +6003,20 @@
         "default"
       ],
       "title": "ReasoningConfig",
+      "type": "object"
+    },
+    "RecallConfig": {
+      "additionalProperties": false,
+      "description": "Expose only the configured embedder, without giving the client access to MindRoom history.",
+      "properties": {
+        "enabled": {
+          "default": false,
+          "description": "Allow authorized Chat clients to use the configured embedder",
+          "title": "Enabled",
+          "type": "boolean"
+        }
+      },
+      "title": "RecallConfig",
       "type": "object"
     },
     "RerankerConfig": {
@@ -7713,6 +7792,20 @@
         "reference": "model"
       }
     },
+    "model_stage": {
+      "anyOf": [
+        {
+          "pattern": "^plugin:[a-z0-9_-]+$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Plugin model stage to apply to configured model requests",
+      "title": "Model Stage"
+    },
     "plugins": {
       "default": [],
       "description": "Plugin entries",
@@ -7874,6 +7967,13 @@
         }
       },
       "description": "Memory configuration"
+    },
+    "recall": {
+      "$ref": "#/$defs/RecallConfig",
+      "default": {
+        "enabled": false
+      },
+      "description": "Find anything embedding service"
     },
     "knowledge_graph": {
       "$ref": "#/$defs/KnowledgeGraphConfig",
@@ -8145,6 +8245,13 @@
         "expected_generation": null
       },
       "description": "Workflow run database settings, pinned at startup"
+    },
+    "matrix_user": {
+      "$ref": "#/$defs/MatrixUserConfig",
+      "default": {
+        "encrypted_rooms": false
+      },
+      "description": "Matrix access as an owner"
     },
     "matrix_sync": {
       "$ref": "#/$defs/MatrixSyncConfig",

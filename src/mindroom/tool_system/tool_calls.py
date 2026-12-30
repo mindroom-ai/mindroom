@@ -226,79 +226,6 @@ def _safe_traceback(error: BaseException, text_mask: Callable[[str], str] | None
     return sanitize_failure_text(formatted_traceback, max_length=_MAX_TRACEBACK_LENGTH)
 
 
-def _build_tool_failure_record(
-    *,
-    tool_name: str,
-    arguments: dict[str, object],
-    error: BaseException | str,
-    timing: ToolCallTiming,
-    agent_name: str | None,
-    channel: str | None,
-    room_id: str | None,
-    thread_id: str | None,
-    reply_to_event_id: str | None,
-    requester_id: str | None,
-    session_id: str | None,
-    correlation_id: str,
-    origin: BackgroundScriptToolOrigin | None = None,
-    text_mask: Callable[[str], str] | None = None,
-) -> _ToolCallRecord:
-    """Build one sanitized durable record for a failing tool call."""
-    return _ToolCallRecord(
-        timestamp=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-        tool_name=tool_name,
-        agent_name=agent_name,
-        channel=channel,
-        room_id=room_id,
-        thread_id=thread_id,
-        reply_to_event_id=reply_to_event_id,
-        requester_id=requester_id,
-        session_id=session_id,
-        correlation_id=correlation_id,
-        arguments=sanitize_failure_value(arguments),
-        success=False,
-        timing=timing,
-        **_error_record_fields(error, text_mask),
-        **_origin_record_fields(origin),
-    )
-
-
-def _build_tool_success_record(
-    *,
-    tool_name: str,
-    arguments: dict[str, object],
-    result: object,
-    timing: ToolCallTiming,
-    agent_name: str | None,
-    channel: str | None,
-    room_id: str | None,
-    thread_id: str | None,
-    reply_to_event_id: str | None,
-    requester_id: str | None,
-    session_id: str | None,
-    correlation_id: str,
-    origin: BackgroundScriptToolOrigin | None = None,
-) -> _ToolCallRecord:
-    """Build one sanitized durable record for a successful tool call."""
-    return _ToolCallRecord(
-        timestamp=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-        tool_name=tool_name,
-        agent_name=agent_name,
-        channel=channel,
-        room_id=room_id,
-        thread_id=thread_id,
-        reply_to_event_id=reply_to_event_id,
-        requester_id=requester_id,
-        session_id=session_id,
-        correlation_id=correlation_id,
-        arguments=sanitize_failure_value(arguments),
-        success=True,
-        timing=timing,
-        result=sanitize_failure_value(result),
-        **_origin_record_fields(origin),
-    )
-
-
 def _error_record_fields(error: BaseException | str, text_mask: Callable[[str], str] | None = None) -> dict[str, str]:
     """Return what a failure record says about its cause: the error's type, message, and traceback, or the text alone.
 
@@ -648,11 +575,9 @@ def record_tool_failure(
     ``error`` is the exception the call raised, or the text of the failed outcome it answered with.
     ``text_mask`` masks scoped secrets in the rendered failure before general redaction and truncation.
     """
-    record = _build_tool_failure_record(
+    record = _ToolCallRecord(
+        timestamp=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         tool_name=tool_name,
-        arguments=arguments,
-        error=error,
-        timing=timing,
         agent_name=agent_name,
         channel=channel,
         room_id=room_id,
@@ -661,8 +586,11 @@ def record_tool_failure(
         requester_id=requester_id,
         session_id=session_id,
         correlation_id=correlation_id,
-        origin=origin,
-        text_mask=text_mask,
+        arguments=sanitize_failure_value(arguments),
+        success=False,
+        timing=timing,
+        **_error_record_fields(error, text_mask),
+        **_origin_record_fields(origin),
     )
     return _persist_tool_call_record(record, runtime_paths, outcome="failure")
 
@@ -685,11 +613,9 @@ def record_tool_success(
     origin: BackgroundScriptToolOrigin | None = None,
 ) -> _ToolCallRecord:
     """Persist one sanitized tool success record when runtime paths are available."""
-    record = _build_tool_success_record(
+    record = _ToolCallRecord(
+        timestamp=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         tool_name=tool_name,
-        arguments=arguments,
-        result=result,
-        timing=timing,
         agent_name=agent_name,
         channel=channel,
         room_id=room_id,
@@ -698,6 +624,10 @@ def record_tool_success(
         requester_id=requester_id,
         session_id=session_id,
         correlation_id=correlation_id,
-        origin=origin,
+        arguments=sanitize_failure_value(arguments),
+        success=True,
+        timing=timing,
+        result=sanitize_failure_value(result),
+        **_origin_record_fields(origin),
     )
     return _persist_tool_call_record(record, runtime_paths, outcome="success")

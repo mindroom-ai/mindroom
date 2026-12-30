@@ -80,16 +80,15 @@ THREAD_PATH = f"/_matrix/client/v1/rooms/{ROOM}/relations/$root/m.thread"
 # An alias, which the homeserver's directory resolves.
 ALIAS = "#planning:example.com"
 DIRECTORY_PATH = f"{CLIENT}/directory/room/{ALIAS}"
-ENCRYPTED = "The room is encrypted, and nothing is sent as your owner into an encrypted room."
 REACTION_KEY = "emoji must be one emoji, at most 8 characters and without spaces."
 MEGOLM = {"algorithm": "m.megolm.v1.aes-sha2"}
 # What a send to Bob, who has no DM with the owner, answers.
 NO_DM = (
-    f"There is no DM with {BOB} yet. Your owner can start one in their Matrix client, "
+    f"There is no DM with {BOB} yet. The requester can start one in their Matrix client, "
     "or you can make a room with create_room, invite them, and send to that room."
 )
 ROOM_UNCONFIRMED = (
-    "The homeserver did not confirm the room. It may have been made: list your owner's rooms before making it again."
+    "The homeserver did not confirm the room. It may have been made: list the requester's rooms before making it again."
 )
 UNCONFIRMED = "The homeserver did not confirm the message. It may have been sent: read the room before sending again."
 
@@ -562,7 +561,7 @@ async def test_an_ephemeral_attachment_is_named_as_such(
 
     assert json.loads(result) == error_result(
         "send",
-        "Attachment att_media has no stored file and cannot be sent as your owner.",
+        "Attachment att_media has no stored file and cannot be sent as the requester.",
     )
     assert homeserver.requests == []
 
@@ -633,7 +632,6 @@ async def _approve(
             continuation,
             paused_answer=PausedAnswer(text=paused.response_text, tool_trace=paused.tool_trace),
             tool_context=turn,
-            tool_trace_collector=[],
             quiet=False,
             progress=None,
             system_enrichment_items=(),
@@ -775,7 +773,9 @@ async def test_nothing_is_sent_into_an_encrypted_room(
 
     result = await _write(config, paths, homeserver, room_id=ROOM, **arguments)
 
-    assert result == error_result(arguments["action"], ENCRYPTED)
+    assert result == error_result(arguments["action"], "The room is encrypted.") | {
+        "encrypted_rooms": "The Matrix device service is not running. An administrator has to set this up first.",
+    }
     assert _changes(homeserver) == []
 
 
@@ -798,6 +798,7 @@ async def test_an_unreadable_encryption_state_counts_as_encrypted(
 
     assert result["status"] == "error"
     assert result["message"].startswith("Nothing was sent: whether the room is encrypted could not be read (")
+    assert "encrypted_rooms" not in result
     assert _changes(homeserver) == []
 
 
@@ -833,7 +834,7 @@ async def test_edit_and_redact_refuse_another_persons_event(
 
     assert result == error_result(
         arguments["action"],
-        f"Only your owner's own events can be changed, and $theirs was sent by {BOB}.",
+        f"Only the requester's own events can be changed, and $theirs was sent by {BOB}.",
     )
     assert _changes(homeserver) == []
 
@@ -1207,7 +1208,7 @@ async def test_join_leave_invite_create_room(config: Config, paths: RuntimePaths
 
     assert results == [
         ok_result("join", room_id=ROOM),
-        ok_result("invite", room_id=ROOM),
+        ok_result("invite", room_id=ROOM, note="This invite does not share encrypted history."),
         ok_result("leave", room_id=OTHER_ROOM),
         ok_result("create_room", room_id="!trip:example.com"),
     ]
@@ -1454,7 +1455,7 @@ async def test_each_write_leaves_one_audit_line_without_the_text(
         "event_id": "$sent",
         "attachments": 0,
     }
-    assert (refused["status"], refused["error"]) == ("error", ENCRYPTED)
+    assert (refused["status"], refused["error"]) == ("error", "The room is encrypted.")
     assert all("secret plan" not in str(entry) for entry in logs)
 
 

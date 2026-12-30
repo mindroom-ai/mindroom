@@ -195,7 +195,8 @@ def test_membership_config_mutations_require_platform_administrator(
             ),
         )
 
-    assert all("platform administrator" in result for result in results)
+    refusal = f"{_PLATFORM_ADMIN_REQUIRED_MESSAGE}\n\nChanges were NOT applied."
+    assert results == (refusal, refusal, refusal)
     assert config_path.read_text(encoding="utf-8") == original
 
 

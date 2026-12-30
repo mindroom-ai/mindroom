@@ -1811,7 +1811,7 @@ def _write_hook_plugins_config(
 ) -> None:
     """Write the config file of the plugin reload tests: one agent and ``plugin_entries`` in order."""
     config_data = {
-        "models": {"default": {"provider": "anthropic", "id": "claude-sonnet-5-5"}},
+        "models": {"default": {"provider": "anthropic", "id": "claude-sonnet-5-6"}},
         "router": {"model": "default"},
         "agents": {"assistant": {"display_name": "Assistant", "role": role, "model": "default", "rooms": ["lobby"]}},
         "administrators": ["@owner:localhost"],
@@ -2657,6 +2657,24 @@ def test_config_update_plan_applies_live_entity_edits_without_restarting(
 
     assert plan.restart == set()
     assert plan.live_updated == {entity}
+
+
+def test_config_update_plan_applies_one_users_ai_zone_without_restarting(tmp_path: Path) -> None:
+    """A user override's zone reaches that user's running agent through the live config."""
+    paths = test_runtime_paths(tmp_path)
+    entry = personal_agent_entry()
+    _append_personal_agent_roster_entry(paths, entry)
+    data = deepcopy(PERSONAL_AGENTS_BASE)
+    data["personal_agents"]["mind"]["users"] = {entry.user_id: {"allow_ai_tags": ["local"]}}
+    unzoned = validate_config_with_runtime(deepcopy(PERSONAL_AGENTS_BASE), paths)
+    zoned = validate_config_with_runtime(data, paths)
+    bots = {name: AsyncMock(running=True) for name in (ROUTER_AGENT_NAME, entry.agent_name)}
+
+    for current, new in ((unzoned, zoned), (zoned, unzoned)):
+        plan = build_config_update_plan(current_config=current, new_config=new, bots=bots)
+
+        assert plan.restart == set()
+        assert plan.live_updated == {entry.agent_name}
 
 
 def test_config_update_plan_reconciles_the_rooms_of_an_agent_whose_contacts_are_set_or_removed() -> None:
@@ -3931,7 +3949,6 @@ async def test_replaced_runtime_refuses_deferred_response_without_matrix_io(
             _reply_request(bot.agent_name),
         ),
         name="test_reload_admission_race",
-        recovery_proof_ready=lambda: False,
         room_id="!room:example.org",
     )
     try:

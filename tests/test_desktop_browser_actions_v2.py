@@ -23,6 +23,7 @@ from playwright.async_api import async_playwright
 
 from mindroom.browser import cdp_targeting, page_snapshot
 from mindroom.browser.browser_settle import (
+    _DOM_QUIET_JS,
     _MAX_SETTLE_MS,
     DEFAULT_SETTLE_MAX_WAIT_MS,
     _settle_after_action,
@@ -828,7 +829,10 @@ async def test_host_screenshot_preserves_full_resolution_artifact_on_disk(tmp_pa
             await browser.close()
 
 
-async def test_act_settle_waits_for_delayed_spa_dom_mutation_and_keeps_static_clicks_fast(tmp_path: Path) -> None:
+async def test_act_settle_waits_for_delayed_spa_dom_mutation_and_keeps_static_clicks_fast(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Post-action settle waits for ~150ms SPA fetch and chained DOM updates before returning observation='snapshot'."""
 
     async def delayed_api(_request: web.Request) -> web.Response:
@@ -897,10 +901,23 @@ async def test_act_settle_waits_for_delayed_spa_dom_mutation_and_keeps_static_cl
         )
         assert "Chained DOM Ready" in str(chain_res.payload["snapshot"])
 
-        t0 = time.monotonic()
-        await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": static_ref}})
-        elapsed_ms = (time.monotonic() - t0) * 1000
-        assert elapsed_ms < 500
+        # The page tells why its settle wait ended, so a slow machine can't look like a wait that hit the cap.
+        page = provider.registry.tabs[target_id].page
+        evaluate = page.evaluate
+        settle_ends: list[str] = []
+
+        async def record_settle_end(expression: str, arg: Any = None) -> Any:  # noqa: ANN401
+            result = await evaluate(expression, arg)
+            if expression == _DOM_QUIET_JS:
+                settle_ends.append(result)
+            return result
+
+        monkeypatch.setattr(page, "evaluate", record_settle_end)
+        await provider.execute(
+            "act",
+            {"targetId": target_id, "settleMs": _MAX_SETTLE_MS, "request": {"kind": "click", "ref": static_ref}},
+        )
+        assert settle_ends == ["quiet"]
 
 
 async def test_browser_settle_tracks_requests_cleans_up_listeners_and_caps_settle_ms() -> None:

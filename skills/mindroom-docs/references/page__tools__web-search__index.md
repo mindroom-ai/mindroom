@@ -15,6 +15,7 @@ Use these tools to give agents general web search, news search, answer-style sea
 | [`serper`] | API key | Paid Google web, news, and Scholar results plus a webpage scrape call. |
 | [`searxng`] | Your SearXNG `host` | Self-hosted search, including image, IT, map, music, science, news, and video categories. |
 | [`linkup`] | API key | Raw results or a sourced answer from one call. |
+| [`tinyfish`] | API key | Ranked web results from TinySearch and pages read as Markdown with TinyFetch. |
 
 ## Setup
 
@@ -31,6 +32,7 @@ Each API-backed tool also reads its key from the environment when no `api_key` i
 | `serpapi` | `SERP_API_KEY` |
 | `serper` | `SERPER_API_KEY` |
 | `linkup` | `LINKUP_API_KEY` |
+| `tinyfish` | `TINYFISH_API_KEY` |
 
 Missing Python dependencies install on first use; see [Automatic Dependency Installation](https://docs.mindroom.chat/tools/#automatic-dependency-installation).
 Every toolkit that has an `all` option enables all of its functions when `all: true`, regardless of the individual `enable_*` flags, except that [`tavily`] still provides only one search function.
@@ -300,6 +302,33 @@ agents:
       - linkup:
           depth: deep
           output_type: sourcedAnswer
+```
+
+## [`tinyfish`]
+
+`tinyfish` provides `tinyfish(action, query=None, location=None, language=None, urls=None)` (`search`, `fetch`) on one TinyFish API key.
+`tinyfish(action="search", query=...)` uses TinySearch and returns JSON results with `position`, `title`, `url`, `snippet`, `site_name`, and `date` when known.
+A call that passes `location` or `language` uses only its own values; with neither set anywhere, results are for the US in English.
+`tinyfish(action="fetch", urls=[...])` uses TinyFetch to read 1 to 10 URLs per call as Markdown and returns JSON `pages` plus `errors` for URLs it could not read, with TinyFetch's reason (such as `page_not_found` or `bot_blocked`).
+Queries and fetched URLs are sent to TinyFish's API and are subject to TinyFish's terms, so do not pass private URLs or URLs that carry credentials or tokens.
+
+| Option | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `api_key` | `password` | `null` | TinyFish API key; required unless `TINYFISH_API_KEY` is set. |
+| `location` | `text` | `null` | Default two-letter country code for searches, such as `US`. |
+| `language` | `text` | `null` | Default two-letter language code for searches, such as `en`. |
+| `max_content_length` | `number` | `20000` | Characters kept per fetched page; values below 1 count as 1. |
+| `timeout` | `number` | `60` | Request timeout in seconds; values below 5 count as 5. |
+| `enable_search` | `boolean` | `true` | Enable `tinyfish(action="search")`. |
+| `enable_fetch` | `boolean` | `true` | Enable `tinyfish(action="fetch")`. |
+| `all` | `boolean` | `false` | Enable all functions. |
+
+```yaml
+agents:
+  researcher:
+    tools:
+      - tinyfish:
+          location: GB
 ```
 
 ## Related Docs

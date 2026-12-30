@@ -348,6 +348,7 @@ class ProviderCall:
     its workflow node when applicable. ``request_tokens`` holds known billable requests within a dispatch whose
     adapter may bundle several. Any remaining tokens are aggregate usage; None means no breakdown was recorded.
     ``codex_usage_scope`` is optional, opaque retained attribution, not a requester or account ID.
+    ``claude_explicit_profile`` marks an explicitly selected Claude Code login without identifying it.
     """
 
     provider_attempt_id: str
@@ -367,14 +368,11 @@ class ProviderCall:
     node_name: str | None = None
     request_tokens: tuple[TokenCounts, ...] | None = None
     codex_usage_scope: str | None = field(default=None, repr=False)
+    claude_explicit_profile: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Return the compact JSON shape, keeping zero timings and counters."""
-        return {
-            key: value
-            for key, value in asdict(self).items()
-            if value is not None and (key != "cost_unknown" or value is not False)
-        }
+        return {key: value for key, value in asdict(self).items() if value is not None and value is not False}
 
     @classmethod
     def from_dict(cls, data: object, *, strict_request_tokens: bool = False) -> Self | None:
@@ -416,6 +414,7 @@ class ProviderCall:
         # Damaged optional private attribution must not discard usage needed by aggregate budgets.
         if not isinstance(values.get("codex_usage_scope"), str):
             values.pop("codex_usage_scope", None)
+        values["claude_explicit_profile"] = values.get("claude_explicit_profile") is True
         invalid = False
         if (requests := values.get("request_tokens")) is not None:
             decoded = tuple(map(_read_call_counts, requests)) if isinstance(requests, list | tuple) else (None,)

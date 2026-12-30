@@ -981,6 +981,35 @@ def test_prune_old_firings_waits_for_retained_history(store_with_retained_histor
     assert store.list_firings(trigger_id="spent") == []
 
 
+def test_record_github_pr_error_can_skip_opening_a_notice_streak(tmp_path: Path) -> None:
+    """Suppressed notices neither skip the checkpoint write nor clear an existing streak."""
+    store = ReactiveTriggerStore(_runtime_paths(tmp_path))
+    watch = store.create_trigger(_make_record(source=GitHubPRSourceSpec(repo="org/repo", number=1)))
+    tid = watch.trigger_id
+    cp = GitHubPRCheckpoint(consecutive_errors=1, next_poll_at=1300.0, updated_at=1100.0)
+
+    def record(checkpoint: GitHubPRCheckpoint, *, open_streak: bool) -> bool:
+        return store.record_github_pr_error(
+            tid,
+            checkpoint,
+            error_code="unavailable",
+            error_message=None,
+            expected_rule_uid=watch.rule_uid,
+            open_streak=open_streak,
+        )
+
+    assert not record(cp, open_streak=False)
+    assert store._get_github_pr_checkpoint(tid) == cp
+    assert store.list_due_health_notices() == []
+
+    assert record(cp.model_copy(update={"consecutive_errors": 2}), open_streak=True)
+    (notice,) = store.list_due_health_notices()
+    cp = cp.model_copy(update={"consecutive_errors": 3, "next_poll_at": 1500.0, "updated_at": 1300.0})
+    assert not record(cp, open_streak=False)
+    assert store._get_github_pr_checkpoint(tid) == cp.model_copy(update={"active_error_streak_id": notice.streak_id})
+    assert store.list_due_health_notices() == [notice]
+
+
 @pytest.mark.parametrize("notice_state", ["unsent_failure", "unsent_recovery", "dormant"])
 def test_prune_old_firings_only_protects_outstanding_notices(tmp_path: Path, notice_state: str) -> None:
     """Keep old retired rules with undelivered notices, not acknowledged ones awaiting recovery."""

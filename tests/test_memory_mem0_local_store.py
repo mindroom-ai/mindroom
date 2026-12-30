@@ -106,7 +106,7 @@ def _claude_reply(*, facts: list[str], thinking_first: bool) -> AnthropicMessage
             "type": "message",
             "role": "assistant",
             "content": [thinking_block, text_block] if thinking_first else [text_block],
-            "model": "claude-sonnet-5-5",
+            "model": "claude-sonnet-5-6",
             "stop_reason": "end_turn",
             "stop_sequence": None,
             "usage": {"input_tokens": 50, "output_tokens": 20},
@@ -145,7 +145,7 @@ def config(tmp_path: Path) -> Config:
             provider="openai",
             config=EmbedderConfig(model="text-embedding-3-small", api_key="sk-test"),
         ),
-        llm=_MemoryLLMConfig(provider="anthropic", config={"model": "claude-sonnet-5-5", "api_key": "sk-ant-test"}),
+        llm=_MemoryLLMConfig(provider="anthropic", config={"model": "claude-sonnet-5-6", "api_key": "sk-ant-test"}),
     )
     agents = {
         "general": AgentConfig(display_name="General", role="General assistant"),

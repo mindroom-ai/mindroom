@@ -84,6 +84,7 @@ from mindroom.workflow_runs.start import reserve_workflow
 from mindroom.workflow_runs.store import WorkflowRunStore, WorkflowRunStoreError, open_workflow_run_store
 from tests.budget_helpers import COUNT_SCHEMA, budget_monitor_with_spend, priced_model
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
+from tests.fakes.summary_model import formatted_summary
 from tests.listener_helpers import record_listener_sockets
 from tests.providers.golden_support import Wire
 from tests.support.plugins import publish_hook_plugin
@@ -1110,12 +1111,18 @@ def main(args):
             'from mindroom.workflow import agent\ndef main(args): return agent("do it", agent_name="stranger")',
             "allowed target",
         ),
+        (
+            "from mindroom.workflow import tool\ndef main(args): "
+            'return tool("delegate", "continue_subagent", subagent_id="deadbeef", message="More", max_cost_usd=1)',
+            "cannot call delegate.continue_subagent",
+        ),
     ],
 )
 async def test_unavailable_capabilities_are_refused(tmp_path: Path, source: str, refusal: str) -> None:
     """Room and worker capabilities cannot create a durable human wait or escape the local placement."""
     config = _config("workflow", "shell")
     config["agents"]["stranger"] = {"display_name": "Stranger"}
+    config["agents"]["coder"]["delegate_to"] = ["coder"]
     config["tool_approval"] = {"rules": [{"match": "run_shell_command", "action": "require_approval"}]}
     result = await run_workflow(
         config,
@@ -1615,7 +1622,7 @@ async def test_minimal_subagent_workflow_preserves_lineage_and_send_headers(
             "node report",
             "helper done",
             ("compact_context", {}),
-            "summary",
+            formatted_summary("summary"),
             "done",
         ],
     )

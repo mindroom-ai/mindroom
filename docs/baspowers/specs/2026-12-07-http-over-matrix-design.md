@@ -27,6 +27,9 @@ The design is intentionally minimal, fail-closed, and structured into two phases
 
 ## 2. Explicit Security Exclusions & Phase 2 / YAGNI Boundaries
 
+This section records the Phase 0 and Phase 1 decisions.
+The secret-card exclusion below was later superseded by [inline Olm answers pinned to the asking device](../../architecture/security-posture.md), without changing the hello exchange or admitting GitHub token writes.
+
 The following are **explicitly excluded** from Phase 0 and Phase 1:
 
 1. **Secret Requests (`secret_requests_router`) and GitHub Requests (`github_requests_router`) STAY DIRECT-HTTPS-ONLY:**
@@ -124,17 +127,18 @@ class AuthenticatedMatrixUser:
 
 ## 4. Trust, Caller Eligibility & Lifecycle Boundaries
 
-### 4.1 Backend Caller Eligibility (Enforced on EVERY `hello` AND EVERY `http.request`)
+### 4.1 Backend Caller Eligibility (Enforced on All Ingress Events)
 
 Before any MXC download or ASGI execution, the receiver enforces the exact local-domain Matrix subject policy from `src/mindroom/matrix_openid.py:163-169` via shared helper `is_eligible_local_matrix_user(user_id: str, paths: RuntimePaths) -> bool`:
 - `storable_matrix_id(user_id) == user_id`
 - `is_concrete_matrix_user_id(user_id)` is `True`
 - `user_id.partition(":")[2] == runtime_matrix_domain(paths)`
 
-Ineligible senders (foreign-domain or non-concrete MXIDs) are **silently dropped** on both `hello` and `http.request` (no error reply oracle). Sender device identity is pinned via `pinned_authenticated_sender(client, event)` and rechecked via `authenticated_sender_matches(client, event, pinned)` before and after every async boundary.
+Ineligible senders (foreign-domain or non-concrete MXIDs) are **silently dropped** for `hello`, `http.request`, and `http.cancel` (no error reply oracle).
+Sender device identity is pinned via `pinned_authenticated_sender(client, event)` and rechecked via `authenticated_sender_matches(client, event, pinned)` before and after async work.
 
 **Discovery vs. Authorization separation:**
-- `hello.request` (`scope: "room" | "agent"`, required `room_id`) is **discovery election only** (confirming both sender and bot are joined to `room_id`, with `"room"` answered solely by the room steward `answers_in_room(room_id)`).
+- `hello.request` (`scope: "room" | "agent"`, required `room_id`) is **discovery only** and confirms both sender and bot are joined to `room_id`.
 - Every `http.request` independently passes `is_eligible_local_matrix_user` + `authenticated_sender_matches`, then passes `client_api_app`'s own route-level room membership, agent access, owner, budget, and rate-limiter checks.
 
 ### 4.2 Frontend Peer Trust (Fail Closed)
@@ -143,11 +147,12 @@ Ineligible senders (foreign-domain or non-concrete MXIDs) are **silently dropped
 - **Never** trust arbitrary federated accounts or room-creator `io.mindroom.accounts` rosters for Matrix HTTP.
 - Every target device MUST pass `signedModelDevices(mx, candidates)` (`deviceSignedByOwner(crypto, userId, deviceId) === true` and non-empty Curve25519 `identityKey`). Never fall back to unsigned or self-signed devices — if no signed device exists, fail closed (leaving direct HTTP / setup UI).
 - Before dispatching an RPC to a cached peer (and after any device-list or membership change), revalidate that `runtime.userId` is still joined in the room (`joinedModelCandidates`) and the pinned Curve25519 key is still current (`isCurrentModelRuntime(mx, runtime)`).
-- Key peer state strictly by authenticated `(runtime.id, scope, roomId)` (per-peer send queue / concurrency semaphore keyed by `runtime.id`) — **never** deduplicate or merge trust by a server-claimed ID or `storage_root` hash.
+- Key peer trust strictly by authenticated `(runtime.id, scope, roomId)` — **never** deduplicate or merge trust by a server-claimed ID or `storage_root` hash.
+- Separately, each Chat device shares a send queue across rooms and bots on the same server process, keyed by `hello.epoch` rather than `runtime.id`.
 
 ### 4.3 Deployment-Wide Concurrency, Byte Budget & Graceful Drain (`src/mindroom/orchestrator.py`)
 
-- One `MatrixHttpTarget` is created per orchestrator process and shared across all `AgentBot` instances so `ToDeviceAdmission` (`hello` and `http.request`), the 32 MiB in-flight byte budget, the 8-task refusal notice cap, and active-task tracking are strictly **deployment-wide** (not multiplied by bot count).
+- One `MatrixHttpTarget` is created per orchestrator process and shared across all `AgentBot` instances so `ToDeviceAdmission` (`hello` and `http.request`), the 32 MiB in-flight byte budget, the 32-task refusal notice cap, and active-task tracking are strictly **deployment-wide** (not multiplied by bot count).
 - **Startup publish order:** `orchestrator.matrix_http_target = target` is assigned ONLY inside `on_started(bound_host, bound_port)` in `_run_api_server` (after Uvicorn starts serving and `_lifespan` has completed startup!).
 - **Shutdown drain order:** In `_run_api_server`'s `finally:` block, **before** `await script_runtime.unbind_api()`, `unbind_room_members(api_main.app)`, and `api_main.unbind_embedded_runtime(api_main.app)`:
   1. Clear `orchestrator.matrix_http_target = None` and set `target.closing = True` (new events receive `unavailable` or drop cleanly).
@@ -186,6 +191,8 @@ All Matrix HTTP-over-Olm traffic uses encrypted Matrix to-device events (`m.room
 | `matrix_http.v` | `integer` | Required in `matrix_http` | Exact integer `1`. |
 | `matrix_http.device_id` | `string` | Optional in `matrix_http` | Non-empty string (`1..255` chars) naming the bot's active Matrix device ID. Untrusted hint used only to probe that device first *after* `deviceSignedByOwner(crypto, userId, deviceId) === true` verification. |
 
+The untrusted `recall: { "v": 1 }` hint is present only when `recall.enabled` is true and `api_origin` is included, and admission remains with the direct `/api/recall/v1/status` and `/api/recall/v1/embed` endpoints.
+
 Backward compatibility:
 - Old `mindroom-chat` builds ignore unknown key `matrix_http`; direct `api_origin` and `role` work identically.
 - New `mindroom-chat` builds accept an `io.mindroom.server` event when either a valid `api_origin` or a valid `matrix_http` (`v === 1`) is present, and still fall back to Olm `hello` probing when room state writes were refused (`StateFailure.REFUSED`).
@@ -198,6 +205,7 @@ Backward compatibility:
 | `HTTP_HELLO_RESPONSE_TYPE` | `io.mindroom.http.hello.response` | Server -> Client |
 | `HTTP_REQUEST_TYPE` | `io.mindroom.http.request` | Client -> Server |
 | `HTTP_RESPONSE_TYPE` | `io.mindroom.http.response` | Server -> Client |
+| `HTTP_CANCEL_TYPE` | `io.mindroom.http.cancel` | Client -> Server |
 
 ### 3. Protocol Constants, Byte Ceilings & Timing Budgets
 
@@ -219,11 +227,11 @@ Backward compatibility:
 | `EXPIRY_GRACE_MS` | `5000` (5 s) | Server RTT grace past `expires_at_ms` before returning `request_expired`. |
 | `MAX_EXPIRES_AHEAD_MS` | `85000` (85 s) | Upper sanity bound (`MAX_TIMEOUT_MS + 10000`) rejecting impossibly far-future `expires_at_ms` with `invalid_request`. |
 | `MXC_IO_MAX_TIMEOUT_MS` | `30000` (30 s) | Per-operation MXC upload/download cap, further bounded by remaining overall request deadline. |
-| Backend `hello` admission (deployment-wide) | `window_seconds=10.0`, `max_in_flight=16`, `max_user_in_flight=4`, `max_user_requests=16`, `max_rate_users=1024` | Shared across all agent bots in one process. |
-| Backend `http.request` admission (deployment-wide) | `window_seconds=80.0`, `max_in_flight=32`, `max_user_in_flight=6`, `max_user_requests=120`, `max_rate_users=1024` | Shared across all bots; `80.0 s` outer window leaves `5.0 s` headroom past `MAX_TIMEOUT_MS = 75000` to send a `timeout` reply cleanly. |
+| Backend `hello` admission (deployment-wide) | `window_seconds=10.0`, `max_in_flight=16`, `max_user_in_flight=4`, `max_user_requests=16`, `max_rate_users=1024` | Two independent budgets with these limits: one for steward and agent-scoped hellos, the other shared by all fallback bots. |
+| Backend `http.request` admission (deployment-wide) | `window_seconds=80.0`, `max_in_flight=32`, `max_user_in_flight=12`, `max_user_requests=120`, `max_rate_users=1024` | Shared across all bots; `80.0 s` outer window leaves `5.0 s` headroom past `MAX_TIMEOUT_MS = 75000` to send a `timeout` reply cleanly. |
 | Backend concurrent body byte budget (deployment-wide) | `33554432` (32 MiB) | Sum of in-flight request + response body buffers across all bots; overflow returns `overloaded`. |
-| Backend refusal notice cap (deployment-wide) | Max `1` notice / `2.0 s` per `(user_id, device_id)`, max `8` concurrent notice tasks globally | Applied only to `rate_limited` / `overloaded`; `duplicate_in_flight` and ineligible senders are silently dropped. |
-| Frontend per-peer concurrency cap | `4` in-flight `http.request` calls per `runtime.id` | FIFO `AbortSignal`-aware semaphore shared across rooms for the same pinned peer. |
+| Backend refusal notice cap (deployment-wide) | Max `32` concurrent notice tasks globally, with no per-device pacing | Applied only to `rate_limited` / `overloaded`; excess notices, `duplicate_in_flight`, and ineligible senders are silently dropped. |
+| Frontend per-process concurrency cap | `4` in-flight `http.request` calls per Chat device per `hello.epoch` | FIFO `AbortSignal`-aware semaphore shared across rooms and bots for the same server process. |
 
 ### 4. `io.mindroom.http.hello.request` & `io.mindroom.http.hello.response`
 
@@ -241,7 +249,7 @@ Backward compatibility:
 |---|---|---|
 | `v` | `int` | Exact integer `1`. |
 | `request_id` | `str` | Matches `^[A-Za-z0-9._-]{1,128}$`. |
-| `scope` | `"room" \| "agent"` | Required. Discovery election only: `"room"` answered solely by the room's steward (`answers_in_room(room_id)`); `"agent"` answered by the addressed bot. (`"instance"` scope does not exist.) |
+| `scope` | `"room" \| "agent"` | Required. For `"room"`, the HTTP steward and one eligible fallback can reply independently; Chat uses the first matching reply. For `"agent"`, the addressed bot answers. (`"instance"` scope does not exist.) |
 | `room_id` | `str` | Required. Starts with `!`, length `1..1024`. Both `event.sender` and `client.user_id` MUST be joined (`read_joined_room`). |
 
 #### Response JSON (`extra="forbid"`)
@@ -275,7 +283,7 @@ Backward compatibility:
 | `capabilities.max_mxc_bytes` | `int` | `0..8388608` (`min(8388608, homeserver_max_upload_size)` when `mxc=true`, else `0`). |
 | `capabilities.max_timeout_ms` | `int` | `1000..75000` (backend advertises `75000`). |
 
-### 5. `io.mindroom.http.request` & `io.mindroom.http.response`
+### 5. `io.mindroom.http.request`, `io.mindroom.http.response` & `io.mindroom.http.cancel`
 
 #### Request JSON (`extra="forbid"`)
 ```json
@@ -299,7 +307,7 @@ Backward compatibility:
 | Field | Type | Constraints |
 |---|---|---|
 | `v` | `int` | Exact integer `1`. |
-| `request_id` | `str` | Matches `^[A-Za-z0-9._-]{1,128}$`. |
+| `request_id` | `str` | MUST match `^[A-Za-z0-9._-]{1,128}$` and be new for every request, including resends. |
 | `method` | `str` | Exact member of `{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"}`. |
 | `path` | `str` | `1..2048` UTF-8 bytes; MUST start with `"/api/"`; MUST NOT contain `?`, `#`, `\`, or any ASCII control char (`< 0x20` or `0x7f`); every `%` MUST be followed by two hex digits `[0-9A-Fa-f]{2}` (reject malformed escapes); MUST NOT contain `.` or `..` segments before OR after percent-decoding; MUST NOT contain percent-encoded `/` (`%2f`/`%2F`), `\` (`%5c`/`%5C`), or control bytes (`%00`..`%1f`, `%7f`). Preserved verbatim as ASGI `raw_path` (`bytes`) and percent-decoded to ASGI `path` (`str`). |
 | `query` | `str` | Optional, default `""`. `0..4096` UTF-8 bytes; MUST NOT start with `?` or contain `#` or ASCII control chars (`< 0x20` or `0x7f`). Encoded as ASGI `query_string`. |
@@ -339,30 +347,45 @@ Backward compatibility:
   "error": {
     "code": "epoch_mismatch",
     "message": "Server restarted; refresh hello before retrying.",
-    "retryable": true,
-    "retry_after_ms": 1000
+    "retryable": true
   }
 }
 ```
 - `status` and `error` are strictly mutually exclusive (`("status" in msg) ^ ("error" in msg)`).
 - `error.retry_after_ms` is an optional positive integer (`1..300000`).
+- An `overloaded` or `rate_limited` error carrying `retry_after_ms` is an admission refusal and guarantees that the HTTP handler never ran.
+- Chat may resend a refused request after that delay for any method except a pinned secret answer.
+- The `retryable` flag alone does not authorize retransmission.
 - **Closed set of 13 `error.code` values:**
 
 | `error.code` | `retryable` | Semantics & Client Handling |
 |---|---|---|
 | `unsupported_version` | `false` | `v != 1`. Reject with `MindroomServerError(..., 0)`. |
 | `invalid_request` | `false` | Malformed envelope, path, header, base64, or out-of-range `expires_at_ms`. Reject with `MindroomServerError(..., 400)`. |
-| `epoch_mismatch` | `true` | Server restarted since `hello`. Invalidate cached `hello`; refresh and auto-retry **ONLY** for `GET`/`HEAD`; **NEVER** auto-retry a mutation (`POST`/`PUT`/`PATCH`/`DELETE`) across an epoch change (reject with `MindroomServerError(..., 409)`). |
+| `epoch_mismatch` | `true` | Refresh `hello` and auto-retry only `GET`/`HEAD`; a write is never resent after `epoch_mismatch` and is rejected with `MindroomServerError(..., 409)`. |
 | `request_expired` | `false` | `expires_at_ms` passed before ASGI dispatch (request was **not** executed). Reject with `MindroomServerError(..., 0)`. |
 | `unavailable` | `true` | Backend target is draining/shutting down before ASGI dispatch. Reject with `MindroomServerError(..., 503)`. |
-| `rate_limited` | `true` | Sender exceeded deployment-wide `ToDeviceAdmission` rolling window; `retry_after_ms` populated. Reject with `MindroomServerError(..., 429)`. |
-| `overloaded` | `true` | Deployment-wide concurrency or 32 MiB byte budget saturated; `retry_after_ms` populated. Reject with `MindroomServerError(..., 503)`. |
+| `rate_limited` | `true` | Admission rate limit exceeded; `retry_after_ms` is populated and the error maps to `MindroomServerError(..., 429)` if not retried. |
+| `overloaded` | `true` | Concurrency or body byte budget saturated; `retry_after_ms` is populated only before dispatch and the error maps to `MindroomServerError(..., 503)` if not retried. |
 | `timeout` | `false` | Handler exceeded `timeout_ms`. For mutations, outcome is **unknown** — reject with `MindroomServerError(..., 0, { outcomeUnknown: true })`; never auto-retry! |
 | `body_too_large` | `false` | Request or response body exceeded `max_mxc_bytes` (or inline cap without MXC). Reject with `MindroomServerError(..., 413)`. |
 | `mxc_download_failed` | `true` | Homeserver failed to serve request `body_mxc` (before ASGI dispatch). Reject with `MindroomServerError(..., 502)`. |
 | `mxc_decrypt_failed` | `false` | Ciphertext SHA-256 mismatch, AES-CTR decrypt error, or decrypted length != `size` (before ASGI dispatch). Reject with `MindroomServerError(..., 400)`. |
 | `mxc_upload_failed` | `true` | Homeserver failed to accept response `body_mxc` upload (handler already ran; outcome unknown for mutations!). Reject with `MindroomServerError(..., 502, { outcomeUnknown: isMutation })`. |
 | `internal_error` | `true` | Unexpected bridge error (e.g. invalid ASGI `<200` status). Reject with `MindroomServerError(..., 500, { outcomeUnknown: isMutation })`. |
+
+#### Cancel JSON (`extra="forbid"`)
+
+```json
+{"v": 1, "request_id": "550e8400-e29b-41d4-a716-446655440001"}
+```
+
+When Chat abandons a read, it may send this best-effort event to the same bot device as the original request, without waiting for a reply.
+The cancel uses the original `request_id` and the exact JSON integer `v: 1`, and is never written to durable sync storage.
+The server matches the original authenticated user, device, and keys and cancels only an admitted `GET` or `HEAD`, based on the original request method.
+Unknown, not-yet-seen, finished, and nonmatching requests are ignored silently, and cancellation itself does not consume an admission slot or start a task.
+A cancelled read frees its slot and byte budget without sending a reply, but a reply already handed off for Matrix delivery cannot be recalled.
+Cancellation frees the slot without stopping a sync `def` route or `asyncio.to_thread` work already running, whose thread finishes independently.
 
 ### 6. Strict Header Allowlists & Normalization
 
@@ -567,6 +590,7 @@ Both `mindroom` (`tests/matrix/test_http_protocol.py`, `test_http_media.py`, `te
 | Caller `AbortError` (`signal.aborted`) | Propagate abort immediately | **NEVER** enter backoff, **NEVER** fail over, propagate abort immediately |
 | Direct `GET` / `HEAD` fails with network error / timeout (status `0`) | N/A | Enter direct backoff and fall back to `MatrixHttpCarrier` |
 | Direct mutation (`POST`/`PUT`/`PATCH`/`DELETE`) fails with network error / timeout (status `0`) **after `fetch()` started** | N/A | **NEVER auto-failover or auto-retry!** Enter direct backoff (for subsequent attempts) and reject with `MindroomServerError(..., 0, { outcomeUnknown: true })` |
+| Matrix `rate_limited` / `overloaded` with `retry_after_ms` | May resend after the delay for any method except pinned secret answers; the request never ran | N/A |
 | Matrix `epoch_mismatch` | N/A | Refresh `hello`; auto-retry ONLY `GET`/`HEAD`; reject mutations with `MindroomServerError(..., 409)` |
 | Matrix `timeout` / `mxc_upload_failed` / `internal_error` on mutation | N/A | Reject with `MindroomServerError(..., status, { outcomeUnknown: true })`; **never** auto-retry |
 
@@ -575,7 +599,8 @@ Both `mindroom` (`tests/matrix/test_http_protocol.py`, `test_http_media.py`, `te
 ### 5.2 Olm Single-Transmit Rule & Media Safety
 
 - **Discovery (`hello.request`):** uses `sendEncryptedToDeviceRequest` (2s/3s Olm bootstrap retries; read-only, no token minting).
-- **RPC (`http.request`):** encrypts ONCE with `crypto.encryptToDeviceMessages(HTTP_REQUEST_TYPE, [{ userId, deviceId }])` and transmits ONCE via `sendEncryptedToDeviceChunk` (handling only pre-acceptance HTTP 429 rate limits via `toDeviceRateLimitDelay`, NEVER retransmitting an already-delivered request after 2s/3s).
+- **RPC (`http.request`):** each attempt encrypts once with `crypto.encryptToDeviceMessages(HTTP_REQUEST_TYPE, [{ userId, deviceId }])` and transmits via `sendEncryptedToDeviceChunk`, which only retries pre-acceptance HTTP 429 rate limits via `toDeviceRateLimitDelay`.
+- Chat never resends a request merely because a Matrix reply has not arrived.
 - **Request body normalization:** check byte length before allocating (`Blob.size`, `ArrayBuffer.byteLength`, `Uint8Array.byteLength`); reject `ReadableStream` bodies synchronously with `TypeError`; serialize `FormData` once via `new Response(body)` and enforce `max_mxc_bytes` before encrypting.
 - **Browser MXC upload/download (`matrixHttpMedia.ts`):**
   - Upload: check `bytes.byteLength <= maxMxcBytes`, encrypt via `encryptAttachment` (`browser-encrypt-attachment`), upload via `mx.uploadContent` passing an `AbortController` linked to `signal` (`type: 'application/octet-stream'`, `includeFilename: false`), handle missing media support cleanly.

@@ -83,14 +83,17 @@ The MCP gateway cannot pause for approval, so it still hides or rejects function
 In MindRoom Chat, open **Activity → Needs you** and choose **Approve** or **Deny** on the pending request, if offered.
 You can also answer the card where the request was posted:
 
-- React to the approval card with `✅` to approve the tool call.
-- Reply to the card to deny the call; the start of the reply is recorded as the denial reason.
+- React to the approval card with `✅` to approve the tool call or `❌` to deny it.
+- Reply to the card to deny the call with a reason; the start of the reply is recorded as the denial reason.
 - Only the original human requester can approve or deny their pending call.
   A plugin can let them answer elsewhere, such as from a chat message; see [Deciding approvals from a plugin](https://docs.mindroom.chat/plugins/#deciding-approvals-from-a-plugin).
   When an agent acts on a request relayed by another agent's reply, the original human is asked.
 - Tool calls requested by agents, the system, or configured bridge bots are denied instead of waiting for approval.
 - An unanswered card expires after its `timeout_days` and the call is denied.
 - A gated call can also be approved once, ahead of time, when an agent schedules it; see [Pre-Approved Tool Calls](https://docs.mindroom.chat/scheduling/#pre-approved-tool-calls).
+
+In Element X, a reply only denies the call from inside the thread view, so use `❌` to deny reliably.
+If the card says the full arguments are too long to show, use MindRoom Chat to review them before approving.
 
 With background jobs on, the default, most gated calls ask from their job instead; see [Background job approvals](https://docs.mindroom.chat/tools/agent-orchestration/#approvals) for how long the reply waits and what Stop does.
 A call that pauses its reply instead, such as a tool that asks for confirmation itself, a subagent call, or any gated call with background jobs off, works as follows.
@@ -136,7 +139,7 @@ Have the agent retry with a smaller payload, such as saving large content to a w
 
 ## Tools That Cannot Pause for Approval
 
-The [OpenAI-compatible API](https://docs.mindroom.chat/openai-api/) has no approval cards, so it hides every tool function that matches a required-approval rule, including script rules.
+[Chat completions](https://docs.mindroom.chat/openai-api/) hide tool functions that could require approval, including under script rules; [runs started by mapped human requesters](https://docs.mindroom.chat/run-api/#approve-a-tool-call) can ask for approval over the API.
 Skill and knowledge-search functions (`skill` and `search_knowledge_base`) cannot pause for approval on any channel, so they are hidden when a required-approval rule or `default: require_approval` applies to them.
 Add an `auto_approve` rule for such a function to keep it available.
 

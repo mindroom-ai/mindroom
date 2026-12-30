@@ -22,6 +22,7 @@ from urllib.parse import quote, urlencode
 from uuid import uuid4
 
 import aiohttp
+import nio
 
 from mindroom.attachments.storage import register_bytes_attachment
 from mindroom.background_tasks import run_blocking_until_complete
@@ -34,6 +35,7 @@ from mindroom.matrix.media import (
     media_mime_type,
     parse_matrix_media_event_source,
 )
+from mindroom.matrix.owner_device_client import OwnerDeviceClient
 from mindroom.matrix.visible_body import strip_matrix_rich_reply_fallback
 from mindroom.matrix_identifiers import has_agent_username
 from mindroom.tool_system.events import tool_markers_in_text
@@ -42,13 +44,12 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
     from pathlib import Path
 
-    import nio
-
     from mindroom.constants import RuntimePaths
 
 __all__ = [
     "MATRIX_USER_ID",
     "REQUEST_FAILURES",
+    "MatrixEncryptedError",
     "MatrixRequestError",
     "download_file",
     "json_objects",
@@ -97,12 +98,20 @@ MATRIX_USER_ID = re.compile(r"@[^:\s]+:\S+")
 _UNREAD, _INVITED, _OTHER = range(3)
 # Every event field the room list reads. The homeserver trims each event of the joined rooms to these, so a long last
 # message costs a few bytes; `m.direct`'s content, keyed by people, is account data, which it does not trim.
-_ROOM_LIST_EVENT_FIELDS = ["type", "state_key", "sender", "content.name", "content.is_direct", "content.unread"]
+_ROOM_LIST_EVENT_FIELDS = [
+    "type",
+    "state_key",
+    "sender",
+    "content.name",
+    "content.is_direct",
+    "content.unread",
+    "content.type",
+    "content.via",
+]
 _TOO_MANY_ROOMS = (
-    'This account has too many rooms to list at once. Ask your owner for the room\'s ID and use action "room".'
+    'This account has too many rooms to list at once. Ask the requester for the room\'s ID and use action "room".'
 )
 _NO_FILE = "That message has no file."
-_ENCRYPTED = "That message is encrypted and cannot be read."
 _NOT_FETCHED = (
     "The file could not be fetched (refused, unreachable, or larger than "
     f"{RETAINED_MEDIA_MAX_BYTES // (1024 * 1024)} MiB)."
@@ -119,6 +128,10 @@ class MatrixRequestError(Exception):
         super().__init__(message)
         self.status = status
         self.errcode = errcode
+
+
+class MatrixEncryptedError(MatrixRequestError):
+    """A message or room was inaccessible because it is encrypted."""
 
 
 class _AnswerTooLargeError(MatrixRequestError):
@@ -333,13 +346,17 @@ class _ListedRoom:
     name: str | None
     # Its unread counts or its invitation; None for a room with neither.
     status: str | None
+    is_space: bool
+    children: frozenset[str] = frozenset()
 
     def order(self) -> tuple[int, bool, str, str]:
         """Order by group, then by name, rooms without one last."""
         return self.group, self.name is None, (self.name or "").casefold(), self.room_id
 
-    def line(self) -> str:
-        return _line(self.room_id, self.name or "(no name)", self.status)
+    def line(self, parents: list[str]) -> str:
+        space = "space" if self.is_space else None
+        parent_names = "in " + ", ".join(sorted(parents, key=str.casefold)) if parents else None
+        return _line(self.room_id, self.name or "(no name)", space, parent_names, self.status)
 
 
 def _rooms_filter() -> dict[str, object]:
@@ -353,15 +370,25 @@ def _rooms_filter() -> dict[str, object]:
         "presence": {"types": [], "not_types": [f"mindroom.uncached.{uuid4().hex}"]},
         "account_data": {"types": ["m.direct"]},
         "room": {
-            # Only the name: an invitation's stripped state, which says who sent it, is not subject to this filter.
+            # An invitation's stripped state, which says who sent it, is not subject to this filter.
             # Synapse sends a room's summary, whose heroes name a room without a name, only when members are lazy-loaded.
-            "state": {"types": ["m.room.name"], "lazy_load_members": True},
-            # A name changed among the newest events is in the timeline, not in the state before it.
+            "state": {"types": ["m.room.name", "m.room.create", "m.space.child"], "lazy_load_members": True},
+            # State changed among the newest events is in the timeline, not in the state before it.
             "timeline": {"limit": 1},
             "ephemeral": {"types": []},
             "account_data": {"types": ["m.marked_unread"]},
         },
     }
+
+
+def _space_children(events: list[dict[str, Any]]) -> frozenset[str]:
+    # A later event replaces the earlier link, even when it removes the child by omitting `via`.
+    links = {
+        child: _content(event).get("via")
+        for event in events
+        if event.get("type") == "m.space.child" and isinstance(child := event.get("state_key"), str)
+    }
+    return frozenset(child for child, via in links.items() if isinstance(via, list) and via)
 
 
 def _joined_room(room_id: str, room: dict[str, Any], partners: dict[str, str]) -> _ListedRoom:
@@ -375,11 +402,14 @@ def _joined_room(room_id: str, room: dict[str, Any], partners: dict[str, str]) -
         *([f"mentions {mentions}"] if mentions else []),
         *(["marked unread"] if marked else []),
     ]
+    is_space = _content(_state_event(events, "m.room.create")).get("type") == "m.space"
     return _ListedRoom(
         group=_UNREAD if attention else _OTHER,
         room_id=room_id,
         name=_name(_content(_state_event(events, "m.room.name")).get("name")) or partners.get(room_id) or _heroes(room),
         status=", ".join(attention) or None,
+        is_space=is_space,
+        children=_space_children(events) if is_space else frozenset(),
     )
 
 
@@ -394,16 +424,27 @@ def _invited_room(room_id: str, room: dict[str, Any], person: str) -> _ListedRoo
         room_id=room_id,
         name=_name(_content(_state_event(events, "m.room.name")).get("name")) or (inviter if direct else None),
         status=f"invited by {inviter}" if inviter else "invited",
+        is_space=_content(_state_event(events, "m.room.create")).get("type") == "m.space",
     )
 
 
-async def read_rooms(client: nio.AsyncClient, *, query: str | None, limit: int | None) -> dict[str, object]:
-    """Return the person's rooms: unread first, then invitations, then the rest, each group by name.
+async def read_rooms(
+    client: nio.AsyncClient,
+    *,
+    query: str | None,
+    limit: int | None,
+    room_id: str | None = None,
+    page_token: str | None = None,
+) -> dict[str, object]:
+    """Return the person's rooms and spaces, or one page of a space's children if given its ID.
 
-    A room without a name is named by the other person of a direct chat, else by the members the homeserver picks.
-    ``query`` keeps the rooms whose name contains it, whatever its case; ``limit`` (default 20, at most 200) bounds the
-    lines, and ``left_out`` counts the others.
+    The plain list puts unread rooms first, then invitations, then the rest, each group by name. ``query`` matches
+    room or direct parent names, and ``left_out`` counts the matches beyond ``limit`` (default 20, at most 200).
     """
+    count = _clamped(limit, _ROOMS_LIMIT, _MAX_ROOMS_LIMIT)
+    needle = (query or "").strip().casefold()
+    if room_id is not None:
+        return await _space_page(client, room_id, needle=needle, page_token=page_token, count=count)
     parameters = {"timeout": 0, "set_presence": "offline", "filter": json.dumps(_rooms_filter())}
     try:
         sync = await matrix_json(client, "GET", f"/sync?{urlencode(parameters)}")
@@ -418,11 +459,54 @@ async def read_rooms(client: nio.AsyncClient, *, query: str | None, limit: int |
             for room_id, room in _mapping(rooms.get("invite")).items()
         ),
     ]
-    if query and (needle := query.strip().casefold()):
-        listed = [room for room in listed if room.name is not None and needle in room.name.casefold()]
+    parents: dict[str, list[str]] = {}
+    for room in listed:
+        for child in room.children:
+            parents.setdefault(child, []).append(room.name or room.room_id)
+    if needle:
+        listed = [
+            room
+            for room in listed
+            if any(needle in name.casefold() for name in (room.name or "", *parents.get(room.room_id, [])))
+        ]
     listed.sort(key=_ListedRoom.order)
-    shown = listed[: _clamped(limit, _ROOMS_LIMIT, _MAX_ROOMS_LIMIT)]
-    return {"rooms": [room.line() for room in shown], "left_out": len(listed) - len(shown)}
+    shown = listed[:count]
+    return {"rooms": [room.line(parents.get(room.room_id, [])) for room in shown], "left_out": len(listed) - len(shown)}
+
+
+async def _space_page(
+    client: nio.AsyncClient,
+    room_id: str,
+    *,
+    needle: str,
+    page_token: str | None,
+    count: int,
+) -> dict[str, object]:
+    # The first page starts with the space itself, which is not one of its rooms.
+    parameters = _page_query({"limit": count if page_token else count + 1, "max_depth": 1}, page_token)
+    path = f"/rooms/{quote(room_id, safe='')}/hierarchy?{parameters}"
+    page = await matrix_json(client, "GET", path, version="v1")
+    rooms = json_objects(page, "rooms")
+    if not page_token and (not rooms or rooms[0].get("room_id") != room_id or rooms[0].get("room_type") != "m.space"):
+        msg = "That room is not a space."
+        raise MatrixRequestError(msg)
+    children = [child for child in rooms if child.get("room_id") != room_id]
+    joined = (await matrix_json(client, "GET", "/joined_rooms")).get("joined_rooms", [])
+    lines = []
+    for child in children:
+        name = _name(child.get("name")) or _name(child.get("canonical_alias"))
+        if (child_id := _text(child.get("room_id"))) is None or needle not in (name or "").casefold():
+            continue
+        space = "space" if child.get("room_type") == "m.space" else None
+        count_members = _count(child.get("num_joined_members"))
+        members = f"{count_members} member{'s' if count_members != 1 else ''}"
+        lines.append(
+            _line(child_id, name or "(no name)", space, members, "joined" if child_id in joined else "not joined"),
+        )
+    result: dict[str, object] = {"rooms": lines}
+    if isinstance(token := page.get("next_batch"), str) and token:
+        result["next_page_token"] = token
+    return result
 
 
 async def read_room(client: nio.AsyncClient, room_id: str, *, limit: int | None) -> dict[str, object]:
@@ -545,10 +629,10 @@ def _file_name(content: dict[str, Any]) -> str:
     return _text(content.get("filename")) or _text(content.get("body")) or "unnamed"
 
 
-def _said(message: dict[str, Any], content: dict[str, Any]) -> tuple[str | None, str | None]:
+def _said(message: dict[str, Any], content: dict[str, Any], *, no_key: bool) -> tuple[str | None, str | None]:
     """Return what a message says, and the note naming its file when it has one."""
     if _encrypted(message):
-        return "[encrypted, not readable]", None
+        return ("[no key for this message]" if no_key else "[encrypted, not readable]"), None
     body = content.get("body")
     if _media_kind(content) is None:
         relation = _relation(message)
@@ -597,6 +681,7 @@ def _message_columns(
     *,
     edited: str = "[edited]",
     thread_page: bool = False,
+    no_key: bool = False,
 ) -> tuple[str, str, str, str]:
     """Return a message's ID, minute, sender, and text, with its latest edit and its reactions folded in.
 
@@ -611,7 +696,7 @@ def _message_columns(
     content = _content(message) if latest is None else _mapping(_content(latest).get("m.new_content"))
     if has_agent_username(message.get("sender")):
         content = tool_markers_in_text(content)
-    text, file_note = _said(message, content)
+    text, file_note = _said(message, content, no_key=no_key)
     notes = [
         text,
         edited if latest else None,
@@ -627,7 +712,52 @@ def _message_columns(
     )
 
 
-def _message_lines(events: list[dict[str, Any]], *, thread_page: bool = False) -> list[str]:
+def _decrypt_event(client: nio.AsyncClient, room_id: str, event: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(client, OwnerDeviceClient) or not _encrypted(event) or redacted(event):
+        return event
+    if event.get("room_id", room_id) != room_id:
+        return {}
+    encrypted = nio.Event.parse_event({**event, "room_id": room_id})
+    if not isinstance(encrypted, nio.MegolmEvent):
+        return event
+    try:
+        clear = client.decrypt_event(encrypted)
+    except (nio.EncryptionError, AssertionError):
+        return event
+    if not isinstance(clear, nio.Event) or clear.source.get("room_id") != room_id:
+        return event
+    return {**event, "type": clear.source["type"], "content": clear.source["content"]}
+
+
+def _history_page(
+    client: nio.AsyncClient,
+    room_id: str,
+    events: list[dict[str, Any]],
+    next_page_token: object = None,
+    *,
+    thread_page: bool = False,
+) -> dict[str, object]:
+    """Render a page and flag any shown message that stays encrypted."""
+    no_key = isinstance(client, OwnerDeviceClient)
+    clear_events = []
+    for event in events:
+        clear = _decrypt_event(client, room_id, event)
+        if no_key and (edit := _bundled(clear, _EDIT)):
+            unsigned = _mapping(clear.get("unsigned"))
+            relations = _mapping(unsigned.get("m.relations"))
+            clear = {
+                **clear,
+                "unsigned": {**unsigned, "m.relations": {**relations, _EDIT: _decrypt_event(client, room_id, edit)}},
+            }
+        clear_events.append(clear)
+    lines = _message_lines(clear_events, thread_page=thread_page, no_key=no_key)
+    page = _messages_page(lines, next_page_token)
+    if any(_encrypted(event) and _is_message(event) and not redacted(event) for event in clear_events):
+        page["unreadable_messages"] = True
+    return page
+
+
+def _message_lines(events: list[dict[str, Any]], *, thread_page: bool = False, no_key: bool = False) -> list[str]:
     """Return a line for each message among ``events``, in their order, with the edits and reactions among them.
 
     A run of messages that cannot be read is one line that counts them. On a ``thread_page``, a page of one thread, a
@@ -648,7 +778,7 @@ def _message_lines(events: list[dict[str, Any]], *, thread_page: bool = False) -
     lines: list[str] = []
     for unreadable, run in groupby((event for event in events if _is_message(event)), key=_encrypted):
         messages = list(run)
-        if unreadable and len(messages) > 1:
+        if unreadable and len(messages) > 1 and not no_key:
             lines.append(f"[{len(messages)} encrypted messages, not readable]")
             continue
         lines.extend(
@@ -658,6 +788,7 @@ def _message_lines(events: list[dict[str, Any]], *, thread_page: bool = False) -
                     edits.get(message["event_id"], []),
                     reactions.get(message["event_id"], {}),
                     thread_page=thread_page,
+                    no_key=no_key,
                 ),
             )
             for message in messages
@@ -696,39 +827,41 @@ async def read_messages(
     room = quote(room_id, safe="")
     count = _clamped(limit, _MESSAGES_LIMIT, _MAX_MESSAGES_LIMIT)
     if thread_id is not None:
-        return await _thread(client, room, quote(thread_id, safe=""), page_token=page_token, count=count)
+        return await _thread(client, room_id, quote(thread_id, safe=""), page_token=page_token, count=count)
     if event_id is not None:
-        return await _around(client, room, quote(event_id, safe=""), count=count)
+        return await _around(client, room_id, quote(event_id, safe=""), count=count)
     parameters = _page_query({"dir": "b", "limit": count, "filter": _MESSAGES_FILTER}, page_token)
     page = await matrix_json(client, "GET", f"/rooms/{room}/messages?{parameters}")
-    return _messages_page(_message_lines(json_objects(page, "chunk")[::-1]), page.get("end"))
+    return _history_page(client, room_id, json_objects(page, "chunk")[::-1], page.get("end"))
 
 
 async def _thread(
     client: nio.AsyncClient,
-    room: str,
+    room_id: str,
     thread: str,
     *,
     page_token: str | None,
     count: int,
 ) -> dict[str, object]:
     """Return a thread's root, unless continuing, and then its newest ``count`` replies before ``page_token``."""
+    room = quote(room_id, safe="")
     root = [] if page_token else [await matrix_json(client, "GET", f"/rooms/{room}/event/{thread}")]
     parameters = _page_query({"dir": "b", "limit": count}, page_token)
     replies = await matrix_json(client, "GET", f"/rooms/{room}/relations/{thread}/m.thread?{parameters}", version="v1")
-    lines = _message_lines([*root, *json_objects(replies, "chunk")[::-1]], thread_page=True)
-    return _messages_page(lines, replies.get("next_batch"))
+    events = [*root, *json_objects(replies, "chunk")[::-1]]
+    return _history_page(client, room_id, events, replies.get("next_batch"), thread_page=True)
 
 
-async def _around(client: nio.AsyncClient, room: str, event: str, *, count: int) -> dict[str, object]:
+async def _around(client: nio.AsyncClient, room_id: str, event: str, *, count: int) -> dict[str, object]:
     """Return an event with up to ``count // 2`` events on each side, even from a homeserver that sends more."""
+    room = quote(room_id, safe="")
     side = count // 2
     parameters = urlencode({"limit": side * 2, "filter": _MESSAGES_FILTER})
     context = await matrix_json(client, "GET", f"/rooms/{room}/context/{event}?{parameters}")
     # The events before come newest first.
     before = json_objects(context, "events_before")[:side][::-1]
     after = json_objects(context, "events_after")[:side]
-    return _messages_page(_message_lines([*before, _mapping(context.get("event")), *after]))
+    return _history_page(client, room_id, [*before, _mapping(context.get("event")), *after])
 
 
 async def search_messages(
@@ -772,7 +905,10 @@ async def search_messages(
         shown = (original, event.get("sender"))
         if isinstance(original, str) and shown not in lines and _is_message(message) and _replaces(event, message):
             lines[shown] = _line(room, *_message_columns(message, [event], {}, edited="[edit]"))
-    return _messages_page(list(lines.values()), found.get("next_batch"))
+    return {
+        **_messages_page(list(lines.values()), found.get("next_batch")),
+        "note": "Homeserver search does not find encrypted messages.",
+    }
 
 
 async def read_event(client: nio.AsyncClient, room_id: str, event_id: str) -> dict[str, Any]:
@@ -784,7 +920,7 @@ async def read_event(client: nio.AsyncClient, room_id: str, event_id: str) -> di
     event = await matrix_json(client, "GET", f"/rooms/{quote(room_id, safe='')}/event/{quote(event_id, safe='')}")
     if "room_id" in event and event["room_id"] != room_id:
         raise MatrixRequestError(_OTHER_ROOM)
-    return event
+    return _decrypt_event(client, room_id, event)
 
 
 def _download_attachment_id(room_id: str, event_id: str, *, for_room_id: str, for_thread_id: str | None) -> str:
@@ -812,7 +948,8 @@ async def download_file(
     """
     event = await read_event(client, room_id, event_id)
     if _encrypted(event):
-        raise MatrixRequestError(_ENCRYPTED)
+        msg = "No key for this message." if isinstance(client, OwnerDeviceClient) else "That message is encrypted."
+        raise MatrixEncryptedError(msg)
     content, media = _content(event), parse_matrix_media_event_source(event)
     kind = _media_kind(content)
     if kind is None or not isinstance(media, MATRIX_MEDIA_EVENT_TYPES):

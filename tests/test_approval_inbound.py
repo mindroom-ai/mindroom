@@ -19,7 +19,7 @@ from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.approval.tool_approval import MatrixApprovalAction
+    from mindroom.approval.card_actions import MatrixApprovalAction
 
 
 def _response(content: object, **source: object) -> nio.UnknownEvent:

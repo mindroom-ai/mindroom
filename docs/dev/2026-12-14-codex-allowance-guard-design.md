@@ -26,9 +26,12 @@ A managed active probe replaces the displayed reading; only an active snapshot s
 Do not redeem resets, rotate logins, buy credits or change sign-in flows.
 
 Verified primary exhaustion has its own non-retryable, reroutable error code; generic quota exhaustion describes a provider rejection, not an admission decision.
-Unverified results, sign-out at the usage endpoint, spend controls, unknown plans and additional-only exhaustion are terminal, so the fallback and compaction paths cannot turn uncertain admission into a send elsewhere.
+A usage preflight `401 Unauthorized` signals a rejected access token rather than uncertain allowance, so managed-login refresh and configured auth or outage failover remain permitted without granting allowance to the rejected login.
+HTTP `403`, HTTP `429` rate limits, spend controls, unknown plans, additional-only exhaustion, and all other unverified allowance results remain terminal (`codex_included_usage_blocked`), so neither fallback nor compaction can turn uncertain admission into a send elsewhere.
 The fallback pipeline alone demotes the exhausted route until its earliest relevant positive reset hint (or for two minutes without one).
-Do not cache denials in the allowance guard: the last available route must still be able to probe, and reconnect must have only one cooldown to invalidate.
+A later strict raw approval from a guarded check or a manual Connections refresh can end only that login’s pre-send exhaustion cooldown.
+A manual refresh can use the result of an unfinished shared check, but cannot restore priority when the refresh cooldown skips a live check.
+Do not cache denials in the allowance guard: the last available route must still be able to probe.
 Configured compaction fallbacks follow the same distinction between verified exhaustion and uncertain admission; implicit reuse of the active turn still requires the same connection and guard setting.
 
 Use mock HTTP tests to count actual sends and assert account binding, fail-closed decisions, bounded reuse, fresh permission on retries, and no extra I/O for unprotected routes.

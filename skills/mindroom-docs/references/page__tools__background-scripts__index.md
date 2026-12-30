@@ -22,7 +22,7 @@ This example lets a stream monitor read its configuration from a URL.
 models:
   default:
     provider: anthropic
-    id: claude-sonnet-5-5
+    id: claude-sonnet-5-6
 
 agents:
   stream_monitor:

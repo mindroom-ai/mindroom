@@ -4,7 +4,7 @@
 models:
   default:
     provider: openrouter
-    id: anthropic/claude-sonnet-5.5
+    id: anthropic/claude-sonnet-5.6
     context_window: 1000000
   fast:
     provider: openrouter
@@ -97,13 +97,14 @@ personal_agents:
         - {name: thread_summary, defer: true}
         - {name: thread_resolution, defer: true}
         - {name: thread_snooze, defer: true}
+        - {name: personal_status, defer: true}
         - {name: compact_context, defer: true}
         - {name: callback_manager, defer: true}
         # Optional integrations (defer when adding):
         # - {name: matrix_voice_message, defer: true}  # Requires OPENAI_API_KEY or an OpenRouter TTS model override
         # - gmail / google_calendar / google_drive / google_sheets, github, slack
         # - exa (API-backed web search) or duckduckgo (keyless web search)
-        # - matrix_user (requires MATRIX_USER_APPSERVICE_TOKEN or _FILE from an appservice covering the intended human users)
+        # - matrix_user (each person connects their own account in Connections, or set MATRIX_USER_APPSERVICE_TOKEN or _FILE from an appservice covering the intended human users)
         # - approved_egress (list explicitly here because include_default_tools is false; keep approvedEgress.manageRuntimeConfig: true so request_network_access stays gated)
         # - mcp_<server_id> for OAuth-backed remote MCP servers configured under mcp_servers:
 

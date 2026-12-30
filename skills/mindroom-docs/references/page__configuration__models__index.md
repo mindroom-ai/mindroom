@@ -5,13 +5,13 @@ Public page: https://docs.mindroom.chat/configuration/models/
 Choose a task or match the URL fragment:
 
 - Providers, model fields & examples: `page__configuration__models__providers-model-fields-examples.md`
-  `#model-configuration` `#supported-providers` `#model-config-fields` `#long-context-pricing` `#configuration-examples` `#claude-55-fable-and-mythos-limits`
+  `#model-configuration` `#supported-providers` `#model-config-fields` `#long-context-pricing` `#configuration-examples` `#claude-56-fable-and-mythos-limits`
 
 - Environment variables & file-based secrets: `page__configuration__models__environment-variables-file-based-secrets.md`
   `#environment-variables` `#file-based-secrets`
 
 - OpenAI and OpenAI-compatible APIs: `page__configuration__models__openai-and-openai-compatible-apis.md`
-  `#openai-api-models` `#orcarouter-via-the-openai-compatible-endpoint`
+  `#openai-api-models` `#orcarouter-via-the-openai-compatible-endpoint` `#nodecode-via-the-openai-compatible-endpoint`
 
 - Codex with ChatGPT login: `page__configuration__models__codex-with-chatgpt-login.md`
   `#codex-models-with-chatgpt-login` `#separate-work-and-personal-codex-sign-ins` `#stop-codex-before-continuing-on-paid-credits`
@@ -20,7 +20,7 @@ Choose a task or match the URL fragment:
   `#kimi-models-with-kimi-code-login`
 
 - Claude with a subscription: `page__configuration__models__claude-with-a-subscription.md`
-  `#claude-models-with-a-claude-subscription`
+  `#claude-models-with-a-claude-subscription` `#use-more-than-one-claude-subscription`
 
 - GitHub Copilot: `page__configuration__models__github-copilot.md`
   `#models-with-github-copilot`

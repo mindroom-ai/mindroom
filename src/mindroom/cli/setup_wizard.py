@@ -575,8 +575,8 @@ def _finalize_interactive_choice(
 ) -> tuple[StarterModelSelection, str | None]:
     """Collect provider-specific follow-up answers (model pick, inline CLI login, or verified API key)."""
     if choice == "claude_code+codex":
-        sonnet_label = CONFIG_INIT_MODEL_PRESETS["claude_code"].display_name or "Claude Sonnet 5.5"
-        opus_label = dict(CONFIG_INIT_ADDITIONAL_MODELS["claude_code"])["opus"].display_name or "Claude Opus 5.5"
+        sonnet_label = CONFIG_INIT_MODEL_PRESETS["claude_code"].display_name or "Claude Sonnet 5.6"
+        opus_label = dict(CONFIG_INIT_ADDITIONAL_MODELS["claude_code"])["opus"].display_name or "Claude Opus 5.6"
         default_choice: _CombinedDefaultChoice = io.select(
             "Default model for Mind?",
             [("sonnet", sonnet_label), ("sol", "Codex Sol"), ("opus", opus_label)],

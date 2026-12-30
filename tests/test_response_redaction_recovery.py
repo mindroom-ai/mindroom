@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 from dataclasses import replace
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
@@ -30,7 +29,7 @@ from tests.reply_span_helpers import no_reply_jobs
 from tests.reply_turn_helpers import runner_for
 from tests.support.sessions import seed_session
 from tests.test_orderly_shutdown_recovery import _dispatcher
-from tests.test_turn_store import _in_room, _next_request, _seeded_storage, _store, _store_with_storage
+from tests.test_turn_store import _next_request, _seeded_storage, _store, _store_with_storage
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -135,7 +134,6 @@ async def test_a_redaction_admitted_during_an_interrupted_reply_releases_its_sou
     response = runner.inbox.track_inbox_response(
         generate(),
         name="inbox_response:deleted",
-        recovery_proof_ready=lambda: store.response_recovery_ready(turn),
         claim=claim,
         source_event_ids=turn.source_event_ids,
         room_id=ROOM,
@@ -145,16 +143,9 @@ async def test_a_redaction_admitted_during_an_interrupted_reply_releases_its_sou
         await admit_dispatch_event(dispatcher, room, _redaction(), EventKind.REDACTION, EventClass.ACTIONABLE)
         assert not await principal.is_pending(SOURCE)
         assert await principal.is_pending(REDACTION)
-        proof = runner.inbox._inbox_response_tasks[response].recovery_proof_ready
-        pending_proof = proof()
-        assert inspect.isawaitable(pending_proof)
-        assert not await pending_proof
         response.cancel()
         await asyncio.gather(response, return_exceptions=True)
         assert not store.has_live_turn_claim(SOURCE)
-        terminal_proof = proof()
-        assert inspect.isawaitable(terminal_proof)
-        assert await terminal_proof, "exact pending redaction cleanup must release the interrupted source"
         assert await principal.load_matrix_delivery(delivery_id=SOURCE, stage=DeliveryStage.FINAL) is None
         redacted = await store.get_turn_record(SOURCE)
         assert redacted is not None
@@ -214,7 +205,6 @@ async def test_restart_survivor_cleans_pending_redaction_before_generation(  # n
     stored = pending.record
     assert stored.turn_key is not None
     await admit_dispatch_event(initial_dispatcher, room, _redaction(), EventKind.REDACTION, EventClass.ACTIONABLE)
-    assert await store.response_recovery_ready(turn)
     reopened = TurnStore(store.deps)
     await reopened.warm()
     bot = _redaction_callback_bot(journal_store)
@@ -275,13 +265,11 @@ async def test_restart_survivor_cleans_pending_redaction_before_generation(  # n
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("late_registration", [False, True])
-@pytest.mark.parametrize("fault", ["none", "missing_source", "missing_redaction", "wrong_room", "missing_context"])
-async def test_a_redaction_proves_recovery_only_for_a_settled_source_in_its_own_room(
+async def test_a_redaction_deletes_its_source_from_a_turn_recorded_before_or_after_it(
     journal_store: EventJournalStore,
     late_registration: bool,
-    fault: str,
 ) -> None:
-    """The agent's redaction of a source, in the room the turn names, is what hands a settled source off."""
+    """A turn loses a redacted source and its prompt whether it was recorded before the redaction or after."""
     principal = journal_store.principal("agent@alice")
     store = await _store(journal_store)
     bot = _redaction_callback_bot(journal_store)
@@ -308,45 +296,6 @@ async def test_a_redaction_proves_recovery_only_for_a_settled_source_in_its_own_
     assert not current.completed
     assert await store.deleted_sources(current) == {SOURCE}
     assert not current.source_event_prompts
-    captured = turn
-    if fault == "missing_source":
-        await journal_store.backend.write(
-            lambda transaction: transaction.execute("DELETE FROM journal_events WHERE event_id = ?", (SOURCE,)),
-        )
-    elif fault == "missing_redaction":
-        await journal_store.backend.write(
-            lambda transaction: transaction.execute("DELETE FROM event_redactions WHERE event_id = ?", (SOURCE,)),
-        )
-    elif fault == "wrong_room":
-        captured = replace(turn, conversation_target=MessageTarget.resolve("!other:localhost", "$thread", SOURCE))
-    elif fault == "missing_context":
-        captured = replace(turn, conversation_target=None)
-    # History cleanup does not depend on the record's conversation context, so losing it changes nothing.
-    assert await store.response_recovery_ready(captured) is (fault in {"none", "missing_context"})
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("uncovered_sibling", [False, True])
-async def test_mixed_response_needs_independent_ownership_for_every_source(
-    journal_store: EventJournalStore,
-    uncovered_sibling: bool,
-) -> None:
-    """A pending survivor cannot excuse an unrelated settled sibling."""
-    principal = journal_store.principal("agent@alice")
-    store = await _store(journal_store)
-    dispatcher = _dispatcher(principal, MagicMock())
-    room = nio.MatrixRoom(ROOM, "@bot:localhost")
-    sources = (SOURCE, "$survivor", "$uncovered") if uncovered_sibling else (SOURCE, "$survivor")
-    for source in sources:
-        await admit_dispatch_event(dispatcher, room, _message(source), EventKind.MESSAGE, EventClass.ACTIONABLE)
-    turn = _in_room(TurnRecord.create(sources, completed=False), ROOM)
-    await store.record_pending_turn(turn)
-    await admit_dispatch_event(dispatcher, room, _redaction(), EventKind.REDACTION, EventClass.ACTIONABLE)
-    if uncovered_sibling:
-        await principal.settle("$uncovered")
-    assert await store.response_recovery_ready(turn) is not uncovered_sibling
-    assert await principal.is_pending("$survivor")
-    assert await principal.is_pending(REDACTION)
 
 
 @pytest.mark.asyncio

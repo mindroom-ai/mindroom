@@ -573,7 +573,7 @@ def session_turn_message(
         )
         if prev_turn is not None:
             name = session.name or str(session.request.get("name") or "")
-            reader = NodeRef(node.key, node.generation, name or f"n{session.seq}", session.key)
+            reader = NodeRef(node.key, node.generation, name or session.public_id, session.key)
             names = (name, "*") if name else ("*",)
             reply = cast("dict[str, list[dict[str, str]]]", _read_reply(conn, run_id, reader, names))
             if msgs := reply["messages"]:
@@ -589,13 +589,13 @@ def list_peers(store: WorkflowRunStore, run_id: str) -> list[dict[str, object]]:
     out: list[dict[str, object]] = []
     for n in nodes:
         if n.kind == "agent":
-            out.append({"id": f"n{n.seq}", "name": n.name, "status": n.state.value, "label": n.label})
+            out.append({"id": n.public_id, "name": n.name, "status": n.state.value, "label": n.label})
         elif n.kind == "session":
             status = n.state.value
             if n.state is WorkflowNodeState.COMPLETED:
                 t = turns.get(n.key)
                 status = t.state.value if t and t.state in LIVE_NODE_STATES else "idle"
-            out.append({"id": f"n{n.seq}", "name": n.name, "status": status, "label": n.label, "session": True})
+            out.append({"id": n.public_id, "name": n.name, "status": status, "label": n.label, "session": True})
     return out
 
 
@@ -603,7 +603,7 @@ def _message_index(
     nodes: Iterable[WorkflowNode],
 ) -> tuple[dict[str, str], dict[str, int], dict[str, str], dict[str, list[str]]]:
     current = [n for n in nodes if not n.stale]
-    ids = {n.key: f"n{n.seq}" for n in current}
+    ids = {n.key: n.public_id for n in current}
     gens = {n.key: n.generation for n in current}
     sess_of = {n.key: n.session_key for n in current if n.session_key}
     by_name: dict[str, list[str]] = {}

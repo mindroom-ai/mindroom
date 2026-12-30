@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
 __all__ = [
+    "connections_account_user",
     "connections_api_cors_origins",
     "exchange",
     "is_connections_data_path",
@@ -77,8 +78,8 @@ def is_connections_data_path(path: str) -> bool:
 
 
 def _origin_allowed(paths: RuntimePaths, origin: str, public: str) -> bool:
-    # iOS and Electron use the one bundled app origin and the strict native sign-in policy. Android's WebView
-    # uses https://localhost, an ordinary HTTP(S) origin: don't implicitly allow it on remote deployments.
+    # iOS and Electron share the one bundled app origin. Android's WebView uses https://localhost, an ordinary
+    # HTTP(S) origin: don't implicitly allow it on remote deployments.
     return connections_sign_in_enabled(paths) and (
         origin == BUNDLED_CONNECTIONS_ORIGIN or connections_client_origin_allowed(paths, origin, public)
     )
@@ -164,6 +165,21 @@ async def require_connections_bearer_user(request: Request) -> SignedMatrixUser:
         request,
         SignedMatrixUser(session.user_id, None, AuthSource.CONNECTIONS_BEARER, session.user_id),
     )
+
+
+async def connections_account_user(request: Request) -> SignedMatrixUser:
+    """Authenticate an account request without caching or accepting a target override."""
+    try:
+        user = await require_connections_api_user(request)
+    except HTTPException as error:
+        raise HTTPException(
+            error.status_code,
+            error.detail,
+            headers={**(error.headers or {}), **CONNECTIONS_HEADERS},
+        ) from None
+    if request.query_params:
+        raise HTTPException(400, "Connection target overrides are not accepted", headers=CONNECTIONS_HEADERS)
+    return user
 
 
 def require_connections_api_mutation(

@@ -538,12 +538,12 @@ class WorkflowTools(Toolkit, ManagedWorkflowToolkit):
             "usage": usage,
             "breakdown": breakdown,
             "waiting": [
-                {"id": f"n{node.seq}", "label": node.label, "waiting_on": node.waiting_on}
+                {"id": node.public_id, "label": node.label, "waiting_on": node.waiting_on}
                 for node in calls
                 if node.state is WorkflowNodeState.WAITING
             ],
             "failed": [
-                {"id": f"n{node.seq}", "label": node.label, "error": node.error}
+                {"id": node.public_id, "label": node.label, "error": node.error}
                 for node in calls
                 if node.state in _FAILED
             ],
@@ -1408,7 +1408,7 @@ async def _workflow_job_outcome(engine: WorkflowEngine, run: WorkflowRun) -> Bac
 
 def _node_metadata(node: WorkflowNode) -> dict[str, object]:
     return {
-        "id": f"n{node.seq}",
+        "id": node.public_id,
         "kind": node.kind,
         "label": node.label,
         "phase": node.phase,
@@ -1438,7 +1438,7 @@ def _node_detail(store: WorkflowRunStore, node: WorkflowNode) -> dict[str, objec
     }
     if (branch := fanout_branch(node, store.get_node)) is not None:
         group, index = branch
-        detail["branch"] = {"group_id": f"n{group.seq}", "index": index}
+        detail["branch"] = {"group_id": group.public_id, "index": index}
     return detail
 
 

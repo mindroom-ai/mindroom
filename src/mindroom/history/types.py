@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, cast
 
 from mindroom.history.tool_pruning import PRUNED_TOOL_OUTPUT_VERSION
@@ -33,6 +33,7 @@ __all__ = [
     "CompactionMode",
     "CompactionOutcome",
     "CompactionReplyOutcome",
+    "HistoricalCheckpointBlockedError",
     "HistoryPolicy",
     "HistoryPreparationInputs",
     "HistoryScope",
@@ -79,6 +80,10 @@ CompactionAvailabilityReason = Literal[
     "summary_input_budget_without_retry_headroom",
 ]
 _ReplayPlanMode = Literal["configured", "limited", "disabled"]
+
+
+class HistoricalCheckpointBlockedError(RuntimeError):
+    """A pause or reload blocks the historical checkpoint without invalidating the final fold."""
 
 
 class _HistoryScopeMetadata(TypedDict):
@@ -444,6 +449,46 @@ class ResolvedReplayPlan:
     add_history_to_context: bool
     num_history_runs: int | None = None
     num_history_messages: int | None = None
+    # A schedule can also use mode="limited", but that history must not be widened.
+    cut_to_fit: bool = False
+
+    @property
+    def replays_whole_history(self) -> bool:
+        """Return whether this plan replays stored history without a run or message cap."""
+        return self.add_history_to_context and self.num_history_runs is None and self.num_history_messages is None
+
+    def to_metadata(self) -> dict[str, int | bool | None]:
+        """Store the replay bound, not the request's estimates or a snapshot of its history."""
+        return {
+            "replay": self.add_history_to_context,
+            "runs": self.num_history_runs,
+            "messages": self.num_history_messages,
+            "cut_to_fit": self.cut_to_fit,
+        }
+
+    def with_bound_from_metadata(self, bound: object) -> ResolvedReplayPlan:
+        """Intersect with the saved bound, ignoring unreadable metadata."""
+        if not self.add_history_to_context or not isinstance(bound, dict):
+            return self
+        replay, cut_to_fit = bound.get("replay"), bound.get("cut_to_fit")
+        runs, messages = bound.get("runs"), bound.get("messages")
+        if not isinstance(replay, bool) or not isinstance(cut_to_fit, bool):
+            return self
+        if any(limit is not None and (type(limit) is not int or limit < 0) for limit in (runs, messages)):
+            return self
+        if not replay:
+            return NO_STORED_HISTORY
+        if runs is None and messages is None:
+            return self
+        runs = min((n for n in (runs, self.num_history_runs) if n is not None), default=None)
+        messages = min((n for n in (messages, self.num_history_messages) if n is not None), default=None)
+        return replace(
+            self,
+            mode="disabled" if 0 in (runs, messages) else "limited",
+            num_history_runs=runs,
+            num_history_messages=messages,
+            cut_to_fit=cut_to_fit,
+        )
 
 
 NO_STORED_HISTORY = ResolvedReplayPlan(mode="disabled", estimated_tokens=0, add_history_to_context=False)
@@ -665,9 +710,8 @@ class PreparedHistoryState:
 
     replay_plan: ResolvedReplayPlan | None = None
     replays_persisted_history: bool = False
-    compaction_decision: CompactionDecision = field(
-        default_factory=lambda: CompactionDecision(mode="none", reason="unclassified"),
-    )
+    # None means no compaction was planned, as when restoring a paused request.
+    compaction_decision: CompactionDecision | None = None
     compaction_reply_outcome: CompactionReplyOutcome = "none"
     # The size of the run's first request as preparation found it.
     prepared_context_tokens: int | None = None

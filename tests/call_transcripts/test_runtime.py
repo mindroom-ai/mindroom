@@ -25,15 +25,19 @@ from mindroom.config.personal_agents import (
 )
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import ROUTER_AGENT_NAME
+from mindroom.embeddings.health_state import capture_embedder_health_recorder, publish_embedder_health_config
 from mindroom.matrix.personal_room_store import (
     PERSONAL_ROOM_OWNERSHIP_EVENT,
+    PersonalRoomAdoption,
     PersonalRoomRecord,
     personal_room_ownership,
     personal_room_record_path,
+    read_personal_room,
     write_personal_room,
 )
 from mindroom.matrix_content_keys import CALL_TRANSCRIPT_CONTENT_KEY
 from mindroom.orchestration.call_transcripts_runtime import CallTranscriptsRuntimeCoordinator
+from mindroom.orchestration.config_updates import ConfigUpdatePlan
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.startup_errors import PermanentStartupError
 from mindroom.voice.word_times import SpeechWord
@@ -799,6 +803,62 @@ async def test_external_capture_can_start_in_a_personal_assistant_dm_without_an_
         await coordinator.stop()
 
 
+@pytest.mark.asyncio
+async def test_adopted_private_capture_distinguishes_shared_history_from_unavailable_state(tmp_path: Path) -> None:
+    """An attested creator and joined history can prove privacy; unavailable state cannot disprove it."""
+    paths, config, agent, events = _private_capture(tmp_path)
+    path = personal_room_record_path(paths, "assistant", ANN)
+    record = read_personal_room(path)
+    assert record is not None
+    record.adoption = PersonalRoomAdoption(
+        creator_user_id=ANN,
+        agent_user_id=agent.client.user_id,
+        expected_history_visibility="joined",
+    )
+    write_personal_room(path, record)
+    create = events[0]
+    create["sender"] = ANN
+    history = next(event for event in events if event["type"] == "m.room.history_visibility")
+    history["content"] = {"history_visibility": "joined"}
+    coordinator = _coordinator(paths, lambda: config, _Sleeps())
+    _bind(coordinator, config, {"assistant": agent})
+    try:
+        service = coordinator.service()
+        assert service is not None
+        assert await service.destination(ROOM, ANN) is True
+        call = await service.join(ROOM, ANN, source_kind="external", personal_only=True)
+        await asyncio.gather(*service._settling.values())
+
+        record.adoption.expected_history_visibility = "shared"
+        write_personal_room(path, record)
+        history["content"] = {"history_visibility": "shared"}
+        # The steward still gets complete state; only the independent private proof is unavailable.
+        for snapshot in (events[1:], [{**create, "sender": None}, *events[1:]], [*events, history]):
+            with (
+                patch(
+                    "mindroom.api.verified_room_state.read_filtered_room_state",
+                    return_value=nio.RoomGetStateResponse(snapshot, ROOM),
+                ),
+                pytest.raises(CallRefusedError) as unavailable,
+            ):
+                await service.heartbeat_external(ROOM, ANN, call.id)
+            assert unavailable.value.code == "unavailable"
+
+        store = CallTranscriptStore(paths.storage_root)
+        assert (stored := store.call(call.id)) is not None
+        assert not stored.privacy_revoked
+        with pytest.raises(CallRefusedError) as refused:
+            await service.destination(ROOM, ANN)
+        assert refused.value.code == "forbidden"
+        with pytest.raises(CallRefusedError) as revoked:
+            await service.heartbeat_external(ROOM, ANN, call.id)
+        assert revoked.value.code == "forbidden"
+        assert (stored := store.call(call.id)) is not None
+        assert stored.privacy_revoked
+    finally:
+        await coordinator.stop()
+
+
 def _capture_runtime(
     paths: RuntimePaths,
     config: Config,
@@ -853,6 +913,38 @@ async def _end_timed_capture(service: CallTranscriptService, clock: FakeClock, *
     await asyncio.gather(*service._settling.values())
     clock.advance(31)
     return call.id
+
+
+@pytest.mark.asyncio
+async def test_publishing_an_embedder_reload_immediately_discards_remote_audio(tmp_path: Path) -> None:
+    """The new config retires both remote audio and the previous embedder's health writer before any await."""
+    paths, config, agent, _ = _private_capture(tmp_path)
+    config.calls.transcripts.nemotron_model_dir = "/model"
+    config.memory.backend = "none"
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=paths, config=config)
+    clock = FakeClock()
+    runtime = orchestrator._call_transcripts_runtime
+    runtime.clock = clock
+    runtime.sleep = lambda _: asyncio.Event().wait()
+    _bind(runtime, config, {"assistant": agent})
+
+    try:
+        service = runtime.service()
+        assert service is not None
+        call_id = await _end_timed_capture(service, clock, personal_only=True)
+        assert service._remote_speech.collects(call_id, clock())
+        publish_embedder_health_config(config)
+        previous_writer = capture_embedder_health_recorder(config)
+        new_config = config.model_copy(deep=True)
+        new_config.memory.embedder.config.model = "replacement-model"
+
+        orchestrator._publish_config(ConfigUpdatePlan(new_config=new_config), None)
+
+        assert orchestrator.config is new_config
+        assert not service._remote_speech.collects(call_id, clock())
+        assert not previous_writer.record("stale embedding failure")
+    finally:
+        await runtime.stop()
 
 
 @pytest.mark.asyncio

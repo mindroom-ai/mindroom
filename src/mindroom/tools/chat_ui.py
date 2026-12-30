@@ -25,8 +25,8 @@ __all__ = ["chat_ui_tools"]
     file_access=ToolFileAccess.AGENT,
     display_name="Chat UI",
     description=(
-        "Show MindRoom Chat UI: Computer/Members panels, Settings, or interactive HTML/chart/diagram Canvases "
-        "with live state (when enabled)"
+        "Look here before explaining how MindRoom Chat works; "
+        "open destinations (Computer/Members panels, Settings, Connections) or show canvases."
     ),
     category=ToolCategory.COMMUNICATION,
     status=ToolStatus.AVAILABLE,
@@ -59,7 +59,14 @@ __all__ = ["chat_ui_tools"]
     icon="PanelsTopLeft",
     icon_color="text-violet-500",
     docs_url="https://docs.mindroom.chat/tools/chat-ui/",
-    function_names=("open_settings", "open_panel", "show_canvas", "read_canvas_state"),
+    function_names=("find_ui", "open_ui", "show_canvas", "read_canvas_state"),
+    # LEGACY_COMPAT: Refuse config that still relies on the retired navigation functions.
+    # Legacy format: chat_ui filters or approval rules naming open_settings or open_panel.
+    # Last legacy release: v2026.12.720 shipped both functions; open_ui replaces them.
+    # Handling: refuse retired filter names and approval rules that would decide open_ui differently.
+    # Coverage: tests/test_dynamic_toolkits.py::test_retired_chat_ui_filter_names_require_open_ui and
+    # tests/test_dynamic_toolkits.py::test_retired_chat_ui_approval_requires_equivalent_open_ui_policy.
+    retired_functions={"open_settings": "open_ui", "open_panel": "open_ui"},
     managed_init_args=(ToolManagedInitArg.TOOL_OUTPUT_WORKSPACE_ROOT, ToolManagedInitArg.FILE_ACCESS),
 )
 def chat_ui_tools() -> type[ChatUITools]:

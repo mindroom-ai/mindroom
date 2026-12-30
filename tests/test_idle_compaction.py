@@ -106,7 +106,7 @@ from mindroom.turns.interactive_selection import (
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.budget_helpers import budget_monitor_with_spend
 from tests.fakes.scripted_model import Await, ScriptedModel, usage
-from tests.fakes.summary_model import summary_model, summary_steps, summary_turn
+from tests.fakes.summary_model import formatted_summary, summary_model, summary_steps, summary_turn
 from tests.history_helpers import (
     RecordingCompactionLifecycle,
     _plugin,
@@ -323,7 +323,7 @@ def idle_compaction_env(
     config = bind_runtime_paths(_config(), paths)
     bot = _Bot(config, paths, journal_store.principal("agent@idle-compaction"))
     model = ScriptedModel(
-        [summary_steps("Short summary of the fictional project.")],
+        [summary_steps(formatted_summary("Fictional project status."))],
         identity=model_identity(config.models["default"]),
         capabilities=Capabilities(prompt_cache=FIXED_5M_PROMPT_CACHE),
     )
@@ -621,9 +621,16 @@ async def test_ended_unconsumed_job_blocks_idle_compaction(idle_compaction_env: 
 
 
 @pytest.mark.asyncio
-async def test_turn_coalesces_and_worker_sleeps_to_the_warm_deadline(idle_compaction_env: _Environment) -> None:
+@pytest.mark.parametrize("refused", [False, True], ids=["summary", "refusal"])
+async def test_turn_coalesces_and_worker_sleeps_to_the_warm_deadline(
+    idle_compaction_env: _Environment,
+    *,
+    refused: bool,
+) -> None:
     """An empty worker wakes on turn completion and reschedules without polling."""
     case = idle_compaction_env
+    summary = "## Sorry\nI will not summarize." if refused else formatted_summary("Finish the work.")
+    case.model.turns[:] = [summary_steps(summary)]
     store = case.seed()
     await case.service.sync(case.config)
     try:
@@ -642,7 +649,13 @@ async def test_turn_coalesces_and_worker_sleeps_to_the_warm_deadline(idle_compac
                 await asyncio.sleep(0.01)
         (request,) = case.model.requests
         assert [message.role for message in request.messages] == ["user", "assistant", "user"]
-        assert _stored(store).summary is not None
+        session = _stored(store)
+        if refused:
+            assert session.summary is None
+            assert [run.run_id for run in session.runs] == ["warm"]
+        else:
+            assert session.summary is not None
+            assert session.summary.text == summary
         assert not case.xml.requests
     finally:
         await case.service.stop()
@@ -670,7 +683,10 @@ def _script_idle_budget_summary(case: _Environment, *, check_requester: bool) ->
     async def check_execution_identity() -> None:
         assert require_tool_runtime_context().execution_identity.requester_id == _REQUESTER
 
-    reply = summary_turn("Short summary", usage=usage(input_tokens=2500, output_tokens=15, cache_read_tokens=2400))
+    reply = summary_turn(
+        formatted_summary("Short summary"),
+        usage=usage(input_tokens=2500, output_tokens=15, cache_read_tokens=2400),
+    )
     steps = summary_steps(reply)
     case.model.turns[:] = [[Await(check_execution_identity), *steps] if check_requester else steps]
 
@@ -792,7 +808,10 @@ async def test_idle_completion_logs_usage_and_attempt_attribution(idle_compactio
         assert expected.items() <= get_contextvars().items()
         case.now += 5  # Report the cache age at the start, not after model latency.
 
-    reply = summary_turn("Short summary", usage=usage(input_tokens=2500, output_tokens=15, cache_read_tokens=2400))
+    reply = summary_turn(
+        formatted_summary("Short summary"),
+        usage=usage(input_tokens=2500, output_tokens=15, cache_read_tokens=2400),
+    )
     case.model.turns[:] = [[Await(check_attribution), *summary_steps(reply)]]
     with capture_logs(processors=[merge_contextvars]) as logs:
         await case.due()
@@ -952,7 +971,7 @@ async def test_text_idle_reports_when_stopped_during_the_summary_write(
     after_events: list[CompactionHookContext] = []
     lock_held_at_marker: list[bool] = []
 
-    def held_write(opened: ConversationStore, **kwargs: Any) -> bool:  # noqa: ANN401
+    def held_write(opened: ConversationStore, **kwargs: Any) -> int | None:  # noqa: ANN401
         loop.call_soon_threadsafe(writing.set)
         assert release.wait(timeout=10)
         return append(opened, **kwargs)
@@ -1248,7 +1267,9 @@ async def test_fork_failure_never_tries_a_cold_model(
 
         case.model.turns[:] = [[Await(reject)]]
     else:
-        answer = _LARGE * 5 if failure == "oversized" else summary_turn(None, stop_reason="output_limit")
+        answer = (
+            formatted_summary(_LARGE * 5) if failure == "oversized" else summary_turn(None, stop_reason="output_limit")
+        )
         case.model.turns[:] = [summary_steps(answer)]
     case.note()
     case.service.note_turn_finished("agent", _TARGET, _FIXED_REPLY_REQUESTER)
@@ -1329,7 +1350,7 @@ async def test_inflight_summary_cannot_overwrite_changed_history_or_bypass_block
     if race == "journal-before-lock":
         await _pending(case.bot.principal)
     else:
-        case.model.turns[:] = [[Await(change), *summary_steps("Should never commit")]]
+        case.model.turns[:] = [[Await(change), *summary_steps(formatted_summary("Should never commit"))]]
     case.note()
     case.now += 204
     with capture_logs() as logs:
@@ -1350,7 +1371,7 @@ def _pause_idle_model(case: _Environment, summary: str) -> tuple[asyncio.Event, 
         in_request.set()
         await release_idle.wait()
 
-    case.model.turns[:] = [[Await(pause), *summary_steps(summary)]]
+    case.model.turns[:] = [[Await(pause), *summary_steps(formatted_summary(summary))]]
     case.note()
     case.now += 204
     return in_request, release_idle
@@ -1424,7 +1445,7 @@ async def test_human_reply_waits_on_idle_compaction_with_waiter_owned_cue_and_id
     assert published == [[_THREAD], []]
     assert case.bot.client.room_typing.await_count == 0
     assert summary is not None
-    assert summary.text == "Compacted project summary."
+    assert summary.text == formatted_summary("Compacted project summary.")
     assert entries is not None
     assert [entry["mode"] for entry in entries] == ["idle"]
     assert not notice.events
@@ -1573,7 +1594,6 @@ async def test_interactive_selection_waiting_on_idle_compaction_publishes_workin
                 SimpleNamespace(
                     attach_response_context=lambda record, **_kw: record,
                     response_history_scope=lambda _action: SimpleNamespace(),
-                    response_recovery_ready=lambda _turn: True,
                 ),
             ),
             visible_responses=cast("Any", Mock()),
@@ -1595,6 +1615,7 @@ async def test_interactive_selection_waiting_on_idle_compaction_publishes_workin
     dispatch = InteractiveSelectionDispatch(
         selection=InteractiveSelection("$q1", "Choose", "1", "A", "a", _THREAD),
         response_target=_TARGET,
+        answer_source_kind="message",
     )
     facts = IngressFacts(
         physical_sender="@user:example.org",

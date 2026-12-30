@@ -11,6 +11,7 @@ from mindroom.config.validation import CredentialServiceName
 __all__ = [
     "DEFAULT_JUDGMENT",
     "DISABLED_JUDGMENT",
+    "GeminiDecisionsJudgmentConfig",
     "JudgmentAlias",
     "JudgmentConfig",
     "JudgmentThreshold",
@@ -91,11 +92,21 @@ class OpenAIDecisionsJudgmentConfig(_ProbabilityBackendConfig):
     )
 
 
+class GeminiDecisionsJudgmentConfig(_ProbabilityBackendConfig):
+    """Use Gemini Decisions API probabilities."""
+
+    provider: Literal["gemini_decisions"] = Field(description="Judge with the Gemini Decisions API")
+    credentials_service: CredentialServiceName | None = Field(
+        default=None,
+        description="Credential service holding the Gemini API key; defaults to the Google provider credential",
+    )
+
+
 type ProbabilityJudgmentConfig = Annotated[
-    TypeSafeJudgmentConfig | OpenAIDecisionsJudgmentConfig,
+    TypeSafeJudgmentConfig | OpenAIDecisionsJudgmentConfig | GeminiDecisionsJudgmentConfig,
     Field(discriminator="provider"),
 ]
 type JudgmentConfig = Annotated[
-    LLMJudgmentConfig | TypeSafeJudgmentConfig | OpenAIDecisionsJudgmentConfig,
+    LLMJudgmentConfig | TypeSafeJudgmentConfig | OpenAIDecisionsJudgmentConfig | GeminiDecisionsJudgmentConfig,
     Field(discriminator="provider"),
 ]

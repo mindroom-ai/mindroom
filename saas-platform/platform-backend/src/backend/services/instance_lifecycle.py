@@ -76,6 +76,7 @@ from backend.utils.paging import select_all_pages
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
+    from postgrest import SyncFilterRequestBuilder, SyncSelectRequestBuilder
     from supabase import Client
 
     from backend.services.provisioner_service import OpenRouterKeyPolicy
@@ -120,6 +121,30 @@ class LifecycleSummary:
     errors: list[str] = field(default_factory=list)
 
 
+def _match_subscription_snapshot(
+    query: SyncFilterRequestBuilder | SyncSelectRequestBuilder, subscription: dict[str, Any]
+) -> SyncFilterRequestBuilder | SyncSelectRequestBuilder:
+    query = query.eq("id", subscription["id"])
+    for column in ("stripe_subscription_id", "status", "updated_at"):
+        value = subscription.get(column)
+        query = query.is_(column, "null") if value is None else query.eq(column, value)
+    return query
+
+
+def pause_expired_trial(
+    sb: Client, subscription: dict[str, Any], *, now: datetime | None = None
+) -> tuple[dict[str, Any] | None, bool]:
+    """Return the current row and whether this call paused it, without retrying expiry on a conflict."""
+    now = now or datetime.now(UTC)
+    if not is_expired_trial(subscription, now=now):
+        return subscription, False
+    query = sb.table("subscriptions").update({"status": "paused", "updated_at": now.isoformat()})
+    if rows := _match_subscription_snapshot(query, subscription).execute().data:
+        return rows[0], True
+    current = sb.table("subscriptions").select("*").eq("id", subscription["id"]).limit(1).execute().data
+    return (current[0] if current else None), False
+
+
 async def reconcile_subscription_instances(
     subscription_id: str,
     *,
@@ -129,10 +154,10 @@ async def reconcile_subscription_instances(
 ) -> LifecycleSummary:
     """Bring every instance of one subscription to the state its entitlement requires.
 
-    The subscription and its instances are read inside the per-subscription lock, so a run never acts on
-    a snapshot that a concurrent webhook or nightly run already changed.
-    The stored status is refreshed from Stripe before any instance changes, and always when
-    `refresh_from_stripe` is set (the nightly run), so a lost or out-of-order webhook cannot win.
+    The per-subscription lock serializes reconciliation in this process, not webhook writes.
+    Trial expiry only updates the subscription if its snapshot still matches after instance work.
+    Stripe status is refreshed before instance changes and whenever `refresh_from_stripe` is set (the nightly run)
+    to recover from lost or out-of-order webhooks.
     A subscription of an account pending deletion is never entitled, so its instances stop without asking Stripe.
     """
     summary = summary or LifecycleSummary()
@@ -189,10 +214,8 @@ async def reconcile_subscription_instances(
             except Exception as exc:  # noqa: BLE001
                 _record_error(sb, instance, exc, now, summary)
 
-        if is_expired_trial(subscription, now=now):
-            sb.table("subscriptions").update({"status": "paused", "updated_at": now.isoformat()}).eq(
-                "id", subscription["id"]
-            ).execute()
+        _, paused = pause_expired_trial(sb, subscription, now=now)
+        if paused:
             summary.subscriptions_paused += 1
     summary.subscriptions_checked += 1
     return summary
@@ -508,14 +531,7 @@ async def _refresh_status_from_stripe(sb: Client, subscription_id: str) -> dict[
         }
         query = sb.table("subscriptions")
         query = query.update({**fields, "updated_at": datetime.now(UTC).isoformat()}) if changed else query.select("*")
-        current = (
-            query.eq("id", subscription_id)
-            .eq("stripe_subscription_id", stripe_subscription_id)
-            .eq("status", subscription.get("status"))
-            .eq("updated_at", subscription.get("updated_at"))
-            .execute()
-            .data
-        )
+        current = _match_subscription_snapshot(query, subscription).execute().data
         if current:
             if changed:
                 logger.warning(

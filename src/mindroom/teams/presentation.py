@@ -17,7 +17,11 @@ from mindroom.delegation.state import member_slot_id
 from mindroom.llm.events import ToolCompleted, ToolStarted
 from mindroom.llm.provider import TextDelta
 from mindroom.matrix.message_builder import opens_with_markdown_block
-from mindroom.matrix_content_keys import is_silent_schedule_no_report_response, is_standalone_no_reply
+from mindroom.matrix_content_keys import (
+    SILENT_SCHEDULE_NO_REPLY_TOKEN,
+    is_silent_schedule_no_report_response,
+    is_standalone_no_reply,
+)
 from mindroom.teams.legacy_team_presentation import upgrade_v2_team_snapshot
 from mindroom.teams.runtime import MemberEvent
 from mindroom.tool_system.events import (
@@ -437,6 +441,16 @@ class TeamStreamPresentation:
                 finished=finished,
             ),
         )
+
+    def without_no_report_labels(self, recorded_text: str) -> str:
+        """Keep an all-marker answer recognizable as NO_REPLY when recording a goal turn."""
+        if not recorded_text:
+            return recorded_text
+        slots = (*self.per_member.values(), self.consensus)
+        prose = map(strip_visible_tool_markers, slots) if self.show_tool_calls else slots
+        if any(text.strip() and not is_standalone_no_reply(text) for text in prose):
+            return recorded_text
+        return SILENT_SCHEDULE_NO_REPLY_TOKEN
 
     def render_body(self, *, finished: bool, provisional_tools: bool = False) -> str:
         """Render the current structured document: a ``finished`` reply's, or one still running or waiting.

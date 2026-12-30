@@ -10,7 +10,6 @@ import socket
 import time
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -19,7 +18,6 @@ from mindroom import secret_requests
 from mindroom.agent_cli.shell_contract import AgentCliShellEnv, bound_agent_cli_shell_env
 from mindroom.api import sandbox_runner, sandbox_worker_prep
 from mindroom.config.main import Config
-from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import resolve_primary_runtime_paths, resolve_runtime_paths
 from mindroom.credentials.manager import CredentialsManager
 from mindroom.egress_broker import service as egress_service
@@ -56,11 +54,11 @@ from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import resolve_worker_target
 from mindroom.workers.backends import local as local_workers
 from mindroom.workers.backends.dedicated_launch import DedicatedWorkerLayout, dedicated_worker_startup_runtime_paths
-from mindroom.workers.models import WorkerHandle
 from mindroom.workers.protocol import CallEnvironment
 from tests.agent_tool_helpers import detached_policy
 from tests.api.sandbox_runner_support import execute_call
-from tests.api.test_sandbox_runner_api import SANDBOX_TOKEN, _write_general_agent_config
+from tests.api.test_sandbox_runner_api import _write_general_agent_config
+from tests.bot_helpers import _hook_plugin
 from tests.runtime_fixture_helpers import runtime_paths_for
 from tests.support.plugins import publish_test_plugins
 from tests.test_plugins import _bind_runtime_paths
@@ -112,14 +110,7 @@ async def _shell_environment(ctx: ToolEnvironmentContext) -> None:
 
 
 def _registry(*callbacks: object) -> HookRegistry:
-    plugin = SimpleNamespace(
-        name="environment-plugin",
-        discovered_hooks=callbacks,
-        discovered_automations=(),
-        entry_config=PluginEntryConfig(path="./plugins/environment-plugin"),
-        plugin_order=0,
-    )
-    return HookRegistry.from_plugins([plugin])
+    return HookRegistry.from_plugins([_hook_plugin("environment-plugin", callbacks)])
 
 
 @dataclass
@@ -511,22 +502,11 @@ async def test_a_hook_s_path_keeps_the_entries_a_dedicated_worker_adds(tmp_path:
     workspace = tmp_path / "workspace"
     (workspace / ".mindroom").mkdir(parents=True)
     (workspace / ".mindroom" / "worker-env.sh").write_text('export PATH="/script/bin:$PATH"\n', encoding="utf-8")
-    handle = WorkerHandle(
-        worker_id="worker-1",
-        worker_key=worker_key,
-        endpoint="http://127.0.0.1:8766",
-        auth_token=SANDBOX_TOKEN,
-        status="ready",
-        backend_name="docker",
-        last_used_at=0.0,
-        created_at=0.0,
-    )
     hook_path = os.pathsep.join(("/plugin/bin", os.environ["PATH"]))
     prepared = sandbox_runner._prepare_execute_request(
         execute_call(
             worker_runtime,
             prepared_worker=sandbox_worker_prep.PreparedWorkerRequest(
-                handle=handle,
                 paths=worker_paths,
                 base_dir=workspace,
             ),

@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, patch
 import nio
 import pytest
 
+import mindroom.custom_tools.chat_ui as chat_ui_module
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, NO_HOOKS
 from mindroom.agent_loop.run import resume_agent
 from mindroom.agent_loop.tools import offered_toolkits
@@ -30,6 +31,7 @@ from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, ModelConfig
 from mindroom.constants import resolve_runtime_paths
+from mindroom.custom_tools.chat_ui import ChatUITools
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.custom_tools.scheduler import SchedulerTools
 from mindroom.custom_tools.serper import SerperTools
@@ -39,6 +41,7 @@ from mindroom.event_journal.approval_calls import ApprovalCall, CallKey, approva
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent, MatrixDelivery
 from mindroom.event_journal.scheduled_approvals import ScheduledCallClaim, scheduled_call_run_id
+from mindroom.goal_mode import REFUSED_GOAL_START_TOOL_OFFER, START_GOAL_TOOL_OFFER
 from mindroom.hooks.context import HookBindings, ToolAfterCallContext, ToolBeforeCallContext
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
@@ -52,7 +55,7 @@ from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.response_sources import ResponseSources
 from mindroom.scheduling.errors import SchedulingError
 from mindroom.scheduling.executor import ScheduledWorkflowOutcome
-from mindroom.scheduling.scheduled_tool_calls import bind_live_tools, prepare_scheduled_call
+from mindroom.scheduling.scheduled_tool_calls import bind_live_tools, prepare_scheduled_call, unschedulable_reason
 from mindroom.scheduling.tasks import (
     ScheduledTaskRecord,
     ScheduledWorkflow,
@@ -78,7 +81,8 @@ from tests.agent_loop import helpers as loop
 from tests.agent_tool_helpers import detached_policy
 from tests.approval_card_helpers import card_is_terminal, pending_card
 from tests.approval_continuation_helpers import approval_continuation
-from tests.auxiliary_shell_helpers import scratch_runtime_paths
+from tests.auxiliary_shell_helpers import route_scratch, scratch_runtime_paths
+from tests.chat_ui_contract_fixture import make_chat_ui_context, sent_chat_ui_content
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.journal_membership_helpers import admit_room_membership
 from tests.reply_span_helpers import paused_for_approval
@@ -354,7 +358,10 @@ async def test_scheduling_card_shows_the_stored_call_and_send_time(
         assert card.payload["scheduled_task_id"] == _TASK
         assert card.payload["scheduled_for"] == "2030-01-02T14:00:00+00:00"
         assert card.payload["expires_at"] == "2030-01-02T14:00:00+00:00"
-        assert card.payload["body"] == "🔒 Approval required: post_slack_message (scheduled for 9:00 AM EDT)"
+        assert (
+            card.payload["body"].splitlines()[0]
+            == "🔒 code wants to run `post_slack_message` (scheduled for 9:00 AM EDT)"
+        )
         assert "auto_approve_options" not in card.payload
         stored = await pending_card(
             journal.principal("router@shared").approvals,
@@ -2263,11 +2270,11 @@ async def test_a_stored_call_runs_nothing_before_the_approval_runtime_is_ready()
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("auxiliary", [False, True], ids=["workspace", "auxiliary"])
-async def test_worker_command_discovery_does_not_make_auxiliary_scratch_schedulable(
+async def test_worker_command_discovery_makes_named_shell_schedulable(
     tmp_path: Path,
     auxiliary: bool,
 ) -> None:
-    """The direct-reply capability can expose the target without allowing the scheduler to save it."""
+    """Both named worker lanes can schedule the offered worker command."""
     paths = scratch_runtime_paths(tmp_path)
     if not auxiliary:
         paths = replace(
@@ -2291,7 +2298,6 @@ async def test_worker_command_discovery_does_not_make_auxiliary_scratch_schedula
         runtime_paths=paths,
         turn_id="turn",
         _matrix_reply_available=True,
-        _interactive_reply_author=(context.requester_id, context.requester_id),
     )
     card = AsyncMock(return_value=True)
     task_runtime = scheduled_task_runtime(paths, scheduling_bot(context.client), config=config)
@@ -2326,21 +2332,16 @@ async def test_worker_command_discovery_does_not_make_auxiliary_scratch_schedula
             ToolCallContext(run_id="run", session_id="session", call_id="call-1", user_id=None),
             middleware=agent_tool_middleware(build),
         )
-    if auxiliary:
-        assert "cannot run as a scheduled call" in scheduled.failure_text
-        assert not _persisted_workflows(context)
-        card.assert_not_awaited()
-    else:
-        assert scheduled.succeeded, scheduled.failure_text
-        [task] = _persisted_workflows(context)
-        assert task.workflow.pre_approved_call
-        card.assert_awaited_once()
+    assert scheduled.succeeded, scheduled.failure_text
+    [task] = _persisted_workflows(context)
+    assert task.workflow.pre_approved_call
+    card.assert_awaited_once()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("jobs_enabled", [False, True], ids=["inline", "jobs"])
-@pytest.mark.parametrize("mode", ["files", "workspace", "revoked", "fresh"])
-async def test_assembled_scheduled_worker_uses_its_own_live_grant(  # noqa: C901, PLR0915 - schedule, approve, arm, and run the same call
+@pytest.mark.parametrize("mode", ["files", "workspace", "revoked", "fresh", "auxiliary"])
+async def test_assembled_scheduled_worker_uses_its_own_live_grant(  # noqa: C901, PLR0912, PLR0915 - schedule, approve, arm, and run the same call
     tmp_path: Path,
     journal_database: Callable[[], EventJournalStore],
     monkeypatch: pytest.MonkeyPatch,
@@ -2363,6 +2364,8 @@ async def test_assembled_scheduled_worker_uses_its_own_live_grant(  # noqa: C901
             "MINDROOM_SANDBOX_PROXY_TOKEN": "test-worker",
         },
     )
+    if mode == "auxiliary":
+        paths = scratch_runtime_paths(tmp_path)
     source = _code_config()
     source.background_tool_jobs.enabled = jobs_enabled
     source.tool_approval.rules = [ApprovalRuleConfig(match="run_worker_command", action="require_approval")]
@@ -2374,11 +2377,12 @@ async def test_assembled_scheduled_worker_uses_its_own_live_grant(  # noqa: C901
         )
     source.agents[_AGENT].tools = ["shell", "scheduler"]
     source.agents[_AGENT].worker_scope = "user_agent"
-    source.agents[_AGENT].worker_tools = ["shell"]
+    source.agents[_AGENT].worker_tools = [] if mode == "auxiliary" else ["shell"]
     source.agents[_AGENT].named_workers = 2 if mode == "fresh" else 1
     config = bind_runtime_paths(source, paths)
+    config.defaults.allow_shell_without_worker = mode == "auxiliary"
     live = config
-    context = replace(_turn_context(config), turn_id="turn", config_provider=lambda: live)
+    context = replace(_turn_context(config), runtime_paths=paths, turn_id="turn", config_provider=lambda: live)
     context.client.room_put_state = AsyncMock(
         return_value=nio.RoomPutStateResponse.from_dict({"event_id": "$state"}, room_id=_ROOM),
     )
@@ -2434,9 +2438,11 @@ async def test_assembled_scheduled_worker_uses_its_own_live_grant(  # noqa: C901
 
     monkeypatch.setattr(backend, "ensure_worker", provision)
     posts = _route_through(monkeypatch, backend, respond)
+    if mode == "auxiliary":
+        route_scratch(monkeypatch, backend)
     try:
         with (
-            idle_worker_cleanup_owner(),
+            idle_worker_cleanup_owner(auxiliary_scratch=mode == "auxiliary"),
             tool_runtime_context(context),
             background_runtime_scope(paths, runtime) if runtime is not None else nullcontext(),
             patch("mindroom.approval.manager.get_approval_store", return_value=manager),
@@ -2454,6 +2460,7 @@ async def test_assembled_scheduled_worker_uses_its_own_live_grant(  # noqa: C901
                 provider=ScriptedModel([], capabilities=Capabilities(native_tool_search=True)),
                 plugins=config_plugins(config, paths),
             )
+            assert "run_worker_command" in build.spec.functions, list(build.spec.functions)
             assert "run_worker_command" in build.request_template.deferred_tools.names
             middleware = agent_tool_middleware(build)
             call = ToolCallContext(run_id="run", session_id="session", call_id="schedule", user_id=_REQUESTER)
@@ -2528,14 +2535,12 @@ async def test_assembled_scheduled_worker_uses_its_own_live_grant(  # noqa: C901
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("auxiliary", [False, True], ids=["workspace", "auxiliary"])
 async def test_scheduled_worker_admission_gets_the_spent_placement_binding(
     journal_database: Callable[[], EventJournalStore],
     tmp_path: Path,
-    auxiliary: bool,
 ) -> None:
     """Spend an actual scheduled worker card and carry its exact placement into the live call."""
-    from mindroom.approval.placement import approval_tool_digest  # noqa: PLC0415
+    from mindroom.approval.placement import _approval_tool_digest  # noqa: PLC0415
 
     class Shell(Toolkit):
         def __init__(self) -> None:
@@ -2570,25 +2575,11 @@ async def test_scheduled_worker_admission_gets_the_spent_placement_binding(
         )
         assert (await _decide(manager, "approved")).consumed
         assert await _arm(manager) == "armed"
-        if auxiliary:
-            context = _turn_context(_code_config())
-            context = replace(
-                context,
-                runtime_paths=scratch_runtime_paths(tmp_path),
-                turn_id="turn",
-                _matrix_reply_available=True,
-                _interactive_reply_author=(context.requester_id, context.requester_id),
-            )
-            result = await _run(manager, agent, context=context)
-            assert "cannot run as a scheduled call" in _failed_answer(result)
-            assert await _binding_column(journal, "consumed_at_ns") is None
-            assert not checked
-            return
         assert await _run(manager, agent) == "box: true"
         assert checked == [
             (
                 None,
-                approval_tool_digest(
+                _approval_tool_digest(
                     binding.tool_name,
                     json.loads(binding.arguments_json),
                     manager.runtime_paths,
@@ -2797,7 +2788,6 @@ async def test_an_expired_scheduled_matrix_send_can_be_approved_at_firing(
                     [],
                     approved=ready.calls,
                     denied={},
-                    external_results={},
                     context=loop.context,
                     hooks=NO_HOOKS,
                     persist=None,
@@ -3398,7 +3388,7 @@ async def test_cancelled_task_runs_nothing_and_offers_no_other_way(
 
 @pytest.mark.asyncio
 async def test_misspelled_argument_is_refused_when_scheduling() -> None:
-    """An argument the tool does not take is refused up front instead of failing after the approval is spent."""
+    """An invalid argument is refused up front, before posting an approval card."""
     context = _tool_context(_gated_config())
     request = AsyncMock(return_value=True)
 
@@ -3411,6 +3401,148 @@ async def test_misspelled_argument_is_refused_when_scheduling() -> None:
         await _schedule_from_tool(arguments_json='{"channel": "U1", "txet": "typo"}')
 
     request.assert_not_awaited()
+    context.client.room_put_state.assert_not_awaited()
+
+
+_CHAT_NAVIGATION_SCHEDULE_CASES = (
+    pytest.param(
+        {"destination": "room/panel/computer"},
+        "This agent has no Computer panel",
+        id="no-worker-computer",
+    ),
+    pytest.param({"destination": "room/panel/computer"}, None, id="worker-computer"),
+    pytest.param({"destination": "settings/unknown"}, "Unknown destination", id="unknown-destination"),
+    pytest.param(
+        {"destination": "settings/notifications", "params": {"setting": "messageSpacing"}},
+        "Invalid destination parameters",
+        id="setting-on-wrong-page",
+    ),
+    pytest.param(
+        {"destination": "room/panel/computer", "params": {"room": "!other:test"}},
+        "must use the current room",
+        id="wrong-room",
+    ),
+    pytest.param(
+        {"destination": "room/panel/computer", "params": {"thread": "$other"}},
+        "must use the current thread",
+        id="wrong-thread",
+    ),
+    pytest.param(
+        {"destination": "room/panel/computer", "params": {"agent": "stranger"}},
+        "Only this agent",
+        id="wrong-agent",
+    ),
+    pytest.param(
+        {"destination": "settings/general", "params": {"setting": "messageSpacing"}},
+        None,
+        id="focused-legacy-alias",
+    ),
+    pytest.param({"destination": "room/panel/members"}, None, id="members"),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("arguments", "error"), _CHAT_NAVIGATION_SCHEDULE_CASES)
+async def test_schedule_chat_navigation_validates_destination_before_posting_approval(
+    arguments: dict[str, object],
+    error: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only supported Chat navigation arguments reach an ordinary scheduled approval card."""
+    context = _tool_context(_gated_config("open_ui"))
+    request = AsyncMock(return_value=True)
+    agent = _live_agent(toolkit=ChatUITools(), toolkit_name="chat_ui")
+    if error is None and arguments["destination"] == "room/panel/computer":
+        monkeypatch.setattr(chat_ui_module, "worker_computer_provider", lambda *_: "browser")
+
+    with (
+        scheduled_call_approvals(request_scheduled_call_approval=request),
+        tool_runtime_context(context),
+        _responders(context.config, "general"),
+        pytest.raises(SchedulingError, match=error) if error is not None else nullcontext(),
+    ):
+        await agent.call(
+            "schedule_tool_call",
+            tool_name="open_ui",
+            arguments_json=json.dumps(arguments),
+            execute_at="2030-01-02T09:00:00-05:00",
+            description="Open Chat destination",
+        )
+
+    if error is None:
+        request.assert_awaited_once()
+        assert request.await_args.args[0].arguments_json == canonical_arguments(arguments)
+        assert request.await_args.kwargs["any_arguments_offered"] is True
+    else:
+        request.assert_not_awaited()
+        context.client.room_put_state.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("arguments", "error"), _CHAT_NAVIGATION_SCHEDULE_CASES)
+async def test_scheduled_chat_navigation_validates_destination_before_spending_approval(
+    journal_database: Callable[[], EventJournalStore],
+    tmp_path: Path,
+    arguments: dict[str, object],
+    error: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Valid stored calls send once, and invalid stored arguments leave their approval untouched."""
+    journal = journal_database()
+    manager = _manager(journal, tmp_path, [])
+    context = make_chat_ui_context(
+        tmp_path,
+        room_id=_ROOM,
+        thread_id=_THREAD,
+        requester_id=_REQUESTER,
+        agent_name="general",
+    )
+    destination = arguments["destination"]
+    if error is None and destination == "room/panel/computer":
+        monkeypatch.setattr(chat_ui_module, "worker_computer_provider", lambda *_: "browser")
+    binding = replace(
+        _binding(),
+        agent_name=context.agent_name,
+        toolkit_name="chat_ui",
+        tool_name="open_ui",
+        arguments_json=canonical_arguments(arguments),
+    )
+    try:
+        assert await manager.request_scheduled_call_approval(
+            binding,
+            approver_user_id=_REQUESTER,
+            scheduled_for_text="9:00 AM EDT",
+            any_arguments_offered=True,
+        )
+        assert (await _decide(manager, "approved", scheduled_scope=ANY_ARGUMENTS)).consumed
+        assert await _arm(manager) == "armed"
+        assert await _binding_column(journal, "armed_scope") == ANY_ARGUMENTS
+
+        agent = _live_agent(toolkit=ChatUITools(), toolkit_name="chat_ui")
+        result = await _run(manager, agent, context=context)
+
+        if error is None:
+            assert isinstance(result, str)
+            assert json.loads(result)["status"] == "ok"
+            assert await _binding_column(journal, "outcome") == "completed"
+            assert await _binding_column(journal, "consumed_at_ns") is not None
+            context.client.room_send.assert_awaited_once()
+            action = sent_chat_ui_content(context)["io.mindroom.ui_action"]
+            assert isinstance(action, dict)
+            if destination == "room/panel/members":
+                assert action["action"] == "open_panel"
+                assert action["panel"] == "members"
+            elif destination == "room/panel/computer":
+                assert action["action"] == "show_computer"
+            else:
+                assert action["destination"] == "settings/appearance"
+                assert action["params"] == {"setting": "messageSpacing"}
+        else:
+            assert error in _failed_answer(result)
+            assert await _binding_column(journal, "consumed_at_ns") is None
+            context.client.room_send.assert_not_awaited()
+    finally:
+        await manager.shutdown()
 
 
 @pytest.mark.asyncio
@@ -3617,10 +3749,19 @@ async def test_a_function_generated_for_the_agent_is_never_a_scheduled_call() ->
         )
 
 
+def test_both_start_goal_offers_reject_scheduling() -> None:
+    """The refusing offer has the same schema but cannot be scheduled any more than the real tool can."""
+    (real,) = START_GOAL_TOOL_OFFER.toolkit.functions
+    (refusing,) = REFUSED_GOAL_START_TOOL_OFFER.toolkit.functions
+    assert real.definition() == refusing.definition()
+    for function in (real, refusing):
+        assert unschedulable_reason("start_goal", function) is not None
+
+
 def test_outside_an_agent_run_no_call_can_be_stored(tmp_path: Path) -> None:
     """Without an agent run's functions bound, scheduling finds no tool to store."""
     with pytest.raises(SchedulingError) as exc_info:
-        prepare_scheduled_call("post_slack_message", '{"channel": "U1"}', runtime_paths=test_runtime_paths(tmp_path))
+        prepare_scheduled_call("post_slack_message", '{"channel": "U1"}', context=make_chat_ui_context(tmp_path))
 
     assert str(exc_info.value) == "`post_slack_message` is not one of this agent's tools in this conversation."
 
@@ -3652,16 +3793,16 @@ async def test_prepare_scheduled_call_allows_explicit_null_only_for_derived_null
     }
     (binder,) = bind_live_tools(functions, ())
 
-    paths = test_runtime_paths(tmp_path)
+    context = make_chat_ui_context(tmp_path)
 
     async def check(_arguments: dict[str, object]) -> object:
-        resolved, parsed = prepare_scheduled_call("derived_lookup", '{"query": "hi", "tag": null}', runtime_paths=paths)
+        resolved, parsed = prepare_scheduled_call("derived_lookup", '{"query": "hi", "tag": null}', context=context)
         assert resolved.function.parameters["properties"]["tag"] == {"type": "string"}
         assert parsed == {"query": "hi", "tag": None}
         with pytest.raises(SchedulingError, match="do not match the tool's current parameters"):
-            prepare_scheduled_call("derived_lookup", '{"query": "hi", "count": null}', runtime_paths=paths)
+            prepare_scheduled_call("derived_lookup", '{"query": "hi", "count": null}', context=context)
         with pytest.raises(SchedulingError, match="do not match the tool's current parameters"):
-            prepare_scheduled_call("authored_lookup", '{"query": "hi", "tag": null}', runtime_paths=paths)
+            prepare_scheduled_call("authored_lookup", '{"query": "hi", "tag": null}', context=context)
         return "ok"
 
     call = ToolCall(
@@ -3693,8 +3834,8 @@ class _CompatSlackTools(_SlackTools):
 
 @pytest.mark.asyncio
 async def test_compat_parameters_allow_hidden_kwargs_without_reopening_disabled_action_params(
-    journal_database: Callable[[], EventJournalStore],
     tmp_path: Path,
+    journal_database: Callable[[], EventJournalStore],
 ) -> None:
     """Only declared compat_parameters pass scheduled validation/replay; disabled-action hidden params stay rejected."""
     runs: list[dict[str, object]] = []
@@ -3711,13 +3852,13 @@ async def test_compat_parameters_allow_hidden_kwargs_without_reopening_disabled_
     }
     (binder,) = bind_live_tools(functions, ())
 
-    paths = test_runtime_paths(tmp_path)
+    context = make_chat_ui_context(tmp_path)
 
     async def verify_prepare(_arguments: dict[str, object]) -> object:
         resolved, parsed = prepare_scheduled_call(
             "post_slack_message",
             canonical_arguments(compat_args),
-            runtime_paths=paths,
+            context=context,
         )
         assert "legacy_tag" not in resolved.function.parameters["properties"]
         assert parsed == compat_args
@@ -3726,7 +3867,7 @@ async def test_compat_parameters_allow_hidden_kwargs_without_reopening_disabled_
             prepare_scheduled_call(
                 "serper",
                 '{"action": "web", "query": "hi", "url": "https://example.org"}',
-                runtime_paths=paths,
+                context=context,
             )
         return "ok"
 

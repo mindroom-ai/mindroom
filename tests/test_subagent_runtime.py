@@ -306,8 +306,8 @@ def test_ordinary_job_authority_tracks_tool_grant_and_filters(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
-async def test_native_admission_reserves_foreground_delivery(tmp_path: Path) -> None:
-    """Native admission reserves foreground delivery."""
+async def test_delegation_job_admission_reserves_foreground_delivery(tmp_path: Path) -> None:
+    """Admitting a delegation job reserves foreground delivery."""
     coordinator = team_coordinator(tmp_path, managed_team_config(tmp_path))
     await coordinator.initialize()
     fixture = completed_delegation_job()
@@ -385,7 +385,7 @@ async def test_job_worker_retries_transient_authorization_scan(
 
 
 @pytest.mark.asyncio
-async def test_retained_child_leaf_checks_current_grant_and_native_ancestry(tmp_path: Path) -> None:
+async def test_retained_child_leaf_checks_current_grant_and_exact_ancestry(tmp_path: Path) -> None:
     """A retained child keeps exact transport ancestry but loses execution after a grant is revoked."""
     config = managed_team_config(tmp_path)
     config.agents["worker"].tools = ["calculator"]

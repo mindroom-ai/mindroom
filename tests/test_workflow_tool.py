@@ -2618,7 +2618,7 @@ async def test_workflow_write_source_offers_models_only_when_configured(models: 
 def test_workflow_write_description_fits_claude_code_with_a_large_model_catalog() -> None:
     """A large catalog stays in a copied source schema, outside Claude Code's 2048-character description limit."""
     models = {
-        f"configured-model-{index:02d}": ModelConfig(provider="anthropic", id="claude-sonnet-5-5")
+        f"configured-model-{index:02d}": ModelConfig(provider="anthropic", id="claude-sonnet-5-6")
         for index in range(64)
     }
     base = toolkit_offers(WorkflowTools(), "workflow_write")

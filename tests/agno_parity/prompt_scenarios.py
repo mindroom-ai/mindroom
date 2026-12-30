@@ -69,6 +69,7 @@ from mindroom.voice.handler import _process_transcription
 from tests.agno_parity.golden_files import sorted_keys, turn_message
 from tests.api.conftest import publish_api_config
 from tests.authorization_helpers import make_test_tool_runtime_context
+from tests.fakes.summary_model import formatted_summary
 from tests.identity_helpers import entity_ids
 from tests.runtime_fakes import openai_compat_app
 from tests.runtime_fixture_helpers import (
@@ -111,7 +112,7 @@ _CURRENT_EVENT_ID = "$current:localhost"
 _CURRENT_TIMESTAMP_MS = 1_790_000_060_000
 _CORRELATION_ID = "correlation-1"
 _EARLIER_MESSAGE = "Our handbook moved to the new wiki last week."
-_ANTHROPIC = {"provider": "anthropic", "id": "claude-sonnet-5-5", "extra_kwargs": {"api_key": "test-key"}}
+_ANTHROPIC = {"provider": "anthropic", "id": "claude-sonnet-5-6", "extra_kwargs": {"api_key": "test-key"}}
 _OPENAI_CHAT = {
     "provider": "openai",
     "id": "gpt-6.1-sol",
@@ -120,7 +121,7 @@ _OPENAI_CHAT = {
 }
 _VERTEX_CLAUDE = {
     "provider": "vertexai_claude",
-    "id": "claude-sonnet-5-5",
+    "id": "claude-sonnet-5-6",
     "extra_kwargs": {"project_id": "test-project", "region": "us-east5"},
 }
 _CEREBRAS = {"provider": "cerebras", "id": "qwen-3.8-27b", "extra_kwargs": {"api_key": "test-key"}}
@@ -1016,7 +1017,9 @@ async def _run_participation_decision(root: Path) -> ScenarioOutput:
 
 
 _COMPACT_PROMPT = "Please compact our conversation before we continue."
-_COMPACTION_SUMMARY_TEXT = "Alice asked the assistant to compact the conversation; it scheduled compaction."
+_COMPACTION_SUMMARY_TEXT = formatted_summary(
+    "Alice asked the assistant to compact the conversation; it scheduled compaction.",
+)
 
 
 def answer_compaction(call: ModelCall) -> OwnedMessage:
@@ -1112,7 +1115,7 @@ def _delegated_child_turn(root: Path) -> AgentTurn:
         "memory": {"backend": "none"},
         "models": {"default": _ANTHROPIC},
         "timezone": "UTC",
-        # The parent pauses on its delegations for the native driver, which runs with background tool jobs off.
+        # With background jobs off, the parent runs delegations inline.
         "background_tool_jobs": {"enabled": False},
     }
     config, runtime_paths = _bound_config(root, authored)

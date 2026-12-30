@@ -49,7 +49,7 @@ from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
-from tests.fakes.summary_model import summary_model, summary_steps
+from tests.fakes.summary_model import formatted_summary, summary_model, summary_steps
 from tests.history_helpers import (
     RecordingCompactionLifecycle,
     _runtime_paths,
@@ -386,7 +386,7 @@ async def test_compact_context_warm_fork_succeeds_when_cold_xml_cannot_fit_exist
     existing_handoff = ("Keep benchmark numbers and exact file paths in mind. " * 380).strip()
     counter = model_token_counter(config, runtime_paths, "default")
     active_model = ScriptedModel(
-        [summary_steps("## Goal\nWarm fork summary")],
+        [summary_steps("Warm fork summary")],
         token_counter=counter,
     )
     system_message = Message(role="system", content="System.")
@@ -472,7 +472,7 @@ async def test_compact_context_warm_fork_succeeds_when_cold_xml_cannot_fit_exist
     persisted = storage.load_session("session-1")
     assert persisted is not None
     assert persisted.summary is not None
-    assert persisted.summary.text == "## Goal\nWarm fork summary"
+    assert persisted.summary.text == "Warm fork summary"
     assert not has_queued_force_compaction(storage, "session-1")
 
 
@@ -1195,11 +1195,11 @@ async def test_compact_context_uses_room_resolved_agent_model_when_runtime_model
 
 
 @pytest.mark.asyncio
-async def test_compact_context_with_delegation_compacts_on_parent_resume(
+async def test_compact_context_with_delegation_compacts_before_next_request(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Delegation resumes keep both pending compaction and access to older, committed disk folds."""
+    """Delegation keeps both pending compaction and access to older, committed disk folds."""
     runtime_paths = _runtime_paths(tmp_path)
     config = bind_runtime_paths(
         Config(
@@ -1245,7 +1245,7 @@ async def test_compact_context_with_delegation_compacts_on_parent_resume(
         monkeypatch,
         {"default": coder_model, "helper": helper_model, "summary": summary_model()},
     )
-    summary_mock = AsyncMock(return_value="delegated mid-turn summary")
+    summary_mock = AsyncMock(return_value=formatted_summary("delegated mid-turn summary"))
     runtime_context = _member_runtime_context(config, runtime_paths, agent_name="coder")
     turn_ctx = replace(
         make_turn_context(
@@ -1259,25 +1259,6 @@ async def test_compact_context_with_delegation_compacts_on_parent_resume(
         execution_identity=runtime_context.execution_identity,
         supports_native_tool_approval=True,
     )
-    original_continue = ai._TurnRunContinuation.events
-    continued_runs: list[str] = []
-
-    def spy_continue(
-        self: ai._TurnRunContinuation,
-        paused: RunRecord,
-        decisions: Any,  # noqa: ANN401
-    ) -> Any:  # noqa: ANN401
-        assert paused.status is RunStatus.paused
-        if not continued_runs:
-            assert summary_mock.await_count == 0
-            assert self.compaction_requests == {
-                HistoryScope(kind="agent", scope_id="coder"): MidTurnCompactionRequest(tool_call_ids=("call-compact",)),
-            }
-        continued_runs.append(paused.run_id)
-        return original_continue(self, paused, decisions)
-
-    monkeypatch.setattr(ai._TurnRunContinuation, "events", spy_continue)
-
     with (
         tool_runtime_context(runtime_context),
         patch("mindroom.history.summarizer.generate_compaction_summary", new=summary_mock),
@@ -1285,7 +1266,6 @@ async def test_compact_context_with_delegation_compacts_on_parent_resume(
         result = await ai.ai_response(turn_ctx, runtime_paths, config)
 
     assert result.text.endswith("All done.")
-    assert len(continued_runs) == 1
     assert summary_mock.await_count == 1
     assert len(coder_model.requests) == 3
     assert any(
@@ -1301,13 +1281,12 @@ async def test_compact_context_with_delegation_compacts_on_parent_resume(
     persisted = storage.load_session("session-1")
     assert persisted is not None
     assert persisted.summary is not None
-    assert persisted.summary.text == "delegated mid-turn summary"
+    assert persisted.summary.text == formatted_summary("delegated mid-turn summary")
     assert not has_queued_force_compaction(storage, "session-1")
 
     with tool_runtime_context(runtime_context):
         followup = await ai.ai_response(replace(turn_ctx, prompt="Delegate and recall"), runtime_paths, config)
     assert followup.text.endswith("Recalled.")
-    assert len(continued_runs) == 2
     [recalled] = [m for m in coder_model.requests[-1].messages if m.tool_call_id == "recall"]
     assert "tool_call_id=original" in recalled.get_content_string()
     assert "42" in recalled.get_content_string()

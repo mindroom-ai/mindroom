@@ -174,6 +174,34 @@ def test_check_plugin_rejects_broken_module_import(tmp_path: Path) -> None:
         check_plugin(plugin_root)
 
 
+@pytest.mark.parametrize(
+    ("source", "error"),
+    [
+        (None, "Plugin model module execution failed.*No such file"),
+        ("raise RuntimeError('broken module')\n", "broken module"),
+        ("def create_model_stage(settings): pass\n", "must define synchronous create_model_stage"),
+        ("def create_model_stage(settings, state_root): return settings['required']\n", None),
+    ],
+    ids=["missing", "broken", "invalid-factory", "valid-factory"],
+)
+def test_check_plugin_validates_model_stage_factory_without_calling_it(
+    tmp_path: Path,
+    source: str | None,
+    error: str | None,
+) -> None:
+    """Check the declared model module even when no stage is selected or configured."""
+    root = _write_plugin(
+        tmp_path / "plugin",
+        manifest={"name": "example-stage", "model_module": "stage.py"},
+        modules={"stage.py": source} if source is not None else None,
+    )
+    if error is not None:
+        with pytest.raises(ValueError, match=error):
+            check_plugin(root)
+    else:
+        assert check_plugin(root).name == "example-stage"
+
+
 def test_check_plugin_accepts_skill_only_plugin_and_keeps_builtin_tools(tmp_path: Path) -> None:
     """Plugins need no tool or hook minimum, and checks must retain built-in tools."""
     plugin_root = _write_plugin(

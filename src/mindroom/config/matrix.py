@@ -17,6 +17,7 @@ __all__ = [
     "EventJournalConfig",
     "MatrixSpaceConfig",
     "MatrixSyncConfig",
+    "MatrixUserConfig",
     "MindRoomUserConfig",
     "RoomDirectoryVisibility",
     "RoomJoinRule",
@@ -26,6 +27,13 @@ __all__ = [
 _MatrixSyncMode = Literal["sliding", "classic"]
 RoomJoinRule = Literal["invite", "public", "knock"]
 RoomDirectoryVisibility = Literal["public", "private"]
+
+
+class MatrixUserConfig(BaseModel):
+    """Deployment settings for Matrix access as a personal agent's owner."""
+
+    model_config = ConfigDict(extra="forbid")
+    encrypted_rooms: bool = Field(default=False, description="Allow owners to enable encrypted rooms for matrix_user")
 
 
 class MatrixSyncConfig(BaseModel):

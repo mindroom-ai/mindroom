@@ -19,7 +19,6 @@ from mindroom.llm.provider import ToolCallReady
 from mindroom.llm.request_context import apply_request_headers
 from mindroom.llm.request_identity import v2_digest, wire_context_key
 from mindroom.logging_config import get_logger
-from mindroom.model_defaults import AZURE_OPENAI_API_VERSION_DEFAULT
 from mindroom.providers.assistant_turn import ABNORMAL_STOP_REASONS, TurnTimer, cache_route_stamp, finished_turn
 from mindroom.providers.extra_kwargs import sdk_request_body, settings_params
 from mindroom.providers.openai.adapter_common import (
@@ -177,15 +176,7 @@ class ChatAdapter:
 
     def _cache_route_key(self, injected: Mapping[str, str] | None = None) -> str:
         settings = self.settings
-        client = settings.client_params or {}
-        azure_routing = (
-            (
-                client.get("azure_deployment", settings.azure_deployment),
-                client.get("api_version", settings.api_version or AZURE_OPENAI_API_VERSION_DEFAULT),
-            )
-            if self.wire.route == "azure"
-            else None
-        )
+        azure_routing = settings.effective_azure_route() if self.wire.route == "azure" else None
         openrouter = self.wire.route == "openrouter"
         cache_key = settings.prompt_cache_key if self.wire.route == "kimi" else None
         # Keep the persisted route key where the replay format did not change.
@@ -293,7 +284,7 @@ class ChatAdapter:
         if for_dispatch and request.overrides.warm_cache_only and not takes_automatic_markers(kwargs):
             reason = "authored_cache_markers"
             raise WarmCacheUnavailableError(reason)
-        return request_kwargs_with_prompt_cache(kwargs, cache_control, system_texts(request.messages))
+        return request_kwargs_with_prompt_cache(kwargs, cache_control, system_texts(request.messages), request)
 
     def _attribute_rejected_media(
         self,
@@ -320,6 +311,7 @@ class ChatAdapter:
                 chat=True,
                 provider=self.identity.provider,
                 endpoint=self.identity.endpoint,
+                typed_content=not self.settings.has_body_overrides(("messages",)),
             )
         else:
             # A download code can still name a kind, even though the upstream path was rewritten.
@@ -379,7 +371,12 @@ class ChatAdapter:
                 # Servers may omit a finish reason or ``[DONE]``, but a stream with neither was cut off.
                 return
         except sdk_failures() as error:
-            failure = provider_error(error, provider=self.identity.provider, endpoint=self.identity.endpoint)
+            failure = provider_error(
+                error,
+                provider=self.identity.provider,
+                endpoint=self.identity.endpoint,
+                llama_chat=self.wire.llama_media_errors,
+            )
             self._attribute_rejected_media(failure, error, kwargs, request, inline_file_ids, dispatched)
             raise failure from error
         parts = accumulator.parts

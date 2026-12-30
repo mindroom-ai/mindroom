@@ -549,6 +549,9 @@
         "input_tokens": 260,
         "window_tokens": 200000
       },
+      "prepared_context": {
+        "tokens": 4301
+      },
       "tools": {
         "count": 1
       }
@@ -578,34 +581,8 @@
         "input_tokens": 260,
         "window_tokens": 200000
       },
-      "tools": {
-        "count": 1
-      }
-    }
-  },
-  "run-delegation-approved": {
-    "io.mindroom.ai_run": {
-      "version": 1,
-      "run_id": "run-delegation-approved",
-      "session_id": "!room:example.org:$delegation-approved",
-      "status": "completed",
-      "model": {
-        "config": "code",
-        "display_name": "Code Model",
-        "id": "code-model",
-        "provider": "Synthetic"
-      },
-      "usage": {
-        "input_tokens": 640,
-        "output_tokens": 17,
-        "total_tokens": 657,
-        "time_to_first_token": "0.25",
-        "duration": "<clock>",
-        "uncached_input_tokens": 640
-      },
-      "context": {
-        "input_tokens": 330,
-        "window_tokens": 200000
+      "prepared_context": {
+        "tokens": 4301
       },
       "tools": {
         "count": 1

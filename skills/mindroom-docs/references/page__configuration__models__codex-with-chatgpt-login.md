@@ -100,6 +100,7 @@ Connection names select sign-ins, not data boundaries: configure only destinatio
 In MindRoom Chat, **Usage & Limits → My Codex accounts** shows up to seven days of reported MindRoom use per personal connection, even if you are not an administrator.
 API-equivalent cost estimates what that reported use would cost at the configured API rates; it is not a bill, and attempts without recorded usage or prices can leave totals incomplete.
 Quota readings update with Codex use and can include other Codex clients; reconnecting starts a new quota history but does not erase MindRoom usage for the connection.
+Shared usage reports group Codex tokens and estimated costs that cannot be assigned to one account under **OpenAI Codex**, without exposing personal connections.
 
 ### Stop Codex before continuing on paid credits
 
@@ -120,7 +121,13 @@ The check does not change billing or reserve usage: a single large request or si
 If MindRoom verifies that the primary included allowance is exhausted, it can try the next alias in `fallbacks` without sending to that Codex login.
 MindRoom tries cooling routes after non-cooling routes, in configured order except for routes demoted by a safeguard refusal earlier in the turn.
 An exhausted route stays in cooldown until the earliest relevant reported reset, or for two minutes if there is no reset hint.
-An unverified allowance check, a spend-control denial, or exhaustion of only an additional limit stops the request instead of triggering failover.
+If another guarded request or a manual refresh in Connections verifies new allowance on the same login, the route can return to its usual priority sooner.
+A manual refresh deduplicated without a live check does not restore priority.
+Refreshing in Connections does not authorize a send: the usual allowance guard still applies.
+If the allowance check returns `401 Unauthorized`, MindRoom tries to refresh the managed Codex login once and checks the allowance again before sending.
+If the login needs to be reconnected or the fresh check still returns `401`, MindRoom raises `AuthenticationFailed`, which can trigger a configured fallback.
+A temporary refresh outage is handled as provider unavailability and can also trigger a configured fallback.
+HTTP `403`, HTTP `429` rate limits, spend-control denials, exhaustion of only an additional limit, and other unverified allowance results stop the request with `codex_included_usage_blocked` instead of triggering failover.
 Leave `fallbacks` empty to stop on exhaustion rather than sending the conversation to another login or provider.
 
 If upgrading from `extra_kwargs.paid_overflow`, remove that key and list any still-approved aliases in `models.<name>.fallbacks:`.

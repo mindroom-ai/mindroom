@@ -5,6 +5,16 @@
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](https://docs.mindroom.chat/hooks/) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
+Plugin API 1.76 adds [`embed_texts`](https://docs.mindroom.chat/plugins/#embedding-with-a-configured-model).
+
+Plugin API 1.75 adds [model stages](#model-stages), including the `model_module` manifest field and the types and helpers for rewriting requests and streaming events.
+
+Plugin API 1.74 adds the optional `ProviderCall.claude_explicit_profile` flag, which marks usage from an explicitly selected Claude Code login without recording its path or account.
+
+Plugin API 1.73 adds [model request and answer hooks](https://docs.mindroom.chat/hooks/#model-request-and-answer-hooks) and `required=True` for [`tool:before_call`](https://docs.mindroom.chat/hooks/#gate).
+A plugin that uses any of these declares `"mindroom_plugin_api": "1.73"` in its manifest.
+
+Plugin API 1.72 adds [`tool_approval_arguments`](#deciding-approvals-from-a-plugin), [`answer_interactive_question`](#answering-interactive-questions-from-a-plugin), and [`ResponseResult.interactive_prompt` and `revision_event_id`](https://docs.mindroom.chat/hooks/#message-objects).
 Plugin API 1.71 adds optional `ProviderCall.codex_usage_scope`, an opaque key for retained personal Codex usage attribution.
 It does not contain requester IDs, connection names, or credentials.
 Plugins that create provider attempts can leave it unset.
@@ -75,6 +85,7 @@ Other `mindroom` modules can change in any release.
 | `mindroom_plugin_api` | string | no | Plugin API version the plugin needs, as `"MAJOR.MINOR"`; see [Plugin API versions](#plugin-api-versions) |
 | `tools_module` | string | no | Relative path to the module with `@register_tool_with_metadata` factories |
 | `oauth_module` | string | no | Relative path to the module defining `register_oauth_providers(settings, runtime_paths)` |
+| `model_module` | string | no | Relative path to the module defining `create_model_stage(settings, state_root)`; see [Model stages](#model-stages) |
 | `memory_module` | string | no | Relative path to the module defining async `create_memory_backend(settings, runtime_paths)`; see [Memory backends](#memory-backends) |
 | `hooks_module` | string | no | Relative path to the module with `@hook` functions and `@automation` checks; when omitted, `tools_module` is scanned for them |
 | `routes_module` | string | no | Relative path to the module defining `router`, a FastAPI `APIRouter` served under `/api/plugins/<name>/`; see [HTTP routes](#http-routes) |

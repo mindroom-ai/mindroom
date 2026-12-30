@@ -23,6 +23,7 @@ from mindroom.llm.messages import Message
 from mindroom.loop_hooks import _answer_tool_calls
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from tests.fakes.summary_model import formatted_summary
 from tests.providers.golden_support import httpx2_transport
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.support.turn_mocks import make_turn_context
@@ -41,7 +42,7 @@ def _message(content: list[dict[str, Any]], *, stop_reason: str, output_tokens: 
         "id": "msg_test",
         "type": "message",
         "role": "assistant",
-        "model": "claude-sonnet-5-5",
+        "model": "claude-sonnet-5-6",
         "content": content,
         "stop_reason": stop_reason,
         "stop_sequence": None,
@@ -131,7 +132,7 @@ def _coder_config(
             models={
                 "claude": ModelConfig(
                     provider="anthropic",
-                    id="claude-sonnet-5-5",
+                    id="claude-sonnet-5-6",
                     context_window=context_window,
                     extra_kwargs={"api_key": "dummy", "max_tokens": _OUTPUT_LIMIT},
                 ),
@@ -192,7 +193,9 @@ def _fake_claude(monkeypatch: pytest.MonkeyPatch, responses: list[dict[str, Any]
         body = json.loads(request.content)
         bodies.append(body)
         message = (
-            _answer("The agent started writing big.py in one call.") if _is_compaction_request(body) else next(pending)
+            _answer(formatted_summary("The agent started writing big.py in one call."))
+            if _is_compaction_request(body)
+            else next(pending)
         )
         return _http_response(body, message)
 
@@ -378,7 +381,7 @@ async def test_cut_off_text_is_delivered_as_is_and_logged(
         {
             "event": "claude_output_limit_reached",
             "log_level": "warning",
-            "model_id": "claude-sonnet-5-5",
+            "model_id": "claude-sonnet-5-6",
             "stop_reason": "max_tokens",
             "tool_calls": 0,
         },

@@ -71,11 +71,6 @@ def gated(*tools: Callable[..., object], name: str = "gated") -> AdaptedToolkit:
     return toolkit(*tools, name=name, gate=ToolGate.POLICY)
 
 
-def external(*tools: Callable[..., object], name: str = "delegate") -> AdaptedToolkit:
-    """Adapt callables whose calls pause for silent external execution, as ``run_subagent`` does."""
-    return toolkit(*tools, name=name, gate=ToolGate.DELEGATION)
-
-
 def spec(
     model: ModelProvider,
     *toolkits: AdaptedToolkit,

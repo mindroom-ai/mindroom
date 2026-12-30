@@ -674,6 +674,17 @@ class _StreamingResponse:
         """Return the visible tool trace in reply order, including work from earlier spans."""
         return self._visible_trace(with_answer(self.base_presentation, self._span_answer()))
 
+    def has_handoff_for(self, call_id: str) -> bool:
+        """Check slots after this call only; providers can reuse call IDs within a span."""
+        for entry in reversed(self.tool_trace):
+            if entry.member_id is not None:
+                continue
+            if entry.tool_call_id == call_id:
+                break
+            if entry.background_job_id is not None and entry.parent_bash_call_id == call_id:
+                return True
+        return False
+
     def visible_tool_count(self) -> int:
         """Return how many tool calls the reply shows so far, where a new reasoning segment or compaction anchors."""
         return len(self.visible_tool_trace())
@@ -1579,6 +1590,16 @@ async def _consume_streaming_chunks(  # noqa: C901 - one branch per chunk or del
                 _queue_delivery_request(
                     delivery_queue,
                     progress_hint=weights is None,
+                    # A handoff can land before the shell returns its handle; don't leave its spinner behind.
+                    force_refresh=streaming.show_tool_calls
+                    and (
+                        chunk.call.background_job_id is not None
+                        or (
+                            weights is not None
+                            and chunk.origin is None
+                            and streaming.has_handoff_for(chunk.call.tool_call_id)
+                        )
+                    ),
                     prior_delta_at=prior_delta_at if weights else None,
                 )
             elif weights is not None:

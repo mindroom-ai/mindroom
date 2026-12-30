@@ -21,7 +21,6 @@ from mindroom.matrix.client_delivery import (
     send_room_event_result,
 )
 from mindroom.matrix.large_messages import (
-    content_fits_normal_event,
     fits_one_event,
     sidecar_upload_is_usable,
     upload_json_sidecar,
@@ -29,6 +28,7 @@ from mindroom.matrix.large_messages import (
 from mindroom.matrix.message_builder import build_matrix_edit_content, build_message_content, build_thread_relation
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT, FrozenContent, TurnOutput, stamped
 from mindroom.matrix.room_history_reads import find_outbox_delivery_event_id_via_room_messages
+from mindroom.matrix_content_keys import is_tool_approval_event, is_tool_approval_notice
 from mindroom.matrix_identifiers import storable_text
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
@@ -47,6 +47,13 @@ logger = get_logger(__name__)
 
 _UNAVAILABLE_NOTICE_APPROVAL_ID_KEY = "io.mindroom.approval_unavailable_id"
 _UNREADABLE = frozenset({"M_FORBIDDEN", "M_NOT_FOUND"})
+
+
+def _approval_wire_type(claimed: MatrixDelivery) -> str:
+    """Pick the wire type from the frozen payload, never from the running version."""
+    if claimed.payload is not None and is_tool_approval_notice(claimed.payload):
+        return "m.room.message"
+    return claimed.event_type
 
 
 def _approval_delivery_content(claimed: MatrixDelivery) -> dict[str, object]:
@@ -89,7 +96,8 @@ async def _offload_oversized_full_arguments(
     """Keep large evidence outside timed receipts, which gain decision metadata later."""
     full_arguments = send_content.get("full_arguments")
     if not isinstance(full_arguments, dict) or (
-        not send_content.get("auto_approve_options") and content_fits_normal_event(send_content)
+        not send_content.get("auto_approve_options")
+        and fits_one_event(client, room_id, send_content, room_encrypted=True)
     ):
         return send_content
     offloaded = {key: value for key, value in send_content.items() if key != "full_arguments"}
@@ -201,7 +209,6 @@ class ApprovalMatrixTransport:
                 store=store,
                 send=send,
                 event_type="m.room.message",
-                sending_device_id=client.device_id or None,
                 resolve_delivered=partial(
                     self._resolve_approval_delivery,
                     client,
@@ -271,8 +278,8 @@ class ApprovalMatrixTransport:
         fits = all(fits_one_event(bot.client, room_id, payload, room_encrypted=True) for payload in (labeled, edit))
         return labeled if fits else prepared
 
-    async def pinned_delivery(self, delivery_id: str | None) -> tuple[SendDelivery, ResolveDelivered, str | None]:
-        """Pin the one client a card's deliveries go out through, with its device, before a delivery is claimed.
+    async def pinned_delivery(self, delivery_id: str | None) -> tuple[SendDelivery, ResolveDelivered]:
+        """Pin the one client a card's deliveries go out through before a delivery is claimed.
 
         A sender that is not ready, or has no bot while it is replaced, raises: nothing is claimed and a later pass retries.
         """
@@ -285,12 +292,7 @@ class ApprovalMatrixTransport:
                 msg = f"The sender of approval delivery {delivery_id!r} is not ready"
                 raise ToolApprovalTransportError(msg)
             client = bot.client
-        send = partial(self._send_approval_delivery, client)
-        return (
-            send,
-            partial(self._resolve_approval_delivery, client),
-            None if client is None else client.device_id or None,
-        )
+        return partial(self._send_approval_delivery, client), partial(self._resolve_approval_delivery, client)
 
     async def _send_approval_delivery(self, client: nio.AsyncClient | None, claimed: MatrixDelivery) -> str:
         """Send one already-frozen approval event or deterministic edit through the pinned client of its sender."""
@@ -301,7 +303,7 @@ class ApprovalMatrixTransport:
             client,
             claimed.room_id,
             FrozenContent(_approval_delivery_content(claimed)),
-            message_type=claimed.event_type,
+            message_type=_approval_wire_type(claimed),
             transaction_id=claimed.transaction_id,
             operation="send_approval_delivery",
         )
@@ -317,7 +319,7 @@ class ApprovalMatrixTransport:
         *,
         source_event_ids: tuple[str, ...] = (),
     ) -> str | None:
-        """Adopt the exact card, terminal edit, or notice its sender left before a device change."""
+        """Adopt the exact card, terminal edit, or notice its sender left in the room."""
         if client is None or not client.user_id:
             return None
         return await find_outbox_delivery_event_id_via_room_messages(
@@ -326,45 +328,61 @@ class ApprovalMatrixTransport:
             delivery_sender=client.user_id,
             source_event_ids=source_event_ids,
             delivery_content=_approval_delivery_content(claimed),
-            delivery_event_type=claimed.event_type,
+            delivery_event_type=_approval_wire_type(claimed),
         )
 
     async def resolve_approval_action_delivery(self, room_id: str, card_event_id: str) -> str | None:
         """Return the generic delivery ID carried by one exact visible card that its recorded sender sent.
 
-        Every running bot in the room may read the event: the card's sender can read what another account cannot.
-        With no such bot nothing says the event is a card, so an ordinary reply goes on as text.
+        Try other joined bots when a reader lacks the Megolm key. If no reader decrypts the event,
+        a successful encrypted fetch leaves the action unclaimed unless a transient failure requires a retry.
         """
         cards, refused, failed = self.cards(), None, None
+        fetched_undecryptable = False
         # The fleet changes while a reader waits on Matrix, so the readers are named before the first read.
         joined = [bot.client for bot in self.bots().values() if bot.running and bot.client is not None]
         for client in [client for client in joined if room_id in client.rooms]:
             response = await client.room_get_event(room_id, card_event_id)
             event = response.event if isinstance(response, nio.RoomGetEventResponse) else None
-            source = None if event is None or isinstance(event, nio.MegolmEvent) else event.source
+            if isinstance(event, nio.MegolmEvent):
+                # Retrying this fetch does not recover historical keys, but another bot may already have them.
+                fetched_undecryptable = True
+                continue
+            source = None if event is None else event.source
             if not isinstance(source, dict):
                 final = isinstance(response, nio.RoomGetEventError) and response.status_code in _UNREADABLE
                 refused, failed = (response, failed) if final else (refused, response)
                 continue
             content = source.get("content")
-            approval_id = storable_text(content.get("approval_id")) if isinstance(content, dict) else None
+            if not isinstance(content, dict):
+                return None
+            relation = content.get("m.relates_to")
+            if not is_tool_approval_event(source) or (
+                isinstance(relation, dict) and relation.get("rel_type") == "m.replace"
+            ):
+                return None
+            approval_id = storable_text(content.get("approval_id"))
             if (
                 cards is None
                 or event is None
                 or event.event_id != card_event_id
+                or "state_key" in source
                 or source.get("room_id") not in (None, room_id)
-                or source.get("type") != "io.mindroom.tool_approval"
                 or approval_id is None
             ):
                 return None
             card = await cards.approvals.approval_card_sender(delivery_id=approval_id)
-            if card is None or event.sender != matrix_user_of_principal(card[0] or cards.principal_id):
+            if (
+                card is None
+                or card[1] != room_id
+                or event.sender != matrix_user_of_principal(card[0] or cards.principal_id)
+            ):
                 return None
             return approval_id
         if failed is not None:
             msg = f"Matrix could not verify approval card {card_event_id!r}: {failed}"
             raise ToolApprovalTransportError(msg)
-        if refused is not None:
+        if refused is not None and not fetched_undecryptable:
             msg = f"Matrix cannot verify approval card {card_event_id!r}: {refused}"
             raise approval_manager.UnverifiableApprovalCardError(msg)
         return None

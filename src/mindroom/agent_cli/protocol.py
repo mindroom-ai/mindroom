@@ -87,6 +87,7 @@ class ToolCallOperation(_Operation):
     # Set by `mindroom-agent workers run` alone: the command of this shell call streams its raw output and takes
     # stdin through the call's stream and stdin routes. No argument, so approval and hooks see the same call.
     stream: bool = False
+    worker_env: dict[str, str] | None = Field(default=None, repr=False)
     # Return the structured value to the owning command window, by reference if too large for the receipt.
     raw_result: bool = False
     wait: float | None = Field(default=None, ge=0, le=MAX_LONG_POLL_SECONDS, allow_inf_nan=False)
@@ -95,6 +96,9 @@ class ToolCallOperation(_Operation):
     def _validate_result_mode(self) -> ToolCallOperation:
         if self.stream and (self.toolkit, self.function) != ("shell", "run_worker_command"):
             msg = "Streaming requires shell.run_worker_command"
+            raise ValueError(msg)
+        if self.worker_env is not None and not self.stream:
+            msg = "Worker environment values require workers run"
             raise ValueError(msg)
         if self.raw_result and self.stream:
             msg = "Raw results cannot be used with streaming"

@@ -34,6 +34,21 @@ def commands_aimed_at_bot_under_test(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
+def fake_plain_member_reads(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    """Record plain reads separately while reusing roster stubs for clients without HTTP."""
+    import nio  # noqa: PLC0415 - load Matrix support only for consumers of this fixture
+
+    async def read(client: nio.AsyncClient, room_id: str) -> nio.JoinedMembersResponse | None:
+        response = await client.joined_members(room_id)
+        return response if isinstance(response, nio.JoinedMembersResponse) else None
+
+    plain_read = AsyncMock(side_effect=read)
+    monkeypatch.setattr("mindroom.matrix.joined_members.read_plain_joined_members", plain_read)
+    monkeypatch.setattr("mindroom.orchestration.plugin_http_runtime.read_plain_joined_members", plain_read)
+    return plain_read
+
+
+@pytest.fixture
 def squad_probe() -> Iterator[type[ProbeToolkit]]:
     """Register the probe toolkit the team suites' ``squad`` members offer, with cleared records, for the test."""
     from tests.team_turn_helpers import registered_probe  # noqa: PLC0415 - team test helpers are only needed here

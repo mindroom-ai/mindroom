@@ -352,7 +352,7 @@ async def test_cancelling_an_active_wave_records_later_waves_as_never_executed()
     assert (first.result, first.is_error) == (None, None)
     assert later.result == "Tool call not executed because the run was cancelled before this stage."
     assert (later.is_error, later.counts_as_tool_failure) == (True, False)
-    assert (later.requires_confirmation, later.external_execution_required, later.approval_type) == (False, False, None)
+    assert (later.requires_confirmation, later.approval_type) == (False, None)
     assert not record.requirements
 
 

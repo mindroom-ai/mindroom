@@ -8,19 +8,18 @@ script runs, and the MCP gateway run it as a ``ToolMiddleware`` (``build_tool_ho
 from __future__ import annotations
 
 import asyncio
-import threading
 import time
 from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
-from contextvars import ContextVar, copy_context
+from contextvars import copy_context
 from copy import deepcopy
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from functools import reduce
 from itertools import islice
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from mindroom.agent_activity.classify import native_tool_reported_error
+from mindroom.agent_activity.classify import ToolActivityOutcome, gui_tool_outcome, native_tool_reported_error
 from mindroom.agent_activity.models import now_ms
 from mindroom.agent_activity.recorder import (
     ActivityContext,
@@ -57,11 +56,7 @@ from mindroom.hooks.types import (
 from mindroom.llm.request_context import current_llm_request_log_context
 from mindroom.llm.runs import denial_note_for
 from mindroom.logging_config import get_logger
-from mindroom.oauth.providers import (
-    OAuthConnectionRequired,
-    is_oauth_connection_required_result,
-    oauth_connection_required_payload,
-)
+from mindroom.oauth.providers import OAuthConnectionRequired, oauth_connection_required_payload
 from mindroom.redaction import REDACTED, redact_issued_tokens
 from mindroom.secret_requests import secret_holder, temporary_secrets
 from mindroom.timing import elapsed_ms_since, emit_timing_event
@@ -79,6 +74,12 @@ from mindroom.tool_system.runtime_context import (
     custom_event_scope,
     live_runtime_config,
 )
+from mindroom.tool_system.sync_entrypoint import (
+    SyncToolCompletionTracker,
+    current_sync_tool_completion,
+    run_sync_tool_entrypoint,
+    track_sync_tool_completion,
+)
 from mindroom.tool_system.tool_calls import ToolCallTiming, record_tool_failure, record_tool_success
 from mindroom.tool_system.tool_environment import (
     ToolEnvironment,
@@ -90,6 +91,7 @@ from mindroom.tool_system.tool_function import (
     ToolOutcome,
     ToolValue,
     check_turn_restrictions,
+    is_oauth_connection_required_result,
     is_output_error_receipt,
     observe_raw_tool_result,
     turn_restrictions_refusal,
@@ -112,7 +114,6 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = [
-    "SyncToolCompletionTracker",
     "build_tool_hook_middleware",
     "check_external_tool_result",
     "dispatch_external_tool_hooks",
@@ -120,11 +121,9 @@ __all__ = [
     "implicit_tool_read_allowed",
     "mask_given_secret_text",
     "owned_sync_tool_completion",
-    "resolve_tool_batch_hooks",
+    "resolve_loop_hooks",
     "run_async_entrypoint_blocking_call",
-    "run_sync_tool_entrypoint",
     "tool_hook_name",
-    "track_sync_tool_completion",
 ]
 
 _DECLINED_RESULT_TEMPLATE = (
@@ -134,6 +133,7 @@ _DECLINED_RESULT_TEMPLATE = (
     "Adjust your approach — try a different tool or different arguments."
 )
 _WITHHELD_RESULT_TEMPLATE = "The result of {tool_name} was withheld because a result check failed."
+_REFUSED_ACTIVITY = ToolActivityOutcome("Tool call refused before dispatch", "refused")
 _ToolHookResult = Any
 
 
@@ -145,91 +145,6 @@ logger = get_logger(__name__)
 # A worker-only call can use conversation variables, but its broker environment comes from the worker proxy.
 _PRIMARY_SHELL_COMMANDS = {("shell", "run_shell_command"), ("shell", "run_unsandboxed_shell_command")}
 _SHELL_COMMANDS = _PRIMARY_SHELL_COMMANDS | {("shell", "run_worker_command")}
-
-
-@dataclass(slots=True)
-class _StartClaim:
-    """Decide, once, whether a leaf's real work began before its call was cancelled."""
-
-    _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
-    _started: bool = field(default=False, init=False)
-    _cancelled_before_start: bool = field(default=False, init=False)
-
-    def claim_start(self) -> bool:
-        """Atomically claim actual entrypoint start against request cancellation."""
-        with self._lock:
-            if self._cancelled_before_start:
-                return False
-            self._started = True
-            return True
-
-    def cancel_before_start(self) -> bool:
-        """Return whether cancellation won before the entrypoint began."""
-        with self._lock:
-            if self._started:
-                return False
-            self._cancelled_before_start = True
-            return True
-
-
-@dataclass(slots=True)
-class SyncToolCompletionTracker:
-    """Expose the context-bound synchronous leaf tasks of one tool call to its resource owner.
-
-    The call's own synchronous entrypoint is a leaf, and so is each synchronous body or worker request that its code
-    starts through other tools' callables, such as a plugin calling ``toolkit_functions``; they all share the call's
-    executor and its owner.
-    ``executor`` runs the entrypoint; ``None`` uses the event loop's default executor.
-    An owner that supplies an executor also runs and retains the blocking call an async
-    entrypoint offloads, such as a worker proxy request, so its capacity covers that thread.
-    The owner makes it on its own event loop, the only one its leaves may start from.
-    """
-
-    executor: Executor | None = None
-    _loop: asyncio.AbstractEventLoop = field(default_factory=asyncio.get_running_loop, init=False, repr=False)
-    _leaves: list[tuple[_StartClaim, asyncio.Task[_ToolHookResult]]] = field(
-        default_factory=list,
-        init=False,
-        repr=False,
-    )
-    _settled: bool = field(default=False, init=False, repr=False)
-
-    def _track(self, claim: _StartClaim, task: asyncio.Task[_ToolHookResult]) -> None:
-        """Hold one leaf for the owner, or keep it from ever starting once the owner has settled the call."""
-        if not self._settled:
-            self._leaves.append((claim, task))
-        elif claim.cancel_before_start():
-            task.cancel()
-
-    def settle(self) -> list[asyncio.Task[_ToolHookResult]]:
-        """End the call for its owner: no leaf starts from now on, and return the ones whose entrypoint began.
-
-        Every owner calls this on every way its call ends, then waits for or retains what it returns.
-        """
-        self._settled = True
-        started: list[asyncio.Task[_ToolHookResult]] = []
-        for claim, task in self._leaves:
-            if claim.cancel_before_start():
-                task.cancel()
-            else:
-                started.append(task)
-        return started
-
-
-_SYNC_TOOL_COMPLETION_TRACKER: ContextVar[SyncToolCompletionTracker | None] = ContextVar(
-    "mindroom_sync_tool_completion_tracker",
-    default=None,
-)
-
-
-@contextmanager
-def track_sync_tool_completion(tracker: SyncToolCompletionTracker | None) -> Iterator[None]:
-    """Bind synchronous leaf completion ownership to one tool call."""
-    token = _SYNC_TOOL_COMPLETION_TRACKER.set(tracker)
-    try:
-        yield
-    finally:
-        _SYNC_TOOL_COMPLETION_TRACKER.reset(token)
 
 
 @asynccontextmanager
@@ -245,7 +160,7 @@ async def owned_sync_tool_completion(
     when cancelled, such as the MCP gateway and the script broker, track the bodies themselves instead.
     Reusing a surrounding owner preserves its executor and leaves settlement at its existing boundary.
     """
-    if reuse_existing and _SYNC_TOOL_COMPLETION_TRACKER.get() is not None:
+    if reuse_existing and current_sync_tool_completion() is not None:
         yield
         return
     tracker = SyncToolCompletionTracker(executor=executor)
@@ -432,17 +347,21 @@ def _resolve_tool_context(
     )
 
 
-def resolve_tool_batch_hooks(
+def resolve_loop_hooks(
+    event_name: str,
     config: Config,
     runtime_paths: RuntimePaths,
     *,
     identity: ToolExecutionIdentity | None,
     detached_registry: HookRegistry | None,
 ) -> _ResolvedToolContext | None:
-    """Resolve batch hooks from the conversation or the registry already captured at tool assembly."""
-    context = get_tool_runtime_context()
-    registry = context.hooks.registry if context is not None else detached_registry
-    if registry is None or not registry.has_hooks(EVENT_TOOL_BEFORE_BATCH):
+    """Resolve loop hooks from the conversation or detached runner bindings."""
+    registry = detached_registry
+    if (context := get_tool_runtime_context()) is not None:
+        registry = context.hooks.registry
+    elif (detached := get_detached_requester_context()) is not None and detached.hooks is not None:
+        registry = detached.hooks.registry
+    if registry is None or not registry.has_hooks(event_name):
         return None
     return _resolve_tool_context(
         current_execution_identity() or identity,
@@ -482,55 +401,6 @@ def implicit_tool_read_allowed(
     return True
 
 
-async def run_sync_tool_entrypoint(
-    call: Callable[[], _ToolHookResult],
-    *,
-    cancellation_boundary: Callable[[], asyncio.Future[None] | None] | None = None,
-    executor: Executor | None = None,
-) -> _ToolHookResult:
-    """Run one synchronous tool call off the event loop, retained by any completion owner.
-
-    An owner's dedicated executor takes precedence over the supplied executor.
-    An explicit ``cancellation_boundary`` must prevent new owned work and return any owned work still settling.
-    Only after that future (if any) completes may the owner stop tracking the call on cancellation.
-    """
-    tracker = _SYNC_TOOL_COMPLETION_TRACKER.get()
-    if tracker is not None and tracker._loop is not asyncio.get_running_loop():
-        # Code that runs its own event loop, as with asyncio.run, would start work its owner cannot hold.
-        msg = (
-            "A tool call cannot run a nested tool call on an event loop of its own; "
-            "await it from the tool's async body."
-        )
-        raise RuntimeError(msg)
-    claim = _StartClaim()
-
-    def invoke() -> _ToolHookResult:
-        if not claim.claim_start():
-            raise asyncio.CancelledError
-        return call()
-
-    async def offload() -> _ToolHookResult:
-        pool = tracker.executor if tracker is not None and tracker.executor is not None else executor
-        return await asyncio.get_running_loop().run_in_executor(pool, copy_context().run, invoke)
-
-    task = asyncio.create_task(offload(), name="sync-tool-entrypoint")
-    if tracker is None:
-        return await task
-    tracker._track(claim, task)
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        if claim.cancel_before_start():
-            task.cancel()
-        elif cancellation_boundary is not None:
-            # The call fences further owned work, and gives any work already dispatched a chance to settle.
-            if boundary := cancellation_boundary():
-                boundary.add_done_callback(lambda _: task.cancel())
-            else:
-                task.cancel()
-        raise
-
-
 async def run_async_entrypoint_blocking_call(
     call: Callable[[], _ToolHookResult],
     *,
@@ -542,7 +412,7 @@ async def run_async_entrypoint_blocking_call(
     A completion owner with a dedicated executor uses the synchronous handoff.
     Other calls keep prompt cancellation and leave the thread to finish alone.
     """
-    tracker = _SYNC_TOOL_COMPLETION_TRACKER.get()
+    tracker = current_sync_tool_completion()
     if tracker is None or tracker.executor is None:
         return await asyncio.get_running_loop().run_in_executor(executor, copy_context().run, call)
     return await run_sync_tool_entrypoint(call, cancellation_boundary=cancellation_boundary)
@@ -789,6 +659,7 @@ def _record_activity_answer(
     result: _ToolHookResult = None,
     error: BaseException | None = None,
     native_diagnostic: str | None = None,
+    outcome: ToolActivityOutcome | None = None,
 ) -> None:
     identity, key = resolved.execution_identity, current_tool_activity_key()
     if identity is None or key is None:
@@ -798,6 +669,12 @@ def _record_activity_answer(
     diagnostic = (
         type(error).__name__ if error is not None else native_diagnostic or _answered_activity_diagnostic(result)
     )
+    if isinstance(error, asyncio.CancelledError):
+        outcome = ToolActivityOutcome(
+            "Tool call interrupted",
+            (outcome.raw_status if outcome else None) or "interrupted",
+        )
+    failed = diagnostic is not None or outcome is not None
     # A call's room and event identify the invocation, not what the tool accessed. None of its arguments or
     # returned text can be assumed visible to that room's members, even after redaction.
     action = args.get("method" if tool[1] == "custom_api_request" else "action")
@@ -814,15 +691,15 @@ def _record_activity_answer(
         ),
         "tool",
         key,
-        "failed" if diagnostic is not None else "completed",
-        "Tool call failed" if diagnostic is not None else "Tool call completed",
+        "failed" if failed else "completed",
+        outcome.summary if outcome else "Tool call failed" if failed else "Tool call completed",
         tool_name=function.name,
         canonical_tool_name=tool[1] if is_builtin else None,
         tool_action=action if isinstance(action, str) else None,
         error=diagnostic,
         duration_ms=round(timing.result_ready_ms),
         timestamp_ms=timestamp_ms,
-        raw_status="interrupted" if isinstance(error, asyncio.CancelledError) else None,
+        raw_status=outcome.raw_status if outcome else None,
     )
 
 
@@ -974,12 +851,22 @@ async def _execute_bridge(  # noqa: C901, PLR0915
     origin = resolved_context.origin
     admitted_config = resolved_context.current_config
     _require_live_ai_tool_policy(resolved_context, registered_toolkit, config, admitted_config)
+    started_ms = now_ms()
+    activity_outcome: ToolActivityOutcome | None = None
 
     def restriction_refusal(arguments: Mapping[str, Any]) -> ToolOutcome | None:
+        nonlocal activity_outcome
         denial = resolved_context.restriction_denial(function, arguments)
-        return turn_restrictions_refusal(function, denial) if denial is not None else None
+        if denial is None:
+            return None
+        activity_outcome = _REFUSED_ACTIVITY
+        return turn_restrictions_refusal(function, denial)
+
+    def record_refusal(ready: ToolCallTiming) -> None:
+        _record_activity_answer(resolved_context, function, args, ready, started_ms, outcome=_REFUSED_ACTIVITY)
 
     if (refusal := restriction_refusal(args)) is not None:
+        record_refusal(timing.result_ready())
         return refusal
     hook_registry = resolved_context.hooks.registry
     has_before_hooks = hook_registry.has_hooks(EVENT_TOOL_BEFORE_CALL)
@@ -1022,7 +909,6 @@ async def _execute_bridge(  # noqa: C901, PLR0915
             timing.after_hooks_ms = elapsed_ms_since(after_hooks_started_at, clock=time.perf_counter, ndigits=2)
         timing.emit_finish(ready, tool_name=tool_name, agent_name=resolved_context.agent_name, outcome=outcome)
 
-    started_ms = now_ms()
     native_diagnostic: str | None = None
 
     async def answer(result: _ToolHookResult, outcome: str) -> _ToolHookResult:
@@ -1035,13 +921,16 @@ async def _execute_bridge(  # noqa: C901, PLR0915
             started_ms,
             result=result,
             native_diagnostic=native_diagnostic,
+            outcome=activity_outcome,
         )
         _record_answer(tool_name, args, result, ready, resolved_context)
         await finish(outcome, ready, result=_observed(result))
         return result
 
     async def decline(outcome: str, declined_result: str) -> ToolOutcome:
-        await finish(outcome, timing.result_ready(), result=declined_result, blocked=True)
+        ready = timing.result_ready()
+        record_refusal(ready)
+        await finish(outcome, ready, result=declined_result, blocked=True)
         # The call answers as failed, so the model reads the decline as one.
         return ToolOutcome(content=declined_result, is_error=True, refused_by="plugin_hook")
 
@@ -1061,7 +950,9 @@ async def _execute_bridge(  # noqa: C901, PLR0915
         if not decision.approved:
             reason = denial_note_for(decision.reason)
             declined_result = _DECLINED_RESULT_TEMPLATE.format(tool_name=tool_name, reason=reason)
-            await finish("blocked_approval", timing.result_ready(), result=declined_result, blocked=True)
+            ready = timing.result_ready()
+            record_refusal(ready)
+            await finish("blocked_approval", ready, result=declined_result, blocked=True)
             return ToolOutcome(content=reason, is_error=True, refused_by="approval")
 
     # Collected only once the call may run, so a hook computes values such as short-lived tokens just before the body,
@@ -1111,15 +1002,18 @@ async def _execute_bridge(  # noqa: C901, PLR0915
     track_activity = current_tool_activity_key() is not None
     raw_observed = False
 
-    def observe_native_failure(result: object) -> None:
-        nonlocal native_diagnostic, raw_observed
+    def observe_activity(result: object) -> None:
+        nonlocal activity_outcome, native_diagnostic, raw_observed
+        if track_activity and not raw_observed:
+            tool_id = function.builtin_origin or (registered_toolkit, tool_name)
+            activity_outcome = gui_tool_outcome(tool_id, result.content if isinstance(result, ToolValue) else result)
         if track_activity and native_diagnostic is None:
             native_diagnostic = _answered_activity_diagnostic(result)
             if native_diagnostic is None and not raw_observed and _native_activity_failure(function, result):
                 native_diagnostic = "Tool reported an error"
         raw_observed = True
 
-    masked = _without_given_secrets(func, masked_text, mask_structured=bool(given), observe=observe_native_failure)
+    masked = _without_given_secrets(func, masked_text, mask_structured=bool(given), observe=observe_activity)
 
     async def tool(**kwargs: Any) -> _ToolHookResult:  # noqa: ANN401 - the tool's own arguments
         live, agent_name = resolved_context.current_config, resolved_context.agent_name
@@ -1132,7 +1026,7 @@ async def _execute_bridge(  # noqa: C901, PLR0915
                 _require_live_ai_tool_policy(resolved_context, registered_toolkit, config, live)
             if (refusal := restriction_refusal(kwargs)) is not None:
                 return refusal
-            with observe_raw_tool_result(observe_native_failure if track_activity else None):
+            with observe_raw_tool_result(observe_activity if track_activity else None):
                 return await masked(**kwargs)
 
     # The result-transform hooks check the masked result outside the call's environment, and the record gets what
@@ -1159,6 +1053,7 @@ async def _execute_bridge(  # noqa: C901, PLR0915
             ready,
             started_ms,
             error=error,
+            outcome=activity_outcome,
         )
         _record_failure(tool_name, args, error, ready, resolved_context, text_mask=masked_text)
         await finish("error", ready, error=error)

@@ -259,40 +259,8 @@ export interface paths {
          */
         get: operations["admin_get_list_admin__resource__get"];
         put?: never;
-        /**
-         * Admin Create
-         * @description Create record for React Admin.
-         */
-        post: operations["admin_create_admin__resource__post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/admin/{resource}/{resource_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Admin Get One
-         * @description Get single record for React Admin.
-         */
-        get: operations["admin_get_one_admin__resource___resource_id__get"];
-        /**
-         * Admin Update
-         * @description Update record for React Admin.
-         */
-        put: operations["admin_update_admin__resource___resource_id__put"];
         post?: never;
-        /**
-         * Admin Delete
-         * @description Delete record for React Admin (generic endpoint - use with caution for accounts).
-         */
-        delete: operations["admin_delete_admin__resource___resource_id__delete"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -1096,16 +1064,6 @@ export interface components {
             } | null;
         };
         /**
-         * AdminCreateResponse
-         * @description Admin create response.
-         */
-        AdminCreateResponse: {
-            /** Data */
-            data: {
-                [key: string]: unknown;
-            } | null;
-        };
-        /**
          * AdminDashboardMetricsResponse
          * @description Admin dashboard metrics response.
          */
@@ -1130,16 +1088,6 @@ export interface components {
          * @description Admin delete response.
          */
         AdminDeleteResponse: {
-            /** Data */
-            data: {
-                [key: string]: unknown;
-            };
-        };
-        /**
-         * AdminGetOneResponse
-         * @description Admin single item response.
-         */
-        AdminGetOneResponse: {
             /** Data */
             data: {
                 [key: string]: unknown;
@@ -1179,16 +1127,6 @@ export interface components {
         AdminStatusOut: {
             /** Is Admin */
             is_admin: boolean;
-        };
-        /**
-         * AdminUpdateResponse
-         * @description Admin update response.
-         */
-        AdminUpdateResponse: {
-            /** Data */
-            data: {
-                [key: string]: unknown;
-            } | null;
         };
         /**
          * CancelSubscriptionRequest
@@ -2263,153 +2201,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AdminListResponse"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    admin_create_admin__resource__post: {
-        parameters: {
-            query?: never;
-            header?: {
-                authorization?: string;
-            };
-            path: {
-                resource: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": {
-                    [key: string]: unknown;
-                };
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AdminCreateResponse"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    admin_get_one_admin__resource___resource_id__get: {
-        parameters: {
-            query?: never;
-            header?: {
-                authorization?: string;
-            };
-            path: {
-                resource: string;
-                resource_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AdminGetOneResponse"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    admin_update_admin__resource___resource_id__put: {
-        parameters: {
-            query?: never;
-            header?: {
-                authorization?: string;
-            };
-            path: {
-                resource: string;
-                resource_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": {
-                    [key: string]: unknown;
-                };
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AdminUpdateResponse"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    admin_delete_admin__resource___resource_id__delete: {
-        parameters: {
-            query?: never;
-            header?: {
-                authorization?: string;
-            };
-            path: {
-                resource: string;
-                resource_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AdminDeleteResponse"];
                 };
             };
             /** @description Validation Error */

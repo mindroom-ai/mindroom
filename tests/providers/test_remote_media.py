@@ -36,6 +36,7 @@ from tests.providers.golden_support import (
     pipeline_provider,
     sse_response,
 )
+from tests.providers.openai_family_support import openai_family_adapter
 from tests.public_fetch_helpers import public_dns, serve_routes
 from tests.test_helpers import make_test_ca
 
@@ -122,6 +123,36 @@ async def test_claude_receives_downloaded_images_and_documents_inline(
     ]
     assert first.images is not None
     assert first.images[1].url is not None, "the request's downloaded copies leave the input alone"
+
+
+@pytest.mark.asyncio
+async def test_cerebras_images_use_the_protected_download_stage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cerebras gets inline data even when a generic OpenAI model names its endpoint."""
+    url = "https://media.example/generated.png"
+    downloaded = _media_server(monkeypatch, {url: httpx.Response(200, content=_PNG)})
+    wire = Wire(FAMILIES["cerebras"].reply())
+    config = {
+        "provider": "openai",
+        "api": "chat_completions",
+        "id": "test-model",
+        "api_key": "test-key",
+        "extra_kwargs": {"base_url": "https://api.cerebras.ai/v1/"},
+    }
+    message = Message(role="user", content="Look.", images=[Image(id="att_generated", url=url)])
+
+    await complete(
+        pipeline_provider(openai_family_adapter(config, tmp_path, wire.respond)),
+        ModelRequest(messages=[message]),
+    )
+
+    assert [str(request.url) for request in downloaded] == [url]
+    assert wire.body()["messages"][0]["content"][1] == {
+        "type": "image_url",
+        "image_url": {"url": f"data:image/png;base64,{_b64(_PNG)}"},
+    }
 
 
 @pytest.mark.asyncio

@@ -8,21 +8,12 @@ from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Literal, cast
 
-from aiohttp import ClientError
-from nio import ProtocolError
-
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.logging_config import get_logger
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.models import utc_timestamp
 from mindroom.tool_system.runtime_context import ToolRuntimeContext
-from mindroom.workflow_runs.answers import (
-    MAX_OPTION_BYTES,
-    MAX_OPTIONS,
-    RETRY_SECONDS,
-    find_question_cards,
-    show_question,
-)
+from mindroom.workflow_runs.answers import MAX_OPTION_BYTES, MAX_OPTIONS, find_question_cards, show_question
 from mindroom.workflow_runs.graph import node_label
 from mindroom.workflow_runs.models import TERMINAL_RUN_STATES, WorkflowNode, WorkflowNodeState, WorkflowRun
 from mindroom.workflow_runs.peers import NodeRef, finish_inbox, read_call, valid_wait_seconds
@@ -85,11 +76,10 @@ async def close_card(
     node: WorkflowNode,
     status: Literal["answered", "cancelled"],
     answer_text: str | None = None,
-    retries: tuple[float, ...] = (),
 ) -> None:
     """Show on a question's card that it was answered or that nobody can answer it any more; best effort."""
     if (client := poster(engine, run)) is not None:
-        await show_question(client, run, node, status, answer_text, retries)
+        await show_question(client, run, node, status, answer_text)
 
 
 async def retry_question_cards(
@@ -140,11 +130,7 @@ async def _recover_question_cards(
     """Read before taking the run lock; reconcile only proven cards from its current bot."""
     sender = client.user_id
     try:
-        try:
-            async with asyncio.timeout(2):
-                found = await find_question_cards(client, run, nodes)
-        except (ClientError, ProtocolError, RuntimeError, TimeoutError):
-            return
+        found = await find_question_cards(client, run, nodes)
         await _reconcile_question_cards(engine, run.run_id, found, client, sender)
     except WorkflowRunNotFoundError:
         return
@@ -298,7 +284,7 @@ async def answer(engine: WorkflowEngine, run_id: str, key: str, generation: int,
         await engine.restate(run_id)
         cond.notify_all()
     # Without the lock, which no send to the room holds up for long.
-    await close_card(engine, run, node, "answered", answer_text, RETRY_SECONDS)
+    await close_card(engine, run, node, "answered", answer_text)
     return True
 
 
@@ -398,7 +384,7 @@ async def wait_inbox(engine: WorkflowEngine, node: WorkflowNode, epoch: int, wai
             note = f"No message arrived within {wait:g} s." if remaining <= 0 else None
             with suppress(SupersededAttemptError):
                 if await run_blocking_until_complete(partial(finish_inbox, engine.store, node, epoch, empty_note=note)):
-                    engine.wake_node(run_id, f"n{node.seq}")
+                    engine.wake_node(run_id, node.public_id)
                     cond.notify_all()
                     return
                 current = await run_blocking_until_complete(engine.store.get_node, run_id, node.key)

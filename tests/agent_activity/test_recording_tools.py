@@ -499,7 +499,7 @@ async def test_matrix_user_sends_record_destination_thread(
         paths,
         target=MessageTarget(ROOM, "$invocation_thread", "$invocation_thread", "$request", "session"),
     )
-    monkeypatch.setattr(matrix_user_writes, "_require_unencrypted", AsyncMock())
+    monkeypatch.setattr(matrix_user_writes, "_require_room_encryption", AsyncMock())
     monkeypatch.setattr(matrix_user_writes, "_newest_in_thread", AsyncMock(return_value="$latest"))
     sender = AsyncMock(return_value=DeliveredMatrixEvent("$sent", {}))
     monkeypatch.setattr(matrix_user_writes, "send_message_outcome", sender)
@@ -525,7 +525,7 @@ async def test_background_write_does_not_reuse_a_finished_tools_activity_key(
     """A write made after its spawning tool returns gets a row of its own."""
     paths, config = runtime_paths_for(tmp_path), activity_config()
     context = activity_tool_context(config, paths)
-    monkeypatch.setattr(matrix_user_writes, "_require_unencrypted", AsyncMock())
+    monkeypatch.setattr(matrix_user_writes, "_require_room_encryption", AsyncMock())
     monkeypatch.setattr(
         matrix_user_writes,
         "send_message_outcome",

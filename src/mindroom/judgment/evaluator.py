@@ -16,13 +16,14 @@ from mindroom.ai_policy import (
     refresh_active_ai_policy_scope,
 )
 from mindroom.budgets.pricing import model_prices
-from mindroom.config.judgment import LLMJudgmentConfig, OpenAIDecisionsJudgmentConfig
+from mindroom.config.judgment import GeminiDecisionsJudgmentConfig, LLMJudgmentConfig, OpenAIDecisionsJudgmentConfig
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.credentials.sync import get_api_key_for_provider, get_api_key_for_service
 from mindroom.judgment._provider_calls import capture_provider_calls
 from mindroom.judgment.answers import ChoiceDecision, JudgmentError, JudgmentResult
 from mindroom.judgment.client import JudgmentClient
 from mindroom.judgment.execution import SHARED_CAPACITY
+from mindroom.judgment.gemini_decisions import GEMINI_DECISIONS
 from mindroom.judgment.llm import judge_choice_with_llm, judge_with_llm
 from mindroom.judgment.observation import JudgmentSummary, current_judgment_observer
 from mindroom.judgment.openai_decisions import OPENAI_DECISIONS
@@ -201,11 +202,14 @@ def _probability_client(
     capacity: JudgmentCapacity = SHARED_CAPACITY,
 ) -> JudgmentClient | None:
     credentials_service = None
-    if isinstance(settings, OpenAIDecisionsJudgmentConfig):
+    if isinstance(settings, OpenAIDecisionsJudgmentConfig | GeminiDecisionsJudgmentConfig):
         credentials_service = settings.credentials_service
-        wire = OPENAI_DECISIONS
+        if isinstance(settings, GeminiDecisionsJudgmentConfig):
+            wire, provider = GEMINI_DECISIONS, "google"
+        else:
+            wire, provider = OPENAI_DECISIONS, "openai"
         key = (
-            get_api_key_for_provider("openai", runtime_paths)
+            get_api_key_for_provider(provider, runtime_paths)
             if credentials_service is None
             else get_api_key_for_service(credentials_service, runtime_paths)
         )

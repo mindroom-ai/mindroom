@@ -14,7 +14,15 @@ import mimetypes
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from mindroom.llm.media import canonical_mime_type, file_text, image_mime_type, is_text_mime_type, named_mime_type
+from mindroom.llm.media import (
+    audio_format_for_mime,
+    canonical_mime_type,
+    file_text,
+    image_mime_type,
+    is_text_mime_type,
+    named_audio_mime_type,
+    named_mime_type,
+)
 from mindroom.providers.media_files import read_media_bytes
 
 if TYPE_CHECKING:
@@ -26,6 +34,7 @@ __all__ = [
     "chat_image_part",
     "chat_video_part",
     "file_part_name",
+    "responses_audio_part",
     "responses_file_part",
     "responses_image_part",
     "responses_video_part",
@@ -68,11 +77,12 @@ def responses_image_part(image: Image, *, provider: str) -> dict[str, Any] | Non
 
 def chat_audio_part(audio: Audio, *, provider: str) -> dict[str, Any] | None:
     """Return a Chat Completions ``input_audio`` part, or None for audio without bytes or a format."""
+    audio_format = audio.format or audio_format_for_mime(audio.mime_type)
     if audio.content:
-        data, audio_format = audio.content, audio.format or "wav"
+        data, audio_format = audio.content, audio_format or "wav"
     elif audio.filepath is not None:
         data = read_media_bytes(audio.filepath, media_id=audio.id, kind="audio", provider=provider)
-        audio_format = audio.format or Path(audio.filepath).suffix.lstrip(".")
+        audio_format = audio_format or Path(audio.filepath).suffix.lstrip(".")
     else:
         return None
     if data is None or not audio_format:
@@ -81,6 +91,31 @@ def chat_audio_part(audio: Audio, *, provider: str) -> dict[str, Any] | None:
         "type": "input_audio",
         "input_audio": {"data": base64.b64encode(data).decode("utf-8"), "format": audio_format},
     }
+
+
+def responses_audio_part(audio: Audio, *, provider: str) -> dict[str, Any] | None:
+    """Return the original audio as an inline Responses ``input_audio`` URL."""
+    data = (
+        audio.content
+        if audio.filepath is None
+        else read_media_bytes(audio.filepath, media_id=audio.id, kind="audio", provider=provider)
+    )
+    if not data:
+        return None
+    mime_type = canonical_mime_type(audio.mime_type)
+    if not mime_type or not mime_type.startswith("audio/"):
+        name = f"audio.{audio.format.strip().lstrip('.')}" if audio.format else audio.filepath or ""
+        mime_type = named_audio_mime_type(name) or "audio/wav"
+    mime_type = {
+        "audio/mp3": "audio/mpeg",
+        "audio/x-mpeg": "audio/mpeg",
+        "audio/wave": "audio/wav",
+        "audio/x-wav": "audio/wav",
+        "audio/vnd.wave": "audio/wav",
+        "audio/m4a": "audio/mp4",
+        "audio/x-m4a": "audio/mp4",
+    }.get(mime_type, mime_type)
+    return {"type": "input_audio", "audio_url": f"data:{mime_type};base64,{base64.b64encode(data).decode()}"}
 
 
 def _video_mime_type(video: Video) -> str:

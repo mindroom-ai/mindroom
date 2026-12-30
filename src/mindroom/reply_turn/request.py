@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from mindroom.timing import DispatchPipelineTiming
     from mindroom.tool_jobs.conversation_key import ConversationKey
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.turn_record import SourceEventRevision
     from mindroom.turn_store import SourcePreparation
 
 __all__ = [
@@ -135,12 +136,15 @@ class ResponseRequest:
     recovered_model_calls: int = 0
     participating_agent_names: tuple[str, ...] = ()
     transient_enrichment_items: tuple[EnrichmentItem, ...] = ()
+    member_enrichment_items: tuple[EnrichmentItem, ...] = ()
     system_enrichment_items: tuple[EnrichmentItem, ...] = ()
     requires_model_history_refresh: bool = False
     scheduled_history_budget: ScheduledHistoryBudget | None = None
     history_boundary_event_id: str | None = None
     # The person's messages a route names, which the prompt holds: the thread's copy of each is no history beside it.
     prompt_source_event_ids: tuple[str, ...] = ()
+    # The locked refresh verified the route names only ordinary messages from the requester.
+    routed_requester_reply: bool = False
     scheduled_model: str | None = None
     # Audit attribution for a silent wake or an eligible visible automation's no-report answer.
     silent_schedule: dict[str, str] | None = None
@@ -159,6 +163,8 @@ class ResponseRequest:
     # This turn's own queued-human notices, held across pre-lock dispatch until the conversation lock is acquired
     # (or released on early failure/cancellation before lock acquisition).
     notices: tuple[QueuedHumanNoticeReservation, ...] = ()
+    # The source revisions that chose this response before any locked history retry.
+    source_event_revisions: Mapping[str, SourceEventRevision] | None = None
     # Which sources became terminal while the request waited for its lock: deleted, or answered elsewhere.
     prepare_source_turn: Callable[[Sequence[ResolvedVisibleMessage]], Coroutine[Any, Any, SourcePreparation]] | None = (
         None

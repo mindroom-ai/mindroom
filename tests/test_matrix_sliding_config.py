@@ -283,7 +283,7 @@ class TestSlidingBot(ThreadingBehaviorTestBase):
         monkeypatch.setattr(bot._room_lifecycle, "join_configured_rooms", AsyncMock(return_value=(set(), set())))
         monkeypatch.setattr(bot._room_lifecycle, "leave_unconfigured_rooms", AsyncMock(return_value=set()))
         for method in ("ensure_rooms_exist", "link_root_space", "_ensure_room_invitations"):
-            monkeypatch.setattr(orchestrator._rooms, method, AsyncMock())
+            monkeypatch.setattr(orchestrator._rooms, method, AsyncMock(return_value={}))
         monkeypatch.setattr(orchestrator, "refresh_agent_reply_memberships", AsyncMock())
         plan = ConfigUpdatePlan(
             new_config=bot.config,

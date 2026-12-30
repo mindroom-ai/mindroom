@@ -11,7 +11,7 @@ Choose a task or match the URL fragment:
   `#plugin-api-versions` `#plugin-structure` `#manifest-format`
 
 - Write plugin tools: `page__plugins__write-plugin-tools.md`
-  `#tools-module` `#minimal-example` `#decorator-fields` `#approval-aliases` `#dependencies` `#configfield` `#managed-init-args` `#agent-files` `#tool-runtime-context` `#planning-provider-tool-batches` `#redacting-credentials` `#calling-a-configured-model` `#fetching-public-urls` `#dispatch-time-worker-targets` `#importing-once-per-worker`
+  `#tools-module` `#minimal-example` `#decorator-fields` `#approval-aliases` `#dependencies` `#configfield` `#managed-init-args` `#agent-files` `#tool-runtime-context` `#planning-provider-tool-batches` `#redacting-credentials` `#calling-a-configured-model` `#embedding-with-a-configured-model` `#fetching-public-urls` `#dispatch-time-worker-targets` `#importing-once-per-worker`
 
 - Register OAuth providers: `page__plugins__register-oauth-providers.md`
   `#oauth-providers` `#additional-google-workspaces` `#google-cloud-tools` `#additional-atlassian-connections`
@@ -20,7 +20,7 @@ Choose a task or match the URL fragment:
   `#mcp-servers` `#http-routes` `#reading-a-room` `#posting-to-a-room` `#an-agents-terminals` `#the-callers-own-connections` `#websocket-routes`
 
 - Plugin context & lifecycle: `page__plugins__plugin-context-lifecycle.md`
-  `#plugin-context` `#plugin-lifecycle`
+  `#plugin-context` `#plugin-lifecycle` `#model-stages`
 
 - Build a memory backend: `page__plugins__build-a-memory-backend.md`
   `#memory-backends` `#minimal-provider` `#activation-and-reloads` `#calls-and-results` `#prompt-reuse-and-reply-references`
@@ -35,7 +35,7 @@ Choose a task or match the URL fragment:
   `#origins-of-your-own` `#certificates-on-demand` `#a-gate-for-an-agents-app`
 
 - Approvals, identity, skills, hooks & commands: `page__plugins__approvals-identity-skills-hooks-commands.md`
-  `#deciding-approvals-from-a-plugin` `#people-agents-and-administrators` `#plugin-skills` `#reserved-namespaces` `#hooks` `#chat-commands`
+  `#deciding-approvals-from-a-plugin` `#answering-interactive-questions-from-a-plugin` `#people-agents-and-administrators` `#plugin-skills` `#reserved-namespaces` `#hooks` `#chat-commands`
 
 - Automations & plugin testing: `page__plugins__automations-plugin-testing.md`
   `#automations` `#minimal-example_1` `#the-check-and-its-steps` `#what-mindroom-guarantees` `#helpers-the-built-ins-use` `#testing-plugins`

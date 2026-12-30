@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, Self
 
 from mindroom.llm.usage import MessageMetrics
 
 if TYPE_CHECKING:
+    from asyncio import Future
+    from collections.abc import Callable, Iterable
+
     from mindroom.llm.provider import ModelIdentity
     from mindroom.llm.usage import ProviderCall
 
@@ -55,6 +58,10 @@ TLS_CERTIFICATE_ERROR = "tls_certificate_error"
 _MODEL_SAFEGUARD_REFUSAL_MESSAGE = "The model's safeguards refused the response"
 
 
+class ModelStageError(RuntimeError):
+    """A selected model stage rejected a request or could not run; never retry or fail over."""
+
+
 class ProviderError(Exception):
     """A model provider rejected or failed a request.
 
@@ -98,10 +105,14 @@ class ProviderError(Exception):
         self.replay_stripped = False
         # The retry stage's internal budget, typed ``object`` to keep ``providers.pipeline`` out of this module.
         self.retry_budget: object | None = None
+        self.session_retirement: Future[None] | None = None  # The failed CLI attempt's shielded slot release.
 
 
 class CodexIncludedUsageExhausted(ProviderError):  # noqa: N818
     """A fresh pre-send guard check verified exhaustion of the selected Codex subscription."""
+
+    allowance_recovered: Callable[[], bool] | None = None
+    allowance_order: object | None = None
 
     def __init__(self, message: str, *, provider: str, retry_after_seconds: float | None = None) -> None:
         super().__init__(
@@ -135,6 +146,12 @@ class InvalidRequest(ProviderError):  # noqa: N818
     """The provider rejected the request body; retrying the same body cannot succeed."""
 
     inline_file_rejection: InlineFileRejection | None = None  # None means no recognized inline file rejection.
+
+    def rejecting_files(self, ids: Iterable[str], route: str | None = None) -> Self:
+        """Return this error naming ``ids`` as the only inline files it rejects, which the media retry then omits."""
+        self.rejected_media = frozenset(ids)
+        self.inline_file_rejection = InlineFileRejection(self.rejected_media, route)
+        return self
 
 
 class ToolFreeRequestUnsupported(ProviderError):  # noqa: N818
@@ -290,6 +307,7 @@ __all__ = [
     "InvalidRequest",
     "ModelOutputLimitError",
     "ModelSafeguardRefusal",
+    "ModelStageError",
     "ProviderError",
     "ProviderUnavailable",
     "RateLimited",

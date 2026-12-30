@@ -3,6 +3,7 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { canEdit, type ServiceEditing } from "./egressRowText";
 import {
+  disableServiceAction,
   type RowAction,
   RowActionsMenu,
   SERVICE_CELL,
@@ -118,7 +119,10 @@ export function LimitRow({
         ) : (
           <RowActionsMenu
             service={service.display_name}
-            actions={limitActions.actions}
+            actions={[
+              ...limitActions.actions,
+              ...disableServiceAction(service, serviceEditing),
+            ]}
           />
         )}
         {limitActions.dialog}

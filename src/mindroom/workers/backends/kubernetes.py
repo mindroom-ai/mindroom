@@ -283,6 +283,7 @@ class _KubernetesWorkerBackend:
         config.pop("resource_requests")
         config.pop("resource_limits")
         config.pop("tmp_size_limit")
+        config.pop("ephemeral_storage_request")
         config.pop("user_resources")
         config.pop("named_worker_idle_timeout_seconds")
         config.pop("named_worker_max_age_seconds")
@@ -1044,11 +1045,11 @@ class _KubernetesWorkerBackend:
         """Return what idle cleanup does to one worker: scale it to zero, remove it, or leave it.
 
         A pinned worker is stopped like any idle worker once it expires, and removed on a later pass, when it runs no
-        pod: the removal then returns at once, and a failed one leaves the Deployment for the next pass. A subagent's
-        or thread's own worker expires with the idle timeout. A named worker expires once no call has run in it for its own,
-        shorter idle timeout, or once it reaches its maximum age whatever runs in it, and a stopped one is always
-        removed, because its next start replaces it anyway. One an earlier process created is removed at once, pod
-        and all: no reply can reach it, and until it is gone it counts against the limits of those that start.
+        pod: the removal then returns at once, and a failed one leaves the Deployment for the next pass. A thread's own
+        worker uses the general timeout; a non-sandboxed subagent's is capped at 30 minutes. Named and sandboxed
+        subagent workers use their own idle timeout and a maximum age. A stopped named worker is always removed,
+        because its next start replaces it anyway. A named worker an earlier process created is removed at once,
+        pod and all: no reply can reach it, and until it is gone it counts against the limits of those that start.
         """
         if handle.worker_key in self._setup_waits:
             # A tool caller that waits for this worker's setup is using it now, which leaves its age as it is.
@@ -1301,8 +1302,9 @@ class _KubernetesWorkerBackend:
         now: float | None = None,
         startup_count: int | None = None,
         incarnation: str | None = None,
+        stop: bool = True,
     ) -> WorkerHandle:
-        """Persist a failed worker startup or execution state."""
+        """Record a failed worker startup or execution, optionally leaving the worker running."""
         timestamp = time.time() if now is None else now
         backend_key = self._backend_key(worker_key)
         with self._worker_locks.for_key(backend_key):
@@ -1312,6 +1314,7 @@ class _KubernetesWorkerBackend:
                 now=timestamp,
                 startup_count=startup_count,
                 incarnation=incarnation,
+                stop=stop,
             )
             return self._local_handle(handle, worker_key)
 
@@ -1324,8 +1327,9 @@ class _KubernetesWorkerBackend:
         annotations_override: dict[str, str] | None = None,
         startup_count: int | None = None,
         incarnation: str | None = None,
+        stop: bool = True,
     ) -> WorkerHandle:
-        """Persist failure state while holding the worker provisioning lock."""
+        """Invalidate cached readiness and stop the worker when required, under the provisioning lock."""
         worker_id = self._worker_id(worker_key)
         deployment = self._resources.read_deployment(worker_id)
         if deployment is None:
@@ -1343,6 +1347,9 @@ class _KubernetesWorkerBackend:
             # named worker whose Deployment a new one replaced, which counts its starts from one again.
             return current
         self._invalidate_ready_worker(worker_key)
+        # Named-worker replies announce an empty start only after Deployment replacement, not pod replacement.
+        if not stop and pinned_worker_kind(worker_key) != "named":
+            return current
 
         annotations = resources.with_lifecycle_transition(
             {**(deployment.metadata.annotations or {}), **(annotations_override or {})},

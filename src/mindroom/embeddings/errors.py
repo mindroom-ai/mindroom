@@ -13,6 +13,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "EMBEDDER_EMPTY_VECTOR_DETAIL",
+    "EMBEDDER_INVALID_INDICES_DETAIL",
     "EMBEDDER_UNREACHABLE_DETAIL",
     "EmbedderRequestError",
     "classified_embedder_error",
@@ -33,11 +34,12 @@ _EMBEDDER_AUTH_FAILED_PATTERN = re.compile(r"embedder authentication failed \(HT
 _EMBEDDER_PERMISSION_DENIED_DETAIL = "embedder permission denied (HTTP 403)"
 EMBEDDER_UNREACHABLE_DETAIL = "embedder endpoint unreachable"
 EMBEDDER_EMPTY_VECTOR_DETAIL = "embedder returned an empty vector"
+EMBEDDER_INVALID_INDICES_DETAIL = "embedder returned invalid input indices"
 
 #: What an embedding failure proves, set where it is raised: ``credentials`` a rejected credential or permission, which
 #: every later request repeats; ``too_large`` a request over the model's input or tokens-per-minute limit, which a
 #: smaller one may pass; ``cardinality`` a multi-input response with a different number of vectors than inputs.
-_EmbedderFailureKind = Literal["credentials", "too_large", "cardinality", "other"]
+_EmbedderFailureKind = Literal["credentials", "too_large", "cardinality", "rate_limit", "other"]
 
 
 class EmbedderRequestError(RuntimeError):
@@ -85,6 +87,7 @@ _CLASSIFIED_DETAIL_PATTERN = re.compile(
     r"|embedder request failed \(HTTP \d{3}\)"
     r"|embedder endpoint unreachable"
     r"|embedder returned an empty vector"
+    rf"|{EMBEDDER_INVALID_INDICES_DETAIL}"
     r"|embedder returned \d+ embeddings for \d+ inputs",
 )
 

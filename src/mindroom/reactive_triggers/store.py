@@ -413,7 +413,10 @@ class ReactiveTriggerStore:
             params.append(source_id)
 
         where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
-        query = f"SELECT * FROM reactive_triggers{where_sql} ORDER BY created_at ASC, trigger_id ASC"  # noqa: S608
+        query = (
+            "SELECT trigger_id, rule_uid, enabled, disabled_reason, fire_count, last_fired_at, updated_at, spec_json "  # noqa: S608
+            f"FROM reactive_triggers{where_sql} ORDER BY created_at ASC, trigger_id ASC"
+        )
 
         with self._read_connection() as conn:
             rows = conn.execute(query, params).fetchall()
@@ -827,6 +830,7 @@ class ReactiveTriggerStore:
         error_message: str | None,
         expected_rule_uid: str,
         poll_started_at: float | None = None,
+        open_streak: bool = True,
     ) -> bool:
         """Save a PR poll error and return whether it opened a new notice streak."""
         ts = checkpoint.updated_at
@@ -843,18 +847,13 @@ class ReactiveTriggerStore:
                 and next_poll_at is not None
             ):
                 next_poll_at = min(next_poll_at, live_next_poll_at)
-            live_streak_id = live.active_error_streak_id if live is not None else None
-            streak_id = live_streak_id or _queue_health_notice(
-                conn,
-                trigger_id,
-                expected_rule_uid,
-                error_code,
-                error_message,
-                ts,
-            )
+            streak_id = live.active_error_streak_id if live is not None else None
+            opened_streak = streak_id is None and open_streak
+            if opened_streak:
+                streak_id = _queue_health_notice(conn, trigger_id, expected_rule_uid, error_code, error_message, ts)
             cp = checkpoint.model_copy(update={"active_error_streak_id": streak_id, "next_poll_at": next_poll_at})
             _upsert_github_pr_checkpoint(conn, trigger_id, cp)
-            return live_streak_id is None
+            return opened_streak
 
     def update_github_pr_checkpoint_and_enqueue(
         self,
@@ -953,6 +952,19 @@ class ReactiveTriggerStore:
                 (trigger_id, expected_rule_uid, expected_rule_uid),
             ).fetchone()
         return _script_check_checkpoint_from_row(row) if row is not None else None
+
+    def get_script_check_checkpoints(self, rule_uids: dict[str, str]) -> dict[str, ScriptCheckCheckpoint]:
+        """Read the listed trigger IDs in one query, excluding rules replaced since listing."""
+        with self._read_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT cp.* FROM json_each(?) requested
+                JOIN reactive_triggers rt ON rt.trigger_id = requested.key AND rt.rule_uid = requested.value
+                JOIN script_check_checkpoints cp ON cp.trigger_id = rt.trigger_id
+                """,
+                (json.dumps(rule_uids),),
+            ).fetchall()
+        return {row["trigger_id"]: _script_check_checkpoint_from_row(row) for row in rows}
 
     def upsert_script_check_checkpoint(
         self,

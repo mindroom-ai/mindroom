@@ -143,7 +143,7 @@ class OrchestratorRuntime(SupportsRunningState, Protocol):
         ...
 
     def http_room_steward(self, room_id: str) -> AgentBot | None:
-        """Return the room's Matrix HTTP discovery peer."""
+        """Return the room's primary Matrix HTTP discovery peer."""
         ...
 
     def room_poster(self, room_id: str, sender: tuple[str | None, str] | None = None) -> AgentBot | None:

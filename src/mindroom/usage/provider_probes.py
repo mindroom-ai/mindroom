@@ -10,7 +10,7 @@ import sys
 import tempfile
 from collections.abc import Mapping
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -22,7 +22,7 @@ from mindroom.llm.errors import AuthenticationFailed
 from mindroom.model_defaults import OPENROUTER_BASE_URL_DEFAULT
 from mindroom.providers.claude_code import launcher as claude_launcher
 from mindroom.providers.openai.codex_auth import CodexAuthError, borrow_codex_key, borrow_managed_codex_login
-from mindroom.providers.openai.codex_usage import fetch_codex_usage, fetch_usage_json
+from mindroom.providers.openai.codex_usage import begin_allowance_check, fetch_codex_usage, fetch_usage_json
 from mindroom.usage.limit_store import (
     PassiveWindow,
     WindowKind,
@@ -37,9 +37,11 @@ from mindroom.usage.limit_store import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from datetime import datetime
 
     from mindroom.credentials.manager import CredentialsManager
+    from mindroom.providers.claude_code.settings import ClaudeCodeTarget
 
 __all__ = [
     "ProbeResult",
@@ -54,7 +56,7 @@ UnavailableReason = Literal["unsupported", "not_signed_in", "probe_failed"]
 _CLAUDE_PROBE_TIMEOUT_SECONDS = 10.0
 _OPENROUTER_KEY_URL = f"{OPENROUTER_BASE_URL_DEFAULT}/key"
 
-_CLAUDE_PLAN_RE = re.compile(r"Claude (Pro|Team|Enterprise|Max( \d+x)?)")
+_CLAUDE_PLAN_RE = re.compile(r"Claude (Pro|Team|Enterprise|(?:Max|Ultra)( \d+x)?)")
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 _CLAUDE_ISOLATION_ENV = {
     "DISABLE_AUTOUPDATER": "1",
@@ -96,6 +98,7 @@ class ProbeResult:
     succeeded: bool = False
     passive: bool = False
     codex_windows: Mapping[str, PassiveWindow] | None = None
+    publish_allowance: Callable[[], None] | None = None
 
 
 def _as_mapping(value: object) -> Mapping[str, Any] | None:
@@ -161,12 +164,16 @@ async def probe_codex(
         return ProbeResult(unavailable_reason=reason)
     except Exception:
         return ProbeResult(unavailable_reason="probe_failed")
+    check = begin_allowance_check(expected_scope, account_id) if user_scoped and expected_scope is not None else None
     fetched = await fetch_codex_usage(token, account_id)
     if isinstance(fetched, str):
         return ProbeResult(unavailable_reason=fetched)
     if account_id and (reported_id := fetched.get("account_id")) and reported_id != account_id:
         return ProbeResult(unavailable_reason="probe_failed")
-    return _parse_codex_payload(fetched, now)
+    result = _parse_codex_payload(fetched, now)
+    if check is not None and (publish := check.verified_publication(fetched, account_id)) is not None:
+        result = replace(result, publish_allowance=publish)
+    return result
 
 
 async def probe_openrouter(api_key: str | None, now: datetime) -> ProbeResult:
@@ -358,9 +365,9 @@ async def _reap_process(proc: asyncio.subprocess.Process) -> None:
             await asyncio.wait_for(proc.wait(), timeout=wait_secs)
 
 
-async def probe_claude_code(cli_path: str | None, now: datetime) -> ProbeResult:  # noqa: PLR0911
+async def probe_claude_code(target: ClaudeCodeTarget, now: datetime) -> ProbeResult:  # noqa: PLR0911
     """Probe Claude Code usage via an isolated ``launcher.py`` stream-json control session."""
-    if not cli_path or not Path(cli_path).is_file():
+    if not target.cli_path or not Path(target.cli_path).is_file() or not target.profile_available():
         return ProbeResult(unavailable_reason="not_signed_in")
     keep = {k for k in _CLAUDE_ISOLATION_ENV if k.startswith(claude_launcher.SCRUB_PREFIXES)}
     env = {
@@ -370,7 +377,8 @@ async def probe_claude_code(cli_path: str | None, now: datetime) -> ProbeResult:
     }
     env |= {
         **_CLAUDE_ISOLATION_ENV,
-        claude_launcher.CLI_ENV: cli_path,
+        **target.child_env,
+        claude_launcher.CLI_ENV: target.cli_path,
         claude_launcher.KEEP_ENV: " ".join(sorted(keep)),
     }
     proc: asyncio.subprocess.Process | None = None

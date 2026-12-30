@@ -32,12 +32,14 @@ from mindroom.hooks.types import (
 from mindroom.llm.messages import system_text
 from mindroom.logging_config import get_logger
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.matrix_content_keys import SILENT_SCHEDULE_NO_REPLY_TOKEN
 from mindroom.memory.functions import MemoryPromptParts
 from mindroom.message_target import MessageTarget
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption, resolve_owner_run
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import Owned, ResponseSources
 from mindroom.response_turn import CompletedApprovalRun
+from mindroom.run_metadata_keys import SILENT_SCHEDULE_DELIVERY_ENRICHMENT_KEY
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.teams.envelope import _prepare_materialized_team_execution
 from mindroom.teams.members import BuiltTeam, ResolvedExactTeamMembers, build_team_spec, resolve_exact_team_members
@@ -418,7 +420,7 @@ async def test_a_team_turn_renders_system_enrichment_for_the_leader_and_every_me
         assert rendered.strip() in member_prompt
         assert GOAL_INSTRUCTIONS not in member_prompt
         assert "complete_goal" not in member_spec.functions
-    prepared = await _prepare_materialized_team_execution(
+    prepared, _run_metadata = await _prepare_materialized_team_execution(
         replace(
             make_turn_context(
                 room_id="!room:localhost",
@@ -438,12 +440,10 @@ async def test_a_team_turn_renders_system_enrichment_for_the_leader_and_every_me
         ),
         built=built,
         message="Coordinate",
-        thread_history=[],
         config=config,
         runtime_paths=runtime_paths_for(config),
         runtime_model=resolve_turn_model(config, runtime_paths_for(config), ModelScope(entity=None), None),
         response_sender_id="@mindroom_code:localhost",
-        current_sender_id=None,
     )
 
     [transient] = prepared.turn.transient
@@ -461,7 +461,7 @@ async def test_a_prepared_team_turn_sends_the_prompt_without_unseen_context(
     config = _config(tmp_path)
     built = _built_team(config, await _team_members(config, monkeypatch))
 
-    prepared = await _prepare_materialized_team_execution(
+    prepared, _run_metadata = await _prepare_materialized_team_execution(
         make_turn_context(room_id=None, thread_id=None, requester_id=None, reply_to_event_id="$event"),
         scope_context=unstored_team_scope_context(
             config,
@@ -470,12 +470,10 @@ async def test_a_prepared_team_turn_sends_the_prompt_without_unseen_context(
         ),
         built=built,
         message="Coordinate",
-        thread_history=[],
         config=config,
         runtime_paths=runtime_paths_for(config),
         runtime_model=resolve_turn_model(config, runtime_paths_for(config), ModelScope(entity=None), None),
         response_sender_id="@mindroom_code:localhost",
-        current_sender_id=None,
     )
 
     assert prepared.turn.context == ()
@@ -499,9 +497,17 @@ async def test_a_routed_team_reads_each_message_of_its_batch_once(
         reply_to_event_id="$question",
     )
 
-    prepared = await _prepare_materialized_team_execution(
+    prepared, _run_metadata = await _prepare_materialized_team_execution(
         # What the runner's shared turn context holds for a routed request: the messages its route names.
-        replace(turn, prompt_source_event_ids=("$first", "$question")),
+        replace(
+            turn,
+            prompt_source_event_ids=("$first", "$question"),
+            thread_history=[
+                make_visible_message(sender="@user:localhost", body="Planning the release", event_id="$root"),
+                make_visible_message(sender="@user:localhost", body=first_as_shown, event_id="$first"),
+                make_visible_message(sender="@user:localhost", body="What day did I say?", event_id="$question"),
+            ],
+        ),
         scope_context=unstored_team_scope_context(
             config,
             [member.id for member in built.spec.members],
@@ -509,16 +515,10 @@ async def test_a_routed_team_reads_each_message_of_its_batch_once(
         ),
         built=built,
         message="The release date is Thursday.\n\nWhat day did I say?",
-        thread_history=[
-            make_visible_message(sender="@user:localhost", body="Planning the release", event_id="$root"),
-            make_visible_message(sender="@user:localhost", body=first_as_shown, event_id="$first"),
-            make_visible_message(sender="@user:localhost", body="What day did I say?", event_id="$question"),
-        ],
         config=config,
         runtime_paths=runtime_paths_for(config),
         runtime_model=resolve_turn_model(config, runtime_paths_for(config), ModelScope(entity=None), None),
         response_sender_id="@mindroom_code:localhost",
-        current_sender_id="@user:localhost",
     )
 
     rendered = "\n".join(str(message.content) for message in prepared.run_input())
@@ -648,16 +648,17 @@ async def test_a_message_turn_runs_system_enrich_once(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_hook_instructions_come_ahead_of_the_runtimes_own(tmp_path: Path) -> None:
-    """A silent schedule's quiet-delivery guidance, which the runtime adds, follows the hook's instructions."""
+async def test_quiet_delivery_guidance_stays_out_of_the_system_prompt(tmp_path: Path) -> None:
+    """Only the hook's instructions go into the system prompt; quiet delivery is per-turn context."""
     bot = await _streaming_bot(tmp_path)
     _install_marker_hook(bot)
     model = AsyncMock(return_value="A finding.")
 
     assert await _answer(bot, _message_turn(source_kind=SILENT_SCHEDULE_SOURCE_KIND), model) == Owned()
 
-    keys = [item.key for item in model.await_args.args[0].system_enrichment_items]
-    assert keys == [_MARKER.key, "silent_schedule_delivery"]
+    turn = model.await_args.args[0]
+    assert turn.system_enrichment_items == (_MARKER,)
+    assert [item.key for item in turn.transient_enrichment_items].count("silent_schedule_delivery") == 1
 
 
 @pytest.mark.asyncio
@@ -756,23 +757,19 @@ async def test_a_team_turn_tells_system_enrich_its_members(tmp_path: Path) -> No
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("entity_kind", "member_names"), [("agent", None), ("team", ("alpha", "beta"))])
 @pytest.mark.parametrize(
-    ("source_kind", "keys"),
-    [
-        pytest.param(MESSAGE_SOURCE_KIND, [_MARKER.key], id="message"),
-        pytest.param(SILENT_SCHEDULE_SOURCE_KIND, [_MARKER.key, "silent_schedule_delivery"], id="silent-schedule"),
-    ],
+    "source_kind",
+    [MESSAGE_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND],
 )
 async def test_an_approval_resume_runs_system_enrich_for_the_run_it_resumes(
     tmp_path: Path,
     entity_kind: str,
     member_names: tuple[str, ...] | None,
     source_kind: str,
-    keys: list[str],
 ) -> None:
     """A reply resumed after a tool approval runs the hook once, on its paused message, and resumes with its instructions.
 
-    A team's resume names the team's members to the hook and runs on the model its run paused on. A silent schedule's
-    resume also carries its quiet-delivery guidance after the hook's instructions, as its turn did.
+    A team's resume names the team's members to the hook and runs on the model its run paused on. Silent delivery
+    does not add to the hook's system instructions.
     """
     bot = _bot(tmp_path)
     runner = unwrap_extracted_collaborator(bot._response_runner)
@@ -808,7 +805,6 @@ async def test_an_approval_resume_runs_system_enrich_for_the_run_it_resumes(
                 claimed,
                 request=runner.approvals.approval_response_request(claimed, target=target),
                 target=target,
-                tool_trace_collector=[],
                 progress=None,
             )
 
@@ -817,8 +813,13 @@ async def test_an_approval_resume_runs_system_enrich_for_the_run_it_resumes(
     assert (ctx.envelope.source_event_id, ctx.correlation_id) == ("$source", "corr-resume")
     resumed, skipped = (team_resume, agent_resume) if member_names else (agent_resume, team_resume)
     skipped.assert_not_awaited()
-    items = resumed.await_args.kwargs["system_enrichment_items"]
-    assert items[0] == _MARKER
-    assert [item.key for item in items] == keys
+    assert resumed.await_args.kwargs["system_enrichment_items"] == (_MARKER,)
     if member_names:
         assert team_resume.await_args.kwargs["model_name"] == "large"
+        items = team_resume.await_args.kwargs["member_enrichment_items"]
+        if source_kind == SILENT_SCHEDULE_SOURCE_KIND:
+            [guidance] = items
+            assert guidance.key == SILENT_SCHEDULE_DELIVERY_ENRICHMENT_KEY
+            assert SILENT_SCHEDULE_NO_REPLY_TOKEN in guidance.text
+        else:
+            assert not items

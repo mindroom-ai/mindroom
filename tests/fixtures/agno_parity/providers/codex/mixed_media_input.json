@@ -160,6 +160,10 @@
               "image_url": "https://example.com/parity/map.png"
             },
             {
+              "type": "input_audio",
+              "audio_url": "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA="
+            },
+            {
               "type": "input_file",
               "filename": "itinerary.pdf",
               "file_data": "data:application/pdf;base64,JVBERi0xLjQKJSVFT0YK"

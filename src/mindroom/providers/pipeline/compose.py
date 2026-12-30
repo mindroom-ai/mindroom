@@ -1,7 +1,7 @@
 """Compose the request pipeline around one provider adapter.
 
 Outermost first: the conversation's held system prompt, portable deferred tool search, media fallback, remote media
-downloads, the malformed tool-call guidance retry, stream retry, the safeguard refusal, the stream
+downloads, the selected plugin stage, the malformed tool-call guidance retry, stream retry, the safeguard refusal, the stream
 guard for repetition and idle reads, and request logging. Stages close their inner streams so request logging sees each dispatch end even on
 early close, repetition, or cancellation.
 Refused attempts are logged too. A URL that cannot be downloaded fails inside the media fallback, which sends its
@@ -27,6 +27,7 @@ from mindroom.providers.pipeline.wrapped import RequestProjection, WrappedProvid
 
 if TYPE_CHECKING:
     from mindroom.llm.provider import ModelProvider
+    from mindroom.providers.pipeline.wrapped import ModelStage
 
 __all__ = ["wrap_provider"]
 
@@ -37,6 +38,7 @@ def wrap_provider(
     idle_timeout_seconds: float | None,
     media_fallback_prompt: str,
     request_log: RequestLog,
+    model_stage: ModelStage | None = None,
 ) -> ModelProvider:
     """Return ``adapter`` with the full request pipeline around its ``stream``."""
     provider = WrappedProvider(adapter, partial(logged_stream, log=request_log))
@@ -44,6 +46,8 @@ def wrap_provider(
     provider = WrappedProvider(provider, refusal_stream)
     provider = WrappedProvider(provider, retrying_stream)
     provider = WrappedProvider(provider, guidance_retry_stream)
+    if model_stage is not None:
+        provider = WrappedProvider(provider, *model_stage, portable_history=True)
     provider = WrappedProvider(provider, remote_media_stream)
     provider = WrappedProvider(
         provider,

@@ -643,6 +643,24 @@ _OPENAI_SEED = json.dumps({"service": "openai", "credentials": {"api_key": "sk-s
 
 
 @pytest.mark.parametrize(
+    ("extra_env", "expected"),
+    [({"MINDROOM_CREDENTIAL_SEEDS_JSON": _OPENAI_SEED}, "sk-seed"), ({_RUNNER_MODE: "true"}, None)],
+    ids=["seed-wins", "runner-isolated"],
+)
+def test_live_provider_key_reads_respect_environment_boundaries(
+    tmp_path: Path,
+    extra_env: dict[str, str],
+    expected: str | None,
+) -> None:
+    """Live provider reads neither replace seeded credentials nor expose runner environment declarations."""
+    key_file = tmp_path / "mounted-key"
+    key_file.write_text("synthetic-mounted\n", encoding="utf-8")
+    runtime_paths = _runtime_paths(tmp_path, {"OPENAI_API_KEY_FILE": str(key_file), **extra_env})
+
+    assert get_api_key_for_provider("openai", runtime_paths, refresh_env=True) == expected
+
+
+@pytest.mark.parametrize(
     ("env", "env_file", "variable"),
     [
         ({"OPENAI_API_KEY": "sk-env"}, "", "OPENAI_API_KEY"),

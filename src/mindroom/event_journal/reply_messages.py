@@ -16,7 +16,6 @@ from mindroom.reply_lifecycle import (
     OwedWrite,
     Reply,
     ReplyState,
-    departed,
 )
 
 from . import reply_spans
@@ -29,9 +28,9 @@ if TYPE_CHECKING:
 __all__ = [
     "DeletionEnding",
     "active_generation",
-    "depart_room",
     "drop_unbindable_stops",
     "event_ids_of_spans",
+    "for_departure",
     "for_event",
     "for_sources",
     "forget_pending_stops",
@@ -246,29 +245,18 @@ def open_event_id(transaction: Transaction, principal_id: str, room_id: str, thr
     return None if row is None else str(row["event_id"])
 
 
-def depart_room(transaction: Transaction, principal_id: str, room_id: str, *, now_ns: int) -> None:
-    """End the room's replies as its membership ends, without touching Matrix.
-
-    Running replies end gone with their spans released, and what finished
-    replies still owed the room is dropped. The departing bot cancels the span
-    tasks it runs after this commits.
-    """
+def for_departure(transaction: Transaction, principal_id: str, room_id: str) -> tuple[str, ...]:
+    """List unfinished replies and any with debt in the departing room."""
     rows = transaction.fetchall(
-        f"""
-        SELECT {_REPLY_COLUMNS} FROM reply_messages
+        """
+        SELECT reply_id FROM reply_messages
         WHERE principal_id = ? AND room_id = ?
           AND (state IN ('active', 'paused') OR redaction_pending_json IS NOT NULL OR owed_write_json IS NOT NULL)
         ORDER BY created_at_ns, reply_id
-        """,  # noqa: S608 - a fixed column list
+        """,
         (principal_id, room_id),
     )
-    for reply in (_reply(row) for row in rows):
-        current = (
-            None
-            if reply.current_span_id is None
-            else reply_spans.load(transaction, principal_id, reply.current_span_id)
-        )
-        persist(transaction, principal_id, departed(reply, current, now_ns=now_ns))
+    return tuple(str(row["reply_id"]) for row in rows)
 
 
 def naming_redaction_source(transaction: Transaction, principal_id: str, event_id: str) -> tuple[str, ...]:

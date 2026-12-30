@@ -19,6 +19,7 @@ from mindroom.tool_system.registry import builtin_tool_registry
 from tests.microsoft_graph_test_support import (
     FakeGraph,
     assert_refused_by_call_validation,
+    connected_toolkit,
     model_description,
     publish_grant,
     runtime_paths,
@@ -147,22 +148,18 @@ def _tools(
     *,
     write: bool = True,
 ) -> tuple[OutlookMailTools, FakeGraph]:
-    graph = FakeGraph(handler).install(monkeypatch)
-    paths = runtime_paths(tmp_path)
-    manager = save_client_config(paths)
-    publish_grant(microsoft_oauth_provider("outlook_mail"), manager)
     workspace = tmp_path / "workspace"
     workspace.mkdir(exist_ok=True)
-    tools = OutlookMailTools(
-        runtime_paths=paths,
-        credentials_manager=manager,
-        worker_target=worker_target(),
-        runtime_config=None,
+    return connected_toolkit(
+        OutlookMailTools,
+        "outlook_mail",
+        tmp_path,
+        monkeypatch,
+        handler,
         tool_output_workspace_root=workspace,
         file_access="workspace",
         write=write,
     )
-    return tools, graph
 
 
 def _workspace_file(tmp_path: Path, relative: str, content: bytes) -> None:

@@ -64,7 +64,6 @@ from mindroom.orchestration.config_updates import ConfigUpdatePlan
 from mindroom.orchestration.entity_fleet import EntityFleet, EntityFleetHooks, EntityStartResults
 from mindroom.orchestration.runtime import (
     _is_sync_restart_cancel,
-    _log_cancelled_response_source,
     _MatrixSyncStalledError,
     _SyncIteration,
     log_cancelled_response,
@@ -75,7 +74,6 @@ from mindroom.orchestration.runtime import (
 )
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
-from mindroom.reply_turn.inbox import InboxResponses, _InboxResponseOwnership
 from mindroom.runtime_shutdown import (
     CONFIG_RELOAD_SHUTDOWN,
     ENTITY_REMOVED_SHUTDOWN,
@@ -339,6 +337,18 @@ def _install_deterministic_stalls(
     monkeypatch.setattr(runtime_helpers, "_stalled_restart_jitter_seconds", lambda: 0.0)
 
 
+def _stop_at_retry_delay(monkeypatch: pytest.MonkeyPatch, bot: _FakeBot, *, attempt: int) -> None:
+    """Stop the bot only after the supervisor has handled this many failures of a running bot."""
+
+    def retry_delay(current_attempt: int, **_kwargs: float) -> float:
+        if current_attempt == attempt:
+            bot.running = False
+        return 0.0
+
+    monkeypatch.setattr(runtime_helpers, "retry_delay_seconds", retry_delay)
+    monkeypatch.setattr(runtime_helpers, "_stalled_restart_jitter_seconds", lambda: 0.0)
+
+
 async def _finish_responses_and_stop_transport(
     bot: _ResponseOwningBot,
     *,
@@ -410,7 +420,7 @@ async def test_sync_supervisor_does_not_restart_quiesced_return(
     )
 
     with capture_logs() as logs:
-        await sync_forever_with_restart(bot, max_retries=2)
+        await sync_forever_with_restart(bot)
 
     assert starts == 1
     assert not any(entry["event"] in {"sync_loop_returned_while_bot_running", "restarting_sync_loop"} for entry in logs)
@@ -439,7 +449,7 @@ async def test_poisoned_sync_stops_retrying(failure: str, monkeypatch: pytest.Mo
     monkeypatch.setattr(runtime_helpers, "retry_delay_seconds", retry_delay)
     notified = MagicMock()
     with capture_logs() as logs:
-        await sync_forever_with_restart(bot, max_retries=2, on_session_poisoned=notified)
+        await sync_forever_with_restart(bot, on_session_poisoned=notified)
 
     notified.assert_called_once_with(bot)
     assert bot.call_shutdown_started
@@ -526,7 +536,7 @@ async def test_sync_watchdog_waits_for_quiesced_source_commit(
 
     monkeypatch.setattr(asyncio, "sleep", request_quiesce_during_poll)
     bot.sync_forever = held_source_commit
-    supervisor = asyncio.create_task(sync_forever_with_restart(bot, max_retries=1))
+    supervisor = asyncio.create_task(sync_forever_with_restart(bot))
 
     try:
         await asyncio.wait_for(source_started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
@@ -596,7 +606,7 @@ async def test_sync_forever_with_restart_restarts_stalled_sync(monkeypatch: pyte
     monkeypatch.setattr(runtime_helpers, "retry_delay_seconds", lambda *_args, **_kwargs: 0.0)
     monkeypatch.setattr(runtime_helpers, "_stalled_restart_jitter_seconds", lambda: 0.0)
 
-    await sync_forever_with_restart(bot, max_retries=2)
+    await sync_forever_with_restart(bot)
 
     assert bot.first_call_cancelled is True
     assert bot.first_call_cancel_args == (_SYNC_RESTART_CANCEL_MSG,)
@@ -613,7 +623,7 @@ async def test_watchdog_restart_preserves_one_active_response(monkeypatch: pytes
     _install_deterministic_stalls(monkeypatch, stall_count=1)
 
     with capture_logs() as logs:
-        supervisor = asyncio.create_task(sync_forever_with_restart(bot, max_retries=3))
+        supervisor = asyncio.create_task(sync_forever_with_restart(bot))
         assert await bot.sync_starts.get() == 1
         assert await bot.sync_starts.get() == 2
 
@@ -644,7 +654,7 @@ async def test_watchdog_restart_preserves_several_active_responses(monkeypatch: 
     bot.start_responses(3)
     _install_deterministic_stalls(monkeypatch, stall_count=1)
 
-    supervisor = asyncio.create_task(sync_forever_with_restart(bot, max_retries=3))
+    supervisor = asyncio.create_task(sync_forever_with_restart(bot))
     assert await bot.sync_starts.get() == 1
     assert await bot.sync_starts.get() == 2
 
@@ -667,7 +677,7 @@ async def test_repeated_watchdog_restarts_keep_one_sync_loop_and_response_owner(
     bot.start_responses(2)
     _install_deterministic_stalls(monkeypatch, stall_count=3)
 
-    supervisor = asyncio.create_task(sync_forever_with_restart(bot, max_retries=5))
+    supervisor = asyncio.create_task(sync_forever_with_restart(bot))
     assert [await bot.sync_starts.get() for _ in range(4)] == [1, 2, 3, 4]
 
     assert bot.sync_calls == 4
@@ -780,7 +790,6 @@ async def test_process_shutdown_signals_responses_before_coalescing_drain() -> N
     response_task = runner.inbox.track_inbox_response(
         response(),
         name="test_early_process_shutdown_response",
-        recovery_proof_ready=lambda: True,
         room_id="!room:example.org",
     )
     await asyncio.wait_for(response_started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
@@ -1066,7 +1075,7 @@ async def test_cancellation_during_replacement_leaves_no_sync_or_response_tasks(
     bot.start_responses(2)
     _install_deterministic_stalls(monkeypatch, stall_count=1)
 
-    supervisor = asyncio.create_task(sync_forever_with_restart(bot, max_retries=3))
+    supervisor = asyncio.create_task(sync_forever_with_restart(bot))
     assert await bot.sync_starts.get() == 1
     assert await bot.sync_starts.get() == 2
     supervisor.cancel()
@@ -1087,10 +1096,10 @@ async def test_cancellation_during_replacement_leaves_no_sync_or_response_tasks(
 
 
 @pytest.mark.asyncio
-async def test_replacement_start_failure_is_visible_bounded_and_preserves_response_owner(
+async def test_replacement_start_failure_is_visible_and_preserves_response_owner(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A failed replacement start must exhaust visibly without duplicating response ownership."""
+    """A failed replacement start must be logged without duplicating response ownership."""
     bot = _ResponseOwningBot()
     bot.start_responses(1)
     start_calls = 0
@@ -1117,10 +1126,9 @@ async def test_replacement_start_failure_is_visible_bounded_and_preserves_respon
     logger = MagicMock()
     monkeypatch.setattr(_SyncIteration, "start", start_iteration)
     monkeypatch.setattr(runtime_helpers, "logger", logger)
-    monkeypatch.setattr(runtime_helpers, "retry_delay_seconds", lambda *_args, **_kwargs: 0.0)
-    monkeypatch.setattr(runtime_helpers, "_stalled_restart_jitter_seconds", lambda: 0.0)
+    _stop_at_retry_delay(monkeypatch, bot, attempt=2)
 
-    await sync_forever_with_restart(bot, max_retries=2)
+    await sync_forever_with_restart(bot)
 
     assert start_calls == 2
     assert cleanup_calls == 1
@@ -1133,12 +1141,15 @@ async def test_replacement_start_failure_is_visible_bounded_and_preserves_respon
         agent="test_agent",
         retry_count=2,
     )
-    logger.error.assert_any_call(
-        "sync_loop_retries_exhausted",
+    assert logger.warning.call_count == 2
+    logger.warning.assert_called_with(
+        "matrix_sync_transport_restart",
         agent="test_agent",
-        retry_count=2,
-        max_retries=2,
+        active_response_count=1,
         restart_reason_category="sync_failure",
+        resulting_action="restart_receive_loop",
+        retry_count=2,
+        will_retry=True,
     )
 
     bot.response_finish.set()
@@ -1179,7 +1190,7 @@ async def test_stalled_restart_waits_with_jitter(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(runtime_helpers, "retry_delay_seconds", lambda *_args, **_kwargs: 0.0)
     monkeypatch.setattr(runtime_helpers, "_stalled_restart_jitter_seconds", fake_jitter)
 
-    await sync_forever_with_restart(bot, max_retries=2)
+    await sync_forever_with_restart(bot)
 
     assert len(jitter_calls) == 1
 
@@ -1211,7 +1222,7 @@ async def test_failed_restart_does_not_add_jitter(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(runtime_helpers, "retry_delay_seconds", lambda *_args, **_kwargs: 0.0)
     monkeypatch.setattr(runtime_helpers, "_stalled_restart_jitter_seconds", fake_jitter)
 
-    await sync_forever_with_restart(bot, max_retries=2)
+    await sync_forever_with_restart(bot)
 
     assert jitter_calls == []
     assert bot.prepare_for_sync_shutdown_cancel_messages == [None]
@@ -1262,7 +1273,7 @@ async def test_sync_forever_with_restart_retries_on_sync_restart_cancel(
 
     bot.sync_forever = sync_then_stop
 
-    await sync_forever_with_restart(bot, max_retries=2)
+    await sync_forever_with_restart(bot)
 
     assert watch_calls == 2
     assert bot.first_call_cancelled is True
@@ -1387,61 +1398,16 @@ def test_log_cancelled_response_preserves_caller_messages_and_traceback(
         interrupted_message="Response interrupted — traceback for diagnosis",
     )
 
-    log_method = getattr(logger, expected_method)
-    log_method.assert_called_once()
-    log_call = log_method.call_args
-    assert log_call.args == (expected_message,)
-    assert log_call.kwargs["message_id"] == "$event"
     if expected_method == "warning":
-        assert log_call.kwargs["exc_info"] == (
-            type(cancel_error),
-            cancel_error,
-            cancel_error.__traceback__,
+        logger.warning.assert_called_once_with(
+            expected_message,
+            message_id="$event",
+            exc_info=(type(cancel_error), cancel_error, cancel_error.__traceback__),
         )
+        logger.info.assert_not_called()
     else:
-        assert "exc_info" not in log_call.kwargs
-
-
-def test_log_cancelled_response_source_logs_user_stop_without_traceback() -> None:
-    """Resolved user-stop provenance should remain an expected info-level cancellation."""
-    logger = MagicMock()
-
-    _log_cancelled_response_source(
-        logger,
-        cancel_source="user_stop",
-        message_id="$event",
-        restart_message="Response interrupted by sync restart",
-        user_stop_message="Response cancelled by user",
-        interrupted_message="Response interrupted — traceback for diagnosis",
-        exc_info=True,
-    )
-
-    logger.info.assert_called_once_with("Response cancelled by user", message_id="$event")
-    logger.warning.assert_not_called()
-
-
-def test_log_cancelled_response_source_logs_interrupted_with_traceback() -> None:
-    """Resolved generic interruptions should keep diagnostic traceback details."""
-    logger = MagicMock()
-    cancel_error = asyncio.CancelledError("other")
-    exc_info = (type(cancel_error), cancel_error, cancel_error.__traceback__)
-
-    _log_cancelled_response_source(
-        logger,
-        cancel_source="interrupted",
-        message_id="$event",
-        restart_message="Response interrupted by sync restart",
-        user_stop_message="Response cancelled by user",
-        interrupted_message="Response interrupted — traceback for diagnosis",
-        exc_info=exc_info,
-    )
-
-    logger.warning.assert_called_once_with(
-        "Response interrupted — traceback for diagnosis",
-        message_id="$event",
-        exc_info=exc_info,
-    )
-    logger.info.assert_not_called()
+        logger.info.assert_called_once_with(expected_message, message_id="$event")
+        logger.warning.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -1485,7 +1451,7 @@ async def test_sync_forever_with_restart_preserves_runtime_before_retry_backoff(
     monkeypatch.setattr(runtime_helpers, "MATRIX_SYNC_STARTUP_GRACE_SECONDS", 5.0)
     monkeypatch.setattr(runtime_helpers, "_MATRIX_SYNC_WATCHDOG_POLL_INTERVAL_SECONDS", 0.01)
 
-    await sync_forever_with_restart(bot, max_retries=2)
+    await sync_forever_with_restart(bot)
 
     assert call_order == ["invalidate", "retry_delay", "prepare"]
     assert bot.membership_invalidations == ["sync_failure"]
@@ -1518,7 +1484,7 @@ async def test_slow_first_sync_not_killed_by_watchdog(monkeypatch: pytest.Monkey
     monkeypatch.setattr(runtime_helpers, "MATRIX_SYNC_STARTUP_GRACE_SECONDS", 0.5)
     monkeypatch.setattr(runtime_helpers, "_MATRIX_SYNC_WATCHDOG_POLL_INTERVAL_SECONDS", 0.01)
 
-    await sync_forever_with_restart(bot, max_retries=-1)
+    await sync_forever_with_restart(bot)
 
     assert bot.first_call_cancelled is False
     assert bot.sync_calls == 1
@@ -1542,9 +1508,9 @@ async def test_startup_timeout_kills_stuck_first_sync(monkeypatch: pytest.Monkey
     monkeypatch.setattr(runtime_helpers, "MATRIX_SYNC_WATCHDOG_TIMEOUT_SECONDS", 0.5)
     monkeypatch.setattr(runtime_helpers, "MATRIX_SYNC_STARTUP_GRACE_SECONDS", 0.03)
     monkeypatch.setattr(runtime_helpers, "_MATRIX_SYNC_WATCHDOG_POLL_INTERVAL_SECONDS", 0.01)
-    monkeypatch.setattr(runtime_helpers, "retry_delay_seconds", lambda *_args, **_kwargs: 0.0)
+    _stop_at_retry_delay(monkeypatch, bot, attempt=1)
 
-    await sync_forever_with_restart(bot, max_retries=1)
+    await sync_forever_with_restart(bot)
 
     assert bot.first_call_cancelled is True
 
@@ -1573,7 +1539,7 @@ async def test_sync_error_updates_watchdog_clock(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(runtime_helpers, "MATRIX_SYNC_STARTUP_GRACE_SECONDS", 0.5)
     monkeypatch.setattr(runtime_helpers, "_MATRIX_SYNC_WATCHDOG_POLL_INTERVAL_SECONDS", 0.01)
 
-    await sync_forever_with_restart(bot, max_retries=-1)
+    await sync_forever_with_restart(bot)
 
     assert error_callback_fired
     assert bot.first_call_cancelled is False
@@ -1764,12 +1730,11 @@ async def test_watchdog_cancels_owned_ingestion_progress_past_finite_grace(
     bot.sync_forever = sync_with_unbounded_durable_progress
     monkeypatch.setattr(runtime_helpers, "MATRIX_SYNC_WATCHDOG_TIMEOUT_SECONDS", 0.01)
     monkeypatch.setattr(runtime_helpers, "_MATRIX_SYNC_WATCHDOG_POLL_INTERVAL_SECONDS", 0.005)
-    monkeypatch.setattr(runtime_helpers, "retry_delay_seconds", lambda *_args, **_kwargs: 0.0)
-    monkeypatch.setattr(runtime_helpers, "_stalled_restart_jitter_seconds", lambda: 0.0)
+    _stop_at_retry_delay(monkeypatch, bot, attempt=1)
 
     reset_matrix_sync_health()
     try:
-        await sync_forever_with_restart(bot, max_retries=1)
+        await sync_forever_with_restart(bot)
     finally:
         reset_matrix_sync_health()
 
@@ -2184,7 +2149,6 @@ async def test_prepare_then_stop_reuses_one_total_shutdown_budget() -> None:
         inbox=MagicMock(
             drain_inbox_responses=AsyncMock(side_effect=drain_responses),
             pending_inbox_response_count=0,
-            incomplete_inbox_responses_recoverable=True,
         ),
         in_flight_response_count=0,
     )
@@ -3437,7 +3401,7 @@ async def test_orchestrator_stop_retains_shared_journal_while_response_owner_is_
     bot.running = True
     bot.quiesce_matrix_ingestion = AsyncMock()
     bot.pending_response_owner_count = 1
-    bot.pending_response_phase_counts = {"recovery_proof": 1}
+    bot.pending_response_phase_counts = {"ended": 1}
     bot.stop = AsyncMock(side_effect=response_failure)
     journal = AsyncMock()
     journal.close = AsyncMock()
@@ -3462,7 +3426,7 @@ async def test_orchestrator_stop_retains_shared_journal_while_response_owner_is_
     log_warning.assert_any_call(
         "orchestrator_shared_journal_close_deferred",
         live_response_owner_count=1,
-        pending_response_phase_counts={"recovery_proof": 1},
+        pending_response_phase_counts={"ended": 1},
     )
 
 
@@ -3529,7 +3493,7 @@ async def test_orchestrator_logs_response_phases_before_blocking_deferred_cleanu
 async def test_deferred_agent_stop_exposes_each_real_resource_release_phase() -> None:
     """A blocked real release keeps one fixed deferred-stop phase observable."""
     phases = (
-        "recovery_proof",
+        "waiting_for_replies",
         "journal_dispatcher",
         "ingestion_session",
         "matrix_client",
@@ -3544,13 +3508,12 @@ async def test_deferred_agent_stop_exposes_each_real_resource_release_phase() ->
 
         return gated
 
-    async def finish_recovery(*, timeout_seconds: float) -> bool:
+    async def finish_process_shutdown(*, timeout_seconds: float) -> None:
         assert 0 < timeout_seconds <= 0.1
-        await gated_call("recovery_proof")()
-        return True
+        await gated_call("waiting_for_replies")()
 
     runner = MagicMock()
-    runner.inbox.finish_process_shutdown_recovery = AsyncMock(side_effect=finish_recovery)
+    runner.inbox.finish_process_shutdown = AsyncMock(side_effect=finish_process_shutdown)
     dispatcher = MagicMock()
     dispatcher.stop = AsyncMock(side_effect=gated_call("journal_dispatcher"))
     dispatcher.wait_stopped = AsyncMock(return_value=True)
@@ -3626,10 +3589,10 @@ async def test_ordinary_agent_stop_exposes_real_resource_release_phase() -> None
 
 
 @pytest.mark.asyncio
-async def test_deferred_agent_stop_clears_phase_after_failed_recovery_proof() -> None:
+async def test_deferred_agent_stop_clears_phase_after_a_reply_outlives_it() -> None:
     """A terminal failed bot cannot masquerade as another bot's live phase."""
     runner = MagicMock()
-    runner.inbox.finish_process_shutdown_recovery = AsyncMock(return_value=False)
+    runner.inbox.finish_process_shutdown = AsyncMock(side_effect=ResponseShutdownTimeoutError("still running"))
     bot = object.__new__(AgentBot)
     bot._journal_dispatcher = MagicMock(
         spec=JournalDispatcher,
@@ -3895,42 +3858,30 @@ async def test_orchestrator_stop_retries_response_cleanup_after_late_owner_relea
 
 
 @pytest.mark.asyncio
-async def test_deferred_agent_stop_waits_for_retained_proof_before_resources() -> None:
-    """The real bot finalizer cannot release resources ahead of its proof owner."""
+async def test_deferred_agent_stop_waits_for_a_live_reply_before_resources() -> None:
+    """The real bot finalizer cannot release resources a reply still uses."""
     runner = runner_for(MagicMock())
     response_started = asyncio.Event()
-    proof_started = asyncio.Event()
-    proof_cancelled = asyncio.Event()
-    release_proof = asyncio.Event()
+    release_response = asyncio.Event()
 
-    async def interrupted_response() -> None:
+    async def resistant_response() -> None:
         response_started.set()
-        await asyncio.Event().wait()
-
-    async def retained_proof() -> bool:
-        proof_started.set()
-        while not release_proof.is_set():
-            try:
-                await release_proof.wait()
-            except asyncio.CancelledError:
-                proof_cancelled.set()
-        return True
+        while not release_response.is_set():
+            with suppress(asyncio.CancelledError):
+                await release_response.wait()
 
     response_task = runner.inbox.track_inbox_response(
-        interrupted_response(),
+        resistant_response(),
         name="test_deferred_agent_stop_response",
-        recovery_proof_ready=retained_proof,
         room_id="!room:example.org",
     )
     await response_started.wait()
     runner.inbox.begin_process_shutdown()
-    with pytest.raises(ResponseShutdownTimeoutError, match="recovery proof"):
+    with pytest.raises(ResponseShutdownTimeoutError, match="did not stop"):
         await runner.inbox.drain_inbox_responses(
             cancel_after_seconds=0.01,
             shutdown_intent=ORDERLY_SHUTDOWN,
         )
-    await proof_started.wait()
-    await proof_cancelled.wait()
 
     bot = object.__new__(AgentBot)
     bot._journal_dispatcher = MagicMock(
@@ -3955,106 +3906,9 @@ async def test_deferred_agent_stop_waits_for_retained_proof_before_resources() -
     assert not finalizing.done()
     bot._release_stopped_resources.assert_not_awaited()
 
-    release_proof.set()
+    release_response.set()
     await asyncio.wait_for(finalizing, timeout=SETTLE_TIMEOUT_SECONDS)
 
-    bot._release_stopped_resources.assert_awaited_once_with([], shutdown_intent=ORDERLY_SHUTDOWN)
-    assert not bot.deferred_stop_required
-    assert runner.inbox.pending_inbox_response_count == 0
-    await asyncio.gather(response_task, return_exceptions=True)
-
-
-@pytest.mark.asyncio
-async def test_deferred_agent_stop_replaces_settled_cancelling_proof() -> None:  # noqa: PLR0915
-    """A proof cancelled by phase one must settle before phase two replaces it."""
-    runner = runner_for(MagicMock())
-    response_started = asyncio.Event()
-    first_proof_started = asyncio.Event()
-    first_proof_cancelled = asyncio.Event()
-    release_first_proof = asyncio.Event()
-    proof_calls = 0
-
-    async def interrupted_response() -> None:
-        response_started.set()
-        await asyncio.Event().wait()
-
-    async def retryable_proof() -> bool:
-        nonlocal proof_calls
-        proof_calls += 1
-        if proof_calls > 1:
-            return True
-        first_proof_started.set()
-        try:
-            await release_first_proof.wait()
-        except asyncio.CancelledError:
-            first_proof_cancelled.set()
-            await release_first_proof.wait()
-            raise
-
-    response_task = runner.inbox.track_inbox_response(
-        interrupted_response(),
-        name="test_deferred_agent_stop_cancelling_proof",
-        recovery_proof_ready=retryable_proof,
-        room_id="!room:example.org",
-    )
-    await response_started.wait()
-    runner.inbox.begin_process_shutdown()
-    with pytest.raises(ResponseShutdownTimeoutError, match="recovery proof"):
-        await runner.inbox.drain_inbox_responses(
-            cancel_after_seconds=0.01,
-            shutdown_intent=ORDERLY_SHUTDOWN,
-        )
-    await first_proof_started.wait()
-    await first_proof_cancelled.wait()
-
-    bot = object.__new__(AgentBot)
-    bot._journal_dispatcher = MagicMock(
-        spec=JournalDispatcher,
-        wait_stopped=AsyncMock(return_value=True),
-        pending_task_count=0,
-    )
-    bot._hook_registry_state = HookRegistryState(HookRegistry.empty()).lifetime()
-    bot._deferred_stop_required = True
-    bot._response_runner = runner
-    bot._release_stopped_resources = AsyncMock()
-    bot.logger = MagicMock()
-    deferred_ensure_called = asyncio.Event()
-    original_ensure = InboxResponses._ensure_recovery_proof_task
-
-    def observe_deferred_ensure(
-        inbox_self: InboxResponses,
-        response_task: asyncio.Task[None],
-        ownership: _InboxResponseOwnership,
-    ) -> asyncio.Task[bool]:
-        deferred_ensure_called.set()
-        return original_ensure(
-            inbox_self,
-            response_task,
-            ownership,
-        )
-
-    with patch.object(
-        InboxResponses,
-        "_ensure_recovery_proof_task",
-        new=observe_deferred_ensure,
-    ):
-        finalizing = asyncio.create_task(
-            AgentBot.finish_deferred_stop(
-                bot,
-                shutdown_intent=ORDERLY_SHUTDOWN,
-                timeout_seconds=0.1,
-            ),
-        )
-        await deferred_ensure_called.wait()
-
-        assert not finalizing.done()
-        assert proof_calls == 1
-        bot._release_stopped_resources.assert_not_awaited()
-
-        release_first_proof.set()
-        await asyncio.wait_for(finalizing, timeout=SETTLE_TIMEOUT_SECONDS)
-
-    assert proof_calls == 2
     bot._release_stopped_resources.assert_awaited_once_with([], shutdown_intent=ORDERLY_SHUTDOWN)
     assert not bot.deferred_stop_required
     assert runner.inbox.pending_inbox_response_count == 0
@@ -4120,33 +3974,26 @@ async def test_orchestrator_deferred_stop_keeps_journal_open_for_resistant_owner
 
 
 @pytest.mark.asyncio
-async def test_deferred_agent_stop_deadline_keeps_resources_under_live_proof() -> None:
+async def test_deferred_agent_stop_deadline_keeps_resources_under_a_live_reply() -> None:
     """The explicit finalization deadline fails without releasing live owners."""
     runner = runner_for(MagicMock())
     response_started = asyncio.Event()
-    proof_started = asyncio.Event()
-    release_proof = asyncio.Event()
+    release_response = asyncio.Event()
 
-    async def interrupted_response() -> None:
+    async def resistant_response() -> None:
         response_started.set()
-        await asyncio.Event().wait()
-
-    async def resistant_proof() -> bool:
-        proof_started.set()
-        while not release_proof.is_set():
+        while not release_response.is_set():
             with suppress(asyncio.CancelledError):
-                await release_proof.wait()
-        return True
+                await release_response.wait()
 
     response_task = runner.inbox.track_inbox_response(
-        interrupted_response(),
+        resistant_response(),
         name="test_deferred_agent_stop_deadline_response",
-        recovery_proof_ready=resistant_proof,
         room_id="!room:example.org",
     )
     await response_started.wait()
     runner.inbox.begin_process_shutdown()
-    with pytest.raises(ResponseShutdownTimeoutError, match="recovery proof"):
+    with pytest.raises(ResponseShutdownTimeoutError, match="did not stop"):
         await runner.inbox.drain_inbox_responses(
             cancel_after_seconds=0.01,
             shutdown_intent=ORDERLY_SHUTDOWN,
@@ -4165,7 +4012,7 @@ async def test_deferred_agent_stop_deadline_keeps_resources_under_live_proof() -
     bot.logger = MagicMock()
 
     try:
-        with pytest.raises(ResponseShutdownTimeoutError, match="recovery proof"):
+        with pytest.raises(ResponseShutdownTimeoutError, match="did not stop"):
             # Below the default finalization budget, so a stop that drops its explicit budget fails.
             await asyncio.wait_for(
                 AgentBot.finish_deferred_stop(
@@ -4175,11 +4022,10 @@ async def test_deferred_agent_stop_deadline_keeps_resources_under_live_proof() -
                 ),
                 timeout=RESPONSE_FINALIZATION_TIMEOUT_SECONDS / 2,
             )
-        assert proof_started.is_set()
         bot._release_stopped_resources.assert_not_awaited()
         assert bot.deferred_stop_required
     finally:
-        release_proof.set()
+        release_response.set()
         await asyncio.gather(response_task, return_exceptions=True)
         await asyncio.sleep(0)
 
@@ -4432,7 +4278,7 @@ async def test_restart_resets_monotonic_clock(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(runtime_helpers, "retry_delay_seconds", lambda *_args, **_kwargs: 0.0)
     monkeypatch.setattr(runtime_helpers, "_stalled_restart_jitter_seconds", lambda: 0.0)
 
-    await sync_forever_with_restart(bot, max_retries=3)
+    await sync_forever_with_restart(bot)
 
     # First sync killed by watchdog, second sync completed normally.
     assert bot.first_call_cancelled is True
@@ -4466,40 +4312,25 @@ async def test_clean_sync_return_while_running_restarts(monkeypatch: pytest.Monk
 
     monkeypatch.setattr(runtime_helpers, "retry_delay_seconds", fake_retry_delay)
 
-    await sync_forever_with_restart(bot, max_retries=3)
+    with capture_logs() as logs:
+        await sync_forever_with_restart(bot)
 
     assert bot.sync_calls == 2
     assert bot.prepare_for_sync_shutdown_calls == 1
     assert bot.prepare_for_sync_shutdown_cancel_messages == [None]
     assert retry_attempts == [1]
-
-
-@pytest.mark.asyncio
-async def test_running_bot_logs_when_sync_retries_exhausted(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Retry exhaustion should be visible if the bot is still logically running."""
-    bot = _FakeBot()
-
-    async def clean_return() -> None:
-        bot.sync_calls += 1
-
-    bot.sync_forever = clean_return
-    logger = MagicMock()
-
-    monkeypatch.setattr(runtime_helpers, "logger", logger)
-    monkeypatch.setattr(runtime_helpers, "retry_delay_seconds", lambda *_args, **_kwargs: 0.0)
-
-    await sync_forever_with_restart(bot, max_retries=2)
-
-    assert bot.running is True
-    assert bot.sync_calls == 2
-    assert bot.prepare_for_sync_shutdown_calls == 0
-    logger.error.assert_called_once_with(
-        "sync_loop_retries_exhausted",
-        agent="test_agent",
-        retry_count=2,
-        max_retries=2,
-        restart_reason_category="unexpected_sync_return",
-    )
+    assert [entry for entry in logs if entry["event"] == "matrix_sync_transport_restart"] == [
+        {
+            "event": "matrix_sync_transport_restart",
+            "log_level": "warning",
+            "agent": "test_agent",
+            "active_response_count": 0,
+            "restart_reason_category": "unexpected_sync_return",
+            "resulting_action": "restart_receive_loop",
+            "retry_count": 1,
+            "will_retry": True,
+        },
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -4535,7 +4366,7 @@ async def test_immediate_sync_failure_retries(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(runtime_helpers, "_MATRIX_SYNC_WATCHDOG_POLL_INTERVAL_SECONDS", 0.01)
     monkeypatch.setattr(runtime_helpers, "retry_delay_seconds", lambda *_args, **_kwargs: 0.0)
 
-    await sync_forever_with_restart(bot, max_retries=5)
+    await sync_forever_with_restart(bot)
 
     # Must have retried (3 calls total: 2 failures + 1 clean exit).
     assert call_count == 3
@@ -4569,10 +4400,10 @@ async def test_single_failure_no_duplicate_cleanup_logs(
     monkeypatch.setattr(runtime_helpers, "MATRIX_SYNC_WATCHDOG_TIMEOUT_SECONDS", 5.0)
     monkeypatch.setattr(runtime_helpers, "MATRIX_SYNC_STARTUP_GRACE_SECONDS", 5.0)
     monkeypatch.setattr(runtime_helpers, "_MATRIX_SYNC_WATCHDOG_POLL_INTERVAL_SECONDS", 0.01)
-    monkeypatch.setattr(runtime_helpers, "retry_delay_seconds", lambda *_args, **_kwargs: 0.0)
+    _stop_at_retry_delay(monkeypatch, bot, attempt=1)
 
     with capture_logs() as logs:
-        await sync_forever_with_restart(bot, max_retries=1)
+        await sync_forever_with_restart(bot)
 
     cleanup_warnings = [entry for entry in logs if entry["event"] == "sync_iteration_cleanup_failed"]
     assert len(cleanup_warnings) == 1

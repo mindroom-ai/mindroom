@@ -36,6 +36,7 @@ import { BusyNote, useLimitActions } from "./EgressLimitRows";
 import { ServiceStatus } from "./EgressServiceStatus";
 import {
   AgentSees,
+  disableServiceAction,
   Code,
   type RowAction,
   RowActionsMenu,
@@ -463,6 +464,7 @@ export function EgressServiceItem({
           },
         ]
       : []),
+    ...disableServiceAction(service, serviceEditing, editing),
     ...(keyActions
       ? [
           {

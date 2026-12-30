@@ -56,7 +56,7 @@ from mindroom.tool_system.worker_routing import (
     subagent_worker_key,
     thread_worker_key,
 )
-from mindroom.workers.in_flight import touch_workers_in_flight
+from mindroom.workers.in_use import _touch_workers_in_flight
 from mindroom.workers.models import WorkerHandle, WorkerSpec
 from mindroom.workers.placements import DedicatedWorkerPlacement, dedicated_worker_placement
 from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION
@@ -68,6 +68,8 @@ from tests.support.plugins import publish_test_plugins
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator
+
+    from pytest_mock import MockerFixture
 
     from mindroom.constants import RuntimePaths
     from mindroom.plugin_context import PluginContext
@@ -989,13 +991,17 @@ async def test_an_ensure_during_a_stop_keeps_its_service_recorded(
 # The worker's Python here has only the standard library, so it speaks the protocol's few frames itself.
 _ECHO = """
 import base64, gzip, hashlib, os, socketserver, struct, sys, time
+from pathlib import Path
 
 secret = sys.stdin.readline().strip()
 
 
 class Echo(socketserver.StreamRequestHandler):
     def handle(self):
-        path = self.rfile.readline().split()[1].decode()
+        request = self.rfile.readline().split()
+        if not request:  # The runner's loopback probe sends no request.
+            return
+        path = request[1].decode()
         headers = {}
         while (line := self.rfile.readline().strip()):
             name, _, value = line.decode().partition(":")
@@ -1010,6 +1016,11 @@ class Echo(socketserver.StreamRequestHandler):
         if path == "/gzip":
             body = gzip.compress(b"compressed")
             self.wfile.write(f"HTTP/1.1 200 OK\\r\\nContent-Encoding: gzip\\r\\nContent-Length: {len(body)}\\r\\n\\r\\n".encode() + body)
+            return
+        if path == "/wait-for-eof":
+            Path("upstream-request").touch()
+            if self.rfile.read(1) == b"":
+                Path("upstream-eof").touch()
             return
         if "upgrade" not in headers:
             # A slow answer, as a stream of events is, whose second part comes after the idle timeout.
@@ -1135,9 +1146,9 @@ async def test_a_relayed_stream_keeps_its_service_and_its_worker_in_use_while_it
             await upstream.send_str("two")
             assert (await upstream.receive_str()).endswith(":two")
             touches = workers.touches
-            touch_workers_in_flight(workers)  # type: ignore[arg-type]
+            _touch_workers_in_flight(workers)  # type: ignore[arg-type]
             assert workers.touches == touches + 1
-        touch_workers_in_flight(workers)  # type: ignore[arg-type]
+        _touch_workers_in_flight(workers)  # type: ignore[arg-type]
         assert workers.touches == touches + 1
         # An answer passes as the service sent it, compressed or not.
         async with relay.http("GET", "/gzip", service="echo") as answer:
@@ -1147,6 +1158,47 @@ async def test_a_relayed_stream_keeps_its_service_and_its_worker_in_use_while_it
         async with relay.http("GET", "/slow", service="echo") as answer:
             assert await answer.text() == f"first;second from {instance.process.pid}"
         await _until(lambda: services.instance("demo", "echo") is None)
+
+
+@pytest.mark.asyncio
+async def test_cancelling_a_relay_before_headers_releases_the_service(tmp_path: Path, mocker: MockerFixture) -> None:
+    """Cancelling while a real service withholds its headers closes the session and lets the service expire."""
+    async with _runner(tmp_path) as runner:
+        (runner.plugin_root / "echo.py").write_text(_ECHO)
+        assert (await _call("POST", runner.url("echo"), _body("echo.py", 2.0), _AUTH))[0] == 200
+        app = sandbox_runner_app.app
+        request = Request(
+            {
+                "type": "http",
+                "method": "GET",
+                "app": app,
+                "server": ("127.0.0.1", runner.port),
+                "headers": [],
+                "raw_path": b"/api/sandbox-runner/services/demo/echo/wait-for-eof",
+                "query_string": b"",
+            },
+        )
+        outgoing = mocker.spy(aiohttp.ClientSession, "request")
+        relay = asyncio.create_task(worker_preview.relay_to_service(request, "demo", "echo"))
+        refresh = None
+        try:
+            await _until((runner.workspace / "upstream-request").exists)
+            refresh = next(task for task in asyncio.all_tasks() if task.get_name() == "worker-service-in-use")
+            session = outgoing.call_args.args[0]
+            relay.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await relay
+            assert (session.closed, refresh.done()) == (True, True)
+            await _until((runner.workspace / "upstream-eof").exists)
+            await _until(lambda: worker_services(app).instance("demo", "echo") is None)
+        finally:
+            relay.cancel()
+            await asyncio.gather(relay, return_exceptions=True)
+            if outgoing.called and not (session := outgoing.call_args.args[0]).closed:
+                await session.close()
+            if refresh is not None and not refresh.done():
+                refresh.cancel()
+                await asyncio.gather(refresh, return_exceptions=True)
 
 
 @pytest.mark.asyncio

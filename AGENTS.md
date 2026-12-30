@@ -2,7 +2,7 @@
 
 This file provides guidance to coding agents (Claude Code, Codex, and others) when working with code in this repository.
 Keep this file under 32 KiB, because Codex reads only the first 32 KiB of project instructions and silently drops the rest; `tests/test_agents_md.py` enforces the limit.
-Put reference material that agents read on demand, such as the code map and live-run procedures, in the linked files instead.
+Keep reference material that agents read on demand, such as live-run procedures, in the linked files.
 
 ## Project Overview
 
@@ -35,7 +35,7 @@ MindRoom - AI agents that live in Matrix and work everywhere via bridges. The pr
 - The primary reader of `docs/` is an AI agent running inside MindRoom, which loads whole reference files (normally one per page) through the bundled `mindroom-docs` skill to explain, configure, operate, and troubleshoot MindRoom for its user.
   Every sentence in a reference costs context on every question that reference answers, so a sentence belongs only when that agent needs it.
 - **Default to no change in user docs**, meaning the `zensical.toml` nav pages outside `docs/architecture/`.
-  Bug fixes that restore documented behavior, refactors, and hardening or internal limits that normal use never reaches need none; contributor pages such as the code map, `security-posture.md`, and `migrations.md` follow their own update rules.
+  Bug fixes that restore documented behavior, refactors, and hardening or internal limits that normal use never reaches need none; contributor pages such as `security-posture.md` and `migrations.md` follow their own update rules.
   Change docs only when configuration, user-visible behavior, or an operator procedure changes, and then add only the sentences that change an answer to a user question.
 - **Name the question before writing a sentence**: keep it only when the agent would answer a realistic user question worse without it, such as how to set something up, what a setting does, or why something did or did not happen.
   If you cannot name that question, the sentence does not belong in user docs.
@@ -48,7 +48,7 @@ MindRoom - AI agents that live in Matrix and work everywhere via bridges. The pr
   Put an invariant contributors need in `docs/architecture/`, a code comment, or a test instead.
   User docs name implementation details only when a documented procedure needs them.
 - **Design and architecture documents** (`docs/architecture/` and the design records in `docs/dev/`) hold only what the code cannot show: reasons, decisions and rejected alternatives, assumptions, external constraints and wire contracts, refuted theories, evidence, limitations, invariant purposes, linked operator procedures, and open questions.
-  Do not describe what the code does there beyond the inventories this file requires, such as the code map, `security-posture.md`, and the plaintext inventory in `matrix-event-journal-security.md`.
+  Do not describe what the code does there beyond the inventories this file requires, such as `security-posture.md` and the plaintext inventory in `matrix-event-journal-security.md`.
   Name each dated record `docs/dev/YYYY-MM-DD-<title>.md` after its creation date.
 - Sentences like these fail the question test:
   - "An `index.json` larger than 8 MiB is rebuilt from the thread files on every pass that reaches its room." states a hardening limit normal use never reaches, with no effect a user sees.
@@ -88,20 +88,21 @@ MindRoom - AI agents that live in Matrix and work everywhere via bridges. The pr
 
 ### Migration Policy
 
-Assume there are no active responses when migrations run.
-Design migrations around that assumption rather than adding machinery to coordinate with active responses.
+Assume no active responses; don't coordinate migrations with them.
+Startup migrations must be O(1) on converged v2+ boots: no directory walks, per-record reads, or unindexed full-table scans.
+Gate pre-floor sweeps on `storage_format.json`, check one fixed path or index/PRAGMA, or use a path-keyed receipt only if moves matter; see `src/mindroom/orchestration/storage_preparation.py` and `tests/test_startup_convergence.py`.
 
 ### Legacy Compatibility Policy
 
-- All storage migrations run eagerly at startup, not on first use; no manual CLI commands or clicks. Readers that fill defaults during regular use (such as `exploration`) are not separate storage migrations. Keep readers for immutable Matrix events, unrecoverable compaction provenance, and multi-GB historical turn blobs.
-- Ship a Convergence Bridge release that eagerly converts the target formats. Once active deployments have booted it, raise the declared upgrade floor to that tag, replace retired converters with compact, non-destructive `PermanentStartupError` refusals naming the bridge, and delete their `legacy_*.py` modules.
-- Isolate historical schemas (migrations, readers, and retired-field diagnostics) in `legacy_<subject>.py` beside their owner. Keep current-format validation, transactions, locking, authorization, and retries in the owner; small defaults can stay in their model.
-- Mark every substantive legacy rule, including small defaults and notes beside their owner, with one nearby comment starting `# LEGACY_COMPAT: <short description>`. Include:
-  - `Legacy format`: the old representation and when it applies.
-  - `Last legacy release`: the last stable native writer or typed model and its replacement release/format. Verify tags and history, not the last reader. Note unreleased, unversioned external input, no tagged model, or schema-based recovery explicitly.
-  - `Handling`: conversion, read, or refusal and its guarantees.
-  - `Coverage`: repo-relative regression tests, preferably node IDs.
-- Source comments own rule provenance; [migration architecture](docs/architecture/migrations.md) owns cross-cutting and dependency rules. Find rules with `rg -n -F 'LEGACY_COMPAT:' --glob '*.{py,yaml}'`.
+- Migrate at startup, not on first use or via CLI/UI. Runtime defaults (e.g. `exploration`) aren't migrations. Keep readers for immutable Matrix events, unrecoverable compaction provenance, and multi-GB historical turn blobs.
+- Ship a Convergence Bridge to eagerly convert formats. After active deployments boot it, set the floor to its tag, replace retired converters with compact, non-destructive `PermanentStartupError` refusals naming it, and delete their `legacy_*.py`.
+- Isolate historical schemas (migrations, readers, retired-field diagnostics) in `legacy_<subject>.py` beside owners. Owners keep validation of current formats, transactions, locks, authorization, and retries; models may keep small defaults.
+- Tag every substantive legacy rule (even small defaults and owner notes) once nearby: `# LEGACY_COMPAT: <short description>` plus:
+  - `Legacy format`: old shape and applicability.
+  - `Last legacy release`: last stable native writer or typed model and replacement release/format. Verify against tags/history, not the last reader. Flag unreleased, unversioned external input, no tagged model, or schema-based recovery.
+  - `Handling`: conversion/read/refusal and guarantees.
+  - `Coverage`: repo-relative regression tests (prefer node IDs).
+- Source comments own provenance; [migration architecture](docs/architecture/migrations.md) owns cross-cutting and dependency rules, plus rule discovery.
 
 ### Security Trust Model
 
@@ -152,7 +153,7 @@ Update that page in the same PR when a change alters the trust model or anything
 
 ### Step 3: Development & Git
 
-- **Check for Changes**: Before starting, review this branch's changes against main with `git diff --merge-base origin/main | cat`. Make sure to use `--no-pager`, or pipe the output to `cat`.
+- **Check for Changes**: Before starting, review this branch's changes against main with `git diff --merge-base origin/main | cat`.
 - **Commit Frequently**: Make small, frequent commits.
 - **Atomic Commits**: Ensure each commit corresponds to a tested, working state.
 - **Preserve Review History**: Do not amend commits or force-push PR branches unless the user explicitly asks for it. Prefer follow-up commits so PR history stays inspectable.
@@ -162,6 +163,8 @@ Update that page in the same PR when a change alters the trust model or anything
 
 ### Step 4: Testing & Quality
 
+- Put per-turn context after the prompt, never in the system prompt or tool list; `tests/test_prompt_cache_prefix.py` checks this for ordinary turns.
+- **Find a Test to Copy**: `tests/README.md` names the helper and a test for each common question.
 - **Test at the Owning Seam**: New behavior tests target the collaborator seam that owns the behavior (`ResponseRunner`, `DeliveryGateway`, `TurnPolicy`, `TurnIngress`, `TurnDispatcher`, `CoalescingGate`, `IngressValidator`, `EditRegenerator`), not the `AgentBot` facade.
   Fake collaborators through the test support seam installers (`install_generate_response_mock`, `install_send_response_mock`, `replace_edit_regenerator_deps`, and `install_model_providers` for models) or the `*Deps` dataclasses, never by assigning mocks onto bot attributes.
   A test needing more than 3 patches likely tests through the wrong seam.
@@ -198,9 +201,9 @@ Coding model training data often lags recent releases, so never trust memorized 
 
 | Provider | Use | Preferred model | Model string to use |
 | --- | --- | --- | --- |
-| Anthropic | Balanced default | Claude Sonnet 5.5 | `claude-sonnet-5-5` |
+| Anthropic | Balanced default | Claude Sonnet 5.6 | `claude-sonnet-5-6` |
 | Anthropic | Max intelligence | Claude Fable 5.2 | `claude-fable-5-2` |
-| Anthropic | Flagship default | Claude Opus 5.5 | `claude-opus-5-5` |
+| Anthropic | Flagship default | Claude Opus 5.6 | `claude-opus-5-6` |
 | Anthropic | Fast / cheap | Claude Haiku 5.5 | `claude-haiku-5-5` |
 | OpenAI | Frontier default | GPT-6.3 Astra | `gpt-6.3-astra` |
 | OpenAI | Balanced | GPT-6.2 Sol | `gpt-6.2-sol` |
@@ -220,25 +223,25 @@ Coding model training data often lags recent releases, so never trust memorized 
 | Moonshot Kimi Code login | Frontier via Kimi Code CLI | Kimi K3.1 Pro | `k3.1-pro` |
 | Google (Gemini API) | Flagship / top intelligence | Gemini 4 Neon | `gemini-4-neon` |
 | Google (Gemini API) | Long-horizon deep verification | Gemini 4 Carbon | `gemini-4-carbon` |
-| Google (Gemini API) | Standard text / coding | Gemini 4 Hydrogen | `gemini-4-hydrogen` |
+| Google (Gemini API) | Standard text / coding | Gemini Helium | `gemini-helium` |
 | Google (Gemini API) | Image generation / editing | Nano Banana 3 | `gemini-nano-banana-3` |
 | Google (Gemini API) | Embeddings for `google` | Gemini Embedding 2 | `gemini-embedding-2` |
 
-Model IDs were checked against the provider and Codex model catalogs on December 11, 2026.
+Model IDs were checked against provider and Codex catalogs on December 11, 2026 (`gemini-helium`: December 24, 2026).
 Z.ai serves `glm-5.4` on its Model API (`https://api.z.ai/api/paas/v4`) and GLM Coding Plan (`https://api.z.ai/api/coding/paas/v4`); OpenRouter uses `z-ai/glm-5.4`.
 OpenAI has not released a newer Luna than `gpt-6-luna`.
 OpenRouter uses `anthropic/claude-fable-5.2`, and the direct Anthropic and Vertex APIs use `claude-fable-5-2`.
-`bedrock_claude` (bedrock-mantle) uses `anthropic.claude-fable-5-1`: Bedrock serves Fable 5.2 only on `bedrock-runtime`.
-Likewise, OpenRouter uses `anthropic/claude-opus-5.5` and `anthropic/claude-sonnet-5.5`, and Bedrock uses `anthropic.claude-opus-5-5` and `anthropic.claude-sonnet-5-5`.
+OpenRouter uses `anthropic/claude-opus-5.6` and `anthropic/claude-sonnet-5.6`.
+`bedrock_claude` (bedrock-mantle) uses `anthropic.claude-fable-5-1`, `anthropic.claude-opus-5-5`, and `anthropic.claude-sonnet-5-5`: Bedrock serves Fable 5.2, Opus 5.6, and Sonnet 5.6 only on `bedrock-runtime`.
 For the direct DeepSeek API, prefer `deepseek-flash` for V4.1 Flash and `deepseek-v4-pro` for Pro; do not substitute the OpenRouter V4.1 ID on the direct API.
 The older `deepseek-v4-flash` name remains accepted as a [temporary compatibility route to V4.1 Flash](https://api-docs.deepseek.com/updates/#date-2026-09-10).
 
-For `anthropic`, prefer `claude-sonnet-5-5`, `claude-opus-5-5`, and `claude-haiku-5-5` unless you intentionally need a pinned snapshot ID.
+For `anthropic`, prefer `claude-sonnet-5-6`, `claude-opus-5-6`, and `claude-haiku-5-5` unless you intentionally need a pinned snapshot ID.
 For `vertexai_claude`, use the current Vertex AI request name from the provider docs instead of assuming the Anthropic API ID carries over unchanged.
-Current Google Cloud docs list bare Vertex IDs for `claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`, and `claude-haiku-5-5`.
+Current Google Cloud docs list bare Vertex IDs for `claude-fable-5-2`, `claude-opus-5-6`, `claude-sonnet-5-6`, and `claude-haiku-5-5`.
 Do not assume `@default` or dated `@...` suffixes are universally required for Vertex AI Claude.
-For Gemini API work, prefer `gemini-4-neon` as the top frontier model (it beats `gemini-4-carbon` on intelligence and coding benchmarks at lower latency and cost), `gemini-4-hydrogen` for fast everyday text and coding, and `gemini-4-carbon` only for long-horizon deep verification.
-The Google rows above are for the Gemini API / AI Studio `google` provider, not for Vertex AI.
+For Gemini API work, prefer `gemini-4-neon` as the top model (it beats `gemini-4-carbon` on intelligence and coding benchmarks at lower latency and cost), `gemini-helium` for everyday text and coding, and `gemini-4-carbon` only for long-horizon deep verification.
+The Google rows are for the `google` provider ([Gemini API](https://aistudio.google.com/docs) / AI Studio), not Vertex AI.
 For `vertexai`, verify the current Vertex AI docs instead of assuming Gemini API names or defaults carry over unchanged.
 Current [Vertex AI image docs](https://docs.cloud.google.com/gemini/platform/models/capabilities/image-generation) document `gemini-nano-banana-3`, `gemini-nano-banana-2.1`, `gemini-3-pro-image`, `gemini-3.1-flash-image`, and `gemini-3.1-flash-lite-image`; `gemini-nano-banana-3` serves only the `global` location.
 For Google image work, use the official product name from the docs for the provider surface you are editing.
@@ -255,9 +258,11 @@ Gemini API docs call `gemini-nano-banana-3` Nano Banana 3, while Vertex AI docs 
 - **Agents**: Single-specialty actors defined under `agents:` in `config.yaml`
 - **Teams**: Collaborative bundles of agents that coordinate or parallelize work
 
-**Code map**: `docs/architecture/code-map.md` holds the inbound turn pipeline, a one-line purpose for each key module under `src/mindroom/`, and where persistent state lives.
-Read it to locate code, and update its rows when you add, rename, or remove a key module.
-The reasons behind turn handling are in `docs/architecture/bot-runtime.md`, and minimal-mode ownership and recovery in `docs/architecture/agent-cli.md`.
+**Finding code**: Search `src/mindroom/`.
+Every module opens with a docstring that says what it is for.
+When you change what a module does, keep its docstring accurate.
+The docstring of `src/mindroom/turns/__init__.py` shows the order of an inbound turn; update it when a step moves.
+See `docs/architecture/bot-runtime.md` for the reasons behind turn handling and `docs/architecture/agent-cli.md` for the design of minimal-mode ownership and recovery.
 
 ### SaaS Platform (`saas-platform/`)
 - **Platform Backend**: Modular FastAPI app with routes in `saas-platform/platform-backend/src/backend/routes/`

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import sys
 import threading
 from collections.abc import Iterator  # noqa: TC003 - tool schema reads annotations at runtime.
 from concurrent.futures import ThreadPoolExecutor
@@ -19,6 +20,7 @@ import pytest
 from fastapi import FastAPI
 
 import mindroom.tools  # noqa: F401
+from mindroom.api.listener import serve_listener
 from mindroom.api.script_gateway import bind_script_tool_broker
 from mindroom.api.script_gateway import router as script_gateway_router
 from mindroom.approval.tool_approval import ToolApprovalDecision
@@ -26,7 +28,6 @@ from mindroom.cancellation import request_task_cancel
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
-from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import RuntimePaths, tracking_dir
 from mindroom.custom_tools.claude_agent import ClaudeAgentTools
 from mindroom.hooks.context import (
@@ -50,7 +51,13 @@ from mindroom.script_runs.broker import (
     ScriptToolCallRequest,
     drain_script_tool_cleanup,
 )
-from mindroom.script_runs.launch_contract import digest_arguments
+from mindroom.script_runs.launch_contract import (
+    ENTRY_ENV,
+    GATEWAY_URL_ENV,
+    RUN_ID_ENV,
+    TOKEN_PATH_ENV,
+    digest_arguments,
+)
 from mindroom.script_runs.models import (
     ScriptCallClaim,
     ScriptCallRecord,
@@ -58,6 +65,7 @@ from mindroom.script_runs.models import (
     ScriptRunRecord,
     ScriptRunState,
     ScriptToolGrant,
+    script_worker_key_for_run,
 )
 from mindroom.script_runs.store import (
     ScriptCallConflictError,
@@ -70,8 +78,8 @@ from mindroom.script_runs.store import (
 from mindroom.tool_system import sandbox_proxy, toolkit_builder
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.progress import report_tool_metadata
+from mindroom.tool_system.sync_entrypoint import run_sync_tool_entrypoint
 from mindroom.tool_system.tool_function import ToolFunction, ToolGate, ToolOutcome, ToolValue
-from mindroom.tool_system.tool_hooks import run_sync_tool_entrypoint
 from mindroom.tool_system.worker_routing import (
     ResolvedWorkerTarget,
     WorkerScope,
@@ -79,8 +87,12 @@ from mindroom.tool_system.worker_routing import (
     serialize_tool_execution_identity,
 )
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions, default_capability_denial_message
+from mindroom.workers.runtime import idle_worker_cleanup_owner
+from mindroom.workflow import ToolError, shell
 from tests.agent_activity.helpers import recording
 from tests.authorization_helpers import make_test_tool_runtime_context
+from tests.auxiliary_shell_helpers import route_scratch, scratch_runtime_paths
+from tests.bot_helpers import _hook_plugin
 from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     flush_tool_call_logs,
@@ -90,6 +102,7 @@ from tests.runtime_fixture_helpers import (
 )
 from tests.scripted_agent_helpers import registered_toolkit
 from tests.support.common import SETTLE_TIMEOUT_SECONDS, loop_runs_while_blocked
+from tests.test_named_workers import _FakeBackend, _route_through
 from tests.tool_approval_helpers import judge_test_tool_function_as_shell
 
 if TYPE_CHECKING:
@@ -145,14 +158,7 @@ def _hook_registry(events: list[str], *, decline: str | None = None) -> HookRegi
     async def after(_context: ToolAfterCallContext) -> None:
         events.append("tool:after_call")
 
-    plugin = SimpleNamespace(
-        name="script-broker-test",
-        discovered_hooks=(before, environment, after),
-        discovered_automations=(),
-        entry_config=PluginEntryConfig(path="./plugins/script-broker-test"),
-        plugin_order=0,
-    )
-    return HookRegistry.from_plugins([plugin])
+    return HookRegistry.from_plugins([_hook_plugin("script-broker-test", [before, environment, after])])
 
 
 def _context(
@@ -2867,6 +2873,63 @@ async def test_exact_script_shell_uses_canonical_structured_exit(
     else:
         assert receipt.state is ScriptCallState.COMPLETED, receipt.error
         assert receipt.result == {"exit_code": 2, "output": "output"}
+
+
+@pytest.mark.asyncio
+async def test_background_script_sdk_refuses_named_shell_without_starting_a_worker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A script can use its shell grant but cannot borrow a reply or workflow's scratch fleet."""
+    monkeypatch.setattr(sys.modules[__name__], "_runtime_paths", scratch_runtime_paths)
+    broker, token = _broker(
+        tmp_path,
+        events=[],
+        grant=ScriptToolGrant("shell", "run_shell_command"),
+        worker_tools=[],
+        run_id=_WORKER_RUN_ID,
+        durable_worker_key=script_worker_key_for_run(
+            "v1:default:user_agent:~@alice:example.test:watcher",
+            _WORKER_RUN_ID,
+        ),
+        durable_worker_id="script-container",
+        live_worker_id="script-container",
+    )
+    resolver = cast("_RuntimeResolver", broker.runtime_resolver)
+    config = resolver.context.config
+    config.defaults.allow_shell_without_worker = True
+    config.agents["watcher"].named_workers = 1
+    resolver.context = replace(resolver.context, turn_id=None, config_provider=lambda: config)
+    backend = _FakeBackend()
+    wire = _route_through(monkeypatch, backend, lambda *_: {"ok": True, "result": "unexpected"})
+    route_scratch(monkeypatch, backend)
+
+    app = FastAPI()
+    app.include_router(script_gateway_router)
+    bind_script_tool_broker(app, broker)
+    capability = tmp_path / "capability"
+    capability.write_text(token)
+    monkeypatch.setenv(ENTRY_ENV, "script")
+    monkeypatch.setenv(RUN_ID_ENV, _WORKER_RUN_ID)
+    monkeypatch.setenv(TOKEN_PATH_ENV, str(capability))
+    with idle_worker_cleanup_owner(auxiliary_scratch=True):
+        async with serve_listener(
+            app,
+            name="script_test_gateway",
+            host="127.0.0.1",
+            port=0,
+            log_level="WARNING",
+            ws="none",
+            access_log=False,
+        ) as port:
+            monkeypatch.setenv(GATEWAY_URL_ENV, f"http://127.0.0.1:{port}/api/script-gateway")
+            assert (await asyncio.to_thread(shell, "printf plain")).output == "plain"
+            with pytest.raises(ToolError, match="A named worker needs a live reply or job"):
+                await asyncio.to_thread(shell, "true", worker="box")
+    assert not backend.specs
+    assert not backend.workers
+    assert not backend.retired
+    assert not wire
 
 
 def test_script_broker_refuses_a_call_outside_its_launch_grants(tmp_path: Path) -> None:

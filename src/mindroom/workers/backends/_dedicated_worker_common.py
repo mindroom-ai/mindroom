@@ -61,6 +61,8 @@ __all__ = [
 
 logger = get_logger(__name__)
 
+_SUBAGENT_WORKER_IDLE_CAP_SECONDS = 30 * 60
+
 _DEDICATED_WORKER_RESERVED_ENV_NAMES = frozenset(
     {
         "HOME",
@@ -110,11 +112,11 @@ def resolve_state_scope_worker_key(worker_key: str, state_scope_worker_key: str 
 
 
 def idle_pinned_worker_expired(handle: WorkerHandle, idle_timeout_seconds: float, *, now: float) -> bool:
-    """Return whether ``handle`` is a subagent's or a thread's own worker, running or stopped, unused for the idle timeout."""
-    return (
-        pinned_worker_kind(handle.worker_key) in {"subagent", "thread"}
-        and now - handle.last_used_at >= idle_timeout_seconds
-    )
+    """Check idle expiry for running or stopped pinned workers, capping ordinary subagent workers at 30 minutes."""
+    kind = pinned_worker_kind(handle.worker_key)
+    if kind == "subagent":
+        idle_timeout_seconds = min(idle_timeout_seconds, _SUBAGENT_WORKER_IDLE_CAP_SECONDS)
+    return kind in {"subagent", "thread"} and now - handle.last_used_at >= idle_timeout_seconds
 
 
 def retire_pinned_worker(retire_locked: Callable[[str], None], worker_key: str) -> bool:

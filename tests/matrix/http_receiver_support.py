@@ -38,7 +38,7 @@ class ReceiverBot:
     client: AsyncMock
     callback: Callable[[nio.AuthenticatedToDeviceEvent], asyncio.Task[None] | None]
     sender: str
-    steward: bool = True
+    eligible: bool = True
 
     def schedule(
         self,
@@ -46,6 +46,7 @@ class ReceiverBot:
         kind: str = HTTP_REQUEST_TYPE,
         *,
         sender: str | None = None,
+        device_id: str = "DEVICE",
     ) -> asyncio.Task[None] | None:
         """Offer an Olm-authenticated event before running any scheduled handlers."""
         sender = sender or self.sender
@@ -53,7 +54,7 @@ class ReceiverBot:
             source={"content": raw},
             sender=sender,
             type=kind,
-            authenticated_sender=nio.AuthenticatedDevice(sender, "DEVICE", "DEVICE", "DEVICE"),
+            authenticated_sender=nio.AuthenticatedDevice(sender, device_id, device_id, device_id),
         )
         return self.callback(event)
 
@@ -70,7 +71,9 @@ class ReceiverBot:
 
     def reply(self, kind: str = HTTP_RESPONSE_TYPE) -> dict:
         """Return the latest encrypted reply and check that it targets the pinned device."""
-        message = self.client.encrypted_to_device.await_args.args[0]
+        sent = self.client.encrypted_to_device.await_args
+        assert sent.kwargs == {"recipient_ed25519": "DEVICE", "volatile": True}
+        message = sent.args[0]
         assert message.recipient == self.sender
         assert message.recipient_device == "DEVICE"
         assert message.type == kind
@@ -101,7 +104,8 @@ def make_bot(
     callback = MatrixHttpReceiver(
         client=client,
         runtime_paths=paths,
-        answers_in_room=lambda room_id: room_id == ROOM_ID and bot.steward,
+        is_steward=lambda _room_id: False,
+        answers_in_room=lambda room_id: room_id == ROOM_ID and bot.eligible,
         target_getter=lambda: target,
         start_task=start_task,
     ).receive

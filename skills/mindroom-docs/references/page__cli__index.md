@@ -8,7 +8,7 @@ Choose a task or match the URL fragment:
   `#cli-reference` `#commands`
 
 - run: `page__cli__run.md`
-  `#run` `#debug-logging`
+  `#run` `#api-without-matrix` `#debug-logging`
 
 - config: `page__cli__config.md`
   `#config` `#config-init` `#config-show` `#config-edit` `#config-validate` `#config-ai-policy` `#config-path` `#config-resolve` `#config-migrate` `#config-bundle-commands`

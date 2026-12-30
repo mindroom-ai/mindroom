@@ -16,9 +16,10 @@ from uuid import NAMESPACE_OID, uuid5
 
 from mindroom.approval.placement import approval_arguments
 from mindroom.background_tasks import run_blocking_until_complete, wait_for_future_until_complete
+from mindroom.config.worker_backend import auxiliary_scratch_selected
 from mindroom.delegation.fork_policy import SessionForkError
 from mindroom.delegation.state import RUN_SUBAGENT, SubagentPersona
-from mindroom.delegation.workers import parse_delegation_sandbox
+from mindroom.delegation.workers import local_sandbox_request, parse_delegation_sandbox
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.faults import hold
 from mindroom.script_runs.models import TERMINAL_SCRIPT_RUN_STATES, ScriptToolGrant, utc_timestamp
@@ -343,9 +344,9 @@ def _recovery_mismatch(prefix: Prefix, detail: str) -> Never:
 def _check_recovery_boundary(prefix: Prefix, key: str | None) -> None:
     if key is not None and split_key(key)[0]:
         if (group := prefix.closed_parent(key)) is not None:
-            _recovery_mismatch(prefix, f"Recovered script added work to protected group n{group.seq}.")
+            _recovery_mismatch(prefix, f"Recovered script added work to protected group {group.public_id}.")
     elif (missing := prefix.omitted()) is not None:
-        _recovery_mismatch(prefix, f"Recovered script omitted protected call n{missing.seq}.")
+        _recovery_mismatch(prefix, f"Recovered script omitted protected call {missing.public_id}.")
 
 
 async def run_info(
@@ -478,7 +479,7 @@ async def saved_source(
         except WorkflowRunStoreError:
             if candidate is None:
                 if protected and saved is not None and saved_workflow(saved, name) is not None:
-                    _recovery_mismatch(prefix, f"Cannot read protected saved workflow n{saved.seq}.")
+                    _recovery_mismatch(prefix, f"Cannot read protected saved workflow {saved.public_id}.")
                 raise
             source = None
         if source is None:
@@ -490,7 +491,7 @@ async def saved_source(
                 "Candidate changed or could not read an original saved workflow.",
             )
         if protected and saved is not None and saved_workflow(saved, name) is None:
-            _recovery_mismatch(prefix, f"Cannot read protected saved workflow n{saved.seq}.")
+            _recovery_mismatch(prefix, f"Cannot read protected saved workflow {saved.public_id}.")
         raw, sha256 = source
         return (raw, sha256) if sha256 is not None else await _snapshot_saved_source(engine, run, name, raw)
 
@@ -641,7 +642,7 @@ def _ordinary_request(run: WorkflowRun, request: NodeRequest) -> NodeRequest:
 
 
 def _unverified_recovery(prefix: Prefix, saved: WorkflowNode) -> Never:
-    _recovery_mismatch(prefix, f"Cannot verify recovered call n{saved.seq}.")
+    _recovery_mismatch(prefix, f"Cannot verify recovered call {saved.public_id}.")
 
 
 async def _admit_live(  # noqa: C901 - one protected replay and dispatch boundary
@@ -917,7 +918,6 @@ def _verify_locked_worker(
         resource_profile=profile,
         sandbox=sandbox_config,
         sandbox_specified=sandbox_specified,
-        scope="run",
     )
 
 
@@ -937,19 +937,21 @@ def _prepare_shell_worker(
         raise NamedWorkerError(msg)
     worker, resource_profile = arguments.get("worker"), arguments.get("resource_profile")
     runtime_paths, config = context.runtime_paths, context.current_config
+    auxiliary_scratch = auxiliary_scratch_selected(runtime_paths)
     sandbox_config, sandbox_specified = parse_named_worker_sandbox(
         arguments.get("sandbox"),
         arguments.get("mount_dir"),
         arguments.get("mount_read_only"),
         runtime_paths=runtime_paths,
         named=worker is not None or arguments.get("sandbox") is True or arguments.get("mount_dir") is not None,
+        auxiliary_scratch=auxiliary_scratch and worker is not None,
     )
     if worker is None and sandbox_config is None:
         if resource_profile is not None:
             msg = "resource_profile requires worker, sandbox=True, or mount_dir."
             raise NamedWorkerError(msg)
         return _ShellExecutionPlan({k: v for k, v in arguments.items() if k not in ("sandbox", "mount_read_only")})
-    if context.execution_identity.channel == "headless":
+    if context.execution_identity.channel == "headless" and not auxiliary_scratch:
         msg = "Headless workflow shell calls cannot use workers or sandboxes."
         raise WorkflowRunStoreError(msg)
 
@@ -959,6 +961,9 @@ def _prepare_shell_worker(
         context.execution_identity,
         runtime_paths,
     )
+    if auxiliary_scratch and worker is None:
+        msg = "Auxiliary scratch requires a named worker; set worker too."
+        raise NamedWorkerError(msg)
     worker_name, profile = validate_named_worker_options(worker, resource_profile)
     if sandbox_config is not None:
         validate_effective_sandbox(runtime_paths, config, owner_scope, private_names, sandbox_config, arguments)
@@ -1010,7 +1015,7 @@ def _prepare_shell_worker(
     )
 
 
-async def _new_call_error(  # noqa: C901, PLR0911 - pre-dispatch refusals
+async def _new_call_error(  # noqa: C901, PLR0911, PLR0912 - pre-dispatch refusals
     engine: WorkflowEngine,
     run: WorkflowRun,
     attempt: ScriptRunRecord,
@@ -1029,14 +1034,19 @@ async def _new_call_error(  # noqa: C901, PLR0911 - pre-dispatch refusals
         if isinstance(access, str):
             return {"kind": "failed", "message": _TOOL_UNAVAILABLE if bare else access}
         authorized = access
-    if grant is not None and grant.toolkit_name == "delegate" and grant.function_name != RUN_SUBAGENT:
-        return {"kind": "refused", "message": _NO_SESSIONS.format(function=grant.function_name)}
+    if grant is not None and grant.toolkit_name == "delegate":
+        if grant.function_name != RUN_SUBAGENT:
+            return {"kind": "refused", "message": _NO_SESSIONS.format(function=grant.function_name)}
+        if "fork_of" in arguments or "at_turn" in arguments:
+            return {"kind": "refused", "message": "Workflow scripts fork sessions with Session.fork()."}
     if (
         node.kind == "turn"
         and turn_ctx is not None
         and any(other.key != node.key and other.state in LIVE_NODE_STATES for other in turn_ctx.in_attempt)
     ):
         return {"kind": "failed", "message": _SESSION_BUSY.format(name=node.name or turn_ctx.session.key)}
+    if node.kind in ("agent", "session") and local_sandbox_request(node.request, engine.runtime_paths):
+        return {"kind": "refused", "message": "Cannot run a local directory sandbox in a workflow."}
     # A contradictory spawn must not advertise a peer-capable session before its first turn.
     if (
         node.kind == "session"
@@ -1656,7 +1666,7 @@ async def _run_tool_node(
         # A run that moved on meanwhile reads the call's receipt itself.
         with suppress(SupersededAttemptError):
             await asyncio.to_thread(_settle_broker, engine, node, epoch, resolution)
-            engine.wake_node(node.run_id, f"n{node.seq}")
+            engine.wake_node(node.run_id, node.public_id)
         await engine.release_slot(node.run_id, node.key, epoch)
     except BaseException:
         engine.drop_slot(node.run_id, node.key, epoch=epoch)
@@ -1773,7 +1783,7 @@ async def reconcile(  # noqa: C901, PLR0911, PLR0912 - settle or reattach by the
         return not stop
     if node.kind == "inbox" and node.state is WorkflowNodeState.WAITING:
         if await asyncio.to_thread(finish_inbox, engine.store, node, epoch, recover=True):
-            engine.wake_node(run.run_id, f"n{node.seq}")
+            engine.wake_node(run.run_id, node.public_id)
             return False
         if not stop:
             return True  # Only the reattached caller may start reading fresh mail again.
@@ -1908,7 +1918,12 @@ async def result_delivery(
         assert candidate is not None
         assert candidate.prefix.seen(node)
         if not complete:
-            await amendments.reject_candidate(engine, run, candidate, f"Original result of n{node.seq} is unavailable.")
+            await amendments.reject_candidate(
+                engine,
+                run,
+                candidate,
+                f"Original result of {node.public_id} is unavailable.",
+            )
         candidate.prefix.deliver(node)
 
 

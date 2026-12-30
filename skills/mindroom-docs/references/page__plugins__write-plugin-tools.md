@@ -412,7 +412,8 @@ Inside a Matrix-connected agent run, `mindroom.plugin_api.get_tool_runtime_conte
 It carries `room_id`, `thread_id`, `resolved_thread_id`, `requester_id`, `agent_name`, the Matrix client, the active config, and runtime paths.
 `thread_id` is the thread the inbound message named, while `resolved_thread_id` is the conversation thread after plain replies are resolved to their thread.
 `context.execution_identity` names who the call runs for: the agent, inside a team the member that called the tool, the account that answers, the requester, and the conversation.
-`mindroom.plugin_api.current_execution_identity()` returns that identity also for calls without a Matrix conversation, such as OpenAI-compatible API and MCP gateway calls, or `None` outside a tool call.
+`mindroom.plugin_api.current_execution_identity()` also returns the identity in model-loop hooks and in runs without a Matrix conversation, such as headless turns, OpenAI-compatible API calls, and MCP gateway calls.
+It returns `None` when no execution identity is bound.
 `context.hooks` is a `HookBindings` with the turn's hook capabilities, such as `message_sender`, `room_state_querier`, `room_state_putter`, and `matrix_admin`, each `None` when the turn has none.
 `await context.hooks.message_sender(room_id, body, thread_id, source_hook, extra_content, *, trigger_dispatch=False, mentions=None, wake_mentioned=True)` sends a message from the turn's bot, with `source_hook` such as `"my-plugin:my-tool"` naming what sent it; `extra_content`, `trigger_dispatch`, `mentions`, and `wake_mentioned` work as in a hook's [`ctx.send_message`](https://docs.mindroom.chat/hooks/#sending-messages), but the message does not carry the turn's requester.
 `context.turn_id` names the agent turn the call belongs to, which that turn's hooks carry as `ctx.turn_id`, or is `None` for a call outside a turn, such as a background script's; in a delegated subagent's turn, `context.parent_turn_id` names the turn that delegated it.
@@ -528,6 +529,21 @@ Pass a model name from `config.yaml` to `build_model_provider` instead to call a
 The provider uses the model entry's credentials, base URL, and request settings.
 With `schema`, `result.content` is an instance of that model, or the raw text when the answer does not parse; without it, `result.content` is the answer text.
 Each call is one request with no tools and no conversation history.
+
+### Embedding with a configured model
+
+`await embed_texts(config, runtime_paths, texts, purpose=...)` returns one vector per input text using `memory.embedder`, which supports `openai`, `ollama`, `vertex_ai`, and `sentence_transformers`.
+Each call uses live configuration when available, falling back to the supplied `config`, and raises if the embedding destination is blocked by AI policy for the caller.
+The helper works only in the primary runtime and raises `RuntimeError` in a worker, so a tool that uses it sets [`requires_primary_runtime=True`](#decorator-fields).
+Use `purpose="query"` for search text and `purpose="document"` for content to index.
+The helper does not read or update indexes, so use its vectors with an existing index only if the embedding model and settings match those used to build the index.
+
+```python
+from mindroom.plugin_api import embed_texts
+
+(query,) = await embed_texts(config, runtime_paths, ["When does the library open?"], purpose="query")
+documents = await embed_texts(config, runtime_paths, ["The library opens at 9."], purpose="document")
+```
 
 ### Fetching public URLs
 

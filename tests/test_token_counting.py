@@ -66,7 +66,7 @@ def test_a_fine_tuned_model_counts_with_its_base_model_encoding(monkeypatch: pyt
 def test_unmapped_ids_estimate_with_their_family_margin() -> None:
     load_o200k()
     text = "Ein Satz mit Zahlen 2026-10-31 und `code()`.\n" * 20
-    claude = counter_for_model(ModelIdentity(id="claude-opus-5-5", provider="anthropic"))
+    claude = counter_for_model(ModelIdentity(id="claude-opus-5-6", provider="anthropic"))
     assert claude.estimate(text) == math.ceil(_o200k(text) * 1.8)
     bedrock = counter_for_model(ModelIdentity(id="anthropic.claude-haiku-4-5-v1:0", provider="bedrock"))
     assert bedrock.estimate(text) == math.ceil(_o200k(text) * 1.8)
@@ -80,7 +80,7 @@ def test_a_gemini_model_prices_pdf_pages_low_on_any_route() -> None:
     """Gemini charges far less than the allowance for a PDF page, also behind OpenRouter; other models keep it."""
     routed = counter_for_model(ModelIdentity(id="google/gemini-3.8-flash", provider="openrouter"))
     native = counter_for_model(ModelIdentity(id="models/default", provider="gemini"), family="gemini")
-    claude = counter_for_model(ModelIdentity(id="anthropic/claude-opus-5.5", provider="openrouter"))
+    claude = counter_for_model(ModelIdentity(id="anthropic/claude-opus-5.6", provider="openrouter"))
     assert routed.pdf_page_tokens == native.pdf_page_tokens == 2_000
     assert claude.pdf_page_tokens is None
 
@@ -95,7 +95,7 @@ def test_estimates_wait_for_the_encoder_without_blocking(monkeypatch: pytest.Mon
 
     monkeypatch.setitem(families._encoders, "o200k_base", families._Encoder())
     monkeypatch.setattr(tiktoken, "get_encoding", slow_get_encoding)
-    counter = counter_for_model(ModelIdentity(id="claude-opus-5-5", provider="anthropic"))
+    counter = counter_for_model(ModelIdentity(id="claude-opus-5-6", provider="anthropic"))
     text = "naïve text"
 
     assert count(counter, text) == -(-len(text) // 4)

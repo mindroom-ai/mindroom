@@ -276,12 +276,11 @@ def _room() -> nio.MatrixRoom:
     return room
 
 
-def _event_class(agent_id: str, content: dict[str, Any], sender: str = ROUTER) -> EventClass:
-    """Whether an agent takes the message ``sender`` posted as work, or only as context, as it arrives live."""
+def _event_class(content: dict[str, Any], sender: str = ROUTER) -> EventClass:
+    """Whether agents take the message ``sender`` posted as work, or only as context, as it arrives live."""
     views = ingestion_timeline_views(
         room_id=ROOM,
         source=_event(content, sender).source,
-        self_sender=agent_id,
         provenance=nio.TimelineEventProvenance.LIVE,
     )
     assert views is not None
@@ -321,7 +320,7 @@ async def test_notice_is_the_routers_and_wakes_no_agent(world: _World) -> None:
     assert ORIGINAL_SENDER_KEY not in content
     assert content["com.example.asker.card"] == {"build": 12}
     assert world.config.get_room_reply_mode(runtime_paths_for(world.config), ROOM) == "auto"
-    assert _event_class(OPEN, content) is EventClass.CONTEXT_ONLY
+    assert _event_class(content) is EventClass.CONTEXT_ONLY
     assert _answers(world.config, OPEN, content)[0] == ROUTER
 
 
@@ -379,7 +378,6 @@ async def test_notify_members_projects_but_never_dispatches(world: _World, scena
         history = ingestion_timeline_views(
             room_id=ROOM,
             source=root,
-            self_sender=receiver,
             provenance=nio.TimelineEventProvenance.HISTORY,
         )
         assert history is not None
@@ -391,7 +389,6 @@ async def test_notify_members_projects_but_never_dispatches(world: _World, scena
     views = ingestion_timeline_views(
         room_id=ROOM,
         source=_event(_sent(transport, world.client)).source,
-        self_sender=receiver,
         provenance=nio.TimelineEventProvenance.LIVE,
         sender_is_managed=dispatcher.sender_is_managed,
     )
@@ -583,7 +580,7 @@ async def test_relay_runs_as_its_user_for_exactly_the_agent_it_mentions(world: _
     assert content[HOOK_SOURCE_KEY] == f"{PLUGIN}:http"
     assert content[HOOK_MESSAGE_RECEIVED_DEPTH_KEY] == 1
     assert content["com.example.asker.ask"] == {"n": 1}
-    assert _event_class(OPEN, content, OPEN) is EventClass.ACTIONABLE
+    assert _event_class(content, OPEN) is EventClass.ACTIONABLE
     mentions = analyze_message_mentions(
         {"content": content},
         None,
@@ -614,8 +611,8 @@ async def test_relay_posted_by_first_mentioned_entity(world: _World) -> None:
     content = _sent(transport, world.bots["alices"].client)
     assert content["body"].startswith(f"Sent for {ALICE}:")
     assert content["m.mentions"] == {"user_ids": [ALICES, OPEN]}
+    assert _event_class(content, ALICES) is EventClass.ACTIONABLE
     for agent_id in (ALICES, OPEN):
-        assert _event_class(agent_id, content, ALICES) is EventClass.ACTIONABLE
         assert _answers(world.config, agent_id, content, ALICES) == (ALICE, True)
 
 

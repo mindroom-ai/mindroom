@@ -48,6 +48,7 @@ from mindroom.tool_system.context_scope import get_detached_requester_context
 from mindroom.tool_system.output_files import current_tool_workdir
 from tests.budget_helpers import COUNT_SCHEMA, priced_model
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
+from tests.fakes.summary_model import formatted_summary
 from tests.identity_helpers import persist_entity_accounts
 from tests.minimal_agent_fixtures import ScriptedProvider, offered_tools
 from tests.providers.anthropic_family_support import claude_message
@@ -1031,7 +1032,7 @@ _HEADER_ROUTES: dict[str, dict[str, Any]] = {
     "responses": {**_OPENAI_ROUTE, "api": "responses"},
     "anthropic": {
         "provider": "anthropic",
-        "id": "claude-sonnet-5-5",
+        "id": "claude-sonnet-5-6",
         "api_key": "test-key",
         "extra_kwargs": {
             "base_url": "https://gateway.example",
@@ -1098,7 +1099,7 @@ def _model_server(monkeypatch: pytest.MonkeyPatch, route: str, *replies: _Reply 
 
     def respond(request: httpx2.Request) -> httpx.Response:
         body = request.content.decode()
-        reply = "the summary" if _SUMMARY_PROMPT_MARKER in body else pending.pop(0)
+        reply = formatted_summary("the summary") if _SUMMARY_PROMPT_MARKER in body else pending.pop(0)
         return _wire_reply(route, reply if isinstance(reply, str | tuple) else reply(body), len(wire.requests))
 
     wire = Wire(respond)
@@ -1573,11 +1574,13 @@ async def test_child_request_is_charged_before_grandchild_admission(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("tokens", "wraps"), [(95_000, True), (100_000, False)])
 @pytest.mark.parametrize("lead_limit", [None, 1.0], ids=["standalone", "shared"])
+@pytest.mark.parametrize("follow_up", [False, True], ids=["fresh", "follow-up"])
 async def test_standalone_child_wraps_only_below_its_hard_cap(
     monkeypatch: pytest.MonkeyPatch,
     tokens: int,
     wraps: bool,
     lead_limit: float | None,
+    follow_up: bool,
 ) -> None:
     """An uncapped lead's $0.10 child can synthesize tool-free at $0.095 but cannot request again at $0.10."""
     config = _config(delegate_to=["coder"])
@@ -1595,9 +1598,18 @@ async def test_standalone_child_wraps_only_below_its_hard_cap(
     )
     install_model_providers(monkeypatch, {"default": lead, "worker": worker})
 
-    assert (await run_turn(config, agent="coder", prompt="Look", max_cost_usd=lead_limit)).text == "Done"
+    async with HeadlessSession(config, agent="coder", max_cost_usd=lead_limit) as session:
+        if follow_up:
+            lead.turns[:] = [calls(tool_call("run_subagent", "first", task="Start", model="worker")), answer("Started")]
+            worker.turns.insert(0, answer("Initial answer"))
+            assert (await session.send("Start")).text == "Started"
+            function, args = _continue_first_subagent(_last_tool_result(lead.requests[-1]))
+            lead.turns[:] = [calls(tool_call(function, "child", **args, max_cost_usd=0.10)), answer("Done")]
+        assert (await session.send("Look")).text == "Done"
 
-    assert [bool(request.tools) for request in worker.requests] == ([True, False] if wraps else [True])
+    assert [bool(request.tools) for request in worker.requests[int(follow_up) :]] == (
+        [True, False] if wraps else [True]
+    )
     report = json.loads(_last_tool_result(lead.requests[-1]))
     stop = report["budget_stopped"]
     assert stop["limiting_scope"] == "explicit_cap"

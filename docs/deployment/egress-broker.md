@@ -581,8 +581,14 @@ A user service routes only that scope's keys and accounts, so it cannot reach an
 **Names and overlap.** Config names win: saving a name that a config service already uses returns 409.
 On a host that both a config service and a user service name, the usual matching order applies, with config services before user services on a tie, so a longer user prefix takes those paths for that user only.
 
+**Disable without deleting.** User services start enabled.
+Choose **Disable service** in a service's menu to stop using its credentials, rules, and placeholders without deleting them.
+Disabling a path limit can let previously blocked requests through, possibly with another service's credentials.
+Choose **Enable service** on the disabled row to use the saved rules, key, and account permissions again.
+The API accepts `PUT /api/connections/egress/agents/{agent_name}/services/{name}/enabled` with `{"enabled": false}` to disable or `{"enabled": true}` to enable a user service.
+
 **Inactive entries.** An entry that a config service later shadows, or that no longer validates (for example after an upgrade tightened a rule), is ignored but kept, and the personal page lists it as **Inactive** with the reason and a **Delete** button.
-A shadowed entry becomes active again if the config service is removed.
+If the administrator removes the conflicting service, your entry becomes active again unless it is disabled or invalid.
 
 **Caps.** A scope can hold at most 50 user services, counting inactive ones, and a service at most 50 rules and 16 KiB.
 
@@ -745,9 +751,9 @@ It can also give the `url` of the page where the user gets or creates the key an
   Other people in the thread see who the card waits for.
   When the service already has a key in that scope, the card says that saving replaces it.
 - A `url` becomes a button that names the page's host and opens it in the browser, and a `placeholder` becomes the hint in the empty field, as on a [temporary secret's card](../tools/execution-and-coding.md#temporary_secrets).
-- Chat sends the key to this MindRoom's API with the user's client session.
+- Chat sends the key to this MindRoom's API over direct HTTPS or encrypted inline Matrix HTTP to the asking device, after verifying the device through the chosen HTTPS origin.
   MindRoom stores it as that service's Agent Keys key in the agent's scope, and the broker sends it only to the service's hosts.
-  The key never goes through Matrix, the model, the worker, or the logs.
+  The key never appears in a Matrix room message, the model, the worker, or the logs.
 - For a service that does not exist yet, the agent passes `new_service` with the fields of a [user service](#user-services) (`display_name`, `description`, `preset`, `rules`, `placeholder_env`, `restrict_to_rules`), and `service` names the new service.
   The card then also shows the new service: each rule's host, path prefix, port, and how the key is sent, and the variables the agent's commands get.
   Saving adds it as one of the requester's own services in the agent's scope and stores the key, both or neither; declining or expiring adds nothing.

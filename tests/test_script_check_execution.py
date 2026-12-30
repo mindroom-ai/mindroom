@@ -635,6 +635,8 @@ async def test_watch_script_posts_sanitized_unexpected_keyword_failure(tmp_path:
         content = h.send_log[-1]["content"]
         assert content["msgtype"] == "m.text"
         assert "error_code=tool_call_invalid" in content["body"]
+        assert "runtime=monty" in content["body"]
+        assert "`triggers.script_check_runtime: worker` selects CPython for replaced code" in content["body"]
         assert secret not in content["body"]
 
 

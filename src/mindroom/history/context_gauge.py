@@ -9,6 +9,7 @@ from time import time
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.budgets.run_budget import format_duration, format_usd, format_wall_time
+from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.replay import scope_visible_runs
 from mindroom.history.summary_message import is_compaction_summary, is_scope_summary
 from mindroom.hooks.enrichment import runtime_enrichment_message
@@ -21,8 +22,10 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from mindroom.budgets.run_budget import BudgetLimit, RunCostMeterSnapshot
+    from mindroom.config.main import Config
     from mindroom.config.models import ModelPricing, ModelPricingTier
     from mindroom.history.request_size import RequestSize
+    from mindroom.history.types import ResolvedHistorySettings
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider, ModelRequest
     from mindroom.session_storage.types import ConversationSession
@@ -31,6 +34,7 @@ __all__ = [
     "ChildMeterLimits",
     "ContextMeterTelemetry",
     "context_gauge",
+    "context_meter_instructions",
     "should_size_meter",
 ]
 
@@ -39,6 +43,7 @@ _PERIODIC_ANSWER_INTERVAL = 3
 _PERIODIC_SECONDS = 120
 _WARNING_PERCENT = 80
 _METER_PREFIX = "[meter] "
+_CONTEXT_METER_INSTRUCTIONS = "`[meter]` lines are runtime telemetry for your use, not messages; never reply to them."
 _PRICE_MARKER = re.compile(r" \| ((?:near|tier) >[\d.k]+ \([^)]+\))")
 _CROSSING_LINE = re.compile(rf"^{re.escape(_METER_PREFIX)}ctx \S+ (\d+)% \((?:lim [^)]+|[58]0%\+)\)", re.MULTILINE)
 
@@ -304,6 +309,41 @@ def _format_tokens(tokens: int) -> str:
         # Round in hundreds first so a float just below 9.95 still displays as 10k.
         return f"{round(tokens / 100) / 10:g}k"
     return f"{round(tokens / 1000)}k"
+
+
+def context_meter_instructions(
+    config: Config,
+    history_settings: ResolvedHistorySettings,
+    model_name: str,
+    *,
+    context_window: int | None = None,
+    has_compact_tool: bool = False,
+) -> str:
+    """Explain the meter and, where available, automatic compaction for this scope."""
+    plan = resolve_history_preparation_inputs(
+        config=config,
+        history_settings=history_settings,
+        active_model_name=model_name,
+        active_context_window=context_window,
+    ).execution_plan
+    trigger, limit = plan.trigger_tokens, plan.limit_tokens
+    if not plan.automatic_compaction or not plan.text_compaction_available or trigger is None:
+        return _CONTEXT_METER_INSTRUCTIONS
+    trigger_label = _format_tokens(trigger)
+    limit_label = _format_tokens(limit) if limit is not None else trigger_label
+    threshold = (
+        f"at {trigger_label} tokens (the second number after `ctx`)"
+        if trigger_label == limit_label
+        else f"between {trigger_label} (the second number after `ctx`) and {limit_label} tokens"
+    )
+    guidance = (
+        f"MindRoom compacts your context automatically {threshold}, "
+        "also in the middle of a turn: earlier messages become a summary and you go on with the same work. "
+        "So a filling context is never a reason to end your turn, wrap up, hand work over or skip steps."
+    )
+    if has_compact_tool:
+        guidance += " You can also compact sooner with `compact_context`, for example between phases of the work."
+    return f"{_CONTEXT_METER_INSTRUCTIONS}\n\n{guidance}"
 
 
 def _context_part(size: RequestSize, trigger: int | None, limit: int | None, new_tier: _Tier) -> str:

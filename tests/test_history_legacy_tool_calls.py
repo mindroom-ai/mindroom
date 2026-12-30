@@ -182,7 +182,7 @@ def test_compaction_reads_stored_calls_as_a_request_replays_them(tmp_path: Path)
 def test_the_summary_input_leaves_out_placeholders_and_their_results(tmp_path: Path) -> None:
     settings = replay_settings()
 
-    text, included = build_summary_input(
+    text, included, _ = build_summary_input(
         previous_summary=None,
         compacted_runs=[_compacted_run(tmp_path)],
         max_input_tokens=100_000,
@@ -312,7 +312,6 @@ async def test_a_converted_paused_run_resumes_and_is_stored_in_the_current_shape
             build_resume_request(paused=converted.messages, summary=None, history=[]),
             approved=[approved],
             denied={},
-            external_results={},
             context=lambda run_id: context(run_id=run_id),
             hooks=NO_HOOKS,
             persist=None,

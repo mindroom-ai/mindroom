@@ -4,10 +4,12 @@ import { Button } from "@/components/ui/button";
 import {
   accountReuseDescription,
   deleteServiceWarning,
+  disableServiceWarning,
   personalScopeLine,
   removeLimitWarning,
   sharedAgentNote,
 } from "./accountCopy";
+import { ConfirmDialog } from "./ConfirmDialog";
 import { useConnectionsHost } from "./connectionsHost";
 import { InactiveServices } from "./EgressInactiveServices";
 import { EgressRecentRequests } from "./EgressRecentRequests";
@@ -31,6 +33,7 @@ import type {
   AuthoredEgressService,
   EgressAccess,
   EgressCredentialAgent,
+  EgressCredentialService,
   EgressOAuthLogin,
   EgressPreset,
   EgressPresetCatalog,
@@ -86,6 +89,9 @@ export function EgressAgentSection({
   const [editor, setEditor] = useState<EditorState | null>(null);
   const [editorDirty, setEditorDirty] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [disabling, setDisabling] = useState<EgressCredentialService | null>(
+    null,
+  );
   const [error, setError] = useState<string | null>(null);
   const [signInNext, setSignInNext] =
     useState<ServiceEditing["signInNext"]>(null);
@@ -187,6 +193,12 @@ export function EgressAgentSection({
       onChanged();
   };
 
+  const setEnabled = async (name: string, enabled: boolean) => {
+    const path = `${servicePath(agent.agent_name, name)}/enabled`;
+    setError(null);
+    if (await write(path, "PUT", { enabled })) onChanged();
+  };
+
   const remove = async (name: string) => {
     if (!(await write(servicePath(agent.agent_name, name), "DELETE"))) return;
     setEditor((current) =>
@@ -195,12 +207,10 @@ export function EgressAgentSection({
     onChanged();
   };
 
-  // A service added from a preset takes its next free name.
-  const freeName = (presetId: string) =>
-    firstFreeName(presetId, [
-      ...agent.services.map((service) => service.name),
-      ...agent.inactive_services.map((service) => service.name),
-    ]);
+  const takenNames = [...agent.services, ...agent.inactive_services].map(
+    (service) => service.name,
+  );
+  const freeName = (presetId: string) => firstFreeName(presetId, takenNames);
   // The caller's own connected logins whose preset's hosts no service of this
   // personal agent covers, nor an ignored one with that login. Only accounts
   // of each user's own (GitHub, Atlassian); the others have their own choice.
@@ -295,6 +305,7 @@ export function EgressAgentSection({
       if (editor !== null && editorDirty) setPendingEdit(name);
       else void edit(name);
     },
+    onDisable: setDisabling,
     onDelete: (service) => remove(service.name),
     // Deleting a limit gives back what it narrowed instead.
     deleteWarning: (service) =>
@@ -397,6 +408,29 @@ export function EgressAgentSection({
           <AlertDescription>{error}</AlertDescription>
         </Alert>
       )}
+      {disabling && (
+        <ConfirmDialog
+          open
+          title={`Disable ${disabling.display_name}?`}
+          description={disableServiceWarning(
+            agent.scope,
+            agent.agent_display_name,
+            agent.scope_agents,
+            disabling.restrict_only,
+          )}
+          confirmLabel="Disable service"
+          destructive={false}
+          onCancel={() => setDisabling(null)}
+          onConfirm={() => {
+            setDisabling(null);
+            setEnabled(disabling.name, false).catch((cause) =>
+              setError(
+                errorText(cause, "Could not disable the service. Try again."),
+              ),
+            );
+          }}
+        />
+      )}
       {pendingEdit !== undefined && (
         <DiscardEditsNotice
           onDiscard={() => void edit(pendingEdit)}
@@ -414,7 +448,7 @@ export function EgressAgentSection({
             initialRestrictOnly={
               editor.kind === "add" && editor.restrictOnly === true
             }
-            takenNames={agent.services.map((service) => service.name)}
+            takenNames={takenNames}
             configPlaceholders={configPlaceholderOwners(agent.services)}
             agentServices={agent.services}
             scope={agent.scope}
@@ -495,6 +529,9 @@ export function EgressAgentSection({
           <InactiveServices
             services={agent.inactive_services}
             disabled={saving}
+            onEnable={
+              agent.can_manage ? (name) => setEnabled(name, true) : undefined
+            }
             onDelete={agent.can_manage ? remove : undefined}
           />
         </EgressServiceTable>

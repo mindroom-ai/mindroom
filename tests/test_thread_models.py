@@ -1702,17 +1702,28 @@ async def test_over_budget_switch_continues_this_response_on_the_fallback(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_over_budget_next_turn_switch_says_replies_use_the_fallback(tmp_path: Path) -> None:
-    """The agent should not promise the requested model while the requester is over budget."""
-    context = _make_tool_context(tmp_path)
+@pytest.mark.parametrize(("when", "resumed_team_reply"), [("next-turn", False), ("after-toolcall", True)])
+async def test_over_budget_next_turn_switch_says_replies_use_the_fallback(
+    tmp_path: Path,
+    when: str,
+    *,
+    resumed_team_reply: bool,
+) -> None:
+    """The agent should not promise the requested model while the requester is over budget.
+
+    A resumed team reply cannot change models, so a switch for it is saved for the next message like any other.
+    """
+    context = replace(_make_tool_context(tmp_path), _resumed_team_reply=resumed_team_reply)
     context.config.models["large"].pricing = ModelPricing(input=5, output=30)
     context.config.models["cheap"] = ModelConfig(provider="openai", id="cheap-model")
     context.config.budgets = BudgetsConfig(fallback_model="cheap", monthly_limit_usd=0)
 
     with tool_runtime_context(context):
-        payload = json.loads(await ThreadModelTools().thread_model("switch", "large"))
+        payload = json.loads(await ThreadModelTools().thread_model("switch", "large", when=when))
 
     assert payload["model"] == "large"
+    assert payload["when"] == "next-turn"
+    assert payload["note"].startswith("This reply can't change models now.") is resumed_team_reply
     assert "budget" in payload["note"]
     assert "`cheap`" in payload["note"]
 

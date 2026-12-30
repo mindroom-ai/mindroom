@@ -38,7 +38,6 @@ def test_only_start_events_admit_context(
     result = ingestion_timeline_views(
         room_id="!room:example.org",
         source=raw,
-        self_sender=bot,
         provenance=provenance,
         security_metadata=source_metadata if decrypted else None,
     )

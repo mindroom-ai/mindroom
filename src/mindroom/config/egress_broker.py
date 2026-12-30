@@ -8,6 +8,7 @@ import re
 from typing import TYPE_CHECKING, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
+from pydantic.json_schema import SkipJsonSchema  # noqa: TC002
 
 from mindroom.config.egress_presets import EGRESS_PRESETS
 from mindroom.config.validation import CredentialServiceName  # noqa: TC001
@@ -284,6 +285,12 @@ class EgressService(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    # Only user services store this switch; never offer it in the operator editor or dump it into config.yaml.
+    enabled: SkipJsonSchema[StrictBool] = Field(
+        default=True,
+        exclude_if=lambda enabled: enabled,
+        description="Whether a user service participates in Agent Keys; only user services can be disabled",
+    )
     preset: str | None = Field(
         default=None,
         description=(
@@ -549,7 +556,7 @@ class EgressBrokerConfig(BaseModel):
     @field_validator("services")
     @classmethod
     def validate_services(cls, value: dict[str, EgressService]) -> dict[str, EgressService]:
-        """Validate service names, and refuse `restrict_only` and `oauth_separate_account`, which only services users add may set.
+        """Validate service names and refuse settings reserved for services users add.
 
         A user's limit narrows the administrator's service in place; in the config, the service that holds the
         credential limits its own paths with `restrict_to_rules`. The broker merges a scope's user services into a
@@ -557,6 +564,9 @@ class EgressBrokerConfig(BaseModel):
         """
         for name, service in value.items():
             validate_egress_service_name(name)
+            if "enabled" in service.model_fields_set:
+                msg = f"service '{name}': enabled is only for services users add"
+                raise ValueError(msg)
             if service.restrict_only:
                 msg = f"service '{name}': restrict_only is only for services users add; use restrict_to_rules in config"
                 raise ValueError(msg)

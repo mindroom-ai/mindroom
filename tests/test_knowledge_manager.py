@@ -25,7 +25,7 @@ from pathlib import Path
 from threading import Event, get_ident
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, NoReturn, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import httpx
 import pytest
@@ -154,6 +154,7 @@ from mindroom.knowledge.watch import KnowledgeSourceWatcher, _shared_poll_target
 from mindroom.logging_config import subprocess_logging_env
 from mindroom.memory_scope_ids import agent_scope_user_id
 from mindroom.orchestrator import _MultiAgentOrchestrator
+from mindroom.private_storage import private_instance_identity_store
 from mindroom.runtime_resolution import resolve_agent_runtime, resolve_agent_storage
 from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.runtime_context import DetachedRequesterContext
@@ -166,6 +167,7 @@ from tests.agent_tool_helpers import call_entrypoint
 from tests.api.conftest import publish_api_config
 from tests.authorization_helpers import isolated_membership_index
 from tests.cpu_budget_helpers import cpu_budget
+from tests.fakes.knowledge import fake_indexing_settings, requester_identity
 from tests.knowledge_test_support import (
     _config,
     _FakeEmbedder,
@@ -316,32 +318,6 @@ def _source_has_vectors(manager: KnowledgeManager, relative_path: str) -> bool:
     )
 
 
-def _test_indexing_settings(base_id: str = "docs") -> IndexingSettings:
-    return IndexingSettings(
-        base_id=base_id,
-        storage_root="storage",
-        knowledge_path=f"knowledge/{base_id}",
-        mode="semantic",
-        embedder_provider="openai",
-        embedder_model="text-embedding-3-small",
-        embedder_host="",
-        embedder_dimensions="",
-        chunk_size="5000",
-        chunk_overlap="0",
-        repo_identity="",
-        git_branch="",
-        git_lfs="",
-        git_skip_hidden="",
-        git_include_patterns="",
-        git_exclude_patterns="",
-        include_patterns="()",
-        exclude_patterns="()",
-        include_extensions="",
-        exclude_extensions="()",
-        extra_extensions="()",
-    )
-
-
 class _RecordingScheduler(KnowledgeRefreshScheduler):
     """The real scheduler's on-access cooldowns, with each refresh it would start recorded on ``schedule_refresh``."""
 
@@ -391,18 +367,6 @@ class _NoopStdin:
 def _availabilities(unavailable: Mapping[str, KnowledgeAvailabilityDetail]) -> dict[str, KnowledgeAvailability]:
     """Return each unavailable base's availability, without whether search served it or its last error."""
     return {base_id: detail.availability for base_id, detail in unavailable.items()}
-
-
-def _identity(requester_id: str, *, agent_name: str = "helper") -> ToolExecutionIdentity:
-    return ToolExecutionIdentity(
-        channel="matrix",
-        agent_name=agent_name,
-        requester_id=requester_id,
-        room_id="!room:localhost",
-        thread_id=None,
-        resolved_thread_id=None,
-        session_id="session",
-    )
 
 
 def _file_memory_config(tmp_path: Path, *agent_names: str) -> Config:
@@ -498,7 +462,7 @@ async def test_only_bases_whose_files_workers_write_limit_the_vectors_a_search_l
         ),
         runtime_paths,
     )
-    identity = _identity("@alice:localhost")
+    identity = requester_identity("@alice:localhost")
     private_base_id = config.resolve_agent("helper").policy.private_knowledge_base_id
     assert private_base_id is not None
     private_key = resolve_published_index_key(
@@ -672,7 +636,7 @@ def _published_result_index(
 ) -> knowledge_registry.PublishedIndexResolution:
     """Publish one "result from <base_id>" document, so merged search results name the bases searched."""
     storage = runtime_paths.storage_root / "published_results" / base_id
-    settings = _test_indexing_settings(base_id)
+    settings = fake_indexing_settings(base_id, knowledge_path=f"knowledge/{base_id}")
     collection = KnowledgeCollection(path=storage, name=base_id)
     seed_collection(
         collection,
@@ -1738,7 +1702,9 @@ def test_chroma_era_shared_bases_convert_smallest_first(tmp_path: Path) -> None:
             ),
         )
 
-    assert [refresh.target.base_id for refresh in chroma_era_refreshes(config, runtime_paths)] == ["small", "big"]
+    discovery = chroma_era_refreshes(config, runtime_paths)
+    assert discovery.complete
+    assert [refresh.target.base_id for refresh in discovery.refreshes] == ["small", "big"]
 
 
 @pytest.mark.parametrize("stop_while_refreshing", [False, True])
@@ -1787,7 +1753,7 @@ async def test_source_watcher_sync_converts_chroma_era_bases_once(
     await source_watcher.schedule_chroma_migrations(config)
     await _wait_until(lambda: bool(refreshed), "the Chroma-era base was not refreshed")
     # A config reload syncs again while the conversion runs; that must not queue a second conversion.
-    await source_watcher.sync(config)
+    await source_watcher.sync(config.model_copy(deep=True))
     if not stop_while_refreshing:
         release.set()
         await _wait_until(lambda: not scheduler._tasks, "the conversion did not finish")
@@ -1799,9 +1765,166 @@ async def test_source_watcher_sync_converts_chroma_era_bases_once(
     assert cancelled.is_set() == stop_while_refreshing
 
 
+def _save_chroma_era_publication(
+    storage_path: Path,
+    settings: IndexingSettings,
+    *,
+    collection: str = "legacy",
+    indexed_count: int = 1,
+) -> None:
+    save_publication(
+        storage_path,
+        new_publication(
+            settings=replace(settings, vector_store=""),
+            collection=collection,
+            indexed_count=indexed_count,
+            source_signature="published",
+            published_revision=None,
+        ),
+    )
+
+
 @pytest.mark.asyncio
-async def test_startup_rebuilds_released_private_chroma_storage(tmp_path: Path) -> None:
-    """Ignore linked old indexes, rebuild from source only, and never enqueue again after publication."""
+async def test_early_chroma_discovery_is_reused_but_failed_refreshes_can_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first watcher sync retries known legacy bases without a new full discovery; reloads discover again."""
+    config = _config(tmp_path, bases={"legacy": tmp_path / "legacy"}, agent_bases=["legacy"])
+    paths = runtime_paths_for(config)
+    manager = KnowledgeManager("legacy", config=config, runtime_paths=paths)
+    _save_chroma_era_publication(
+        manager._base_storage_path,
+        manager._indexing_settings,
+        collection=manager._collections._default_collection,
+    )
+    discover = Mock(wraps=chroma_era_refreshes)
+    monkeypatch.setattr("mindroom.knowledge.watch.chroma_era_refreshes", discover)
+    refresh = AsyncMock(side_effect=RuntimeError("transient refresh failure"))
+    monkeypatch.setattr("mindroom.knowledge.refresh_runner.refresh_knowledge_binding_in_subprocess", refresh)
+    scheduler = KnowledgeRefreshScheduler()
+    watcher = KnowledgeSourceWatcher(scheduler, paths)
+    try:
+        await watcher.schedule_chroma_migrations(config)
+        await _wait_until(lambda: not scheduler._tasks, "The early refresh did not settle")
+        await watcher.sync(config)
+        await _wait_until(lambda: not scheduler._tasks, "The retry did not settle")
+        discover.assert_called_once_with(config, paths)
+        assert refresh.await_count == 2
+
+        reloaded = config.model_copy(deep=True)
+        await watcher.sync(reloaded)
+        discover.assert_called_with(reloaded, paths)
+        assert discover.call_count == 2
+    finally:
+        await watcher.stop()
+        await scheduler.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_startup_retries_a_chroma_publication_read_that_failed_early(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even an unwatched base is converted if its publication becomes readable after early discovery."""
+    config = _config(tmp_path, bases={"legacy": tmp_path / "legacy"}, agent_bases=["legacy"])
+    paths = runtime_paths_for(config)
+    manager = KnowledgeManager("legacy", config=config, runtime_paths=paths)
+    _save_chroma_era_publication(
+        manager._base_storage_path,
+        manager._indexing_settings,
+        collection=manager._collections._default_collection,
+    )
+    publication = publication_path(manager._base_storage_path)
+    read_text = Path.read_text
+    reads = 0
+
+    def fail_first_read(path: Path, *, encoding: str | None = None) -> str:
+        nonlocal reads
+        if path == publication:
+            reads += 1
+            if reads == 1:
+                raise PermissionError
+        return read_text(path, encoding=encoding)
+
+    monkeypatch.setattr(Path, "read_text", fail_first_read)
+    refresh = AsyncMock()
+    monkeypatch.setattr("mindroom.knowledge.refresh_runner.refresh_knowledge_binding_in_subprocess", refresh)
+    scheduler = KnowledgeRefreshScheduler()
+    watcher = KnowledgeSourceWatcher(scheduler, paths)
+    try:
+        await watcher.schedule_chroma_migrations(config)
+        assert reads == 1
+        refresh.assert_not_awaited()
+
+        await watcher.sync(config)
+        await _wait_until(lambda: not scheduler._tasks, "The Chroma refresh did not settle")
+        refresh.assert_awaited_once()
+    finally:
+        await watcher.stop()
+        await scheduler.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("binding", ["configured", "file-memory"])
+async def test_startup_retries_chroma_discovery_after_private_owner_lookup_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    binding: str,
+) -> None:
+    """Both private binding sources retry owner lookup at watcher startup after a failed early scan."""
+    paths = test_runtime_paths(tmp_path)
+    private = AgentPrivateConfig(per="user")
+    if binding == "configured":
+        private = AgentPrivateConfig(per="user", knowledge=AgentPrivateKnowledgeConfig(path="knowledge"))
+    config = bind_runtime_paths(
+        Config(
+            agents={"agent_a": AgentConfig(display_name="Agent A", private=private)},
+            memory=MemoryConfig(backend="file", search=MemorySearchConfig(mode="semantic")),
+        ),
+        paths,
+    )
+    identity = build_requester_execution_identity(
+        agent_name="agent_a",
+        runtime_paths=paths,
+        requester_id="@owner:localhost",
+    )
+    resolve_agent_runtime("agent_a", config, paths, identity, create=True)
+    if binding == "configured":
+        base_id = config.resolve_agent("agent_a").policy.private_knowledge_base_id
+        effective = config
+    else:
+        memory = resolve_agent_file_memory_knowledge("agent_a", config, paths, identity)
+        assert memory is not None
+        base_id, effective = memory.base_id, memory.config
+    assert base_id is not None
+    key = resolve_published_index_key(base_id, config=effective, runtime_paths=paths, execution_identity=identity)
+    _save_chroma_era_publication(published_index_storage_path(key), key.indexing_settings)
+    scheduler = _RecordingScheduler()
+    watcher = KnowledgeSourceWatcher(scheduler, paths)
+    try:
+        with monkeypatch.context() as denied:
+            lookup = Mock(side_effect=PermissionError("owner record is temporarily unreadable"))
+            denied.setattr(private_instance_identity_store, "load_private_instance_identity", lookup)
+            await watcher.schedule_chroma_migrations(config)
+            assert lookup.called
+            scheduler.schedule_refresh.assert_not_called()
+
+        await watcher.sync(config)
+        scheduler.schedule_refresh.assert_called_once_with(
+            base_id,
+            config=effective,
+            runtime_paths=paths,
+            execution_identity=identity,
+            policy_agent="agent_a",
+        )
+    finally:
+        await watcher.stop()
+
+
+def _private_knowledge_index(
+    tmp_path: Path,
+) -> tuple[Config, RuntimePaths, str, ToolExecutionIdentity, knowledge_registry.PublishedIndexKey]:
     paths = test_runtime_paths(tmp_path)
     config = bind_runtime_paths(
         Config(
@@ -1828,6 +1951,58 @@ async def test_startup_rebuilds_released_private_chroma_storage(tmp_path: Path) 
         execution_identity=identity,
         create=True,
     )
+    return config, paths, base, identity, key
+
+
+@pytest.mark.asyncio
+async def test_startup_uses_private_chroma_marker_when_publication_is_unreadable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both startup passes can schedule a private rebuild even if the current publication cannot be read."""
+    config, paths, base, identity, key = _private_knowledge_index(tmp_path)
+    state_root = resolve_agent_storage("agent_a", config, paths, identity).state_root
+    released = (
+        state_root / "knowledge_db" / knowledge_indexing_config.storage_key_for_base(base, Path(key.knowledge_path))
+    )
+    released.mkdir(parents=True)
+    (released / "chroma.sqlite3").touch()
+    publication = publication_path(published_index_storage_path(key))
+    publication.parent.mkdir(parents=True, exist_ok=True)
+    publication.touch()
+    read_text = Path.read_text
+
+    def deny_publication(path: Path, *, encoding: str | None = None) -> str:
+        if path == publication:
+            raise PermissionError
+        return read_text(path, encoding=encoding)
+
+    monkeypatch.setattr(Path, "read_text", deny_publication)
+    discover = Mock(wraps=chroma_era_refreshes)
+    monkeypatch.setattr("mindroom.knowledge.watch.chroma_era_refreshes", discover)
+    scheduler = _RecordingScheduler()
+    watcher = KnowledgeSourceWatcher(scheduler, paths)
+    try:
+        await watcher.schedule_chroma_migrations(config)
+        scheduler.schedule_refresh.assert_called_once_with(
+            base,
+            config=config,
+            runtime_paths=paths,
+            execution_identity=identity,
+            policy_agent="agent_a",
+        )
+
+        await watcher.sync(config)
+        assert discover.call_count == 2
+        assert scheduler.schedule_refresh.call_count == 2
+    finally:
+        await watcher.stop()
+
+
+@pytest.mark.asyncio
+async def test_startup_rebuilds_released_private_chroma_storage(tmp_path: Path) -> None:
+    """Ignore linked old indexes, rebuild from source only, and never enqueue again after publication."""
+    config, paths, base, identity, key = _private_knowledge_index(tmp_path)
     source = Path(key.knowledge_path)
     source.mkdir(parents=True, exist_ok=True)
     (source / "note.md").write_text("Rebuild this workspace document", encoding="utf-8")
@@ -1839,11 +2014,11 @@ async def test_startup_rebuilds_released_private_chroma_storage(tmp_path: Path) 
     outside.mkdir()
     (outside / "chroma.sqlite3").write_bytes(b"not trusted data")
     released.symlink_to(outside, target_is_directory=True)
-    assert not chroma_era_refreshes(config, paths)
+    assert not chroma_era_refreshes(config, paths).refreshes
     released.unlink()
     released.mkdir()
     (released / "chroma.sqlite3").symlink_to(outside / "chroma.sqlite3")
-    assert not chroma_era_refreshes(config, paths)
+    assert not chroma_era_refreshes(config, paths).refreshes
     (released / "chroma.sqlite3").unlink()
     (released / "chroma.sqlite3").mkdir()
     (released / "indexing_settings.json").write_bytes(b"intentionally not JSON")
@@ -1912,16 +2087,7 @@ async def test_chroma_startup_schedules_verified_private_and_file_memory_refresh
         (1, orphan_memory.base_id, orphan_memory.config, unverified),
     ):
         key = resolve_published_index_key(base_id, config=effective, runtime_paths=paths, execution_identity=identity)
-        save_publication(
-            published_index_storage_path(key),
-            new_publication(
-                settings=replace(key.indexing_settings, vector_store=""),
-                collection="legacy",
-                indexed_count=count,
-                source_signature="published",
-                published_revision=None,
-            ),
-        )
+        _save_chroma_era_publication(published_index_storage_path(key), key.indexing_settings, indexed_count=count)
 
     scheduler = _RecordingScheduler()
     watcher = KnowledgeSourceWatcher(scheduler, paths)
@@ -1962,16 +2128,7 @@ async def test_queued_chroma_refresh_rechecks_the_agents_allowlist(
         assert memory is not None
         base_ids.append(memory.base_id)
         key = resolve_published_index_key(memory.base_id, config=memory.config, runtime_paths=paths)
-        save_publication(
-            published_index_storage_path(key),
-            new_publication(
-                settings=replace(key.indexing_settings, vector_store=""),
-                collection="legacy",
-                indexed_count=count,
-                source_signature="published",
-                published_revision=None,
-            ),
-        )
+        _save_chroma_era_publication(published_index_storage_path(key), key.indexing_settings, indexed_count=count)
     live = incoming = config
     scheduler = KnowledgeRefreshScheduler(
         max_concurrent_refreshes=1,
@@ -3892,7 +4049,7 @@ def test_embedder_prefixes_make_indexing_settings_incompatible(tmp_path: Path) -
 
 def test_legacy_empty_optional_filter_metadata_remains_compatible() -> None:
     """Legacy empty semantic filter keys normalize once when metadata is parsed."""
-    current = _test_indexing_settings()
+    current = fake_indexing_settings()
     legacy_metadata = current.to_metadata()
     legacy_metadata["include_patterns"] = ""
     del legacy_metadata["exclude_patterns"]
@@ -4097,7 +4254,7 @@ async def test_private_git_schedule_refresh_on_access_honors_poll_interval(
     )
     base_id = config.resolve_agent("helper").policy.private_knowledge_base_id
     assert base_id is not None
-    identity = _identity("@alice:localhost")
+    identity = requester_identity("@alice:localhost")
     key = resolve_published_index_key(
         base_id,
         config=config,
@@ -4167,7 +4324,7 @@ async def test_private_git_updated_refresh_preserves_execution_identity(
     )
     base_id = config.resolve_agent("helper").policy.private_knowledge_base_id
     assert base_id is not None
-    identity = _identity("@alice:localhost")
+    identity = requester_identity("@alice:localhost")
     key = resolve_published_index_key(
         base_id,
         config=config,
@@ -6543,7 +6700,7 @@ async def test_scheduled_refresh_subprocess_receives_config_snapshot(
         "docs",
         config=config,
         runtime_paths=runtime_paths,
-        execution_identity=_identity("@alice:localhost"),
+        execution_identity=requester_identity("@alice:localhost"),
     )
 
     assert captured_args[:3] == (sys.executable, "-m", "mindroom.knowledge.refresh_entrypoint")
@@ -7774,14 +7931,14 @@ def test_shared_knowledge_path_named_memory_stays_config_relative(tmp_path: Path
         "daily_memory",
         config=config,
         runtime_paths=runtime_paths,
-        execution_identity=_identity("@alice:localhost", agent_name="openclaw"),
+        execution_identity=requester_identity("@alice:localhost", agent_name="openclaw"),
         create=True,
     )
     spouse_key = resolve_published_index_key(
         "daily_memory",
         config=config,
         runtime_paths=runtime_paths,
-        execution_identity=_identity("@alice:localhost", agent_name="mindroom_spouse"),
+        execution_identity=requester_identity("@alice:localhost", agent_name="mindroom_spouse"),
         create=True,
     )
 
@@ -7814,7 +7971,7 @@ def test_shared_relative_knowledge_base_keeps_non_memory_path_config_relative(tm
         "docs",
         config=config,
         runtime_paths=runtime_paths,
-        execution_identity=_identity("@alice:localhost"),
+        execution_identity=requester_identity("@alice:localhost"),
         create=True,
     )
 
@@ -7841,7 +7998,7 @@ def test_shared_literal_dollar_path_stays_config_relative(tmp_path: Path) -> Non
         "daily_memory",
         config=config,
         runtime_paths=runtime_paths,
-        execution_identity=_identity("@alice:localhost"),
+        execution_identity=requester_identity("@alice:localhost"),
         create=True,
     )
 
@@ -7868,7 +8025,7 @@ def test_file_memory_agent_without_configured_file_path_keeps_shared_base_config
         "daily_memory",
         config=config,
         runtime_paths=runtime_paths,
-        execution_identity=_identity("@alice:localhost"),
+        execution_identity=requester_identity("@alice:localhost"),
         create=True,
     )
 
@@ -7896,8 +8053,8 @@ async def test_private_agent_knowledge_publishes_isolated_indexes(tmp_path: Path
     )
     base_id = config.resolve_agent("helper").policy.private_knowledge_base_id
     assert base_id is not None
-    identity_a = _identity("@alice:localhost")
-    identity_b = _identity("@bob:localhost")
+    identity_a = requester_identity("@alice:localhost")
+    identity_b = requester_identity("@bob:localhost")
     key_a = resolve_published_index_key(
         base_id,
         config=config,
@@ -7968,7 +8125,7 @@ async def test_private_agent_knowledge_schedules_refresh_when_source_changes(
     )
     base_id = config.resolve_agent("helper").policy.private_knowledge_base_id
     assert base_id is not None
-    identity = _identity("@alice:localhost")
+    identity = requester_identity("@alice:localhost")
     key = resolve_published_index_key(
         base_id,
         config=config,
@@ -8030,7 +8187,7 @@ def test_private_agent_knowledge_refresh_cooldowns_are_bounded(tmp_path: Path) -
     scheduler = _RecordingScheduler(refreshing=False)
 
     for index in range(max_entries + 40):
-        identity = _identity(f"@user{index}:localhost")
+        identity = requester_identity(f"@user{index}:localhost")
         resolve_published_index_key(
             base_id,
             config=config,
@@ -8083,7 +8240,7 @@ def test_private_index_read_path_cache_insertion_is_bounded(tmp_path: Path) -> N
     count = knowledge_registry._MAX_PRIVATE_PUBLISHED_INDEXES + 10
 
     for index in range(count):
-        identity = _identity(f"@user{index}:localhost")
+        identity = requester_identity(f"@user{index}:localhost")
         key = resolve_published_index_key(
             base_id,
             config=config,
@@ -8103,7 +8260,7 @@ def test_private_index_read_path_cache_insertion_is_bounded(tmp_path: Path) -> N
             base_id,
             config=config,
             runtime_paths=runtime_paths,
-            execution_identity=_identity(f"@user{index}:localhost"),
+            execution_identity=requester_identity(f"@user{index}:localhost"),
         )
         assert lookup.reader is not None
 
@@ -8140,7 +8297,7 @@ def test_cached_handle_rebuilds_after_dashboard_embedder_credential_rotation(
     manager.save_credentials("embedder", {"api_key": "old-key"})
     constructed_keys: list[str] = []
 
-    def capture_embedder(_config: Config, _runtime_paths: RuntimePaths) -> object:
+    def capture_embedder(_config: Config, _runtime_paths: RuntimePaths, **_kwargs: object) -> object:
         constructed_keys.append(get_embedder_api_key(_runtime_paths))
         return object()
 
@@ -8192,7 +8349,7 @@ def test_cached_handle_rebuilds_after_explicit_embedder_key_reload(
     _write_queryable_index_state(key, collection="explicit_key_rotation")
     constructed_keys: list[str] = []
 
-    def capture_embedder(config: Config, _runtime_paths: RuntimePaths) -> object:
+    def capture_embedder(config: Config, _runtime_paths: RuntimePaths, **_kwargs: object) -> object:
         constructed_keys.append(
             get_embedder_api_key(
                 _runtime_paths,
@@ -10086,7 +10243,7 @@ def test_lookalike_separator_refusal_names_no_url(separator: str) -> None:
 
 
 @pytest.mark.parametrize("separator", _LOOKALIKE_SEPARATORS)
-def test_git_auth_env_refuses_a_lookalike_separator_without_raising(separator: str, tmp_path: Path) -> None:
+def test_git_auth_env_refuses_a_lookalike_separator_without_raising(separator: str) -> None:
     """``_git_auth_env`` must be safe on its own, not because of when it is called.
 
     Every caller reaches it only after ``_persistable_remote_url`` has refused
@@ -10097,7 +10254,7 @@ def test_git_auth_env_refuses_a_lookalike_separator_without_raising(separator: s
     secret = "S3CR3T-CANARY"  # noqa: S105
     repo_url = f"https://user:{secret}{separator}example.com/org/repo.git"
 
-    assert knowledge_git_source_module._git_auth_env(repo_url, None, test_runtime_paths(tmp_path)) is None
+    assert knowledge_git_source_module._git_auth_env(repo_url, {}) is None
 
 
 @pytest.mark.parametrize("separator", ["\uff20", "\uff1a"])

@@ -71,7 +71,6 @@ from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.message_target import MessageTarget
 from mindroom.native_compaction import native_checkpoint_state
-from mindroom.prompts import COMPACTION_SUMMARY_PROMPT
 from mindroom.providers.assistant_turn import _stamp_model
 from mindroom.session_storage import store as store_module
 from mindroom.session_storage import summary_rows
@@ -83,7 +82,7 @@ from tests.authorization_helpers import (
 )
 from tests.fakes.request_sizing import PlainRequestSizing
 from tests.fakes.scripted_model import ScriptedModel
-from tests.fakes.summary_model import summary_model
+from tests.fakes.summary_model import formatted_summary, summary_model
 from tests.fakes.token_counter import fake_token_counter, quarter_tokens
 from tests.runtime_fixture_helpers import bind_runtime_paths, make_conversation_reader_mock, make_relation_lookup
 from tests.support.sessions import persist_session, seed_session, seed_session_row
@@ -154,13 +153,13 @@ def summary_tool_work(
     history_settings: ResolvedHistorySettings,
 ) -> tuple[list[dict[str, Any]], list[tuple[str, str]]]:
     """Return the tool calls, and each tool result's call ID and text, that a compaction summary of ``runs`` reads."""
-    text, _included = build_summary_input(
+    text = build_summary_input(
         previous_summary=None,
         compacted_runs=runs,
         max_input_tokens=100_000,
         history_settings=history_settings,
         token_estimator=quarter_tokens,
-    )
+    ).text
     calls = [call for block in re.findall(r"<tool_calls>\n(.*?)\n</tool_calls>", text) for call in json.loads(block)]
     results = re.findall(r'<message role="tool"[^>]*? tool_call_id="([^"]*)"[^>]*>\n(.*?)\n</message>', text, re.DOTALL)
     return calls, results
@@ -210,15 +209,16 @@ def _summarizer(
     name: str = "summary-model",
     fallback: SummaryModel | None = None,
     history_settings: ResolvedHistorySettings = _ALL_HISTORY_SETTINGS,
-    prompt: str = COMPACTION_SUMMARY_PROMPT,
+    prompt: str = "Summarize the conversation in plain text.",
     timeout_seconds: float = DEFAULT_COMPACTION_TIMEOUT_SECONDS,
     session_id: str = "session-1",
     scope: HistoryScope | None = None,
     on_usage: SummaryUsageRecorder | None = None,
 ) -> Summarizer:
-    """Return a summarizer for the test agent's scope, by default with the production summary prompt."""
+    """Return a summarizer for the test agent's scope, with a free-form summary prompt by default."""
     return Summarizer(
         model=SummaryModel(model or summary_model(), name, input_budget_tokens),
+        primary_input_budget_tokens=input_budget_tokens,
         fallbacks=(fallback,) if fallback is not None else (),
         prompt=prompt,
         timeout_seconds=timeout_seconds,
@@ -311,6 +311,8 @@ def _make_config(
                 ),
             },
             teams=teams or {},
+            # Sizing and lifecycle tests script free-form summaries with exact text and token counts.
+            prompts={"COMPACTION_SUMMARY_PROMPT": "Summarize the conversation in plain text."},
             defaults=DefaultsConfig(tools=[], compaction=defaults_compaction),
             models=(
                 models
@@ -839,7 +841,7 @@ class SummaryCalls:
         if self.fail:
             msg = "summary model unavailable"
             raise RuntimeError(msg)
-        return self.summary or f"SUMMARY-{len(self.inputs)}"
+        return self.summary or formatted_summary(f"SUMMARY-{len(self.inputs)}")
 
 
 def blank_pdf(pages: int, *, delete: int = 0, padding_bytes: int = 0) -> bytes:

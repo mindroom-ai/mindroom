@@ -15,6 +15,7 @@ from mindroom.file_locks import async_exclusive_file_lock
 from mindroom.tool_system.worker_routing import agent_scope_root_path
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from contextlib import AbstractAsyncContextManager
     from pathlib import Path
     from typing import TextIO
@@ -95,6 +96,25 @@ class PersonalRoomRecord(BaseModel):
     avatar_done: bool = False
     adoption: PersonalRoomAdoption | None = None
     initial_join_pending: bool = False
+
+    def matches_agent(self, agent_user_id: str) -> bool:
+        """Check the attested agent account, when the room was adopted."""
+        return self.adoption is None or self.adoption.agent_user_id == agent_user_id
+
+    def matches_identity(self, agent_user_id: str, creator_user_id: object, marker: Mapping[str, object]) -> bool:
+        """Compare the reported room creator and ownership marker with the record."""
+        adoption = self.adoption
+        return (
+            self.matches_agent(agent_user_id)
+            and creator_user_id == (agent_user_id if adoption is None else adoption.creator_user_id)
+            and marker.get("sender") == agent_user_id
+            and marker.get("content") == personal_room_ownership(self.user_id, agent_user_id)
+        )
+
+    def matches_join_and_history(self, join: Mapping[str, object], history: Mapping[str, object]) -> bool:
+        """Compare the join rule and history to the record, independent of access policy."""
+        expected = "invited" if self.adoption is None else self.adoption.expected_history_visibility
+        return join.get("join_rule") == "invite" and history.get("history_visibility") == expected
 
     @model_validator(mode="after")
     def require_adoption_room_id(self) -> PersonalRoomRecord:

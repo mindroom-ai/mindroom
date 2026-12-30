@@ -8,6 +8,7 @@ fresh turn's, not the model key.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import asdict, replace
 from functools import partial
@@ -20,7 +21,7 @@ from mindroom.approval.resume import with_resumed_turn_log_context
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, DebugConfig, DefaultsConfig
-from mindroom.delegation.state import DelegationState
+from mindroom.delegation.background import delegation_child
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest
 from mindroom.llm.request_context import REQUEST_ATTRIBUTION_FIELDS, RequestAttribution
@@ -34,7 +35,6 @@ from tests.delegation_helpers import (
     ScriptedAgents,
     _delegate_runtime_context,
     _runtime_paths,
-    _saved_approval_calls,
     approval_calls_for,
     approval_executor,
     registered_report_tool,
@@ -42,10 +42,10 @@ from tests.delegation_helpers import (
     respond_team,
     resume,
     resume_team,
-    stored_run,
 )
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, usage
 from tests.identity_helpers import entity_ids
+from tests.test_delegation_approval_ownership import _job_stack
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -79,7 +79,7 @@ def _config(paths: RuntimePaths) -> Config:
             defaults=DefaultsConfig(tools=[]),
             memory={"backend": "none"},
             tool_approval={"rules": [{"match": "write_report", "action": "require_approval"}]},
-            # These turns pause for approval and delegate through the native delegation driver.
+            # Run delegations inline; gated calls pause the turn.
             background_tool_jobs=BackgroundToolJobsConfig(enabled=False),
         ),
         "code",
@@ -193,46 +193,43 @@ async def test_a_resumed_delegated_child_attributes_its_requests_to_the_child_tu
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A child resumed by its parent's approval logs its own agent and session, as its fresh requests did."""
+    """A job approval resumes model requests under the child's own attribution."""
     paths = _runtime_paths(tmp_path)
     config = _config(paths)
+    config.background_tool_jobs.enabled = True
     identity = _identity("leader", "parent")
     log_dir = tmp_path / "llm-requests"
     leader = ScriptedModel(
         [
-            calls(
-                tool_call("run_subagent", "delegate-0", agent_name="code", task="Write the report"),
-                metrics=_billed(),
-            ),
+            calls(tool_call("run_subagent", "delegate", agent_name="code", task="Write"), metrics=_billed()),
             answer("Parent done.", _billed()),
         ],
     )
     code = ScriptedModel(
-        [calls(tool_call("write_report", "call-1"), metrics=_billed()), answer("Child done.", _billed())],
+        [calls(tool_call("write_report", "held"), metrics=_billed()), answer("Child done.", _billed())],
     )
     ScriptedAgents({"leader": _logged(leader, log_dir), "code": _logged(code, log_dir)}).install(monkeypatch)
-    options = {"config": config, "runtime_paths": paths, "identity": identity}
-
     with registered_report_tool(), capture_logs() as logs:
-        paused = await respond("leader", "Delegate", **options, run_id="parent-run", correlation_id=CORRELATION)
-        assert isinstance(paused, PausedAttempt)
-        state = DelegationState.from_metadata(stored_run("leader", "parent-run", **options).metadata)
-        [child] = state.children
-        approvals = _saved_approval_calls(state)
-        result = await resume(
-            approval_executor(config, paths),
-            paused,
-            approvals,
-            agent_name="leader",
-            **options,
-            decisions={call.tool_call_id: True for call in approvals},
-            correlation_id=CORRELATION,
-        )
-
-    assert isinstance(result, CompletedApprovalRun)
+        async with _job_stack(config, paths, monkeypatch, owner=identity) as jobs, asyncio.TaskGroup() as tasks:
+            replying = tasks.create_task(
+                respond(
+                    "leader",
+                    "Delegate",
+                    config=config,
+                    runtime_paths=paths,
+                    identity=identity,
+                    run_id="parent-run",
+                    correlation_id=CORRELATION,
+                ),
+            )
+            job, card = await jobs.next_card()
+            child = delegation_child(job)
+            await jobs.decide(card)
+    result = replying.result()
+    assert isinstance(result, str)
+    assert result.endswith("Parent done.")
     parent_turn = _turn("leader", "parent")
     child_turn = _turn("code", child.session_id)
-    # The parent's request, the child's until its pause, the child's resumed request, and the parent's continuation.
     expected = [parent_turn, child_turn, child_turn, parent_turn]
     assert _logged_attributions(log_dir, logs) == (expected, expected, expected)
 

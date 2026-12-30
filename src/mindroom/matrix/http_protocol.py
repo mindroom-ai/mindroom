@@ -20,13 +20,17 @@ from mindroom.matrix.encrypted_file import ENCRYPTED_FILE_KEY_ALGORITHM, ENCRYPT
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from mindroom.constants import RuntimePaths
+
 __all__ = [
     "DEFAULT_TIMEOUT_MS",
     "ERROR_CODES",
     "EXPIRY_GRACE_MS",
     "HELLO_TIMEOUT_MS",
+    "HTTP_CANCEL_TYPE",
     "HTTP_HELLO_REQUEST_TYPE",
     "HTTP_HELLO_RESPONSE_TYPE",
+    "HTTP_INGRESS_TYPES",
     "HTTP_PROTOCOL_VERSION",
     "HTTP_REQUEST_TYPE",
     "HTTP_RESPONSE_TYPE",
@@ -57,16 +61,20 @@ __all__ = [
     "encoded_json_size",
     "filter_request_headers",
     "filter_response_headers",
+    "matrix_http_enabled",
     "now_ms",
     "request_id_from_content",
     "validate_http_path",
 ]
 
 HTTP_PROTOCOL_VERSION = 1
+_MATRIX_HTTP_ENABLED_ENV = "MINDROOM_MATRIX_HTTP_ENABLED"
 HTTP_HELLO_REQUEST_TYPE = "io.mindroom.http.hello.request"
 HTTP_HELLO_RESPONSE_TYPE = "io.mindroom.http.hello.response"
 HTTP_REQUEST_TYPE = "io.mindroom.http.request"
 HTTP_RESPONSE_TYPE = "io.mindroom.http.response"
+HTTP_CANCEL_TYPE = "io.mindroom.http.cancel"
+HTTP_INGRESS_TYPES = frozenset({HTTP_HELLO_REQUEST_TYPE, HTTP_REQUEST_TYPE, HTTP_CANCEL_TYPE})
 MAX_INLINE_BODY_BYTES = 24_576
 MAX_ENVELOPE_JSON_BYTES = 40_960
 MAX_MXC_BODY_BYTES = 8 * 1024 * 1024
@@ -256,7 +264,7 @@ class _Envelope(_WireModel):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class HttpHelloRequest(_Envelope):
-    """Discover a room steward or one addressed agent joined to the room."""
+    """Discover the room steward or an eligible fallback, or probe one addressed agent."""
 
     scope: Literal["room", "agent"]
     room_id: str = Field(pattern=r"\A!", max_length=1024)
@@ -462,3 +470,8 @@ class HttpMatrixResponse(_BodyEnvelope):
         elif self.error is not None or self.headers is None or (has_body and self.status in NULL_BODY_STATUSES):
             raise HttpProtocolError("invalid_request")
         return self
+
+
+def matrix_http_enabled(runtime_paths: RuntimePaths) -> bool:
+    """Return whether this runtime advertises and answers the client API over Matrix."""
+    return runtime_paths.env_flag(_MATRIX_HTTP_ENABLED_ENV, default=True)

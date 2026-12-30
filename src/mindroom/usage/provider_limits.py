@@ -19,6 +19,7 @@ from mindroom.ai_policy import is_model_allowed
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.logging_config import get_logger
 from mindroom.model_defaults import CODEX_BASE_URL
+from mindroom.providers.claude_code.settings import ClaudeCodeTarget
 from mindroom.providers.key_checks import model_uses_probe_endpoint
 from mindroom.providers.openai.codex_auth import codex_login_owner, codex_login_status, shared_codex_home
 from mindroom.usage.limit_store import (
@@ -75,7 +76,7 @@ logger = get_logger(__name__)
 
 @dataclass(frozen=True, slots=True)
 class ProviderLimitAccount:
-    """One billing account's limit windows and 7-day token/cost summary.
+    """A billing account or usage-only provider group's 7-day token/cost summary and any quota windows.
 
     ``tokens_7d`` tracks ``TokenCounts.total_tokens``; ``token_mix_7d`` tracks processed tokens
     across all four mutually exclusive buckets, so its sum can exceed ``tokens_7d`` on
@@ -211,7 +212,7 @@ def _build_account(
     token_mix_7d: TokenMix | None = None,
     record_last_good: bool = True,
 ) -> ProviderLimitAccount:
-    last_good_key = (runtime_key, spec.id, spec.scope_key)
+    last_good_key = (runtime_key, spec.provider if spec.probe_kind == "claude_code" else spec.id, spec.scope_key)
     chosen: ProbeResult | None = None
     if probe.succeeded:
         if record_last_good:
@@ -280,8 +281,10 @@ async def _probe_codex_account(
     *,
     force_refresh: bool,
 ) -> ProbeResult:
+    target = account.target
+    assert target is None or isinstance(target, str)
     if not account.managed_credentials:
-        return await probe_codex(account.target, now)
+        return await probe_codex(target, now)
     try:
         manager = get_runtime_credentials_manager(paths)
     except (OSError, ValueError):
@@ -289,17 +292,17 @@ async def _probe_codex_account(
     current = format_utc_iso(now)
     if (
         not force_refresh
-        and account.target is not None
+        and target is not None
         and (passive := _passive_as_probe(account, fresh_only=True)) is not None
         and passive.windows
         and passive.observed_at is not None
         and timedelta(0) <= now - passive.observed_at < CODEX_PASSIVE_FRESHNESS
         and all(w.resets_at is not None and w.resets_at > current for w in passive.windows)
     ):
-        if await asyncio.to_thread(_codex_login_matches, account.target, account.scope_key, manager):
+        if await asyncio.to_thread(_codex_login_matches, target, account.scope_key, manager):
             return passive
         return ProbeResult(unavailable_reason="not_signed_in")
-    result = await probe_codex(account.target, now, credentials_manager=manager, expected_scope=account.scope_key)
+    result = await probe_codex(target, now, credentials_manager=manager, expected_scope=account.scope_key)
     if result.succeeded:
         record_codex_windows(
             account.scope_key,
@@ -334,8 +337,10 @@ async def _probe_account(
     if account.probe_kind == "codex":
         return await _probe_codex_account(account, now, paths, force_refresh=force_refresh)
     if account.probe_kind == "claude_code":
+        assert isinstance(account.target, ClaudeCodeTarget)
         return await probe_claude_code(account.target, now)
     if account.probe_kind == "openrouter":
+        assert account.target is None or isinstance(account.target, str)
         return await probe_openrouter(account.target, now)
     return ProbeResult(plan="Pay-as-you-go", account_label="Pay-as-you-go", observed_at=now, succeeded=True)
 
@@ -433,6 +438,26 @@ async def _compute_snapshot(
         )
         for spec, probe in zip(specs, probe_results, strict=True)
     )
+    # These rows reuse the v1 account shape but have no quota metadata or probe target.
+    accounts += tuple(
+        ProviderLimitAccount(
+            id=account_id,
+            provider=provider,
+            display_name=provider,
+            account_label=None,
+            plan=None,
+            model_keys=(),
+            windows=(),
+            unavailable_reason=None,
+            checked_at=None,
+            stale=False,
+            tokens_7d=attribution.tokens_by_account[account_id],
+            cost_usd_7d=(cost := attribution.cost_by_account[account_id]),
+            cost_estimated=cost is not None,
+            token_mix_7d=attribution.mix_by_account.get(account_id),
+        )
+        for account_id, provider in attribution.usage_only_providers.items()
+    )
     snapshot = ProviderUsageSnapshot(
         checked_at=format_utc_iso(current_utc),
         partial=usage_scan is None,
@@ -496,11 +521,23 @@ def _encoded_size(payload: Mapping[str, object]) -> int:
     return len(json.dumps(payload).encode("utf-8"))
 
 
+def _fold_evicted_usage(payload: dict[str, object], account: object) -> None:
+    if not isinstance(account, dict):
+        return
+    if isinstance(tokens := account.get("tokens_7d"), int) and tokens:
+        base_tokens = payload.get("unattributed_tokens_7d")
+        payload["unattributed_tokens_7d"] = (base_tokens if isinstance(base_tokens, int) else 0) + tokens
+    if isinstance(cost := account.get("cost_usd_7d"), (int, float)):
+        base_cost = payload.get("unattributed_cost_usd_7d")
+        payload["unattributed_cost_usd_7d"] = round((base_cost if isinstance(base_cost, (int, float)) else 0) + cost, 4)
+
+
 def fit_to_device_budget(payload: dict[str, object], max_bytes: int = 48_000) -> dict[str, object]:
     """Fit a serialized snapshot under ``max_bytes`` UTF-8 by shedding rich analytics, ``daily_7d``, then ``model_keys``.
 
     Stripping optional additive rich analytics (stage 1) leaves ``partial`` unchanged; ``partial`` flips to ``True``
     only once core payload fields (``daily_7d``, ``model_keys``, or ``accounts``) are dropped.
+    Evicted accounts' seven-day totals are folded into Unattributed.
     """
     result = copy.deepcopy(payload)
     if _encoded_size(result) <= max_bytes:
@@ -527,5 +564,5 @@ def fit_to_device_budget(payload: dict[str, object], max_bytes: int = 48_000) ->
                 break
             longest["model_keys"].pop()
         while _encoded_size(result) > max_bytes and accounts:
-            accounts.pop()
+            _fold_evicted_usage(result, accounts.pop())
     return result

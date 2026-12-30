@@ -182,6 +182,7 @@ def serve_conversation_reader(
     *,
     room_id: str = "!test:localhost",
     thread_id: str | None = None,
+    hydration_truncated: bool = False,
 ) -> None:
     """Point one stub reader at these messages, as the projection would serve them."""
     page = ConversationPage(
@@ -201,6 +202,7 @@ def serve_conversation_reader(
         ),
         refresh_pending=(),
         next_cursor=None,
+        hydration_truncated=hydration_truncated,
     )
     reader.read.return_value = page
     reader.read_strict.return_value = page

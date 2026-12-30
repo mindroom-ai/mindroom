@@ -199,7 +199,7 @@ class Mem0MemoryBackend:
         metadata = dict(metadata or {})
         metadata["agent"] = ctx.agent_name
         messages = [{"role": "user", "content": content}]
-        health_recorder = capture_embedder_health_recorder()
+        health_recorder = capture_embedder_health_recorder(ctx.config)
 
         async def add_memory() -> None:
             memory = await self.create_memory(scope.root, ctx.config, runtime_paths=ctx.runtime_paths)
@@ -227,9 +227,8 @@ class Mem0MemoryBackend:
     ) -> MemorySearchOutcome:
         """Search mem0 memories visible to an agent: its own store, then its teams' scopes in the one team store.
 
-        Mem0 builds its own internal embedder, so passive health recording in
-        MindRoom's embedder never sees this traffic: the backend records the
-        outcome itself. Mem0's search embeds the query without swallowing
+        The backend records health for all Mem0 providers, including those that
+        do not use MindRoom's strict embedder. Mem0's search embeds the query without swallowing
         (verified against mem0ai 2.2.1), so a completed search proves the
         embedder round-tripped and a propagated provider error classifies
         into a degraded outcome instead of raising. Policy denials also degrade
@@ -239,7 +238,7 @@ class Mem0MemoryBackend:
         each released before the next is built, because each Mem0 instance builds
         its own embedder, which for a local model is a full copy of that model.
         """
-        health_recorder = capture_embedder_health_recorder()
+        health_recorder = capture_embedder_health_recorder(ctx.config)
         results: list[MemoryResult] = []
         degraded_reason: str | None = None
         for store in _visible_stores(ctx):
@@ -278,7 +277,7 @@ class Mem0MemoryBackend:
 
     async def update(self, ctx: MemoryCallContext, memory_id: str, content: str) -> None:
         """Update one mem0 memory of a scope the agent reads."""
-        health_recorder = capture_embedder_health_recorder()
+        health_recorder = capture_embedder_health_recorder(ctx.config)
 
         async def update_memory() -> None:
             if (found := await self._find(ctx, memory_id)) is None:
@@ -321,7 +320,7 @@ class Mem0MemoryBackend:
             scope = MemoryScope(team_user_id(caller), team_memory_root(ctx.runtime_paths))
             metadata.update(is_team=True, team_members=list(caller))
             log_context = {"team_id": scope.user_id}
-        health_recorder = capture_embedder_health_recorder()
+        health_recorder = capture_embedder_health_recorder(ctx.config)
         try:
             memory = await self.create_memory(scope.root, ctx.config, runtime_paths=ctx.runtime_paths)
         except AIPolicyError:

@@ -9,7 +9,7 @@ import re
 import shutil
 import stat
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, cast
 
@@ -19,14 +19,12 @@ from mindroom.constants import config_relative_path, resolve_config_relative_pat
 from mindroom.logging_config import get_logger
 from mindroom.path_confinement import open_directory_within_root, open_regular_file_at, open_regular_file_within_root
 from mindroom.tool_system.worker_routing import (
-    normalize_worker_key_part,
     resolved_worker_key_scope,
     shared_storage_root,
-    worker_key_agent_name,
     worker_log_id,
     written_by_other_workers,
 )
-from mindroom.workers.backends._dedicated_worker_common import stable_json_digest
+from mindroom.workers.backends._dedicated_worker_common import agent_names_addressed_by_worker_key, stable_json_digest
 from mindroom.workers.worker_retirement import open_worker_state_root
 from mindroom.workspaces import (
     iter_local_copy_source_entries,
@@ -39,7 +37,6 @@ if TYPE_CHECKING:
 
     from mindroom.agent_policy import ResolvedAgentPolicy
     from mindroom.constants import RuntimePaths
-    from mindroom.tool_system.worker_routing import WorkerScope
     from mindroom.workers.backends.docker_config import DockerWorkerBackendConfig
     from mindroom.workers.backends.local import LocalWorkerStatePaths
     from mindroom.workers.models import WorkerLaunchConfig
@@ -117,11 +114,10 @@ def _directory_state_fingerprint(path: Path) -> str:
     root_stat = path.stat()
     state_entries = [f"root-dir::{_mode_bits(root_stat.st_mode)}"]
     for asset_path, relative_path in iter_local_copy_source_entries(path):
-        stat = asset_path.stat()
-        kind = "dir" if asset_path.is_dir() else "file"
-        size = 0 if asset_path.is_dir() else stat.st_size
+        status = os.stat(asset_path)  # noqa: PTH116 - source names are strings
+        kind, size = ("dir", 0) if stat.S_ISDIR(status.st_mode) else ("file", status.st_size)
         state_entries.append(
-            f"{kind}:{relative_path.as_posix()}:{size}:{stat.st_mtime_ns}:{_mode_bits(stat.st_mode)}",
+            f"{kind}:{relative_path}:{size}:{status.st_mtime_ns}:{_mode_bits(status.st_mode)}",
         )
     return hashlib.sha256("\0".join(state_entries).encode("utf-8")).hexdigest()
 
@@ -151,13 +147,13 @@ def _compute_path_contents_hash(host_path: Path) -> str:
             root_stat = resolved_host_path.stat()
             hasher.update(f"root-dir:{_mode_bits(root_stat.st_mode)}\0".encode())
             for asset_path, relative_path in iter_local_copy_source_entries(resolved_host_path):
-                asset_stat = asset_path.stat()
-                if asset_path.is_dir():
-                    hasher.update(f"dir:{relative_path.as_posix()}:{_mode_bits(asset_stat.st_mode)}\0".encode())
+                asset_stat = os.stat(asset_path)  # noqa: PTH116 - source names are strings
+                if stat.S_ISDIR(asset_stat.st_mode):
+                    hasher.update(f"dir:{relative_path}:{_mode_bits(asset_stat.st_mode)}\0".encode())
                     continue
 
-                hasher.update(f"file:{relative_path.as_posix()}:{_mode_bits(asset_stat.st_mode)}\0".encode())
-                with asset_path.open("rb") as f:
+                hasher.update(f"file:{relative_path}:{_mode_bits(asset_stat.st_mode)}\0".encode())
+                with open(asset_path, "rb") as f:  # noqa: PTH123 - walker already returns native path strings
                     while True:
                         chunk = f.read(1024 * 1024)
                         if not chunk:
@@ -190,7 +186,7 @@ def _remove_path(path: Path) -> None:
 
 def _copy_file_from(source_fd: int, destination: Path) -> None:
     status = os.fstat(source_fd)
-    with os.fdopen(os.dup(source_fd), "rb") as source, destination.open("wb") as output:
+    with os.fdopen(source_fd, "rb", closefd=False) as source, destination.open("wb") as output:
         shutil.copyfileobj(source, output)
         os.fchmod(output.fileno(), _mode_bits(status.st_mode))
         os.utime(output.fileno(), ns=(status.st_atime_ns, status.st_mtime_ns))
@@ -230,6 +226,49 @@ class _DockerProjectedConfig:
     projected_yaml: str
     assets: tuple[_DockerProjectedConfigAsset, ...]
     ready: bool
+
+
+@dataclass(slots=True)
+class _ProjectedAssets:
+    """The assets collected so far for one projection, each under its own relative path."""
+
+    relative_paths_by_host: dict[Path, PurePosixPath] = field(default_factory=dict)
+    host_paths_by_relative: dict[PurePosixPath, Path] = field(default_factory=dict)
+    entries: list[_DockerProjectedConfigAsset] = field(default_factory=list)
+
+    def add(self, host_path: Path, suggested_relative_path: PurePosixPath) -> PurePosixPath:
+        """Return the relative path chosen for one host path; a missing path gets no entry to copy."""
+        # Assets are recorded and later copied by this lexical path, never its resolved target.
+        resolved_host_path = Path(os.path.normpath(host_path.expanduser().absolute()))
+        if resolved_host_path.exists():
+            _validated_asset_host_path(resolved_host_path)
+        existing_relative_path = self.relative_paths_by_host.get(resolved_host_path)
+        if existing_relative_path is not None:
+            return existing_relative_path
+
+        relative_path = suggested_relative_path
+        suffix_counter = 0
+        while True:
+            existing_host_path = self.host_paths_by_relative.get(relative_path)
+            if existing_host_path is None or existing_host_path == resolved_host_path:
+                break
+            suffix_source = str(resolved_host_path) if suffix_counter == 0 else f"{resolved_host_path}:{suffix_counter}"
+            relative_path = _projection_path_with_suffix(
+                suggested_relative_path,
+                suffix=_projection_hash(suffix_source),
+            )
+            suffix_counter += 1
+
+        self.relative_paths_by_host[resolved_host_path] = relative_path
+        self.host_paths_by_relative[relative_path] = resolved_host_path
+        if resolved_host_path.exists():
+            self.entries.append(
+                _DockerProjectedConfigAsset(
+                    host_path=resolved_host_path,
+                    relative_path=relative_path,
+                ),
+            )
+        return relative_path
 
 
 class DockerProjectionManager:
@@ -283,9 +322,7 @@ class DockerProjectionManager:
         # The launch's mapping is shared by every worker, and projection rewrites it in place.
         config_data = cast("dict[str, object]", copy.deepcopy(launch.config_data))
         resolved_agent_policies = launch.agent_policies
-        asset_paths_by_host: dict[Path, PurePosixPath] = {}
-        host_paths_by_relative_asset_path: dict[PurePosixPath, Path] = {}
-        assets: list[_DockerProjectedConfigAsset] = []
+        assets = _ProjectedAssets()
         projected_agent_names = self._projected_agent_names(
             worker_key=worker_key,
             resolved_agent_policies=resolved_agent_policies,
@@ -300,8 +337,6 @@ class DockerProjectionManager:
             worker_key,
             projected_agent_names=projected_agent_names,
             projected_knowledge_base_ids=projected_knowledge_base_ids,
-            asset_paths_by_host=asset_paths_by_host,
-            host_paths_by_relative_asset_path=host_paths_by_relative_asset_path,
             assets=assets,
             storage_mounts=storage_mounts,
         )
@@ -322,7 +357,7 @@ class DockerProjectionManager:
                     "kind": "dir" if asset.is_directory else "file",
                     "content_hash": self._asset_contents_hash(asset.host_path),
                 }
-                for asset in assets
+                for asset in assets.entries
             ],
         }
         projection_hash = stable_json_digest(projection_manifest)[:12]
@@ -330,15 +365,14 @@ class DockerProjectionManager:
         projection = _DockerProjectedConfig(
             root=projection_dir,
             projected_yaml=projected_yaml,
-            assets=tuple(assets),
+            assets=tuple(assets.entries),
             ready=False,
         )
-        projection = replace(projection, ready=self._projection_ready(projection))
         if materialize:
             self._write_projected_config(projection)
             self._prune_projected_configs(paths, keep=projection.root)
             return replace(projection, ready=True)
-        return projection
+        return replace(projection, ready=self._projection_ready(projection))
 
     def _worker_projected_configs_root(self, paths: LocalWorkerStatePaths) -> Path:
         """Return the directory containing one worker root's projected config snapshots."""
@@ -432,32 +466,17 @@ class DockerProjectionManager:
         *,
         projected_agent_names: tuple[str, ...] | None,
         projected_knowledge_base_ids: tuple[str, ...] | None,
-        asset_paths_by_host: dict[Path, PurePosixPath],
-        host_paths_by_relative_asset_path: dict[PurePosixPath, Path],
-        assets: list[_DockerProjectedConfigAsset],
+        assets: _ProjectedAssets,
         storage_mounts: Sequence[tuple[Path, str, bool]] = (),
     ) -> None:
-        self._rewrite_projected_plugin_paths(
-            config_data,
-            asset_paths_by_host,
-            host_paths_by_relative_asset_path,
-            assets,
-        )
+        self._rewrite_projected_plugin_paths(config_data, assets)
         self._rewrite_projected_knowledge_paths(
             config_data,
             projected_knowledge_base_ids,
-            asset_paths_by_host,
-            host_paths_by_relative_asset_path,
             assets,
             storage_mounts=storage_mounts,
         )
-        self._rewrite_projected_agent_paths(
-            config_data,
-            projected_agent_names,
-            asset_paths_by_host,
-            host_paths_by_relative_asset_path,
-            assets,
-        )
+        self._rewrite_projected_agent_paths(config_data, projected_agent_names, assets)
         if worker_key is not None:
             self._rewrite_unscoped_default_worker_scope(config_data, worker_key)
 
@@ -502,37 +521,12 @@ class DockerProjectionManager:
         if worker_key is None:
             return None
 
-        worker_scope = resolved_worker_key_scope(worker_key)
-        if worker_scope is None:
+        if resolved_worker_key_scope(worker_key) is None:
             msg = f"Unsupported worker key for projected agent selection: {worker_log_id(worker_key)}"
             raise WorkerBackendError(msg)
-        if worker_scope == "user":
-            user_scoped_agent_names = tuple(
-                agent_name
-                for agent_name, policy in resolved_agent_policies.items()
-                if policy.effective_execution_scope == "user"
-            )
-            if user_scoped_agent_names:
-                return user_scoped_agent_names
-            if not resolved_agent_policies:
-                return None
-            msg = f"Worker key does not match any configured agent policy: {worker_log_id(worker_key)}"
-            raise WorkerBackendError(msg)
-
-        matching_agent_names = tuple(
-            agent_name
-            for agent_name, policy in resolved_agent_policies.items()
-            if self._worker_key_targets_agent(
-                worker_key,
-                agent_name=agent_name,
-                worker_scope=policy.effective_execution_scope,
-            )
-        )
-        if len(matching_agent_names) > 1:
-            msg = f"Worker '{worker_log_id(worker_key)}' has an ambiguous normalized agent name."
-            raise WorkerBackendError(msg)
-        if matching_agent_names:
-            return (matching_agent_names[0],)
+        agent_names = agent_names_addressed_by_worker_key(worker_key, resolved_agent_policies)
+        if agent_names:
+            return agent_names
         if not resolved_agent_policies:
             return None
         msg = f"Worker key does not match any configured agent policy: {worker_log_id(worker_key)}"
@@ -573,29 +567,7 @@ class DockerProjectionManager:
                 projected_knowledge_base_ids.append(private_knowledge_base_id)
         return _ordered_unique_nonempty_strings(projected_knowledge_base_ids)
 
-    def _worker_key_targets_agent(
-        self,
-        worker_key: str,
-        *,
-        agent_name: str,
-        worker_scope: WorkerScope | None,
-    ) -> bool:
-        expected_scope = "unscoped" if worker_scope is None else worker_scope
-        actual_scope = resolved_worker_key_scope(worker_key)
-        if actual_scope not in {expected_scope, "user_agent"}:
-            return False
-        encoded_agent_name = worker_key_agent_name(worker_key)
-        if encoded_agent_name is None:
-            return False
-        return encoded_agent_name == normalize_worker_key_part(agent_name)
-
-    def _rewrite_projected_plugin_paths(
-        self,
-        config_data: dict[str, object],
-        asset_paths_by_host: dict[Path, PurePosixPath],
-        host_paths_by_relative_asset_path: dict[PurePosixPath, Path],
-        assets: list[_DockerProjectedConfigAsset],
-    ) -> None:
+    def _rewrite_projected_plugin_paths(self, config_data: dict[str, object], assets: _ProjectedAssets) -> None:
         raw_plugins = config_data.get("plugins")
         if not isinstance(raw_plugins, list):
             return
@@ -616,8 +588,6 @@ class DockerProjectionManager:
                     "plugins",
                     f"{index:02d}-{_projection_display_name(host_path, fallback=raw_plugin_path)}",
                 ),
-                asset_paths_by_host=asset_paths_by_host,
-                host_paths_by_relative_asset_path=host_paths_by_relative_asset_path,
                 assets=assets,
             )
             # Config accepts either `- ./plugin` or `- path: ./plugin`.
@@ -641,9 +611,7 @@ class DockerProjectionManager:
         self,
         config_data: dict[str, object],
         projected_knowledge_base_ids: tuple[str, ...] | None,
-        asset_paths_by_host: dict[Path, PurePosixPath],
-        host_paths_by_relative_asset_path: dict[PurePosixPath, Path],
-        assets: list[_DockerProjectedConfigAsset],
+        assets: _ProjectedAssets,
         storage_mounts: Sequence[tuple[Path, str, bool]] = (),
     ) -> None:
         raw_knowledge_bases = config_data.get("knowledge_bases")
@@ -669,8 +637,6 @@ class DockerProjectionManager:
             knowledge_base["path"] = self._projected_path_value(
                 host_path,
                 projected_path,
-                asset_paths_by_host=asset_paths_by_host,
-                host_paths_by_relative_asset_path=host_paths_by_relative_asset_path,
                 assets=assets,
                 storage_mounts=storage_mounts,
             )
@@ -706,9 +672,7 @@ class DockerProjectionManager:
         self,
         config_data: dict[str, object],
         projected_agent_names: tuple[str, ...] | None,
-        asset_paths_by_host: dict[Path, PurePosixPath],
-        host_paths_by_relative_asset_path: dict[PurePosixPath, Path],
-        assets: list[_DockerProjectedConfigAsset],
+        assets: _ProjectedAssets,
     ) -> None:
         raw_agents = config_data.get("agents")
         if not isinstance(raw_agents, dict):
@@ -723,22 +687,13 @@ class DockerProjectionManager:
             agent = cast("dict[str, object]", raw_agent)
             safe_agent_name = _safe_projection_name(agent_name)
             agent_dir = PurePosixPath(_PROJECTED_ASSETS_DIRNAME, "agents", safe_agent_name)
-            self._rewrite_projected_private_template_dir(
-                agent,
-                agent_dir,
-                asset_paths_by_host=asset_paths_by_host,
-                host_paths_by_relative_asset_path=host_paths_by_relative_asset_path,
-                assets=assets,
-            )
+            self._rewrite_projected_private_template_dir(agent, agent_dir, assets)
 
     def _rewrite_projected_private_template_dir(
         self,
         raw_agent: dict[str, object],
         agent_dir: PurePosixPath,
-        *,
-        asset_paths_by_host: dict[Path, PurePosixPath],
-        host_paths_by_relative_asset_path: dict[PurePosixPath, Path],
-        assets: list[_DockerProjectedConfigAsset],
+        assets: _ProjectedAssets,
     ) -> None:
         raw_private = raw_agent.get("private")
         if not isinstance(raw_private, dict):
@@ -753,8 +708,6 @@ class DockerProjectionManager:
         private_config["template_dir"] = self._projected_path_value(
             host_path,
             agent_dir / "private" / "template_dir",
-            asset_paths_by_host=asset_paths_by_host,
-            host_paths_by_relative_asset_path=host_paths_by_relative_asset_path,
             assets=assets,
         )
 
@@ -778,9 +731,7 @@ class DockerProjectionManager:
         host_path: Path,
         suggested_relative_path: PurePosixPath,
         *,
-        asset_paths_by_host: dict[Path, PurePosixPath],
-        host_paths_by_relative_asset_path: dict[PurePosixPath, Path],
-        assets: list[_DockerProjectedConfigAsset],
+        assets: _ProjectedAssets,
         storage_mounts: Sequence[tuple[Path, str, bool]] = (),
     ) -> str:
         # Mutable agent data already mounted into the worker must not enter the
@@ -791,52 +742,4 @@ class DockerProjectionManager:
             if lexical_host_path.is_relative_to(local_root):
                 relative = lexical_host_path.relative_to(local_root)
                 return str(PurePosixPath(worker_root).joinpath(*relative.parts))
-        relative_path = self._projected_asset_path(
-            lexical_host_path,
-            suggested_relative_path,
-            asset_paths_by_host=asset_paths_by_host,
-            host_paths_by_relative_asset_path=host_paths_by_relative_asset_path,
-            assets=assets,
-        )
-        return _projected_config_value(relative_path)
-
-    def _projected_asset_path(
-        self,
-        host_path: Path,
-        suggested_relative_path: PurePosixPath,
-        *,
-        asset_paths_by_host: dict[Path, PurePosixPath],
-        host_paths_by_relative_asset_path: dict[PurePosixPath, Path],
-        assets: list[_DockerProjectedConfigAsset],
-    ) -> PurePosixPath:
-        # Assets are recorded and later copied by this lexical path, never its resolved target.
-        resolved_host_path = Path(os.path.normpath(host_path.expanduser().absolute()))
-        if resolved_host_path.exists():
-            _validated_asset_host_path(resolved_host_path)
-        existing_relative_path = asset_paths_by_host.get(resolved_host_path)
-        if existing_relative_path is not None:
-            return existing_relative_path
-
-        relative_path = suggested_relative_path
-        suffix_counter = 0
-        while True:
-            existing_host_path = host_paths_by_relative_asset_path.get(relative_path)
-            if existing_host_path is None or existing_host_path == resolved_host_path:
-                break
-            suffix_source = str(resolved_host_path) if suffix_counter == 0 else f"{resolved_host_path}:{suffix_counter}"
-            relative_path = _projection_path_with_suffix(
-                suggested_relative_path,
-                suffix=_projection_hash(suffix_source),
-            )
-            suffix_counter += 1
-
-        asset_paths_by_host[resolved_host_path] = relative_path
-        host_paths_by_relative_asset_path[relative_path] = resolved_host_path
-        if resolved_host_path.exists():
-            assets.append(
-                _DockerProjectedConfigAsset(
-                    host_path=resolved_host_path,
-                    relative_path=relative_path,
-                ),
-            )
-        return relative_path
+        return _projected_config_value(assets.add(lexical_host_path, suggested_relative_path))

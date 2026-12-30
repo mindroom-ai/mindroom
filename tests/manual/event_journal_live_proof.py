@@ -41,7 +41,8 @@ import nio
 from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.matrix.conversation_hydration import ConversationHydrator
-from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.matrix.journal_ingress import _inbound_event
+from mindroom.matrix.projected_events import projected_event
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
 if TYPE_CHECKING:
@@ -495,8 +496,7 @@ async def prove_deterministic_retry(
     recorded it" harmless -- and the second half of this proof is where that
     stops being true. Servers scope the deduplication to the sending device,
     so it survives a restart that keeps its login and not one that does not.
-    The outbox records the sending device for exactly this reason, and
-    delivery reads the room instead of resending when it has changed.
+    MindRoom refuses to start with another device for exactly this reason.
     """
     client = account.client
     turn_id = f"live-{secrets.token_hex(4)}"
@@ -520,9 +520,7 @@ async def prove_deterministic_retry(
 
     # The same user, a second device. A different account would also produce
     # a second event, but it would prove nothing about a re-login: the sender
-    # differs, so the server has no reason to collapse it either way. What
-    # MindRoom restarts into is this -- one account, one room, a new device
-    # holding transaction IDs the old one minted.
+    # differs, so the server has no reason to collapse it either way.
     relogged_in = await _login_another_device(account)
     try:
         third = await _send(
@@ -601,7 +599,7 @@ async def _admit_from_server(
     kind = EventKind.REDACTION if isinstance(event, nio.RedactionEvent) else EventKind.MESSAGE
     await store.admit(
         _inbound_event(room_id, event, kind, EventClass.ACTIONABLE),
-        _projected_event(room_id, event, kind, self_sender=client.user_id),
+        projected_event(room_id, event),
     )
     await store.settle(event_id)
 

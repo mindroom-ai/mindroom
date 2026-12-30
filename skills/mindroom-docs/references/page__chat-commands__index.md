@@ -12,6 +12,7 @@ This page lists the built-in commands and covers `/help`, `/hi`, `/config`, and 
 | `/help [topic]` | Get help on commands or a specific topic | [`/help`](#help) |
 | `/hi` | Show the welcome message again | [`/hi`](#hi) |
 | `/goal [task\|pause\|resume\|clear]` | Start, inspect, pause, resume, or clear a persistent goal | [`/goal`](#goal) |
+| `/now [<status> [45m\|2h\|1d]\|clear]` | Show, set, or clear what you are up to for a while, so your agents know | [Personal Status](https://docs.mindroom.chat/tools/matrix-and-attachments/#personal-status) |
 | `/list_schedules` | List pending scheduled tasks | [Scheduling](https://docs.mindroom.chat/scheduling/#list_schedules) |
 | `/cancel_schedule <id>` | Cancel a scheduled task | [Scheduling](https://docs.mindroom.chat/scheduling/#cancel_schedule) |
 | `/jobs` | List the background jobs running in this thread, or in the whole room when sent outside any thread | [Background jobs](https://docs.mindroom.chat/tools/agent-orchestration/#background-jobs) |
@@ -86,7 +87,8 @@ An agent can also propose `start_goal` for your explicit approval.
 Normal tool approvals still apply.
 Your follow-ups to the same agent or team continue the goal without changing the objective.
 The owner can call `complete_goal` with an outcome, `wait_goal` to wait without spending tokens, or `pause_goal` to require an explicit resume.
-A waiting goal wakes on your reply or, in a thread, an eligible scheduled check, trigger, or background job for you and that owner.
+If the owner asks for input and waits for your reply, answer it in the same conversation to continue the original goal without `/goal resume` or granting tool approval.
+An event wait ends on your reply or, in a thread, an eligible scheduled check, trigger, or background job for you and that owner.
 `defaults.max_automatic_wakes` limits automated wakes per start or resume (default 10); exceeding it pauses the goal.
 
 - `/goal` shows the objective, owner, requester, status and wake count.
@@ -98,7 +100,7 @@ A waiting goal wakes on your reply or, in a thread, an eligible scheduled check,
 Only the requester can resume; room and platform administrators can also pause or clear.
 Use the controls above to stop work reliably; ordinary messages are conversation, not commands.
 The words `pause`, `resume`, `clear`, `edit` and `done` are reserved at the start of a task.
-Only starting or resuming calls a model.
+Of the `/goal` commands, only starting or resuming calls a model.
 
 ## `/hi`
 

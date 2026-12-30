@@ -18,9 +18,10 @@ This page also covers automatic thread summaries.
 - [`react`] - Add an emoji reaction to a message in the current room, and do nothing else.
 - [`email_invite`] - Invite people to the current room by email, after someone who may invite approves.
 - [`reminders`](#reminders) - Get a private reminder about a Matrix message.
+- [`personal_status`](#personal-status) - Let an agent set what you are up to for a while.
 - [`thread_model`](https://docs.mindroom.chat/configuration/models/#thread_model) - List models or show, switch, and reset the current thread's model override.
 - [`matrix_api`] - Low-level Matrix event, state, redaction, and search calls with explicit IDs.
-- [`matrix_user`] - Read Matrix as a personal agent's owner and, when they ask, write as them.
+- [`matrix_user`] - Read Matrix as the requester and, when they ask, write as them.
 - [`attachments`](https://docs.mindroom.chat/attachments/#the-attachments-tool) - List, inspect, and register attachment IDs for later tool calls.
 
 None of these tools has tool-specific configuration fields except [`matrix_voice_message`].
@@ -56,6 +57,21 @@ Reminders belong to the requester and arrive in a private encrypted direct messa
   Supply notes yourself rather than having the agent copy from the source message.
   Shared-room replies hide notes, and creating or updating a reminder for another room there also hides its source details.
 - `cancel` uses the `reminder_id` to cancel your pending reminder.
+
+## Personal Status
+
+Tell your agents "on my way", "tired" or "focus mode" once, and every agent and team that answers your messages takes it into account until it ends.
+
+- `/now` shows your status, `/now on my way 45m` sets it, and `/now clear` removes it.
+  The length can be `45m`, `2h`, `1h30m` or `1d`, from 1 minute to 7 days; without one the status lasts 2 hours.
+- An agent with `personal_status` in its `tools` can set or clear a status when you say what you are up to.
+  It never changes a status you set yourself.
+- You can also set it, and keep, change or discard an agent's, in MindRoom Chat.
+
+You have one status everywhere, of at most 200 characters on one line.
+It is not secret: agents see it with your own messages, along with when, by whom and from which message it was set, and may mention it in a shared room.
+A conversation keeps it with the messages it came with, so clearing it only affects your next messages.
+Scheduled runs and voice calls do not get it.
 
 ## [`matrix_room`]
 
@@ -97,14 +113,18 @@ Each agent, requester, and room combination may send six voice messages per 30 s
 
 | Field | Default | Meaning |
 |-------|---------|---------|
-| `api_key` | none | Speech API key; when empty, OpenAI models use `OPENAI_API_KEY` (or `OPENAI_API_KEY_FILE`, or a stored credential) and OpenRouter models use `OPENROUTER_API_KEY` |
+| `api_key` | none | Speech API key; when empty, only the official OpenAI and OpenRouter endpoints use shared provider credentials |
 | `model` | `gpt-realtime-2.1-mini` | `gpt-realtime` IDs use the OpenAI Realtime API, other plain IDs an OpenAI-compatible `/audio/speech` endpoint, and provider-prefixed IDs such as `hexgrad/kokoro-82m` route through OpenRouter |
 | `base_url` | none | Any OpenAI-compatible speech endpoint, such as a local Kokoro server, with `model` set to one it serves; also settable through the `TTS_URL` secret |
 | `voice` | `alloy` | Voice name; `gpt-realtime` models offer `alloy`, `ash`, `ballad`, `coral`, `echo`, `sage`, `shimmer`, `verse`, `marin`, and `cedar` |
 | `response_format` | `opus` | Format the endpoint returns: `aac`, `flac`, `mp3`, `opus`, or `wav`; OpenRouter always uses `mp3`, and `gpt-realtime` models ignore it |
 
 `base_url` accepts a bare host, a `/v1` URL, or a full `/audio/speech` URL, which is used as given.
-A custom non-OpenRouter `base_url` without `api_key` never receives your OpenAI key.
+At the official endpoint, a dashboard key saved under the canonical service `openai` or `openrouter` takes precedence over the provider's environment variable and its `_FILE` variant.
+A dashboard record saved under the environment variable's name is only a fallback.
+Without `base_url` or `TTS_URL`, non-OpenRouter speech honors an exported `OPENAI_BASE_URL`, not one set only in the config directory's `.env`.
+For a custom exported `OPENAI_BASE_URL`, set the tool's `api_key`, `OPENAI_API_KEY`, or `OPENAI_API_KEY_FILE`; dashboard keys are never used for that proxy.
+For a custom endpoint set with `base_url` or `TTS_URL`, set the tool's `api_key` if the endpoint requires authentication.
 `gpt-realtime` models and formats other than `opus` require `ffmpeg` and `ffprobe` on the backend host; `opus` from a speech endpoint works without them but the voice note then has no duration.
 
 ```yaml
@@ -135,10 +155,13 @@ The tool uses normal [tool approvals](https://docs.mindroom.chat/tool-approval/)
 
 Select a counterpart by its root or reply event ID.
 `room_id` accepts a room ID, alias, or name and defaults to the current room; it requires `thread_id`.
-The original human requester must be joined to both unencrypted rooms.
-The requester and everyone in the output audience, including managed agents, must be able to read the linked roots and their markers.
+Links work within or across encrypted and unencrypted rooms.
+The agent and the original human requester must be joined to both rooms, but the other members can differ.
+The linked roots and markers must fall within the requester’s Matrix history visibility.
+Links reveal the other room’s ID and thread root ID to anyone who can read the link marker, but do not grant access to the other room or its messages.
 An unfiltered list can omit links whose peers cannot be verified.
 A filtered list returns an error if the selected pair cannot be verified.
+In an encrypted room, only the newest 300 references to a thread root are read, so an older link in a thread with many scheduled runs or poll votes is neither listed nor unlinked.
 Contact rooms are excluded.
 Pasted URLs and forks do not create links.
 
@@ -374,24 +397,26 @@ matrix_api_read(
 
 ## [`matrix_user`]
 
-`matrix_user` lets a [personal agent](https://docs.mindroom.chat/personal-agents/) use Matrix as its owner, with no sign-in: it reads the owner's own rooms and DMs, including rooms the agent is not in, and writes as the owner when they ask.
-It acts only for the agent's owner, in any turn that runs for them, such as a chat with the agent or one of their scheduled tasks, or, for reads, through the [MCP gateway](https://docs.mindroom.chat/deployment/mcp-gateway/), and refuses, saying why, anyone else, any other agent, and a [contact conversation](https://docs.mindroom.chat/agent-contacts/).
+`matrix_user` lets an agent use the current human requester's Matrix account, including rooms and DMs the agent is not in.
+The requester must be on the configured homeserver, and a generated [personal agent](https://docs.mindroom.chat/personal-agents/) can use it only for its owner.
+It is unavailable in contact conversations.
 
-`matrix_user_read(action, room_id=None, event_id=None, thread_id=None, query=None, page_token=None, limit=None)` reads as the owner and changes nothing.
+`matrix_user_read(action, room_id=None, event_id=None, thread_id=None, query=None, page_token=None, limit=None)` reads as the requester and changes nothing.
 
 | Action | Returns |
 |--------|---------|
-| `rooms` | The owner's rooms, one line each: unread rooms first, with their unread and mention counts and whether the owner marked them unread, then invitations with who sent them, then the rest by name; a DM without a name shows the other person; `query` keeps rooms whose name contains it, and `limit` (default 20, at most 200) caps the lines, with `left_out` counting the rest |
+| `rooms` | Without `room_id`: the requester's rooms and spaces with their direct parents, unread rooms first (with unread and mention counts and any marked-unread flag), then invitations (with sender), then the rest by name. An unnamed DM shows the other person. `query` matches room or parent names; `left_out` counts matches beyond `limit`. With `room_id` naming a space: its direct children, including unjoined rooms, with member counts and membership; `query` matches names on the page, and `page_token` continues from `next_page_token`. `limit` defaults to 20, at most 200 |
 | `messages` | The newest messages of the room `room_id` names, oldest first, one line each with its latest edit applied and its file, reactions, and thread replies noted, and texts over 2000 characters cut; `limit` defaults to 30 (at most 100) and counts reactions and edits too, so a page can show fewer lines, and `page_token`, the previous result's `next_page_token`, continues into older messages; with `thread_id`, that thread's root and newest replies; with `event_id`, that message and up to half of `limit` messages on each side |
-| `search` | Messages containing `query` in all the owner's rooms, or only in `room_id`, newest first, each line starting with its room; `limit` defaults to 10 (at most 50), and `page_token` continues |
+| `search` | Messages containing `query` in all the requester's rooms, or only in `room_id`, newest first, each line starting with its room; `limit` defaults to 10 (at most 50), and `page_token` continues |
 | `room` | The name, topic, encryption, whether it is a DM, the joined member count, and up to `limit` members (default 50, at most 200) of the room `room_id` names |
 | `people` | With a full Matrix ID as `query`, that person's profile; otherwise people the user directory finds, `limit` defaulting to 10 (at most 50) |
 | `download` | The file, at most 64 MiB, of the message `event_id` in `room_id`, as an `attachment_id` the agent's other tools accept in the current conversation, so not through the MCP gateway |
 
-Messages in encrypted rooms are not readable: each shows as `[encrypted, not readable]`, several in a row as one line such as `[3 encrypted messages, not readable]`, and search does not find them.
+Without an owner device, encrypted messages cannot be read, and the homeserver search cannot find them even with a device.
 
-`matrix_user_write(action, room_id=None, user_id=None, message=None, event_id=None, thread_id=None, emoji=None, attachment=None, name=None)` acts as the owner in any turn that runs for them, such as a chat with the agent, one of their scheduled tasks, a hook or trigger, or a team run, but not through the MCP gateway.
-Whether a call asks the owner first is decided by the [approval rules](https://docs.mindroom.chat/tool-approval/), as for any tool, so with no rule that requires approval and `tool_approval.default: auto_approve`, an unattended turn such as a scheduled task writes as the owner too.
+`matrix_user_write(action, room_id=None, user_id=None, message=None, event_id=None, thread_id=None, emoji=None, attachment=None, name=None)` acts as the requester in any turn that runs for them, such as a chat with the agent, one of their scheduled tasks, a hook or trigger, or a team run, but not through the MCP gateway.
+In a shared room, everyone in that room sees what the agent posts from the requester's account.
+Whether a call asks the requester first is decided by the [approval rules](https://docs.mindroom.chat/tool-approval/), as for any tool, so with no rule that requires approval and `tool_approval.default: auto_approve`, an unattended turn such as a scheduled task writes as the requester too.
 A deployment that wants a card for every write sets:
 
 ```yaml
@@ -401,25 +426,29 @@ tool_approval:
       action: require_approval
 ```
 
-A rule with `arguments` (or a `script` rule) can decide per call from the arguments, for example asking for `send` and letting `react` through, and an approval the owner gives for a period, [on a card](https://docs.mindroom.chat/tool-approval/#auto-approval-for-a-few-minutes) or with [`!auto_approve`](https://docs.mindroom.chat/tool-approval/#auto-approve-everything), covers later calls.
+A rule with `arguments` (or a `script` rule) can decide per call from the arguments, for example asking for `send` and letting `react` through, and an approval the requester gives for a period, [on a card](https://docs.mindroom.chat/tool-approval/#auto-approval-for-a-few-minutes) or with [`!auto_approve`](https://docs.mindroom.chat/tool-approval/#auto-approve-everything), covers later calls.
 
 | Action | Does |
 |--------|------|
-| `send` | Sends one message into `room_id`, or into the owner's existing DM with `user_id`; with none, nothing is sent, and the owner can start one in their Matrix client, or the agent can make a room with `create_room`, `invite` them, and send there: the text `message`, or the file `attachment` names, an attachment ID of the conversation, so a text and a file are two calls; `thread_id` sends into that thread, and `event_id` makes `message` a reply to that message |
+| `send` | Sends one message into `room_id`, or into the requester's existing DM with `user_id`; with none, nothing is sent, and the requester can start one in their Matrix client, or the agent can make a room with `create_room`, `invite` them, and send there: the text `message`, or the file `attachment` names, an attachment ID of the conversation, so a text and a file are two calls; `thread_id` sends into that thread, and `event_id` makes `message` a reply to that message |
 | `react` | Reacts to the message `event_id` in `room_id` with `emoji`, one emoji of at most 8 characters and without spaces |
-| `edit` | Replaces the text of the owner's own text message `event_id` in `room_id` with `message`; a photo, file, or audio message cannot be edited |
-| `redact` | Deletes the owner's own message or reaction `event_id` in `room_id`, with `message` as the reason |
+| `edit` | Replaces the text of the requester's own text message `event_id` in `room_id` with `message`; a photo, file, or audio message cannot be edited |
+| `redact` | Deletes the requester's own message or reaction `event_id` in `room_id`, with `message` as the reason |
 | `join`, `leave` | Joins or leaves `room_id` |
-| `invite` | Invites `user_id` into `room_id` |
+| `invite` | Invites `user_id` into `room_id` without sharing encrypted history; this tool has no room keys |
 | `create_room` | Creates a private room called `name` and invites nobody; `invite` adds people |
-| `mark_read` | Marks `room_id` read up to `event_id`, or up to its newest message, with a private read receipt that others do not see, and clears the owner's marked-unread flag |
+| `mark_read` | Marks `room_id` read up to `event_id`, or up to its newest message, with a private read receipt that others do not see, and clears the requester's marked-unread flag |
 
-What it sends shows as the owner's to everyone, but MindRoom never takes it as the owner speaking: it starts no reply, runs no command, and approves or denies nothing, so the agent talks to other agents as itself.
-Nothing is sent, reacted, or edited into an encrypted room.
+What it sends shows as the requester's to everyone, but MindRoom never takes it as the requester speaking: it starts no reply, runs no command, and approves or denies nothing, so the agent talks to other agents as itself.
+Without an owner device, the tool refuses to send, react, or edit in an encrypted room.
 
-To set it up, register an application service on the homeserver whose non-exclusive `users` namespace covers its people, and give MindRoom its `as_token` as `MATRIX_USER_APPSERVICE_TOKEN`, or the path of a file holding it as `MATRIX_USER_APPSERVICE_TOKEN_FILE`.
+Add `matrix_user` to an agent's tools, then [connect your Matrix account](https://docs.mindroom.chat/connections-portal/#matrix-account).
+A generated personal agent uses its active Encrypted rooms device first, if it has one; otherwise it uses your personal login, then the operator's application service only if you have no saved login.
+A saved login that no longer works must be reconnected in Connections; it does not fall back to the application service.
+
+If you operate the homeserver and want to offer access without each person signing in, register an application service whose non-exclusive `users` namespace covers its people.
+Set `MATRIX_USER_APPSERVICE_TOKEN` to its `as_token`, or set `MATRIX_USER_APPSERVICE_TOKEN_FILE` to a file holding it.
 That token can act as every account the `users` pattern covers, administrators included.
-Without it, the toolkit answers `matrix_user is not set up: the runtime has no MATRIX_USER_APPSERVICE_TOKEN.`
 
 ```yaml
 # The homeserver's registration file; MindRoom needs only as_token.
@@ -441,6 +470,29 @@ personal_agents:
       tools:
         - matrix_user
 ```
+
+### Encrypted rooms
+
+A personal Matrix login cannot read encrypted messages or send into an encrypted room.
+
+Set `matrix_user.encrypted_rooms: true` (boolean, default `false`) to let owners opt in for each personal agent that has `matrix_user`.
+This requires the application-service token configured above and a valid `MINDROOM_CREDENTIALS_ENCRYPTION_KEY`.
+Keep MSC4190 `device_management` **off** for this application service: enabling it prevents this device login and gives the token power to replace people's cross-signing keys.
+
+In Chat, open Connections → Agents & tools, expand your personal agent, and turn on **Encrypted rooms**.
+If encrypted rooms are off and the agent encounters an encrypted message, it tells you where to turn them on.
+Chat verifies the agent’s device and can share the room keys on this device so the agent can read older messages.
+
+To verify by hand, match the fingerprint with the device named “<agent> (acts as you)” in your Matrix client before trusting it.
+For older messages, upload a Matrix room-key export (up to 15 MiB) and its passphrase over direct HTTPS, not in a chat.
+Messages the device has no key for are still unreadable, and the MCP gateway does not use this device.
+The tool encrypts messages, edits, and files in encrypted rooms; reactions and redaction reasons remain visible to the homeserver.
+People who are invited but have not joined cannot read messages the tool sends before they join, and a first send into a room with hundreds of devices can be slow enough to briefly delay other work.
+
+Only enable this for an agent you trust with your encrypted rooms: instructions embedded in messages or other content can steer the agent to read them, and these reads do not ask for approval.
+Decrypted text can leave its room through the agent’s ordinary replies or other tools, even if `matrix_user_write` requires approval.
+Use an approval rule for `matrix_user_write` if you want a confirmation before the agent sends as you.
+You can turn the device off or remove it from your Matrix account, and after restoring a MindRoom backup, turn the device off and back on and verify its new fingerprint.
 
 ## Related Matrix Runtime Features
 
@@ -485,7 +537,7 @@ room_thread_summary_models:
 ```
 
 `defaults.thread_summary_temperature` (default `0.2`, `null` for provider defaults) applies when the provider supports a temperature override.
-These models always use their provider's default: Vertex AI Claude, Claude Opus 4.7, Opus 4.8, Mythos Preview, and every Claude 5 and 5.x model, OpenAI GPT-5 and GPT-6 models, and direct Gemini API Gemini 4 Neon, Carbon, Argon, and Hydrogen, Gemini 3.8 Flash, 3.6 Flash, and 3.5 Flash-Lite.
+These models always use their provider's default: Vertex AI Claude, Claude Opus 4.7, Opus 4.8, Mythos Preview, and every Claude 5 and 5.x model, OpenAI GPT-5 and GPT-6 models, and direct Gemini API Gemini Helium, Gemini 4 Neon, Carbon, Argon, and Hydrogen, Gemini 3.8 Flash, 3.6 Flash, and 3.5 Flash-Lite.
 
 A room's admins can add their own title rules for that room, such as "Use at most 4 words", without editing `config.yaml`.
 They are the room's `thread_summary_instructions` [room setting](https://docs.mindroom.chat/configuration/threads/#room-settings), which moderators and admins change and agent tools cannot write.

@@ -8,6 +8,7 @@ failure without a reset hint cools that route down for a short default window if
 Codex's included usage was verified exhausted. Repeating model output does not need to affect the next request.
 A safeguard refusal never starts a cooldown. Within the same model loop, later requests prefer routes that have
 not refused, while keeping routes that have refused available as a last resort within their cooldown tier.
+Pre-send Codex exhaustion does not replace a pending safeguard refusal.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import dataclass, replace
+from threading import Lock
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.ai_policy import AIPolicyError
@@ -26,6 +28,7 @@ from mindroom.llm.errors import (
     CodexIncludedUsageExhausted,
     ContextWindowExceeded,
     ModelSafeguardRefusal,
+    ModelStageError,
     ProviderError,
     ProviderUnavailable,
     RequiredInputUnavailableError,
@@ -64,7 +67,19 @@ logger = get_logger(__name__)
 
 # When each route/account fingerprint may be tried again, on the ``time.monotonic`` clock.
 _COOLDOWN_UNTIL: dict[str, float] = {}
+_EXHAUSTION_UNTIL: dict[str, _ExhaustionCooldown] = {}
+_COOLDOWN_LOCK = Lock()
 _UNAVAILABLE_COOLDOWN_SECONDS = 120.0
+
+
+@dataclass(frozen=True, slots=True)
+class _ExhaustionCooldown:
+    until: float
+    recovered: Callable[[], bool]
+    order: object | None
+
+    def active(self, now: float) -> bool:
+        return self.until > now and not self.recovered()
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,20 +172,44 @@ def _remember_reset(key: str, error: ProviderError, *, committed: bool = False) 
         cooldown_seconds = _UNAVAILABLE_COOLDOWN_SECONDS
     else:
         return
-    until = time.monotonic() + cooldown_seconds
-    _COOLDOWN_UNTIL[key] = max(_COOLDOWN_UNTIL.get(key, 0.0), until)
+    now = time.monotonic()
+    until = now + cooldown_seconds
+    with _COOLDOWN_LOCK:
+        if committed or not isinstance(error, CodexIncludedUsageExhausted) or error.allowance_recovered is None:
+            _COOLDOWN_UNTIL[key] = max(_COOLDOWN_UNTIL.get(key, 0.0), until)
+            return
+        if error.allowance_recovered():
+            return
+        prior = _EXHAUSTION_UNTIL.get(key)
+        if prior is not None and prior.order is error.allowance_order and prior.active(now):
+            until = max(until, prior.until)
+        _EXHAUSTION_UNTIL[key] = _ExhaustionCooldown(until, error.allowance_recovered, error.allowance_order)
 
 
 def clear_cooldowns_for_scope(scope_suffix: str) -> None:
-    """Forget cooldowns for the account whose credentials changed."""
-    for key in tuple(_COOLDOWN_UNTIL):
-        if key.endswith(scope_suffix):
+    """Forget ordinary cooldowns and prune exhaustion after retiring the changed login."""
+    with _COOLDOWN_LOCK:
+        for key in tuple(_COOLDOWN_UNTIL):
+            if key.endswith(scope_suffix):
+                _COOLDOWN_UNTIL.pop(key)
+        now = time.monotonic()
+        for key, cooldown in tuple(_EXHAUSTION_UNTIL.items()):
+            if key.endswith(scope_suffix) and not cooldown.active(now):
+                _EXHAUSTION_UNTIL.pop(key)
+
+
+def _clear_cooldown(key: str, seen: float | None) -> None:
+    with _COOLDOWN_LOCK:
+        if _COOLDOWN_UNTIL.get(key) == seen:
             _COOLDOWN_UNTIL.pop(key, None)
 
 
-def _clear_cooldown(key: str, seen_until: float | None) -> None:
-    if _COOLDOWN_UNTIL.get(key) == seen_until:
-        _COOLDOWN_UNTIL.pop(key, None)
+def _cooling(key: str, now: float) -> bool:
+    if (exhaustion := _EXHAUSTION_UNTIL.get(key)) is not None:
+        if exhaustion.active(now):
+            return True
+        _EXHAUSTION_UNTIL.pop(key)
+    return _COOLDOWN_UNTIL.get(key, 0.0) > now
 
 
 def _log_fallback(failure: tuple[str, ProviderError] | None, *, to_model: str) -> None:
@@ -223,6 +262,8 @@ async def _sendable(
         if not fits and sent.optional_tail_id is not None and not sent.requires_optional_tail:
             sent = sent.without_optional_tail()
             fits = await asyncio.to_thread(_fits, provider, sent, member.context_window)
+    except ModelStageError:
+        raise
     except Exception as error:
         logger.warning(
             "model_fallback_skipped",
@@ -250,7 +291,8 @@ def _check_terminal_context_rejection(event: TurnCompleted, provider: ModelProvi
 
 
 def _fallback_turn(event: TurnCompleted, model_name: str, *, omitted_optional_tail: bool) -> TurnCompleted:
-    event.message.meta = replace(event.message.meta, attempt_rewritten=True, fallback_model=model_name)
+    meta = event.message.meta
+    event.message.meta = replace(meta, attempt_rewritten=True, fallback_model=model_name, request_identity=None)
     return replace(event, omitted_optional_tail=True) if omitted_optional_tail else event
 
 
@@ -262,7 +304,7 @@ def _in_turn(
     """Keep configured order within each cooldown tier, with loop-local refusals last in that tier."""
     members = [primary, *chain]
     now = time.monotonic()
-    cooling_keys = {member.cooldown_key for member in members if _COOLDOWN_UNTIL.get(member.cooldown_key, 0.0) > now}
+    cooling_keys = {member.cooldown_key for member in members if _cooling(member.cooldown_key, now)}
     demoted_keys = set(refused_routes) if refused_routes else set()
     if cooling_keys:
         cooling = [member.name for member in members if member.cooldown_key in cooling_keys]
@@ -306,9 +348,10 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
 
     primary = ChainModel(model_name, None, lambda: inner, cooldown_key, connection)
     pinned = request.overrides.warm_cache_only or request.compact_on_demand
-    members = [primary] if pinned else _in_turn(primary, chain, request.refused_routes)
-    # A success clears only the cooldown this request saw, not one a concurrent request set since.
-    seen = {member.cooldown_key: _COOLDOWN_UNTIL.get(member.cooldown_key) for member in members}
+    # Success clears only an ordinary cooldown this request saw; allowance needs newer verified evidence.
+    with _COOLDOWN_LOCK:
+        members = [primary] if pinned else _in_turn(primary, chain, request.refused_routes)
+        seen = {member.cooldown_key: _COOLDOWN_UNTIL.get(member.cooldown_key) for member in members}
     failure: tuple[str, ProviderError] | None = None
     login_required_provider = None
     login_required_connection = None
@@ -375,6 +418,18 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
             # A fallback denied before its first event never took over from the preceding route.
             if isinstance(error, AIPolicyError) and is_fallback and selection:
                 continue
+            # A pre-send Codex denial can also come from the cooling primary.
+            if (
+                selection
+                and isinstance(error, CodexIncludedUsageExhausted)
+                and failure is not None
+                and _is_refusal(failure[1])
+            ):
+                _remember_reset(member.cooldown_key, error)
+                if saw_reasoning:
+                    yield ReasoningReset()
+                    saw_reasoning = False
+                continue
             if selection:
                 _log_fallback(failure, to_model=member.name)
                 for transition in selection:
@@ -412,9 +467,11 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
             return
         if (report := usage.settle()) is not None:
             yield report
-    # The request's own model is never skipped, so a failure ends the chain.
+    # The request's own model is skipped only after another route failed, so a failure ends the chain.
     assert failure is not None
     if request.requires_optional_tail and excluded_by_size:
+        if saw_reasoning:
+            yield ReasoningReset()
         msg = "No model route could serve the continuation with its required input."
         raise RequiredInputUnavailableError(msg) from failure[1]
     raise failure[1]

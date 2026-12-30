@@ -269,6 +269,7 @@ class KnowledgeRefreshScheduler:
         if self._shutting_down:
             logger.debug("Skipping knowledge refresh schedule after shutdown", base_id=base_id)
             return
+        health_recorder = capture_embedder_health_recorder(config)
         try:
             target = resolve_refresh_target(
                 base_id,
@@ -289,7 +290,7 @@ class KnowledgeRefreshScheduler:
             config=config,
             runtime_paths=runtime_paths,
             execution_identity=execution_identity,
-            health_recorder=capture_embedder_health_recorder(),
+            health_recorder=health_recorder,
             force_reindex=force_reindex,
             policy_agent=policy_agent,
             waiters=() if waiter is None else (waiter,),
@@ -348,7 +349,9 @@ class KnowledgeRefreshScheduler:
                     execution_identity=request.execution_identity,
                     force_reindex=request.force_reindex,
                     health_recorder=(
-                        request.health_recorder if config is request.config else capture_embedder_health_recorder()
+                        request.health_recorder
+                        if config is request.config
+                        else capture_embedder_health_recorder(config)
                     ),
                 )
         except Exception as exc:
@@ -394,7 +397,9 @@ class KnowledgeRefreshScheduler:
             if request.policy_agent is not None
             else None
         )
-        if live is saved or (live.ai_policy is None and saved.ai_policy is None and agent_live is None):
+        staged = live.model_stage is not None or saved.model_stage is not None
+        policy_active = live.ai_policy is not None or saved.ai_policy is not None or agent_live is not None
+        if live is saved or (not staged and not policy_active):
             return saved
         saved_model = saved_base.chunk_context_model if saved_base else None
         live_model = live_base.chunk_context_model if live_base else None
@@ -406,12 +411,19 @@ class KnowledgeRefreshScheduler:
             or (saved_base and live_base and (saved_base.mode, saved_model) != (live_base.mode, live_model))
             or any(saved.models.get(ref) != live.models.get(ref) for ref in refs if ref is not None)
         ):
+            if not policy_active:
+                msg = "Knowledge refresh configuration changed; retry after reload."
+                raise ValueError(msg)
             raise _refresh_policy_changed(base_id)
+        stage_changed = staged and (
+            saved.model_stage != live.model_stage
+            or [entry.reload_state() for entry in saved.plugins] != [entry.reload_state() for entry in live.plugins]
+        )
         if agent_live is not None:
             live = agent_live
         elif (overlay := saved.runtime_knowledge_base_overlay(base_id)) is not None:
             live = live.with_runtime_knowledge_base_overlay(base_id, overlay)
-        elif live_base is None and saved_base is not None:
+        elif live_base is None and saved_base is not None and not stage_changed:
             # A dashboard save may precede runtime reload.
             return saved
         if target != resolve_refresh_target(

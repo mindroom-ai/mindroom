@@ -15,6 +15,7 @@ from mindroom.llm.errors import (
     ENCRYPTED_REPLAY_REJECTED,
     QUOTA_EXHAUSTED,
     AuthenticationFailed,
+    CodexIncludedUsageExhausted,
     InvalidRequest,
     ProviderError,
     RateLimited,
@@ -48,6 +49,7 @@ from mindroom.providers.openai.codex_auth import (
     without_codex_auth_headers,
 )
 from mindroom.providers.openai.codex_usage import (
+    CodexUsageUnauthorized,
     codex_allowance_scope_key,
     invalidate_included_usage,
     observe_codex_response_headers,
@@ -138,11 +140,10 @@ async def _handle_codex_rejection(
     from openai import AuthenticationError  # noqa: PLC0415 - keep the SDK out of module import time
 
     home, manager = auth.home, auth.manager
-    if (
-        home is None
-        or manager is None
-        or not isinstance(error, AuthenticationError)
-        or not str(error.request.url).startswith(f"{CODEX_BASE_URL}/")
+    if home is None or manager is None:
+        return
+    if not isinstance(error, CodexUsageUnauthorized) and (
+        not isinstance(error, AuthenticationError) or not str(error.request.url).startswith(f"{CODEX_BASE_URL}/")
     ):
         return
     token = client.api_key
@@ -514,6 +515,7 @@ class ResponsesAdapter:
             chat=False,
             provider=self.identity.provider,
             endpoint=self.identity.endpoint,
+            typed_content=not self.settings.has_body_overrides(("input",)),
         )
 
     def _request_kwargs(
@@ -553,14 +555,40 @@ class ResponsesAdapter:
             return None, 0
         if auth is None or auth.manager is None:
             raise login_required_error()
-        generation = await require_included_usage(
-            client.api_key,
-            auth.account_id,
-            provider=self.identity.provider,
-            deadline_error=request.deadline_error,
-            scope_key=scope,
-            force_fresh=force_fresh or request.force_fresh_allowance or request.overrides.transient_retries == "caller",
-        )
+        fresh = force_fresh or request.force_fresh_allowance or request.overrides.transient_retries == "caller"
+        try:
+            generation = await require_included_usage(
+                client.api_key,
+                auth.account_id,
+                provider=self.identity.provider,
+                deadline_error=request.deadline_error,
+                scope_key=scope,
+                force_fresh=fresh,
+            )
+        except CodexIncludedUsageExhausted as failure:
+            # The borrowed snapshot can outlive a reconnect; do not install its cooldown on the replacement.
+            if (recovered := failure.allowance_recovered) is None or recovered():
+                raise
+            # A deadline can report this denial before validation finishes, but it must not cache it.
+            failure.allowance_recovered = lambda: True
+            deadline = request.deadline_error
+            if deadline is not None:
+                deadline.error = failure
+            try:
+                current_owner = await asyncio.to_thread(
+                    codex_login_owner,
+                    codex_home=auth.home,
+                    credentials_manager=auth.manager,
+                )
+            except asyncio.CancelledError:
+                deadline = None  # Leave the verified denial armed for the deadline owner.
+                raise
+            finally:
+                if deadline is not None:
+                    deadline.error = None
+            if auth.owner == current_owner:
+                failure.allowance_recovered = recovered
+            raise
         return scope, generation
 
     async def _streamed(
@@ -733,8 +761,11 @@ class ResponsesAdapter:
                 raise failure from (None if managed else error)
             screen_failure = failure
         except ProviderError as failure:
-            # ResponsesStream has already normalized the failure and identified any rejected media.
-            self._record_codex_failure(failure, auth, allowance_scope)
+            if isinstance(failure, CodexUsageUnauthorized) and client is not None and auth is not None:
+                # The usage probe already demoted passive readings for the rejected login.
+                await _handle_codex_rejection(failure, client, auth, refresh_login=refresh_login, user_scoped=personal)
+            else:
+                self._record_codex_failure(failure, auth, allowance_scope)
             self._marked(failure, dashboard=managed and not personal)
             if live_client is None or not live_client.attempted:
                 raise

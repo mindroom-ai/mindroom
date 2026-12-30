@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
+import os
 import socket
 import ssl
 import stat
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -25,10 +27,11 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from structlog.testing import capture_logs
 
 from mindroom.config.agent import AgentConfig
-from mindroom.config.egress_broker import EgressService
+from mindroom.config.egress_broker import EgressBrokerConfig, EgressService
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import CredentialsManager
+from mindroom.custom_tools.local_subagent_shell import LocalSubagentShell
 from mindroom.egress_broker import oauth_source, service, user_services
 from mindroom.egress_broker.audit import AuditLog
 from mindroom.egress_broker.dial import DialPolicy
@@ -64,9 +67,12 @@ from mindroom.github_app_auth import GitHubAppTokenProvider
 from mindroom.oauth.credential_lifecycle import load_oauth_credentials_snapshot_sync
 from mindroom.oauth.google import google_oauth_provider
 from mindroom.runtime_env_policy import EGRESS_BROKER_ENV_BY_KEY, RUNNER_CA_BUNDLE_ENV
+from mindroom.shell.local_sandbox import LocalSandboxError, _probe_local_sandbox
 from mindroom.tool_system.plugins import ConfigPlugins
 from mindroom.tool_system.tool_environment import ToolEnvironment
+from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, resolve_worker_target
+from mindroom.workers.models import WorkerSandboxConfig
 from tests.oauth_test_utils import (
     DelayedTokenEndpointOutcome,
     rotated_token_response,
@@ -98,6 +104,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import WorkerScope
 
     from .conftest import RawResponse, Upstream, UpstreamCA
+    from .raw_http import UpstreamFactory
 
 type GetThrough = Callable[[dict[str, str]], Awaitable[httpx.Response]]
 
@@ -1791,6 +1798,12 @@ async def test_user_service_edits_apply_to_the_running_broker(
         # A new service starts without a key, so the key is set after it.
         save_secret(manager, target, "mine", "alice-key")
         saved = await get_through(env)
+        _save_mine(manager, target, config, {**_GITHUB, "enabled": False})
+        assert "GH_TOKEN" not in execution_env_for_worker(runtime_paths, config=config, worker_target=target)
+        assert "authorization" not in (await get_through(env)).json()["headers"]
+        _save_mine(manager, target, config, _GITHUB)
+        assert execution_env_for_worker(runtime_paths, config=config, worker_target=target)["GH_TOKEN"] == _PLACEHOLDER
+        assert (await get_through(env)).json()["headers"] == saved.json()["headers"]
         assert delete_user_service(manager, target, "mine", config_services=config.egress_broker.services)
         deleted = await get_through(env)
     assert "authorization" not in before.json()["headers"]
@@ -2391,3 +2404,180 @@ async def test_a_service_limited_to_some_agents_refuses_the_others(
         "message": "This agent may not use github. Only an administrator can change which agents may use it.",
     }
     assert len(tls_upstream.hits) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="directory sandboxes use bubblewrap")
+async def test_directory_child_broker_policy(  # noqa: PLR0915 - one broker lifecycle covers the related policies
+    tmp_runtime_paths: Callable[..., RuntimePaths],
+    manager: CredentialsManager,
+    http_upstream: Upstream,
+    tls_upstream: Upstream,
+    upstreams: UpstreamFactory,
+    trust_upstream: None,  # noqa: ARG001 - trust the fake upstream CA
+    upstream_ca: UpstreamCA,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Use the running broker from a real shell namespace, substituting only the public upstream's final dial."""
+    try:
+        _probe_local_sandbox()
+    except LocalSandboxError as exc:
+        if os.environ.get("MINDROOM_TEST_REQUIRE_LOCAL_SANDBOX") == "1":
+            pytest.fail(str(exc))
+        pytest.skip(str(exc))
+    for name in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    workspace = tmp_path / "workspace"
+    root = workspace / "project"
+    root.mkdir(parents=True)
+    unmatched = "unmatched.example.org"
+    tunnel = await upstreams(tls=True, ssl_context=upstream_ca.server_context(tmp_path, name=unmatched))
+    combined_pem = tmp_path / "combined.pem"
+    combined_pem.write_bytes(
+        upstream_ca.pem.encode()
+        + upstream_ca.key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        ),
+    )
+    paths = tmp_runtime_paths(**_broker_env(free_port(), REQUESTS_CA_BUNDLE=str(combined_pem)))
+    target = _routable_target()
+    sandbox = WorkerSandboxConfig(str(root), network=True)
+
+    def authorize_launch() -> tuple[Path, ResolvedWorkerTarget]:
+        return workspace.resolve(), target
+
+    shell = LocalSubagentShell(paths, sandbox, authorize_launch)
+    public = "93.184.216.34"
+    allowed_host, private = "api.github.com", "10.0.0.10"
+    config = Config(
+        egress_broker={
+            "private_networks": ["10.0.0.0/8"],
+            "services": {
+                "github": {"preset": "github"},
+                "sibling": {"rules": [{"host": public, "path_prefix": "/ok", "auth": {"type": "bearer"}}]},
+                "lan": {"rules": [{"host": private, "auth": {"type": "bearer"}}]},
+                "service": {
+                    "rules": [{"host": public, "path_prefix": "/echo", "auth": {"type": "bearer"}}],
+                    "placeholder_env": {"PUBLIC_TEST_KEY": "synthetic-placeholder"},
+                    "restrict_to_rules": True,
+                },
+            },
+        },
+    )
+    save_secret(manager, target, "service", "synthetic-secret")
+    save_secret(manager, target, "github", "synthetic-github-key")
+    save_user_service(
+        manager,
+        target,
+        "limit",
+        EgressService.model_validate(
+            {
+                "restrict_only": True,
+                "rules": [{"host": public, "path_prefix": path} for path in ("/echo", "/ok")],
+            },
+        ),
+        config_services=config.egress_broker.services,
+        oauth_providers=(),
+    )
+
+    async def dial(
+        host: str,
+        address: object,
+        port: int,
+        *,
+        ssl_context: ssl.SSLContext | None,
+        **_kwargs: object,
+    ) -> object:
+        if host == unmatched:
+            assert str(address) == public
+            assert port == 443
+            assert ssl_context is None
+            return await asyncio.open_connection("127.0.0.1", tunnel.port)
+        assert host in {public, allowed_host}
+        assert str(address) == public
+        assert port in {80, 443}
+        upstream = tls_upstream if port == 443 else http_upstream
+        return await asyncio.open_connection(
+            "127.0.0.1",
+            upstream.port,
+            ssl=ssl_context,
+            server_hostname="localhost" if ssl_context else None,
+        )
+
+    resolve = socket.getaddrinfo
+
+    def getaddrinfo(host: str, port: int, *args: int, **kwargs: int) -> list[tuple]:
+        return resolve(public if host in {unmatched, allowed_host} else host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    monkeypatch.setattr("mindroom.egress_broker.dial._dial", dial)
+    script = """
+import os, pathlib, ssl, sys, urllib.error, urllib.request
+assert 'PUBLIC_TEST_KEY' not in os.environ
+if 'HTTPS_PROXY' in os.environ:
+    assert 'PRIVATE KEY' not in pathlib.Path(os.environ['REQUESTS_CA_BUNDLE']).read_text()
+os.environ.pop('NO_PROXY', None)
+os.environ.pop('no_proxy', None)
+context = ssl.create_default_context()
+if len(sys.argv) > 2:
+    context.load_verify_locations(cadata=sys.argv[2])
+try:
+    with urllib.request.urlopen(sys.argv[1], timeout=5, context=context) as response:
+        print(response.status, response.read().decode())
+except urllib.error.HTTPError as response:
+    print(response.code, response.read().decode())
+except urllib.error.URLError as error:
+    print('unreachable:', error.reason)
+"""
+
+    async def get(url: str, toolkit: LocalSubagentShell = shell, *, trust_ca: bool = False) -> str:
+        result = await toolkit.run_shell_command(
+            [str(Path(sys.executable).resolve()), "-I", "-c", script, url, *([upstream_ca.pem] if trust_ca else [])],
+        )
+        assert isinstance(result, str), result.content if isinstance(result, ToolOutcome) else result
+        return result
+
+    async with serve_egress_broker(paths, config_provider=lambda: config, credentials_manager=manager):
+        broker = service._active.runtime
+        assert broker is not None
+        assert b"PRIVATE KEY" in Path(broker.primary_ca_env["REQUESTS_CA_BUNDLE"]).read_bytes()
+        assert "200" in await get(f"https://{unmatched}/echo", trust_ca=True)
+        assert tunnel.requested == 1
+        assert "200" in await get(f"http://{public}/echo")
+        assert http_upstream.requests[-1].headers.get("authorization") is None
+        assert "200" in await get(f"https://{public}/echo")
+        assert tls_upstream.requests[-1].headers.get("authorization") is None
+        assert "path_not_allowed" in await get(f"https://{public}/other")
+        assert "destination_blocked" in await get("http://127.0.0.1/echo")
+        assert "Tunnel connection failed: 403" in await get("https://127.0.0.1/echo")
+        config = config.model_copy(
+            update={"egress_broker": config.egress_broker.model_copy(update={"unmatched_hosts": "deny"})},
+        )
+        for scheme, upstream in (("http", http_upstream), ("https", tls_upstream)):
+            assert (await get(f"{scheme}://{allowed_host}/echo")).startswith("200 ")
+            assert upstream.requests[-1].headers.get("authorization") is None
+        assert (await get(f"https://{public}/ok")).startswith("200 ")
+        assert "path_not_allowed" in await get(f"https://{public}/other")
+        assert "destination_blocked" in await get(f"http://{private}/echo")
+        assert "destination_blocked" in await get(f"https://{private}/echo")
+        assert "host_not_allowed" in await get(f"http://{unmatched}/echo")
+        assert "Tunnel connection failed: 403" in await get(f"https://{unmatched}/echo", trust_ca=True)
+        assert tunnel.requested == 1
+        config = config.model_copy(update={"egress_broker": EgressBrokerConfig()})
+        assert "200" in await get(f"https://{public}/echo")
+        assert "path_not_allowed" in await get(f"https://{public}/other")
+        with monkeypatch.context() as patch:
+            patch.setattr(service._active, "runtime", replace(broker, primary_url="http://192.0.2.1:8768"))
+            refused = await shell.run_shell_command(["true"])
+            assert isinstance(refused, ToolOutcome)
+            assert refused.is_error
+            assert "running loopback egress broker" in refused.content
+        offline = LocalSubagentShell(paths, replace(sandbox, network=False), authorize_launch)
+        assert "unreachable" in await get(f"http://127.0.0.1:{http_upstream.port}/echo", offline)
+    unavailable = await shell.run_shell_command(["true"])
+    assert isinstance(unavailable, ToolOutcome)
+    assert unavailable.is_error
+    assert "network=false" in unavailable.content

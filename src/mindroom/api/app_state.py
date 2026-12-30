@@ -26,10 +26,13 @@ if TYPE_CHECKING:
     from mindroom.api.config_lifecycle import ApiState
     from mindroom.api.dictation import DictationLimiter
     from mindroom.api.mcp_gateway import GatewayRuntime
+    from mindroom.api.recall import RecallLimiter
+    from mindroom.api.run_service import RunService
     from mindroom.api.usage_export import UsageExportRunner
     from mindroom.bot import AgentBot
     from mindroom.budgets.monitor import BudgetMonitor
     from mindroom.call_transcripts.service import AgentCallRoom, CallTranscriptService
+    from mindroom.config.main import Config
     from mindroom.config.reload_status import ConfigReloadStatus
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.matrix.history_visibility import RoomHistory
@@ -93,6 +96,8 @@ class EmbeddedRuntime:
     agent_call_room: Callable[[str], AgentCallRoom | None]
     reactive_triggers: ReactiveTriggerService
     reminders: ReminderRuntimeService
+    # The orchestrator's published config can differ from the API's last parsed file.
+    active_config: Callable[[], Config] | None = None
     owner_client: Callable[[], nio.AsyncClient | None] | None = None
     activity_store: ActivityStore | None = None
     redacted_event_ids: RedactionReader | None = None
@@ -128,6 +133,7 @@ class _MindroomAppState:
     # The runtime's registry for the primary app, and the gateway listener app's own binding of the same registry.
     agent_cli_registry: TurnToolRegistry | None = None
     agent_cli_gateway: bool = False
+    run_service: RunService | None = None
     openai_responses: set[ActiveResponseIdentity] = field(default_factory=set)
     mcp_gateway_runtime: GatewayRuntime | None = None
     computer_sessions: ComputerSessionStore | None = None
@@ -139,6 +145,7 @@ class _MindroomAppState:
     # user with their display name in the room, and read a room's state, whether it is a direct message, and where a
     # member's view of its history begins, None once that member is not joined.
     room_members: Callable[[str], Awaitable[Mapping[str, str | None]]] | None = None
+    room_members_for_listing: Callable[[str], Awaitable[Mapping[str, str | None]]] | None = None
     room_state: Callable[[str], Awaitable[RoomStateSnapshot]] | None = None
     room_power_state: Callable[[str], Awaitable[RoomStateSnapshot]] | None = None
     room_direct: Callable[[str], Awaitable[bool]] | None = None
@@ -150,6 +157,7 @@ class _MindroomAppState:
     dictation_http_client: httpx.AsyncClient | None = None
     dictation_limiter: DictationLimiter | None = None
     composer_limiter: ComposerLimiter | None = None
+    recall_limiter: RecallLimiter | None = None
 
     @property
     def runtime(self) -> EmbeddedRuntime:

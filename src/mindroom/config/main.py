@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from functools import cache
 from itertools import pairwise
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal, cast
 
 import yaml
 from pydantic import (
@@ -14,6 +14,7 @@ from pydantic import (
     ConfigDict,
     Field,
     PrivateAttr,
+    StrictStr,
     ValidationError,
     ValidationInfo,
     field_validator,
@@ -56,6 +57,7 @@ from mindroom.config.matrix import (
     EventJournalConfig,
     MatrixSpaceConfig,
     MatrixSyncConfig,
+    MatrixUserConfig,
     MindRoomUserConfig,
     ServerEmojiConfig,
 )
@@ -80,6 +82,7 @@ from mindroom.config.personal_agents import (
 )
 from mindroom.config.personal_rooms import PersonalRoomsConfig  # noqa: TC001
 from mindroom.config.plugin import PluginEntryConfig  # noqa: TC001
+from mindroom.config.recall import RecallConfig
 from mindroom.config.resolution import (
     ResolvedAgent,
     ResolvedScope,
@@ -366,6 +369,7 @@ class Config(BaseModel):
     # use mindroom.config.runtime.load_config or validate_config_with_runtime.
     # Config carries API keys, so rendered validation errors must never echo input values.
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    _headless_model_stage: object = PrivateAttr(default=None)
     _source_files: frozenset[Path] = PrivateAttr(default=frozenset())
     _source_fingerprint: str | None = PrivateAttr(default=None)
     _uses_includes: bool = PrivateAttr(default=False)
@@ -410,6 +414,10 @@ class Config(BaseModel):
         description="Room-specific model overrides for automatic thread summaries",
         json_schema_extra=dashboard_hint(key_reference="room", reference="model"),
     )
+    model_stage: Annotated[str, Field(pattern=r"^plugin:[a-z0-9_-]+$")] | None = Field(
+        default=None,
+        description="Plugin model stage to apply to configured model requests",
+    )
     plugins: list[PluginEntryConfig] = Field(default_factory=list, description="Plugin entries")
     debug: DebugConfig = Field(default_factory=DebugConfig, description="Debug and diagnostic settings")
     prompts: dict[str, str] = Field(
@@ -419,6 +427,7 @@ class Config(BaseModel):
     )
     defaults: DefaultsConfig = Field(default_factory=DefaultsConfig, description="Default values")
     memory: MemoryConfig = Field(default_factory=MemoryConfig, description="Memory configuration")
+    recall: RecallConfig = Field(default_factory=RecallConfig, description="Find anything embedding service")
     knowledge_graph: KnowledgeGraphConfig = Field(
         default_factory=KnowledgeGraphConfig,
         description="Knowledge graph built from graph-enabled agents' conversations",
@@ -463,7 +472,8 @@ class Config(BaseModel):
         json_schema_extra=dashboard_hint(key_placeholder="default"),
     )
     router: RouterConfig = Field(default_factory=RouterConfig, description="Router configuration")
-    personal_agents: dict[str, PersonalAgentTemplateConfig] = Field(
+    # StrictStr: expansion reads keys as written, so a decoded YAML !!binary name would generate no agent.
+    personal_agents: dict[StrictStr, PersonalAgentTemplateConfig] = Field(
         default_factory=dict,
         description=(
             "Templates that give every onboarded user their own agent; "
@@ -495,6 +505,7 @@ class Config(BaseModel):
         default_factory=StoreDatabaseConfig,
         description="Workflow run database settings, pinned at startup",
     )
+    matrix_user: MatrixUserConfig = Field(default_factory=MatrixUserConfig, description="Matrix access as an owner")
     matrix_sync: MatrixSyncConfig = Field(
         default_factory=MatrixSyncConfig,
         description="Matrix event sync transport configuration",

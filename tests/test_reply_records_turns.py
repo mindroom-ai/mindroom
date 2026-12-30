@@ -42,7 +42,8 @@ from mindroom.live_frames.transport import LiveSendOutcome
 from mindroom.llm.events import ReportedCall, ToolStarted
 from mindroom.llm.media import Image
 from mindroom.matrix.client_delivery import MatrixDeliveryFailure, MatrixDeliveryFailureKind, send_frozen_outcome
-from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.matrix.journal_ingress import _inbound_event
+from mindroom.matrix.projected_events import projected_event
 from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.matrix_content_keys import (
     COMPACTIONS_CONTENT_KEY,
@@ -300,33 +301,6 @@ async def test_the_replys_settlement_alone_records_its_turn_answered(tmp_path: P
     assert record.completed
     assert record.response_event_id is None
     assert await bot._turn_store.is_handled(_target().room_id, "$event")
-
-
-async def test_an_answered_turn_is_ready_for_shutdown_from_its_reply_alone(tmp_path: Path) -> None:
-    """A turn whose reply finished and delivered every row is ready, with no ledger copy of its answer."""
-    bot = await _streaming_bot(tmp_path)
-    await _pending_turn(bot)
-    await _answer(bot, _plain_request(_target()), AsyncMock(return_value="A complete answer."))
-
-    record = await bot._turn_store.get_turn_record("$event")
-    assert record is not None
-    assert record.response_event_id is None
-    assert await bot._turn_store.response_recovery_ready(record)
-
-
-async def test_a_turn_whose_reply_still_owes_a_row_is_ready_for_shutdown(tmp_path: Path) -> None:
-    """Recovery sends the row a finished reply still owes, so its turn does not need this process."""
-    bot = await _streaming_bot(tmp_path)
-    await _pending_turn(bot)
-    flaky = _FlakyHomeserver(failures=1_000)
-    with patch("mindroom.delivery_gateway.send_frozen_outcome", new=flaky.send):
-        await _answer(bot, _plain_request(_target()), AsyncMock(return_value="A complete answer."))
-
-    reply = await _reply(bot)
-    assert await bot._reply_runtime.store.replies.has_unresolved_rows(reply.reply_id)
-    record = await bot._turn_store.get_turn_record("$event")
-    assert record is not None
-    assert await bot._turn_store.response_recovery_ready(record)
 
 
 async def test_stop_during_the_stream_cancels_the_reply_with_its_note(tmp_path: Path) -> None:
@@ -2289,11 +2263,16 @@ async def _stopped_in_a_tool(bot: AgentBot, *, runs: bool = True) -> asyncio.Tas
     The tool policy records the call as started when it ``runs``; otherwise the reply stops before the call starts.
     """
     bridge = tool_policy(HookRegistry.empty())
+    tool_entered = asyncio.Event()
+
+    async def counter() -> None:
+        tool_entered.set()
+        await asyncio.Event().wait()
 
     async def stream(*_args: object, **_kwargs: object) -> AsyncIterator[object]:
         yield ToolStarted(ReportedCall(tool_call_id="call-1", tool_name="counter", tool_args={}))
         if runs:
-            await bridge("counter", asyncio.Event().wait, {})
+            await bridge("counter", counter, {})
         await asyncio.Event().wait()
         yield "never"
 
@@ -2307,8 +2286,10 @@ async def _stopped_in_a_tool(bot: AgentBot, *, runs: bool = True) -> asyncio.Tas
         )
 
         async def running() -> None:
-            while not any("🔧 `counter` [1] ⏳" in body for body in _sent_bodies(bot)):  # noqa: ASYNC110
-                await asyncio.sleep(0.01)
+            await _wait_until_sent(bot, "🔧 `counter` [1] ⏳")
+            if runs:
+                # The progress edit can be sent before the bridge records the call as started.
+                await tool_entered.wait()
 
         await asyncio.wait_for(running(), timeout=5)
     return response
@@ -2813,7 +2794,7 @@ async def test_a_prompt_deleted_before_the_model_runs_removes_its_placeholder(tm
             return SourcePreparation(surviving=("$event",))
         await bot.journal_principal().admit(
             _inbound_event(room_id, redaction, EventKind.REDACTION, EventClass.ACTIONABLE),
-            _projected_event(room_id, redaction, EventKind.REDACTION, self_sender=bot.matrix_id.full_id),
+            projected_event(room_id, redaction),
         )
         return SourcePreparation(invalid=("$event",))
 
@@ -2857,7 +2838,7 @@ async def test_deleting_the_prompt_mid_stream_removes_its_reply(tmp_path: Path) 
     assert isinstance(redaction, nio.RedactionEvent)
     await bot.journal_principal().admit(
         _inbound_event(room.room_id, redaction, EventKind.REDACTION, EventClass.ACTIONABLE),
-        _projected_event(room.room_id, redaction, EventKind.REDACTION, self_sender=room.own_user_id),
+        projected_event(room.room_id, redaction),
     )
     runner = unwrap_extracted_collaborator(bot._response_runner)
     with patch.object(runner.deps.logger, "error") as logged_error:
@@ -3238,7 +3219,7 @@ async def test_terminal_driving_edit_redaction_during_preparation_settles_withou
         button_id = shown
         await bot.journal_principal().admit(
             _inbound_event(room_id, redaction, EventKind.REDACTION, EventClass.ACTIONABLE),
-            _projected_event(room_id, redaction, EventKind.REDACTION, self_sender=bot.matrix_id.full_id),
+            projected_event(room_id, redaction),
         )
         return SourcePreparation(invalid=("$edit",))
 

@@ -23,6 +23,7 @@ from mindroom.mcp.manager import MCPServerManager
 from mindroom.mcp.toolkit import mcp_server_manager_scope
 from mindroom.oauth import providers
 from mindroom.tool_system.context_scope import bind_current_tool_call
+from mindroom.tool_system.declarations import ApprovalAlias
 from mindroom.tool_system.invocation import ToolCall, ToolCallContext
 from mindroom.tool_system.tool_function import POLICY_CONFIRMATION_APPROVAL_TYPE, ToolFunction
 from mindroom.tool_system.worker_routing import bind_detached_execution_identity
@@ -71,14 +72,14 @@ async def test_direct_mcp_approval_checks_owner_and_catalog_health(
     manager = MCPServerManager(paths)
     await manager.sync_servers(config, discover=False)
 
-    async def requires_approval(toolkit_name: str | None = "mcp_demo") -> bool:
+    async def requires_approval(toolkit_name: str | None = "mcp_demo", *, alias: ApprovalAlias | None = None) -> bool:
         required, _ = await evaluate_tool_approval(
             config,
             paths,
             "demo_inspect",
             {},
             "code",
-            None,
+            alias,
             toolkit_name=toolkit_name,
         )
         return required
@@ -120,6 +121,11 @@ async def test_direct_mcp_approval_checks_owner_and_catalog_health(
             with bind_current_tool_call(call):
                 assert not await requires_approval(None)
                 assert await requires_approval("calculator")
+                # The catalog vouches for the actual call, never for one projected by its alias.
+                assert await requires_approval(
+                    None,
+                    alias=ApprovalAlias(judged_as="other_tool", judge=lambda args: [args]),
+                )
             with bind_current_tool_call(replace(call, function=replace(function, name="unrelated"))):
                 assert await requires_approval(None)
     finally:

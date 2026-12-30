@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import json
 from typing import TYPE_CHECKING
 
-from mindroom.config.worker_backend import WorkerBackendError, worker_backend_kind
 from mindroom.monty_runtime import drive_monty, resolve_monty_binary
 from mindroom.reactive_triggers.script_check import (
     MAX_SCRIPT_CHECK_RESULT_BYTES,
@@ -19,7 +19,6 @@ from mindroom.reactive_triggers.script_check import (
 from mindroom.reactive_triggers.script_check_health import SCRIPT_CHECK_AGENT_ERROR, SCRIPT_CHECK_MODULE_LOAD_TOOL_ERROR
 from mindroom.script_runs.broker import script_check_receipt_error_code
 from mindroom.script_runs.launch_contract import MAX_SCRIPT_TOOL_REQUEST_BYTES
-from mindroom.script_runs.manager import script_execution_uses_worker
 from mindroom.script_runs.models import ScriptCallState, ScriptToolGrant
 from mindroom.script_sdk import json_wire_arguments
 
@@ -174,25 +173,54 @@ async def _probe_monty_script_check_source(source: str, *, timeout_seconds: int)
         raise MontyScriptCheckError(msg) from exc
 
 
+async def _prefer_worker_in_auto(source: str, *, timeout_seconds: int) -> bool:
+    tree = ast.parse(source)
+    state_loads: set[ast.Name] = set()
+    supported_state_uses: set[ast.expr] = set()
+    nested_imports: list[str] = []
+    module_statements = set(tree.body)
+    for node in ast.walk(tree):
+        match node:
+            case ast.Name(id="state", ctx=ast.Load()):
+                state_loads.add(node)
+            case ast.Attribute(value=value) | ast.Subscript(value=value):
+                supported_state_uses.add(value)
+            case ast.Compare(ops=ops, comparators=comparators):
+                supported_state_uses.update(
+                    right for op, right in zip(ops, comparators, strict=True) if isinstance(op, (ast.In, ast.NotIn))
+                )
+            case ast.Import() | ast.ImportFrom() if node not in module_statements:
+                nested_imports.append(ast.unparse(node))
+    if state_loads - supported_state_uses:
+        return True
+    if nested_imports:
+        # Probe imports separately so their bindings do not change module loading.
+        try:
+            await _probe_monty_script_check_source("\n".join(nested_imports), timeout_seconds=timeout_seconds)
+        except MontyScriptCheckError:
+            return True
+    return False
+
+
 async def resolve_script_check_source(
     config: Config,
     runtime_paths: RuntimePaths,
     agent_name: str,
     read_source: Callable[[], Awaitable[bytes]],
 ) -> tuple[str, str, ScriptCheckRuntime]:
-    """Resolve and validate authoring source, preserving a dedicated worker by default."""
+    """Resolve and validate authoring source, trying Monty first in auto mode."""
     policy = config.triggers
     selected = policy.script_check_runtime
-    try:
-        use_monty = selected != "worker"
-        if selected == "auto" and worker_backend_kind(runtime_paths).dedicated:
-            use_monty = not script_execution_uses_worker(runtime_paths, worker_backend_configured=True)
-    except WorkerBackendError as exc:
-        raise ValueError(str(exc)) from exc
-    if not use_monty and (failure := check_script_check_access(config, runtime_paths, agent_name)):
+    if selected == "worker" and (failure := check_script_check_access(config, runtime_paths, agent_name)):
         raise ValueError(failure.message)
     source, digest = validate_script_check_source(await read_source())
-    if not use_monty:
+    if selected == "worker":
+        return source, digest, "worker"
+    if (
+        selected == "auto"
+        and check_script_check_access(config, runtime_paths, agent_name) is None
+        and await _prefer_worker_in_auto(source, timeout_seconds=policy.script_check_timeout_seconds)
+    ):
         return source, digest, "worker"
     try:
         await _probe_monty_script_check_source(source, timeout_seconds=policy.script_check_timeout_seconds)

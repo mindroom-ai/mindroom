@@ -132,10 +132,13 @@ class WorkerBackend(WorkerBackendDefaults, Protocol):
         now: float | None = None,
         startup_count: int | None = None,
         incarnation: str | None = None,
+        stop: bool = True,
     ) -> WorkerHandle:
-        """Persist a worker failure; one from a start or incarnation the backend has since replaced may be ignored.
+        """Record a worker failure; one from a start or incarnation the backend has since replaced may be ignored.
 
         ``startup_count`` and ``incarnation`` are those of the handle the failed request used.
+        ``stop=False`` asks a dedicated backend to recheck readiness next time without stopping the worker,
+        except for Kubernetes named workers, which must not silently reuse a replacement pod.
         """
 
 

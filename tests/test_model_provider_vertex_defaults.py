@@ -78,7 +78,7 @@ def test_generated_vertex_environment_reaches_runtime_endpoint(
     config = Config(models={"default": starter["models"]["default"]})
 
     model = _vertex_adapter(config, runtime_paths)
-    assert model.identity.id == "claude-sonnet-5-5"
+    assert model.identity.id == "claude-sonnet-5-6"
     assert model.settings.region == expected_region
     if authored_region is not None and not replace_existing:
         assert model.settings.project_id == "authored-project"
@@ -123,7 +123,7 @@ def test_client_params_name_the_vertex_route_the_client_reaches(tmp_path: Path) 
     runtime_paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={})
     model = {
         "provider": "vertexai_claude",
-        "id": "claude-sonnet-5-5",
+        "id": "claude-sonnet-5-6",
         "extra_kwargs": {
             "project_id": "authored-project",
             "region": "us",

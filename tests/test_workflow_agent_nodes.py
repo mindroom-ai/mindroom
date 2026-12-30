@@ -26,10 +26,10 @@ from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.approval import manager as approval_manager
 from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.delegation import lifecycle
-from mindroom.delegation.background import DELEGATION_VETOED_KEY, delegation_child
+from mindroom.delegation.background import delegation_child
 from mindroom.delegation.lifecycle import running_child_run
 from mindroom.delegation.recovery import read_child_evidence, read_child_run
-from mindroom.delegation.state import SPENT_RUNS_KEY
+from mindroom.delegation.state import DELEGATION_VETOED_KEY, SPENT_RUNS_KEY
 from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.live_frames import subagents as subagent_frames
@@ -108,8 +108,12 @@ async def stack(
 
 
 @pytest.mark.asyncio
-async def test_agent_node_runs_a_child_job_and_saves_the_raw_answer_and_usage(stack: WorkflowStack) -> None:
+async def test_agent_node_runs_a_child_job_and_saves_the_raw_answer_and_usage(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The node's result is what the child wrote, with no receipt after it; its job is the run's, at the owner's depth."""
+    monkeypatch.setattr(stack.jobs, "child_start_slot", MagicMock(side_effect=AssertionError("Workflow took a slot")))
     stack.child_script(answer("hi", usage(11, 3)))
 
     assert await stack.result("@0", "agent", {"prompt": "Say hi"}) == "hi"
@@ -560,6 +564,7 @@ async def test_schema_correction_uses_the_model_the_child_switched_to(stack: Wor
     assert await stack.result("@0", "agent", _PROMPT | {"model": "default", "schema": {"type": "boolean"}}) is True
     assert delegation_child(stack.node_job("@0")).requested_model_name == "alternate"
     assert len(model.requests) == 3
+    assert "not JSON" in [m.content for m in model.requests[-1].messages if m.role == "assistant"]
 
 
 @pytest.mark.asyncio

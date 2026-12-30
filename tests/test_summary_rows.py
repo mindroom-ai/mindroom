@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
 
 import pytest
 
 from mindroom import run_metadata_keys
 from mindroom.history.mid_turn_compaction import _folded_calls
+from mindroom.history.redacted_messages import blank_redacted_messages
 from mindroom.history.storage import (
     append_compaction_chunk,
     append_fold,
@@ -18,8 +21,10 @@ from mindroom.history.storage import (
     set_force_compaction,
 )
 from mindroom.history.types import HistoryScope
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
+from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.session_storage import summary_rows
 from mindroom.session_storage.agent_storage import create_state_storage, state_store_key
 from mindroom.session_storage.dialect import array, relation, stamp, table
@@ -451,6 +456,43 @@ def test_the_fold_fence_checks_the_run_and_its_team_run_within_the_session(store
     assert _fold(store, _run("member", parent="gone"), "S") is None
     assert _fold(store, _run("elsewhere"), "S") is not None
     assert _log(store) == ["row:S", "run:elsewhere"]
+
+
+@pytest.mark.parametrize("fence", [("gone", None), ("member", "gone")], ids=["run", "parent"])
+def test_a_cut_fences_a_historical_chunk_even_with_a_valid_prefix(
+    store: ConversationStore,
+    fence: tuple[str, str | None],
+) -> None:
+    """Cutting a later turn leaves the older prefix valid, but the cut turn can no longer checkpoint it."""
+    _save(store, _run("history"), _run("gone"))
+    session = _loaded(store)
+    basis = read_chunk_basis(store, session, session.runs[:1], previous_summary=None)
+    assert basis is not None
+    assert _redact(store, "$gone")
+
+    assert (
+        append_compaction_chunk(
+            store,
+            session=session,
+            basis=basis,
+            included_run_ids=("history",),
+            summary="forbidden prefix",
+            checkpoint_for=fence,
+        )
+        is None
+    )
+    assert _log(store) == ["run:history"]
+    row_id = append_compaction_chunk(
+        store,
+        session=session,
+        basis=basis,
+        included_run_ids=("history",),
+        summary="valid prefix",
+        checkpoint_for=("live", None),
+    )
+    assert row_id is not None
+    assert row_id == _latest_id(store)
+    assert _log(store) == ["run:history", "row:valid prefix"]
 
 
 def test_through_is_the_newest_covered_run_or_the_latest_row(store: ConversationStore) -> None:
@@ -1403,3 +1445,53 @@ def test_ordinary_chunk_permits_unrelated_later_append_while_idle_tail_guard_rej
         require_unmodified_tail=True,
     )
     assert _replayed(store) == "S0"
+
+
+@pytest.mark.asyncio
+async def test_blanking_deleted_prompts_preserves_order_and_only_writes_once(store: ConversationStore) -> None:
+    """An untagged answer loses its prompt; a tagged coalesced answer keeps its other source."""
+    tag = render_msg_tag(sender="@ash:x", event_id="$deleted", body="Old words.")
+    note = render_msg_tag(sender="@ash:x", event_id="$deleted", body="[message deleted]")
+    kept = render_msg_tag(sender="@ash:x", event_id="$kept", body="Keep these words.")
+    relay = Message(role="user", content=render_msg_tag(sender="@ash:x", event_id="$other", body="Relay."))
+    model = ModelProvenance("scripted", "Synthetic")
+    answer = Message(role="assistant", content=f"Quoting {tag}", meta=MessageMeta(model=model))
+    coalesced = Message(role="user", content=f"{tag}\n{kept}")
+    assert (
+        _save(
+            store,
+            _run("relay", answered=("$deleted",), messages=[relay, answer]),
+            _run("coalesced", answered=("$deleted", "$kept"), messages=[coalesced, answer]),
+            _run("untouched"),
+            _run("waiting", RunStatus.paused),
+        )
+        == ["written"] * 4
+    )
+    before = store.list_runs("s1")
+    query = "SELECT seq, status FROM code_sessions_log_runs WHERE session_id = ? ORDER BY seq"
+    ordering = _query(store, query, "s1")
+
+    async def redacted(ids: tuple[str, ...]) -> dict[str, str | None]:
+        assert "$deleted" in ids
+        return {"$deleted": None}
+
+    async def blank() -> list[str]:
+        return await blank_redacted_messages(lambda: store, "s1", redacted, waiting_run_id="waiting")
+
+    with patch.object(
+        ConversationStore,
+        "save_interrupted_record",
+        autospec=True,
+        side_effect=ConversationStore.save_interrupted_record,
+    ) as save:
+        assert await blank() == ["$deleted"]
+        assert save.call_count == 2
+        assert await blank() == ["$deleted"]
+        assert save.call_count == 2
+
+    assert _query(store, query, "s1") == ordering
+    assert store.list_runs("s1") == [
+        replace(before[0], messages=[replace(relay, content="[message deleted]"), answer]),
+        replace(before[1], messages=[replace(coalesced, content=f"{note}\n{kept}"), answer]),
+        *before[2:],
+    ]

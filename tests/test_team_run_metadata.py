@@ -298,7 +298,7 @@ def test_a_team_reply_on_priced_models_publishes_its_cost_at_each_model_s_prices
             ),
             "member": ModelConfig(
                 provider="anthropic",
-                id="claude-opus-5-5",
+                id="claude-opus-5-6",
                 api_key="key",
                 pricing=ModelPricing(
                     input=5,

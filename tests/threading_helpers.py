@@ -117,7 +117,6 @@ async def seed_thread_history(
                 sender=message.sender,
                 origin_server_ts=ordinal,
                 content=dict(message.content),
-                replaces_event_id=None,
                 redacts_event_id=None,
             ),
         )

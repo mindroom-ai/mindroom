@@ -38,6 +38,7 @@ from mindroom.llm.errors import (
     SAFEGUARD_REFUSAL,
     TOKENS_PER_MINUTE,
     AuthenticationFailed,
+    CodexIncludedUsageExhausted,
     ContextWindowExceeded,
     InvalidRequest,
     ModelSafeguardRefusal,
@@ -375,6 +376,63 @@ async def test_terminal_fallback_error_names_the_fallback_and_keeps_primary_refu
     assert (detail.provider, detail.id, detail.tokens) == ("Anthropic", "primary-id", billed.tokens)
 
 
+@pytest.mark.asyncio
+async def test_cooling_codex_routes_do_not_take_over_from_a_billed_refusal() -> None:
+    billed = MessageMetrics(tokens=TokenCounts(input_tokens=12, output_tokens=3).with_totals())
+    router = _Model("router", [[ModelSafeguardRefusal(provider="OpenRouter", usage=billed)]])
+    router.identity = ModelIdentity(id="router-id", provider="OpenRouter")
+    codex = [
+        _Model(name, [[CodexIncludedUsageExhausted("Included usage exhausted; request not sent", provider="Codex")]])
+        for name in ("codex-a", "codex-b", "codex-c")
+    ]
+    until = time.monotonic() + 60
+    fallback_stage._COOLDOWN_UNTIL.update({route.name: until for route in codex})
+
+    record = await _persisted_run(_with_fallbacks(codex[0], *codex[1:], router), raises=ModelSafeguardRefusal)
+
+    assert (record.model, record.model_provider, record.model_name) == ("router-id", "OpenRouter", "router")
+    assert record.metrics is not None
+    assert record.metrics.tokens == billed.tokens
+    [detail] = (record.metrics.details or {})["model"]
+    assert (detail.provider, detail.id, detail.tokens) == ("OpenRouter", "router-id", billed.tokens)
+    assert fallback_stage._COOLDOWN_UNTIL.keys() == {route.name for route in codex}
+    assert all(reset > until for reset in fallback_stage._COOLDOWN_UNTIL.values())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outcome",
+    [None, ProviderUnavailable("upstream unavailable", provider="P"), _quota(), "refusal"],
+    ids=["success", "unavailable", "sent-quota", "terminal-refusal"],
+)
+async def test_codex_exhaustion_after_a_refusal_resets_reasoning_once(
+    outcome: ProviderError | Literal["refusal"] | None,
+) -> None:
+    thought = ReasoningDelta("Abandoned thought.")
+    refusal = ModelSafeguardRefusal(provider="primary-provider")
+    primary = _Model("primary", [[thought, refusal]])
+    exhausted = CodexIncludedUsageExhausted("Included usage exhausted; request not sent", provider="Codex")
+    fallbacks = [_Model("codex", [[exhausted]])]
+    transitions = [ModelSelected(primary.identity, primary.name, primary.capabilities), thought, ReasoningReset()]
+    if outcome == "refusal":
+        outcome = refusal
+    else:
+        last = _Model("last", [[outcome] if outcome is not None else _answer("last")])
+        fallbacks.append(last)
+        transitions.append(ModelSelected(last.identity, last.name, last.capabilities))
+    events: list[StreamEvent] = []
+
+    with pytest.raises(type(outcome)) if outcome is not None else nullcontext() as raised:
+        await drain_into(events, _with_fallbacks(primary, *fallbacks), _request())
+
+    if raised is not None:
+        assert raised.value is outcome
+    assert [
+        event for event in events if isinstance(event, ModelSelected | ReasoningDelta | ReasoningReset)
+    ] == transitions
+    assert _text(events) == ("answer" if outcome is None else "")
+
+
 @pytest.mark.parametrize(
     "error",
     [
@@ -694,7 +752,7 @@ async def test_failed_primary_and_answering_fallback_keep_separate_usage_and_cos
         models={
             "paid": ModelConfig(
                 provider="anthropic",
-                id="claude-opus-5-5",
+                id="claude-opus-5-6",
                 pricing=ModelPricing(input=5, output=25),
                 fallbacks=["cheap"],
             ),
@@ -717,7 +775,7 @@ async def test_failed_primary_and_answering_fallback_keep_separate_usage_and_cos
             ],
         ],
     )
-    primary.identity = ModelIdentity(id="claude-opus-5-5", provider="Anthropic")
+    primary.identity = ModelIdentity(id="claude-opus-5-6", provider="Anthropic")
     answer = Message(
         role="assistant",
         content="hi",
@@ -749,7 +807,7 @@ async def test_failed_primary_and_answering_fallback_keep_separate_usage_and_cos
     assert [
         (entry.provider, entry.id, entry.tokens.input_tokens) for entry in (record.metrics.details or {})["model"]
     ] == [
-        ("Anthropic", "claude-opus-5-5", 1_000_000),
+        ("Anthropic", "claude-opus-5-6", 1_000_000),
         ("OpenAI", "gpt-6-mini", 500_000),
     ]
     # Primary billed $5 (1M * $5/M) + fallback billed $0.50 (500k * $1/M) = $5.50.
@@ -1186,8 +1244,12 @@ def test_a_fallback_brings_its_own_chain_right_after_it(runtime_paths: RuntimePa
         },
     )
 
-    assert [model.name for model in _fallback_chain(config, runtime_paths, "merlin")] == ["codex", "kimi", "bedrock"]
-    assert _fallback_chain(config, runtime_paths, "kimi") == ()
+    assert [model.name for model in _fallback_chain(config, runtime_paths, "merlin", binding=None)] == [
+        "codex",
+        "kimi",
+        "bedrock",
+    ]
+    assert _fallback_chain(config, runtime_paths, "kimi", binding=None) == ()
 
 
 def test_only_a_model_with_fallbacks_gets_the_fallback_stage(runtime_paths: RuntimePaths) -> None:
@@ -1206,7 +1268,7 @@ def test_only_a_model_with_fallbacks_gets_the_fallback_stage(runtime_paths: Runt
     assert isinstance(pinned, WrappedProvider)
     assert cast("partial[object]", pinned.stage).func is connectivity_retry_stream
     assert _find_fallback_stage(pinned) is None
-    [codex] = _fallback_chain(config, runtime_paths, "merlin")
+    [codex] = _fallback_chain(config, runtime_paths, "merlin", binding=None)
     assert codex.build() is codex.build()
 
 
@@ -1227,7 +1289,7 @@ def test_a_fallback_keeps_the_reasoning_level_only_when_it_offers_it(
         },
     )
 
-    for model in _fallback_chain(config, runtime_paths, "merlin@high"):
+    for model in _fallback_chain(config, runtime_paths, "merlin@high", binding=None):
         model.build()
 
     assert built == ["codex@high", "bedrock"]
@@ -1518,13 +1580,13 @@ async def test_same_id_backup_account_and_level_metadata() -> None:
             ),
             "opus": ModelConfig(
                 provider="anthropic",
-                id="claude-opus-5-5",
+                id="claude-opus-5-6",
                 reasoning=ReasoningConfig(levels=["medium", "xhigh"], default="medium"),
                 fallbacks=["backup"],
             ),
             "backup": ModelConfig(
                 provider="anthropic",
-                id="claude-opus-5-5",
+                id="claude-opus-5-6",
                 display_name="Backup",
                 reasoning=ReasoningConfig(levels=["medium", "xhigh"], default="medium"),
             ),
@@ -1575,7 +1637,7 @@ async def test_same_id_backup_account_and_level_metadata() -> None:
 
     # 2. @level preserved on fallback metadata.
     level_meta = build_ai_run_metadata_content(
-        record=RunRecord(run_id="r2", model="claude-opus-5-5", model_provider="Anthropic", model_name="backup@xhigh"),
+        record=RunRecord(run_id="r2", model="claude-opus-5-6", model_provider="Anthropic", model_name="backup@xhigh"),
         config=config,
         model_name="opus@xhigh",
         session_id="s1",
@@ -1584,7 +1646,7 @@ async def test_same_id_backup_account_and_level_metadata() -> None:
     assert level_meta["model"] == {
         "config": "backup@xhigh",
         "display_name": "Backup (xhigh)",
-        "id": "claude-opus-5-5",
+        "id": "claude-opus-5-6",
         "provider": "Anthropic",
         "fallback_from": "opus@xhigh",
     }

@@ -16,7 +16,7 @@ from mindroom import reply_lifecycle as rl
 from mindroom.matrix_content_keys import SILENT_SCHEDULE_RUN_EVENT_TYPE
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
-from . import journal, outbox, replies, reply_messages, reply_spans, turn_rows
+from . import journal_rows, outbox, replies, reply_messages, reply_spans, turn_rows
 from .identity import agent_of_principal
 from .membership_state import (
     claim_active_membership_epoch,
@@ -72,7 +72,6 @@ def enqueue_delivery(
     response_intent: Mapping[str, object] | None = None,
     result: Mapping[str, object] | None,
     edits_event_id: str | None,
-    permanent_failure_reason: str | None = None,
     edit_target_pending: bool = False,
     reply_id: str | None = None,
     span_id: str | None = None,
@@ -93,12 +92,10 @@ def enqueue_delivery(
     An already-attempted row remains recoverable, and deliberately so. Its
     outcome is unknown -- the homeserver may be holding it -- and refusing the
     retry would strand it unacknowledged forever while leaving whatever it
-    sent visible. Same-device recovery can reuse the frozen transaction ID;
-    changed-device recovery first reconciles exact room history and then
-    follows the delivery type's explicit replay-or-retain policy.
-
+    sent visible. Recovery looks in the room for what an ended membership's
+    attempt left, adopts it, or retires the row.
     """
-    admitted_owner = journal.admitted_membership_owner(transaction, principal_id, admitted_event_id)
+    admitted_owner = journal_rows.admitted_membership_owner(transaction, principal_id, admitted_event_id)
     attempted = outbox.is_attempted(
         transaction,
         principal_id,
@@ -149,7 +146,6 @@ def enqueue_delivery(
         result=result,
         edits_event_id=edits_event_id,
         edit_target_pending=edit_target_pending,
-        permanent_failure_reason=permanent_failure_reason,
         reply_id=reply_id,
         span_id=span_id,
         reply_sequence=reply_sequence,
@@ -169,7 +165,6 @@ def enqueue_final_answer(
     response_intent: Mapping[str, object] | None = None,
     result: Mapping[str, object] | None,
     edits_event_id: str | None,
-    permanent_failure_reason: str | None,
     turn_key: str | None,
 ) -> FinalAnswerEnqueue | None:
     """Record a FINAL answer and settle what its bound turn answers; a refusal settles nothing.
@@ -190,7 +185,6 @@ def enqueue_final_answer(
         response_intent=response_intent,
         result=result,
         edits_event_id=edits_event_id,
-        permanent_failure_reason=permanent_failure_reason,
     )
     if transaction_id is None:
         return None
@@ -206,7 +200,7 @@ def enqueue_final_answer(
         )
     )
     settled = tuple(dict.fromkeys(bound or (delivery_id,)))
-    journal.settle_many(transaction, principal_id, settled)
+    journal_rows.settle_many(transaction, principal_id, settled)
     return FinalAnswerEnqueue(transaction_id=transaction_id, settled_event_ids=settled)
 
 
@@ -282,7 +276,7 @@ def turn_membership_is_current(
     room_id: str,
 ) -> bool:
     """Return whether the membership that admitted a turn is still the room's."""
-    owner = journal.admitted_membership_owner(transaction, principal_id, turn_id)
+    owner = journal_rows.admitted_membership_owner(transaction, principal_id, turn_id)
     if owner is None:
         owner = outbox.turn_ownership(transaction, principal_id, delivery_id=turn_id)
     if owner is None:
@@ -353,6 +347,14 @@ def retire_delivery(
     )
     if delivery is None:
         return None
+    if delivery.retired and delivery.stage is DeliveryStage.FINAL and delivery.acknowledged_event_id is None:
+        replies.retired_final(
+            transaction,
+            principal_id,
+            delivery.reply_id,
+            delivery.span_id,
+            delivery.reply_sequence,
+        )
     if delivery.retired and delivery.edits_event_id is not None:
         discard_delivery_event(
             transaction,

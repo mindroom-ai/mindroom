@@ -1,4 +1,4 @@
-"""Materialize, estimate, and fit persisted history within one replay budget."""
+"""Materialize, verify, and fit persisted history replay."""
 
 from __future__ import annotations
 
@@ -7,7 +7,8 @@ from typing import TYPE_CHECKING, Literal
 
 from mindroom.history.request_messages import request_layout, scope_history_messages
 from mindroom.history.run_visibility import replays_in_scope
-from mindroom.history.summary_message import compaction_summary_message
+from mindroom.history.summary_message import compaction_summary_message, compaction_summary_text, is_scope_summary
+from mindroom.history.tool_pruning import checkpoint_limit_before_pruned_outputs
 from mindroom.history.types import (
     NO_STORED_HISTORY,
     HistoryPolicy,
@@ -19,6 +20,7 @@ from mindroom.history.types import (
     replayed_summary_text,
 )
 from mindroom.llm.provider import ModelRequest
+from mindroom.llm.request_identity import message_digest
 from mindroom.logging_config import get_logger
 from mindroom.native_compaction import native_checkpoint_id
 from mindroom.token_counting.counts import count
@@ -29,6 +31,7 @@ if TYPE_CHECKING:
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider
     from mindroom.llm.runs import AnyRunRecord
+    from mindroom.session_storage.summary_rows import FoldBasis
     from mindroom.session_storage.types import ConversationSession
 
 __all__ = [
@@ -39,6 +42,9 @@ __all__ = [
     "estimate_prompt_visible_history_tokens",
     "estimate_summary_text_tokens",
     "estimate_summary_tokens",
+    "estimate_summary_wrapper_tokens",
+    "estimate_whole_history_tokens",
+    "fold_replay_facts",
     "has_effective_persisted_replay",
     "log_replay_plan",
     "plan_replay_that_fits",
@@ -74,6 +80,19 @@ def estimate_prompt_visible_history_tokens(
     """
     history = prompt_visible_history(session, history_settings, max_messages=max_messages)
     return _added_tokens(model, request_layout(summary=session.summary, history=history))
+
+
+def estimate_whole_history_tokens(
+    summary: str | None,
+    runs: Sequence[AnyRunRecord],
+    *,
+    scope: HistoryScope,
+    model: ModelProvider,
+    pruned_tool_outputs: Mapping[str, int],
+) -> int:
+    """Size the whole portable history projection under the same pruning map before and after a checkpoint."""
+    history = scope_history_messages(runs, scope=scope, pruned_tool_outputs=pruned_tool_outputs)
+    return _added_tokens(model, request_layout(summary=summary, history=history))
 
 
 def _added_tokens(model: ModelProvider, messages: Sequence[Message]) -> int:
@@ -128,6 +147,14 @@ def estimate_summary_text_tokens(summary: str, model: ModelProvider, *, upper_bo
     return max(tokens, _added_tokens(model, (message,)))
 
 
+def estimate_summary_wrapper_tokens(model: ModelProvider) -> int | None:
+    """Return the empty replay message's size when its text counter is available."""
+    wrapper = compaction_summary_message("", run_local=False)
+    if model.token_counter.estimate(str(wrapper.content)) is None:
+        return None
+    return estimate_summary_text_tokens("", model, upper_bound=True)
+
+
 def scope_visible_runs(session: ConversationSession) -> list[AnyRunRecord]:
     """Return the model-history-visible runs of the scope owning ``session``, in stored order."""
     scope = owner_scope(session)
@@ -137,6 +164,76 @@ def scope_visible_runs(session: ConversationSession) -> list[AnyRunRecord]:
 def current_summary_text(session: ConversationSession) -> str | None:
     """Return the session's durable summary as replay reads it (``replayed_summary_text``), or None without one."""
     return replayed_summary_text(session.summary.text) if session.summary is not None else None
+
+
+def _holds_fold_basis(
+    history: Sequence[Message],
+    *,
+    basis_summary: str | None,
+    basis_runs: Sequence[AnyRunRecord],
+    scope: HistoryScope,
+    pruned_tool_outputs: Mapping[str, int] | None = None,
+) -> bool:
+    """Return whether the scope summary text and ordered run messages match the fold's stored basis."""
+    scope_summaries = [message for message in history if is_scope_summary(message)]
+    expected_summary = replayed_summary_text(basis_summary)
+    if len(scope_summaries) > 1 or bool(scope_summaries) != (expected_summary is not None):
+        return False
+    if scope_summaries:
+        try:
+            rendered = replayed_summary_text(compaction_summary_text(scope_summaries[0]))
+        except ValueError:
+            return False
+        if rendered != expected_summary:
+            return False
+
+    non_summary = [message for message in history if not is_scope_summary(message)]
+    expected = scope_history_messages(basis_runs, scope=scope, pruned_tool_outputs=pruned_tool_outputs)
+    return len(non_summary) == len(expected) and all(
+        (digest := message_digest(actual)) is not None and digest == message_digest(target)
+        for actual, target in zip(non_summary, expected, strict=True)
+    )
+
+
+def fold_replay_facts(
+    basis: FoldBasis,
+    history: Sequence[Message],
+    *,
+    scope: HistoryScope,
+    settings: ResolvedHistorySettings,
+    plan: ResolvedReplayPlan | None,
+    model: ModelProvider,
+    request: ModelRequest,
+    checkpoint_enabled: bool,
+    has_fallback: bool,
+) -> tuple[bool, int]:
+    """Return whether live history matches the fold basis and how many runs may be checkpointed."""
+    matches = _holds_fold_basis(
+        history,
+        basis_summary=basis.summary,
+        basis_runs=basis.runs,
+        scope=scope,
+        pruned_tool_outputs=basis.pruned_tool_outputs,
+    )
+    native_route = model.native_history_route
+    # Approval replay can move a finite window or be bound to the original request prefix.
+    if (
+        not matches
+        or not checkpoint_enabled
+        or not settings.replays_whole_history
+        or plan is None
+        or not plan.replays_whole_history
+        or basis.has_paused_run
+        or request.native_compaction is not None
+        or any(native_checkpoint_id(message) is not None for message in request.messages)
+        or (native_route is not None and not request.portable_replay)
+        # A stage hiding the route can also rebuild the request without its portable replay flag.
+        or (native_route is None and model.capabilities.explicitly_stored_continuation)
+        or model.capabilities.may_bind_prefix
+        or has_fallback
+    ):
+        return matches, 0
+    return matches, checkpoint_limit_before_pruned_outputs(basis.runs, history, basis.pruned_tool_outputs)
 
 
 def compaction_marker(session: ConversationSession) -> tuple[str | None, str | None]:
@@ -195,6 +292,7 @@ def plan_replay_that_fits(
             add_history_to_context=True,
             num_history_runs=policy.num_history_runs,
             num_history_messages=policy.num_history_messages,
+            cut_to_fit=True,
         )
 
     # Zero raw runs still replays history, which is what places the summary before the prompt.
@@ -203,6 +301,7 @@ def plan_replay_that_fits(
         estimated_tokens=summary_tokens,
         add_history_to_context=True,
         num_history_runs=0,
+        cut_to_fit=True,
     )
 
 

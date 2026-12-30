@@ -254,14 +254,14 @@ def _texts(gemini_body: dict[str, Any]) -> list[str]:
 _BEDROCK_KEYS = {"aws_region": "us-east-1", "aws_access_key": "access", "aws_secret_key": "secret"}
 # Every documented ``provider`` value, with its adapter and the provider name its runs and usage record.
 _ROUTES: dict[str, tuple[dict[str, Any], type, str]] = {
-    "anthropic": ({"provider": "anthropic", "id": "claude-sonnet-5-5"}, ClaudeProvider, "Anthropic"),
+    "anthropic": ({"provider": "anthropic", "id": "claude-sonnet-5-6"}, ClaudeProvider, "Anthropic"),
     "bedrock_claude": (
         {"provider": "bedrock_claude", "id": "anthropic.claude-sonnet-5-5", "extra_kwargs": _BEDROCK_KEYS},
         ClaudeProvider,
         "AwsBedrock",
     ),
     "vertexai_claude": (
-        {"provider": "vertexai_claude", "id": "claude-sonnet-5-5", "extra_kwargs": {"project_id": "p", "region": "r"}},
+        {"provider": "vertexai_claude", "id": "claude-sonnet-5-6", "extra_kwargs": {"project_id": "p", "region": "r"}},
         ClaudeProvider,
         "VertexAI",
     ),
@@ -341,7 +341,7 @@ _ROUTES: dict[str, tuple[dict[str, Any], type, str]] = {
         "GitHub Copilot",
     ),
     "claude_code": (
-        {"provider": "claude_code", "id": "claude-sonnet-5-5", "extra_kwargs": {"effort": "low"}},
+        {"provider": "claude_code", "id": "claude-sonnet-5-6", "extra_kwargs": {"effort": "low"}},
         ClaudeCodeProvider,
         "Anthropic (Claude Code)",
     ),
@@ -390,7 +390,7 @@ def test_every_documented_provider_value_gets_its_adapter_and_identity(route: st
         (
             {
                 "provider": "anthropic",
-                "id": "claude-sonnet-5-5",
+                "id": "claude-sonnet-5-6",
                 "extra_kwargs": {"client_params": {"base_url": "https://claude-proxy.example/"}},
             },
             "https://claude-proxy.example",
@@ -640,7 +640,7 @@ def test_stream_idle_limit_policy(tmp_path: Path) -> None:
     )
     hosted = ModelConfig(provider="openai", id="gpt-6-astra")
     assert _stream_idle_timeout_seconds(hosted, with_vertex_base_url) == 300.0
-    vertex = ModelConfig(provider="vertexai_claude", id="claude-sonnet-5-5")
+    vertex = ModelConfig(provider="vertexai_claude", id="claude-sonnet-5-6")
     assert _stream_idle_timeout_seconds(vertex, with_base_url) == 300.0
     assert _stream_idle_timeout_seconds(ModelConfig(provider="llama_cpp", id="m"), paths) is None
     assert (
@@ -671,11 +671,11 @@ _VERTEX_CREDENTIALS = {"credentials": Credentials(token="registry-google-token")
         ({"provider": "openai", "api": "responses", "id": "gpt-6-astra"}, "OPENAI_BASE_URL", "https://proxy.test/v1"),
         ({"provider": "groq", "id": "openai/gpt-oss-120b"}, "GROQ_BASE_URL", "https://proxy.test"),
         ({"provider": "cerebras", "id": "gpt-oss-120b"}, "CEREBRAS_BASE_URL", "https://proxy.test"),
-        ({"provider": "anthropic", "id": "claude-sonnet-5-5"}, "ANTHROPIC_BASE_URL", "https://proxy.test"),
+        ({"provider": "anthropic", "id": "claude-sonnet-5-6"}, "ANTHROPIC_BASE_URL", "https://proxy.test"),
         (
             {
                 "provider": "vertexai_claude",
-                "id": "claude-sonnet-5-5",
+                "id": "claude-sonnet-5-6",
                 "extra_kwargs": {"project_id": "p", "region": "us-east5", "client_params": _VERTEX_CREDENTIALS},
             },
             "ANTHROPIC_VERTEX_BASE_URL",
@@ -765,7 +765,7 @@ async def test_api_key_precedence(
 
 # The header each keyed family sends its key in, and how it formats it.
 _KEY_HEADERS: dict[str, tuple[dict[str, Any], str, str]] = {
-    "anthropic": ({"provider": "anthropic", "id": "claude-sonnet-5-5"}, "x-api-key", "{key}"),
+    "anthropic": ({"provider": "anthropic", "id": "claude-sonnet-5-6"}, "x-api-key", "{key}"),
     "azure": (
         {"provider": "azure", "id": "gpt-6-astra", "extra_kwargs": {"azure_endpoint": "https://r.openai.azure.com"}},
         "api-key",
@@ -861,7 +861,7 @@ async def test_a_llama_cpp_model_without_its_own_key_never_sends_a_shared_one(
 @pytest.mark.asyncio
 async def test_a_model_with_an_auth_token_never_sends_the_shared_key(runtime_paths: RuntimePaths, wire: Wire) -> None:
     get_runtime_shared_credentials_manager(runtime_paths).save_credentials("anthropic", {"api_key": "sk-shared"})
-    model_config = ModelConfig(provider="anthropic", id="claude-sonnet-5-5", extra_kwargs={"auth_token": "tok"})
+    model_config = ModelConfig(provider="anthropic", id="claude-sonnet-5-6", extra_kwargs={"auth_token": "tok"})
     wire.replies.append(httpx.Response(400, json=_BAD_REQUEST))
 
     with pytest.raises(ProviderError):
@@ -922,7 +922,7 @@ async def test_a_claude_key_goes_out_as_x_api_key_which_a_gateway_key_replaces(
     _forbid_client_copies(monkeypatch, anthropic.AsyncAnthropic)
     if custom_headers is not None:
         monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", custom_headers)
-    model_config = ModelConfig(provider="anthropic", id="claude-sonnet-5-5", extra_kwargs=extra_kwargs)
+    model_config = ModelConfig(provider="anthropic", id="claude-sonnet-5-6", extra_kwargs=extra_kwargs)
     wire.replies.append(httpx.Response(400, json=_BAD_REQUEST))
 
     with bind_request_headers(lambda: bound), pytest.raises(ProviderError):
@@ -978,7 +978,7 @@ async def test_a_claude_model_without_a_resolved_key_authenticates_as_its_sdk_wo
     for name, value in environment.items():
         monkeypatch.setenv(name, value)
     extra_kwargs = {"client_params": client_params}
-    model_config = ModelConfig(provider="anthropic", id="claude-sonnet-5-5", extra_kwargs=extra_kwargs)
+    model_config = ModelConfig(provider="anthropic", id="claude-sonnet-5-6", extra_kwargs=extra_kwargs)
     wire.replies.append(httpx.Response(400, json=_BAD_REQUEST))
 
     with pytest.raises(ProviderError) as raised:
@@ -1063,7 +1063,7 @@ async def test_routes_without_api_keys_never_send_a_configured_one(
         "codex": {"id": "gpt-6.1-sol", "extra_kwargs": {"codex_home": logins["<codex_home>"]}},
         "kimi": {"id": "k3", "extra_kwargs": {"kimi_home": logins["<kimi_home>"]}},
         "vertexai_claude": {
-            "id": "claude-sonnet-5-5",
+            "id": "claude-sonnet-5-6",
             "extra_kwargs": {
                 "project_id": "p",
                 "region": "us-east5",
@@ -1317,7 +1317,7 @@ def _claude_refusal(_request: httpx.Request) -> httpx.Response:
         "id": "msg_1",
         "type": "message",
         "role": "assistant",
-        "model": "claude-sonnet-5-5",
+        "model": "claude-sonnet-5-6",
         "content": [],
         "stop_reason": None,
         "stop_sequence": None,
@@ -1348,7 +1348,7 @@ async def test_a_refusal_fails_the_request_once_and_its_usage_is_counted(
     wire: Wire,
 ) -> None:
     """A refused Claude turn raises the typed refusal after its usage; neither a retry nor a media-free resend follows."""
-    config = Config(models={"claude": ModelConfig(provider="anthropic", id="claude-sonnet-5-5", api_key="sk-test")})
+    config = Config(models={"claude": ModelConfig(provider="anthropic", id="claude-sonnet-5-6", api_key="sk-test")})
     wire.replies.append(_claude_refusal)
     image = Image(content=b"\x89PNG\r\n\x1a\n0000", mime_type="image/png")
     provider = build_model_provider(config, runtime_paths, "claude")
@@ -1438,7 +1438,7 @@ async def test_budget_fallback_uses_pinned_reasoning_default_after_reload(
     """Only a pinned route that actually dispatches at low can use the paid@low cap exemption."""
     config = Config(
         models={
-            "default": ModelConfig(provider="anthropic", id="claude-sonnet-5-5", api_key="sk-test", fallbacks=["paid"]),
+            "default": ModelConfig(provider="anthropic", id="claude-sonnet-5-6", api_key="sk-test", fallbacks=["paid"]),
             "paid": ModelConfig(
                 provider="openai",
                 api="chat_completions",

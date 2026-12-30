@@ -160,7 +160,7 @@ def test_disabled_delegation_describes_only_available_tools(tmp_path: Path) -> N
     assert "continue_subagent" in instructions + description
     # Background semantics live only in the background-job addendum; the function description says the caller waits.
     assert "Waits inline; no new Matrix thread." in description
-    assert "Matrix approvals pause the child." in description
+    assert "Tools needing approval are unavailable to the child." in description
 
 
 @pytest.mark.parametrize("initial", [False, True])

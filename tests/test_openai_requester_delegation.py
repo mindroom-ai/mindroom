@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
+import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, patch
@@ -21,20 +23,27 @@ from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing
-from mindroom.constants import resolve_runtime_paths
+from mindroom.constants import resolve_runtime_paths, subagent_sessions_dir
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.llm.provider import TextDelta
 from mindroom.routing_judgment import ResponderSelection
-from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
-from mindroom.tool_system.worker_routing import agent_workspace_root_path
+from mindroom.tool_system.context_scope import (
+    detached_requester_context,
+    get_detached_requester_context,
+    get_tool_runtime_context,
+)
+from mindroom.tool_system.runtime_context import DetachedRequesterContext, detached_tool_scope
+from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
 from tests.access_schema_support import membership_index
 from tests.api.conftest import publish_api_config
 from tests.budget_helpers import budget_monitor_with_spend
 from tests.delegation_helpers import default_delegation_executor, direct_failure_text
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import persist_entity_accounts
 from tests.runtime_fakes import bind_test_embedded_runtime, openai_compat_app
 from tests.runtime_fixture_helpers import bind_runtime_paths
-from tests.support.turn_mocks import completed_ai_response_mock, completing
+from tests.support.turn_mocks import completed_ai_response_mock, completing, install_model_providers
+from tests.test_delegation_dedicated_workers import require_bubblewrap  # noqa: F401 - pytest fixture
 
 pytestmark = pytest.mark.usefixtures("enforce_turn_authorization")
 
@@ -45,7 +54,6 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.response_turn import ResponseTurnContext
     from mindroom.tool_system.tool_function import ToolOutcome
-    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 
 @dataclass
@@ -120,6 +128,28 @@ def api(tmp_path: Path) -> Iterator[_ApiHarness]:
     publish_api_config(app, config)
     with TestClient(app) as client:
         yield _ApiHarness(client, config, runtime_paths)
+
+
+@pytest.mark.asyncio
+async def test_api_cannot_start_a_minimal_subagent_without_a_cli_endpoint(api: _ApiHarness) -> None:
+    """A permitted API requester gets the mode refusal before a child is reserved."""
+    identity = ToolExecutionIdentity("openai_compat", "leader", "@alice:example.org", None, None, None, "reply")
+    authority = DetachedRequesterContext(
+        requester_id="@alice:example.org",
+        config=api.config,
+        runtime_paths=api.runtime_paths,
+        agent_reply_memberships=membership_index(api.config, {}),
+        config_provider=lambda: api.config,
+        budget_monitor=None,
+    )
+    with detached_requester_context(authority), detached_tool_scope(identity):
+        result = await _delegate_tools(api, identity).run_subagent("Inspect", agent_name="specialist", minimal=True)
+
+    assert (
+        "minimal mode requires an active Matrix conversation context or a headless CLI endpoint"
+        in direct_failure_text(result)
+    )
+    assert not list(subagent_sessions_dir(api.runtime_paths).glob("*.json"))
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -270,6 +300,82 @@ def test_team_access_grants_its_members(api: _ApiHarness) -> None:
         json={"model": "team/closed", "messages": [{"role": "user", "content": "help"}]},
     )
     assert response.status_code == 403
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="directory sandboxes use bubblewrap")
+@pytest.mark.usefixtures("require_bubblewrap")
+@pytest.mark.parametrize("revocation", ["access", "team_removed", "target_access"])
+def test_mapped_team_can_launch_local_self_copy_until_revoked(
+    api: _ApiHarness,
+    monkeypatch: pytest.MonkeyPatch,
+    revocation: str,
+) -> None:
+    """A mounted self-copy requires both the mapped team's live grant and its own target grant."""
+    config = api.config
+    eligible = config.agents["leader"]
+    eligible.tools = ["shell", "delegate"]
+    eligible.worker_tools = []
+    eligible.file_access = "unrestricted"
+    eligible.delegate_to = ["leader"]
+    eligible.model = "member"
+    eligible.default_subagent_model = "child"
+    config.models["member"] = config.models["child"] = config.models["default"].model_copy()
+    config.defaults.allow_shell_without_worker = True
+    config.memory.backend = "none"
+    config.teams["squad"] = TeamConfig(
+        display_name="Squad",
+        role="Test team",
+        agents=["leader"],
+        access=ResponderAccessConfig(users=["@alice:example.org"]),
+    )
+    persist_entity_accounts(config, api.runtime_paths)
+    project = agent_workspace_root_path(api.runtime_paths.storage_root, "leader") / "project"
+    project.mkdir(parents=True)
+    bash = shutil.which("bash") or "/bin/bash"
+
+    async def revoke() -> None:
+        live = config.model_copy(deep=True)
+        if revocation == "team_removed":
+            del live.teams["squad"]
+            live.agents["squad"] = eligible
+        elif revocation == "target_access":
+            live.agents["leader"].access = ResponderAccessConfig(users=["@bob:example.org"])
+        else:
+            live.teams["squad"].access = ResponderAccessConfig(users=["@bob:example.org"])
+        publish_api_config(api.client.app, live)
+
+    leader = ScriptedModel(
+        [
+            calls(tool_call("delegate_task_to_member", "team-delegate", member_id="leader", task="Check")),
+            answer("Done."),
+        ],
+    )
+    member = ScriptedModel(
+        [
+            calls(tool_call("run_subagent", "mount", task="Check", mount_dir="project", network=False)),
+            answer("Checked."),
+        ],
+    )
+    child = ScriptedModel(
+        [
+            calls(tool_call("run_shell_command", "first", args=[bash, "-c", "printf before > before"])),
+            [Await(revoke), *calls(tool_call("run_shell_command", "next", args=[bash, "-c", "printf after > after"]))],
+            answer("Finished."),
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": leader, "member": member, "child": child})
+    response = api.client.post(
+        "/v1/chat/completions",
+        headers={"Authorization": "Bearer alice-key"},
+        json={"model": "team/squad", "messages": [{"role": "user", "content": "Check"}]},
+    )
+    assert response.status_code == 200
+    [first] = [msg for msg in child.requests[1].messages if msg.tool_call_id == "first"]
+    assert first.tool_call_error is not True, first.content
+    assert (project / "before").read_text() == "before"
+    [refusal] = [msg for msg in child.requests[-1].messages if msg.tool_call_id == "next"]
+    assert refusal.content == "Local directory sandbox shell access was revoked."
+    assert not (project / "after").exists()
 
 
 def test_room_membership_access_reads_the_runtime_membership_index(api: _ApiHarness) -> None:
@@ -450,7 +556,7 @@ def test_invalid_mapping_is_generic_configuration_error(tmp_path: Path, mapping:
         process_env={"OPENAI_COMPAT_API_KEYS": "key", "OPENAI_COMPAT_API_KEY_REQUESTERS": mapping},
     )
     request = Request({"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": []})
-    response = openai_compat._authenticate_request(request, "Bearer key", runtime_paths)
+    response = openai_compat.authenticate_request(request, "Bearer key", runtime_paths)
     assert isinstance(response, JSONResponse)
     assert response.status_code == 503
     assert json.loads(response.body)["error"]["message"] == "Invalid API requester configuration"

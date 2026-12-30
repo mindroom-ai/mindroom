@@ -10,6 +10,7 @@ from dataclasses import asdict
 from functools import cached_property, partial
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 import nio
 from nio import AuthenticatedToDeviceEvent
@@ -41,7 +42,6 @@ from mindroom.matrix.personal_rooms import PersonalRoomService
 from mindroom.matrix.presence import build_agent_status_message, set_presence_status
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.state import resolve_room_aliases
-from mindroom.matrix.sync_continuity import SyncContinuityStore
 from mindroom.matrix.sync_loop import (
     bot_ingestion_config,
     has_received_sliding_input,
@@ -50,7 +50,7 @@ from mindroom.matrix.sync_loop import (
 )
 from mindroom.matrix.users import AgentMatrixUser, login_agent_owned_session
 from mindroom.matrix_rtc.call_manager import CallManager, maybe_build_call_manager
-from mindroom.message_target import MessageTarget
+from mindroom.message_target import MessageTarget, ResponseLifecycleKey
 from mindroom.orchestration.bot_receivers import register_bot_receivers
 from mindroom.orchestration.server_state import publish_server_state, server_state_content
 from mindroom.personal_room_lifecycle import PersonalRoomLifecycle, PersonalRoomTarget
@@ -170,6 +170,9 @@ class _ProcessShutdownMatrixClient(Protocol):
 
 
 logger = get_logger(__name__)
+
+_ROOM_SETUP_INVITE_WAIT_SECONDS = 2
+_ROOM_SETUP_INVITE_POLL_SECONDS = 0.05
 
 __all__ = ["AgentBot", "create_bot_for_entity"]
 
@@ -311,8 +314,8 @@ class AgentBot:
     _room_lifecycle: BotRoomLifecycle
     _decryption_diagnostics: DecryptionDiagnostics
     _local_membership_lock: asyncio.Lock
+    _server_state_locks: WeakValueDictionary[str, asyncio.Lock]
     _ingestion_admission_progress: asyncio.Event
-    _sync_continuity_store: SyncContinuityStore
     _active_runs: ActiveRunPublisher
 
     def __init__(
@@ -337,11 +340,6 @@ class AgentBot:
         self._kept_rooms = set()
         self._sliding_room_demand = {}
         self._orchestrator_ready_handled = False
-        # The Matrix device this bot sends as, captured at login rather than
-        # read off the client per send. A transaction ID only deduplicates
-        # within the device that used it, so the outbox records this next to
-        # every claim; before login there is no answer, and `None` says so.
-        self._sending_device_id: str | None = None
         self._sync_shutdown_budget = None
         self._deferred_stop_required = False
         self._deferred_stop_phase = None
@@ -362,11 +360,11 @@ class AgentBot:
         # This generation's view of the runtime's hook registry; its stop ends it, so hooks it bound turn inactive.
         self._hook_registry_state = orchestrator.hook_registry_state.lifetime(self.agent_name)
         self._runtime_view = BotRuntimeState(orchestrator=orchestrator)
-        self._sync_continuity_store = SyncContinuityStore(self.storage_path, self.agent_name)
         self._calls_shutting_down = False
         self._calls_full_reconcile_pending = False
         self._call_rooms_reconcile_pending = set()
         self._local_membership_lock = asyncio.Lock()
+        self._server_state_locks = WeakValueDictionary()
         self._ingestion_admission_progress = asyncio.Event()
 
         async def send_room_lifecycle_response(
@@ -410,7 +408,6 @@ class AgentBot:
                 agent_user=self.agent_user,
                 runtime=self._runtime_view,
                 runtime_paths=self.runtime_paths,
-                continuity_store=self._sync_continuity_store,
                 get_logger=lambda: self.logger,
                 get_configured_rooms=lambda: self.rooms,
                 get_retained_room_ids=self._personal_room_lifecycle.retained_room_ids,
@@ -488,6 +485,7 @@ class AgentBot:
                 store=principal,
                 runtime=self._runtime_view,
                 self_sender=runtime_matrix_id.full_id,
+                history_session=lambda: self._ingestion_session,
             ),
         )
         self._conversation_resolver = ConversationResolver(
@@ -599,7 +597,6 @@ class AgentBot:
                 legacy_responses_file=legacy_responses_file_path(self.storage_path, self.agent_name),
                 state_writer=self._conversation_state_writer,
                 tool_runtime=self._tool_runtime_support,
-                response_recovery_state=principal.response_recovery_state,
                 retry_dispatch_sources=self._journal_dispatcher.retry_turn_sources,
             ),
         )
@@ -647,10 +644,6 @@ class AgentBot:
                 ),
                 outbox=principal,
                 turn_handoff=self._journal_dispatcher.release_delivered_turn_sources,
-                # Read when each send is claimed: this gateway is built before
-                # the bot has logged in, and a re-login replaces the device
-                # that the frozen transaction IDs belong to.
-                sending_device_id=lambda: self._sending_device_id,
                 reply_effects=self._reply_runtime.run_effects,
                 reply_row_resolved=self._reply_row_resolved,
                 should_suppress_final_push=should_suppress_final_push,
@@ -712,7 +705,6 @@ class AgentBot:
             runtime_paths=self.runtime_paths,
             read_position=principal.ingestion_membership_position,
             admit_response=self._runtime_view.admission_fence,
-            notice_is_fenced=self._room_lifecycle.decrypt_notice_is_fenced,
             resolve_related_thread=self._conversation_resolver.resolve_related_event_thread_id_dispatch_snapshot_best_effort,
         )
         self._edit_regenerator = EditRegenerator(
@@ -1095,6 +1087,12 @@ class AgentBot:
             return "team"
         return "agent"
 
+    def matches_steer(self, room_id: str, thread_id: str | None, requester: str, sources: set[str]) -> bool:
+        """Match a waiting stop or an answer already running for this requester here."""
+        lifecycle = self._response_runner.lifecycle_coordinator
+        key = ResponseLifecycleKey(room_id, thread_id)
+        return lifecycle.has_waiting_stop(room_id, sources) or lifecycle.is_answering_requester(key, requester)
+
     def has_active_response_for_target(self, target: MessageTarget) -> bool:
         """Return whether one canonical conversation target currently has an active turn."""
         return self._response_runner.lifecycle_coordinator.has_active_response_for_target(target)
@@ -1411,7 +1409,13 @@ class AgentBot:
         if self.client is not None:
             if self.agent_name != ROUTER_AGENT_NAME:
                 self._active_runs.schedule_startup_sweep((room_id,))
-            await publish_server_state(self.client, room_id, self._server_state_content(self.config))
+            await self._write_current_server_state(room_id)
+
+    async def _write_current_server_state(self, room_id: str) -> None:
+        lock = self._server_state_locks.setdefault(room_id, asyncio.Lock())
+        async with lock:
+            if (client := self.client) is not None:
+                await publish_server_state(client, room_id, lambda: self._server_state_content(self.config))
 
     def _server_state_content(self, config: Config) -> dict[str, object]:
         """Return the server state this entity publishes under ``config``."""
@@ -1427,13 +1431,14 @@ class AgentBot:
     async def refresh_server_state(self, previous_config: Config) -> None:
         """Publish the server state again in every joined room when a reload changed it, as a role edit does live.
 
-        The rooms write at once, so a homeserver that does not answer holds the reload for one publish timeout.
+        Rooms write concurrently, but each write waits for any in-flight publication in that room.
         """
         client = self.client
-        content = self._server_state_content(self.config)
-        if client is None or content == self._server_state_content(previous_config):
+        if client is None or self._server_state_content(self.config) == self._server_state_content(previous_config):
             return
-        await asyncio.gather(*(publish_server_state(client, room_id, content) for room_id in sorted(client.rooms)))
+        # A join may be writing before sync projects its room.
+        rooms = client.rooms.keys() | self._server_state_locks.keys()
+        await asyncio.gather(*(self._write_current_server_state(room_id) for room_id in sorted(rooms)))
 
     async def refresh_presence(self) -> None:
         """Set presence status with model information."""
@@ -1851,6 +1856,17 @@ class AgentBot:
             await self._room_lifecycle.forget_invited_room(room_id)
             await self._room_lifecycle.on_contact_room_left(room_id)
 
+    async def wait_for_room_setup_invites(self, room_ids: set[str]) -> None:
+        """Give sync a brief chance to record the inviter before joining."""
+        if (client := self.client) is None:
+            return
+        try:
+            async with asyncio.timeout(_ROOM_SETUP_INVITE_WAIT_SECONDS):
+                while missing := room_ids - client.invited_rooms.keys() - client.rooms.keys():  # noqa: ASYNC110 - do not clear membership admission progress.
+                    await asyncio.sleep(_ROOM_SETUP_INVITE_POLL_SECONDS)
+        except TimeoutError:
+            logger.info("room_setup_invite_sync_timed_out", agent=self.agent_name, room_ids=sorted(missing))
+
     async def ensure_rooms(self) -> None:
         """Join the rooms this entity belongs in and leave the ones it no longer does."""
         joined_at_setup, handled = await self._room_lifecycle.join_configured_rooms()
@@ -1994,16 +2010,13 @@ class AgentBot:
         self._mark_sync_progress()
         if not self._accepting_work:
             return
-        client = self.client
-        if client is not None:
-            await self._room_lifecycle.observe_trusted_sync_rooms(client.rooms)
         self._first_sync_done = self._first_sync_done or receipt_new
         await self._run_sync_response_side_effects(
             receipt_new=receipt_new,
             first_sync_response=first_sync_response,
         )
         call_manager = self._call_manager
-        # Draining can begin during the awaits above; pending call work then waits for the next accepting frame.
+        # Draining can begin during the await above; pending call work then waits for the next accepting frame.
         if (
             call_manager is None
             or not self._accepting_work
@@ -2095,14 +2108,9 @@ class AgentBot:
             if self.matrix_session_poisoned:
                 msg = f"Matrix durable sync session for {self.agent_name} was poisoned during startup"
                 raise RuntimeError(msg)  # noqa: TRY301 - release the poisoned session with the other startup failures.
-            # Captured the moment it becomes true. A restart that logs in as a new
-            # device must not resend under the old device's transaction IDs
-            # believing they still deduplicate.
-            self._sending_device_id = client.device_id or None
             self.orchestrator.validate_managed_entity_identities()
             self._active_runs.reopen()
             self._runtime_view.mark_runtime_started()
-            await self._room_lifecycle.restore_pending_join_decrypt_fences()
             await ensure_entity_avatar(client, self.agent_name, self.config, self.runtime_paths, logger=self.logger)
             # Keep durable tracking-state loading off the event loop at startup.
             await self._turn_store.warm()
@@ -2150,13 +2158,11 @@ class AgentBot:
         """Open only the original Matrix sender needed to recover a frozen FINAL."""
         if self.client is not None:
             return
-        client = await self._open_owned_matrix_client()
-        self._sending_device_id = client.device_id or None
+        await self._open_owned_matrix_client()
         try:
             self._runtime_view.mark_runtime_started()
             await self._turn_store.warm()
         except BaseException:
-            self._sending_device_id = None
             await self._close_owned_matrix_after_start_failure()
             raise
 
@@ -2186,7 +2192,6 @@ class AgentBot:
         client = self.client
         if client is not None:
             await wait_for_background_tasks(timeout=5.0, owner=self._runtime_view)
-        self._sending_device_id = None
         await self._close_owned_matrix_after_start_failure()
 
     def release_pending_turn_journal_replay(self) -> None:
@@ -2314,13 +2319,10 @@ class AgentBot:
             if not await self._journal_dispatcher.wait_stopped(timeout_seconds=shutdown_budget.remaining_seconds()):
                 msg = "journal callback cleanup exceeded bounded finalization"
                 raise ResponseShutdownTimeoutError(msg)
-            self._deferred_stop_phase = DeferredStopPhase.RECOVERY_PROOF
-            recoverable = await self._response_runner.inbox.finish_process_shutdown_recovery(
+            self._deferred_stop_phase = DeferredStopPhase.WAITING_FOR_REPLIES
+            await self._response_runner.inbox.finish_process_shutdown(
                 timeout_seconds=shutdown_budget.remaining_seconds(),
             )
-            if not recoverable:
-                msg = "deferred response cleanup lacks durable recovery proof"
-                raise ResponseShutdownTimeoutError(msg)
             failures: list[BaseException] = []
             await self._release_stopped_resources(failures, shutdown_intent=shutdown_intent)
             if failures:
@@ -2472,7 +2474,6 @@ class AgentBot:
                 agent_name=self.agent_name,
                 active_response_count=self.in_flight_response_count,
                 pending_response_count=pending_response_count,
-                response_recovery_complete=self._response_runner.inbox.incomplete_inbox_responses_recoverable,
                 restart_reason_category=restart_reason_category_for(shutdown_intent),
             )
         post_drain_background_tasks_completed = await wait_for_background_tasks(
@@ -2494,7 +2495,6 @@ class AgentBot:
                 callbacks_drained=callbacks_drained,
                 coalescing_drain_completed=drain_result.completed,
                 responses_drained=responses_drained,
-                response_recovery_complete=self._response_runner.inbox.incomplete_inbox_responses_recoverable,
                 post_drain_background_tasks_completed=post_drain_background_tasks_completed,
                 released_reservation_count=drain_result.released_reservation_count,
                 cancelled_unready_count=drain_result.cancelled_unready_count,

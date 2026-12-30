@@ -1,4 +1,7 @@
-"""Relocate the legacy reminders database and recover its committed WAL writes."""
+"""Relocate the legacy reminders database and recover its committed WAL writes.
+
+Startup tries the move, and opening the reminder store can retry it.
+"""
 
 from __future__ import annotations
 

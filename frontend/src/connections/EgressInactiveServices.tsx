@@ -15,38 +15,43 @@ import type { EgressInactiveReason, EgressInactiveService } from "./types";
 const REASON_TEXT: Record<EgressInactiveReason, string> = {
   shadowed:
     "Not in use: your administrator provides a service with this name, and theirs takes precedence.",
+  disabled: "This service is off. Its rules and any saved key are kept.",
   invalid: "Not in use: this entry is no longer valid, so it is ignored.",
 };
 
 const DELETE_TEXT: Record<EgressInactiveReason, string> = {
   shadowed:
     "This removes your own entry. The administrator's service with this name stays, and so does the key saved for it.",
+  disabled: "This deletes the disabled service, its rules and any saved key.",
   invalid: "This removes the invalid entry and any key saved under its name.",
 };
 
 function InactiveServiceRow({
   service,
   disabled,
+  onEnable,
   onDelete,
 }: {
   service: EgressInactiveService;
   disabled: boolean;
+  onEnable?: (name: string) => Promise<void>;
   onDelete?: (name: string) => Promise<void>;
 }) {
   const [confirming, setConfirming] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState<"enable" | "delete" | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const remove = async () => {
+  const run = async (action: "enable" | "delete") => {
     setConfirming(false);
-    setBusy(true);
+    setBusy(action);
     setError(null);
     try {
-      await onDelete?.(service.name);
+      const change = action === "enable" ? onEnable : onDelete;
+      await change?.(service.name);
     } catch (cause) {
-      setError(errorText(cause, "Could not delete the entry. Try again."));
+      setError(errorText(cause, `Could not ${action} the entry. Try again.`));
     } finally {
-      setBusy(false);
+      setBusy(null);
     }
   };
 
@@ -64,18 +69,32 @@ function InactiveServiceRow({
       </th>
       <td className="px-4 py-3 max-sm:hidden" />
       <td data-label="Status" className={SERVICE_CELL.status}>
-        <StatusLabel tone="attention">Inactive</StatusLabel>
+        <StatusLabel tone="attention">
+          {service.reason === "disabled" ? "Disabled" : "Inactive"}
+        </StatusLabel>
       </td>
       <td className={SERVICE_CELL.actions}>
+        {onEnable && service.reason === "disabled" && (
+          <Button
+            size="sm"
+            variant="outline"
+            className="me-2"
+            disabled={busy !== null || disabled}
+            aria-label={`Enable service ${service.name}`}
+            onClick={() => void run("enable")}
+          >
+            {busy === "enable" ? "Enabling…" : "Enable service"}
+          </Button>
+        )}
         {onDelete && (
           <Button
             size="sm"
             variant="outline"
-            disabled={busy || disabled}
+            disabled={busy !== null || disabled}
             aria-label={`Delete inactive service ${service.name}`}
             onClick={() => setConfirming(true)}
           >
-            {busy ? "Deleting…" : "Delete"}
+            {busy === "delete" ? "Deleting…" : "Delete"}
           </Button>
         )}
         {error && (
@@ -90,7 +109,7 @@ function InactiveServiceRow({
             description={DELETE_TEXT[service.reason]}
             confirmLabel="Delete"
             onCancel={() => setConfirming(false)}
-            onConfirm={() => void remove()}
+            onConfirm={() => void run("delete")}
           />
         )}
       </td>
@@ -102,18 +121,18 @@ function InactiveServiceRow({
  * Entries in the agent's own store that the broker ignores, with why, so they
  * do not sit there unseen while still counting toward the caps; a row group
  * of an `EgressServiceTable`.
- *
- * Without `onDelete` the entries are listed only: the viewer cannot manage them.
  */
 export function InactiveServices({
   services,
   disabled,
+  onEnable,
   onDelete,
 }: {
   services: EgressInactiveService[];
-  /** Turns Delete off while something else is being written. */
+  /** Turns actions off while something else is being written. */
   disabled: boolean;
   /** Rejects with an Error whose message the row shows. */
+  onEnable?: (name: string) => Promise<void>;
   onDelete?: (name: string) => Promise<void>;
 }) {
   if (services.length === 0) return null;
@@ -125,6 +144,7 @@ export function InactiveServices({
           key={service.name}
           service={service}
           disabled={disabled}
+          onEnable={onEnable}
           onDelete={onDelete}
         />
       ))}

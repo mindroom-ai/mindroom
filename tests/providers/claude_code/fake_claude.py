@@ -2,7 +2,7 @@
 
 Run as ``fake_claude.py <scenario.json> <log.jsonl> <claude arguments...>``. The scenario scripts each process the
 SDK starts, in order, and the log records what each process was started with and what it received, one JSON object
-per line. Every value in a scenario is invented.
+per line. Every value in a scenario is invented. Optional ``profiles`` overrides the process by CLAUDE_CONFIG_DIR.
 
 A scenario is ``{"processes": [process, ...]}``; a process past the last scripted one replays the last. A process is::
 
@@ -130,6 +130,8 @@ class FakeClaude:
                 "account": self.process.get("account", {"subscriptionType": "Claude Max", "apiProvider": "firstParty"}),
                 "claude_code_version": self.process.get("version", "2.1.328"),
             }
+        elif request["subtype"] == "get_usage":
+            response = self.process.get("usage_probe", {})
         elif request["subtype"] == "mcp_status":
             if self.process.get("status_stall"):
                 return
@@ -390,7 +392,7 @@ class FakeClaude:
             self.log("exit")
             sys.exit(0)
 
-    def run(self) -> None:
+    def run(self, profile: str | None) -> None:
         system_prompt = ""
         modes: list[int] = []
         if "--system-prompt-file" in self.args:
@@ -410,7 +412,14 @@ class FakeClaude:
             "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS",
         )
         started["trusted_env"] = {name: os.environ.get(name) for name in trusted}
-        self.log("spawn", args=self.args, tool_timeout=timeout, env_names=sorted(os.environ), **started)
+        self.log(
+            "spawn",
+            args=self.args,
+            tool_timeout=timeout,
+            env_names=sorted(os.environ),
+            config_dir=profile,
+            **started,
+        )
         while (message := self.queued.pop(0) if self.queued else self.read()) is not None:
             if message.get("type") == "control_request":
                 self.answer(message)
@@ -425,7 +434,12 @@ def main() -> None:
     log = Path(sys.argv[2])
     started = log.read_text().count('"event": "spawn"') if log.exists() else 0
     processes = scenario["processes"]
-    FakeClaude(processes[min(started, len(processes) - 1)], log, sys.argv[3:]).run()
+    profiles = scenario.get("profiles", {})
+    profile = os.environ.get("CLAUDE_CONFIG_DIR")
+    if profile not in profiles:
+        profile = None  # Never record a path that was not supplied by the test scenario.
+    process = profiles.get(profile, processes[min(started, len(processes) - 1)])
+    FakeClaude(process, log, sys.argv[3:]).run(profile)
 
 
 if __name__ == "__main__":

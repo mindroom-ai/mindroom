@@ -6,9 +6,10 @@ The replay limits keep the newest runs, messages, and tool results of a scope's 
 
 from __future__ import annotations
 
+from collections import deque
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from itertools import dropwhile, islice, takewhile
+from itertools import islice, takewhile
 from typing import TYPE_CHECKING
 
 from mindroom.history.message_content import project_history_media_for_replay, with_tool_calls
@@ -16,7 +17,12 @@ from mindroom.history.run_visibility import replays_in_scope
 from mindroom.history.summary_message import compaction_summary_message, is_scope_summary, summary_follows
 from mindroom.history.tool_pruning import apply_pruned_tool_outputs
 from mindroom.history.types import history_scope_state_from_metadata
-from mindroom.llm.messages import is_continuation_notice, is_point_in_time_notice, is_queued_notice_message
+from mindroom.llm.messages import (
+    is_continuation_notice,
+    is_media_follow_up,
+    is_point_in_time_notice,
+    is_queued_notice_message,
+)
 from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
@@ -66,22 +72,22 @@ def scope_history_messages(
     runs: Sequence[AnyRunRecord],
     *,
     scope: HistoryScope,
-    num_history_runs: int | None,
-    num_history_messages: int | None,
-    max_tool_calls_from_history: int | None,
+    num_history_runs: int | None = None,
+    num_history_messages: int | None = None,
+    max_tool_calls_from_history: int | None = None,
     pruned_tool_outputs: Mapping[str, int] | None = None,
 ) -> list[Message]:
     """Return the stored history one request of ``scope`` replays, oldest first.
 
-    ``runs`` are the session's runs in stored order. The two limits are the request's own, which a replay plan may
-    narrow from the configured policy. The run limit applies before the message limit, which counts only messages that
-    replay; a tool result whose call the message limit cut off is dropped, since it cannot replay without that call.
+    ``runs`` are the session's runs in stored order. Omitted limits keep the whole scope. The run limit applies before
+    the message limit, which counts only messages that replay; leading tool results cannot replay without their calls,
+    even when a media follow-up precedes them.
     Turn context (``is_turn_context=True``) replays where it was sent, except under a message limit, which counts
     conversation only. Continuation notices, context meters, and compaction status notices stay in place in that window
     without taking a slot, as does the marked stem preceding a scope summary if the window still starts there.
     Each message is a copy marked ``from_history``, so a request never changes a stored run and is never stored again.
-    Prompt messages never replay. Tool calls beyond ``max_tool_calls_from_history`` are left out, as is every media
-    item except the newest viewed images.
+    Prompt messages never replay. Tool calls beyond ``max_tool_calls_from_history`` are left out. Tool images replay
+    within their budgets, and audio metadata stays so the provider can render a stable omission note.
     """
     return _project_history(
         [run for run in runs if replays_in_scope(run, scope)],
@@ -107,8 +113,14 @@ def _project_history(
     selected = replayable_messages(replayed)
     if num_history_messages is not None:
         conversation = [index for index, message in enumerate(selected) if not message.is_turn_context]
-        newest = conversation[-num_history_messages:] if num_history_messages > 0 else []
-        newest = list(dropwhile(lambda index: selected[index].role == "tool", newest))
+        newest = deque(conversation[-num_history_messages:] if num_history_messages > 0 else ())
+        while newest:
+            message = selected[newest[0]]
+            # A resumed result can follow tool media. The notice text alone could be a user quoting it.
+            before_result = len(newest) > 1 and selected[newest[1]].role == "tool"
+            if message.role != "tool" and not (before_result and is_media_follow_up(message)):
+                break
+            newest.popleft()
         keep_stem = num_history_messages > 0 and len(newest) == len(conversation)
         stem = list(takewhile(summary_follows, selected)) if keep_stem else []
         window = selected[max(len(stem), newest[0]) :] if newest else []
@@ -192,24 +204,28 @@ def filter_tool_calls(messages: Sequence[Message], max_tool_calls: int) -> list[
     """Return ``messages`` keeping only the newest ``max_tool_calls`` tool results and the calls they answer.
 
     Only results that carry a call id count toward the window. An assistant message keeps only its calls in the window,
-    as a copy, and is dropped when it has neither a call nor content left. Messages holding at most ``max_tool_calls``
-    results are returned unchanged.
+    as a copy, and is dropped when it has neither a call nor content left. A media follow-up is dropped when none of
+    the immediately preceding batch's results survive. At most ``max_tool_calls`` results need no filtering.
     """
     results = [message for message in messages if message.role == "tool"]
     if len(results) <= max_tool_calls:
         return list(messages)
     kept_ids = set(islice((result.tool_call_id for result in reversed(results) if result.tool_call_id), max_tool_calls))
     filtered: list[Message] = []
+    kept_result: bool | None = None
     for message in messages:
         if message.role == "tool":
+            kept_result = bool(kept_result or message.tool_call_id in kept_ids)
             if message.tool_call_id in kept_ids:
                 filtered.append(message)
         elif message.role == "assistant" and message.tool_calls:
             kept = with_tool_calls(message, [call for call in message.tool_calls if call.get("id") in kept_ids])
             if kept is not None:
                 filtered.append(kept)
-        else:
+        elif kept_result is not False or not is_media_follow_up(message):
             filtered.append(message)
+        if message.role != "tool":
+            kept_result = None
     return filtered
 
 
@@ -243,7 +259,7 @@ def with_media(turn: TurnMessages, media: MediaInputs) -> TurnMessages:
 
 def request_layout(
     *,
-    summary: ScopeSummary | None,
+    summary: ScopeSummary | str | None,
     history: Sequence[Message],
     turn: TurnMessages | None = None,
 ) -> list[Message]:
@@ -288,13 +304,14 @@ def build_resume_request(
     return _with_scope_summary(messages, summary)
 
 
-def _with_scope_summary(messages: list[Message], summary: ScopeSummary | None) -> list[Message]:
+def _with_scope_summary(messages: list[Message], summary: ScopeSummary | str | None) -> list[Message]:
     """Insert the scope summary after the leading marked turn-start stem, or before history when none is marked.
 
     A mid-turn scope fold marks its kept prompt and standing context so replay puts the summary before any later
     runtime events. Older rows with only their prompt marked still replay the summary right after that prompt.
     """
-    text = summary.text.strip() if summary is not None else ""
+    text = summary if isinstance(summary, str) else summary.text if summary is not None else ""
+    text = text.strip()
     if not text or any(is_scope_summary(message) for message in messages):
         return messages
     index = next((i for i, message in enumerate(messages) if message.role != "system"), len(messages))

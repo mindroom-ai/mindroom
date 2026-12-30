@@ -551,7 +551,8 @@ class ConversationStore:
         """Save an interrupted turn's record as ``save_run`` does, over a final run too, without its usage.
 
         It is what the user saw or heard of a turn whose failure followed its terminal save, so it replaces the stored
-        answer; a visible run keeps its ``seq``, so replay order does not change.
+        answer. A finished run whose deleted messages go blank is saved through it too. A visible run keeps its ``seq``
+        and replay order.
         """
         kind = run_kind(record)
         outcome = self._save(session, _stored_dict(record), kind, usage=None, state=state, interrupted=True)
@@ -753,17 +754,14 @@ class ConversationStore:
         session_id: str,
         run_id: str,
         changes: Mapping[str, Any],
-        *,
-        session: ConversationSession | None = None,
     ) -> bool:
         """Set ``changes``' top-level keys in stored run ``run_id``'s metadata and keep the rest, a final run's too.
 
         A visible top-level run's event ids also join the event sets of the summary row that covers it, so redacting a
-        reply linked after that summary still cuts it. Returns whether the run is stored. ``session``, when given, then
-        holds a changed copy of the run in a new list; loaded runs are shared, so none changes in place.
+        reply linked after that summary still cuts it. Returns whether the run is stored.
         """
 
-        def write(connection: Connection) -> dict[str, Any] | None:
+        def write(connection: Connection) -> bool:
             runs = table(connection, self.names.log_runs)
             where = store_scope(connection)
             row = connection.execute(
@@ -772,9 +770,9 @@ class ConversationStore:
                 (session_id, run_id),
             ).fetchone()
             if row is None:
-                return None
+                return False
             parent_run_id, scope_key, status, seq, stored = row
-            # A patch that carries receipts, as a delegation state's does, merges them into the row's.
+            # Merge receipt updates with any already saved on the run.
             saved_metadata = decoded_mapping(stored)
             metadata = {**(saved_metadata or {}), **changes}
             if patched := stored_receipts(changes):
@@ -788,29 +786,25 @@ class ConversationStore:
             )
             if parent_run_id is None and status not in _NON_VISIBLE:
                 _join_covering_row(connection, self.names, session_id, scope_key, seq, metadata)
-            return metadata
+            return True
 
-        metadata = self.write_transaction(session_id, write)
-        if metadata is None:
-            return False
-        if session is not None:
-            session.runs = [
-                replace(run, metadata=copy.deepcopy(metadata)) if run.run_id == run_id else run for run in session.runs
-            ]
-        return True
+        return self.write_transaction(session_id, write)
 
     def get_run(self, run_id: str) -> AnyRunRecord | None:
         """Return one stored run, in whatever session, in its replay view; a paused team run comes with its members."""
         with self._read_connection() as connection:
             if isinstance(connection, PostgresSession):
-                runs = _read_runs(
+                entries = _decoded_runs(
                     connection,
                     self.names,
-                    "run.run_id = ? OR (run.parent_run_id = ? AND run.status = ?)",
+                    "run.run_id = ? OR (run.parent_run_id = ? AND run.status = ?) ORDER BY run.seq",
                     (run_id, run_id, RunStatus.paused.value),
-                    members_in_result=True,
                 )
-                return next((run for run in runs if run.run_id == run_id), None)
+                selected, extra = [], []
+                for decoded in entries:
+                    entry = decoded.value
+                    (selected if entry.run.run_id == run_id else extra).append(entry)
+                return _with_members(selected, extra)[0].run if selected else None
             return next(iter(_read_runs(connection, self.names, "run.run_id = ?", (run_id,))), None)
 
     def get_run_checkpoint(self, run_id: str) -> Decoded[AnyRunRecord | None]:
@@ -1156,7 +1150,7 @@ class _Rows:
     rev: int | None
 
 
-def _saved_rows(seq: int, messages: _MessageRows, tools: list[tuple[str, bytes]], rev: int | None) -> _Rows:
+def _saved_rows(seq: int, messages: _MessageRows, tools: list[_EncodedRow], rev: int | None) -> _Rows:
     return _Rows(
         seq,
         {key: (place, digest) for key, (place, _, digest) in messages.items()},
@@ -1167,6 +1161,38 @@ def _saved_rows(seq: int, messages: _MessageRows, tools: list[tuple[str, bytes]]
 
 def _digest(text: str) -> bytes:
     return hashlib.blake2b(text.encode(), digest_size=16).digest()
+
+
+type _RowValue = str | dict[str, Any]
+type _EncodedRow = tuple[_RowValue, bytes]
+
+
+def _encode_row(
+    data: Mapping[str, Any],
+    split_key: str | None,
+    known: bytes | None,
+) -> _EncodedRow:
+    """Return SQL JSON, or a private decoded row when a split SQLite hint matches."""
+    if split_key is not None and type(data) is dict:
+        payload = data.get(split_key)
+        if type(payload) is str and len(payload) >= 4096 and all(type(key) is str for key in data):
+            try:
+                payload_digest = _digest(payload)
+            except UnicodeEncodeError:
+                pass  # JSON accepts unpaired surrogates and can combine pairs on decoding.
+            else:
+                # Keep the payload's key in place. The two digests have a different width from a full row's digest.
+                metadata = json.dumps({**data, split_key: None})
+                digest = _digest(metadata) + payload_digest
+                decoded = json.loads(metadata)
+                unchanged = known == digest
+                # A changed row must be encoded from the same snapshot as its hint. Fall back if normalization
+                # changed the bytes (e.g. two nested keys encoded to the same JSON key).
+                if unchanged or json.dumps(decoded) == metadata:
+                    decoded[split_key] = payload
+                    return (decoded if unchanged else json.dumps(decoded)), digest
+    text = json.dumps(data)
+    return text, _digest(text)
 
 
 def _stored_dict(run: AnyRunRecord) -> dict[str, Any]:
@@ -1791,10 +1817,10 @@ def _written_copy(
     session_id: str,
     data: Mapping[str, Any],
     columns: RunColumns,
-    messages: dict[str, tuple[int, str, bytes]],
-    tools: list[tuple[str, bytes]],
+    messages: _MessageRows,
+    tools: list[_EncodedRow],
 ) -> AnyRunRecord:
-    """Return the run just written to its stored row as a read of it returns it, decoded from the JSON the save wrote.
+    """Return the run just written to its stored row as a read of it returns it.
 
     Its message rows are ``messages`` less the ones a fold flagged, and its tool rows are ``tools``.
     """
@@ -1809,14 +1835,20 @@ def _run_copy(
     data: Mapping[str, Any],
     columns: RunColumns,
     messages: _MessageRows,
-    tools: list[tuple[str, bytes]],
+    tools: list[_EncodedRow],
     folded: set[str],
 ) -> AnyRunRecord:
     record = run_record(data["run_id"], session_id, data.get("parent_run_id"), columns, [], []).value
     record.messages = [
-        Message.from_dict(json.loads(text)) for message_id, (_, text, _) in messages.items() if message_id not in folded
+        Message.from_dict(json.loads(value) if isinstance(value, str) else value)
+        for message_id, (_, value, _) in messages.items()
+        if message_id not in folded
     ]
-    record.tools = [ToolExecution.from_dict(json.loads(text)) for text, _ in tools] if columns.has_tools else None
+    record.tools = (
+        [ToolExecution.from_dict(json.loads(value) if isinstance(value, str) else value) for value, _ in tools]
+        if columns.has_tools
+        else None
+    )
     return record
 
 
@@ -1831,13 +1863,13 @@ def upsert_run(
     created_at: int,
     updated_at: int,
     known: _Rows | None = None,
-) -> tuple[RunColumns, list[tuple[str, bytes]]]:
+) -> tuple[RunColumns, list[_EncodedRow]]:
     """Upsert the row and the tool rows of the run whose stored dict is ``data``; return its columns and tool rows.
 
     A stored row keeps its ``session_id`` and ``created_at``. An update rather than a replace, which would cascade the
     run's message rows away. Tool rows are keyed by their place in the list, so a save that appends a tool execution
     writes that one row; changed rows are rewritten and rows past the list's end deleted. A tool row whose data digest
-    ``known``, what the run's previous save left, holds at its place is not sent. Each tool row is its JSON and digest.
+    ``known``, what the run's previous save left, holds at its place is not sent.
     """
     written = ("parent_run_id", *_RECORD_COLUMNS, "seq", "updated_at")
     run_id, parent_run_id, columns = data["run_id"], data.get("parent_run_id"), run_columns(data, kind)
@@ -1857,7 +1889,8 @@ def upsert_run(
     if not cursor.rowcount:
         raise ValueError(_RUN_ID_CONFLICT)
     raw_tools = data.get("tools") or []
-    tools, changed, trim = _encode_tools(raw_tools, known)
+    split = not pg and (known is not None or columns.status in _NON_VISIBLE)
+    tools, changed, trim = _encode_tools(raw_tools, known, split=split)
     _write_tools(connection, names, run_id, raw_tools, changed, trim=trim)
     return columns, tools
 
@@ -1865,10 +1898,20 @@ def upsert_run(
 def _encode_tools(
     raw_tools: Sequence[Mapping[str, Any]],
     known: _Rows | None,
-) -> tuple[list[tuple[str, bytes]], list[tuple[int, str, bytes]], bool]:
-    tools = [(text, _digest(text)) for text in map(json.dumps, raw_tools)]
+    *,
+    split: bool = False,
+) -> tuple[list[_EncodedRow], list[tuple[int, str, bytes]], bool]:
     stored = known.tools if known is not None else []
-    changed = [(i, text, digest) for i, (text, digest) in enumerate(tools) if i >= len(stored) or stored[i] != digest]
+    key = "result" if split else None
+    tools: list[_EncodedRow] = []
+    changed = []
+    for i, tool in enumerate(raw_tools):
+        prior = stored[i] if i < len(stored) else None
+        value, digest = _encode_row(tool, key, prior)
+        tools.append((value, digest))
+        if prior != digest:
+            assert isinstance(value, str)
+            changed.append((i, value, digest))
     return tools, changed, known is None or len(tools) < len(stored)
 
 
@@ -1952,20 +1995,21 @@ def set_visible_messages(
     messages: Sequence[Mapping[str, Any]],
     status: str,
     known: _Rows | None = None,
-) -> dict[str, tuple[int, str, bytes]]:
+) -> _MessageRows:
     """Make the replay view of run ``run_id``, saved with ``status``, its message dicts, rewriting changed rows only.
 
     History copies are never stored, and system messages only while the run is paused, for its continuation. A row a
     fold took stays as it is, so it never replays again, and an unfolded row the list no longer holds is deleted. A
     list holding one message id twice raises rather than keeping one copy. A row whose place and data digest ``known``,
-    what the run's previous save left, holds is not sent. Returns each stored message's place, JSON, and digest by id.
+    what the run's previous save left, holds is not sent. Returns each row's place, JSON or decoded value, and digest.
     """
-    rows, changed, trim = _encode_messages(run_id, messages, status, known)
+    split = not isinstance(connection, PostgresSession) and (known is not None or status in _NON_VISIBLE)
+    rows, changed, trim = _encode_messages(run_id, messages, status, known, split=split)
     _write_messages(connection, names, run_id, rows, changed, trim=trim)
     return rows
 
 
-type _MessageRows = dict[str, tuple[int, str, bytes]]
+type _MessageRows = dict[str, tuple[int, _RowValue, bytes]]
 type _MessageChange = tuple[Mapping[str, Any], int, str, bytes]
 
 
@@ -1974,6 +2018,8 @@ def _encode_messages(
     messages: Sequence[Mapping[str, Any]],
     status: str,
     known: _Rows | None,
+    *,
+    split: bool = False,
 ) -> tuple[_MessageRows, list[_MessageChange], bool]:
     paused = status == RunStatus.paused.value
     kept = [
@@ -1983,12 +2029,19 @@ def _encode_messages(
     if len(set(ids)) < len(ids):
         msg = f"Run {run_id!r} holds a message id twice"
         raise ValueError(msg)
-    rows = {
-        message["id"]: (position, text, _digest(text))
-        for position, (message, text) in enumerate(zip(kept, map(json.dumps, kept), strict=True))
-    }
     stored = known.messages if known is not None else {}
-    changed = [(m, *rows[m["id"]]) for m in kept if stored.get(m["id"]) != (rows[m["id"]][0], rows[m["id"]][2])]
+    key = "content" if split else None
+    rows: _MessageRows = {}
+    changed = []
+    for position, message in enumerate(kept):
+        message_id = message["id"]
+        old = stored.get(message_id)
+        prior = old[1] if old is not None and old[0] == position else None
+        value, digest = _encode_row(message, key, prior)
+        rows[message_id] = (position, value, digest)
+        if prior != digest:
+            assert isinstance(value, str)
+            changed.append((message, position, value, digest))
     # The previous save's unfolded rows are all the run's unfolded rows; when the list still holds each, none goes.
     return rows, changed, known is None or not stored.keys() <= rows.keys()
 
@@ -2153,8 +2206,9 @@ def _with_members(entries: list[LoggedRun], extra: list[LoggedRun]) -> list[Logg
             members[member.parent_run_id].append(member)
     for _, run in entries:
         if isinstance(run, TeamRunRecord) and run.status is RunStatus.paused:
-            # The team's continuation and the top-level replay view must not share mutable member data.
-            run.member_responses = copy.deepcopy(members[run.run_id])
+            # Extra rows belong only to this continuation. Rows also returned in entries need an independent copy.
+            paused = members[run.run_id]
+            run.member_responses = paused if extra else copy.deepcopy(paused)
     return entries
 
 

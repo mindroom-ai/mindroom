@@ -11,7 +11,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import Future
-from contextlib import AbstractContextManager, ExitStack, nullcontext, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
@@ -27,6 +27,7 @@ from mindroom.runtime_env_policy import (
     scrub_active_service_venv_path_prepends,
     shell_path_prepend_entries,
 )
+from mindroom.tls_trust import httpx_ssl_context
 from mindroom.tool_jobs.control import job_owns_execution
 from mindroom.tool_system.media_transport import decode_media_result, is_media_result_envelope
 from mindroom.tool_system.output_files import saved_output_envelope
@@ -47,8 +48,14 @@ from mindroom.tool_system.tool_function import (
     tool_outcome,
 )
 from mindroom.workers.backend import AuxiliaryWorkerTouchError
-from mindroom.workers.in_flight import acquire_worker_in_flight
-from mindroom.workers.models import WorkerHandle, normalize_sandbox_runner_api_root, worker_api_endpoint
+from mindroom.workers.in_use import acquire_worker_in_flight
+from mindroom.workers.models import (
+    WorkerHandle,
+    WorkerOperation,
+    normalize_sandbox_runner_api_root,
+    runner_operation_url,
+    worker_api_endpoint,
+)
 from mindroom.workers.protocol import (
     MAX_FILE_RESPONSE_LINE,
     WORKER_PROTOCOL_VERSION,
@@ -70,8 +77,6 @@ from mindroom.workers.protocol import (
 )
 
 if TYPE_CHECKING:
-    import ssl
-
     from mindroom.credentials.manager import CredentialsManager
     from mindroom.shell.background_scope import ShellBackgroundScope
     from mindroom.tool_system.runtime_context import CallOutputStream
@@ -146,36 +151,13 @@ _WorkerProxyClientFactory = Callable[..., AbstractContextManager[_WorkerProxyCli
 _REAL_HTTPX_CLIENT = httpx.Client
 
 
-@functools.lru_cache(maxsize=4)
-def _cached_default_ssl_context(
-    cache_key: tuple[str, int, int, int, int] | None,
-) -> ssl.SSLContext:
-    del cache_key
-    return httpx.create_ssl_context(verify=True)
-
-
-def _default_ssl_context() -> ssl.SSLContext:
-    if os.environ.get("SSL_CERT_DIR"):
-        return httpx.create_ssl_context(verify=True)
-    ssl_cert_file = os.environ.get("SSL_CERT_FILE")
-    if not ssl_cert_file:
-        return _cached_default_ssl_context(None)
-    try:
-        stat_result = Path(ssl_cert_file).stat()
-    except OSError:
-        return httpx.create_ssl_context(verify=True)
-    return _cached_default_ssl_context(
-        (ssl_cert_file, stat_result.st_dev, stat_result.st_ino, stat_result.st_mtime_ns, stat_result.st_size),
-    )
-
-
 def _open_worker_http_client(
     client_factory: _WorkerProxyClientFactory,
     *,
     timeout: float,
 ) -> AbstractContextManager[_WorkerProxyClient]:
     if client_factory is _REAL_HTTPX_CLIENT:
-        return client_factory(timeout=timeout, verify=_default_ssl_context())
+        return client_factory(timeout=timeout, verify=httpx_ssl_context(os.environ))
     return client_factory(timeout=timeout)
 
 
@@ -273,9 +255,9 @@ def _record_proxy_exception_for_worker(
 ) -> None:
     """Record one failed request against the worker unless the worker answered that the request was at fault.
 
-    A worker that refused a request says why in a typed failure, so only that failure's kind, a timeout, or a
-    connection that never got an answer decide; any other HTTP error, such as a missing route or a rejected token,
-    and a broken or malformed answer mean the worker cannot serve this primary.
+    Typed failures follow their reported kind, and timeouts only refresh last use. A connection that is refused or
+    breaks does not identify the serving pod, so ask the backend to recheck readiness on next use. Untyped HTTP
+    errors and invalid or missing result bodies still stop dedicated workers.
     """
     if worker_handle is None:
         return
@@ -295,6 +277,7 @@ def _record_proxy_exception_for_worker(
         str(exc),
         startup_count=worker_handle.startup_count,
         incarnation=worker_handle.incarnation,
+        stop=not isinstance(exc, httpx.TransportError),
     )
 
 
@@ -368,6 +351,17 @@ def _checked_worker_answer[Answer: ExecuteResponse | SaveAttachmentResponse | Vi
     raise RuntimeError(error)
 
 
+def _operation_url(
+    worker_handle: WorkerHandle | None,
+    config: WorkerProxyClientConfig,
+    operation: WorkerOperation,
+) -> str:
+    """Return the URL of one operation on the dedicated worker, or on the shared runner without one."""
+    if worker_handle is not None:
+        return worker_api_endpoint(worker_handle, operation)
+    return runner_operation_url(normalize_sandbox_runner_api_root(config.proxy_url or ""), operation)
+
+
 def post_worker_proxy_request[Answer: SaveAttachmentResponse | ViewFileResponse](
     *,
     config: WorkerProxyClientConfig,
@@ -386,11 +380,7 @@ def post_worker_proxy_request[Answer: SaveAttachmentResponse | ViewFileResponse]
 
     try:
         headers = worker_request_headers(worker_handle, config=config)
-        request_url = (
-            worker_api_endpoint(worker_handle, worker_operation)
-            if worker_handle is not None
-            else f"{normalize_sandbox_runner_api_root(config.proxy_url or '')}/{worker_operation}"
-        )
+        request_url = _operation_url(worker_handle, config, worker_operation)
         with _open_worker_http_client(client_factory, timeout=config.proxy_timeout_seconds) as client:
             response = client.post(request_url, json=request.model_dump(mode="json"), headers=headers)
             _raise_for_worker_status(response)
@@ -484,8 +474,47 @@ def _post_kill_shell_scope(
         logger.warning("worker_shell_scope_kill_failed", url=url, shell_scope_id=shell_scope_id, exc_info=True)
 
 
-async def _post_execute_stdin(
+@contextmanager
+def _bind_execute_stdin(
+    stream: CallOutputStream,
+    client_context: ExitStack,
     post: Callable[..., _WorkerProxyResponse],
+) -> Iterator[None]:
+    """Keep the execute client open until the last admitted stdin POST returns."""
+    lock = threading.Lock()
+    pending = 0
+    retired = False
+    deferred_close: ExitStack | None = None
+
+    def guarded_post(payload: dict[str, object]) -> _WorkerProxyResponse | None:
+        # The thread, not its cancellable asyncio awaiter, owns this borrow.
+        nonlocal pending
+        with lock:
+            if retired:
+                return None
+            pending += 1
+        try:
+            return post(json=payload)
+        finally:
+            with lock:
+                pending -= 1
+                close = deferred_close if pending == 0 else None
+            if close is not None:
+                close.close()
+
+    stream.write_stdin = functools.partial(_post_execute_stdin, guarded_post, [-1, 0])
+    try:
+        yield
+    finally:
+        with lock:
+            retired = True
+            stream.write_stdin = None
+            if pending:
+                deferred_close = client_context.pop_all()
+
+
+async def _post_execute_stdin(
+    post: Callable[[dict[str, object]], _WorkerProxyResponse | None],
     failing: list[int],
     seq: int,
     data: str,
@@ -493,15 +522,16 @@ async def _post_execute_stdin(
 ) -> bool:
     """Write one chunk to the stdin of a streamed call's command, and return whether its stdin takes more.
 
-    ``post`` sends through the call's own client, which keeps one connection for the chunks. Only the runner's
-    answer says that stdin is closed. TimeoutError says the chunk is to be sent again, which writes it once: the
-    command has not read what it was sent, or the request or its answer was lost on the way. A call that ended
-    closed its client, and the chunk sent again finds no call to write to. ``failing`` holds the chunk that failed
-    last and how often, to log one that fails again.
+    ``post`` uses the call's own client, or returns None if the call no longer admits writes. Once sent, the
+    runner's answer says whether stdin is closed. TimeoutError says the chunk is to be sent again, which writes
+    it once: the command has not read what it was sent, or the request or its answer was lost on the way.
+    ``failing`` holds the chunk that failed last and how often, to log one that fails again.
     """
     request = StdinRequest(protocol=WORKER_PROTOCOL_VERSION, seq=seq, b=data, eof=eof)
     try:
-        response = await asyncio.to_thread(post, json=request.model_dump(mode="json"))
+        response = await asyncio.to_thread(post, request.model_dump(mode="json"))
+        if response is None:
+            return False
         # A 408 or 429 passes, as a 5xx does, so that chunk is sent again too; any other 4xx is a refusal.
         passing = response.status_code in (httpx.codes.REQUEST_TIMEOUT, httpx.codes.TOO_MANY_REQUESTS)
         if not (refused := httpx.codes.is_client_error(response.status_code) and not passing):
@@ -586,19 +616,17 @@ def _arm_cancellation_and_stdin(
     cancellation: WorkerCallCancellation | None,
     *,
     client: _WorkerProxyClient,
+    client_context: ExitStack,
+    stdin_context: ExitStack,
     client_factory: _WorkerProxyClientFactory,
     worker_handle: WorkerHandle | None,
-    runner_api_root: str,
+    config: WorkerProxyClientConfig,
     headers: dict[str, str],
     stream: CallOutputStream | None,
 ) -> dict[str, object]:
     if cancellation is None:
         return {}
-    cancel_url = (
-        worker_api_endpoint(worker_handle, "execute-cancel")
-        if worker_handle is not None
-        else f"{runner_api_root}/execute/cancel"
-    )
+    cancel_url = _operation_url(worker_handle, config, "execute-cancel")
     # Arm before leasing credentials, so an abandoned call leases none.
     cancellation._arm(
         functools.partial(_post_execute_cancel, client_factory, cancel_url, headers, cancellation.request_id),
@@ -606,7 +634,7 @@ def _arm_cancellation_and_stdin(
     if stream is not None:
         stdin_url = f"{cancel_url.removesuffix('/cancel')}/{cancellation.request_id}/stdin"
         post_stdin = functools.partial(client.post, stdin_url, headers=headers)
-        stream.write_stdin = functools.partial(_post_execute_stdin, post_stdin, [-1, 0])
+        stdin_context.enter_context(_bind_execute_stdin(stream, client_context, post_stdin))
     return {"request_id": cancellation.request_id}
 
 
@@ -615,16 +643,12 @@ def _track_shell_scope_remote(
     *,
     client_factory: _WorkerProxyClientFactory,
     worker_handle: WorkerHandle | None,
-    runner_api_root: str,
+    config: WorkerProxyClientConfig,
     headers: dict[str, str],
 ) -> str | None:
     if shell_scope is None:
         return None
-    kill_url = (
-        worker_api_endpoint(worker_handle, "shell-scope-kill")
-        if worker_handle is not None
-        else f"{runner_api_root}/execute/shell-scope/kill"
-    )
+    kill_url = _operation_url(worker_handle, config, "shell-scope-kill")
     shell_scope.track_remote_start(
         kill_url,
         functools.partial(_post_kill_shell_scope, client_factory, kill_url, headers, shell_scope.scope_id),
@@ -734,18 +758,13 @@ def execute_worker_proxy_request(
     try:
         try:
             headers = worker_request_headers(worker_handle, config=config) | output_write_tracking_headers()
-            runner_api_root = normalize_sandbox_runner_api_root(config.proxy_url or "")
-            execute_url = (
-                worker_api_endpoint(worker_handle, "execute")
-                if worker_handle is not None
-                else f"{runner_api_root}/execute"
-            )
-            lease_url = (
-                worker_api_endpoint(worker_handle, "leases")
-                if worker_handle is not None
-                else f"{runner_api_root}/leases"
-            )
-            with _open_worker_http_client(client_factory, timeout=config.proxy_timeout_seconds) as client:
+            execute_url = _operation_url(worker_handle, config, "execute")
+            lease_url = _operation_url(worker_handle, config, "leases")
+            # Retire stdin before the client context exits so an active POST can take over cleanup.
+            with ExitStack() as client_context, ExitStack() as stdin_context:
+                client = client_context.enter_context(
+                    _open_worker_http_client(client_factory, timeout=config.proxy_timeout_seconds),
+                )
                 run_as_job = job_owns_execution()
                 sent: dict[str, object] = {
                     "run_as_job": run_as_job,
@@ -754,9 +773,11 @@ def execute_worker_proxy_request(
                     **_arm_cancellation_and_stdin(
                         cancellation,
                         client=client,
+                        client_context=client_context,
+                        stdin_context=stdin_context,
                         client_factory=client_factory,
                         worker_handle=worker_handle,
-                        runner_api_root=runner_api_root,
+                        config=config,
                         headers=headers,
                         stream=stream,
                     ),
@@ -792,7 +813,7 @@ def execute_worker_proxy_request(
                     shell_scope,
                     client_factory=client_factory,
                     worker_handle=worker_handle,
-                    runner_api_root=runner_api_root,
+                    config=config,
                     headers=headers,
                 )
                 data = _stream_execute_response(
@@ -814,10 +835,6 @@ def execute_worker_proxy_request(
             )
             record(exc, worker_handle=worker_handle, worker_manager=worker_manager)
             raise
-        finally:
-            if stream is not None:
-                # The client that reached the command's stdin is closed.
-                stream.write_stdin = None
 
         answer = _checked_execute_answer(
             data,

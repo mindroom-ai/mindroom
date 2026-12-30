@@ -21,6 +21,7 @@ from mindroom.timing import (
     DispatchPipelineTiming,
     elapsed_ms_between,
     emit_timing_event,
+    start_first_model_preparation,
     timed,
     timed_block,
     timing_scope,
@@ -320,6 +321,41 @@ def test_elapsed_ms_between_rounds_to_one_decimal_place() -> None:
     assert elapsed_ms_between(1.0, 1.23456, ndigits=2) == 234.56
 
 
+def test_dispatch_pipeline_omits_incomplete_and_reversed_diagnostics() -> None:
+    """A partial turn must not report an unconfirmed placeholder or a prep that followed the first run."""
+    timing = DispatchPipelineTiming(
+        source_event_id="$event",
+        room_id="!room",
+        marks={
+            "placeholder_send_start": 1.0,
+            "first_model_request_sent": 2.0,
+            "first_model_run_start": 2.25,
+            "model_first_token": 2.5,
+            "first_ai_prepare_start": 3.0,
+            "model_request_sent": 4.0,
+        },
+    )
+    logger = Mock()
+
+    timing.emit_summary(logger, outcome="failed")
+
+    summary = logger.info.call_args.kwargs
+    assert "diag_placeholder_send_ms" not in summary
+    assert "diag_placeholder_to_ai_prepare_ms" not in summary
+    assert "diag_ai_prepare_to_first_model_run_ms" not in summary
+    assert "diag_provider_ttft_ms" not in summary
+
+
+def test_first_model_preparation_does_not_complete_an_abandoned_phase() -> None:
+    """A phase that did not finish on its first pass must not borrow a later pass's end."""
+    timing = DispatchPipelineTiming(source_event_id="$event", room_id="!room")
+
+    assert start_first_model_preparation(timing, "provider_setup_start") is timing
+    assert start_first_model_preparation(timing, "provider_setup_start") is None
+    timing.mark_model_request()
+    assert start_first_model_preparation(timing, "execution_prepare_start") is None
+
+
 def test_elapsed_millisecond_rounding_policy_is_shared() -> None:
     """Production code should not duplicate the elapsed-millisecond rounding policy."""
     source_root = Path(__file__).parents[1] / "src" / "mindroom"
@@ -370,6 +406,7 @@ def _timing_probe_labels(
         f"""
         import asyncio
         import json
+        from contextlib import suppress
         from unittest.mock import Mock, patch
 
         import mindroom.timing as timing_module
@@ -419,19 +456,19 @@ def test_load_compaction_model_preserves_history_prepare_subspan() -> None:
     assert labels == ["system_prompt_assembly.history_prepare.compaction_model_init"]
 
 
-def test_team_history_preparation_logs_the_history_prepare_label() -> None:
-    """A team turn's history preparation counts toward the same parent label as an agent turn's."""
+def test_history_preparation_logs_the_history_prepare_label() -> None:
+    """The history preparation of agent and team turns counts toward one parent label, however it ends."""
     labels = _timing_probe_labels(
         module_name="mindroom.execution_preparation",
         call_expression=(
-            "with patch('mindroom.execution_preparation.resolve_history_preparation_inputs'): "
-            "asyncio.run(target_module.prepare_bound_team_run_context(Mock(), scope_context=Mock(), "
-            "leader_system_messages=(), leader_tools=(), model=Mock(), prompt='', thread_history=None, "
-            "runtime_paths=Mock(), config=Mock(), timezone='UTC', "
-            "history_settings=Mock(compaction_config=Mock(replay_window_tokens=None)), "
-            "active_model_name='team-model', active_context_window=None))"
+            "with suppress(LookupError), patch.object(target_module, 'request_sizer', side_effect=LookupError): "
+            "asyncio.run(target_module.prepare_execution_context(Mock(pipeline_timing=None), "
+            "scope_context=None, model=Mock(), "
+            "runtime_model=Mock(), request_template=Mock(), system_messages=(), history_settings=Mock(), prompt='', "
+            "transient_context_messages=(), response_sender_id=None, config=Mock(), "
+            "runtime_paths=Mock(), timezone='UTC', pruned_tool_output_version=1))"
         ),
-        patch_target="mindroom.execution_preparation._prepare_execution_context_common",
+        patch_target="mindroom.execution_preparation.turn_disallows_tools",
     )
     assert labels == ["system_prompt_assembly.history_prepare"]
 
@@ -448,6 +485,8 @@ def test_dispatch_pipeline_summary_emits_additive_segments_and_diagnostics() -> 
             "ingress_normalize_start": 0.9,
             "ingress_normalize_ready": 1.4,
             "gate_enter": 1.0,
+            "gate_submitted": 1.5,
+            "gate_admitted": 2.5,
             "gate_exit": 3.0,
             "dispatch_prepare_start": 4.0,
             "dispatch_prepare_ready": 6.0,
@@ -507,6 +546,9 @@ def test_dispatch_pipeline_summary_emits_additive_segments_and_diagnostics() -> 
     assert summary["time_to_first_substantive_reply_ms"] == 22000.0
     assert summary["total_pipeline_ms"] == 25000.0
     assert summary["diag_ingress_normalize_ms"] == 500.0
+    assert summary["diag_gate_prepare_submission_ms"] == 500.0
+    assert summary["diag_gate_lane_wait_ms"] == 1000.0
+    assert summary["diag_gate_admitted_to_dispatch_ms"] == 500.0
     assert summary["diag_dispatch_prepare_ms"] == 2000.0
     assert summary["diag_dispatch_plan_ms"] == 1000.0
     assert summary["diag_response_payload_setup_ms"] == 1000.0

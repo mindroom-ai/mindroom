@@ -218,7 +218,7 @@ class ProcessLiveVoiceBridge:
             check = self._options.screen_available
             return check() if check else False
 
-        def mark_private() -> None:
+        def pin_device() -> None:
             assert self._options is not None
             assert self._options.on_native_exposure is not None
             self._options.on_native_exposure(share.device_id)
@@ -230,7 +230,7 @@ class ProcessLiveVoiceBridge:
             ack=ack,
             available=available,
             native_ready=native_ready,
-            native_admit=mark_private if native_ready is not None else None,
+            native_admit=pin_device if native_ready is not None else None,
             parent_key=parent_key,
         )
 
@@ -495,7 +495,7 @@ class ProcessLiveVoiceBridge:
         )
 
     def _dispatch_event(self, message: dict[str, Any]) -> None:
-        """Run the main-process callback for one event from the child's bridge."""
+        """Route child events, keeping speech text separate from screen admission metadata."""
         kind = message["type"]
         options = self._options
         if kind == "ScreenFrame":

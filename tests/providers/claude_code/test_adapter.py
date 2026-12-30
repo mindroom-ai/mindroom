@@ -36,10 +36,12 @@ from mindroom.llm.errors import (
     STREAM_DEGENERATE,
     AuthenticationFailed,
     ContextWindowExceeded,
+    InvalidRequest,
+    ModelStageError,
     ProviderError,
     ProviderUnavailable,
 )
-from mindroom.llm.media import Image
+from mindroom.llm.media import File, Image
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
@@ -62,6 +64,7 @@ from mindroom.providers.claude_code import bridge as bridge_module
 from mindroom.providers.claude_code import session as session_module
 from mindroom.providers.claude_code.prompt import rebuild_input
 from mindroom.providers.claude_code.session import SESSIONS
+from mindroom.providers.claude_code.settings import ClaudeCodeTarget
 from mindroom.providers.names import ROUTE_PROVIDERS
 from mindroom.usage.settlement import price_run_usage
 from tests.fakes.scripted_model import tool_call
@@ -97,6 +100,38 @@ _OTHER = ToolSpec(name="other", description="Another tool.", parameters=LOOKUP.p
 
 async def _closed() -> None:
     await wait_for_background_tasks(owner=SESSIONS)
+
+
+async def test_launch_checks_dispatch_after_preparation_before_spawning_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cli = fake_cli(tmp_path, {"turns": [text_turn("Unexpected reply.")]})
+    error = ModelStageError("Selected stage changed")
+    prepare = session_module._prepare
+    changed = False
+
+    def prepare_and_change(
+        root: Path,
+        system: str,
+        provider: str,
+        target: ClaudeCodeTarget,
+    ) -> tuple[Path, Path | None, Path]:
+        nonlocal changed
+        prepared = prepare(root, system, provider, target)
+        changed = True
+        return prepared
+
+    def refuse() -> None:
+        if changed:
+            raise error
+
+    monkeypatch.setattr(session_module, "_prepare", prepare_and_change)
+    request = ModelRequest(messages=[_SYSTEM, user("Hi!")], tools=[LOOKUP], check_dispatch=refuse)
+    with pytest.raises(ModelStageError) as failure:
+        await complete(cli.provider(), request)
+    assert failure.value is error
+    assert not cli.events("spawn")
 
 
 async def _resting_process_breaks() -> None:
@@ -1037,7 +1072,10 @@ async def test_an_account_that_is_not_a_plain_subscription_sign_in_is_refused(
     assert isinstance(error, AuthenticationFailed)
 
 
-@pytest.mark.parametrize("plan", ["Claude Pro", "Claude Max", "Claude Max 20x", "Claude Team", "Claude Enterprise"])
+@pytest.mark.parametrize(
+    "plan",
+    ["Claude Pro", "Claude Max", "Claude Max 20x", "Claude Ultra", "Claude Team", "Claude Enterprise"],
+)
 async def test_each_claude_subscription_plan_is_answered(tmp_path: Path, plan: str) -> None:
     account = {"subscriptionType": plan, "apiProvider": "firstParty"}
     cli = fake_cli(tmp_path, {"account": account, "turns": [text_turn("Hello.")]})
@@ -1105,6 +1143,7 @@ async def test_inherited_claude_settings_are_removed_only_from_the_child(
     child_names = set(spawn["env_names"])
     assert child_names.isdisjoint(inherited | launcher_names | {late_name})
     assert child_names.issuperset(kept)
+    assert spawn["config_dir"] is None  # Do not write an unscripted inherited path to the fake CLI log.
     assert spawn["trusted_env"] == {
         "DISABLE_AUTO_COMPACT": "1",
         "CLAUDE_CODE_ENTRYPOINT": "sdk-py",
@@ -1191,7 +1230,6 @@ async def test_a_configured_cli_name_is_searched_on_path(tmp_path: Path, monkeyp
     provider = cli.provider(cli_path="claude")
 
     assert (await complete(provider, ModelRequest(messages=[user("Hi")]))).content == "On PATH."
-    assert provider.cli_path == "claude"
 
 
 async def test_no_claude_on_path_and_none_configured_reports_not_found(
@@ -1389,11 +1427,15 @@ async def test_a_claude_code_that_does_not_say_which_tools_it_connected_is_a_ret
     seconds: float,
 ) -> None:
     monkeypatch.setattr(session_module, "_READY_SECONDS", seconds)
+    cli = fake_cli(tmp_path, {**status, "turns": [text_turn("never")]})
+    sends = []
 
-    error = await _failure(tmp_path, {**status, "turns": [text_turn("never")]}, asked=False)
+    async def observe(body: dict[str, Any]) -> None:
+        sends.append(body)
 
-    assert isinstance(error, ProviderUnavailable)
-    assert "did not start" in str(error)
+    with pytest.raises(ProviderUnavailable, match="did not start"):
+        await complete(cli.provider(), ModelRequest(messages=[user("Look up a.")], tools=[LOOKUP], on_send=observe))
+    assert not sends
 
 
 async def test_a_process_that_starts_over_holds_the_slot_of_the_one_it_replaces_all_along(
@@ -1448,9 +1490,9 @@ async def test_a_process_that_is_gone_gives_its_slot_to_no_other(
     new = await SESSIONS.start(
         provider="invented",
         storage_root=cli.storage_root,
+        target=ClaudeCodeTarget.resolve({"cli_path": str(cli.path)}),
         replaces=gone,
         model="invented",
-        cli_path=str(cli.path),
     )
     await _closed()
 
@@ -1747,6 +1789,112 @@ async def test_the_pooled_media_of_a_batch_of_several_calls_reach_a_new_process_
     *_history, said, image = cli.events("user")[1]["content"]
     assert said["text"].endswith("</conversation-checkpoint>\nThe tool call above generated the attached media.")
     assert image["type"] == "image"
+
+
+@pytest.mark.parametrize("mime", ["application/pdf", "application/octet-stream", None])
+async def test_documents_survive_fresh_idle_and_parked_tool_user_turns(tmp_path: Path, mime: str | None) -> None:
+    cli = fake_cli(
+        tmp_path,
+        {"turns": [text_turn("Ready."), [{"tools": [call("toolu_a", "a")]}]]},
+        {"turns": [text_turn("Rebuilt.")]},
+    )
+    provider = cli.provider(execution_identity=CONVERSATION)
+    pdf = tmp_path / "report.bin"
+    data = b"%PDF-1.4\nsynthetic"
+    pdf.write_bytes(data)
+    first = replace(user("Read this."), files=[File(filepath=str(pdf), mime_type=mime)])
+    next_user = replace(user("And this?"), files=[File(content="original text", mime_type="text/plain")])
+    messages = [first]
+    answered = await complete(provider, ModelRequest(messages=messages, tools=[LOOKUP]))
+    messages += [answered.message, next_user]
+    asked = await complete(provider, ModelRequest(messages=messages, tools=[LOOKUP]))
+    made = replace(result("toolu_a", "Captured."), files=first.files)
+    follow_up = media_follow_up([made])
+    assert follow_up is not None
+    messages += [asked.message, made, follow_up]
+    assert (await complete(provider, ModelRequest(messages=messages, tools=[LOOKUP]))).content == "Rebuilt."
+
+    fresh, idle, rebuilt = [event["content"] for event in cli.events("user")]
+    pdf_block = {
+        "type": "document",
+        "source": {"type": "base64", "media_type": "application/pdf", "data": base64.b64encode(data).decode()},
+    }
+    text_block = {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "original text"}}
+    assert fresh[-1] == pdf_block
+    assert idle == [{"type": "text", "text": "And this?"}, text_block]
+    assert [block for block in rebuilt if block["type"] == "document"] == [pdf_block, text_block, pdf_block]
+    assert tagged_json("\n".join(block["text"] for block in rebuilt if block["type"] == "text"), "tool-result") == [
+        {"id": "toolu_a", "name": "mcp__mindroom__lookup", "output": "Captured."},
+    ]
+    assert rebuilt[-2]["text"].endswith("The tool call above generated the attached media.")
+    assert str(pdf) not in json.dumps(rebuilt)
+    assert len(cli.events("spawn")) == 2
+    assert cli.events("tool_result") == []
+
+
+@pytest.mark.parametrize("mime", [None, "application/zip", "application/pdf"])
+async def test_unsupported_claude_documents_do_not_drop_their_siblings(tmp_path: Path, mime: str | None) -> None:
+    cli = fake_cli(tmp_path, {"turns": [text_turn("Saw the sibling.")]})
+    provider = cli.provider()
+    bad = File(id="att_bad", content=b"PK\x03\x04synthetic", mime_type=mime)
+    other = File(id="att_other", content=b"not a pdf", mime_type="application/pdf")
+    pdf = File(id="att_report", content=b"%PDF-1.4 synthetic", mime_type="application/pdf")
+    message = replace(user("Compare these."), images=[Image(content=PNG, format="png")], files=[bad, pdf, other])
+    assert provider.capabilities.omitted_media == {"audio", "video"}
+    request = ModelRequest(messages=[message])
+    with pytest.raises(InvalidRequest) as raised:
+        await complete(provider, request)
+    assert raised.value.rejected_media == {bad.id, other.id}
+
+    assert (await complete(pipeline_provider(provider), request)).content == "Saw the sibling."
+    [sent] = cli.events("user")
+    assert all(item.id in sent["content"][0]["text"] for item in (bad, other))
+    assert [block["type"] for block in sent["content"]] == ["text", "image", "document"]
+    assert base64.b64decode(sent["content"][-1]["source"]["data"]) == pdf.content
+    assert message.files == [bad, pdf, other]
+
+
+async def test_claimed_session_document_retry_waits_for_its_slot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(SESSIONS, "max_processes", 1)
+    cli = fake_cli(tmp_path, {"turns": [text_turn("Ready.")]}, {"turns": [text_turn("Saw the image.")]})
+    idle_limit = 1.0
+    provider = pipeline_provider(cli.provider(execution_identity=CONVERSATION), idle_timeout_seconds=idle_limit)
+    first = user("Get ready.")
+    ready = await complete(provider, ModelRequest(messages=[first], tools=[LOOKUP]))
+    assert len(SESSIONS.resting) == 1
+    closing, release = asyncio.Event(), asyncio.Event()
+    original_close = ClaudeProcess.close
+
+    async def hold_first_close(process: ClaudeProcess) -> None:
+        if not closing.is_set():
+            closing.set()
+            await release.wait()
+        await original_close(process)
+
+    monkeypatch.setattr(ClaudeProcess, "close", hold_first_close)
+    bad = File(id="att_bad", content=b"not a pdf", mime_type="application/pdf")
+    next_user = replace(user("Compare these."), files=[bad], images=[Image(content=PNG, format="png")])
+    request = ModelRequest(messages=[first, ready.message, next_user], tools=[LOOKUP])
+    with capture_logs() as logs:
+        async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+            turn = tasks.create_task(complete(provider, request))
+            try:
+                await closing.wait()
+                # Closing the claimed process must not run inside the adapter read deadline.
+                await asyncio.sleep(idle_limit + 0.1)
+            finally:
+                release.set()
+
+    assert [entry for entry in logs if entry["event"] == "provider_request_retried"] == []
+    assert turn.result().content == "Saw the image."
+    assert len(cli.events("spawn")) == 2
+    _, retry = cli.events("user")
+    assert [block["type"] for block in retry["content"]] == ["text", "image"]
+    assert base64.b64decode(retry["content"][-1]["source"]["data"]) == PNG
+    assert "att_bad" in retry["content"][0]["text"]
 
 
 async def test_a_user_message_after_the_results_of_a_parked_turn_rebuilds_as_a_user_message(tmp_path: Path) -> None:

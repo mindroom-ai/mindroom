@@ -743,9 +743,10 @@ async def test_browser_offered_entrypoint_keeps_hidden_legacy_kwargs_working(
         assert "/desktop setup" in error["error"]
 
 
-def test_browser_scheduled_call_validation_accepts_hidden_compat_kwargs() -> None:
+def test_browser_scheduled_call_validation_accepts_hidden_compat_kwargs(tmp_path: Path) -> None:
     """Scheduled-call validation accepts declared hidden compat kwargs while rejecting invalid/closed/typo args."""
-    tool = BrowserTools(TEST_RUNTIME_PATHS)
+    context = _storage_context(test_runtime_paths(tmp_path), tmp_path)
+    tool = BrowserTools(context.runtime_paths)
     host_read = toolkit_offers(tool, "browser_read")
     host_control = toolkit_offers(tool, "browser_control")
     assert {"inputRef", "target"} <= host_control.compat_parameters
@@ -757,7 +758,7 @@ def test_browser_scheduled_call_validation_accepts_hidden_compat_kwargs() -> Non
         (host_control, {"action": "open", "target": "host", "targetUrl": "https://example.org"}),
         (host_read, {"action": "snapshot", "mode": "efficient", "target": "host", "element": None}),
     ):
-        assert _invalid_arguments(fn, valid_args) is None
+        assert _invalid_arguments(fn, valid_args, context) is None
 
     closed_control = replace(host_control, parameters=closed_parameters(tool.browser_control, host_control.parameters))
     for fn, invalid_args in (
@@ -767,7 +768,7 @@ def test_browser_scheduled_call_validation_accepts_hidden_compat_kwargs() -> Non
         (host_read, {"action": "snapshot", "returnAttachment": None}),
         (closed_control, {"action": "upload", "paths": ["report.pdf"], "inputRef": "#file"}),
     ):
-        assert _invalid_arguments(fn, invalid_args) is not None
+        assert _invalid_arguments(fn, invalid_args, context) is not None
 
 
 @pytest.mark.asyncio

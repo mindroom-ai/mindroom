@@ -92,7 +92,7 @@ def test_membership_history_and_missing_details_fail_closed(audit: AuditAPI) -> 
     state = app_state(audit.https_app)
     state.room_history = None
     assert not audit.get().json()["items"]
-    state.room_members = None
+    state.room_members_for_listing = None
     for resp in (audit.get(), audit.get(room_id=NONMEMBER), audit.get(f"/{fresh.detail.action_id}")):
         assert resp.status_code == 503
 

@@ -12,7 +12,9 @@ from . import (
     approval_calls,
     approval_cards,
     approval_continuations,
+    approval_decisions,
     approval_grants,
+    approval_reservations,
     approval_signals,
     replies,
     scheduled_approvals,
@@ -71,7 +73,7 @@ class ApprovalStore(PrincipalRows):
     ) -> bool:
         """Atomically reserve every undecided call's card of one paused generation and release its publication lease."""
         return await self._write(
-            approval_cards.reserve_reply_cards,
+            approval_reservations.reserve_reply_cards,
             continuation_principal_id=continuation_principal_id,
             continuation_id=continuation_id,
             expected_generation=expected_generation,
@@ -94,7 +96,7 @@ class ApprovalStore(PrincipalRows):
     ) -> bool:
         """Atomically reserve one detached call and its card, or apply an active grant in the card's place."""
         return await self._write(
-            approval_cards.reserve_detached_card,
+            approval_reservations.reserve_detached_card,
             call=call,
             owner_kind=owner_kind,
             tool_name=tool_name,
@@ -125,7 +127,7 @@ class ApprovalStore(PrincipalRows):
     ) -> RecordedApprovalDecision:
         """Decide one call, whatever owns it, and queue its card's terminal edit."""
         return await self._backend.write(
-            lambda transaction: approval_calls.resolve_call(
+            lambda transaction: approval_decisions.resolve_call(
                 transaction,
                 call,
                 requested=requested_status,
@@ -137,7 +139,7 @@ class ApprovalStore(PrincipalRows):
     async def deny_pending_detached_calls(self, *, owner_id: str, reason: str) -> tuple[RecordedApprovalDecision, ...]:
         """Deny every pending call of one detached run atomically, returning the decisions this recorded."""
         return await self._backend.write(
-            lambda transaction: approval_calls.deny_pending(transaction, owner_id=owner_id, reason=reason),
+            lambda transaction: approval_decisions.deny_pending(transaction, owner_id=owner_id, reason=reason),
         )
 
     async def prune_detached_calls(self, *, owner_id: str) -> bool:

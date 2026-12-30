@@ -34,7 +34,7 @@ from mindroom.matrix.room_thread_pages import (
 )
 from mindroom.matrix_content_keys import UNREADABLE_EDIT_NOTICE
 from tests.polls.conftest import admit_live, build_poll_response_content, wire_event
-from tests.test_conversation_hydration import BOT, ROOM, FakeClient, encrypted, hydrator, parse, raw, redaction
+from tests.test_conversation_hydration import ROOM, FakeClient, encrypted, hydrator, parse, raw, redaction
 from tests.test_matrix_message_tool import _make_context
 
 if TYPE_CHECKING:
@@ -79,7 +79,6 @@ async def test_room_walk_matches_live_projection(
         views = ingestion_timeline_views(
             room_id=ROOM,
             source=source,
-            self_sender=BOT,
             provenance=nio.TimelineEventProvenance.LIVE,
         )
         if views is not None:
@@ -110,7 +109,7 @@ async def test_poll_edit_requires_new_content_live_and_rebuilt(
     del fallback["m.new_content"]
     malformed = wire_event("$bad", fallback, ts=12)
     live, rebuilt = journal_store.principal("live"), journal_store.principal("rebuilt")
-    await admit_live(live, root, malformed, room_id=ROOM, self_sender=BOT)
+    await admit_live(live, root, malformed, room_id=ROOM)
 
     client = FakeClient(history=[malformed, root])
     await hydrator(rebuilt, client).ensure_hydrated(room_id=ROOM, thread_id=None)
@@ -129,7 +128,7 @@ async def test_redaction_refresh_preserves_unreadable_poll_edit_notice(
     store = journal_store.principal("refresh")
     root = wire_event("$poll", {draft.event_type: build_poll_start_content(draft)[draft.event_type]})
     edit = wire_event("$edit", build_poll_edit_content("$poll", replace(draft, question="Dinner?")), ts=12)
-    await admit_live(store, root, edit, redaction("$redaction", "$edit", ts=14), room_id=ROOM, self_sender=BOT)
+    await admit_live(store, root, edit, redaction("$redaction", "$edit", ts=14), room_id=ROOM)
     page = await store.read_conversation(room_id=ROOM, thread_id=None, limit=10)
     assert len(page.refresh_pending) == 1
     hidden_edit = encrypted(

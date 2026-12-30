@@ -352,24 +352,6 @@ class AdminListResponse(BaseModel):
     total: int
 
 
-class AdminGetOneResponse(BaseModel):
-    """Admin single item response."""
-
-    data: dict[str, Any]
-
-
-class AdminCreateResponse(BaseModel):
-    """Admin create response."""
-
-    data: dict[str, Any] | None
-
-
-class AdminUpdateResponse(BaseModel):
-    """Admin update response."""
-
-    data: dict[str, Any] | None
-
-
 class AdminDeleteResponse(BaseModel):
     """Admin delete response."""
 

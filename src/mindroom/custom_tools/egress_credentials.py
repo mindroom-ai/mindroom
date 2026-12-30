@@ -9,8 +9,8 @@ the administrator defined it (``source: "config"``) or the user added it in
 this scope (``source: "user"``). The tool reports names and flags only; it
 never reads a secret, access token, or connect link into its output.
 For a missing key the agent calls ``request_secret``, which posts a card in the
-conversation; the requester's key goes from MindRoom Chat straight to the Agent
-Keys store and never passes through the tool, Matrix, or the model.
+conversation. MindRoom Chat sends the key to the backend over HTTPS or inline
+Matrix Olm for storage in Agent Keys, never through a room event, the tool, or the model.
 Use ``edit_egress_service`` to propose changing a personal API-key service's
 name, description, or restriction flag without touching its key or rules.
 """
@@ -61,7 +61,7 @@ from mindroom.tool_jobs.approvals import ask_tool_call_review
 from mindroom.tool_jobs.control import job_checkpoint
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.context_scope import get_tool_runtime_context
-from mindroom.tool_system.tool_hooks import run_sync_tool_entrypoint
+from mindroom.tool_system.sync_entrypoint import run_sync_tool_entrypoint
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -220,7 +220,7 @@ _EDIT_EFFECTS = {
 
 
 def _is_api_key_service(service: EgressService) -> bool:
-    return service.oauth_provider is None and service_key_refusal(service) is None
+    return service.enabled and service.oauth_provider is None and service_key_refusal(service) is None
 
 
 def _review_value(value: object) -> str:

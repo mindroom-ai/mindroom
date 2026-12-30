@@ -84,7 +84,7 @@ from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.session_storage.lanes import run_session_storage_operation
-from mindroom.timing import timed
+from mindroom.timing import mark_pipeline_timing, start_first_model_preparation, timed
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator, Sequence
@@ -194,9 +194,8 @@ def note_prepared_history_timing(
     prepared_history: PreparedHistoryState,
 ) -> None:
     """Attach reply-level history metadata to the dispatch timing summary."""
-    if pipeline_timing is None:
+    if pipeline_timing is None or (decision := prepared_history.compaction_decision) is None:
         return
-    decision = prepared_history.compaction_decision
     pipeline_timing.note(
         compaction_decision=decision.mode,
         compaction_reply_outcome=prepared_history.compaction_reply_outcome,
@@ -430,6 +429,8 @@ async def _size_scope_replay(
     )
     if native_route is not None and sizer.model.capabilities.native_compaction_client_triggered:
         trigger = execution_plan.trigger_tokens
+        if trigger is not None:
+            request_size, _ = await _sized_without_held_updates(sizer, probe_request, request_size, decide, trigger)
         # Native gets first use of the original prefix, even if the reply would exceed the limit.
         if defer_client_compaction or trigger is None or request_size.tokens <= trigger:
             return _SizedScopeReplay(
@@ -602,7 +603,9 @@ async def prepare_scope_history(
     model = sizer.model
     execution_plan = resolved_inputs.execution_plan
     # Encoding a long prompt would stall the replies sharing the event loop.
+    sizing_timing = start_first_model_preparation(pipeline_timing, "static_request_sizing_start")
     static_tokens, policy_static_tokens = await asyncio.to_thread(frame_static_tokens, model, frame)
+    mark_pipeline_timing(sizing_timing, "static_request_sizing_ready")
     persisted_replay_disabled = max_persisted_messages is not None and max_persisted_messages <= 0
     whole_history_allowed = max_persisted_messages is None
     native_allowed = allow_native_compaction and whole_history_allowed and not frame.request().has_ephemeral_messages

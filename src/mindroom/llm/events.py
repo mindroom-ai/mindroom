@@ -20,6 +20,8 @@ class ReportedCall:
     tool_args: dict[str, Any] | None
     result: str | None = None
     is_error: bool | None = None
+    # Presentation ended at a managed shell handoff, without observing an execution outcome.
+    background_job_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,7 +42,7 @@ class ToolStarted:
 
 @dataclass(frozen=True, slots=True)
 class ToolCompleted:
-    """A tool call finished. ``origin`` is set for a hidden CLI call."""
+    """A tool call finished or left foreground observation. ``origin`` is set for a hidden CLI call."""
 
     call: ReportedCall
     origin: ToolCallOrigin | None = None

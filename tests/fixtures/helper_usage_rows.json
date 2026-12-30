@@ -18,7 +18,7 @@
       "agent_state/agents/test_agent/sessions/test_agent.db",
       "session",
       "claude_agent:<hex id>",
-      "{\"run_id\": \"claude_agent:<hex id>\", \"parent_run_id\": null, \"team_id\": null, \"user_id\": null, \"created_at\": 1790000000, \"metrics\": {\"input_tokens\": 50, \"output_tokens\": 9, \"total_tokens\": 59, \"cache_read_tokens\": 5, \"cache_write_tokens\": 2, \"details\": {\"model\": [{\"input_tokens\": 50, \"output_tokens\": 9, \"total_tokens\": 59, \"cache_read_tokens\": 5, \"cache_write_tokens\": 2, \"id\": \"claude-sonnet-5-5\", \"provider\": \"Anthropic\"}]}}, \"requests\": [], \"kind\": \"claude_agent\"}"
+      "{\"run_id\": \"claude_agent:<hex id>\", \"parent_run_id\": null, \"team_id\": null, \"user_id\": null, \"created_at\": 1790000000, \"metrics\": {\"input_tokens\": 50, \"output_tokens\": 9, \"total_tokens\": 59, \"cache_read_tokens\": 5, \"cache_write_tokens\": 2, \"details\": {\"model\": [{\"input_tokens\": 50, \"output_tokens\": 9, \"total_tokens\": 59, \"cache_read_tokens\": 5, \"cache_write_tokens\": 2, \"id\": \"claude-sonnet-5-6\", \"provider\": \"Anthropic\"}]}}, \"requests\": [], \"kind\": \"claude_agent\"}"
     ]
   ],
   "compaction_summary": [

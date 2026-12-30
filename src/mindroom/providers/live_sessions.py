@@ -11,7 +11,7 @@ from time import monotonic
 from typing import TYPE_CHECKING
 
 from mindroom.background_tasks import create_background_task, wait_for_background_tasks, wait_for_future_until_complete
-from mindroom.llm.errors import ProviderUnavailable
+from mindroom.llm.errors import ProviderError, ProviderUnavailable
 from mindroom.runtime_shutdown import close_at_process_shutdown
 
 if TYPE_CHECKING:
@@ -180,14 +180,25 @@ class SessionRegistry[Session: LiveProcess]:
         if self._sweep is None or self._sweep.done():
             self._sweep = create_background_task(self._sweep_expired(), name=f"{self._route}_sweep", context=Context())
 
-    def superseded(self, conversation: str, held: set[str]) -> list[Session]:
-        """Take idle sessions and sessions waiting on any held call from this conversation."""
-        keys = [key for key in self.resting if key[0] == conversation and (not key[2] or held.intersection(key[2]))]
-        return [self.resting.pop(key) for key in keys]
+    def supersede(self, conversation: str, held: set[str], session: Session | None) -> Session | None:
+        """Retire this conversation's idle sessions and those waiting on any held call.
 
-    def retire(self, session: Session) -> asyncio.Future[None]:
+        Return the session to replace: ``session`` if given, else the first of those, which stays open.
+        """
+        keys = [key for key in self.resting if key[0] == conversation and (not key[2] or held.intersection(key[2]))]
+        stale = [self.resting.pop(key) for key in keys]
+        if session is None and stale:
+            session = stale.pop(0)
+        for other in stale:
+            self.retire(other)
+        return session
+
+    def retire(self, session: Session, *, error: BaseException | None = None) -> asyncio.Future[None]:
         """Close a process once, even if the request waiting for teardown is cancelled."""
-        return self._retire(session, transfer=False)
+        retirement = self._retire(session, transfer=False)
+        if isinstance(error, ProviderError):
+            error.session_retirement = retirement
+        return retirement
 
     def _forget_rest(self, session: Session) -> None:
         for key in [key for key, resting in self.resting.items() if resting is session]:

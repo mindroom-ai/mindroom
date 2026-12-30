@@ -124,13 +124,8 @@ def plaintext_size_fits(plaintext_size: int, *, encrypted: bool) -> bool:
 
 def frame_fits(client: nio.AsyncClient, room_id: str, frame: dict[str, object], *, event_type: str) -> bool:
     """Return whether the frame is within the size limit as it goes out to the room, encrypted in an encrypted room."""
-    room = client.rooms.get(room_id)
-    if room is None or not room.encrypted:
-        return _serialized_size(frame) <= _MAX_FRAME_BYTES
-    return plaintext_size_fits(
-        _serialized_size({"content": frame, "type": event_type, "room_id": room_id}),
-        encrypted=True,
-    )
+    size, encrypted = frame_plaintext_size(client, room_id, frame, event_type=event_type)
+    return plaintext_size_fits(size, encrypted=encrypted)
 
 
 async def send_live_frame(

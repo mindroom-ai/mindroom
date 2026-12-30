@@ -11,10 +11,10 @@ import json
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 from mindroom import turn_store
-from mindroom.event_journal import journal, turn_rows
+from mindroom.event_journal import journal_rows, turn_rows
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.legacy_ledger import legacy_summary_sources
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
@@ -175,7 +175,6 @@ class TurnStateAdapter:
                 legacy_responses_file=self.legacy_ledger,
                 state_writer=MagicMock(),
                 tool_runtime=MagicMock(),
-                response_recovery_state=AsyncMock(),
                 retry_dispatch_sources=MagicMock(),
             ),
         )
@@ -333,7 +332,6 @@ class TurnStateAdapter:
                 sender=REQUESTER,
                 origin_server_ts=0,
                 content={},
-                replaces_event_id=None,
                 redacts_event_id=target,
             ),
         )
@@ -374,7 +372,7 @@ class TurnStateAdapter:
         """Settle a reply's sources and complete their turn in one transaction, as a reply's ``SettleSources`` does."""
 
         def settle(transaction: Transaction) -> bool:
-            journal.settle_many(transaction, PRINCIPAL, tuple(sources))
+            journal_rows.settle_many(transaction, PRINCIPAL, tuple(sources))
             return turn_rows.complete_turn_of(transaction, AGENT, tuple(sources))
 
         return "completed" if await self.journal.backend.write(settle) else "unchanged"

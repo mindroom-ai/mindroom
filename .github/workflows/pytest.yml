@@ -310,8 +310,10 @@ jobs:
           fi
           # -n auto counts only physical cores. Use -m so pytest can import the repo-local probe at startup.
           # Ubuntu's AppArmor permits the installed Chrome sandbox.
+          # A signal interrupts a test only once: one that then hangs in its cleanup holds the shard until the job's
+          # limit. The thread method ends the worker instead, and xdist names the test it was running.
           MINDROOM_TEST_BROWSER_EXECUTABLE="$(command -v google-chrome)" \
-            uv run python -m pytest -n logical "${probe[@]}" -- "${test_files[@]}"
+            uv run python -m pytest -n logical --timeout-method=thread "${probe[@]}" -- "${test_files[@]}"
 
       - name: Check for uncommitted changes
         run: |

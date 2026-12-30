@@ -2127,6 +2127,18 @@ def test_runtime_chart_default_configmap_source_mounts_config_only_into_the_prim
     assert not any(name.startswith("MINDROOM_KUBERNETES_WORKER_CONFIG_") for name in mindroom_env)
 
 
+@pytest.mark.parametrize("public_url", ["", "https://matrix.example.org"])
+def test_runtime_chart_matrix_homeserver_urls(public_url: str) -> None:
+    """Expose the optional public homeserver separately from the internal URL."""
+    docs = _render_runtime_chart("matrix.homeserverUrl=http://tuwunel:8008", f"matrix.publicHomeserverUrl={public_url}")
+    env = _env_by_name(_container(_resource(docs, "Deployment", "mindroom-runtime"), "mindroom"))
+    assert env["MATRIX_HOMESERVER"]["value"] == "http://tuwunel:8008"
+    if public_url:
+        assert env["MATRIX_PUBLIC_HOMESERVER"]["value"] == public_url
+    else:
+        assert "MATRIX_PUBLIC_HOMESERVER" not in env
+
+
 def test_runtime_chart_mounts_appservice_token_for_passwordless_managed_accounts() -> None:
     """Appservice mode should mount its token as a file and select appservice auth explicitly."""
     docs = _render_chart(

@@ -307,7 +307,7 @@ def _breakdown(
         "by_model": _bounded_rows(models, "model"),
         "top_nodes": [
             {
-                "id": f"n{node.seq}",
+                "id": node.public_id,
                 "label": _display_name(node.label),
                 "phase": _display_name(node.phase),
                 "model": _display_name(node.links.get("model")),
@@ -440,7 +440,7 @@ def workflow_delivery_envelope(
         **outcome,
         "runtime": workflow_runtime_facts(run, run_usage(store, run.run_id, root_summary=used)),
         "nodes": [
-            {"id": f"n{node.seq}", "kind": node.kind, **node_runtime_facts(node, used.by_node.get(node.key, {}))}
+            {"id": node.public_id, "kind": node.kind, **node_runtime_facts(node, used.by_node.get(node.key, {}))}
             for node in nodes[:_RESULT_NODES]
         ],
         "node_count": len(nodes),

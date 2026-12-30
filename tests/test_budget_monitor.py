@@ -41,6 +41,7 @@ from tests.budget_helpers import set_month_spend
 from tests.identity_helpers import fixture_entity_matrix_id
 from tests.matrix_state_helpers import persist_owner_account
 from tests.support.sessions import persist_session
+from tests.support.usage import usage_paths
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -63,14 +64,6 @@ def _config(**budgets: object) -> Config:
         },
         authorization=AuthorizationConfig(aliases={ALICE: [ALICE_BRIDGE]}),
         budgets={"fallback_model": "luna", "monthly_limit_usd": 10, **budgets},
-    )
-
-
-def _paths(tmp_path: Path) -> RuntimePaths:
-    return resolve_runtime_paths(
-        config_path=tmp_path / "config.yaml",
-        storage_path=tmp_path / "storage",
-        process_env={},
     )
 
 
@@ -124,7 +117,7 @@ def _monitor(
 ) -> tuple[BudgetMonitor, list[Config]]:
     current = [config]
     monitor = BudgetMonitor(
-        runtime_paths=_paths(tmp_path),
+        runtime_paths=usage_paths(tmp_path),
         config_provider=lambda: current[0],
         clock=clock or _Clock(),
         **{"min_scan_interval_seconds": 0, "scan_spacing_factor": 0, **timing},
@@ -274,7 +267,7 @@ def test_budget_limit_uses_the_users_cap_then_the_default() -> None:
 
 
 def test_monitor_loads_caps_stored_by_an_earlier_run(tmp_path: Path) -> None:
-    BudgetCaps(budget_caps_path(_paths(tmp_path))).set(ALICE, 100, updated_by="test", now=OCTOBER)
+    BudgetCaps(budget_caps_path(usage_paths(tmp_path))).set(ALICE, 100, updated_by="test", now=OCTOBER)
 
     monitor, _current = _monitor(tmp_path, _config())
 
@@ -285,7 +278,7 @@ def test_an_unpriced_alias_of_a_priced_model_is_swapped_too(tmp_path: Path) -> N
     config = _config(monthly_limit_usd=0)
     config.models["astra_fast"] = ModelConfig(provider="openai", id="gpt-6-astra")
 
-    assert budget_model(config, _paths(tmp_path), None, ALICE, "astra_fast") == "luna"
+    assert budget_model(config, usage_paths(tmp_path), None, ALICE, "astra_fast") == "luna"
 
 
 def test_no_snapshot_yet_means_zero_spend(tmp_path: Path) -> None:
@@ -296,7 +289,7 @@ def test_no_snapshot_yet_means_zero_spend(tmp_path: Path) -> None:
 
 
 def test_without_a_monitor_only_zero_caps_apply(tmp_path: Path) -> None:
-    paths = _paths(tmp_path)
+    paths = usage_paths(tmp_path)
 
     assert budget_model(_config(), paths, None, ALICE, "astra") == "astra"
     assert budget_model(_config(monthly_limit_usd=0), paths, None, ALICE, "astra") == "luna"
@@ -459,7 +452,7 @@ def test_status_before_first_scan_reports_current_month_without_spend(tmp_path: 
 
 def test_budget_user_id_names_the_canonical_person_or_none_for_bots(tmp_path: Path) -> None:
     config = _config().model_copy(update={"bot_accounts": ["@bridgebot:example.test"]})
-    paths = _paths(tmp_path)
+    paths = usage_paths(tmp_path)
 
     assert budget_user_id(ALICE, config, paths) == ALICE
     assert budget_user_id(ALICE_BRIDGE, config, paths) == ALICE
@@ -469,7 +462,7 @@ def test_budget_user_id_names_the_canonical_person_or_none_for_bots(tmp_path: Pa
 def test_bridge_bot_requesters_are_never_budgeted(tmp_path: Path) -> None:
     config = _config(monthly_limit_usd=0).model_copy(update={"bot_accounts": ["@bridgebot:example.test"]})
 
-    assert budget_model(config, _paths(tmp_path), None, "@bridgebot:example.test", "astra") == "astra"
+    assert budget_model(config, usage_paths(tmp_path), None, "@bridgebot:example.test", "astra") == "astra"
 
 
 @pytest.mark.asyncio
@@ -484,7 +477,7 @@ async def test_rescans_wait_for_the_minimum_interval(tmp_path: Path, monkeypatch
     monkeypatch.setattr(monitor_module, "collect_monthly_spend", timed)
     current = [_config()]
     monitor = BudgetMonitor(
-        runtime_paths=_paths(tmp_path),
+        runtime_paths=usage_paths(tmp_path),
         config_provider=lambda: current[0],
         clock=_Clock(),
         min_scan_interval_seconds=0.3,
@@ -521,7 +514,7 @@ async def test_slow_scans_are_spaced_by_their_duration(
 
     monkeypatch.setattr(monitor_module, "collect_monthly_spend", slow)
     monitor = BudgetMonitor(
-        runtime_paths=_paths(tmp_path),
+        runtime_paths=usage_paths(tmp_path),
         config_provider=_config,
         clock=_Clock(),
         min_scan_interval_seconds=0,
@@ -682,7 +675,7 @@ def test_unpriced_named_connection_does_not_take_an_unrelated_budget_fallback(tm
         },
         budgets={"monthly_limit_usd": 0, "fallback_model": "shared"},
     )
-    paths = _paths(tmp_path)
+    paths = usage_paths(tmp_path)
     assert budget_model(config, paths, None, ALICE, "astra") == "shared"
     assert budget_model(config, paths, None, ALICE, "work") == "work"
 
@@ -693,7 +686,7 @@ def test_provider_aliases_of_a_priced_model_are_swapped_too(tmp_path: Path, pric
     config.models["priced"] = ModelConfig(provider=priced, id="shared-model", pricing=ModelPricing(input=1, output=2))
     config.models["alias"] = ModelConfig(provider=unpriced, id="shared-model")
 
-    assert budget_model(config, _paths(tmp_path), None, ALICE, "alias") == "luna"
+    assert budget_model(config, usage_paths(tmp_path), None, ALICE, "alias") == "luna"
 
 
 @pytest.mark.parametrize(
@@ -717,12 +710,12 @@ def test_an_entry_recorded_as_a_priced_model_is_swapped_too(
     config.models["priced"] = ModelConfig(**priced, pricing=ModelPricing(input=1, output=2))
     config.models["alias"] = ModelConfig(**alias)
 
-    assert budget_model(config, _paths(tmp_path), None, ALICE, "alias") == "luna"
+    assert budget_model(config, usage_paths(tmp_path), None, ALICE, "alias") == "luna"
 
 
 def test_checking_the_budget_quietly_logs_no_fallback(tmp_path: Path) -> None:
     config = _config(monthly_limit_usd=0)
-    paths = _paths(tmp_path)
+    paths = usage_paths(tmp_path)
 
     with capture_logs() as logs:
         assert budget_model(config, paths, None, ALICE, "astra", log_fallback=False) == "luna"
@@ -893,7 +886,7 @@ async def test_a_rescan_keeps_the_total_a_finished_reply_added(tmp_path: Path) -
     """A reply's own cost and the scan of its stored run charge the same person the same amount."""
     config = _config()
     config.agents["code"] = AgentConfig(display_name="Code")
-    paths = _paths(tmp_path)
+    paths = usage_paths(tmp_path)
     monitor = BudgetMonitor(
         runtime_paths=paths,
         config_provider=lambda: config,
@@ -1030,7 +1023,7 @@ async def test_turning_budgets_off_and_on_again_rescans(tmp_path: Path, monkeypa
 
 
 def test_the_scan_fingerprint_follows_what_a_scan_reads_not_how_the_config_is_written(tmp_path: Path) -> None:
-    paths = _paths(tmp_path)
+    paths = usage_paths(tmp_path)
     config = _edited("team_added")
     config.agents["docs"] = AgentConfig(display_name="Docs")
     config.teams["research"] = TeamConfig(display_name="Research", role="Team", agents=["docs"])
@@ -1050,8 +1043,8 @@ def test_the_scan_fingerprint_follows_what_a_scan_reads_not_how_the_config_is_wr
         },
     )
     moved_sessions = resolve_runtime_paths(
-        config_path=tmp_path / "config.yaml",
-        storage_path=tmp_path / "storage",
+        config_path=paths.config_path,
+        storage_path=paths.storage_root,
         process_env={"MINDROOM_SESSION_STORAGE_PATH": str(tmp_path / "sessions")},
     )
 

@@ -66,7 +66,7 @@ from tests.access_schema_support import with_responder_access
 from tests.approval_continuation_helpers import answered_calls
 from tests.delegation_helpers import ScriptedAgents
 from tests.fakes.scripted_model import SYNTHETIC, ScriptedModel, answer
-from tests.fakes.summary_model import summary_model
+from tests.fakes.summary_model import formatted_summary, summary_model
 from tests.history_helpers import seed_folded_tool_output
 from tests.identity_helpers import persist_entity_accounts
 from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a pytest fixture
@@ -232,7 +232,7 @@ async def test_response_direct_cli_parity(tmp_path, monkeypatch, function) -> No
     assert all("done" in result for result in results)
     assert len(provider.requests) == 4
     assert function in offered_tools(provider.requests[0])
-    assert all(offered_tools(request) == ["bash"] for request in provider.requests[2:])
+    assert all(offered_tools(request) == ["bash", "start_goal"] for request in provider.requests[2:])
     assert "result:7" in str(provider.requests[1].messages)
     assert "result:7" in str(provider.requests[3].messages)
     assert shell.tokens[0] not in str(provider.requests)
@@ -253,7 +253,7 @@ async def test_same_child_responder_direct_and_cli_provenance(tmp_path, monkeypa
             memory_backend="file",
         )
         runtime.config.agents["code"] = AgentConfig(display_name="Code")
-        # The standard parent pauses for the native driver only with background tool jobs off.
+        # Disable jobs so the standard parent also delegates inline.
         runtime.config.background_tool_jobs.enabled = False
         with_responder_access(runtime.config, "code", users=[runtime.requester_id])
         runtime = replace(
@@ -320,7 +320,7 @@ async def test_same_child_responder_direct_and_cli_provenance(tmp_path, monkeypa
                 receipt["call_id"] for receipt in shell.receipts
             ]
             assert all(receipt["parent_bash_call_id"] != receipt["call_id"] for receipt in shell.receipts)
-            assert all(offered_tools(request) == ["bash"] for request in provider.requests)
+            assert all(offered_tools(request) == ["bash", "start_goal"] for request in provider.requests)
         else:
             assert all(child.parent_tool_call_id.startswith("provider-") for child in children)
         comparisons.append(
@@ -500,7 +500,7 @@ async def test_durable_memory_standard_minimal_standard(response_harness) -> Non
     final = h.provider.requests[-1]
     assert "standard history sentinel" in str(final.messages)
     assert "Release parity durable lesson" in str(final.messages)
-    assert offered_tools(h.provider.requests[1]) == ["bash"]
+    assert offered_tools(h.provider.requests[1]) == ["bash", "start_goal"]
     assert "memory" in offered_tools(final)
     calls = {call["id"] for message in final.messages for call in message.tool_calls or ()}
     assert any(message.tool_call_id in calls for message in final.messages)
@@ -539,7 +539,7 @@ async def test_generated_tools_actual_minimal_response(response_harness, generat
     assert "done" in result
     assert expected in str(h.shell.receipts[-1]["outcome"])
     assert expected in str(h.provider.requests[-1].messages)
-    assert all(offered_tools(request) == ["bash"] for request in h.provider.requests)
+    assert all(offered_tools(request) == ["bash", "start_goal"] for request in h.provider.requests)
 
 
 @pytest.mark.asyncio
@@ -556,7 +556,7 @@ async def test_deferred_toolkit_is_callable_through_bash_without_loading(respons
     assert len(h.shell.receipts) == 1
     assert '"result": 5' in h.shell.receipts[0]["outcome"]
     assert len(h.provider.requests) == 2
-    assert all(offered_tools(request) == ["bash"] for request in h.provider.requests)
+    assert all(offered_tools(request) == ["bash", "start_goal"] for request in h.provider.requests)
 
 
 @pytest.mark.asyncio
@@ -613,7 +613,7 @@ async def test_deferred_upstream_mcp_response_filters_and_requester(
         metadata = h.shell.catalog_snapshots[-1]
         assert next(item for item in metadata if item["toolkit"] == "duckduckgo")["deferred"] is True
         assert not any(item.get("function") == "echo_secret" for item in metadata)
-        assert all(offered_tools(request) == ["bash"] for request in h.provider.requests)
+        assert all(offered_tools(request) == ["bash", "start_goal"] for request in h.provider.requests)
     finally:
         await manager.shutdown()
 
@@ -623,7 +623,8 @@ async def test_compaction_cli_compacts_real_session_mid_turn(response_harness) -
     h = response_harness
     h.runtime.config.agents["helper"].tools = ["shell", "compact_context"]
     h.runtime.config.models["default"].context_window = 128000
-    result = await h.respond([_bash_call("compact_context", "compact_context", {}), "compacted summary", "done"])
+    summary = formatted_summary("compacted summary")
+    result = await h.respond([_bash_call("compact_context", "compact_context", {}), summary, "done"])
     assert "done" in result
     assert "before the next model request in this scope" in h.shell.receipts[-1]["outcome"]
     catalog = h.shell.owner.catalog
@@ -632,7 +633,7 @@ async def test_compaction_cli_compacts_real_session_mid_turn(response_harness) -
     persisted = catalog.store.load_session(catalog.run.session_id)
     assert persisted is not None
     assert persisted.summary is not None
-    assert persisted.summary.text == "compacted summary"
+    assert persisted.summary.text == summary
     assert len(h.provider.requests) == 3
     assert any(
         is_compaction_summary(message) and "compacted summary" in str(message.content)
@@ -733,7 +734,7 @@ async def test_authored_confirmation_actual_owner_rechecks_effect_boundary(
     assert len(decisions) == 1
     assert effects == (["exact value"] if decision == "allow" else [])
     assert h.shell.receipts[-1]["status"] == ("completed" if decision == "allow" else "failed")
-    assert all(offered_tools(request) == ["bash"] for request in h.provider.requests)
+    assert all(offered_tools(request) == ["bash", "start_goal"] for request in h.provider.requests)
 
 
 @pytest.mark.asyncio
@@ -748,7 +749,7 @@ async def test_in_place_cli_approval_fences_disk_folds_through_a_model_switch(re
     config.models["default"].context_window = 48_000
     for name in ("summary", "other"):
         config.models[name] = config.models["default"].model_copy(update={"id": name})
-    summary = summary_model("Recent work summarized.")
+    summary = summary_model(formatted_summary("Recent work summarized."))
     install_model_providers(monkeypatch, {"default": h.provider, "other": h.provider, "summary": summary})
     store = create_session_storage("helper", config, runtime.runtime_paths, runtime.execution_identity)
     marker = "folded copper marker"
@@ -954,7 +955,7 @@ async def test_concurrent_factory_owners_scoped_credentials_and_grants(tmp_path,
         with pytest.raises(CliAuthenticationError):
             await shell.owner.get_call(shell.receipts[-1]["call_id"])
         assert not any(secret in str(providers[session].requests) for secret in secrets.values())
-        assert all(offered_tools(request) == ["bash"] for request in providers[session].requests[2:])
+        assert all(offered_tools(request) == ["bash", "start_goal"] for request in providers[session].requests[2:])
 
 
 @dataclass
@@ -996,4 +997,4 @@ async def test_model_switch_timing_actual_minimal_requests(response_harness, mon
     steps.append("next turn done")
     assert "next turn done" in await h.respond([])
     assert log[-1] == "other-model"
-    assert all(offered_tools(request) == ["bash"] for request in requests)
+    assert all(offered_tools(request) == ["bash", "start_goal"] for request in requests)

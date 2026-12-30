@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 from anthropic.types.beta import BetaMessage, BetaUsage
 
-from mindroom.llm.media import canonical_mime_type, file_text, image_format, is_text_mime_type
+from mindroom.llm.media import canonical_mime_type, file_text, image_format, is_text_mime_type, named_mime_type
 from mindroom.llm.messages import Message, ToolResultView, stored_tool_call, system_texts, tool_result_view
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.logging_config import get_logger
@@ -132,6 +132,7 @@ class FormattedConversation:
 
     messages: list[dict[str, Any]]
     system: tuple[str, ...]
+    cache_anchor_turn: int | None = None
 
 
 def format_claude_messages(
@@ -140,10 +141,12 @@ def format_claude_messages(
     append_trailing_user_message: bool,
     earlier_thinking: bool,
     provider: str,
+    cache_anchor_id: str | None = None,
 ) -> FormattedConversation:
     """Turn the conversation into Claude's alternating ``user``/``assistant`` turns.
 
-    System messages are extracted, each its own system text. Consecutive same-role turns merge into one, dropping
+    System messages are extracted, each its own system text; prompt updates stay in place as system turns.
+    Consecutive same-role user or assistant turns merge into one, dropping
     the earlier assistant turn's thinking: the API verifies an assistant message's thinking sequence against one
     original response. Without ``earlier_thinking``, the turns before the current tool loop replay without their
     thinking (``_without_earlier_thinking``). A conversation that ends with an assistant turn gets a trailing
@@ -151,8 +154,10 @@ def format_claude_messages(
     shows. An attachment file that cannot be read raises ``InvalidRequest`` naming ``provider``.
     """
     turns: list[dict[str, Any]] = []
-    for message in messages:
-        if message.role == "system":
+    anchor_block = None
+    for message in (message for message in messages if message.role != "system"):
+        if message.meta.prompt_update:
+            turns.append({"role": "system", "content": message.content})
             continue
         if message.role == "user":
             content = _user_blocks(message, provider)
@@ -160,6 +165,11 @@ def format_claude_messages(
             content = replayed_blocks(message)
             if not content:
                 continue
+            if cache_anchor_id is not None and message.id == cache_anchor_id:
+                anchor_block = next(
+                    (block for block in content if block.get("type") not in _THINKING_BLOCK_TYPES),
+                    None,
+                )
         elif message.role == "tool":
             content = [_tool_result_block(tool_result_view(message))]
         else:
@@ -171,19 +181,34 @@ def format_claude_messages(
         merged = _merged_turns(_without_earlier_thinking(merged))
     if append_trailing_user_message and merged and merged[-1]["role"] == "assistant":
         merged.append({"role": "user", "content": [{"type": "text", "text": _TRAILING_USER_MESSAGE}]})
-    return FormattedConversation(messages=merged, system=system_texts(messages))
+    anchor = (
+        None
+        if anchor_block is None
+        else next(
+            (index for index, turn in enumerate(merged) if any(block is anchor_block for block in turn["content"])),
+            None,
+        )
+    )
+    return FormattedConversation(messages=merged, system=system_texts(messages), cache_anchor_turn=anchor)
 
 
 def _merged_turns(turns: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Merge consecutive same-role turns; two assistant turns share one message only without the earlier thinking."""
+    """Merge same-role turns; any system updates between user turns stay after the merged user turn."""
     merged: list[dict[str, Any]] = []
+    prior_turn = -1
     for turn in turns:
-        if merged and merged[-1]["role"] == turn["role"]:
-            previous = merged[-1]["content"]
-            if turn["role"] == "assistant":
+        role = turn["role"]
+        if role == "system":
+            # An empty or thinking-only answer can leave updates between two user turns.
+            merged.append(turn)
+            continue
+        if prior_turn >= 0 and merged[prior_turn]["role"] == role:
+            previous = merged[prior_turn]["content"]
+            if role == "assistant":
                 previous = [block for block in previous if block.get("type") not in _THINKING_BLOCK_TYPES]
-            merged[-1] = {"role": turn["role"], "content": [*previous, *turn["content"]]}
+            merged[prior_turn] = {"role": role, "content": [*previous, *turn["content"]]}
         else:
+            prior_turn = len(merged)
             merged.append(turn)
     return merged
 
@@ -216,7 +241,7 @@ def _user_blocks(message: Message, provider: str) -> list[Any]:
     content = message.content or ""
     blocks: list[Any] = [{"type": "text", "text": content}] if isinstance(content, str) else _without_citations(content)
     media = [image_block(image, provider) for image in message.images or ()]
-    media += [_document_block(file, provider) for file in message.files or ()]
+    media += [document_block(file, provider) for file in message.files or ()]
     # Audio and video are not Claude inputs; the media fallback replaces them with a note before the request.
     return blocks + [block for block in media if block is not None]
 
@@ -271,24 +296,35 @@ def image_block(image: Image, provider: str) -> dict[str, Any] | None:
     }
 
 
-def _document_block(file: File, provider: str) -> dict[str, Any] | None:
+def document_block(file: File, provider: str, *, strict: bool = False) -> dict[str, Any] | None:
+    """Render an inline Claude document, or return None for an unsupported document in strict session mode."""
+    media_type = canonical_mime_type(file.mime_type)
     if file.filepath is not None:
         data = read_media_bytes(file.filepath, media_id=file.id, kind="file", provider=provider)
-        if data is None:
-            # The file is empty, which its reader already logged.
-            return None
-        media_type = canonical_mime_type(file.mime_type) or mimetypes.guess_type(file.filepath)[0] or "application/pdf"
-    elif file.content is not None:
-        data = file.content.encode("utf-8") if isinstance(file.content, str) else file.content
-        media_type = canonical_mime_type(file.mime_type) or "application/pdf"
+        if not strict:
+            media_type = media_type or mimetypes.guess_type(file.filepath)[0]
     else:
+        data = file.content.encode("utf-8") if isinstance(file.content, str) else file.content
+    if strict:
+        pdf = data is not None and data.startswith(b"%PDF-")
+        if media_type in {None, "application/octet-stream"}:
+            media_type = named_mime_type(file.filename or file.filepath or "")
+            if pdf and media_type in {None, "application/octet-stream"}:
+                media_type = "application/pdf"
+        if not data or not (is_text_mime_type(media_type) or (media_type == "application/pdf" and pdf)):
+            return None
+    if data is None:
         return None
     if is_text_mime_type(media_type):
         # The text document source accepts only text/plain; other text types are sent as plain text.
         source = {"type": "text", "media_type": "text/plain", "data": file_text(data)}
     else:
         # Any other type is a base64 document, which the API accepts for PDF only.
-        source = {"type": "base64", "media_type": media_type, "data": base64.b64encode(data).decode("utf-8")}
+        source = {
+            "type": "base64",
+            "media_type": media_type or "application/pdf",
+            "data": base64.b64encode(data).decode("utf-8"),
+        }
     return {"type": "document", "source": source}
 
 
@@ -581,6 +617,7 @@ __all__ = [
     "assistant_message_from_response",
     "checks_thinking_prefix",
     "claude_body_parts",
+    "document_block",
     "format_claude_messages",
     "format_claude_tools",
     "image_block",

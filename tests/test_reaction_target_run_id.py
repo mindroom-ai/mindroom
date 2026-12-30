@@ -23,7 +23,8 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.conversation_hydration import ConversationHydrator
 from mindroom.matrix.conversation_reads import ConversationReader
 from mindroom.matrix.identity import MatrixID
-from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.matrix.journal_ingress import _inbound_event
+from mindroom.matrix.projected_events import projected_event
 from mindroom.matrix.relation_lookup import RelationLookup
 from mindroom.reaction_dispatch import ReactionDispatcher, ReactionDispatcherDeps
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
@@ -64,7 +65,7 @@ async def _admit(store: PrincipalStore, event: nio.Event, *, project: bool = Tru
     event_class = EventClass.CONTEXT_ONLY if project else EventClass.ACTIONABLE
     await store.admit(
         _inbound_event(_ROOM, event, kind, event_class),
-        _projected_event(_ROOM, event, kind, self_sender=_OWNER) if project else None,
+        projected_event(_ROOM, event) if project else None,
     )
 
 

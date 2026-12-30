@@ -183,9 +183,10 @@ async def test_exact_sizing_at_the_limit(encrypted: bool, monkeypatch: pytest.Mo
     client = _client(encrypted=encrypted, response=nio.RoomSendEphemeralResponse(_ROOM_ID))
     frame = {**_FRAME, "snapshot": {"md": "a" * 500}}
     event_type = "io.mindroom.live"
-    size, _ = transport_module.frame_plaintext_size(client, _ROOM_ID, frame, event_type=event_type)
+    size = len(Api.to_json(frame))
     if encrypted:
-        size = transport_module._encrypted_size_for_plaintext(size)
+        plaintext = Api.to_json({"content": frame, "type": event_type, "room_id": _ROOM_ID})
+        size = transport_module._encrypted_size_for_plaintext(len(plaintext))
     monkeypatch.setattr(transport_module, "_MAX_FRAME_BYTES", size)
     assert frame_fits(client, _ROOM_ID, frame, event_type=event_type)
     monkeypatch.setattr(transport_module, "_MAX_FRAME_BYTES", size - 1)

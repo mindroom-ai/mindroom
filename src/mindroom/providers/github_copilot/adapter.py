@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, ClassVar
+from uuid import uuid4
 
 from copilot import JsonRpcError
 from copilot._jsonrpc import ProcessExitedError
@@ -13,7 +14,7 @@ from copilot.rpc import HandlePendingToolCallRequest
 from copilot.session_events import ExternalToolRequestedData, SessionErrorData, SessionIdleData
 from copilot.tools import tool_result_to_external_tool_text_result_for_llm
 
-from mindroom.llm.errors import AuthenticationFailed, ProviderUnavailable
+from mindroom.llm.errors import AuthenticationFailed, ProviderError, ProviderUnavailable
 from mindroom.llm.messages import stable_serialize
 from mindroom.llm.provider import TurnCompleted
 from mindroom.llm.request_identity import plain_context_key, request_prefixes, v2_digest
@@ -23,7 +24,7 @@ from mindroom.providers.github_copilot.errors import classify_copilot_error
 from mindroom.providers.github_copilot.prompt import plan_continuation, rebuild_input
 from mindroom.providers.github_copilot.session import SESSIONS
 from mindroom.providers.github_copilot.turn import read_step
-from mindroom.providers.tool_policy import disables_tools
+from mindroom.providers.tool_policy import disables_tools, is_one_off
 from mindroom.token_counting.families import counter_for_model
 from mindroom.token_counting.requests import plain_request_parts, route_request_tokens
 
@@ -31,8 +32,11 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
     from pathlib import Path
 
+    from copilot.session import Attachment
+
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import Capabilities, ModelIdentity, ModelRequest, StreamEvent, TokenCounter
+    from mindroom.providers.github_copilot.prompt import Documents
     from mindroom.providers.github_copilot.session import LiveSession
     from mindroom.providers.github_copilot.settings import GitHubCopilotSettings
     from mindroom.token_counting.requests import RequestParts
@@ -97,7 +101,7 @@ class GitHubCopilotProvider:
 
     def _token_parts(self, request: ModelRequest, start: int, parts: RequestParts) -> None:
         if request.messages[start:] or not start:
-            system, prompt, _ = rebuild_input(request.messages[start:], self.identity.provider)
+            system, prompt, _, _ = rebuild_input(request.messages[start:], self.identity.provider)
             parts.text(system)
             parts.text(prompt)
         if not start and not disables_tools(request.tool_choice):
@@ -114,14 +118,38 @@ class GitHubCopilotProvider:
         digest = hashlib.sha256(key.encode()).hexdigest() if key is not None else None
         return stable_serialize([self.scope, str(self.storage_root), self.cli_path, digest])
 
-    async def _continue(self, request: ModelRequest, tail: Sequence[Message], session: LiveSession) -> bool:
+    async def _send(
+        self,
+        session: LiveSession,
+        prompt: str,
+        attachments: list[Attachment],
+        documents: Documents,
+        turn_id: str,
+    ) -> None:
+        try:
+            await session.session.send(
+                prompt,
+                attachments=attachments or None,
+                client_turn_id=turn_id if documents else None,
+            )
+        except JsonRpcError as error:
+            failure = classify_copilot_error(error, session.provider, documents=documents, route=self.cache_route_key)
+            raise failure from None
+
+    async def _continue(
+        self,
+        request: ModelRequest,
+        tail: Sequence[Message],
+        session: LiveSession,
+        turn_id: str,
+    ) -> Documents | None:
         answer = session.answer
         if answer is None or tuple(session.requests) != answer.call_ids or not _still_waiting(session):
-            return False
+            return None
         plan = await asyncio.to_thread(plan_continuation, answer, tail, session.provider)
         if plan is None or not _still_waiting(session):
-            return False
-        results, prompt, attachments = plan
+            return None
+        results, prompt, attachments, documents = plan
         pending = {
             call_id: HandlePendingToolCallRequest(
                 request_id=session.requests[call_id],
@@ -139,7 +167,7 @@ class GitHubCopilotProvider:
             },
         )
         if not _still_waiting(session):
-            return False
+            return None
         for call in pending.values():
             try:
                 response = await session.session.rpc.tools.handle_pending_tool_call(call)
@@ -148,27 +176,15 @@ class GitHubCopilotProvider:
                     text in error.message.casefold()
                     for text in ("not pending", "no pending", "not found", "already handled", "stale request")
                 ):
-                    return False
+                    return None
                 raise
             if response.success is not True:
-                return False
+                return None
         if not pending:
-            await session.session.send(prompt, attachments=attachments or None)
-        return True
+            await self._send(session, prompt, attachments, documents, turn_id)
+        return documents
 
-    def _superseded(self, request: ModelRequest, session: LiveSession | None) -> LiveSession | None:
-        # A one-off decision or summary must not retire the conversation's sessions.
-        if disables_tools(request.tool_choice) or request.overrides.prompt_cache is False:
-            return session
-        held = {call["id"] for message in request.messages for call in message.tool_calls or ()}
-        stale = SESSIONS.superseded(self._conversation, held)
-        if session is None and stale:
-            session = stale.pop(0)
-        for other in stale:
-            SESSIONS.retire(other)
-        return session
-
-    async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+    async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:  # noqa: C901 - keep session ownership in one scope
         """Continue the matching conversation, or start fresh with a checkpoint of MindRoom's history."""
         self._check_credentials()
         timer = TurnTimer(text_decode_only=True)
@@ -185,17 +201,21 @@ class GitHubCopilotProvider:
         ):
             session = SESSIONS.claim((conversation, prefix, tuple(call["id"] for call in tail[0].tool_calls or ())))
         rests = False
-        closed_early = False
+        failure: ProviderError | GeneratorExit | None = None
         no_tools = disables_tools(request.tool_choice)
-        keep_idle = self.scope is not None and not no_tools and request.overrides.prompt_cache is not False
+        keep_idle = self.scope is not None and not is_one_off(request)
+        turn_id = uuid4().hex
         try:
-            if session is None or not await self._continue(request, tail, session):
-                system, prompt, attachments = await asyncio.to_thread(
+            documents = await self._continue(request, tail, session, turn_id) if session is not None else None
+            if session is None or documents is None:
+                system, prompt, attachments, documents = await asyncio.to_thread(
                     rebuild_input,
                     request.messages,
                     self.identity.provider,
                 )
-                session = self._superseded(request, session)
+                if not is_one_off(request):
+                    held = {call["id"] for message in request.messages for call in message.tool_calls or ()}
+                    session = SESSIONS.supersede(conversation, held, session)
                 session = await SESSIONS.start(
                     provider=self.identity.provider,
                     storage_root=self.storage_root,
@@ -208,6 +228,7 @@ class GitHubCopilotProvider:
                     if request.overrides.omit_thinking_setting
                     else self.settings.reasoning_effort,
                     replaces=session,
+                    check_dispatch=request.check_dispatch,
                 )
                 await request.on_send(
                     {
@@ -219,8 +240,17 @@ class GitHubCopilotProvider:
                         "attachments": attachments,
                     },
                 )
-                await session.session.send(prompt, attachments=attachments or None)
-            async for event in read_step(session, self.identity, timer):
+                await self._send(session, prompt, attachments, documents, turn_id)
+            async for event in read_step(
+                session,
+                self.identity,
+                timer,
+                documents=documents,
+                turn_id=turn_id,
+                route=self.cache_route_key,
+            ):
+                if request.stamp_inline_retry_route and isinstance(event, TurnCompleted):
+                    event.message.meta = replace(event.message.meta, cache_routing=self.cache_route_key)
                 answer = session.answer
                 if (
                     isinstance(event, TurnCompleted)
@@ -234,21 +264,18 @@ class GitHubCopilotProvider:
                 yield event
         except ProcessExitedError:
             msg = "GitHub Copilot disconnected unexpectedly."
-            raise ProviderUnavailable(msg, provider=self.identity.provider) from None
+            failure = ProviderUnavailable(msg, provider=self.identity.provider)
+            raise failure from None
         except JsonRpcError as error:
-            raise classify_copilot_error(
-                error.message,
-                provider=self.identity.provider,
-                status_code=error.code if 400 <= error.code <= 599 else None,
-                code=str(error.code),
-            ) from None
-        except GeneratorExit:
-            closed_early = True
+            failure = classify_copilot_error(error, self.identity.provider)
+            raise failure from None
+        except (GeneratorExit, ProviderError) as error:
+            failure = error
             raise
         finally:
             if session is not None and not rests:
-                retirement = SESSIONS.retire(session)
-                if closed_early:
+                retirement = SESSIONS.retire(session, error=failure)
+                if isinstance(failure, GeneratorExit):
                     # A guard retry can start as soon as aclose() returns.
                     await retirement
 

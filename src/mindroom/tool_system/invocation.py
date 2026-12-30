@@ -21,22 +21,23 @@ import ast
 import inspect
 import json
 from collections.abc import AsyncIterator, Iterator
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from mindroom.failure_text import failure_text
-from mindroom.oauth.providers import is_oauth_connection_required_result
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.context_scope import bind_current_tool_call, get_tool_runtime_context
 from mindroom.tool_system.output_files import saved_output_envelope
-from mindroom.tool_system.runtime_context import tool_runtime_model_context
+from mindroom.tool_system.sync_entrypoint import run_sync_tool_entrypoint
 from mindroom.tool_system.tool_function import (
     OUTPUT_PATH_ARGUMENT,
     SERVICE_ARGUMENT,
     ToolOutcome,
     ToolReceiptText,
     ToolValue,
+    is_oauth_connection_required_result,
     is_output_error_receipt,
     media_reference,
     normalize_output_path_argument,
@@ -44,7 +45,6 @@ from mindroom.tool_system.tool_function import (
     read_tool_value,
     tool_outcome,
 )
-from mindroom.tool_system.tool_hooks import run_sync_tool_entrypoint
 from mindroom.tool_system.toolkits import StreamCollector, model_arguments
 
 if TYPE_CHECKING:
@@ -80,6 +80,19 @@ class ToolArgumentError:
     reason: Literal["decode", "not_object"]
 
 
+@dataclass(slots=True)
+class ToolSearchState:
+    """Track the definitions and instructions already returned by portable search."""
+
+    returned_functions: set[str] = field(default_factory=set)
+    returned_instructions: dict[str, str] = field(default_factory=dict)
+
+    def clear(self) -> None:
+        """Forget results removed from replay by a committed text fold."""
+        self.returned_functions.clear()
+        self.returned_instructions.clear()
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ToolCallContext:
     """The run a tool call belongs to.
@@ -92,6 +105,7 @@ class ToolCallContext:
     A team member's call carries the leader's model; its innermost step (``teams.members``) shows the tool the member's.
     ``compaction_requests`` is the enclosing run's shared mapping of scopes to queued mid-turn compaction requests, or
     None when the call runs outside a model loop. ``tool_output_reader`` recalls live, pruned, or folded inline results.
+    ``tool_search_state`` is shared by the run's calls, or None outside an agent run.
     """
 
     run_id: str
@@ -104,6 +118,7 @@ class ToolCallContext:
     model_name: str | None = None
     compaction_requests: dict[HistoryScope, MidTurnCompactionRequest] | None = None
     tool_output_reader: ToolOutputReader | None = None
+    tool_search_state: ToolSearchState | None = field(default=None, repr=False, compare=False)
     # A person's grant to execute this call (including a matching timed grant), not approval by policy alone.
     human_approved: bool = False
     # An exact worker approval binds the placement it showed, even if the name was still free.
@@ -355,7 +370,13 @@ async def run_tool_call(
         # Identity wrappers can precede job admission. With no admission, refuse service intent before policy runs.
         has_job_admission = any(isinstance(step, JobAdmission) for step in middleware)
         read_service(function, call.arguments, allow=has_job_admission)
-        with bind_current_tool_call(call), tool_runtime_model_context(context.model_name):
+        if runtime is None or context.model_name is None:
+            model_scope = nullcontext()
+        else:
+            from mindroom.tool_system.runtime_context import tool_runtime_model_context  # noqa: PLC0415 - loads Matrix
+
+            model_scope = tool_runtime_model_context(context.model_name)
+        with bind_current_tool_call(call), model_scope:
             value = await _run_chain(call, middleware)
     except Exception as error:
         return CallResult("failed", error=error)
@@ -505,6 +526,7 @@ __all__ = [
     "ToolCallContext",
     "ToolMiddleware",
     "ToolNext",
+    "ToolSearchState",
     "client_tool_result",
     "execute_tool_call",
     "model_tool_outcome",
