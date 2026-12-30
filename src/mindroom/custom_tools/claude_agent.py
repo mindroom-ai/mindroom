@@ -352,14 +352,16 @@ def _self_started(result: ResultMessage) -> bool:
 
 
 def _turn_text(turn: _ClaudeTurn, *, private: bool) -> str:
-    """Return one turn's text, falling back to its result summary and marking an error the turn reported."""
+    """Return a turn's text or result summary, omitting raw summaries from private errors."""
     text = "\n".join(part for part in turn.text_parts if part).strip()
     result = turn.result
-    if not text and result is not None and result.result:
+    if result is None:
+        return text
+    if private and result.is_error:
+        return f"Claude reported an error: {text}" if text else "Claude reported an error."
+    if not text and result.result:
         text = result.result.strip()
-    if result is not None and result.is_error:
-        return "Claude reported an error." if private else f"Claude reported an error: {text or _NO_TEXT}"
-    return text
+    return f"Claude reported an error: {text or _NO_TEXT}" if result.is_error else text
 
 
 class ClaudeAgentTools(Toolkit):

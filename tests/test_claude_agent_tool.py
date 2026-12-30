@@ -791,6 +791,37 @@ async def test_private_claude_setup_errors_do_not_expose_cli_details(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("private", "partial_text", "is_error", "expected"),
+    [
+        pytest.param(True, "Partial reply.", True, "Claude reported an error: Partial reply.", id="private-partial"),
+        pytest.param(True, "", True, "Claude reported an error.", id="private-no-text"),
+        pytest.param(False, "", True, "Claude reported an error: Result sentinel.", id="shared-fallback"),
+        pytest.param(True, "", False, "Result sentinel.", id="private-success-fallback"),
+    ],
+)
+@pytest.mark.usefixtures("fake_manager")
+async def test_claude_turn_result_preserves_text_and_hides_private_error_summary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    private: bool,
+    partial_text: str,
+    is_error: bool,
+    expected: str,
+) -> None:
+    """A private error can report assistant text, but not raw details from the final result."""
+    messages: list[Message] = [_ECHO]
+    if partial_text:
+        messages.append(_claude_response("claude-sonnet-5-6", "msg-1", 1, text=partial_text))
+    messages.append(replace(_claude_result(1), is_error=is_error, result="Result sentinel.", total_cost_usd=None))
+    monkeypatch.setattr(process_module, "ClaudeSDKClient", _ScriptedClaudeSDKClient)
+    monkeypatch.setattr(_ScriptedClaudeSDKClient, "turns", [messages])
+    tools = _build_claude(tmp_path, private_per="user" if private else None)
+
+    assert await _in_call(_CLAUDE_CALL, tools.claude_agent_write(action="send", prompt="hello")) == expected
+
+
+@pytest.mark.asyncio
 async def test_claude_send_reuses_session(fake_manager: claude_agent_module._ClaudeSessionManager) -> None:  # noqa: ARG001
     """Repeated calls in the same run context should reuse one SDK client session."""
     tools = _shared_tools(api_key="sk-test")
