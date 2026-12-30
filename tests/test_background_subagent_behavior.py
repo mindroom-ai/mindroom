@@ -1997,7 +1997,13 @@ async def test_a_stopped_subagent_requires_current_sliding_room_state(  # noqa: 
         monkeypatch.setattr(bot, "current_joined_room_ids", joined)
 
         if state == "reload":
-            replacement = stopped_job_coordinator(runtime, conversation.config, conversation.paths, context)
+            replacement = stopped_job_coordinator(
+                runtime,
+                conversation.config,
+                conversation.paths,
+                context,
+                synced=False,
+            )
 
             async def before_reload() -> frozenset[str]:
                 coordinator.bot_provider = replacement.bot_provider
@@ -2007,7 +2013,12 @@ async def test_a_stopped_subagent_requires_current_sliding_room_state(  # noqa: 
         elif state in {"departed", "invited"}:
             joined.return_value = frozenset()
 
-        await coordinator._continue_stopped_jobs(runtime)
+        async def consume_roster() -> None:
+            await coordinator._continue_stopped_jobs(runtime)
+            await asyncio.gather(*coordinator._room_roster_probes.values())
+            await coordinator._continue_stopped_jobs(runtime)
+
+        await consume_roster()
         assert len(conversation.agents.models["code"].requests) == 1
         joined.assert_awaited_once_with()
         if state in {"departed", "invited"}:
@@ -2024,10 +2035,11 @@ async def test_a_stopped_subagent_requires_current_sliding_room_state(  # noqa: 
         assert bot.client is not None
         if state == "omitted":
             joined.return_value = joined_ids
-            await coordinator._continue_stopped_jobs(runtime)
+            await consume_roster()
             subscription.assert_awaited_once_with(room_id)
             assert [job.job_id for job in runtime.awaiting_continuation()] == [job_id]
 
+        bot.first_sync_complete = True
         bot.client.rooms = {room_id: room}
         monkeypatch.setattr(bot, "has_initial_room_state", AsyncMock(return_value=True))
         monkeypatch.setattr(bot, "is_room_retained", AsyncMock(return_value=True))
@@ -2035,6 +2047,126 @@ async def test_a_stopped_subagent_requires_current_sliding_room_state(  # noqa: 
         await wait_for_status(runtime, job_id, "completed")
         await coordinator._continue_stopped_jobs(runtime)
         assert len(conversation.agents.models["code"].requests) == 2
+    finally:
+        await conversation.close()
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_job_rechecks_its_bot_after_saving_its_continuation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Replacing a synced bot during a save does not launch its job or spend a restart attempt."""
+    started, held = _held_child()
+    conversation = _Conversation(tmp_path, monkeypatch)
+    conversation.config.matrix_sync = MatrixSyncConfig(mode="sliding")
+    await conversation.open(held, answer("Continued under the replacement"))
+    room_id = _IDENTITY.room_id
+    assert room_id is not None
+    try:
+        async with _replying(conversation) as reply:
+            job_id = await _working_job_of(conversation, reply, started)
+        await conversation.restart(continue_jobs=False)
+        runtime = conversation.runtime
+        context = _delegate_runtime_context(conversation.config, conversation.paths, execution_identity=_IDENTITY)
+        coordinator = stopped_job_coordinator(runtime, conversation.config, conversation.paths, context)
+
+        def observe_room() -> None:
+            bot = coordinator.bot_provider("leader")
+            assert bot is not None
+            assert bot.client is not None
+            bot.client.rooms = {room_id: nio.MatrixRoom(room_id, "@leader:test")}
+            monkeypatch.setattr(bot, "has_initial_room_state", AsyncMock(return_value=True))
+            monkeypatch.setattr(bot, "is_room_retained", AsyncMock(return_value=True))
+
+        async def replace_during_save() -> None:
+            observe_room()
+            replacement = stopped_job_coordinator(runtime, conversation.config, conversation.paths, context)
+
+            def reload_during_save(row: dict, _payload: object) -> None:
+                if row["adapter"].get("restart_continuations") == 1:
+                    coordinator.bot_provider = replacement.bot_provider
+
+            with monkeypatch.context() as patch:
+                intercept_job_saves(patch, before=reload_during_save)
+                await coordinator._continue_stopped_jobs(runtime)
+            assert coordinator.bot_provider is replacement.bot_provider
+            assert [job.job_id for job in runtime.awaiting_continuation()] == [job_id]
+            assert "restart_continuations" not in (await saved_jobs(tmp_path))[job_id].adapter
+            assert len(conversation.agents.models["code"].requests) == 1
+
+        for _ in range(2):
+            await replace_during_save()
+        observe_room()
+        await coordinator._continue_stopped_jobs(runtime)
+        await wait_for_status(runtime, job_id, "completed")
+        assert (await conversation.job(job_id)).adapter["restart_continuations"] == 1
+        assert len(conversation.agents.models["code"].requests) == 2
+    finally:
+        await conversation.close()
+
+
+@pytest.mark.asyncio
+async def test_a_blocked_sliding_roster_does_not_delay_a_ready_rooms_job(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two omitted jobs share one roster request while another room continues under the same bot."""
+    first_started, first_held = _held_child()
+    second_started, second_held = _held_child()
+    ready_started, ready_held = _held_child()
+    conversation = _Conversation(tmp_path, monkeypatch)
+    conversation.config.matrix_sync = MatrixSyncConfig(mode="sliding")
+    await conversation.open(first_held, second_held, ready_held, answer("Ready room continued"))
+    ready_room = "!ready:example.org"
+    ready_owner = replace(_IDENTITY, room_id=ready_room)
+    probing, release = asyncio.Event(), asyncio.Event()
+
+    async def blocked_roster() -> frozenset[str]:
+        probing.set()
+        await release.wait()
+        return frozenset({ready_room})
+
+    try:
+        for owner, started in ((_IDENTITY, first_started), (_IDENTITY, second_started), (ready_owner, ready_started)):
+            record = await conversation.reply(
+                _delegate("child", background_after=0),
+                answer("Parent free"),
+                owner=owner,
+            )
+            job_id = json.loads(str(answer_of(record, "child").content))["job_id"]
+            await asyncio.wait_for(started.wait(), JOB_TEST_TIMEOUT)
+        await conversation.restart(continue_jobs=False)
+        runtime = conversation.runtime
+        coordinator = stopped_job_coordinator(runtime, conversation.config, conversation.paths, None)
+        bot = coordinator.bot_provider("leader")
+        assert bot is not None
+        assert bot.client is not None
+        bot.client.rooms = {ready_room: nio.MatrixRoom(ready_room, "@leader:test")}
+        bot.tool_runtime_support.context_for_identity.side_effect = lambda owner: _delegate_runtime_context(
+            conversation.config,
+            conversation.paths,
+            execution_identity=owner,
+        )
+        roster = AsyncMock(side_effect=blocked_roster)
+        monkeypatch.setattr(bot, "current_joined_room_ids", roster)
+        monkeypatch.setattr(bot, "has_initial_room_state", AsyncMock(return_value=True))
+        monkeypatch.setattr(bot, "is_room_retained", AsyncMock(return_value=True))
+
+        reconcile = asyncio.create_task(coordinator._continue_stopped_jobs(runtime))
+        try:
+            await asyncio.wait_for(probing.wait(), JOB_TEST_TIMEOUT)
+            await asyncio.wait_for(reconcile, JOB_TEST_TIMEOUT)
+            await wait_for_status(runtime, job_id, "completed")
+            assert [job.owner.room_id for job in runtime.awaiting_continuation()] == [_IDENTITY.room_id] * 2
+            roster.assert_awaited_once_with()
+        finally:
+            release.set()
+        await asyncio.gather(*coordinator._room_roster_probes.values())
+        await coordinator._continue_stopped_jobs(runtime)
+        assert not runtime.awaiting_continuation()
+        assert sorted(job.status for job in runtime.retained_jobs()) == ["completed", "interrupted", "interrupted"]
+        roster.assert_awaited_once_with()
     finally:
         await conversation.close()
 
