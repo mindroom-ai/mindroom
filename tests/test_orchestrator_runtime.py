@@ -271,6 +271,7 @@ if TYPE_CHECKING:
     from mindroom.reactive_triggers.store import ReactiveTriggerStore
     from mindroom.tool_jobs.runtime import ToolJobRuntime
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.tool_system.tool_function import ToolOutcome
     from mindroom.workers.backend import WorkerBackend
 
 
@@ -6394,14 +6395,18 @@ async def test_no_api_shutdown_joins_workflow_recovery_before_closing_engine(tmp
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cancelled", [False, True], ids=["refused", "cancelled"])
-async def test_shutdown_drains_inline_steer_at_its_first_store_entry(
+@pytest.mark.parametrize(
+    ("action", "cancelled"),
+    [("steer", False), ("steer", True), ("skip", False)],
+    ids=["steer-refused", "steer-cancelled", "skip-refused"],
+)
+async def test_shutdown_drains_inline_control_at_its_first_store_entry(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    action: str,
     *,
     cancelled: bool,
 ) -> None:
-    """Shutdown can refuse new mail, but cannot close storage under an already dispatched owner read."""
+    """Shutdown refuses inline controls without closing storage under their dispatched owner reads."""
     context = _script_launch_context(tmp_path)
     context.config.agents[context.agent_name].tools.append("workflow")
     orchestrator = _MultiAgentOrchestrator(
@@ -6422,27 +6427,40 @@ async def test_shutdown_drains_inline_steer_at_its_first_store_entry(
     toolkit = WorkflowTools(context.config)
     toolkit.tool_construction = ToolConstruction("workflow", None)
     actor = job_actor(*toolkit_job_tools(toolkit, authored_name="workflow").values(), name=context.agent_name)
-    steer = {"action": "steer", "run_id": run.run_id, "message": "add a benchmark"}
-    gate = StoreEntryGate()
-    get_run = engine.store.get_run
+    arguments = {"action": action, "run_id": run.run_id} | (
+        {"node_id": "n1", "reason": "Enough results"} if action == "skip" else {"message": "add a benchmark"}
+    )
+    gate, engine_drained = StoreEntryGate(), asyncio.Event()
+    get_run, close_engine = engine.store.get_run, engine.close
 
     def hold_first_read(run_id: str) -> WorkflowRun:
         if not gate.release.is_set():
             gate.block()
         return get_run(run_id)
 
-    monkeypatch.setattr(engine.store, "get_run", hold_first_read)
+    async def observe_engine_drain() -> None:
+        await close_engine()
+        engine_drained.set()
+
+    def assert_shutdown_refusal(outcome: ToolOutcome) -> None:
+        assert outcome.is_error
+        assert "no longer accepting live controls" in outcome.content
+
     stop = None
-    with tool_runtime_context(context):
-        control = asyncio.create_task(call_job_tool(actor, "workflow_write", steer, session_id=context.session_id))
+    with (
+        tool_runtime_context(context),
+        patch.object(engine.store, "get_run", hold_first_read),
+        patch.object(engine, "close", observe_engine_drain),
+    ):
+        control = asyncio.create_task(call_job_tool(actor, "workflow_write", arguments, session_id=context.session_id))
         try:
             await asyncio.wait_for(gate.entering.wait(), SETTLE_TIMEOUT_SECONDS)
             if cancelled:
                 request_task_cancel(control, process_shutdown=True)
             stop = asyncio.create_task(orchestrator.stop())
-            # If shutdown can overtake the read, let the real store close before releasing the offload.
-            await asyncio.wait({stop}, timeout=1)
-            assert engine.shutting_down
+            await _await_until(lambda: engine.closed)
+            assert not stop.done(), "Shutdown completed with a gated control"
+            assert not engine_drained.is_set(), "Engine drained with a gated control"
         finally:
             gate.release.set()
             await asyncio.wait_for(orchestrator.stop() if stop is None else stop, SETTLE_TIMEOUT_SECONDS)
@@ -6452,13 +6470,11 @@ async def test_shutdown_drains_inline_steer_at_its_first_store_entry(
                 await control
             assert exc.value.__cause__ is None
         else:
-            refused = await control
-            assert refused.is_error
-            assert "no longer accepting live controls" in refused.content
+            assert_shutdown_refusal(await control)
 
-        late = await call_job_tool(actor, "workflow_write", steer, call_id="late", session_id=context.session_id)
-        assert late.is_error
-        assert "no longer accepting live controls" in late.content
+        assert_shutdown_refusal(
+            await call_job_tool(actor, "workflow_write", arguments, call_id="late", session_id=context.session_id),
+        )
 
     with pytest.raises(WorkflowRunStoreError, match=r"^Workflow run store is closed\.$"):
         get_run(run.run_id)
