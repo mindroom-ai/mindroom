@@ -464,7 +464,7 @@ class WorkflowEngine:
         return task
 
     @contextmanager
-    def _store_admission(self) -> Iterator[None]:
+    def store_admission(self) -> Iterator[None]:
         """Own finite admission work up to its result, not the rest of the caller's task."""
         if self._store_closing:
             msg = "Workflow run store is closed."
@@ -476,16 +476,6 @@ class WorkflowEngine:
         finally:
             self._store_admissions.remove(done)
             done.set_result(None)
-
-    @contextmanager
-    def live_control_admission(self) -> Iterator[None]:
-        """Drain admitted inline controls through their receipt or refusal when the engine closes."""
-        # The earlier listener shutdown fences writes but still allows retries to retrieve committed receipts.
-        if self.closed or self._store_closing:
-            msg = "This workflow is no longer accepting live controls."
-            raise WorkflowRunStoreError(msg)
-        with self._store_admission():
-            yield
 
     async def notify(self, run_id: str) -> None:
         """Wake the run's waiters after a call of it changed, and show whether the run waits for a person now."""
@@ -1052,7 +1042,7 @@ class WorkflowEngine:
         a replay. A `ScriptRuntimeNotReadyError` also leaves the run in `STARTING` when a job, a `turn:` direct-reply
         waiter, a nested caller, or recovery can retry it, including after shutdown begins.
         """
-        with self._store_admission():
+        with self.store_admission():
             if self.closed or self.shutting_down:
                 return await run_blocking_until_complete(self.store.get_run, run_id)
             launcher = asyncio.current_task()
@@ -1498,7 +1488,7 @@ class WorkflowEngine:
         A run that moved on from *epoch* or is still live is refused. An ID that names no call is refused by name,
         a run that reached its cost limit requires a higher `max_cost_usd`, and `admit` must allow a new attempt.
         """
-        with self._store_admission():
+        with self.store_admission():
             return await self._validate_resume(run_id, caller, rerun, limits, max_cost_usd=max_cost_usd, epoch=epoch)
 
     async def _validate_resume(
@@ -1566,7 +1556,7 @@ class WorkflowEngine:
         is that of the turn the resume was accepted from: the run keeps what it, *context* and the run all keep.
         """
         with ExitStack() as admission:
-            admission.enter_context(self._store_admission())
+            admission.enter_context(self.store_admission())
             run = await run_blocking_until_complete(self.store.get_run, run_id)
             if owner is not None and run.owner == owner:
                 return run
@@ -1581,7 +1571,7 @@ class WorkflowEngine:
                     await asyncio.sleep(RECHECK_SECONDS)
                     if self.admit(run, context, limits) is not None:
                         break
-                admission.enter_context(self._store_admission())
+                admission.enter_context(self.store_admission())
 
             text = run.source if source is None else source
             rerun_keys = await self._validate_resume(

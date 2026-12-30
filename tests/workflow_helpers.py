@@ -121,7 +121,6 @@ if TYPE_CHECKING:
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
     from mindroom.event_journal.store import EventJournalStore
     from mindroom.llm.provider import ModelProvider
-    from mindroom.orchestration.workflow_runtime import WorkflowRuntimeLifecycle
     from mindroom.script_runs.manager import ScriptRunLimits
     from mindroom.script_runs.models import ScriptToolGrant
     from mindroom.tool_jobs.runtime import BackgroundJob, JobGrant
@@ -626,54 +625,6 @@ def maintenance_deadline(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[asyn
     with monkeypatch.context() as patch:
         patch.setattr(workflow_runtime, "asyncio", SimpleNamespace(timeout=timeout, to_thread=asyncio.to_thread))
         yield deadline, budgets
-
-
-class StoreEntryGate:
-    """Hold one operation just outside the real store while shutdown tries to close it."""
-
-    def __init__(self) -> None:
-        self.loop = asyncio.get_running_loop()
-        self.entering = asyncio.Event()
-        self.release = threading.Event()
-
-    def block(self) -> None:
-        """Tell the event loop an offload is ready and hold its thread outside the store."""
-        self.loop.call_soon_threadsafe(self.entering.set)
-        assert self.release.wait(SETTLE_TIMEOUT_SECONDS)
-
-    async def finish_during_shutdown(
-        self,
-        runtime: WorkflowRuntimeLifecycle,
-        admission: asyncio.Task[WorkflowRun],
-        *,
-        cancel_at: asyncio.Event | None = None,
-    ) -> WorkflowRun:
-        """Start closing the runtime while admission is gated, then let admission finish."""
-
-        async def shutdown() -> None:
-            if not runtime.engine.closed:
-                await runtime.shutdown()
-            await runtime.close_store()
-
-        stop = None
-        try:
-            await asyncio.wait_for((cancel_at or self.entering).wait(), SETTLE_TIMEOUT_SECONDS)
-            stop = asyncio.create_task(shutdown())
-            await asyncio.wait_for(self.entering.wait(), SETTLE_TIMEOUT_SECONDS)
-            # On the baseline, shutdown completes while the store operation is still gated.
-            await asyncio.wait({stop}, timeout=1)
-            self.release.set()
-            stored = await asyncio.wait_for(admission, SETTLE_TIMEOUT_SECONDS)
-            await asyncio.wait_for(stop, SETTLE_TIMEOUT_SECONDS)
-            return stored
-        finally:
-            self.release.set()
-            admission.cancel()
-            await asyncio.gather(admission, return_exceptions=True)
-            if stop is None:
-                await runtime.shutdown()
-            else:
-                await stop
 
 
 class HeldWrite:

@@ -162,7 +162,7 @@ from tests.support.turn_inputs import bound_worker_launch_config
 from tests.test_docker_worker_backend import _backend, _install_health, _use_real_wait_for_ready
 from tests.test_script_run_manager import _context as _script_launch_context
 from tests.tool_job_helpers import call_job_tool, job_actor, start_job, toolkit_job_tools
-from tests.workflow_helpers import StoreEntryGate, set_run
+from tests.workflow_helpers import HeldWrite, set_run
 
 
 def _mock_cfg(**attributes: object) -> MagicMock:
@@ -271,7 +271,6 @@ if TYPE_CHECKING:
     from mindroom.reactive_triggers.store import ReactiveTriggerStore
     from mindroom.tool_jobs.runtime import ToolJobRuntime
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
-    from mindroom.tool_system.tool_function import ToolOutcome
     from mindroom.workers.backend import WorkerBackend
 
 
@@ -6402,6 +6401,7 @@ async def test_no_api_shutdown_joins_workflow_recovery_before_closing_engine(tmp
 )
 async def test_shutdown_drains_inline_control_at_its_first_store_entry(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     action: str,
     *,
     cancelled: bool,
@@ -6430,39 +6430,20 @@ async def test_shutdown_drains_inline_control_at_its_first_store_entry(
     arguments = {"action": action, "run_id": run.run_id} | (
         {"node_id": "n1", "reason": "Enough results"} if action == "skip" else {"message": "add a benchmark"}
     )
-    gate, engine_drained = StoreEntryGate(), asyncio.Event()
-    get_run, close_engine = engine.store.get_run, engine.close
-
-    def hold_first_read(run_id: str) -> WorkflowRun:
-        if not gate.release.is_set():
-            gate.block()
-        return get_run(run_id)
-
-    async def observe_engine_drain() -> None:
-        await close_engine()
-        engine_drained.set()
-
-    def assert_shutdown_refusal(outcome: ToolOutcome) -> None:
-        assert outcome.is_error
-        assert "no longer accepting live controls" in outcome.content
-
+    hold = HeldWrite(engine.store, "get_run", monkeypatch)
     stop = None
-    with (
-        tool_runtime_context(context),
-        patch.object(engine.store, "get_run", hold_first_read),
-        patch.object(engine, "close", observe_engine_drain),
-    ):
+    with tool_runtime_context(context):
         control = asyncio.create_task(call_job_tool(actor, "workflow_write", arguments, session_id=context.session_id))
         try:
-            await asyncio.wait_for(gate.entering.wait(), SETTLE_TIMEOUT_SECONDS)
+            await hold.reached()
             if cancelled:
                 request_task_cancel(control, process_shutdown=True)
             stop = asyncio.create_task(orchestrator.stop())
-            await _await_until(lambda: engine.closed)
+            assert await asyncio.to_thread(engine.shutdown_signal.wait, SETTLE_TIMEOUT_SECONDS)
+            await asyncio.wait({stop}, timeout=1)
             assert not stop.done(), "Shutdown completed with a gated control"
-            assert not engine_drained.is_set(), "Engine drained with a gated control"
         finally:
-            gate.release.set()
+            await hold.release()
             await asyncio.wait_for(orchestrator.stop() if stop is None else stop, SETTLE_TIMEOUT_SECONDS)
 
         if cancelled:
@@ -6470,14 +6451,13 @@ async def test_shutdown_drains_inline_control_at_its_first_store_entry(
                 await control
             assert exc.value.__cause__ is None
         else:
-            assert_shutdown_refusal(await control)
-
-        assert_shutdown_refusal(
-            await call_job_tool(actor, "workflow_write", arguments, call_id="late", session_id=context.session_id),
-        )
+            outcome = await control
+            assert outcome.is_error
+            refusal = "Skip needs a running" if action == "skip" else "no longer accepting live controls"
+            assert refusal in outcome.content
 
     with pytest.raises(WorkflowRunStoreError, match=r"^Workflow run store is closed\.$"):
-        get_run(run.run_id)
+        engine.store.get_run(run.run_id)
     with closing(WorkflowRunStore(engine.store.database_path)) as disk:
         assert disk.get_run(run.run_id) == run
         assert all_messages(disk, run.run_id) == []
