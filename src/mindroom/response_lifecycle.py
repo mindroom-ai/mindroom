@@ -281,6 +281,7 @@ class _Conversation:
     _changed: asyncio.Event = field(default_factory=asyncio.Event)
     _idle_event: asyncio.Event = field(default_factory=asyncio.Event)
     active_requester_id: str | None = None
+    _scheduled_steering: bool = False
     active_source_ids: frozenset[str] = frozenset()
     # Work that is no reply and waits here without a begun turn; the record, and so its one lock, stays while any does.
     pins: int = 0
@@ -312,6 +313,8 @@ class _Conversation:
     def pending_mid_turn_snapshot(self) -> tuple[dict[str, str], ...]:
         """Return pending indicators in admission order, excluding ambient remarks between people."""
         gate = self.mid_turn_gate
+        # The scheduling requester can steer, but other people's messages still get queued badges.
+        ambient_requester = None if self._scheduled_steering else self.active_requester_id
         entries: dict[str, str] = {}
         for entry in self._waiting_entries.values():
             if entry.hidden or self._already_answering(entry):
@@ -323,7 +326,7 @@ class _Conversation:
                 or (gate is not None and gate.is_stopping_message(message))
             )
             kept = entry.has_stopped_reply or entry.admitted_for_active_requester
-            if message.is_ambient_for(self.active_requester_id) and not (steering or kept):
+            if message.is_ambient_for(ambient_requester) and not (steering or kept):
                 continue
             for display_id in message.display_event_ids:
                 if steering:
@@ -354,9 +357,10 @@ class _Conversation:
             and message.requester_id == self.active_requester_id
         )
 
-    def bind_active_requester(self, requester_id: str | None) -> None:
+    def bind_active_requester(self, requester_id: str | None, *, scheduled_steering: bool = False) -> None:
         """Bind the reply's requester and remember which of their messages were already waiting."""
         self.active_requester_id = requester_id
+        self._scheduled_steering = scheduled_steering
         if requester_id is not None:
             for entry in self._waiting_entries.values():
                 self._remember_requester_message(entry)
@@ -977,6 +981,7 @@ class ResponseLifecycleCoordinator:
         pipeline_timing: DispatchPipelineTiming | None,
         locked_operation: Callable[[], Awaitable[_LockedResponseResult]],
         signal_queued_message: bool = True,
+        scheduled_steering_requester: str | None = None,
         mid_turn_gate: MidTurnGate | None = None,
         notices: Sequence[QueuedHumanNoticeReservation] = (),
         mid_turn_mode: MidTurnMode = MidTurnMode.AUTO,
@@ -1023,7 +1028,10 @@ class ResponseLifecycleCoordinator:
                 notice.release()
             reservation._consume_notice()
             conversation.active_source_ids = frozenset(source_event_ids or (response_envelope.source_event_id,))
-            conversation.bind_active_requester(response_envelope.origin.active_human_requester_id)
+            conversation.bind_active_requester(
+                scheduled_steering_requester or response_envelope.origin.active_human_requester_id,
+                scheduled_steering=scheduled_steering_requester is not None,
+            )
             with (
                 # A newer human message also releases the reply's tool waits; other queued turns wait for it.
                 pending_human_messages_context(conversation, calls=conversation.calls),
