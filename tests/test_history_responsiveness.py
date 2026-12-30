@@ -285,8 +285,8 @@ async def test_cancelling_history_sizing_preserves_durable_state(  # noqa: PLR09
     sized: list[ModelRequest] = []
 
     def controlled_request_tokens(self: ResponsesAdapter, request: ModelRequest, *, start: int = 0) -> int:
-        # A size of what messages add also sizes the request without them, which holds nothing to wait on.
-        if request.messages:
+        # Count only the actual summary, not its empty replay wrapper sized before generation.
+        if any("Greeting received." in message.get_content_string() for message in request.messages):
             sized.append(request)
         # The first size checks the new summary before it is stored; the sizing after the store is the one held.
         if len(sized) > 1:

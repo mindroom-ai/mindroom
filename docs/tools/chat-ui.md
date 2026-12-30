@@ -4,7 +4,7 @@ icon: lucide/panels-top-left
 
 # Agent Chat UI Actions
 
-The `chat_ui` toolkit lets an agent find and link to views in MindRoom Chat, request that Chat open a view, or show an interactive canvas.
+The `chat_ui` toolkit lets an agent explain how MindRoom Chat works, find and open views, or show an interactive canvas.
 Opening a view does not change settings or take actions on the user's behalf.
 
 ## Enable the tool
@@ -28,12 +28,19 @@ A subagent running as a different agent cannot use it; the replying agent must m
 Canvases need a separate opt-in; see [Turn canvases on](../canvases.md#turn-canvases-on).
 The agent cannot choose the recipient, room, thread, or an external URL for an open request: every request goes to the current conversation and is addressed to the user the agent is answering.
 
-## Link to a view or open it now
+## Answer a question or open a view
 
-Use `find_ui(query="message spacing")` to look up a supported destination ID, its parameters, and a ready-to-paste Markdown link.
+Before answering how MindRoom Chat works or where something is, pass the question to `find_ui`, for example `find_ui(query="How do I hide a thread until later?")`.
+Use the matching guides for the steps and paste their Markdown links when helpful.
+Unless the query exactly matches a guide question, `topics` groups all guide questions by subject and destination titles by type, with settings under their page titles.
+If the guides and results do not answer the question, pass the closest guide question, page title, or destination title back to `find_ui` verbatim.
+If nothing fits, say you don't know rather than guessing button names.
+`find_ui` also returns matching destination IDs, parameters, and ready-to-paste Markdown links, plus any matching plugin destination templates.
+`limit` and `kind` apply to destinations, not guides.
 `find_ui` sends no notice, and a link in an ordinary reply opens nothing until someone chooses it.
 A link is usually enough, for example when explaining where to find a setting or the **Usage** page to check AI spend.
 Use `open_ui(destination, params=None)` when the user wants the view opened now, passing the ID from `find_ui` rather than its URL.
+If a result says `auto_openable: false`, share its link instead.
 For example, `open_ui("settings/appearance", {"setting": "messageSpacing"})` focuses Message Spacing without changing it.
 `open_ui("settings")` opens the default Appearance section (called General in older clients), while a passive Settings link can restore the most recently viewed section.
 Success means Chat was asked to open the view, not that the user saw it.

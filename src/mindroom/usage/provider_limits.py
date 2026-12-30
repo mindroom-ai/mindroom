@@ -76,7 +76,7 @@ logger = get_logger(__name__)
 
 @dataclass(frozen=True, slots=True)
 class ProviderLimitAccount:
-    """One billing account's limit windows and 7-day token/cost summary.
+    """A billing account or usage-only provider group's 7-day token/cost summary and any quota windows.
 
     ``tokens_7d`` tracks ``TokenCounts.total_tokens``; ``token_mix_7d`` tracks processed tokens
     across all four mutually exclusive buckets, so its sum can exceed ``tokens_7d`` on
@@ -438,6 +438,26 @@ async def _compute_snapshot(
         )
         for spec, probe in zip(specs, probe_results, strict=True)
     )
+    # These rows reuse the v1 account shape but have no quota metadata or probe target.
+    accounts += tuple(
+        ProviderLimitAccount(
+            id=account_id,
+            provider=provider,
+            display_name=provider,
+            account_label=None,
+            plan=None,
+            model_keys=(),
+            windows=(),
+            unavailable_reason=None,
+            checked_at=None,
+            stale=False,
+            tokens_7d=attribution.tokens_by_account[account_id],
+            cost_usd_7d=(cost := attribution.cost_by_account[account_id]),
+            cost_estimated=cost is not None,
+            token_mix_7d=attribution.mix_by_account.get(account_id),
+        )
+        for account_id, provider in attribution.usage_only_providers.items()
+    )
     snapshot = ProviderUsageSnapshot(
         checked_at=format_utc_iso(current_utc),
         partial=usage_scan is None,
@@ -501,11 +521,23 @@ def _encoded_size(payload: Mapping[str, object]) -> int:
     return len(json.dumps(payload).encode("utf-8"))
 
 
+def _fold_evicted_usage(payload: dict[str, object], account: object) -> None:
+    if not isinstance(account, dict):
+        return
+    if isinstance(tokens := account.get("tokens_7d"), int) and tokens:
+        base_tokens = payload.get("unattributed_tokens_7d")
+        payload["unattributed_tokens_7d"] = (base_tokens if isinstance(base_tokens, int) else 0) + tokens
+    if isinstance(cost := account.get("cost_usd_7d"), (int, float)):
+        base_cost = payload.get("unattributed_cost_usd_7d")
+        payload["unattributed_cost_usd_7d"] = round((base_cost if isinstance(base_cost, (int, float)) else 0) + cost, 4)
+
+
 def fit_to_device_budget(payload: dict[str, object], max_bytes: int = 48_000) -> dict[str, object]:
     """Fit a serialized snapshot under ``max_bytes`` UTF-8 by shedding rich analytics, ``daily_7d``, then ``model_keys``.
 
     Stripping optional additive rich analytics (stage 1) leaves ``partial`` unchanged; ``partial`` flips to ``True``
     only once core payload fields (``daily_7d``, ``model_keys``, or ``accounts``) are dropped.
+    Evicted accounts' seven-day totals are folded into Unattributed.
     """
     result = copy.deepcopy(payload)
     if _encoded_size(result) <= max_bytes:
@@ -532,5 +564,5 @@ def fit_to_device_budget(payload: dict[str, object], max_bytes: int = 48_000) ->
                 break
             longest["model_keys"].pop()
         while _encoded_size(result) > max_bytes and accounts:
-            accounts.pop()
+            _fold_evicted_usage(result, accounts.pop())
     return result

@@ -37,7 +37,11 @@ from mindroom.constants import (
 )
 from mindroom.conversation_resolver import ConversationResolver
 from mindroom.dispatch_handoff import PreparedIngress
-from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND, TRUSTED_INTERNAL_RELAY_SOURCE_KIND
+from mindroom.dispatch_source import (
+    SCHEDULED_SOURCE_KIND,
+    SILENT_SCHEDULE_SOURCE_KIND,
+    TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+)
 from mindroom.event_journal.models import (
     EventClass,
     EventKind,
@@ -65,7 +69,7 @@ from mindroom.teams.presentation import NO_TEAM_RESPONSE
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import follow_up_envelope
 from mindroom.tool_system.authoring import Toolkit
-from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
+from mindroom.turn_origin import TurnIntent
 from mindroom.turn_record import RevisionSnapshotChangedError, SourceDisposition, TurnRecord
 from mindroom.turn_store import TurnStore
 from mindroom.turns.dispatch import TurnDispatcher
@@ -1825,6 +1829,7 @@ async def test_unrelated_steward_handoff_keeps_a_submission_together(
     "case",
     [
         "thread",
+        "scheduled-thread",
         "mixed",
         "mixed-auto",
         "redacted",
@@ -1852,7 +1857,7 @@ async def test_steer_follow_up_has_one_owner(  # noqa: C901, PLR0912, PLR0915
 ) -> None:
     """Drive the original and the steward's response through event intake, not through fabricated plans."""
     models = {"default": [], "writer-model": []}
-    seed = case != "probe"
+    seed = case not in {"probe", "scheduled-thread"}
     general = await _turn(tmp_path, monkeypatch, streaming=True, tools=[_TOOL], scripts=models, seed_source=seed)
     router, writer = _thread_observers(general)
     steward = {"self": general, "other-steward": writer}.get(case, router)
@@ -1997,6 +2002,21 @@ async def test_steer_follow_up_has_one_owner(  # noqa: C901, PLR0912, PLR0915
         if case == "probe":
             initial = text | {"body": "General, start.", "m.mentions": {"user_ids": [_AGENT_ID]}}
             await _dispatch_room_message(general, _SOURCE, 3, initial)
+        elif case == "scheduled-thread":
+            await _dispatch_room_message(
+                general,
+                _SOURCE,
+                3,
+                {
+                    "body": "Check for changes.",
+                    "msgtype": "m.text",
+                    "m.mentions": {"user_ids": [_AGENT_ID]},
+                    "m.relates_to": {"rel_type": "m.thread", "event_id": thread},
+                    SOURCE_KIND_KEY: SCHEDULED_SOURCE_KIND,
+                    ORIGINAL_SENDER_KEY: _REQUESTER,
+                },
+                sender=_AGENT_ID,
+            )
         else:
             await general.runner.generate_response(request)
         await drain_coalescing(general.bot)
@@ -3002,61 +3022,40 @@ async def test_steer_of_stalled_team_approval_resume_completes_without_empty_tea
 
 
 @pytest.mark.parametrize(
-    ("turn_kind", "steer_sender", "steers_directly"),
-    [
-        ("job_follow_up", _REQUESTER, True),
-        ("job_follow_up", "@other:localhost", False),
-        ("scheduled", _REQUESTER, False),
-    ],
-    ids=["job-follow-up-requester", "job-follow-up-other-user", "scheduled-fire"],
+    ("steer_sender", "steers_directly"),
+    [(_REQUESTER, True), ("@other:localhost", False)],
+    ids=["requester", "other-user"],
 )
 async def test_job_follow_up_turn_steers_for_its_requester_only(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     tools: type[_Tools],
-    turn_kind: str,
     steer_sender: str,
     *,
     steers_directly: bool,
 ) -> None:
-    """A running JOB_FOLLOW_UP binds its human requester so their Steer stops cleanly, while other users and scheduled turns fall back to Auto."""
+    """A running job follow-up binds its human requester, while other users' Steer falls back to Auto."""
     turn = await _flow(
         tmp_path,
         monkeypatch,
         scripts={"default": [_FIRST_BATCH, answer("Paused for follow-up.")]},
     )
     base = _first_request()
-    if turn_kind == "job_follow_up":
-        envelope = replace(
-            follow_up_envelope(
-                ConversationKey(
-                    recipient="general",
-                    room_id=_ROOM,
-                    thread_id=None,
-                    requester_id=_REQUESTER,
-                    silent=False,
-                ),
-                follow_up_id=_SOURCE,
-                sender_id=_AGENT_ID,
-                prompt="Background job finished.",
-            ),
-            target=base.response_envelope.target,
-        )
-    else:
-        envelope = replace(
-            base.response_envelope,
-            origin=TurnOrigin(
-                transport_sender_id=_AGENT_ID,
+    envelope = replace(
+        follow_up_envelope(
+            ConversationKey(
+                recipient="general",
+                room_id=_ROOM,
+                thread_id=None,
                 requester_id=_REQUESTER,
-                sender_entity_name="general",
-                requester_entity_name=None,
-                sender_kind=SenderKind.MANAGED_ENTITY,
-                requester_kind=SenderKind.USER,
-                intent=TurnIntent.SCHEDULED_FIRE,
-                source_kind=SCHEDULED_SOURCE_KIND,
-                trust=TurnTrust.TRUSTED_INTERNAL,
+                silent=False,
             ),
-        )
+            follow_up_id=_SOURCE,
+            sender_id=_AGENT_ID,
+            prompt="Background job finished.",
+        ),
+        target=base.response_envelope.target,
+    )
     request = replace(base, response_envelope=envelope)
     seen_active_requester: list[str | None] = []
     notices: list[QueuedHumanNoticeReservation] = []
@@ -3083,7 +3082,7 @@ async def test_job_follow_up_turn_steers_for_its_requester_only(
     tools.during = arrive
     await turn.runner.generate_response(request)
 
-    assert seen_active_requester == [_REQUESTER if turn_kind == "job_follow_up" else None]
+    assert seen_active_requester == [_REQUESTER]
     [notice] = notices
     assert notice.stopped_reply is steers_directly
     model = turn.models["default"]
@@ -3094,6 +3093,113 @@ async def test_job_follow_up_turn_steers_for_its_requester_only(
         assert len(model.requests) == 2
         assert any(QUEUED_MESSAGE_NOTICE_TEXT in str(m.content) for m in model.requests[-1].messages)
     notice.release()
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["owner", "silent", "approval", "other-judged", "other-unjudged", "no-owner", "bot", "invalid", "queue", "auto"],
+)
+async def test_scheduled_fire_steers_for_its_human_requester_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tools: type[_Tools],
+    case: str,
+) -> None:
+    """A schedule binds its stamped human for direct Steer without changing its unjudgeable queue fallback."""
+    steers = case in {"owner", "silent", "approval"}
+    judge = case in {"owner", "other-judged", "queue", "auto"}
+    mode = {"queue": MidTurnMode.QUEUE, "auto": MidTurnMode.AUTO}.get(case, MidTurnMode.STEER)
+    first_batch = calls(tool_call("echo", "call-1", text="hi")) if case == "approval" else _FIRST_BATCH
+    turn = await _flow(
+        tmp_path,
+        monkeypatch,
+        scripts={"default": [first_batch, answer("Carried on." if steers else "Finished.")], "judge": []},
+        show_tool_calls=case != "approval",
+        judge=judge,
+    )
+    requester = {"no-owner": None, "bot": "@bridge_bot:localhost", "invalid": "not-a-matrix-id"}.get(case, _REQUESTER)
+    if case == "bot":
+        assert requester is not None
+        turn.bot.config.bot_accounts = [requester]
+    validator = turn.bot._ingress_validator
+    source_kind = SILENT_SCHEDULE_SOURCE_KIND if case == "silent" else SCHEDULED_SOURCE_KIND
+    origin = validator.classify_source(
+        _AGENT_ID,
+        {"content": {SOURCE_KIND_KEY: source_kind, ORIGINAL_SENDER_KEY: requester}},
+        room_id=_ROOM,
+    ).origin
+    assert origin.intent is TurnIntent.SCHEDULED_FIRE
+    assert origin.requester_id == (requester or _AGENT_ID)
+    assert origin.silent == (case == "silent")
+    base = _first_request()
+    request = replace(base, response_envelope=replace(base.response_envelope, origin=origin))
+    sender = "@other:localhost" if case.startswith("other-") else requester or _REQUESTER
+    notices: list[QueuedHumanNoticeReservation] = []
+    snapshots: list[tuple[str | None, tuple[dict[str, str], ...]]] = []
+
+    def arrive() -> None:
+        if notices:
+            return
+        target = _target(reply_to_event_id=_STEER)
+        envelope = replace(
+            _envelope(target, source_event_id=_STEER),
+            body=_STEER_TEXT,
+            origin=validator.classify_source(sender, {}, room_id=_ROOM).origin,
+        )
+        coordinator = turn.runner.lifecycle_coordinator
+        notice = coordinator.reserve_waiting_human_message(
+            target=target,
+            response_envelope=envelope,
+            mode=mode,
+            mentions_nobody=True,
+        )
+        assert notice is not None
+        notices.append(notice)
+        conversation = coordinator._conversation_for(target)
+        assert not judge or (
+            (gate := conversation.mid_turn_gate) is not None and gate.requester_id is None and gate.active_text is None
+        )
+        snapshots.append((conversation.active_requester_id, conversation.pending_mid_turn_snapshot()))
+
+    tools.during = arrive
+    if case == "approval":
+        await _respond_person_approved(turn, request)
+    else:
+        await turn.runner.generate_response(request)
+
+    [notice] = notices
+    active = None if case in {"no-owner", "bot", "invalid"} else _REQUESTER
+    assert snapshots == [(active, ({"event_id": _STEER, "state": "steering" if steers else "queued"},))]
+    assert notice.stopped_reply is steers
+    assert turn.models["judge"].requests == []
+    model = turn.models["default"]
+    assert len(model.requests) == (1 if steers else 2)
+    wraps_up = not steers and mode is not MidTurnMode.QUEUE
+    assert any(QUEUED_MESSAGE_NOTICE_TEXT in text for text in _contents(model.requests[-1])) is wraps_up
+    if case == "owner":
+        await _assert_scheduled_steer_handoff(turn, notice)
+    else:
+        notice.release()
+
+
+async def _assert_scheduled_steer_handoff(turn: _Turn, notice: QueuedHumanNoticeReservation) -> None:
+    old_reply = await _reply(turn, _SOURCE)
+    assert old_reply.state is rl.ReplyState.COMPLETED
+    final = _last_edit(turn, old_reply.event_id)
+    _assert_steered(final)
+    assert [(entry["type"], entry["result_preview"]) for entry in _trace_events(final)] == [
+        ("tool_call_completed", "echoed hi"),
+    ]
+    [run] = turn.agent_runs()
+    assert run.status is RunStatus.completed
+    await _dispatch(turn, notice)
+    model = turn.models["default"]
+    assert len(model.requests) == 2
+    for text in (_STEER_TEXT, _STEER_CONTINUATION_LINE):
+        assert sum(content.count(text) for content in _contents(model.requests[-1])) == 1
+    assert _answered_sources(turn) == [_SOURCE, _STEER]
+    await _assert_settled(turn, _SOURCE)
+    await _assert_settled(turn, _STEER)
 
 
 async def test_steer_carries_a_persistent_goal_into_the_next_invocation(

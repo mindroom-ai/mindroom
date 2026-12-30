@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 from mindroom.budgets.pricing import model_prices
 from mindroom.model_usage import provider_reports_cache_tokens_outside_input
 from mindroom.providers.identity import model_identity
-from mindroom.providers.names import provider_route
+from mindroom.providers.names import ROUTE_PROVIDERS, provider_route
 from mindroom.providers.openai.codex_auth import is_user_scoped_codex_model
 
 if TYPE_CHECKING:
@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.llm.usage import TokenCounts
     from mindroom.usage.provider_accounts import AccountSpec
-    from mindroom.usage.stats import DailyUsageScan, UsageDailyBreakdownRow
+    from mindroom.usage.stats import DailyUsageScan, UsageDailyBreakdownRow, UsageModelBreakdownRow
 
 __all__ = [
     "AgentUsage7d",
@@ -37,6 +37,9 @@ type _DailyBreakdown = tuple[UsageDailyBreakdownRow, ...]
 
 _MAX_TOP_ITEMS = 12
 _RICH_TOP_LEVEL_KEYS = ("top_agents_7d", "top_models_7d", "token_mix_7d", "cache_savings_usd_7d")
+# These IDs cannot be produced by account discovery. Chat's v1 decoder caps accounts and day maps at 64.
+_USAGE_ONLY_IDS = {ROUTE_PROVIDERS[route]: f"{route}:provider" for route in ("codex", "claude_code")}
+_V1_MAX_ACCOUNTS = 64
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,6 +204,8 @@ class UsageAttribution:
     tokens_by_account: dict[str, int] = field(default_factory=dict)
     cost_by_account: dict[str, float | None] = field(default_factory=dict)
     mix_by_account: dict[str, TokenMix] = field(default_factory=dict)
+    # Reserved ID to canonical usage provider; not evidence of account ownership.
+    usage_only_providers: dict[str, str] = field(default_factory=dict)
     daily_7d: tuple[DailyAccountUsage, ...] = ()
     unattributed_tokens_7d: int = 0
     unattributed_cost_usd_7d: float | None = None
@@ -248,6 +253,21 @@ def _token_mix_for_row(
 def _single_owner(owners_by_key: Mapping[tuple[str, str], set[str]], ukey: tuple[str, str]) -> str | None:
     owners = owners_by_key.get(ukey)
     return next(iter(owners)) if owners and len(owners) == 1 else None
+
+
+def _register_usage_only_provider(
+    row: UsageModelBreakdownRow,
+    mix: TokenMix,
+    providers: dict[str, str],
+    spare_accounts: int,
+) -> str | None:
+    group_id = _USAGE_ONLY_IDS.get(row.model_provider)
+    if group_id is None or (group_id not in providers and len(providers) >= spare_accounts):
+        return None
+    if not (row.totals.total_tokens or row.cost_usd is not None or not mix._is_zero()):
+        return None
+    providers[group_id] = row.model_provider
+    return group_id
 
 
 def _account_lookups(
@@ -351,6 +371,8 @@ def attribute_7d_usage(
     tokens_by_account: dict[str, int] = defaultdict(int)
     cost_by_account: dict[str, float | None] = dict.fromkeys((a.id for a in accounts), None)
     mix_by_account: dict[str, TokenMix] = defaultdict(TokenMix)
+    usage_only_providers: dict[str, str] = {}
+    spare_accounts = _V1_MAX_ACCOUNTS - len(accounts)
     model_buckets: dict[tuple[str, str], _RollupBucket] = defaultdict(_RollupBucket)
     agent_buckets: dict[str, _RollupBucket] = defaultdict(_RollupBucket)
     days_by_date: dict[str, _DayAccumulator] = {}
@@ -381,14 +403,18 @@ def attribute_7d_usage(
             row_entity_cost = _add_opt(row_entity_cost, row_cost)
             row_entity_mix = row_entity_mix.add(row_mix)
             model_buckets[ukey].record(row.date, tokens, row_cost, mrow.run_count, row_mix)
-            if (owner := _single_owner(owners_by_key, ukey)) is not None:
-                tokens_by_account[owner] += tokens
+            # Provider is presentation evidence, not ownership. Never feed these IDs back into the owner lookup.
+            if (
+                account_id := _single_owner(owners_by_key, ukey)
+                or _register_usage_only_provider(mrow, row_mix, usage_only_providers, spare_accounts)
+            ) is not None:
+                tokens_by_account[account_id] += tokens
                 if tokens > 0:
-                    day_acc.by_account[owner] += tokens
-                cost_by_account[owner] = _add_opt(cost_by_account[owner], row_cost)
+                    day_acc.by_account[account_id] += tokens
+                cost_by_account[account_id] = _add_opt(cost_by_account.get(account_id), row_cost)
                 if row_cost is not None:
-                    day_acc.cost_by_account[owner] += row_cost
-                mix_by_account[owner] = mix_by_account[owner].add(row_mix)
+                    day_acc.cost_by_account[account_id] += row_cost
+                mix_by_account[account_id] = mix_by_account[account_id].add(row_mix)
             else:
                 day_acc.unattributed_tokens += tokens
                 unattributed_tokens += tokens
@@ -410,6 +436,7 @@ def attribute_7d_usage(
         tokens_by_account=dict(tokens_by_account),
         cost_by_account={k: _round_opt(v) for k, v in cost_by_account.items()},
         mix_by_account={k: mix for k, v in mix_by_account.items() if (mix := _non_zero_mix(v)) is not None},
+        usage_only_providers=usage_only_providers,
         daily_7d=tuple(days_by_date[day].to_daily_usage(day) for day in day_order),
         unattributed_tokens_7d=unattributed_tokens,
         unattributed_cost_usd_7d=_round_opt(unattributed_cost),

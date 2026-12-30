@@ -1018,7 +1018,7 @@ async def test_compaction_stores_no_summary_the_reply_cannot_replay(
     seed_session(storage, session)
     summary = " ".join(["fact"] * summary_words)
     lifecycle = RecordingCompactionLifecycle()
-    install_model_providers(monkeypatch, {"default": summary_model(summary)})
+    install_model_providers(monkeypatch, {"default": summary_model(summary, summary, default=None)})
 
     prepared = await prepare_history_for_run_for_test(
         agent_name="test_agent",

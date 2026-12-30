@@ -40,7 +40,9 @@ from mindroom.delegation.steering import (
 from mindroom.delegation.storage import delegation_storage_matches
 from mindroom.delegation.targets import lookup_follow_up_target, minimal_mode_refusal, resolve_run_subagent_target
 from mindroom.delegation.workers import (
+    LOCAL_SANDBOX_ACCESS_REQUIRED,
     dedicated_worker_refusal,
+    local_sandbox_caller_root,
     local_sandbox_eligible,
     resource_profiles_available,
     sandbox_workers_available,
@@ -120,7 +122,12 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         )
         self._resource_profiles = self._dedicated_workers and resource_profiles_available(runtime_paths)
         self._scratch_workers = scratch_workers_enabled(runtime_paths)
-        self._local_sandbox = local_sandbox_eligible(agent_name, config, runtime_paths, execution_identity, persona)
+        self._local_sandbox_targets = tuple(
+            name
+            for name in self._delegate_to
+            if local_sandbox_eligible(agent_name, name, config, runtime_paths, execution_identity, persona)
+        )
+        self._local_sandbox = bool(self._local_sandbox_targets)
         self._sandbox_workers = sandbox_workers_available(agent_name, config, runtime_paths)
         self._minimal_sandbox = (
             self._sandbox_workers and execution_identity is not None and execution_identity.channel == "matrix"
@@ -158,7 +165,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         description = self._build_run_subagent_description()
         properties = {name: value for name, value in function.parameters["properties"].items() if name not in hidden}
         if self._local_sandbox:
-            properties["mount_dir"] = {**properties["mount_dir"], "description": "Mount in a shell-only self-copy."}
+            properties["mount_dir"] = {**properties["mount_dir"], "description": self._local_mount_description()}
         if self._scratch_workers and "dedicated_worker" in properties:
             properties["dedicated_worker"] = {
                 **properties["dedicated_worker"],
@@ -222,6 +229,16 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             strict_boolean_arguments=function.strict_boolean_arguments + flags,
         )
 
+    def _local_mount_description(self) -> str:
+        targets = self._local_sandbox_targets
+        relative = "Relative paths start in your workspace."
+        if targets == (self._agent_name,):
+            return f"Directory to share with a shell-only self-copy. {relative}"
+        description = f"Directory to share with a shell-only child. {relative}"
+        if set(targets) != set(self._delegate_to):
+            description += f" Supported targets: {', '.join(targets)}."
+        return description
+
     def _build_instructions(self) -> str:
         """Build toolkit instructions listing available delegation targets."""
         # The caller's own entry never repeats its configured role, which an authored copy must not see.
@@ -263,7 +280,11 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             mode = "No new Matrix thread. " if not mode else "Waits inline; no new Matrix thread. "
         if as_job:
             mode += "Subagents that run at the same time can message each other. "
-        workspace = " except in dedicated scratch" if self._scratch_workers and self._dedicated_workers else ""
+        workspace = ""
+        if self._local_sandbox:
+            workspace = " except with mount_dir"
+        elif self._scratch_workers and self._dedicated_workers:
+            workspace = " except in dedicated scratch"
         return (
             f"New child; allowed: {available_targets}. "
             f"Keeps configured tools/workspace/memory{workspace}, not this conversation. "
@@ -317,7 +338,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             mount_dir: Workspace-relative directory to mount (self-copy only; implies sandbox=true).
             mount_read_only: Read-only mount (requires mount_dir).
             title: 3-6 word title shown to observers.
-            network: Allow public HTTP/HTTPS in a local directory sandbox (default true).
+            network: Omit without mount_dir. With it, allow public HTTP/HTTPS (default true).
             max_cost_usd: Optional USD limit for this child turn, checked between model requests.
             fork_of: Settled subagent ID or prefix. Copies completed turns; keeps model, mode, and persona unless overridden.
             at_turn: Last completed turn to copy (1-based; omit for all).
@@ -555,7 +576,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             cap=self._persona,
         )
 
-    async def _prepare(  # noqa: PLR0911
+    async def _prepare(  # noqa: C901, PLR0911 - sequence authorization before placement and child preparation
         self,
         function_name: str,
         arguments: Mapping[str, object],
@@ -593,12 +614,23 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         )
         if minimal_refusal is not None:
             return minimal_refusal
-        if (sandbox := target.sandbox) is not None and sandbox.network is not None and target.previous_child is None:
-            try:
-                mount = (self._workspace_root / Path(sandbox.mount_dir or "").expanduser()).resolve(strict=True)
-            except (OSError, RuntimeError, ValueError) as exc:
-                return f"Cannot resolve local sandbox mount_dir: {exc}"
-            target = replace(target, sandbox=replace(sandbox, mount_dir=str(mount)))
+        if (sandbox := target.sandbox) is not None and sandbox.network is not None:
+            if not local_sandbox_eligible(
+                self._agent_name,
+                target.agent_name,
+                config,
+                self._runtime_paths,
+                owner,
+                self._persona,
+            ):
+                return LOCAL_SANDBOX_ACCESS_REQUIRED
+            if target.previous_child is None:
+                try:
+                    root = local_sandbox_caller_root(self._agent_name, config, self._runtime_paths, owner)
+                    mount = (root / Path(sandbox.mount_dir or "").expanduser()).resolve(strict=True)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    return f"Cannot resolve local sandbox mount_dir: {exc}"
+                target = replace(target, sandbox=replace(sandbox, mount_dir=str(mount)))
         sandbox_refusal = validate_sandbox_target(
             caller_name=self._agent_name,
             target=target,

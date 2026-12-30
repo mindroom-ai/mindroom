@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass, field
 from functools import cache
 from importlib.resources import files
 from ipaddress import IPv4Address
-from typing import TYPE_CHECKING, Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, Literal, get_args
 from urllib.parse import quote, urlencode, urlsplit
 
 from pydantic import Field, TypeAdapter
@@ -30,11 +30,29 @@ __all__ = [
 
 _SCOPE = Literal["global", "room"]
 _PLATFORM = Literal["web", "desktop", "ios", "android"]
+_ALL_PLATFORMS = frozenset(get_args(_PLATFORM))
 _LEGACY_ACTION = Literal["open_settings", "open_panel", "show_computer"]
 _TITLE = Annotated[str, Field(min_length=1)]
+_NONBLANK = Annotated[str, Field(pattern=r"\S")]
 _CATALOG_FILE = "ui_destinations_catalog_v1.json"
+_DESTINATION_GROUPS = {
+    "app_page": "App pages",
+    "connections": "Connections",
+    "dialog": "Dialogs",
+    "menu": "Menus",
+    "room_dialog": "Room dialogs",
+    "room_panel": "Room panels",
+}
 # Public paths or camelCase setting IDs should match common natural-language searches.
 _WORD_BREAK = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|[^\w]+|_")
+_STOP_WORDS = frozenset(
+    "a about am an and any app are as at be but by can change could did do does for from get happen happens has have "  # noqa: SIM905
+    "how i if im in is it just m many me much my need not of off on one open or please s see so someone that the them "
+    "there these they this those to turn want was way were what when where whether which who why will with would you "
+    "your".split(),
+)
+_PLURAL = re.compile(r"(?<=\w{3})(?<![su])s$")
+_VERB_SUFFIX = re.compile(r"(?<=\w{3})(ing|ed)$")
 _PLUGIN_PLACEHOLDER = re.compile(r"\{([A-Za-z][A-Za-z0-9]*)\}")
 _SERVER_ORIGIN = re.compile(r"https?://(?:[\w.-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]+)?/?")
 
@@ -138,11 +156,37 @@ class _DestinationPattern(_Declaration):
 
 
 @dataclass(frozen=True)
+class _GuideLink:
+    title: _TITLE
+    destination: str
+    params: dict[str, str]
+
+
+@dataclass(frozen=True)
+class _GuideGroup:
+    id: _NONBLANK
+    title: _NONBLANK
+    summary: str
+
+
+@dataclass(frozen=True)
+class _Guide:
+    id: str
+    question: _TITLE
+    answer: _TITLE
+    keywords: tuple[str, ...]
+    links: tuple[_GuideLink, ...]
+    group: _NONBLANK = ""
+
+
+@dataclass(frozen=True)
 class _Catalog:
     schema_version: Literal[1]
     scheme: Literal["mindroom://ui/"]
     destinations: tuple[_DestinationEntry, ...]
     patterns: tuple[_DestinationPattern, ...]
+    guides: tuple[_Guide, ...] = ()
+    guide_groups: tuple[_GuideGroup, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -182,7 +226,7 @@ def _format_url(destination: str, params: Mapping[str, str]) -> str:
 
 
 def _parse_catalog(source: str) -> _Catalog:
-    """Read a v1 export and reject ambiguous paths, broken patterns, or invalid wire declarations."""
+    """Read a v1 export and reject ambiguous or invalid destinations, patterns, and guides."""
     catalog = TypeAdapter(_Catalog).validate_json(source, strict=True)
     ids: set[str] = set()
     bases = {entry.id: entry for entry in catalog.destinations if not entry.fixed_params}
@@ -199,7 +243,35 @@ def _parse_catalog(source: str) -> _Catalog:
                 msg = f"Duplicate destination or alias: {key}"
                 raise ValueError(msg)
             ids.add(key)
+    _check_guides(catalog, bases)
     return catalog
+
+
+def _check_guides(catalog: _Catalog, bases: Mapping[str, _DestinationEntry]) -> None:
+    group_ids = {group.id for group in catalog.guide_groups}
+    group_titles = {group.title for group in catalog.guide_groups}
+    if len(group_ids) != len(catalog.guide_groups) or len(group_titles) != len(catalog.guide_groups):
+        msg = "Duplicate guide group ID or title"
+        raise ValueError(msg)
+    guide_ids: set[str] = set()
+    for guide in catalog.guides:
+        if guide.group and guide.group not in group_ids:
+            msg = f"Unknown guide group in {guide.id}: {guide.group}"
+            raise ValueError(msg)
+        if guide.id in guide_ids:
+            msg = f"Duplicate guide: {guide.id}"
+            raise ValueError(msg)
+        guide_ids.add(guide.id)
+        for link in guide.links:
+            base = bases.get(link.destination)
+            if (
+                base is None
+                or not valid_ui_destination_params(link.params)
+                or not base.allows(link.params)
+                or (base.scope == "room" and {"room", "thread"} & link.params.keys())
+            ):
+                msg = f"Invalid guide link in {guide.id}: {link.destination}"
+                raise ValueError(msg)
 
 
 def _check_parameter_specs(declaration: _Declaration) -> None:
@@ -370,6 +442,19 @@ def _words(text: str) -> str:
     return " ".join(part.casefold() for part in _WORD_BREAK.split(text) if part)
 
 
+def _terms(words: str) -> set[str]:
+    terms: set[str] = set()
+    for word in words.split():
+        if word in _STOP_WORDS:
+            continue
+        singular = word.removesuffix("ies") + "y" if word.endswith("ies") else _PLURAL.sub("", word)
+        stem = _VERB_SUFFIX.sub("", singular)
+        if stem != singular and stem.endswith(("gg", "nn", "pp", "tt")):
+            stem = stem[:-1]
+        terms.add(stem.removesuffix("e") if len(stem) > 3 else stem)
+    return terms
+
+
 def _rank(declaration: _Declaration, query: str) -> int:
     if not query:
         return 1
@@ -389,19 +474,127 @@ def _rank(declaration: _Declaration, query: str) -> int:
     return 2 if all(term in texts for term in terms) else 0
 
 
-def _search_metadata(entry: _Declaration) -> dict[str, object]:
+def _rank_guides(guides: tuple[_Guide, ...], terms: set[str]) -> list[_Guide]:
+    """Count shared words, one found only in the answer half; a shorter question and keyword list wins a tie."""
+    ranked = []
+    for guide in guides:
+        heading = _terms(_words(" ".join((guide.id, guide.question, *guide.keywords))))
+        text = heading | _terms(_words(guide.answer))
+        if terms & text:
+            ranked.append((-len(terms & heading) - len(terms & text), len(heading), guide.id, guide))
+    ranked.sort(key=lambda item: item[:3])
+    return [guide for *_, guide in ranked[:5]]
+
+
+def _bind_room(
+    entry: _Declaration,
+    params: Mapping[str, str],
+    room_id: str | None,
+    thread_id: str | None,
+) -> dict[str, str]:
+    values = dict(params)
+    if entry.scope == "room" and room_id is not None:
+        bound = values | {"room": room_id}
+        if thread_id is not None:
+            bound["thread"] = thread_id
+        if valid_ui_destination_params(bound) and entry.allows(bound):
+            return bound
+    return values
+
+
+def _markdown_link(title: str, url: str) -> str:
+    label = re.sub(r"([\\\[\]])", r"\\\1", title)
+    return f"[{label}]({url})"
+
+
+def _guide_topics(catalog: _Catalog) -> list[dict[str, object]]:
+    questions: dict[str, list[str]] = {}
+    for guide in catalog.guides:
+        questions.setdefault(guide.group, []).append(guide.question)
+    groups: list[dict[str, object]] = []
+    for group in catalog.guide_groups:
+        if matches := questions.get(group.id):
+            topic: dict[str, object] = {"group": group.title, "questions": matches}
+            if group.summary:
+                topic["summary"] = group.summary
+            groups.append(topic)
+    # LEGACY_COMPAT: Pre-group v1 exports omit both fields; their questions still appear under Guides.
+    # Covered by tests/test_ui_destinations.py::test_guide_ranking_halves_answer_words_breaks_ties_and_stops_at_five.
+    if ungrouped := questions.get(""):
+        groups.append({"group": "Guides", "questions": ungrouped})
+    return groups
+
+
+def _destination_topics(
+    entries: tuple[_DestinationEntry, ...],
+    bases: Mapping[str, _DestinationEntry],
+) -> dict[str, list[str] | dict[str, list[str]]]:
+    by_kind: dict[str, list[str]] = {}
+    settings: dict[str, dict[str, list[str]]] = {}
+    for entry in entries:
+        settings_group = "Room settings" if entry.scope == "room" else "Settings"
+        if entry.kind in {"setting", "room_setting"}:
+            page = bases[entry.target_destination].title
+            settings.setdefault(settings_group, {}).setdefault(page, []).append(entry.title)
+        elif entry.kind in {"settings_page", "settings_root", "room_settings_page", "room_settings_root"}:
+            # A page title is itself a topic, even when it has no searchable settings.
+            settings.setdefault(settings_group, {}).setdefault(entry.title, [])
+        else:
+            fallback = "Other room destinations" if entry.scope == "room" else "Other destinations"
+            by_kind.setdefault(_DESTINATION_GROUPS.get(entry.kind, fallback), []).append(entry.title)
     return {
-        "kind": entry.kind,
-        "scope": entry.scope,
-        "title": entry.title,
-        "description": entry.description,
-        "availability": {
-            "platforms": entry.availability.platforms,
-            "requires": entry.availability.requires,
+        **{group: list(dict.fromkeys(titles)) for group, titles in by_kind.items()},
+        **{
+            group: {page: list(dict.fromkeys(titles)) for page, titles in pages.items()}
+            for group, pages in settings.items()
         },
-        "auto_openable": entry.auto_openable,
-        "params": [{key: value for key, value in asdict(spec).items() if value is not None} for spec in entry.params],
     }
+
+
+def _search_metadata(entry: _Declaration) -> dict[str, object]:
+    metadata: dict[str, object] = {"kind": entry.kind, "scope": entry.scope, "title": entry.title}
+    if entry.description:
+        metadata["description"] = entry.description
+    availability: dict[str, object] = {}
+    if frozenset(entry.availability.platforms) != _ALL_PLATFORMS:
+        availability["platforms"] = entry.availability.platforms
+    if entry.availability.requires:
+        availability["requires"] = entry.availability.requires
+    if availability:
+        metadata["availability"] = availability
+    if not entry.auto_openable:
+        metadata["auto_openable"] = False
+    if entry.params:
+        metadata["params"] = [
+            {
+                key: value
+                for key, value in asdict(spec).items()
+                if value is not None and not (key == "description" and value == "")
+            }
+            for spec in entry.params
+        ]
+    return metadata
+
+
+def _search_result(
+    entry: _DestinationEntry | _DestinationPattern,
+    room_id: str | None,
+    thread_id: str | None,
+) -> dict[str, object]:
+    metadata = _search_metadata(entry)
+    if isinstance(entry, _DestinationPattern):
+        metadata.update(url_template=entry.url_template, segments=entry.segments.copy())
+        if entry.optional_tail_segments is not None:
+            metadata["optional_tail_segments"] = asdict(entry.optional_tail_segments)
+        return metadata
+    params = _bind_room(entry, entry.fixed_params, room_id, thread_id)
+    url = _format_url(entry.target_destination, params)
+    metadata.update(destination=entry.target_destination, url=url, markdown=_markdown_link(entry.title, url))
+    if params:
+        metadata["fixed_params"] = params
+    if entry.advanced:
+        metadata["advanced"] = True
+    return metadata
 
 
 def search_ui_destinations(
@@ -412,42 +605,41 @@ def search_ui_destinations(
     room_id: str | None = None,
     thread_id: str | None = None,
 ) -> dict[str, object]:
-    """Return a bounded list of copyable Markdown links and optional enabled-plugin templates."""
+    """Return how-to guides, copyable links, matching templates, and a grouped topic index."""
     catalog = _load_catalog()
     words = _words(query)
-    ranked = [
-        (score, entry)
-        for entry in (*catalog.destinations, *catalog.patterns)
-        if (kind is None or entry.kind == kind) and (score := _rank(entry, words))
-    ]
+    terms = _terms(words)
+    candidates = catalog.guides if words else ()
+    exact = next((guide for guide in candidates if words == _words(guide.question)), None)
+    matches = [exact] if exact is not None else _rank_guides(candidates, terms)
+    bases = {entry.id: entry for entry in catalog.destinations if not entry.fixed_params}
+    guides: list[dict[str, object]] = []
+    for guide in matches:
+        links = []
+        for link in guide.links:
+            params = _bind_room(bases[link.destination], link.params, room_id, thread_id)
+            links.append(_markdown_link(link.title, _format_url(link.destination, params)))
+        guides.append({"question": guide.question, "answer": guide.answer, "links": links})
+    ranked: list[tuple[int, _DestinationEntry | _DestinationPattern]] = []
+    # Match the query as written first, then its meaningful words alone.
+    for text in (words, " ".join(sorted(terms))) if terms else (words,):
+        ranked = [
+            (score, entry)
+            for entry in (*catalog.destinations, *catalog.patterns)
+            if (kind is None or entry.kind == kind) and (score := _rank(entry, text))
+        ]
+        if ranked:
+            break
     ranked.sort(key=lambda item: (-item[0], item[1].id))
     results: list[dict[str, object]] = []
     patterns: list[dict[str, object]] = []
     for _, entry in ranked[: max(1, min(limit, 25))]:
-        metadata = _search_metadata(entry)
-        if isinstance(entry, _DestinationPattern):
-            metadata.update(url_template=entry.url_template, segments=entry.segments.copy())
-            if entry.optional_tail_segments is not None:
-                metadata["optional_tail_segments"] = asdict(entry.optional_tail_segments)
-            patterns.append(metadata)
-            continue
-        params = dict(entry.fixed_params)
-        if entry.scope == "room" and room_id is not None:
-            bound = {"room": room_id}
-            if thread_id is not None:
-                bound["thread"] = thread_id
-            candidate = params | bound
-            if valid_ui_destination_params(candidate) and entry.allows(candidate):
-                params = candidate
-        url = _format_url(entry.target_destination, params)
-        label = re.sub(r"([\\\[\]])", r"\\\1", entry.title)
-        metadata.update(
-            destination=entry.target_destination,
-            fixed_params=params,
-            url=url,
-            markdown=f"[{label}]({url})",
-        )
-        if entry.advanced:
-            metadata["advanced"] = True
-        results.append(metadata)
-    return {"results": results, "patterns": patterns}
+        bucket = patterns if isinstance(entry, _DestinationPattern) else results
+        bucket.append(_search_result(entry, room_id, thread_id))
+    response: dict[str, object] = {"guides": guides, "results": results, "patterns": patterns}
+    if exact is None:
+        response["topics"] = {
+            "guides": _guide_topics(catalog),
+            "destinations": _destination_topics(catalog.destinations, bases),
+        }
+    return response
