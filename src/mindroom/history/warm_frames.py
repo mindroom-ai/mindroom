@@ -56,7 +56,7 @@ def remember_fork_frame(
         provider_call_sink=None,
         refused_routes=None,
         rejected_inline_files=None,
-        video_budget=None,
+        _video_budget=None,
     )
     with _WARM_FRAMES_LOCK:
         _WARM_FRAMES[key] = (clean, tuple(message for message in system if not message.ephemeral))

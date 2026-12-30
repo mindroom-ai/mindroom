@@ -1494,7 +1494,7 @@ async def test_a_fresh_attempt_after_an_approved_run_sends_its_resume_s_system_e
     identity = _identity("enrich-session")
 
     async def spend_video() -> None:
-        budget = model.requests[-1].video_budget
+        budget = model.requests[-1]._video_budget
         assert budget is not None
         budget.calls, budget.result_bytes = 8, 27
 

@@ -220,7 +220,7 @@ async def _child(root: Path, mode: str, stage: str) -> None:
     model = ScriptedModel(_script(mode, restarting=not starting), identity=_IDENTITY)
 
     async def video_spend() -> None:
-        budget = model.requests[0].video_budget
+        budget = model.requests[0]._video_budget
         assert budget is not None
         if starting:
             budget.calls, budget.result_bytes, budget.overflowed = 8, 27, True

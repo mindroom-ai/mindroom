@@ -398,8 +398,8 @@ async def drive_run[R: AnyRunRecord](  # noqa: C901, PLR0912
     run_closes = AsyncExitStack()
     run_closes.push_async_callback(close_toolkits, closes)  # Toolkit connections close last.
     try:
-        if template.video_budget is not None:
-            record.video_budget = record.video_budget.merged(template.video_budget)
+        if template._video_budget is not None:
+            record.video_budget = record.video_budget.merged(template._video_budget)
         hooks = _restore_model_call_budget(spec, record, hooks)
         for call in (r.tool_execution.call for r in resumed or () if r.confirmation is False):
             yield ToolCompleted(call)

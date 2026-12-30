@@ -155,7 +155,7 @@ async def test_service_shutdown_leaves_run_and_restart_carries_cost(
         await asyncio.Event().wait()
 
     async def spend_video() -> None:
-        budget = first.requests[0].video_budget
+        budget = first.requests[0]._video_budget
         assert budget is not None
         budget.calls, budget.result_bytes, budget.overflowed = 8, 27, True
 
@@ -202,7 +202,7 @@ async def test_service_shutdown_leaves_run_and_restart_carries_cost(
             ]
             assert events[3].data == {"unknown_calls": []}
             assert joined_texts([event.data["text"] for event in events if event.kind == "message"]) == ended.output
-            assert next_model.requests[0].video_budget == VideoBudget(calls=8, result_bytes=27, overflowed=True)
+            assert next_model.requests[0]._video_budget == VideoBudget(calls=8, result_bytes=27, overflowed=True)
             prompt = next_model.requests[0].messages[-1].get_content_string()
             instruction = prompt.split("\n\n", 1)[0]
             assert instruction.startswith(f"{SUBAGENT_RESTART_CONTINUATION_PROMPT} It already made")

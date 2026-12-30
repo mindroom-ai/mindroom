@@ -1334,7 +1334,7 @@ async def _prepare_agent_run_context(
         metadata[GOAL_START_INVOCATION_METADATA_KEY] = ctx.goal_start_invocation
 
     template = with_native_history(
-        replace(build.request_template, video_budget=run.video_budget),
+        replace(build.request_template, _video_budget=run.video_budget),
         prepared_history.native_history,
     )
     return _AgentRunContext(
@@ -1419,7 +1419,7 @@ async def _prepare_paused_agent_run(
         replay_plan=history.replay_plan,
         history_settings=build.history_settings,
     )
-    template = with_native_history(replace(build.request_template, video_budget=run.video_budget), native)
+    template = with_native_history(replace(build.request_template, _video_budget=run.video_budget), native)
     if build.spec.model.capabilities.system_updates:
         template = replace(
             template,

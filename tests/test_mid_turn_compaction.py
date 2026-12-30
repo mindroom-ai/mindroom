@@ -806,7 +806,7 @@ async def test_native_video_work_survives_loss_of_replay(  # noqa: C901, PLR0915
         stored = store.get_run(record.run_id)
         assert isinstance(stored, RunRecord)
         restore_provider_exchange(record.run_id, [])
-        assert all(message.provider_exchange is None for message in stored.messages)
+        assert all(message._provider_exchange is None for message in stored.messages)
         _, finished = await collect(
             resume_agent(
                 agent.spec(),

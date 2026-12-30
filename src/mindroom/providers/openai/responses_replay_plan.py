@@ -201,7 +201,7 @@ def _video_prefixes(history: Sequence[Message], optional_tail_id: str | None) ->
                 or (
                     index == len(history) - 1
                     and message.id == optional_tail_id
-                    and message.unread_results
+                    and message._unread_results
                     and message.ephemeral
                 )
             )
@@ -382,7 +382,7 @@ def _video_frames(
         message = replay.history[index]
         if message.role != "assistant":
             continue
-        frame = message.provider_exchange
+        frame = message._provider_exchange
         if (
             isinstance(frame, VideoExchange)
             and frame.route == route

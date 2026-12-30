@@ -336,14 +336,14 @@ class ChatAdapter:
         timer.decode_unreliable = native is not None
         dynamic = dynamic_routing_headers(kwargs, injected, tracked=self.settings.routing_headers()) if injected else {}
         track_route = bool(inline_file_ids) and request.rejected_inline_files is not None
-        static = self.cache_route_key if dynamic or track_route or request.stamp_media_retry_route else None
+        static = self.cache_route_key if dynamic or track_route or request.stamp_inline_retry_route else None
         dispatched = self._cache_route_key(dynamic) if dynamic else static
         cache_routing = (
             cache_route_stamp(static, dispatched, warm_only=request.overrides.warm_cache_only)
             if static is not None and dispatched is not None
             else None
         )
-        if request.stamp_media_retry_route:
+        if request.stamp_inline_retry_route:
             cache_routing = dispatched
         try:
             client = await self.clients.client()

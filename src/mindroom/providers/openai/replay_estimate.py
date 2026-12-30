@@ -136,7 +136,7 @@ def _without_ciphertext(item: Any) -> Any:  # noqa: ANN401
 
 def _reasoning_ids(message: Message) -> set[object]:
     """Return the ids of the reasoning items in a stored answer's ordered output, the only reasoning replay sends."""
-    frame = message.provider_exchange
+    frame = message._provider_exchange
     output = frame.output if isinstance(frame, VideoExchange) else recorded_output(message)
     return {item.get("id") for item in output or () if item.get("type") == "reasoning"}
 

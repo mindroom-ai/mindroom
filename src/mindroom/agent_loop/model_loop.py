@@ -444,7 +444,7 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
         request_template=replace(
             request_template,
             rejected_inline_files={},
-            video_budget=record.video_budget,
+            _video_budget=record.video_budget,
             provider_call_sink=ProviderCallSink(
                 record=record.provider_calls.append,
                 run_id=record.run_id,
@@ -880,7 +880,7 @@ async def _run_tool_batch(  # noqa: C901
     else:
         if hooks.rewrite_tool_calls is not None:
             rewritten = hooks.rewrite_tool_calls(message.tool_calls, state.offered.functions)
-            message.provider_exchange = message.project_tool_calls(rewritten).provider_exchange
+            message._provider_exchange = message.project_tool_calls(rewritten)._provider_exchange
             message.tool_calls = rewritten
         batch = plan_tool_batch(
             message.tool_calls,
@@ -897,7 +897,7 @@ async def _run_tool_batch(  # noqa: C901
             message.tool_calls = [
                 clear_tool_call_arguments(call) if i in malformed else call for i, call in enumerate(message.tool_calls)
             ]
-            message.provider_exchange = None  # Its wire output still carries the original arguments.
+            message._provider_exchange = None  # Its wire output still carries the original arguments.
         if hooks.plan_tool_batch is not None and batch.planned:
             batch = await _plan_with_hook(hooks.plan_tool_batch, state, batch)
     _record_batch(record, batch)

@@ -417,7 +417,7 @@ class ResponsesAdapter:
             ("previous_response_id",),
         )
         # Plan the real request first: its video declaration and suppression of native compaction affect the context.
-        exchanges = sum(message.provider_exchange is not None for message in request.messages)
+        exchanges = sum(message._provider_exchange is not None for message in request.messages)
         if authored_continuation or exchanges or (self.wire.client_video and any(m.videos for m in request.messages)):
             replay = self._possible_replay(request, encrypted_owner=encrypted_owner)
             if len(replay.video_frames) != exchanges or (
@@ -717,7 +717,7 @@ class ResponsesAdapter:
     ) -> TurnCompleted:
         output = parts.provider_data[RESPONSE_OUTPUT_KEY]
         has_video_calls = any(map(is_video_call, output))
-        if has_video_calls and request.reject_client_video_calls:
+        if has_video_calls and request._reject_client_video_calls:
             return replace(event, stop_reason="tool_use")
         bound = (has_video_calls or event.message.tool_calls) and VideoExchange.matches_output(event.message, output)
         if has_video_calls and not bound:
@@ -726,27 +726,27 @@ class ResponsesAdapter:
                 "The provider's client video response did not match its completed turn.",
             )
         earlier = tuple(replay.video_frames.values())
-        if request.video_budget is None and replay.videos:
+        if request._video_budget is None and replay.videos:
             # Standalone callers have only their in-memory exchanges to account for earlier work.
             earlier = tuple(
                 frame
                 for message in request.messages
                 if not message.from_history
-                and isinstance(frame := message.provider_exchange, VideoExchange)
+                and isinstance(frame := message._provider_exchange, VideoExchange)
                 and frame.results
             )
         results, used = await answer_video_calls(
             output,
             replay.videos,
             earlier,
-            budget=request.video_budget,
+            budget=request._video_budget,
             provider=self.identity.provider,
         )
         if replay.video_prefix is None or not bound:
             return event
         parent = replay.history[next(reversed(replay.video_frames))].id if replay.video_frames else None
         response_id = parts.provider_data.get("response_id")
-        event.message.provider_exchange = VideoExchange(
+        event.message._provider_exchange = VideoExchange(
             route=route,
             prefix=replay.video_prefix,
             turn=conversation_digest((event.message,)),
@@ -798,7 +798,7 @@ class ResponsesAdapter:
                 warm_only=request.overrides.warm_cache_only,
             )
             # Keep the actual route of a Codex login or an inline-file retry even when it matches the configured one.
-            if self.wire.route == "codex" or request.stamp_media_retry_route:
+            if self.wire.route == "codex" or request.stamp_inline_retry_route:
                 cache_routing = dispatched
             kwargs, replay = await asyncio.to_thread(
                 self._request_args,

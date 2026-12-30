@@ -227,7 +227,7 @@ def prune_in_turn_tool_images(messages: list[Message]) -> bool:
     live chain, but keep a hard bound and let compaction independently act on the real context size.
     """
     last_assistant = max((index for index, message in enumerate(messages) if message.role == "assistant"), default=-1)
-    exchange = messages[last_assistant].provider_exchange if last_assistant >= 0 else None
+    exchange = messages[last_assistant]._provider_exchange if last_assistant >= 0 else None
     if exchange is not None and exchange.pending:
         return False
     # Allow one normal window for already-sent images and one for the new batch, not two per inference.

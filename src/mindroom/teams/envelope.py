@@ -248,7 +248,7 @@ def _leader_run(
             ModelRequest(
                 messages=(),
                 overrides=RequestOverrides(wait_for_connectivity=execution_channel(execution_identity) == "matrix"),
-                video_budget=video_budget,
+                _video_budget=video_budget,
             ),
             history.native_history,
         ),

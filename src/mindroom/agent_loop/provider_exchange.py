@@ -22,7 +22,7 @@ _lock = Lock()
 
 def save_provider_exchange(run_id: str, messages: Sequence[Message]) -> None:
     """Keep only the opaque state of this paused run, never the source media or request messages."""
-    state = {message.id: message.provider_exchange for message in messages if message.provider_exchange is not None}
+    state = {message.id: message._provider_exchange for message in messages if message._provider_exchange is not None}
     if not state:
         return
     with _lock:
@@ -39,4 +39,4 @@ def restore_provider_exchange(run_id: str, messages: Sequence[Message]) -> None:
     if paused is not None and monotonic() < paused[0]:
         for message in messages:
             if message.id in paused[1]:
-                message.provider_exchange = paused[1][message.id]
+                message._provider_exchange = paused[1][message.id]

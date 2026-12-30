@@ -497,7 +497,7 @@ async def media_fallback_stream(  # noqa: C901, PLR0915 - keep one selective ret
             replace(
                 request,
                 messages=messages,
-                stamp_media_retry_route=inline_retry is not None or video_retry_route is not None,
+                stamp_inline_retry_route=inline_retry is not None or video_retry_route is not None,
             ),
         )
 

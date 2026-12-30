@@ -1400,7 +1400,7 @@ async def test_retired_native_video_replay_does_not_refund_paid_work(
     model = video_adapter(tmp_path, respond, "video-paid-work")
     prompt = Message(role="user", content="Inspect", videos=[Video(content=b"clip")])
     budget = VideoBudget() if run_owned else None
-    request = ModelRequest(messages=(prompt,), video_budget=budget)
+    request = ModelRequest(messages=(prompt,), _video_budget=budget)
     [answer] = [event.message async for event in model.stream(request) if isinstance(event, TurnCompleted)]
     trimmed = replace(request, messages=(replace(prompt, content="Trimmed"), answer))
     model.request_tokens(trimmed)
@@ -1569,7 +1569,7 @@ async def test_malformed_ordinary_arguments_do_not_retain_a_paid_native_exchange
 
     async def before_request(state: LoopState) -> SendRequest:
         if sent:
-            assert all(message.provider_exchange is None for message in state.messages)
+            assert all(message._provider_exchange is None for message in state.messages)
         return SendRequest()
 
     model = video_adapter(tmp_path, respond, "video-malformed-args", store=False)
@@ -1741,11 +1741,11 @@ async def test_native_video_warm_fork_and_sizing_follow_the_sent_prefix(  # noqa
     else:
         request = second_video_answer
         messages = list(request.messages)
-        owner = next(i for i, message in enumerate(messages) if message.provider_exchange is not None)
-        messages[owner] = replace(messages[owner], provider_exchange=None)
+        owner = next(i for i, message in enumerate(messages) if message._provider_exchange is not None)
+        messages[owner] = replace(messages[owner], _provider_exchange=None)
         if scenario == "evicted":
             prior = message_digest(messages[-1])
-            messages[-1] = replace(messages[-1], provider_exchange=None)
+            messages[-1] = replace(messages[-1], _provider_exchange=None)
             assert message_digest(messages[-1]) != prior
         request = replace(request, messages=messages)
 
@@ -1883,7 +1883,7 @@ async def test_native_video_calls_fail_closed_without_reading(
     budget = VideoBudget()
     request = ModelRequest(
         messages=[Message(role="user", content="Inspect", videos=[Video(content=b"original")])],
-        video_budget=budget,
+        _video_budget=budget,
     )
     if invalid in {"unknown", "incomplete"}:
         events = [event async for event in model.stream(request)]
@@ -2398,7 +2398,7 @@ async def test_native_view_file_read_survives_a_mixed_approval_round_trip(  # no
     assert unguarded == [True]
     assert clip.read_bytes() == original
     stored = _stored(tmp_path, paused)
-    assert all(message.provider_exchange is None for message in stored.messages)
+    assert all(message._provider_exchange is None for message in stored.messages)
     assert "video_read_call" not in json.dumps([message.to_dict() for message in stored.messages])
     if not intact:
         batch = next(

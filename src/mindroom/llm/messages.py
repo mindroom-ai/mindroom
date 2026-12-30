@@ -225,7 +225,7 @@ class Message:
     redacted_reasoning_content: str | None = None
     provider_data: dict[str, Any] | None = None
     # In-flight adapter continuation only; never serialized or copied to the history snapshot.
-    provider_exchange: ProviderExchange | None = field(default=None, repr=False, compare=False)
+    _provider_exchange: ProviderExchange | None = field(default=None, repr=False, compare=False)
     meta: MessageMeta = EMPTY_META
     metrics: MessageMetrics = field(default_factory=MessageMetrics)
     created_at: int = field(default_factory=_now)
@@ -234,7 +234,7 @@ class Message:
     # Standing owner instructions are reconstructed from journal authority, never serialized or replayed.
     ephemeral: bool = False
     # A process-only unread-tool-results packet, set by the fold owner before optional admission.
-    unread_results: bool = field(default=False, repr=False, compare=False)
+    _unread_results: bool = field(default=False, repr=False, compare=False)
     # An otherwise model-only prompt augmentation should not enter the next turn's history.
     history_content: str | None = field(default=None, repr=False)
     # Only the live batch's hooks need the typed file receipt; the stored message has its presentation text.
@@ -244,13 +244,13 @@ class Message:
     @property
     def provider_continuation_pending(self) -> bool:
         """Whether the provider's native results must go out before the turn can end or fold."""
-        return self.provider_exchange is not None and self.provider_exchange.pending
+        return self._provider_exchange is not None and self._provider_exchange.pending
 
     def project_tool_calls(self, calls: list[dict[str, Any]]) -> Message:
         """Apply a trusted tool-call projection, letting the adapter verify the turn it started from."""
         projected = replace(self, tool_calls=calls)
-        if self.provider_exchange is not None:
-            projected.provider_exchange = self.provider_exchange.project_turn(self, projected)
+        if self._provider_exchange is not None:
+            projected._provider_exchange = self._provider_exchange.project_turn(self, projected)
         return projected
 
     @property
@@ -269,13 +269,13 @@ class Message:
 
     def for_history(self) -> Message:
         """Snapshot the caller's message without its optional model-only augmentation."""
-        if self.history_content is None and self.provider_exchange is None:
+        if self.history_content is None and self._provider_exchange is None:
             return self
         return replace(
             self,
             content=self.content if self.history_content is None else self.history_content,
             history_content=None,
-            provider_exchange=None,
+            _provider_exchange=None,
         )
 
     def get_content_string(self) -> str:

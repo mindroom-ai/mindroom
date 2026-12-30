@@ -86,7 +86,7 @@ def audio_omission_boundary(model: ModelProvider, messages: Sequence[Message]) -
     native_video = model.capabilities.native_client_video
     limit = -1
     for index, message in enumerate(messages):
-        if native_video and message.provider_exchange is not None:
+        if native_video and message._provider_exchange is not None:
             break
         if message.role == "assistant":
             limit = index
@@ -168,8 +168,8 @@ def message_digest(message: Message, *, count_queued_notices: bool = False, omit
             return b""
         message = replace(message, provider_data=None, meta=EMPTY_META)
     fields = message.to_dict(for_identity=True)
-    if message.provider_exchange is not None:
-        fields["provider_exchange"] = message.provider_exchange.identity
+    if message._provider_exchange is not None:
+        fields["provider_exchange"] = message._provider_exchange.identity
     media: list[object] = []
     for kind, item in media_items(message):
         identity = item.id if kind == "audio" and (message.from_history or omit_audio) else _media_identity(item)
