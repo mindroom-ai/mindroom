@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import math
+import os
+import signal
 import sys
 from collections import Counter
 from contextlib import suppress
@@ -41,6 +43,7 @@ _CHILD_ENV = {
     "NUMEXPR_NUM_THREADS": "1",
 }
 _WORKER = Path(__file__).with_name("nemotron_worker.py").absolute()
+_WATCHDOG = _WORKER.parents[1] / "shell" / "parent_death_exec.py"
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,18 +73,14 @@ class _Placement:
 
 
 async def attribute_remote(model_dir: Path, clips: Sequence[RemoteClip]) -> dict[str, tuple[SpeechSegment, ...]]:
-    """Return validated splits, leaving all other lines unchanged; the single deadline includes worker launch."""
-    try:
-        async with asyncio.timeout(REMOTE_PASS_SECONDS):
-            chunks, placements = await run_blocking_until_complete(_pack, clips)
-            if not any(placed.clip.words and not placed.replayed for placed in placements):
-                return {}
-            frames = await _run_worker(model_dir, chunks)
-            if frames is None:
-                return {}
-            return await run_blocking_until_complete(_project, frames, placements)
-    except TimeoutError:
+    """Project the worker output under the caller's pass and retention deadlines."""
+    chunks, placements = await run_blocking_until_complete(_pack, clips)
+    if not any(placed.clip.words and not placed.replayed for placed in placements):
         return {}
+    frames = await _run_worker(model_dir, chunks)
+    if frames is None:
+        return {}
+    return await run_blocking_until_complete(_project, frames, placements)
 
 
 def _pack(clips: Sequence[RemoteClip]) -> tuple[list[_AudioChunk], list[_Placement]]:
@@ -115,12 +114,18 @@ async def _run_worker(model_dir: Path, chunks: Sequence[_AudioChunk]) -> bytes |
             sys.executable,
             "-I",
             "-B",
+            str(_WATCHDOG),
+            str(os.getpid()),
+            sys.executable,
+            "-I",
+            "-B",
             str(_WORKER),
             str(model_dir),
             env=_CHILD_ENV,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True,
         ),
     )
     try:
@@ -148,8 +153,9 @@ async def _reap(launch: asyncio.Task[asyncio.subprocess.Process]) -> None:
     with suppress(OSError):
         worker = await launch
         with suppress(ProcessLookupError):
-            if worker.returncode is None:
-                worker.kill()
+            # The watchdog was launched as the leader of this dedicated process group.
+            if worker.returncode is None and os.getpgid(worker.pid) == worker.pid:
+                os.killpg(worker.pid, signal.SIGKILL)
         if worker.stdin is not None:
             worker.stdin.close()
         await worker.communicate()

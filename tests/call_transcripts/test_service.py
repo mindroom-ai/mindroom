@@ -381,7 +381,13 @@ class World:
             config_provider=lambda: self.config,
             clock=self.clock,
         )
+        self.service.configure_remote_speakers(self.config)
         return self.service
+
+    def publish_config(self, config: Config) -> None:
+        """Publish settings explicitly, as the bound runtime does."""
+        self.config = config
+        self.service.configure_remote_speakers(config)
 
     async def tick(self) -> float:
         """Run one check, then let the Matrix writes it started finish; return the check's wait."""

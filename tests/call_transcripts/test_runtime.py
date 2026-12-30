@@ -916,6 +916,54 @@ async def _end_timed_capture(service: CallTranscriptService, clock: FakeClock, *
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["unbound", "rebound", "enabled"])
+async def test_suspended_external_join_cannot_acquire_new_audio_eligibility(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """A join may finish admission, but audio needs the binding that was eligible before its first await."""
+    paths, config, agent, _ = _private_capture(tmp_path)
+    config.calls.transcripts.nemotron_model_dir = None if change == "enabled" else "/model"
+    clock = FakeClock()
+    runtime = _capture_runtime(paths, config, {"assistant": agent}, clock)
+    runtime.config_provider = lambda: config
+    service = runtime.service()
+    assert service is not None
+    waiting, release = asyncio.Event(), asyncio.Event()
+    verify = service._external.verify
+
+    async def verify_then_wait(room_id: str, user_id: str, *, personal_only: bool | None = None) -> str | None:
+        assistant = await verify(room_id, user_id, personal_only=personal_only)
+        waiting.set()
+        await release.wait()
+        return assistant
+
+    # Pause after the actual Matrix checks, including the private consent check.
+    monkeypatch.setattr(service._external, "verify", verify_then_wait)
+    joining = asyncio.create_task(service.join(ROOM, ANN, source_kind="external", personal_only=True))
+    try:
+        async with asyncio.timeout(5):
+            await waiting.wait()
+            if change == "enabled":
+                config = config.model_copy(deep=True)
+                config.calls.transcripts.nemotron_model_dir = "/model"
+                runtime.apply_published_config(config)
+            else:
+                runtime.unbind()
+                if change == "rebound":
+                    _bind(runtime, config, {"assistant": agent})
+            release.set()
+            call = await joining
+        assert not service._remote_speech.collects(call.id, clock())
+    finally:
+        release.set()
+        joining.cancel()
+        await asyncio.gather(joining, return_exceptions=True)
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
 async def test_publishing_an_embedder_reload_immediately_discards_remote_audio(tmp_path: Path) -> None:
     """The new config retires both remote audio and the previous embedder's health writer before any await."""
     paths, config, agent, _ = _private_capture(tmp_path)
@@ -932,6 +980,7 @@ async def test_publishing_an_embedder_reload_immediately_discards_remote_audio(t
         service = runtime.service()
         assert service is not None
         call_id = await _end_timed_capture(service, clock, personal_only=True)
+        _bind(runtime, config, {"assistant": agent})
         assert service._remote_speech.collects(call_id, clock())
         publish_embedder_health_config(config)
         previous_writer = capture_embedder_health_recorder(config)

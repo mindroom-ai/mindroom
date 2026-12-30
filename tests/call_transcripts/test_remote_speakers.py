@@ -7,11 +7,11 @@ import sqlite3
 import threading
 from contextlib import closing
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from mindroom.call_transcripts import diarization
+from mindroom.call_transcripts import diarization, store
 from mindroom.call_transcripts.access import CallRefusedError, ExternalRoom
 from mindroom.call_transcripts.nemotron_worker import FRAME_SAMPLES
 from mindroom.call_transcripts.segments import SpeechResult
@@ -274,7 +274,7 @@ async def test_missing_or_failed_remote_evidence_posts_the_original_speech(
     """Neither lack of a configured model nor loss of coverage causes a gap or a diarization retry."""
     world, stt, worker = meeting
     if case == "default":
-        world.config = _config(None)
+        world.publish_config(_config(None))
     if case == "failed":
         worker.fail = True
     if case == "overflow":
@@ -344,8 +344,7 @@ async def test_inflight_attribution_is_fenced_by_lifecycle_and_fresh_privacy(
             elif event == "recheck":
                 worker.gate.set()
         elif event == "reload":
-            world.config = _config("/replacement/model")
-            world.service.configure_remote_speakers(world.config)
+            world.publish_config(_config("/replacement/model"))
         elif event == "disable":
             world.config = _config(enabled=False)
             world.service.cancel_writes()
@@ -360,7 +359,7 @@ async def test_inflight_attribution_is_fenced_by_lifecycle_and_fresh_privacy(
             assert not world.notes.transcripts
             assert world.store.lines(call.id) == []
         else:
-            world.config = _config()
+            world.publish_config(_config())
             await world.tick()
             [message] = world.room.transcripts
             assert [turn.remote_speaker for turn in message.transcript.turns] == [None]
@@ -424,7 +423,7 @@ async def test_confirmed_revocation_survives_cancellation_waiting_for_room_lock(
         assert world.store.lines(call.id) == []
 
         world.room.members.remove(BOB)
-        world.config = _config()
+        world.publish_config(_config())
         await world.tick()
         assert world.notes.transcripts == world.room.transcripts == []
     finally:
@@ -538,7 +537,7 @@ async def test_model_removed_during_preflight_never_starts_worker(
     try:
         await asyncio.wait_for(checking.wait(), 5)
         [settling] = world.service._settling.values()
-        world.config = _config(None)
+        world.publish_config(_config(None))
         release.set()
         await asyncio.wait_for(asyncio.wait([settling]), 5)
         assert not worker.started.is_set()
@@ -721,3 +720,106 @@ async def test_optional_split_write_failure_rolls_back_and_keeps_original_text(
     [message] = world.room.transcripts
     assert message.transcript == notes
     assert len(worker.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_cancelled_upload_keeps_the_clip_for_its_committed_line(
+    meeting: tuple[World, _TimedSTT, _Worker],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A lost upload response must not leave a hole in the media for the committed transcript."""
+    world, _, _ = meeting
+    call = await world.service.join(ROOM, ANN, source_kind="external")
+    world.clock.advance(6)
+    committed, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    add_speech = CallTranscriptStore.add_speech
+
+    def hold_ack(self: CallTranscriptStore, call_id: str, **kwargs: Any) -> StoredLine | None:  # noqa: ANN401
+        line = add_speech(self, call_id, **kwargs)
+        loop.call_soon_threadsafe(committed.set)
+        assert release.wait(5)
+        return line
+
+    with monkeypatch.context() as patch:
+        patch.setattr(CallTranscriptStore, "add_speech", hold_ack)
+        upload = asyncio.create_task(_remote_speech(world, call.id))
+        try:
+            await asyncio.wait_for(committed.wait(), 5)
+            upload.cancel()
+        finally:
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await upload
+    world.clock.advance(6)
+    await _remote_speech(world, call.id, seconds=5)
+    await world.service.leave(call.id, ANN)
+    await world.settled()
+    world.clock.advance(DELAY)
+    await world.tick()
+    [message] = world.room.transcripts
+    assert [(turn.remote_speaker, turn.text) for turn in message.transcript.turns] == [(1, "Hello! Hello!")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["queued", "in-transaction", "committed"])
+async def test_invalidated_split_write_preserves_only_accepted_rows(
+    meeting: tuple[World, _TimedSTT, _Worker],
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+) -> None:
+    """A retired lease vetoes writes before commit, but cancellation cannot undo an accepted commit."""
+    world, stt, _ = meeting
+    call = await world.service.join(ROOM, ANN, source_kind="external")
+    world.clock.advance(14)
+    stt.text = "Hello, Second? Back!"
+    original = await _remote_speech(world, call.id, seconds=12)
+    await world.service.leave(call.id, ANN)
+    await world.settled()
+    world.clock.advance(DELAY)
+    waiting, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    replace_remote = CallTranscriptStore.replace_remote_speech
+    insert_line = store._insert_line
+
+    def gate() -> None:
+        loop.call_soon_threadsafe(waiting.set)
+        assert release.wait(5)
+
+    def replace_at_gate(self: CallTranscriptStore, call_id: str, **kwargs: Any) -> list[StoredLine] | None:  # noqa: ANN401
+        if phase == "queued":
+            gate()
+        lines = replace_remote(self, call_id, **kwargs)
+        if phase == "committed":
+            gate()
+        return lines
+
+    def insert_at_gate(connection: sqlite3.Connection, line: StoredLine) -> bool:
+        inserted = insert_line(connection, line)
+        if line.id == original.id and line.remote_speaker is not None:
+            gate()
+        return inserted
+
+    monkeypatch.setattr(CallTranscriptStore, "replace_remote_speech", replace_at_gate)
+    if phase == "in-transaction":
+        monkeypatch.setattr(store, "_insert_line", insert_at_gate)
+    await world.service.tick()
+    [settling] = world.service._settling.values()
+    try:
+        await asyncio.wait_for(waiting.wait(), 5)
+        world.service.configure_remote_speakers(None)
+    finally:
+        release.set()
+        await asyncio.gather(settling, return_exceptions=True)
+    assert not world.room.transcripts
+    durable = world.store.lines(call.id)
+    if phase == "committed":
+        assert [line.remote_speaker for line in durable] == [1, 2, 1]
+        assert durable[0].id == original.id
+    else:
+        assert durable == [original]
+    world.room.failed_transcript_posts = 1  # Keep rows available to check their IDs after ordinary settlement.
+    await world.tick()
+    assert world.store.lines(call.id) == durable
+    [notes] = world.notes.transcripts
+    assert [turn.remote_speaker for turn in notes.turns] == [line.remote_speaker for line in durable]

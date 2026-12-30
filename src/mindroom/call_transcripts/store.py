@@ -17,8 +17,9 @@ from typing import TYPE_CHECKING, Literal, cast
 from mindroom.call_transcripts.segments import MAX_REMOTE_SPEAKER, SpeechResult, validated_segments
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import Callable, Iterator, Mapping, Sequence
     from pathlib import Path
+    from threading import Event
 
     from mindroom.call_transcripts.segments import SpeechSegment
 
@@ -353,10 +354,16 @@ class CallTranscriptStore:
         originals: Sequence[StoredLine],
         splits: Mapping[str, tuple[SpeechSegment, ...]],
         deadline: float,
+        retired: Event,
     ) -> list[StoredLine] | None:
         """Apply only validated splits to an unchanged, ended external transcript before its first send."""
-        with suppress(_SpeechBatchRefusedError), self._transaction(timeout=0) as connection:
-            connection.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+
+        def aborted() -> bool:
+            return retired.is_set() or time.monotonic() >= deadline
+
+        if aborted():
+            return None
+        with suppress(_SpeechBatchRefusedError), self._transaction(timeout=0, abort=aborted) as connection:
             call = connection.execute(
                 "SELECT 1 FROM calls WHERE id = ? AND source_kind = 'external' AND ended_at = ?"
                 " AND transcript_done_at IS NULL AND NOT privacy_revoked",
@@ -371,13 +378,11 @@ class CallTranscriptStore:
             if not splits.keys() <= remote.keys() or any(line.remote_speaker is not None for line in remote.values()):
                 return None
             # The chronological tie-break must survive restart: expand each original in place in row order.
-            updated = _expand_remote_splits(lines, splits, deadline=deadline)
+            updated = _expand_remote_splits(lines, splits, abort=aborted)
             connection.execute("DELETE FROM lines WHERE call_id = ?", (call_id,))
             for line in updated:
                 if not _insert_line(connection, line):
                     raise _SpeechBatchRefusedError
-            if time.monotonic() >= deadline:
-                raise _SpeechBatchRefusedError
             return updated
         return None
 
@@ -471,14 +476,29 @@ class CallTranscriptStore:
             connection.execute(statement, parameters)
 
     @contextmanager
-    def _transaction(self, *, timeout: float = 10) -> Iterator[sqlite3.Connection]:
+    def _transaction(
+        self,
+        *,
+        timeout: float = 10,
+        abort: Callable[[], bool] | None = None,
+    ) -> Iterator[sqlite3.Connection]:
         """Run the block as one write transaction, committing when it exits normally."""
         with closing(self._connect(timeout=timeout)) as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
-                yield connection
+                if abort is not None:
+                    connection.set_progress_handler(abort, 1000)
+                try:
+                    yield connection
+                finally:
+                    if abort is not None:
+                        connection.set_progress_handler(None, 0)
+                # The last check is the commit decision; nothing can interrupt COMMIT once accepted.
+                if abort is not None and abort():
+                    raise _SpeechBatchRefusedError  # noqa: TRY301 - the veto rolls back like any write failure
             except BaseException:
-                connection.execute("ROLLBACK")
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
                 raise
             connection.execute("COMMIT")
 
@@ -561,7 +581,7 @@ def _expand_remote_splits(
     lines: Sequence[StoredLine],
     splits: Mapping[str, tuple[SpeechSegment, ...]],
     *,
-    deadline: float,
+    abort: Callable[[], bool],
 ) -> list[StoredLine]:
     ordered = sorted(lines, key=lambda line: line.said_at)
     updated = []
@@ -571,7 +591,7 @@ def _expand_remote_splits(
             continue
         assert line.text is not None
         validated = validated_segments(SpeechResult(line.text, segments), seconds=line.seconds, allow_untimed=True)
-        if time.monotonic() >= deadline or not validated or " ".join(s.text for s in validated) != line.text:
+        if abort() or not validated or " ".join(s.text for s in validated) != line.text:
             raise _SpeechBatchRefusedError
         if index + 1 < len(ordered) and line.said_at + validated[-1].start_ms / 1000 > ordered[index + 1].said_at:
             updated.append(line)  # A split must not insert a later upload between this upload's words.

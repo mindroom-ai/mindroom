@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import io
+import os
+import signal
 import struct
 import sys
 import wave
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
@@ -189,7 +193,11 @@ def test_worker_scores_all_valid_logits_and_rejects_a_nonprefix_mask() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["timeout", "cancel-during-launch", "oversized", "invalid-channel", "valid-long"])
-async def test_worker_deadline_and_cancellation_reap_the_child(monkeypatch: pytest.MonkeyPatch, action: str) -> None:
+async def test_worker_deadline_and_cancellation_reap_the_child(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+) -> None:
     """Use a lightweight real process to prove framing, bounded reply, launch cancellation and reaping."""
     create = asyncio.create_subprocess_exec
     launched = asyncio.Event()
@@ -211,6 +219,9 @@ async def test_worker_deadline_and_cancellation_reap_the_child(monkeypatch: pyte
             "valid-long": "sys.stdout.buffer.write(bytes([1]) * 360_008)",
         }[action]
     )
+    stand_in = tmp_path / "worker.py"
+    stand_in.write_text(script, encoding="utf-8")
+    monkeypatch.setattr(diarization, "_WORKER", stand_in)
 
     async def spawn(
         *argv: str,
@@ -218,11 +229,19 @@ async def test_worker_deadline_and_cancellation_reap_the_child(monkeypatch: pyte
         stdin: int,
         stdout: int,
         stderr: int,
+        start_new_session: bool,
     ) -> asyncio.subprocess.Process:
         assert argv[:2] == (sys.executable, "-I")
         assert argv[-1] == "/model"
         assert env["HF_HUB_OFFLINE"] == "1"
-        process = await create(sys.executable, "-I", "-c", script, env=env, stdin=stdin, stdout=stdout, stderr=stderr)
+        process = await create(
+            *argv,
+            env=env,
+            stdin=stdin,
+            stdout=stdout,
+            stderr=stderr,
+            start_new_session=start_new_session,
+        )
         processes.append(process)
         launched.set()
         if action == "cancel-during-launch":
@@ -244,3 +263,59 @@ async def test_worker_deadline_and_cancellation_reap_the_child(monkeypatch: pyte
         assert await task == (b"\x01" * 360_008 if action == "valid-long" else None)
     [process] = processes
     assert process.returncode is not None
+
+
+@pytest.mark.asyncio
+async def test_worker_exits_after_parent_only_sigkill_even_after_eof(tmp_path: Path) -> None:
+    """The real launcher must stop the worker even after it has consumed the entire audio pipe."""
+    worker = tmp_path / "worker.py"
+    witness = tmp_path / "worker.lock"
+    witness.touch()
+    worker.write_text(
+        "import fcntl, os, sys, time\n"
+        "assert sys.stdin.buffer.read().endswith(b'synthetic audio')\n"
+        "with open(sys.argv[1], 'w') as witness:\n"
+        "    fcntl.flock(witness, fcntl.LOCK_EX)\n"
+        "    print(os.getpid(), file=witness, flush=True)\n"
+        "    time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    parent = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-I",
+        "-B",
+        "-c",
+        "import asyncio, sys; from pathlib import Path; from mindroom.call_transcripts import diarization as d; "
+        "d._WORKER = Path(sys.argv[1]); "
+        "asyncio.run(d._run_worker(Path(sys.argv[2]), [d._AudioChunk(b'synthetic audio', 1280, 0)]))",
+        str(worker),
+        str(witness),
+    )
+    pid = None
+    with witness.open(encoding="utf-8") as held:
+
+        def exited() -> bool:
+            try:
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            return True
+
+        try:
+            async with asyncio.timeout(5):
+                while not (ready := witness.read_text(encoding="utf-8").strip()):  # noqa: ASYNC110 - local witness
+                    await asyncio.sleep(0.01)
+                pid = int(ready)
+            parent.kill()  # Kill only the serving process, not its worker or group.
+            assert await asyncio.wait_for(parent.wait(), 5) == -signal.SIGKILL
+
+            async with asyncio.timeout(2):
+                while not exited():  # noqa: ASYNC110 - process exit releases the witness lock
+                    await asyncio.sleep(0.01)
+        finally:
+            if parent.returncode is None:
+                parent.kill()
+                await asyncio.wait_for(parent.wait(), 5)
+            if pid is not None and not exited():
+                with suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)

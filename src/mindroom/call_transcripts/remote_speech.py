@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Event
 from typing import TYPE_CHECKING
 
 from mindroom.background_tasks import wait_for_future_until_complete
@@ -48,13 +49,19 @@ class RemoteSpeech:
         self._pending: dict[str, _Capture] = {}
         self._active: tuple[str, float, asyncio.Task[_Splits]] | None = None
         self._used = 0
+        # One lease per enabled binding, shared with admission and SQLite. Retiring it is irreversible.
+        self.lease: Event | None = None
 
     def configure(self, config: Config | None) -> bool:
         """Invalidate retained audio and running work on config change or unbind, returning whether it changed."""
         settings = None if config is None else config.calls.transcripts
         directory = settings.nemotron_model_dir if settings is not None and settings.enabled else None
+        config = config if directory is not None else None
         if config is self._config and directory == self._directory:
             return False
+        if self.lease is not None:
+            self.lease.set()
+        self.lease = Event() if directory is not None else None
         for call_id in list(self._pending):
             self.discard(call_id)
         if self._active is not None:
@@ -62,10 +69,10 @@ class RemoteSpeech:
         self._config, self._directory = config, directory
         return True
 
-    def begin(self, call_id: str, now: float) -> None:
+    def begin(self, call_id: str, now: float, lease: Event | None) -> None:
         """Admit a new external call only; an abandoned capture is never recreated by later speech."""
         self.expire(now)
-        if self._directory is not None and len(self._pending) < _MAX_CALLS:
+        if lease is not None and not lease.is_set() and len(self._pending) < _MAX_CALLS:
             self._pending[call_id] = _Capture(now + _LIVE_RETENTION)
 
     def end(self, call_id: str, ended_at: float) -> None:

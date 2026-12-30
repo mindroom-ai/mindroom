@@ -65,15 +65,15 @@ class CallTranscriptsRuntimeCoordinator:
 
     def bind_if_ready(self, config: Config, bots: Mapping[str, AgentBot]) -> None:
         """Start the loop, and read and post through the running bots while call transcripts are on."""
-        self._loop.start()
-        self.apply_published_config(config)
         self._bound = config.calls.transcripts.enabled and any(bot.running for bot in bots.values())
+        self.apply_published_config(config)
+        self._loop.start()
 
     def apply_published_config(self, config: Config) -> None:
         """Invalidate retained media and stop disabled writes as soon as the new config is published."""
         if self._service is not None:
             if config.calls.transcripts.enabled:
-                self._service.configure_remote_speakers(config)
+                self._service.configure_remote_speakers(config if self._bound else None)
             else:
                 # Writes under way stop now, and none is sent while call transcripts are off.
                 self._service.cancel_writes()
@@ -157,6 +157,7 @@ class CallTranscriptsRuntimeCoordinator:
                 config_provider=self.config_provider,
                 clock=self.clock,
             )
+            self.apply_published_config(self.config_provider())
         return self._service
 
     async def _has_personal_record(self, room_id: str) -> bool:

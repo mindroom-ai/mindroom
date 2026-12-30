@@ -32,6 +32,7 @@ from mindroom.voice.wav import WavError, wav_seconds
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
+    from threading import Event
 
     from mindroom.call_transcripts.hints import NameLookup
     from mindroom.call_transcripts.segments import SpeechResult
@@ -447,6 +448,7 @@ class CallTranscriptService:
         check_in = live if live is not None and live.source_kind == "native" else None
         assert not personal_only or source_kind == "external"
         assistant = None
+        lease = self._remote_speech.lease
         if source_kind == "external":
             assistant = await self._external.verify(room_id, user_id, personal_only=personal_only)
             may_post = True  # External admission has already checked both writers.
@@ -476,8 +478,7 @@ class CallTranscriptService:
             await asyncio.to_thread(self._store.record_presence, call.id, user_id, at=now)
             if started:
                 if source_kind == "external":
-                    self.configure_remote_speakers(self._config_provider())
-                    self._remote_speech.begin(call.id, now)
+                    self._remote_speech.begin(call.id, now, lease)
                 logger.info("call_transcript_call_started", room_id=room_id, call_id=call.id)
             self._settle(call, now)
             return _call_view(call, await self._present(call, now))
@@ -574,7 +575,6 @@ class CallTranscriptService:
                     user for user, checked_in_at in present.items() if now - checked_in_at <= _PRESENCE_SECONDS
                 )
                 prompt = participant_prompt(user_id, active, name_for)
-            self.configure_remote_speakers(self._config_provider())
             word_times = speaker_role == "remote" and self._remote_speech.collects(call.id, now)
             self._speaking.append(call.id)
         try:
@@ -626,10 +626,14 @@ class CallTranscriptService:
                         text=result.text,
                         speaker_role=speaker_role,
                     )
-                line = await run_coroutine_until_complete(write)
-                if word_times and line is not None and result is not None and not segments:
-                    self.configure_remote_speakers(self._config_provider())
-                    self._remote_speech.retain(RemoteClip(line, audio, result.words), self._clock())
+
+                async def commit_and_retain() -> StoredLine | None:
+                    line = await write
+                    if word_times and line is not None and result is not None and not segments:
+                        self._remote_speech.retain(RemoteClip(line, audio, result.words), self._clock())
+                    return line
+
+                line = await run_coroutine_until_complete(commit_and_retain())
         finally:
             # In flight through the whole commit, even if the upload request is cancelled during the write.
             self._speaking.remove(call.id)
@@ -723,7 +727,6 @@ class CallTranscriptService:
         calls, and starts each call's writes in its one task, so no slow write holds up another call or the next check.
         Returns the seconds to wait before the next tick: at most 15, less when a transcript message falls due sooner.
         """
-        self.configure_remote_speakers(self._config_provider())
         self._remote_speech.expire(self._clock())
         due: list[float] = []
         for call in await asyncio.to_thread(self._store.calls):
@@ -746,7 +749,6 @@ class CallTranscriptService:
         is given up, deleting the call's lines; finished calls are forgotten. Nothing else changes, so calls carry on
         once call transcripts are back on. A call that cannot be checked is logged, and the others still are.
         """
-        self.configure_remote_speakers(None)
         for call in await asyncio.to_thread(self._store.calls):
             try:
                 await self._check_while_off(call)
@@ -773,17 +775,15 @@ class CallTranscriptService:
         )
 
     def configure_remote_speakers(self, config: Config | None) -> None:
-        """Invalidate stale optional attempts on config changes or unbind, without cancelling ordinary settlement."""
-        if self._remote_speech.configure(config) and self._remote_speaker_passes:
+        """Apply the runtime's effective binding; only it can grant eligibility, never the live config reader."""
+        if self._remote_speech.configure(config):
+            # Only pre-notes work is optional. Paid notes and a confirmed revocation have their own lifetimes.
             for task in self._remote_speaker_passes:
                 task.cancel()
-            # An in-flight pass can itself observe the new config before it would next suspend.
-            if asyncio.current_task() in self._remote_speaker_passes:
-                raise asyncio.CancelledError
 
     def cancel_writes(self) -> None:
         """Cancel the calls' Matrix writes in progress at once: each is made after the next start, and posted once."""
-        self.configure_remote_speakers(None)
+        self._remote_speech.configure(None)
         for task in self._settling.values():
             task.cancel()
 
@@ -1146,8 +1146,8 @@ class CallTranscriptService:
 
     async def _with_remote_speakers(self, call: StoredCall, lines: list[StoredLine]) -> list[StoredLine]:
         """Authorize external settlement, scoping lifecycle cancellation to the optional pre-notes attempt."""
-        self.configure_remote_speakers(self._config_provider())
-        if not self._remote_speech.collects(call.id, self._clock()):
+        lease = self._remote_speech.lease
+        if lease is None or not self._remote_speech.collects(call.id, self._clock()):
             await self._external.require(call)
             return lines
         # Cover both Matrix checks, not just inference: invalidation is not a failed write.
@@ -1155,11 +1155,16 @@ class CallTranscriptService:
         assert owner is not None
         self._remote_speaker_passes.add(owner)
         try:
-            return await self._run_remote_speaker_pass(call, lines)
+            return await self._run_remote_speaker_pass(call, lines, lease)
         finally:
             self._remote_speaker_passes.discard(owner)
 
-    async def _run_remote_speaker_pass(self, call: StoredCall, lines: list[StoredLine]) -> list[StoredLine]:
+    async def _run_remote_speaker_pass(
+        self,
+        call: StoredCall,
+        lines: list[StoredLine],
+        lease: Event,
+    ) -> list[StoredLine]:
         """Authorize external settlement, with a bounded optional speaker pass outside the room lock."""
         assert call.ended_at is not None
         loop = asyncio.get_running_loop()
@@ -1168,8 +1173,6 @@ class CallTranscriptService:
         try:
             await self._external.require(call, deadline=deadline)
             async with asyncio.timeout_at(deadline):
-                # A config published during preflight invalidates the old capture before infer can consume it.
-                self.configure_remote_speakers(self._config_provider())
                 splits = await self._remote_speech.infer(call.id, lines, self._clock)
             if splits is None:
                 return lines  # No inference ran; the preflight already authorized ordinary publication.
@@ -1187,7 +1190,6 @@ class CallTranscriptService:
             return lines
         try:
             async with asyncio.timeout_at(deadline) as budget, self._room_lock(call.room_id):
-                self.configure_remote_speakers(self._config_provider())
                 fresh = await self._external.require_unrevoked(call)
                 if not self._transcript_due(fresh, self._clock()) or _past_a_day(fresh, self._clock()):
                     return lines
@@ -1203,6 +1205,7 @@ class CallTranscriptService:
                         originals=lines,
                         splits=splits,
                         deadline=store_deadline,
+                        retired=lease,
                     ),
                 )
                 return lines if updated is None else updated
