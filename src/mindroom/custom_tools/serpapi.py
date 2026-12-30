@@ -8,9 +8,8 @@ from urllib.parse import quote, quote_plus
 
 import serpapi
 
-from mindroom.logging_config import get_logger
+from mindroom.logging_config import get_logger, text_shape
 from mindroom.tool_system.authoring import Toolkit, tool
-from mindroom.tool_system.logging_text import text_log_field
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -81,7 +80,7 @@ class SerpApiTools(Toolkit):
             return "Please provide a query to search for"
 
         try:
-            logger.info("Searching via SerpApi", engine=engine, **text_log_field("query", query))
+            logger.info("Searching via SerpApi", engine=engine, query_shape=text_shape(query))
             results = search_cls({**params, "api_key": self.api_key}).get_dict()
             filtered_results = {output_key: results.get(source_key, "") for output_key, source_key in result_keys}
         except Exception as exc:

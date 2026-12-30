@@ -492,9 +492,8 @@ def log_reply_error(
     runtime_paths: RuntimePaths | None = None,
     model_label: str | None = None,
     provider: str | None = None,
-    shape_only: bool = False,
 ) -> _ReplyErrorInfo:
-    """Log ``agent_error`` and describe the reply; team logs keep only the shape of the error text."""
+    """Log the reply failure without its message and return the error info shown to the requester."""
     if isinstance(error, AIPolicyError):
         return describe_reply_error(error)  # The gate already logged the block.
     provider_error = error if isinstance(error, ProviderError) else None
@@ -507,7 +506,7 @@ def log_reply_error(
         error_code=provider_error.code if provider_error else None,
         status_code=provider_error.status_code if provider_error else None,
         provider=provider_error.provider if provider_error else None,
-        **({"error_shape": text_shape(str(error))} if shape_only else {"error": repr(error)}),
+        error_shape=text_shape(str(error)),
     )
 
     return describe_reply_error(

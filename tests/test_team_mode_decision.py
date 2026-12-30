@@ -23,6 +23,7 @@ from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig, RouterConfig
 from mindroom.judgment.typesafe import _PINNED_MODEL
 from mindroom.llm.errors import ProviderError
+from mindroom.llm.request_context import bind_logging_config
 from mindroom.matrix.identity import MatrixID
 from mindroom.teams.formation import (
     TeamOutcome,
@@ -172,12 +173,14 @@ class TestSelectAdHocTeamMode:
     """Test the AI-powered execution-time team mode selection."""
 
     @pytest.mark.asyncio
-    async def test_select_team_mode_coordinate(self, mock_config, monkeypatch: pytest.MonkeyPatch):
-        """Test AI correctly identifies coordination tasks (different subtasks)."""
-        reasoning = "Invented mode explanation: 猫"
+    @pytest.mark.parametrize("opt_in", [False, True])
+    async def test_select_team_mode_coordinate(self, mock_config, monkeypatch: pytest.MonkeyPatch, opt_in: bool):
+        """The ad hoc decision is unchanged, but its reasoning is available only with published opt-in."""
+        reasoning = "Invented mode explanation api_key=mode-secret"
+        mock_config.debug.log_llm_requests = opt_in
         model = _mode_model("coordinate", reasoning)
         install_model_providers(monkeypatch, {"default": model})
-        with capture_logs() as logs:
+        with bind_logging_config(lambda: mock_config), capture_logs() as logs:
             result = await _select_team_mode_for_test(
                 "Send me an email then call me",
                 ["email", "phone"],
@@ -186,14 +189,19 @@ class TestSelectAdHocTeamMode:
 
         assert result == TeamMode.COORDINATE
         assert len(model.requests) == 1
-        assert [log for log in logs if log["event"] == "team_mode_decided"] == [
-            {
-                "event": "team_mode_decided",
-                "log_level": "info",
-                "mode": "coordinate",
-                "reasoning_shape": {"chars": len(reasoning), "lines": 1, "triple_backticks": 0, "ascii": False},
-            },
-        ]
+        [decision] = [log for log in logs if log["event"] == "team_mode_decided"]
+        assert "mode-secret" not in repr(decision)
+        if opt_in:
+            assert decision["reasoning_text"] == "Invented mode explanation api_key=***redacted***"
+            assert "reasoning_shape" not in decision
+        else:
+            assert decision["reasoning_shape"] == {
+                "chars": len(reasoning),
+                "lines": 1,
+                "triple_backticks": 0,
+                "ascii": True,
+            }
+            assert "Invented mode explanation" not in repr(decision)
 
     @pytest.mark.asyncio
     async def test_select_team_mode_collaborate(self, mock_config, monkeypatch: pytest.MonkeyPatch):

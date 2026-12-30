@@ -388,6 +388,51 @@ class TestAgentBot(AgentBotTestBase):
         team_stream.assert_not_called()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("removed", [False, True])
+    async def test_configured_team_logging_keeps_its_original_kind_after_lock(
+        self,
+        tmp_path: Path,
+        *,
+        removed: bool,
+    ) -> None:
+        """A disappeared configured team cannot use the ad hoc team's text permission."""
+        config = _configured_team_test_config(tmp_path)
+        config.debug.log_llm_requests = True
+        paths = runtime_paths_for(config)
+        persist_entity_accounts(config, paths)
+        bot = make_test_agent_bot(_configured_team_user(config, paths), orchestrator=ready_runtime(config, paths))
+        bot.client = _make_matrix_client_mock()
+        runner = unwrap_extracted_collaborator(bot._response_runner)
+        stream = scripted_team_stream("Invented team response")
+
+        def change_config() -> None:
+            if removed:
+                del config.teams["support_team"]
+
+        with patch_response_runner_module(
+            typing_indicator=_noop_typing_indicator,
+            should_use_streaming=AsyncMock(return_value=False),
+            team_response_stream=stream,
+        ):
+            await runner.generate_owner_response(
+                ResponseRequest(
+                    sources=ResponseSources(
+                        pending_event_ids=("$team-root",),
+                        logical_source_event_ids=("$team-root",),
+                    ),
+                    thread_history=[],
+                    user_id="@user:localhost",
+                    prompt="Invented team request",
+                    response_envelope=_hook_envelope(body="Invented team request", source_event_id="$team-root"),
+                    scheduled_model="default",
+                    on_lifecycle_lock_acquired=change_config,
+                ),
+            )
+
+        spec, _ctx = stream.call_args.args
+        assert spec.allow_text_logs is not removed
+
+    @pytest.mark.asyncio
     async def test_scheduled_model_overrides_coordinator_and_members(
         self,
         mock_agent_user: AgentMatrixUser,

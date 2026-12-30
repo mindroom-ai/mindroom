@@ -242,7 +242,7 @@ async def test_agent_post_delivery_failure_settles_error_outcome(tmp_path: Path)
     # The turn's record keeps the real attempt id on raising paths.
     assert effect_response_outcomes[0].response_run_id == "run-attempt-1"
     events = {event["event"]: event for event in logs}
-    assert events["agent_error"]["error"] == repr(error)
+    assert str(error) not in repr(events["agent_error"])
     generation = events["Error during response generation"]
     delivery = events["Error in response delivery"]
     assert generation["error_frames"]

@@ -447,6 +447,9 @@ class _TeamResponseRequest:
 
     member_names: tuple[str, ...]
     team_mode: str
+    # The original kind, before the lock or payload preparation can see a different configuration.
+    configured_team_name: str | None = None
+    allow_text_logs: bool = True
 
 
 @dataclass(frozen=True)
@@ -731,11 +734,7 @@ class ResponseRunner:
                                 and (request.disposition is None or request.disposition.fixed_reply is None)
                                 else None
                             ),
-                            locked_operation=lambda: self._run_locked_ending_span(
-                                request,
-                                locked_operation,
-                                response_kind=response_kind,
-                            ),
+                            locked_operation=lambda: self._run_locked_ending_span(request, locked_operation),
                             signal_queued_message=signal_queued_message and not request.allows_no_report,
                             notices=request.notices,
                             mid_turn_mode=request.mid_turn_mode,
@@ -778,8 +777,6 @@ class ResponseRunner:
         self,
         request: ResponseRequest,
         locked_operation: Callable[[], Awaitable[SourceFate]],
-        *,
-        response_kind: str,
     ) -> SourceFate:
         """Run the locked response, ending a span it left running before the conversation lock is released.
 
@@ -794,13 +791,7 @@ class ResponseRunner:
             # A process stop leaves the span live for the next bot to take over.
             if handle is not None and not handle.exited and not current_task_is_process_shutdown():
                 await run_coroutine_until_complete(
-                    self._exit_span_on_error(
-                        handle,
-                        error,
-                        target=target,
-                        contact_turn=request.contact is not None,
-                        response_kind=response_kind,
-                    ),
+                    self._exit_span_on_error(handle, error, target=target, contact_turn=request.contact is not None),
                 )
             if isinstance(error, _PostLockRequestPreparationError) and handle is not None and handle.exited:
                 return Owned()
@@ -844,7 +835,6 @@ class ResponseRunner:
         *,
         target: MessageTarget,
         contact_turn: bool,
-        response_kind: str,
     ) -> None:
         """End a span whose locked response raised before ending it."""
         gateway = self.deps.delivery_gateway
@@ -876,7 +866,6 @@ class ResponseRunner:
                 runtime_paths=self.deps.runtime_paths,
                 model_label=model_label,
                 provider=provider,
-                shape_only=response_kind == "team",
             )
             error_text = info.plain_text
             error_info = info.to_wire()
@@ -1953,11 +1942,20 @@ class ResponseRunner:
         *,
         member_names: Sequence[str],
         team_mode: str,
+        configured_team: bool | None = None,
+        allow_text_logs: bool = True,
     ) -> SourceFate:
         """Generate a team response of ``member_names`` with lifecycle locking and queued-message state."""
+        if configured_team is None:
+            configured_team = self.deps.agent_name in self.deps.runtime.config.teams
         return await self._run_team_turn(
             request,
-            _TeamResponseRequest(member_names=tuple(member_names), team_mode=team_mode),
+            _TeamResponseRequest(
+                member_names=tuple(member_names),
+                team_mode=team_mode,
+                configured_team_name=self.deps.agent_name if configured_team else None,
+                allow_text_logs=allow_text_logs,
+            ),
         )
 
     async def deliver_fixed_reply(self, request: ResponseRequest, reply: FixedReply) -> SourceFate:
@@ -2325,6 +2323,7 @@ class ResponseRunner:
                     self.deps.runtime.config,
                     self.deps.runtime_paths,
                     fallback_mode=fallback_mode,
+                    allow_text_logs=team.allow_text_logs and team.configured_team_name is None,
                 )
             return replace(team, team_mode=mode.value)
         return team
@@ -2430,6 +2429,7 @@ class ResponseRunner:
             configured_team_name=configured_team_name,
             response_sender_id=self.deps.matrix_full_id,
             allow_standalone_no_report=request.silent_schedule is not None,
+            allow_text_logs=team.allow_text_logs and team.configured_team_name == configured_team_name,
         )
         # Team entries refine entity_label to the materialized team label and
         # append the knowledge-availability enrichment before the turn runs.

@@ -5,7 +5,7 @@ from __future__ import annotations
 import inspect
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import wraps
 from threading import Lock
 from typing import TYPE_CHECKING, Protocol, Self, cast
@@ -65,9 +65,6 @@ class AIPolicyScope:
     label: str
     # Names are kept only in process, so retained work can check the new config.
     principals: tuple[str, ...] = ()
-    # Keep team provenance separate from the human-readable label (an ad hoc team has no configured name).
-    team_rosters: tuple[tuple[str | None, tuple[str, ...]], ...] = ()
-    logging_attribution_incomplete: bool = False
 
 
 type _Scope = AbstractContextManager[None]
@@ -100,13 +97,7 @@ def rebind_ai_policy_scope(scope: AIPolicyScope | None) -> Iterator[None]:
     if (outer := current_ai_policy_scope()) is not None:
         allowed = intersect_allowlists(outer.allowed, scope.allowed)
         label = " ∩ ".join(dict.fromkeys((outer.label, scope.label))) if allowed != outer.allowed else outer.label
-        scope = AIPolicyScope(
-            allowed,
-            label,
-            tuple(dict.fromkeys((*outer.principals, *scope.principals))),
-            tuple(dict.fromkeys((*outer.team_rosters, *scope.team_rosters))),
-            outer.logging_attribution_incomplete or scope.logging_attribution_incomplete,
-        )
+        scope = AIPolicyScope(allowed, label, tuple(dict.fromkeys((*outer.principals, *scope.principals))))
     token = _POLICY_SCOPE.set(scope)
     try:
         yield
@@ -119,10 +110,9 @@ def _narrow_ai_policy_scope(
     *,
     label: str,
     principals: tuple[str, ...] = (),
-    team_rosters: tuple[tuple[str | None, tuple[str, ...]], ...] = (),
 ) -> _Scope:
     """Bind an additional ceiling and remember its owners for live in-process checks."""
-    return rebind_ai_policy_scope(AIPolicyScope(intersect_allowlists(tags), label, principals, team_rosters))
+    return rebind_ai_policy_scope(AIPolicyScope(intersect_allowlists(tags), label, principals))
 
 
 def _principal_allowlist(config: Config, names: Sequence[str]) -> frozenset[str] | None:
@@ -154,16 +144,11 @@ def refresh_active_ai_policy_scope(config: Config) -> _Scope:
     return _narrow_ai_policy_scope(_principal_allowlist(config, scope.principals), label=scope.label)
 
 
-@contextmanager
-def agent_ai_policy_scope(config: Config, agent_name: str) -> Iterator[None]:
+def agent_ai_policy_scope(config: Config, agent_name: str) -> _Scope:
     """Bind the agent's allowlist from the supplied live configuration."""
     if (agent := config.agents.get(agent_name)) is None:
-        outer = current_ai_policy_scope()
-        scope = rebind_ai_policy_scope(replace(outer, logging_attribution_incomplete=True) if outer else None)
-    else:
-        scope = _narrow_ai_policy_scope(agent.allow_ai_tags, label=f"agents.{agent_name}", principals=(agent_name,))
-    with scope:
-        yield
+        return rebind_ai_policy_scope(None)
+    return _narrow_ai_policy_scope(agent.allow_ai_tags, label=f"agents.{agent_name}", principals=(agent_name,))
 
 
 @contextmanager
@@ -204,13 +189,11 @@ def subagent_widens_ai_policy_scope(config: Config, caller_name: str, agent_name
 
 def team_ai_policy_scope(config: Config, member_names: Sequence[str], *, team_name: str | None = None) -> _Scope:
     """Bind the intersection of the participating members' live allowlists."""
-    roster = tuple(member_names)
-    label = f"teams.{team_name}" if team_name else ", ".join(roster)
+    label = f"teams.{team_name}" if team_name else ", ".join(member_names)
     return _narrow_ai_policy_scope(
-        _principal_allowlist(config, roster),
+        _principal_allowlist(config, member_names),
         label=label,
-        principals=roster,
-        team_rosters=((team_name, roster),),
+        principals=tuple(member_names),
     )
 
 

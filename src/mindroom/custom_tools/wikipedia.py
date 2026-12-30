@@ -7,9 +7,8 @@ import json
 import wikipedia
 from wikipedia.exceptions import DisambiguationError
 
-from mindroom.logging_config import get_logger
+from mindroom.logging_config import get_logger, text_shape
 from mindroom.tool_system.authoring import Toolkit, tool
-from mindroom.tool_system.logging_text import text_log_field
 
 __all__ = ["WikipediaTools"]
 
@@ -41,7 +40,7 @@ class WikipediaTools(Toolkit):
             Relevant documents from wikipedia.
 
         """
-        logger.info("Searching Wikipedia", **text_log_field("query", query))
+        logger.info("Searching Wikipedia", query_shape=text_shape(query))
         try:
             content = wikipedia.summary(query, auto_suggest=self.auto_suggest)
         except DisambiguationError as exc:

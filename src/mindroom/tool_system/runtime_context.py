@@ -16,7 +16,7 @@ from mindroom.hooks.context import CustomEventContext, HookBindings, HookContext
 from mindroom.hooks.execution import emit, judgment_observation
 from mindroom.hooks.types import validate_event_name
 from mindroom.judgment.observation import bind_judgment_observer
-from mindroom.llm.request_context import current_logging_config, has_bound_logging_config
+from mindroom.llm.request_context import current_logging_config
 from mindroom.logging_config import get_logger
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.context_bound_streams import context_bound_async_stream
@@ -99,7 +99,6 @@ __all__ = [
     "live_config_context",
     "live_plugins",
     "live_runtime_config",
-    "logging_attribution_incomplete",
     "logging_runtime_config",
     "member_tool_scope",
     "note_call_cancelled_never_ran",
@@ -217,8 +216,6 @@ class ToolRuntimeContext:
     _delegated_child: bool | None = field(default=None, kw_only=True, repr=False, compare=False)
     # Background gateways keep the normal worker even when their durable owner belongs to a thread.
     _background_worker: bool = field(default=False, kw_only=True, repr=False, compare=False)
-    # Rebuilt Matrix contexts have no original team roster, even after a child rebinds its worker.
-    _logging_attribution_incomplete: bool = field(default=False, kw_only=True, repr=False, compare=False)
     # Vetted fork parent ``(room_id, thread_id)`` scopes loaded into this turn's history.
     fork_parent_scopes: frozenset[tuple[str, str]] = frozenset()
     automation_origin: str | None = None
@@ -638,11 +635,7 @@ class ToolRuntimeSupport:
             agent_name=identity.agent_name,
             correlation_id=correlation_id,
         )
-        return (
-            replace(context, _background_worker=True, _logging_attribution_incomplete=True)
-            if context is not None
-            else None
-        )
+        return replace(context, _background_worker=True) if context is not None else None
 
     def build_turn_context(
         self,
@@ -792,18 +785,9 @@ def live_runtime_config() -> Config | None:
     return provider() if provider is not None else None
 
 
-def logging_runtime_config(*, fallback_if_unpublished: bool = True) -> Config | None:
+def logging_runtime_config() -> Config | None:
     """Read the current logging policy without changing which config authorizes the operation."""
-    published = current_logging_config()
-    if published is not None or (not fallback_if_unpublished and has_bound_logging_config()):
-        return published
-    return live_runtime_config()
-
-
-def logging_attribution_incomplete() -> bool:
-    """Whether the current Matrix context was rebuilt without its original attribution."""
-    context = get_tool_runtime_context()
-    return context is not None and context._logging_attribution_incomplete
+    return current_logging_config() or live_runtime_config()
 
 
 def require_tool_runtime_context() -> ToolRuntimeContext:

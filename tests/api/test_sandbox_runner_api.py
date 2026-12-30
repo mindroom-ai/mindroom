@@ -26,10 +26,8 @@ from typing import TYPE_CHECKING, Any, Self, cast
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
-import arxiv
 import httpx
 import pytest
-import requests
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from structlog.testing import capture_logs
@@ -1960,108 +1958,19 @@ def test_subprocess_worker_consumes_prepared_request_without_repreparing_worker(
     assert '"result": 3' in str(response.result)
 
 
-@pytest.mark.parametrize(
-    ("error_kind", "label"),
-    [
-        pytest.param(429, "HTTPError (HTTP 429)", id="rate-limit"),
-        pytest.param(503, "HTTPError (HTTP 503)", id="unavailable"),
-        pytest.param(requests.ConnectionError, "ConnectionError", id="connection"),
-        pytest.param(requests.exceptions.SSLError, "SSLError", id="tls"),
-        pytest.param(requests.exceptions.ProxyError, "ProxyError", id="proxy"),
-        pytest.param(requests.exceptions.RetryError, "Request failure", id="retry"),
-        pytest.param(None, None, id="unclassified"),
-    ],
-)
-def test_subprocess_tool_failure_logs_only_a_safe_diagnostic_in_the_runner(
+@pytest.mark.asyncio
+async def test_subprocess_tool_failure_logs_generic_metadata_without_child_output(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    error_kind: int | type[requests.RequestException] | None,
-    label: str | None,
 ) -> None:
-    """Exercise child serialization and the runner's parse, not just the classifier."""
-    url = "https://export.arxiv.org/api/query?search_query=invented+fixture+query"
-    error: Exception
-    if isinstance(error_kind, int):
-        error = arxiv.HTTPError(url, 0, error_kind)
-    elif error_kind is None:
-        error = ValueError(url)
-    else:
-        error = error_kind(url, request=requests.Request("GET", url).prepare())
-
-    def search() -> str:
-        raise error
-
-    def run_child(_cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        # The runner does not see the logs captured inside a real request child.
-        with capture_logs():
-            code, output, marked = sandbox_runner_module._run_subprocess_worker_payload(
-                str(kwargs["input"]),
-                lambda _text: None,
-            )
-        return subprocess.CompletedProcess([], code, output, marked)
-
-    runtime_paths = resolve_primary_runtime_paths(
-        config_path=tmp_path / "config.yaml",
-        storage_path=tmp_path / "storage",
-        process_env={},
-    )
-    monkeypatch.setattr(
-        sandbox_runner_module,
-        "_resolve_entrypoint",
-        lambda **_kwargs: (SimpleNamespace(requires_connect=False), search),
-    )
-    monkeypatch.setattr(sandbox_runner_module, "_run_request_subprocess", run_child)
-    call = execute_call(runtime_paths, tool_name="arxiv", function_name="arxiv_search")
-    with capture_logs() as logs:
-        response = sandbox_runner_module._execute_request_subprocess_sync(call)
-
-    assert response == ExecuteResponse(
-        ok=False,
-        failure_kind="tool",
-        error=f"Sandbox tool execution failed: {type(error).__name__}: {error}",
-    )
-    assert "metadata" not in response.model_dump()
-    warnings = [log for log in logs if log["event"] == "sandbox_tool_execution_failed"]
-    if label is None:
-        assert not warnings
-    else:
-        assert warnings == [
-            {
-                "event": "sandbox_tool_execution_failed",
-                "log_level": "warning",
-                "tool_name": "arxiv",
-                "function_name": "arxiv_search",
-                "error_label": label,
-            },
-        ]
-    assert "invented+fixture+query" not in repr(logs)
-
-
-@pytest.mark.parametrize(
-    ("ok", "label"),
-    [
-        (False, "HTTPError (HTTP 099)"),
-        (False, "HTTPError (HTTP 600)"),
-        (False, "RetryError"),
-        (False, "ConnectionError: invented text"),
-        (False, {"error_frames": ["invented frame"]}),
-        (True, "ConnectionError"),
-    ],
-)
-def test_subprocess_runner_discards_invalid_private_failure_metadata_but_keeps_success_metadata(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    label: object,
-    *,
-    ok: bool,
-) -> None:
-    """Child-provided values are allowlisted, and successful tool metadata is not a diagnostic carrier."""
-    child = ExecuteResponse(ok=ok, failure_kind=None if ok else "tool", metadata={"_sandbox_error_label": label})
+    """The child response survives the protocol, but the runner warning doesn't print it or the child's stdout."""
+    detail = "Sandbox tool execution failed: ValueError: invented query echo"
+    child = ExecuteResponse(ok=False, failure_kind="tool", error=detail)
     marked = sandbox_protocol_module.response_marker_payload(child.model_dump_json())
     monkeypatch.setattr(
         sandbox_runner_module,
         "_run_request_subprocess",
-        lambda *_args, **_kwargs: subprocess.CompletedProcess([], 0, "", marked),
+        lambda *_args, **_kwargs: subprocess.CompletedProcess([], 0, "invented child stdout", marked),
     )
     runtime_paths = resolve_primary_runtime_paths(
         config_path=tmp_path / "config.yaml",
@@ -2070,10 +1979,18 @@ def test_subprocess_runner_discards_invalid_private_failure_metadata_but_keeps_s
     )
     call = execute_call(runtime_paths, tool_name="arxiv", function_name="arxiv_search")
     with capture_logs() as logs:
-        response = sandbox_runner_module._execute_request_subprocess_sync(call)
+        response = await sandbox_runner_module._execute_request_subprocess(call)
 
-    assert response == (child if ok else child.model_copy(update={"metadata": None}))
-    assert not any(log["event"] == "sandbox_tool_execution_failed" for log in logs)
+    assert response == child
+    assert [log for log in logs if log["event"] == "sandbox_tool_execution_failed"] == [
+        {
+            "event": "sandbox_tool_execution_failed",
+            "log_level": "warning",
+            "tool_name": "arxiv",
+            "function_name": "arxiv_search",
+        },
+    ]
+    assert "invented" not in repr(logs)
 
 
 @pytest.mark.asyncio

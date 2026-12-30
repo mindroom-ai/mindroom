@@ -14,12 +14,15 @@ import serpapi
 from ddgs.exceptions import DDGSException, TimeoutException
 from structlog.testing import capture_logs
 
+from mindroom.ai_policy import agent_ai_policy_scope
+from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config, ConfigRuntimeValidationError
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_primary_runtime_paths, resolve_runtime_paths
 from mindroom.credentials.manager import CredentialsManager
 from mindroom.custom_tools import baidusearch as baidusearch_module
 from mindroom.custom_tools import ddgs_search as ddgs_search_module
+from mindroom.llm.request_context import bind_logging_config
 from mindroom.tool_approval_grants import grant_operation
 from mindroom.tool_system.authoring import Toolkit, tool_mark
 from mindroom.tool_system.metadata import get_tool_by_name
@@ -242,7 +245,9 @@ def test_ddgs_search_returns_structured_backend_errors(monkeypatch: pytest.Monke
     effective = f"site:example.com {query}"
     expected = {"error": type(error).__name__, "message": str(error), "query": effective, "results": []}
 
-    with capture_logs() as logs:
+    config = Config(agents={"fixture": AgentConfig(display_name="Fixture")})
+    config.debug.log_llm_requests = True
+    with agent_ai_policy_scope(config, "fixture"), bind_logging_config(lambda: config), capture_logs() as logs:
         assert json.loads(ddg.duckduckgo_search(query, "web")) == expected
         assert json.loads(ddg.duckduckgo_search(query, "news")) == expected
 

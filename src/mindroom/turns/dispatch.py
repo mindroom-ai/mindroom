@@ -461,12 +461,15 @@ async def run_response_action(
     if action.kind != "team":
         return await runner.generate_response(request)
     assert action.form_team is not None
-    mode = action.form_team.mode
+    team = action.form_team
+    mode = team.mode
     assert mode is not None
     return await runner.generate_team_response_helper(
         request,
-        member_names=action.form_team.eligible_member_names,
+        member_names=team.eligible_member_names,
         team_mode=mode.value,
+        configured_team=team.intent is TeamIntent.CONFIGURED_TEAM,
+        allow_text_logs=team.intent is not None and len(team.requested_members) == len(team.eligible_member_names),
     )
 
 

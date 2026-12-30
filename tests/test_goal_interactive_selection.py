@@ -8,12 +8,10 @@ from unittest.mock import AsyncMock
 
 import nio
 import pytest
-from structlog.testing import capture_logs
 
 from mindroom import reply_lifecycle as rl
 from mindroom.approval.card_actions import shutdown_approval_runtime
 from mindroom.event_journal.models import EventClass, EventKind
-from mindroom.turn_store import TurnStore
 from tests.fakes.scripted_model import answer, calls, tool_call
 from tests.goal_helpers import goal_context
 from tests.journal_helpers import admit_dispatch_event
@@ -165,32 +163,6 @@ async def test_selection_answers_requester_wait(
     selection_request = turn.models["default"].requests[2]
     assert "selected_option" in " ".join(message.get_content_string() for message in selection_request.messages)
     assert ("check deployment" in goal_context(selection_request.messages)) is not other_user
-
-
-@pytest.mark.asyncio
-async def test_team_selection_setup_failure_shows_its_detail_without_logging_it(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The configured team's failed selection still settles the acknowledgement with its error."""
-    turn, _ = await _start_question(tmp_path, monkeypatch, team=True, continuation=[])
-    question_id = (await turn.reply()).event_id
-    assert question_id is not None
-    detail = "Could not prepare the selection: Europe"
-
-    def fail_metadata(_store: TurnStore, _record: object) -> None:
-        raise RuntimeError(detail)
-
-    monkeypatch.setattr(TurnStore, "build_run_metadata", fail_metadata)
-    with capture_logs() as logs:
-        await _dispatch_selection(turn, question_id, reaction=True, other_user=False)
-        await drain_coalescing(turn.bot)
-
-    assert detail in turn.homeserver.bodies[-1]
-    [error] = [event for event in logs if event["event"] == "agent_error"]
-    assert error["error_type"] == "RuntimeError"
-    assert error["error_shape"]["chars"] == len(detail)
-    assert detail not in repr(logs)
 
 
 @pytest.mark.asyncio

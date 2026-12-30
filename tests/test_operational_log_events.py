@@ -86,7 +86,7 @@ _STABLE_EVENTS = {
         "max_retries",
         "delay_seconds",
     },
-    "agent_error": {"agent", "error_type", "error", "error_code", "status_code", "provider"},
+    "agent_error": {"agent", "error_type", "error_shape", "error_code", "status_code", "provider"},
     "oauth_credentials_refresh_failed": {
         "provider_id",
         "credential_service",
@@ -271,7 +271,7 @@ async def test_tool_call_failed_keeps_its_name_and_fields() -> None:
     with capture_logs() as logs, pytest.raises(ValueError, match="boom"):
         await tool_policy(HookRegistry.empty())("explode", explode, {})
 
-    assert _assert_logged(logs, "tool_call_failed")["error_message"] == "boom"
+    assert _assert_logged(logs, "tool_call_failed")["error_message"] == "ValueError"
 
 
 @pytest.mark.asyncio

@@ -10,57 +10,31 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom import interactive
-from mindroom.ai_policy import agent_ai_policy_scope, team_ai_policy_scope
+from mindroom.ai_policy import agent_ai_policy_scope
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.interactive_models import InteractiveSelection, interactive_prompt_from_content
 from mindroom.llm.request_context import bind_logging_config
 from mindroom.matrix.message_builder import markdown_to_html
-from mindroom.tool_system.runtime_context import live_config_context
 from tests.cpu_budget_helpers import cpu_budget
 from tests.runtime_fixture_helpers import make_matrix_client_mock
 
 
-@pytest.mark.parametrize("case", ["permitted", "default", "veto", "team", "unknown", "unpublished", "unavailable"])
-def test_interactive_diagnostics_use_only_current_permitted_text(case: str) -> None:
-    """Malformed interactive input uses the current policy without changing the reply or retaining credentials."""
+def test_interactive_diagnostics_remain_shape_only_with_request_logging_enabled() -> None:
+    """A published agent opt-in does not put malformed interactive text in a warning."""
     config = Config(agents={"fixture": AgentConfig(display_name="Fixture")})
-    config.debug.log_llm_requests = case != "default"
-    config.agents["fixture"].log_llm_requests = False if case == "veto" else None
-    payload = '{"question": "Synthetic question", "options": ], "api_key": "synthetic-parser-secret"}'
+    config.debug.log_llm_requests = True
+    payload = '{"question": "Invented parser marker", "options": ]}'
     response_text = f"```interactive\n{payload}\n```"
 
-    def published() -> Config | None:
-        if case == "unavailable":
-            msg = "Synthetic publication failure"
-            raise RuntimeError(msg)
-        return None if case == "unpublished" else config
-
-    additional_scope = (
-        team_ai_policy_scope(config, ("fixture",))
-        if case == "team"
-        else agent_ai_policy_scope(config, "unknown" if case == "unknown" else "fixture")
-    )
-    with (
-        agent_ai_policy_scope(config, "fixture"),
-        additional_scope,
-        live_config_context(lambda: config),
-        bind_logging_config(published),
-        capture_logs() as logs,
-    ):
+    with agent_ai_policy_scope(config, "fixture"), bind_logging_config(lambda: config), capture_logs() as logs:
         response = interactive.parse_and_format_interactive(response_text, extract_mapping=True)
 
     assert response.formatted_text == response_text
     [event] = logs
     assert event["event"] == "Interactive JSON parse failed"
-    assert event["error_type"] == "JSONDecodeError"
-    assert "synthetic-parser-secret" not in repr(logs)
-    if case == "permitted":
-        assert "json_shape" not in event
-        assert event["json_text"] == payload.replace("synthetic-parser-secret", "***redacted***")
-    else:
-        assert "json_shape" in event
-        assert "json_text" not in event
+    assert event["json_shape"] == {"chars": len(payload), "lines": 1, "triple_backticks": 0, "ascii": True}
+    assert "Invented parser marker" not in repr(event)
 
 
 def test_hide_unfinished_interactive_handles_long_whitespace() -> None:

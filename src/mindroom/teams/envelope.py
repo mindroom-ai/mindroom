@@ -76,6 +76,7 @@ from mindroom.run_storage import bind_turn_session, scope_run_storage
 from mindroom.shell.background_scope import ShellBackgroundScope, bind_shell_background_scope
 from mindroom.teams.attempt import TeamAttempt
 from mindroom.teams.leader import LeaderRun, team_usage_progress_hook
+from mindroom.teams.logging import team_text_log_field
 from mindroom.teams.members import (
     ResolvedExactTeamMembers,
     build_team_spec,
@@ -95,7 +96,6 @@ from mindroom.tool_jobs.notices import turn_start_job_context_messages
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled
 from mindroom.tool_system.context_bound_streams import closing_async_stream, context_bound_async_stream
 from mindroom.tool_system.events import FailedReply, StructuredStreamChunk
-from mindroom.tool_system.logging_text import text_log_field
 from mindroom.tool_system.runtime_context import detached_tool_scope, live_config_context
 from mindroom.tool_system.worker_routing import execution_channel
 from mindroom.turn_model import ModelScope, TurnModel, resolve_team_turn_models, resolve_turn_model
@@ -516,6 +516,8 @@ class TeamTurnSpec:
     response_sender_id: str | None = None
     # A visible automated check can end with an explicit marker, but still retries empty answers.
     allow_standalone_no_report: bool = False
+    # A caller that cannot attribute the complete roster must keep these logs shape-only.
+    allow_text_logs: bool = True
 
 
 @dataclass
@@ -693,7 +695,7 @@ class _TeamTurn:
             "executing_team_response",
             agent_count=len(members.requested_agent_names),
             mode=self.spec.mode.value,
-            **text_log_field("prompt", prepared.prompt_text),
+            **self._text_fields("prompt", prepared.prompt_text),
         )
         run_input = prepared.run_input()
         storage = bind_turn_session(run, replays=partial(self.replays, budget=run.model_call_budget))
@@ -891,7 +893,7 @@ class _TeamTurn:
         logger.info(
             "team_response_completed",
             agents=attempt.members.display_names,
-            **text_log_field("response", rendered, shape_only=has_failure),
+            **self._text_fields("response", rendered, shape_only=has_failure or is_empty or budget_stopped),
         )
         return CompletedAttempt(
             response_text=terminal if terminal and terminal != shown else ("" if shown is not None else rendered),
@@ -909,6 +911,22 @@ class _TeamTurn:
                 record.status,
             ),
             login_fallback=attempt.login_fallback.notice,
+        )
+
+    def _text_fields(
+        self,
+        field: str,
+        text: str,
+        *,
+        shape_only: bool = False,
+    ) -> dict[str, str | dict[str, int | bool]]:
+        """Use the roster requested for the turn, not just the members whose replies are in the document."""
+        return team_text_log_field(
+            field,
+            text,
+            self.spec.agent_names,
+            team_name=self.configured_team_name,
+            shape_only=shape_only or not self.spec.allow_text_logs,
         )
 
     def _before_persist_attempt(
@@ -961,7 +979,6 @@ class _TeamTurn:
             runtime_paths=self.runtime_paths,
             model_label=model_label,
             provider=provider,
-            shape_only=True,
         )
         text = f"[{self.ctx.entity_label}] {info.plain_text}" if self.ctx.entity_label else info.plain_text
         return text, info.to_wire(fallback=text)

@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
-from functools import partial
 from typing import TYPE_CHECKING, cast
 
 import nio
@@ -17,11 +16,10 @@ from mindroom.interactive_models import (
     reaction_key_appearance,
     valid_recommended_key,
 )
-from mindroom.logging_config import get_logger
+from mindroom.logging_config import get_logger, text_shape
 from mindroom.matrix.client_delivery import send_room_event_result
 from mindroom.matrix.message_builder import build_reaction_content
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
-from mindroom.tool_system.logging_text import text_log_field
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -36,8 +34,6 @@ __all__ = [
 ]
 
 logger = get_logger(__name__)
-# A team document may combine a successful leader reply with member failure diagnostics.
-_interactive_log_field = partial(text_log_field, allow_team=False)
 
 _MAX_PROMPT_METADATA_BYTES = 8_000
 
@@ -295,7 +291,7 @@ def _coerce_interactive_payload(raw_json: str) -> tuple[str, list[dict[str, str]
             line=exc.lineno,
             column=exc.colno,
             position=exc.pos,
-            **_interactive_log_field("json", raw_json),
+            json_shape=text_shape(raw_json),
         )
         return None
 
@@ -303,7 +299,7 @@ def _coerce_interactive_payload(raw_json: str) -> tuple[str, list[dict[str, str]
         logger.warning(
             "Interactive JSON payload must be an object",
             payload_type=type(interactive_data).__name__,
-            **_interactive_log_field("json", raw_json),
+            json_shape=text_shape(raw_json),
         )
         return None
 
@@ -313,7 +309,7 @@ def _coerce_interactive_payload(raw_json: str) -> tuple[str, list[dict[str, str]
         logger.warning(
             "Interactive JSON options must be a list",
             options_type=type(raw_options).__name__,
-            **_interactive_log_field("json", raw_json),
+            json_shape=text_shape(raw_json),
         )
         return None
 
@@ -426,7 +422,7 @@ def _remove_inline_unparsed_interactive_fences(text: str, *, warn_unparsed: bool
     if warn_unparsed:
         logger.warning(
             "Interactive block not parsed",
-            **_interactive_log_field("response", text),
+            response_shape=text_shape(text),
         )
     return cleaned_text.strip()
 
@@ -519,7 +515,7 @@ def parse_and_format_interactive(
         if warn_unparsed and _should_warn_unparsed_interactive(response_text):
             logger.warning(
                 "Interactive block not parsed",
-                **_interactive_log_field("response", response_text),
+                response_shape=text_shape(response_text),
             )
         return _InteractiveResponse(response_text)
 

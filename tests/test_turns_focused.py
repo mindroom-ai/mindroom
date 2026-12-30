@@ -411,6 +411,8 @@ class _RecordingResponseRunner:
         *,
         member_names: object,  # noqa: ARG002
         team_mode: str,  # noqa: ARG002
+        configured_team: bool | None = None,  # noqa: ARG002
+        allow_text_logs: bool = True,  # noqa: ARG002
     ) -> SourceFate:
         if self.pre_lock_error is not None:
             raise self.pre_lock_error

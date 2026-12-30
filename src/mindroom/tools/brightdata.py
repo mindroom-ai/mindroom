@@ -9,7 +9,7 @@ from urllib.parse import quote
 from uuid import uuid4
 
 from mindroom.llm.media import Image
-from mindroom.logging_config import get_logger
+from mindroom.logging_config import get_logger, text_shape
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.declarations import (
     ConfigField,
@@ -19,7 +19,6 @@ from mindroom.tool_system.declarations import (
     ToolStatus,
     bool_config_field,
 )
-from mindroom.tool_system.logging_text import text_log_field
 from mindroom.tool_system.native_helpers import reject_unexpected_args, require_enabled_action, restrict_actions
 from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tool_system.tool_function import ToolValue
@@ -300,7 +299,7 @@ class _BrightDataTools(Toolkit):
                 search_url += "&" + "&".join(params)
 
         try:
-            logger.info("brightdata_search_engine", engine=engine, **text_log_field("query", query))
+            logger.info("brightdata_search_engine", engine=engine, query_shape=text_shape(query))
             payload = {
                 "url": search_url,
                 "zone": self.serp_zone,

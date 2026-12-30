@@ -8,9 +8,8 @@ from typing import Any
 import pycountry
 from baidusearch.baidusearch import search
 
-from mindroom.logging_config import get_logger
+from mindroom.logging_config import get_logger, text_shape
 from mindroom.tool_system.authoring import Toolkit, tool
-from mindroom.tool_system.logging_text import text_log_field
 
 __all__ = ["BaiduSearchTools"]
 
@@ -71,7 +70,7 @@ class BaiduSearchTools(Toolkit):
 
         effective_language = _normalize_language(self.fixed_language or language)
 
-        logger.debug("Searching Baidu", language=effective_language, **text_log_field("query", query))
+        logger.debug("Searching Baidu", language=effective_language, query_shape=text_shape(query))
 
         results = search(keyword=query, num_results=effective_max_results) or []
         formatted: list[dict[str, str]] = [

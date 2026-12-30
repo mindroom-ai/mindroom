@@ -13,7 +13,7 @@ from mindroom.browser.destination_proxy import (
     browser_egress,
 )
 from mindroom.browser.fetch_guard import continue_or_abort_browser_fetch
-from mindroom.logging_config import get_logger
+from mindroom.logging_config import get_logger, text_shape
 from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
 from mindroom.server_fetch_url import validate_server_fetch_url
 from mindroom.tool_system.authoring import Toolkit
@@ -26,7 +26,6 @@ from mindroom.tool_system.declarations import (
     ToolStatus,
     bool_config_field,
 )
-from mindroom.tool_system.logging_text import text_log_field
 from mindroom.tool_system.registration import register_tool_with_metadata
 
 if TYPE_CHECKING:
@@ -89,7 +88,7 @@ class _Crawl4aiTools(Toolkit):
 
                 if search_query:
                     content_filter = BM25ContentFilter(user_query=search_query, bm25_threshold=self.bm25_threshold)
-                    logger.debug("crawl4ai_using_bm25_filter", **text_log_field("query", search_query))
+                    logger.debug("crawl4ai_using_bm25_filter", query_shape=text_shape(search_query))
                 else:
                     content_filter = PruningContentFilter(
                         threshold=self.pruning_threshold,

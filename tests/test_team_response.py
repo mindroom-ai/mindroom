@@ -11,13 +11,11 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import json
 from contextlib import aclosing
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
-import httpx
 import pytest
 from structlog.testing import capture_logs
 
@@ -53,7 +51,7 @@ from mindroom.llm.media import Image
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message, system_text
 from mindroom.llm.provider import TextDelta
-from mindroom.llm.request_context import current_llm_request_log_context
+from mindroom.llm.request_context import bind_logging_config, current_llm_request_log_context
 from mindroom.llm.runs import RunRequirement, RunStatus, TeamRunRecord
 from mindroom.llm.usage import MessageMetrics
 from mindroom.media_inputs import MediaInputs
@@ -70,7 +68,6 @@ from mindroom.timing import DispatchPipelineTiming
 from mindroom.tool_system.events import FailedReply
 from mindroom.tool_system.runtime_context import current_execution_identity
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-from mindroom.tools.serper import serper_tools
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call
 from tests.history_helpers import _completed_team_run, _team_session
 from tests.providers.anthropic_family_support import (
@@ -106,6 +103,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Iterator, Sequence
     from pathlib import Path
 
+    from mindroom.config.main import Config
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.hooks.types import HookCallback
     from mindroom.teams.envelope import TeamStreamChunk
@@ -1589,8 +1587,7 @@ async def test_ordinary_team_logs_keep_the_prompt_and_reply_shapes(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("team_name", [None, "squad"], ids=["ad-hoc", "configured"])
-@pytest.mark.parametrize("veto", [False, True], ids=["permitted", "mixed"])
+@pytest.mark.parametrize(("team_name", "veto"), [(None, False), ("squad", False), ("squad", True)])
 async def test_ordinary_team_text_requires_every_member_to_allow_it(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1598,51 +1595,90 @@ async def test_ordinary_team_text_requires_every_member_to_allow_it(
     *,
     veto: bool,
 ) -> None:
-    """Even a member who never runs can veto the team's text and tools under its policy scope."""
-    prompt = "Synthetic team prompt api_key=synthetic-input-secret"
-    answer_text = "Synthetic team reply api_key=synthetic-output-secret"
-    query = "Synthetic search query"
-
-    async def touch(_self: ProbeToolkit, label: str) -> str:
-        return serper_tools()(api_key="test-key").serper("web", query=label)
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        assert json.loads(request.content)["q"] == query
-        return httpx.Response(200, json={})
-
-    monkeypatch.setattr(ProbeToolkit, "touch", touch)
+    """Even a member who never runs can veto the team's text, without changing the reply."""
+    prompt = "Invented team prompt api_key=synthetic-input-secret"
+    answer_text = "Invented team reply api_key=synthetic-output-secret"
     team = _team(
         tmp_path,
         monkeypatch,
-        leader=[delegate("member", "general", "Search."), answer(answer_text)],
-        general=[calls(tool_call("touch", "call-search", label=query)), answer("Searched.")],
+        leader=[answer(answer_text)],
         members=("general", "research"),
         team_name=team_name,
     )
     team.config.debug.log_llm_requests = True
     team.config.agents["research"].log_llm_requests = not veto
 
-    with httpx.Client(transport=httpx.MockTransport(respond)) as client, capture_logs() as logs:
-        monkeypatch.setattr(httpx, "post", client.post)
+    with capture_logs() as logs:
         reply = await team.respond(message=prompt)
 
     assert reply.endswith(answer_text)
-    [searched] = [event for event in logs if event["event"] == "Searching via Serper"]
     [started] = [event for event in logs if event["event"] == "executing_team_response"]
     [finished] = [event for event in logs if event["event"] == "team_response_completed"]
     assert "synthetic-input-secret" not in repr(started)
     assert "synthetic-output-secret" not in repr(finished)
-    for event, field, text in (
-        (searched, "query", query),
-        (started, "prompt", "Synthetic team prompt api_key=***redacted***"),
-        (finished, "response", "Synthetic team reply api_key=***redacted***"),
+    for event, field, marker in (
+        (started, "prompt", "Invented team prompt"),
+        (finished, "response", "Invented team reply"),
     ):
         if veto:
             assert f"{field}_shape" in event
-            assert f"{field}_text" not in event
+            assert marker not in repr(event)
         else:
             assert f"{field}_shape" not in event
-            assert text in event[f"{field}_text"]
+            assert f"{marker} api_key=***redacted***" in event[f"{field}_text"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["veto", "roster", "removed", "unknown", "unpublished", "unavailable"])
+async def test_configured_team_rechecks_publication_before_logging_the_reply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """The prompt may log under the old policy but the reply cannot inherit that decision."""
+    updated = False
+
+    async def publish_change() -> None:
+        nonlocal updated
+        updated = True
+
+    answer_text = "Invented late reply"
+    team = _team(
+        tmp_path,
+        monkeypatch,
+        leader=[[Await(publish_change), *answer(answer_text)]],
+        members=("general", "research"),
+        team_name="squad",
+    )
+    original = team.config.model_copy(deep=True)
+    original.debug.log_llm_requests = True
+    live = original.model_copy(deep=True)
+    if change == "veto":
+        live.agents["research"].log_llm_requests = False
+    elif change == "roster":
+        live.teams["squad"].agents = ["general"]
+    elif change == "removed":
+        del live.teams["squad"]
+    elif change == "unknown":
+        del live.agents["research"]
+
+    def published() -> Config | None:
+        if not updated:
+            return original
+        if change == "unavailable":
+            msg = "Invented publication failure"
+            raise RuntimeError(msg)
+        return None if change == "unpublished" else live
+
+    with bind_logging_config(published), capture_logs() as logs:
+        reply = await team.respond()
+
+    assert reply.endswith(answer_text)
+    [started] = [event for event in logs if event["event"] == "executing_team_response"]
+    [finished] = [event for event in logs if event["event"] == "team_response_completed"]
+    assert "prompt_text" in started
+    assert "response_shape" in finished
+    assert answer_text not in repr(finished)
 
 
 @pytest.mark.asyncio

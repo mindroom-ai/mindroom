@@ -587,7 +587,10 @@ class LockedTurns:
                 raise
             if participation is not None and participation.decline("run_failed_before_decision"):
                 # A failure before the participation decision stays quiet.
-                self.deps.logger.exception("Response skipped before participation", error=str(error))
+                self.deps.logger.error(  # noqa: TRY400
+                    "Response skipped before participation",
+                    **exception_log_fields(error),
+                )
                 return participation_silence(participation)
             self.deps.logger.error(  # noqa: TRY400
                 "Error in response delivery",
@@ -598,10 +601,10 @@ class LockedTurns:
             if isinstance(error, PausePresentationError):
                 # The run paused, but its reply could not show the pause: no approval exists for it.
                 return FinalDeliveryOutcome(ending=Failed(FailureCause.APPROVAL_NOT_STARTED))
-            return self._failed_attempt_outcome(error, response_kind=response_kind)
+            return self._failed_attempt_outcome(error)
         return FinalDeliveryOutcome(ending=attempt) if isinstance(attempt, Cancelled) else attempt
 
-    def _failed_attempt_outcome(self, error: Exception, *, response_kind: str) -> FinalDeliveryOutcome:
+    def _failed_attempt_outcome(self, error: Exception) -> FinalDeliveryOutcome:
         """Classify a delivery or resumed-run exception into a failed outcome with structured ``error_info``."""
         # A stream's failure wraps the error the reader should see.
         shown = error.error if isinstance(error, StreamingDeliveryError) else error
@@ -620,7 +623,6 @@ class LockedTurns:
             runtime_paths=self.deps.runtime_paths,
             model_label=model_label,
             provider=provider,
-            shape_only=response_kind == "team",
         )
         detail = info.plain_text if is_approval_resume else failure_text(shown)
         return FinalDeliveryOutcome(ending=Failed(FailureCause.ERROR, detail, error_info=info.to_wire()))

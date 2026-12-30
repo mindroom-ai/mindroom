@@ -8,9 +8,8 @@ from xml.etree import ElementTree as ET
 
 import httpx
 
-from mindroom.logging_config import get_logger
+from mindroom.logging_config import get_logger, text_shape
 from mindroom.tool_system.authoring import Toolkit, tool
-from mindroom.tool_system.logging_text import text_log_field
 
 __all__ = ["PubmedTools"]
 
@@ -172,7 +171,7 @@ class PubmedTools(Toolkit):
             return "[]"
 
         try:
-            logger.debug("Searching PubMed", **text_log_field("query", query), max_results=effective_max_results)
+            logger.debug("Searching PubMed", query_shape=text_shape(query), max_results=effective_max_results)
             ids = self.fetch_pubmed_ids(query, effective_max_results, self.email)
             if not ids:
                 return "[]"
