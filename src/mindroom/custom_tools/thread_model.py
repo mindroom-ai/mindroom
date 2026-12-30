@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Literal
 
 from mindroom.ai_policy import immediate_switch_models, selectable_models
 from mindroom.authorization import addressable_responder_names
-from mindroom.budgets.monitor import budget_model
+from mindroom.budgets.monitor import resolve_budget_fallback
 from mindroom.config.models import split_model_reference, unsupported_level_message
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
 from mindroom.delegation.lifecycle import running_child_run
@@ -24,8 +24,6 @@ from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tools.native_helpers import validate_action_params
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     import nio
 
     from mindroom.config.main import Config
@@ -227,22 +225,31 @@ class ThreadModelTools(Toolkit):
             **stale_fields,
         )
 
-    async def _switch_thread_model(  # noqa: C901, PLR0911, PLR0912 - one answer per refusal or switch outcome
+    async def _switch_thread_model(
         self,
         model_name: str,
         *,
-        when: _SwitchWhen = "next-turn",
+        when: _SwitchWhen,
     ) -> str | ToolOutcome:
-        resolved = self._thread_context()
-        if isinstance(resolved, str):
+        if isinstance(resolved := self._thread_context(), str):
             return resolved
         context, thread_id = resolved
         if isinstance(room := await self._selection_room(context, "switch"), str):
             return room
+        return self._apply_switch(context, thread_id, room, model_name, when)
+
+    def _apply_switch(
+        self,
+        context: ToolRuntimeContext,
+        thread_id: str,
+        room: nio.MatrixRoom,
+        model_name: str,
+        when: _SwitchWhen,
+    ) -> str | ToolOutcome:
+        """Validate and write without yielding after the roster sync."""
         child_run = running_child_run()
         fixed_model = when == "after-toolcall" and context._resumed_team_reply and child_run is None
-        if fixed_model:
-            when = "next-turn"
+        when = "next-turn" if fixed_model else when
         immediate = when == "after-toolcall"
         current = context.current_config
         entities = self._selection_entities(context, room, current)
@@ -255,26 +262,20 @@ class ThreadModelTools(Toolkit):
         if immediate:
             switchable = immediate_switch_models(config, current, entity, switchable)
         available = sorted(switchable)
-        refusal = _switch_refusal(model_name, config, current, switchable, child)
-        if refusal is not None:
+        if (refusal := _switch_refusal(model_name, config, current, switchable, child)) is not None:
             return self._payload("error", action="switch", message=refusal, available_models=available)
-        pending_logs: list[Callable[[], None]] = []
-        budgeted_model_name = budget_model(
+        fallback = resolve_budget_fallback(
             config,
             context.runtime_paths,
             context.budget_monitor,
             context.requester_id,
             model_name,
-            log_fallback=immediate,
-            defer_log=pending_logs.append,
         )
+        fallback_name = fallback.model_name if fallback is not None else None
+        response_model = fallback_name if immediate and fallback_name is not None else model_name
         # Only the requested alias is saved and subject to the child grant.
         # The automatic swap needs permission to run on this turn's retained route, not to be saved under live config.
-        if (
-            immediate
-            and budgeted_model_name != model_name
-            and not immediate_switch_models(config, current, entity, (budgeted_model_name,))
-        ):
+        if response_model != model_name and not immediate_switch_models(config, current, entity, (response_model,)):
             return self._payload(
                 "error",
                 action="switch",
@@ -298,55 +299,21 @@ class ThreadModelTools(Toolkit):
             )
         except OSError:
             return self._payload("error", action="switch", message=THREAD_MODEL_STORAGE_ERROR)
-        for log in pending_logs:
-            log()
-        if when == "after-toolcall":
-            fields: dict[str, object] = {
-                "note": "The current response will continue with the new model after this tool call.",
-            }
-            if budgeted_model_name != model_name:
-                fields = {
-                    "requested_model": model_name,
-                    "note": (
-                        f"The requester's monthly budget is used up, so the current response continues with "
-                        f"`{budgeted_model_name}`; `{model_name}` stays selected for this thread."
-                    ),
-                }
-            model = context.config.models[budgeted_model_name]
-            # Only this switch stops the run: the turn continues the response on the model it names.
-            return ToolOutcome(
-                content=self._payload(
-                    "ok",
-                    action="switch",
-                    thread_id=thread_id,
-                    model=budgeted_model_name,
-                    provider=model.provider,
-                    model_id=model.id,
-                    when=when,
-                    **fields,
-                ),
-                stop_after_call=True,
-            )
-        if budgeted_model_name != model_name:
-            note = (
-                "The new model applies from the next message in this thread, but the requester's monthly budget "
-                f"is used up, so replies use `{budgeted_model_name}` until it resets."
-            )
-        else:
-            note = "The new model applies from the next message in this thread."
-        if fixed_model:
-            note = f"This reply can't change models now. {note}"
-        model = config.models[model_name]
-        return self._payload(
+        if immediate and fallback is not None:
+            fallback.log()
+        model = config.models[response_model]
+        result = self._payload(
             "ok",
             action="switch",
             thread_id=thread_id,
-            model=model_name,
+            model=response_model,
             provider=model.provider,
             model_id=model.id,
             when=when,
-            note=note,
+            note=_switch_note(model_name, fallback_name, immediate=immediate, fixed_model=fixed_model),
+            **({"requested_model": model_name} if response_model != model_name else {}),
         )
+        return ToolOutcome(content=result, stop_after_call=True) if immediate else result
 
     async def _reset_thread_model(self) -> str:
         resolved = self._thread_context()
@@ -376,6 +343,22 @@ class ThreadModelTools(Toolkit):
             thread_id=thread_id,
             cleared=cleared,
         )
+
+
+def _switch_note(model_name: str, fallback_name: str | None, *, immediate: bool, fixed_model: bool) -> str:
+    if immediate:
+        if fallback_name is not None:
+            return (
+                f"The requester's monthly budget is used up, so the current response continues with "
+                f"`{fallback_name}`; `{model_name}` stays selected for this thread."
+            )
+        return "The current response will continue with the new model after this tool call."
+    note = "The new model applies from the next message in this thread"
+    if fallback_name is not None:
+        note += f", but the requester's monthly budget is used up, so replies use `{fallback_name}` until it resets."
+    else:
+        note += "."
+    return f"This reply can't change models now. {note}" if fixed_model else note
 
 
 def _switch_refusal(
