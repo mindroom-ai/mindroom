@@ -72,6 +72,7 @@ from mindroom.providers.openai.response_replay import RESPONSE_OUTPUT_KEY, video
 from mindroom.providers.openai.responses_wire import (
     ResponsesStream,
     ResponsesWire,
+    VideoExchange,
     conversation_digest,
     is_heartbeat_event,
     replays_encrypted_state,
@@ -81,7 +82,7 @@ from mindroom.providers.openai.responses_wire import (
     responses_stop_reason,
     usage_report,
 )
-from mindroom.providers.openai.video_protocol import VideoExchange, answer_video_calls
+from mindroom.providers.openai.video_protocol import answer_video_calls
 from mindroom.providers.wire_options import merge_headers, non_secret_routing_headers
 from mindroom.token_counting.families import counter_for_model
 from mindroom.token_counting.requests import route_request_tokens
@@ -682,11 +683,16 @@ class ResponsesAdapter:
         )
         if not replay.videos or not (results or event.message.tool_calls):
             return event
+        if not VideoExchange.matches_output(event.message, output):
+            if results:
+                msg = "The provider's client video response did not match its completed turn."
+                raise ProviderError(msg, provider=self.identity.provider)
+            return event
         parent = replay.history[next(reversed(replay.video_frames))].id if replay.video_frames else None
         response_id = parts.provider_data.get("response_id")
         event.message.provider_exchange = VideoExchange(
             route=route,
-            prefix=await asyncio.to_thread(conversation_digest, replay.history),
+            prefix=replay.video_prefix,
             turn=conversation_digest((event.message,)),
             parent=parent,
             sources={ref: source.stamp for ref, source in replay.videos.items()},
@@ -694,6 +700,7 @@ class ResponsesAdapter:
             output=output,
             results=results,
             result_bytes=used,
+            retains_prefix=bool(results) or any(frame.results for frame in replay.video_frames.values()),
         )
         return replace(event, stop_reason="tool_use") if results else event
 

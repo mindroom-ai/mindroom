@@ -53,7 +53,6 @@ from mindroom.providers.openai.response_replay import (
     RESPONSE_OUTPUT_KEY,
     assistant_replay_items,
     replay_safe_compaction,
-    video_replay_items,
 )
 from mindroom.providers.openai.schema import strict_response_schema
 from mindroom.providers.openai.settings import CODEX_REJECTED_FIELDS
@@ -62,7 +61,6 @@ from mindroom.providers.openai.tool_search import request_params_with_deferred_t
 from mindroom.providers.openai.video_protocol import (
     VIDEO_CALL_TYPES,
     VIDEO_TOOL,
-    VideoExchange,
     VideoSource,
     is_client_video_item,
     video_sources,
@@ -86,6 +84,7 @@ __all__ = [
     "ResponsesStream",
     "ResponsesTurnParts",
     "ResponsesWire",
+    "VideoExchange",
     "conversation_digest",
     "is_heartbeat_event",
     "replays_encrypted_state",
@@ -152,6 +151,52 @@ class ResponsesReplay:
     client_video: bool = False
     videos: dict[str, VideoSource] = field(default_factory=dict, compare=False, repr=False)
     video_frames: dict[int, VideoExchange] = field(default_factory=dict, compare=False, repr=False)
+    video_prefix: str = ""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class VideoExchange:
+    """One Responses-owned binding: exact projected prefix and authorized sources, plus untouched wire output."""
+
+    route: str
+    prefix: str
+    turn: str
+    parent: str | None
+    sources: dict[str, bytes | tuple[int, ...]]
+    response_id: str | None
+    output: list[dict[str, Any]]
+    results: list[dict[str, Any]]
+    result_bytes: int
+    retains_prefix: bool
+
+    @property
+    def pending(self) -> bool:
+        """Whether the response added results to send on the next inference."""
+        return bool(self.results)
+
+    def project_turn(self, before: Message, after: Message) -> VideoExchange | None:
+        """Allow the resolver and wire projector to translate a bound turn, never to bless edited history."""
+        if self.turn != conversation_digest((before,)):
+            return None
+        return replace(self, turn=conversation_digest((after,)))
+
+    @staticmethod
+    def matches_output(message: Message, output: list[dict[str, Any]]) -> bool:
+        """Check the original, ordered calls and text before allowing either trusted projection to bind them."""
+        calls = []
+        for item in output:
+            if item.get("type") == "function_call":
+                if not isinstance(arguments := item.get("arguments"), str):
+                    return False
+                calls.append(_function_call(item, arguments))
+        text = "".join(
+            part.get("text", "")
+            for item in output
+            if item.get("type") == "message"
+            for part in item.get("content", ())
+            if part.get("type") == "output_text"
+        )
+        return calls == (message.tool_calls or []) and text == (message.content or "")
 
 
 def _latest_response(messages: Sequence[Message]) -> tuple[int, Message, str] | None:
@@ -191,6 +236,20 @@ def conversation_digest(messages: Sequence[Message]) -> str:
         digest.update(f"{', ' if index else ''}{encoded}".encode())
     digest.update(b"]")
     return digest.hexdigest()
+
+
+def _video_prefixes(history: Sequence[Message]) -> Iterator[str]:
+    """Bind each prefix including inline media bytes, without changing the durable conversation digest format."""
+    digest = hashlib.sha256()
+    yield digest.hexdigest()
+    for message in history:
+        digest.update(b"m" + bytes.fromhex(conversation_digest((message,))))
+        for kind, media in media_items(message):
+            # Videos have their own authority and source stamps.
+            if kind != "video" and (content := media.content) is not None:
+                raw = b"s" + content.encode() if isinstance(content, str) else content
+                digest.update(b"b" + hashlib.sha256(raw).digest())
+        yield digest.hexdigest()
 
 
 def _continuable(message: Message, before: Sequence[Message], cache_route_key: str | None) -> bool:
@@ -308,7 +367,8 @@ def request_replay(
         return replay
     if not (sources := video_sources(replay.history)):
         return replay
-    frames = {} if request.strip_encrypted_replay else _video_frames(replay.history, sources, cache_route_key)
+    prefixes = list(_video_prefixes(replay.history))
+    frames = {} if request.strip_encrypted_replay else _video_frames(replay.history, prefixes, sources, cache_route_key)
     # An ordinary stored response did not see any client video references in its prefix.
     sent_from, previous_id = replay.sent_from, replay.previous_response_id
     if any(source.message_index < sent_from for source in sources.values()):
@@ -318,30 +378,30 @@ def request_replay(
         response_id = frames[index].response_id
         if response_id and store is not False and not request.portable_replay:
             sent_from, previous_id = index + 1, response_id
-        else:
-            frames = _explicit_video_frames(replay.history, frames)
-    return replace(replay, videos=sources, video_frames=frames, sent_from=sent_from, previous_response_id=previous_id)
-
-
-def _explicit_video_frames(
-    history: Sequence[Message],
-    frames: dict[int, VideoExchange],
-) -> dict[int, VideoExchange]:
-    canonical = reformat_tool_call_ids(history, "responses")
-    explicit: dict[int, VideoExchange] = {}
-    for index, frame in frames.items():
-        if (output := video_replay_items(canonical[index], frame.output)) is None:
-            return {}
-        explicit[index] = replace(frame, output=output)
-    return explicit
+        elif any(
+            item.get("type") == "reasoning" and not item.get("encrypted_content")
+            for frame in frames.values()
+            for item in frame.output
+        ):
+            frames = {}
+    return replace(
+        replay,
+        videos=sources,
+        video_frames=frames,
+        video_prefix=prefixes[-1],
+        sent_from=sent_from,
+        previous_response_id=previous_id,
+    )
 
 
 def _video_frames(
     history: Sequence[Message],
+    prefixes: Sequence[str],
     sources: dict[str, VideoSource],
     route: str | None,
 ) -> dict[int, VideoExchange]:
     """Retain only a complete live chain, rooted in this exact projected and authorized history."""
+    canonical = reformat_tool_call_ids(history, "responses")
     frames: dict[int, VideoExchange] = {}
     parent = None
     for index, message in enumerate(history):
@@ -352,9 +412,10 @@ def _video_frames(
             isinstance(frame, VideoExchange)
             and frame.route == route
             and frame.parent == parent
-            and frame.prefix == conversation_digest(history[:index])
+            and frame.prefix == prefixes[index]
             and frame.turn == conversation_digest((message,))
-            and _answered_functions(message, history[index + 1 :])
+            and canonical[index].tool_calls == message.tool_calls
+            and _answered_functions(message, canonical[index + 1 :])
             and frame.sources == {ref: source.stamp for ref, source in sources.items() if source.message_index < index}
         ):
             frames[index] = frame

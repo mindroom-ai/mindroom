@@ -19,6 +19,8 @@ import httpx
 import nio
 import pytest
 
+from mindroom.agent_loop.run import run_agent
+from mindroom.agent_loop.spec import AgentSpec
 from mindroom.attachments.media import attachment_records_to_media
 from mindroom.attachments.storage import format_attachments_prompt, load_attachment, register_local_attachment
 from mindroom.config.agent import AgentConfig
@@ -48,12 +50,13 @@ from mindroom.tool_system.runtime_context import (
 from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_target
 from tests.access_schema_support import with_current_room_member_access
+from tests.agent_loop.helpers import collect, context, toolkit
 from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
 from tests.providers.family_support import FAMILIES, sends
-from tests.providers.golden_support import Wire, pipeline_provider
+from tests.providers.golden_support import Wire, pipeline_provider, streamed_reply
 from tests.providers.openai_family_support import openai_family_adapter
 from tests.runtime_fixture_helpers import bind_runtime_paths, make_relation_lookup
 from tests.support.delivery import delivered_matrix_event, make_latest_thread_event_id_mock, patch_send_file_outcome
@@ -2304,6 +2307,73 @@ async def test_inline_image_strictly_separates_attachment_id_and_path(tmp_path: 
         assert by_att_filename["status"] == "ok"
         assert by_att_filename["markdown"] == "![Chart](mxc://hs/att-file)"
         upload.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_repeated_attachment_video_views_share_a_batch_without_losing_references(tmp_path: Path) -> None:
+    """Two scoped reads keep the same attachment id and admit both slots of the joined tool media message."""
+    scope = _tool_context(tmp_path, attachment_ids=("att_repeat",))
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"synthetic video")
+    assert (
+        register_local_attachment(
+            tmp_path,
+            clip,
+            kind="video",
+            attachment_id="att_repeat",
+            room_id=scope.room_id,
+            thread_id=scope.resolved_thread_id,
+        )
+        is not None
+    )
+    params = {"action": "get", "attachment_id": "att_repeat", "view": True}
+    sent = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        output = (
+            [
+                {
+                    "type": "function_call",
+                    "id": f"fc_{index}",
+                    "call_id": f"call_{index}",
+                    "name": "attachment",
+                    "arguments": json.dumps(params),
+                    "status": "completed",
+                }
+                for index in range(2)
+            ]
+            if len(sent) == 1
+            else []
+        )
+        return streamed_reply(
+            {"object": "response", "id": f"resp_{len(sent)}", "status": "completed", "output": output},
+        )
+
+    model = openai_family_adapter(
+        {"provider": "openai", "id": "video-attachment-model", "api": "responses", "api_key": "test-key"},
+        tmp_path,
+        respond,
+    )
+    tools = AttachmentTools()
+    spec = AgentSpec(id="code", name="Code", model=model, system_messages=(), toolkits=(toolkit(tools.attachment),))
+    with tool_runtime_context(scope):
+        _, record = await collect(
+            run_agent(
+                spec,
+                [Message(role="user", content="Open the attachment twice")],
+                ctx=context(),
+                persist=None,
+                request_template=ModelRequest(messages=()),
+            ),
+        )
+
+    _, follow_up = sent
+    assert [video.id for message in record.messages for video in message.videos or ()] == ["att_repeat"] * 2
+    parts = follow_up["input"][-1]["content"]
+    assert isinstance(parts, list)
+    assert len({part["video_id"] for part in parts if part["type"] == "input_video_reference"}) == 2
+    assert "Not sent:" not in json.dumps(follow_up)
 
 
 def _bulk_attachment_context(tmp_path: Path) -> tuple[ToolRuntimeContext, list[str], bytes]:

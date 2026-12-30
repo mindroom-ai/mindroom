@@ -35,8 +35,9 @@ from mindroom.llm.image_encoding import MAX_IMAGE_SOURCE_BYTES
 from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Audio, File, Image, Video
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import ModelRequest, RequestOverrides, TurnCompleted, UsageReported
+from mindroom.llm.provider import DeferredTools, ModelRequest, RequestOverrides, TurnCompleted, UsageReported
 from mindroom.llm.runs import RunRecord
+from mindroom.llm.tool_search import resolve_call_tool_calls
 from mindroom.loop_hooks import _prune_in_turn_tool_images_hook
 from mindroom.media_inputs import MediaInputs
 from mindroom.model_defaults import CODEX_BASE_URL, OPENAI_BASE_URL_DEFAULT
@@ -1055,13 +1056,16 @@ async def test_native_video_admission_reports_individual_omissions_and_keeps_sib
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("store", [False, True])
-async def test_pending_native_video_result_survives_an_over_budget_screenshot_batch(
+@pytest.mark.parametrize(("pressure", "portable"), [(False, False), (False, True), (True, True)])
+async def test_pending_native_video_result_survives_an_over_budget_screenshot_batch(  # noqa: C901
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
     store: bool,
+    pressure: bool,
+    portable: bool,
 ) -> None:
-    """Do not drop the earlier screenshot until the mixed read and screenshot batch reaches the model."""
+    """Retain delivered video context through ordinary batches, but retire it at the hard media bound."""
     sent: list[dict[str, Any]] = []
 
     async def metadata(*_args: object, **_kwargs: object) -> dict[str, float]:
@@ -1076,13 +1080,17 @@ async def test_pending_native_video_result_survives_an_over_budget_screenshot_ba
             images=tuple(Image(url=f"https://example.invalid/shot-{count}-{index}.png") for index in range(count)),
         )
 
-    def capture(index: int, count: int) -> dict[str, Any]:
+    def capture(index: int, count: int, *, portable: bool = False) -> dict[str, Any]:
         return {
             **_CALL,
             "id": f"fc_shots{index}",
             "call_id": f"call_shots{index}",
-            "name": "screenshots",
-            "arguments": json.dumps({"count": count}),
+            "name": "call_tool" if portable else "screenshots",
+            "arguments": (
+                json.dumps({"name": "screenshots", "arguments": {"count": count}}, separators=(",", ":"))
+                if portable
+                else json.dumps({"count": count})
+            ),
         }
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -1107,16 +1115,32 @@ async def test_pending_native_video_result_survives_an_over_budget_screenshot_ba
                         "call_id": "call_meta",
                         "video_id": reference["video_id"],
                     },
-                    capture(2, 30),
+                    capture(2, 30, portable=portable),
                 ]
             case 3:
                 assert any(item.get("type") == "video_metadata_call_output" for item in body["input"])
                 assert body.get("previous_response_id") == ("resp_2" if store else None)
                 if not store:
                     assert "shot-1-0.png" in json.dumps(body)
+                    assert capture(2, 30, portable=portable) in body["input"]
                 output = [capture(3, 2)]
-            case _:
+            case 4:
+                assert body.get("previous_response_id") == ("resp_3" if store else None)
+                if store:
+                    assert [item.get("call_id") for item in body["input"] if item.get("call_id")] == ["call_shots3"]
+                else:
+                    assert "shot-1-0.png" in json.dumps(body)
+                    assert "video_metadata_call_output" in json.dumps(body)
+                    assert "video_metadata_call" in {item.get("type") for item in body["input"]}
+                output = [capture(4, 31)] if pressure else [_ANSWER]
+            case 5:
+                assert "previous_response_id" not in body
                 assert "shot-1-0.png" not in json.dumps(body)
+                assert "video_metadata_call" not in json.dumps(body)
+                output = [capture(5, 1)]
+            case _:
+                assert "video_metadata_call" not in json.dumps(body)
+                assert body.get("previous_response_id") not in {"resp_2", "resp_3", "resp_4"}
                 output = [_ANSWER]
         return streamed_reply({**_response([]).model_dump(mode="json"), "output": output, "id": f"resp_{len(sent)}"})
 
@@ -1126,11 +1150,17 @@ async def test_pending_native_video_result_survives_an_over_budget_screenshot_ba
             "id": "video-screenshots-model",
             "api": "responses",
             "api_key": "test-key",
-            "extra_kwargs": {"store": store},
+            "extra_kwargs": {
+                "store": store,
+                "base_url": "https://api.openai.com:443/v1" if portable else OPENAI_BASE_URL_DEFAULT,
+            },
         },
         tmp_path,
         respond,
     )
+    assert adapter.capabilities.native_client_video
+    if portable:
+        assert not adapter.capabilities.native_tool_search
     model = pipeline_provider(adapter)
     _, record = await collect(
         run_agent(
@@ -1138,12 +1168,20 @@ async def test_pending_native_video_result_survives_an_over_budget_screenshot_ba
             [Message(role="user", content="Inspect", videos=[Video(content=b"clip")])],
             ctx=context(),
             persist=None,
-            request_template=ModelRequest(messages=()),
-            hooks=LoopHooks(before_request=(_prune_in_turn_tool_images_hook(model),)),
+            request_template=ModelRequest(
+                messages=(),
+                deferred_tools=DeferredTools(names=frozenset({"screenshots"}), portable=True)
+                if portable
+                else DeferredTools(),
+            ),
+            hooks=LoopHooks(
+                before_request=(_prune_in_turn_tool_images_hook(model),),
+                rewrite_tool_calls=resolve_call_tool_calls if portable else None,
+            ),
         ),
     )
     assert record.content == "Ready"
-    assert len(sent) == record.model_calls == 4
+    assert len(sent) == record.model_calls == (6 if pressure else 4)
 
 
 @pytest.mark.asyncio
@@ -1396,7 +1434,7 @@ async def test_provider_error_cannot_echo_sample_bytes_into_failed_run_history(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("loss", ["source", "history", "process"])
+@pytest.mark.parametrize("loss", ["source", "history", "image-bytes", "process"])
 async def test_inaccessible_client_video_replay_drops_calls_and_reasoning_together(tmp_path: Path, loss: str) -> None:
     """Do not reuse a stored response or separate a signed item from a missing client exchange."""
     sent: list[dict[str, Any]] = []
@@ -1404,7 +1442,9 @@ async def test_inaccessible_client_video_replay_drops_calls_and_reasoning_togeth
     def respond(request: httpx.Request) -> httpx.Response:
         sent.append(body := json.loads(request.content))
         if len(sent) == 1:
-            ref = body["input"][-1]["content"][1]["video_id"]
+            ref = next(
+                part["video_id"] for part in body["input"][-1]["content"] if part["type"] == "input_video_reference"
+            )
             output = [
                 _REASONING,
                 {
@@ -1428,13 +1468,16 @@ async def test_inaccessible_client_video_replay_drops_calls_and_reasoning_togeth
     assert isinstance(adapter, ResponsesAdapter)
     clip = tmp_path / "clip.mp4"
     clip.write_bytes(b"synthetic corrupt video")  # The diagnostic is still a completed native result.
-    user = Message(role="user", content="Inspect", videos=[Video(filepath=str(clip))])
+    image = Image(content=b"original screenshot", mime_type="image/png")
+    user = Message(role="user", content="Inspect", images=[image], videos=[Video(filepath=str(clip))])
     assistant = await _reply(adapter, [user])
     match loss:
         case "source":
             clip.unlink()
         case "history":
             user = replace(user, content="Rewritten prefix")
+        case "image-bytes":
+            user = replace(user, images=[replace(image, content=b"different screenshot under the same id")])
         case "process":
             assistant = Message.from_dict(assistant.to_dict())
     await _reply(adapter, [user, assistant, Message(role="user", content="What could you see?")])
@@ -1479,6 +1522,29 @@ def test_native_video_request_respects_ownership_and_never_admits_a_url(tmp_path
     assert "video_read" not in json.dumps(body)
     if setting == "invalid_include":
         assert "video" in adapter.capabilities.omitted_media
+
+
+@pytest.mark.parametrize("conflict", ["bytes", "message"])
+def test_native_video_references_fail_closed_on_conflicting_identities(tmp_path: Path, conflict: str) -> None:
+    """Repeated opens are allowed only for identical sources in one unambiguous message."""
+    adapter = openai_family_adapter(
+        {"provider": "openai", "id": "video-conflict-model", "api": "responses", "api_key": "test-key"},
+        tmp_path,
+        lambda _request: pytest.fail("Rendering must not dispatch"),
+    )
+    assert isinstance(adapter, ResponsesAdapter)
+    first = Video(id="att_same", content=b"first")
+    sibling = Video(id="att_other", content=b"sibling")
+    message = Message(role="user", content="Inspect", videos=[first, sibling])
+    messages = (
+        [replace(message, videos=[first, sibling, replace(first, content=b"conflict")])]
+        if conflict == "bytes"
+        else [message, replace(message, content="Other message with a duplicate id", videos=[first])]
+    )
+    rendered = json.dumps(_request(adapter, messages))
+    assert rendered.count("input_video_reference") == 1
+    assert "Not sent: video (att_same)" in rendered
+    assert "Not sent: video (att_other)" not in rendered
 
 
 def _dated_prompt(day: str) -> list[Message]:
@@ -1625,17 +1691,28 @@ def _stored(tmp_path: Path, run: RunRecord) -> RunRecord:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("store", [False, True])
 @pytest.mark.parametrize("approve", [False, True])
-async def test_native_view_file_read_survives_a_mixed_approval_round_trip(  # noqa: PLR0915
+@pytest.mark.parametrize(
+    "variant",
+    ["native-search", "portable", "portable-reasoning", "edited-arguments", "edited-namespace"],
+)
+async def test_native_view_file_read_survives_a_mixed_approval_round_trip(  # noqa: C901, PLR0915
     tmp_path: Path,
     *,
     store: bool,
     approve: bool,
+    variant: str,
 ) -> None:
     """Keep the original, send only the chosen sample, and settle the ordinary call through approval."""
     clip = tmp_path / "clip.mp4"
     clip.write_bytes(original := clip_bytes())
     sent: list[dict[str, Any]] = []
     reads: list[dict[str, Any]] = []
+    portable = variant != "native-search"
+    reasoning = variant != "portable"
+    intact = not variant.startswith("edited-")
+    lookup_call = (
+        {**_CALL, "name": "call_tool", "arguments": '{"name":"lookup","arguments":{"key":"a"}}'} if portable else _CALL
+    )
 
     def respond(request: httpx.Request) -> httpx.Response:
         sent.append(body := json.loads(request.content))
@@ -1673,8 +1750,8 @@ async def test_native_view_file_read_survives_a_mixed_approval_round_trip(  # no
                     },
                 )
                 output = [
-                    _REASONING,
-                    _CALL,
+                    *([_REASONING] if reasoning else []),
+                    lookup_call,
                     reads[0],
                     {**_CALL, "id": "fc_read_note", "call_id": "call_read_note", "name": "read_note"},
                 ]
@@ -1691,9 +1768,9 @@ async def test_native_view_file_read_survives_a_mixed_approval_round_trip(  # no
         unguarded.append(True)
         return "synthetic note"
 
-    def lookup() -> str:
+    def lookup(key: str = "a") -> str:
         """Find a test value."""
-        called.append(True)
+        called.append(key)
         return "synthetic value"
 
     adapter = openai_family_adapter(
@@ -1702,7 +1779,7 @@ async def test_native_view_file_read_survives_a_mixed_approval_round_trip(  # no
             "id": "video-approval-model",
             "api": "responses",
             "api_key": "test-key",
-            "extra_kwargs": {"store": store},
+            "extra_kwargs": {"store": store, **({"base_url": "https://api.openai.com:443/v1"} if portable else {})},
         },
         tmp_path,
         respond,
@@ -1717,13 +1794,19 @@ async def test_native_view_file_read_survives_a_mixed_approval_round_trip(  # no
         system_messages=(),
         toolkits=(toolkit(viewer.view_file, read_note), gated(lookup)),
     )
+    template = ModelRequest(
+        messages=(),
+        deferred_tools=DeferredTools(names=frozenset({"lookup"}), portable=True) if portable else DeferredTools(),
+    )
+    hooks = LoopHooks(rewrite_tool_calls=resolve_call_tool_calls if portable else None)
     _, paused = await collect(
         run_agent(
             spec,
             [Message(role="user", content="Open the video and check the test value.")],
             ctx=context(),
             persist=None,
-            request_template=ModelRequest(messages=()),
+            request_template=template,
+            hooks=hooks,
         ),
     )
     assert len(sent) == 2
@@ -1733,6 +1816,18 @@ async def test_native_view_file_read_survives_a_mixed_approval_round_trip(  # no
     stored = _stored(tmp_path, paused)
     assert all(message.provider_exchange is None for message in stored.messages)
     assert "video_read_call" not in json.dumps([message.to_dict() for message in stored.messages])
+    if not intact:
+        batch = next(
+            message
+            for message in stored.messages
+            if any(call.get("id") == "fc_lookup" for call in message.tool_calls or ())
+        )
+        assert batch.tool_calls is not None
+        if variant == "edited-arguments":
+            batch.tool_calls[0]["function"]["arguments"] = '{"key":"b"}'
+        else:
+            # Portable projection strips this. The binding still has to reject it before projecting.
+            batch.tool_calls[0]["namespace"] = "untrusted_change"
     approval = ApprovalCall(
         tool_call_id="fc_lookup",
         tool_name="lookup",
@@ -1741,7 +1836,7 @@ async def test_native_view_file_read_survives_a_mixed_approval_round_trip(  # no
         decision=ApprovalDecision.APPROVED if approve else ApprovalDecision.DENIED,
         human_approval_required=True,
         toolkit_name="gated",
-        arguments_digest=approval_arguments_digest({}),
+        arguments_digest=approval_arguments_digest({"key": "a"} if portable else {}),
     )
     _, finished = await collect(
         resume_agent(
@@ -1751,18 +1846,26 @@ async def test_native_view_file_read_survives_a_mixed_approval_round_trip(  # no
             approved=[approval] if approve else [],
             denied={} if approve else {"fc_lookup": "Denied for test"},
             context=lambda run_id: context(run_id=run_id),
-            hooks=LoopHooks(),
+            hooks=hooks,
             persist=None,
-            request_template=ModelRequest(messages=()),
+            request_template=template,
         ),
     )
 
-    assert called == ([True] if approve else [])
+    # Approval dispatch uses its own frozen arguments, never the replayed assistant message.
+    assert called == (["a"] if approve else [])
     assert unguarded == [True]
     assert finished.content == "Ready"
     assert finished.model_calls == 3
-    assert sent[2].get("previous_response_id") == ("resp_2" if store else None)
     items = sent[2]["input"]
+    if not intact:
+        assert sent[2].get("previous_response_id") != "resp_2"
+        assert "video_read_call" not in json.dumps(items)
+        assert _REASONING not in items
+        if variant == "edited-arguments":
+            assert any(item.get("type") == "function_call" and '"b"' in item["arguments"] for item in items)
+        return
+    assert sent[2].get("previous_response_id") == ("resp_2" if store else None)
     [sample] = [item for item in items if item.get("type") == "video_read_call_output"]
     assert sample["call_id"] == "call_read"
     assert sample["status"] == "completed"
@@ -1771,7 +1874,8 @@ async def test_native_view_file_read_survives_a_mixed_approval_round_trip(  # no
     assert data_url.startswith("data:image/jpeg;base64,")
     if not store:
         assert {**reads[0], "execution": "client"} in items
-        assert _REASONING in items
+        assert (_REASONING in items) == reasoning
+        assert lookup_call in items
     assert [
         item["call_id"] for item in items if item.get("type") in {"video_read_call_output", "function_call_output"}
     ][-3:] == ["call_lookup", "call_read", "call_read_note"]

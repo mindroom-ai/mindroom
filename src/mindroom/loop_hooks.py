@@ -46,7 +46,6 @@ from mindroom.history.compaction_status import settle_compaction_at_loop_end
 from mindroom.history.context_gauge import ChildMeterLimits
 from mindroom.history.message_content import (
     has_in_turn_fallback,
-    pending_provider_continuation,
     prune_in_turn_tool_images,
 )
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
@@ -538,12 +537,10 @@ def _prune_in_turn_tool_images_hook(model: ModelProvider) -> BeforeRequestHook:
 
     Skips pruning when the primary route enforces strict thinking prefixes or a fallback model already answered in
     this turn, because ``model.capabilities`` reflects the primary route and a strict fallback's signed thinking
-    blocks cannot tolerate earlier prefix rewrites. Pending native results also need their sent prefix intact.
+    blocks cannot tolerate earlier prefix rewrites.
     """
 
     async def prune(state: LoopState) -> SendRequest:
-        if pending_provider_continuation(state.messages):
-            return SendRequest()
         strict_thinking_prefix = model.capabilities.strict_thinking_prefix
         if (strict_thinking_prefix is not None and strict_thinking_prefix(state.request())) or has_in_turn_fallback(
             state.messages,

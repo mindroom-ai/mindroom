@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field, replace
 from time import time
-from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, Self, cast
 from uuid import uuid4
 
 from mindroom.llm.media import Audio, File, Image, Video
@@ -172,6 +172,13 @@ class ProviderExchange(Protocol):
     def pending(self) -> bool:
         """Whether this assistant turn still needs to send native results."""
 
+    @property
+    def retains_prefix(self) -> bool:
+        """Whether a live native exchange depends on the already-sent conversation."""
+
+    def project_turn(self, before: Message, after: Message) -> Self | None:
+        """Carry a verified binding through a trusted tool-call projection, not a history edit."""
+
 
 @dataclass(slots=True, kw_only=True)
 class Message:
@@ -232,6 +239,13 @@ class Message:
     def provider_continuation_pending(self) -> bool:
         """Whether the provider's native results must go out before the turn can end or fold."""
         return self.provider_exchange is not None and self.provider_exchange.pending
+
+    def project_tool_calls(self, calls: list[dict[str, Any]]) -> Message:
+        """Apply a trusted tool-call projection, letting the adapter verify the turn it started from."""
+        projected = replace(self, tool_calls=calls)
+        if self.provider_exchange is not None:
+            projected.provider_exchange = self.provider_exchange.project_turn(self, projected)
+        return projected
 
     @property
     def tool_text_for_recall(self) -> str | None:

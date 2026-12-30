@@ -81,7 +81,7 @@ def _projected_message(message: Message, deferred: frozenset[str]) -> Message:
     if message.tool_calls:
         calls = [_wrapped_call(call, deferred) for call in message.tool_calls]
         if any(new is not old for new, old in zip(calls, message.tool_calls, strict=True)):
-            return replace(message, tool_calls=calls)
+            return message.project_tool_calls(calls)
         return message
     if message.tool_name in deferred:
         return replace(message, tool_name=_CALL_TOOL_NAME)

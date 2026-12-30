@@ -878,7 +878,9 @@ async def _run_tool_batch(
         batch = answered_tool_batch(answers)
     else:
         if hooks.rewrite_tool_calls is not None:
-            message.tool_calls = hooks.rewrite_tool_calls(message.tool_calls, state.offered.functions)
+            rewritten = hooks.rewrite_tool_calls(message.tool_calls, state.offered.functions)
+            message.provider_exchange = message.project_tool_calls(rewritten).provider_exchange
+            message.tool_calls = rewritten
         batch = plan_tool_batch(
             message.tool_calls,
             state.offered.functions,

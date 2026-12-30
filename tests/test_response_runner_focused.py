@@ -9575,6 +9575,7 @@ async def test_approval_resume_vets_video_prefix_before_rendering(  # noqa: C901
     sent: list[dict[str, Any]] = []
     refs = []
     sample = "data:image/jpeg;base64,cHJpdmF0ZQ=="
+    inline = Video(content=b"inline clip")
 
     async def read(data: bytes, *_args: object, **_kwargs: object) -> dict[str, Any]:
         assert data == b"synthetic parent clip"
@@ -9642,7 +9643,8 @@ async def test_approval_resume_vets_video_prefix_before_rendering(  # noqa: C901
                     content="Inspect",
                     videos=[
                         Video(id=attachment.attachment_id, filepath=str(attachment.local_path)),
-                        Video(content=b"inline clip"),
+                        inline,
+                        inline,
                     ],
                 ),
             ],
@@ -9721,8 +9723,9 @@ async def test_approval_resume_vets_video_prefix_before_rendering(  # noqa: C901
     assert sent[1].get("previous_response_id") == ("resp_1" if loss == "none" else None)
     if loss != "none":
         assert refs[0] not in after
-        assert after.count("input_video_reference") == 1
-        assert refs[1] in after
+        assert after.count("input_video_reference") == 2
+        assert len(set(refs)) == 3
+        assert all(ref in after for ref in refs[1:])
     assert "function_call_output" in after
 
 

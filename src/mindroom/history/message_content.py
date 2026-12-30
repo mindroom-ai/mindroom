@@ -156,11 +156,13 @@ def _in_turn_viewed_omission_notice(omitted: int) -> str:
 def _select_images_to_drop(
     entries: Sequence[tuple[int, int, int, bool]],
     budget: _ImageBudget,
+    *,
+    trigger_scale: int = 1,
 ) -> set[tuple[int, int]]:
     """Return ``(message, image)`` indexes of oldest seen entries to drop when totals exceed the trigger."""
     total_count = len(entries)
     total_bytes = sum(size for _, _, size, _ in entries)
-    if total_count <= budget.trigger_count and total_bytes <= budget.trigger_bytes:
+    if total_count <= budget.trigger_count * trigger_scale and total_bytes <= budget.trigger_bytes * trigger_scale:
         return set()
     dropped: set[tuple[int, int]] = set()
     for message_index, image_index, size, seen in entries:
@@ -220,8 +222,17 @@ def prune_in_turn_tool_images(messages: list[Message]) -> bool:
     Only non-history media follow-up messages with images are eligible. Images after the latest assistant message
     count toward totals so oversized batches still trigger pruning of older seen images, but are never dropped.
     Replaces pruned slots with ``dataclasses.replace`` copies, preserving ids, timestamps, and ordinals.
+
+    Native results get one chance at delivery before pruning. After delivery, relax discretionary pruning for the
+    live chain, but keep a hard bound and let compaction independently act on the real context size.
     """
     last_assistant = max((index for index, message in enumerate(messages) if message.role == "assistant"), default=-1)
+    exchange = messages[last_assistant].provider_exchange if last_assistant >= 0 else None
+    if exchange is not None and exchange.pending:
+        return False
+    # Allow one normal window for already-sent images and one for the new batch, not two per inference.
+    # The limits are cumulative across the whole turn; crossing either triggers ordinary pruning to target.
+    trigger_scale = 2 if exchange is not None and exchange.retains_prefix else 1
     transient: list[tuple[int, int, int, bool]] = []
     viewed: list[tuple[int, int, int, bool]] = []
     for message_index, message in enumerate(messages):
@@ -231,9 +242,8 @@ def prune_in_turn_tool_images(messages: list[Message]) -> bool:
         for image_index, image in enumerate(message.images):
             size = len(image.content) if image.content else 0
             (viewed if _is_viewed_image(image) else transient).append((message_index, image_index, size, seen))
-    dropped = _select_images_to_drop(transient, _TRANSIENT_IMAGE_BUDGET) | _select_images_to_drop(
-        viewed,
-        _IN_TURN_VIEWED_IMAGE_BUDGET,
+    dropped = _select_images_to_drop(transient, _TRANSIENT_IMAGE_BUDGET, trigger_scale=trigger_scale) | (
+        _select_images_to_drop(viewed, _IN_TURN_VIEWED_IMAGE_BUDGET, trigger_scale=trigger_scale)
     )
     if not dropped:
         return False

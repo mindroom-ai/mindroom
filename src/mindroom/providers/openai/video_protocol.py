@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import stat
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -22,11 +23,11 @@ if TYPE_CHECKING:
 
     from mindroom.llm.media import Video
     from mindroom.llm.messages import Message
+    from mindroom.providers.openai.responses_wire import VideoExchange
 
 __all__ = [
     "VIDEO_CALL_TYPES",
     "VIDEO_TOOL",
-    "VideoExchange",
     "VideoSource",
     "answer_video_calls",
     "is_client_video_item",
@@ -96,37 +97,28 @@ def _source_stamp(video: Video) -> bytes | tuple[int, ...] | None:
 def video_sources(history: Sequence[Message]) -> dict[str, VideoSource]:
     """Collect available sources across the effective prefix and suffix, without opening or decoding files."""
     sources: dict[str, VideoSource] = {}
-    ambiguous: set[str] = set()
+    owners: dict[tuple[str, str], tuple[int, bytes | tuple[int, ...] | None]] = {}
+    ambiguous: set[tuple[str, str]] = set()
     for index, message in enumerate(history):
         if message.role != "user":
             continue
+        occurrences: Counter[str] = Counter()
         for slot, video in enumerate(message.videos or ()):
-            if (stamp := _source_stamp(video)) is not None:
-                ref = "vid_" + hashlib.sha256(f"{message.id}:{video.id}".encode()).hexdigest()[:32]
-                if ref in sources:
-                    ambiguous.add(ref)
+            key = message.id, video.id
+            stamp = _source_stamp(video)
+            if owners.setdefault(key, (index, stamp)) != (index, stamp):
+                ambiguous.add(key)
+            # Multiple reads of identical bytes are valid; removing a different ID must not rename them.
+            if stamp is not None:
+                identity = json.dumps((*key, occurrences[video.id]), separators=(",", ":"))
+                ref = "vid_" + hashlib.sha256(identity.encode()).hexdigest()[:32]
                 sources[ref] = VideoSource(index, slot, video, stamp)
-    return {ref: source for ref, source in sources.items() if ref not in ambiguous}
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class VideoExchange:
-    """One response's transient replay, valid only while its request prefix and source stamps still match."""
-
-    route: str
-    prefix: str
-    turn: str
-    parent: str | None
-    sources: dict[str, bytes | tuple[int, ...]]
-    response_id: str | None
-    output: list[dict[str, Any]]
-    results: list[dict[str, Any]]
-    result_bytes: int
-
-    @property
-    def pending(self) -> bool:
-        """Whether the response added results to send on the next inference."""
-        return bool(self.results)
+            occurrences[video.id] += 1
+    return {
+        ref: source
+        for ref, source in sources.items()
+        if (history[source.message_index].id, source.video.id) not in ambiguous
+    }
 
 
 def _invalid_protocol(provider: str) -> ProviderError:

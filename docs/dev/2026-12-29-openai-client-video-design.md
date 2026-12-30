@@ -27,6 +27,8 @@ Uploading a second copy, choosing a sampling strategy in advance or duplicating 
 - A stored continuation sends only new results with the previous response ID when the existing prefix checks pass.
   Stateless continuation retains ordered output, encrypted reasoning, compression and matching results, including when the model returns no reasoning.
   Preserve the sent prefix within the active exchange and keep extracted payloads out of durable history.
+  Responses verifies the exact projected prefix and source stamps; only the portable tool resolver and its wire projection can translate a bound turn, without rewriting its recorded wire items.
+  Pending results defer compaction for delivery, while an already-delivered read only raises the discretionary screenshot budget to two cumulative batches; real context sizing and compaction keep running.
   Later replay without the source must not resurrect grants, orphan native calls or separate signed reasoning from required items.
 - Both metadata and decoding operate on untrusted input.
   Use a restricted process with bounded input, work, output and lifetime, no credentials, no external media resolution and no model-supplied command or filename.
