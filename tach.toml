@@ -13767,6 +13767,11 @@ expose = ["logging_runtime_config"]
 visibility = ["mindroom.ai", "mindroom.tool_system.logging_text", "mindroom.providers.registry", "mindroom.tool_system.tool_hooks"]
 
 [[interfaces]]
+from = ["mindroom.tool_system.runtime_context"]
+expose = ["logging_attribution_incomplete"]
+visibility = ["mindroom.tool_system.logging_text"]
+
+[[interfaces]]
 expose = ["live_config_context"]
 from = ["mindroom.tool_system.runtime_context"]
 visibility = ["mindroom.api.openai_compat", "mindroom.api.run_service", "mindroom.knowledge_graph.clients", "mindroom.response_runner", "mindroom.router.relay", "mindroom.teams"]

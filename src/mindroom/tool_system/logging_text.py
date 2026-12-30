@@ -22,10 +22,11 @@ def _ordinary_text_allowed(*, allow_team: bool) -> bool:
     from mindroom.tool_system.call_record import tool_call_summary_only  # noqa: PLC0415
     from mindroom.tool_system.runtime_context import (  # noqa: PLC0415
         current_execution_identity,
+        logging_attribution_incomplete,
         logging_runtime_config,
     )
 
-    if tool_call_summary_only():
+    if tool_call_summary_only() or logging_attribution_incomplete():
         return False
     try:
         live = logging_runtime_config(fallback_if_unpublished=False)

@@ -32212,6 +32212,7 @@ This setting does not change conversation history or remove existing records, an
 The `executing_team_response` and `team_response_completed` events, team-mode decisions, search inputs, and interactive parser diagnostics normally show only text shapes: character, line, and triple-backtick counts and whether the input is ASCII.
 With `debug.log_llm_requests: true`, eligible events replace each `*_shape` field with a credential-redacted `*_text` field only when the current configuration identifies all participating agents and none opts out.
 Failed team replies (including a successful reply that includes a member failure), team parser diagnostics, and tool diagnostics inside Code Mode or a worker stay shape-only regardless of the flag.
+Reconstructed Matrix background calls and their delegated children also stay shape-only because the original team roster is unavailable.
 Credential redaction does not make the text safe to share, and these ordinary log events do not use the provider request log's retention settings.
 
 Export `MINDROOM_TIMING=1` before startup to log timing for tool calls and one INFO-level `Dispatch pipeline timing` summary per turn, including `time_to_model_request_ms` and context, queue, payload, agent-build, and model spans.
