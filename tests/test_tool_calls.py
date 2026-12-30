@@ -1169,6 +1169,7 @@ def test_record_tool_failure_logs_secondary_write_errors(tmp_path: Path) -> None
         "Failed to persist tool failure record",
         tool_name="explode",
         correlation_id="corr-write-fail",
+        exc_info=True,
     )
 
 

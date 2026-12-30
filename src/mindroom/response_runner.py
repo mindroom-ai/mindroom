@@ -60,6 +60,7 @@ from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.hooks.execution import bot_judgment_observation
 from mindroom.judgment.cold_cache import idle_seconds_before_turn, select_cold_cache_model
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
+from mindroom.llm.request_context import bind_logging_config
 from mindroom.matrix.conversation_hydration import ConversationReadError
 from mindroom.matrix.guarded_rooms import allowed_send, guarded_room
 from mindroom.matrix.presence import should_use_streaming
@@ -706,6 +707,7 @@ class ResponseRunner:
                 # A contact turn reaches its contact room only through sends its message policy approved.
                 with (
                     entity_ai_policy_scope(self.deps.runtime.config, self.deps.agent_name, member_names),
+                    bind_logging_config(lambda: self.deps.runtime.config),
                     bot_judgment_observation(
                         self.deps.tool_runtime.hook_context,
                         correlation_id=correlation_id_for_request(request),
