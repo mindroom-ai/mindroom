@@ -1882,6 +1882,29 @@ async def test_default_backfill_does_not_create_for_existing_members(
     assert not server.state
 
 
+@asynccontextmanager
+async def _owned_lobby_router(
+    tmp_path: Path,
+    server: MatrixServer,
+    monkeypatch: pytest.MonkeyPatch,
+    config: DurableSyncConfig,
+) -> AsyncIterator[tuple[AgentBot, DurableSync]]:
+    router, _ = bots(tmp_path, server, monkeypatch, commands=["!personal"])
+    router.config.agents["helper"].access.users.extend(
+        ["@existing:localhost", "@earlier:localhost", "@invited:localhost", "@departed:localhost"],
+    )
+    journal = router.orchestrator._open_journal
+    assert journal is not None
+    try:
+        async with _owned_session(router, config) as session:
+            monkeypatch.setattr(router.client, "joined_members", server.joined_members)
+            monkeypatch.setattr(router.client, "room_get_state_event", server.room_get_state_event)
+            yield router, session
+    finally:
+        await router._journal_dispatcher.stop()
+        await journal.close()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["classic", "sliding"])
 async def test_first_lobby_sync_does_not_onboard_from_history(
@@ -1889,26 +1912,11 @@ async def test_first_lobby_sync_does_not_onboard_from_history(
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
 ) -> None:
-    """Even a join after the steward's own join is silent when nio delivers it as cold history."""
+    """Characterize the missed first-sync onboarding in #4042, and verify live recovery."""
     lobby = "!lobby:localhost"
     server = MatrixServer()
     server.lobby_members = {"@alice:localhost", "@existing:localhost", "@earlier:localhost"}
     config = DurableSyncConfig(sliding=SlidingSyncConfig() if mode == "sliding" else None)
-
-    @asynccontextmanager
-    async def owned_router() -> AsyncIterator[tuple[AgentBot, DurableSync]]:
-        router, _ = bots(tmp_path, server, monkeypatch, commands=["!personal"])
-        router.config.agents["helper"].access.users.extend(
-            ["@existing:localhost", "@earlier:localhost", "@invited:localhost", "@departed:localhost"],
-        )
-        try:
-            async with _owned_session(router, config) as session:
-                monkeypatch.setattr(router.client, "joined_members", server.joined_members)
-                monkeypatch.setattr(router.client, "room_get_state_event", server.room_get_state_event)
-                yield router, session
-        finally:
-            await router._journal_dispatcher.stop()
-            await router._journal_store.close()
 
     def frame(
         token: str,
@@ -1936,7 +1944,7 @@ async def test_first_lobby_sync_does_not_onboard_from_history(
         "content": {"msgtype": "m.text", "body": "!personal"},
     }
     joined = _room_member_event(event_id="$ordinary-join", user_id="@bob:localhost", prev_membership=None)
-    async with owned_router() as (router, session):
+    async with _owned_lobby_router(tmp_path, server, monkeypatch, config) as (router, session):
         own = _room_member_event(event_id="$steward-joined", user_id=router.matrix_id.full_id).source
         state = (_room_member_event(event_id="$state", user_id="@existing:localhost").source,)
         initial = frame(
@@ -1950,9 +1958,12 @@ async def test_first_lobby_sync_does_not_onboard_from_history(
             initial=True,
         )
         await _consume_frame(router, session, initial)
-        assert not await router.journal_principal().is_pending("$older-command")
+        principal = router.journal_principal()
+        assert await principal.is_settled("$first-eligible")
+        assert await principal.is_settled("$older-command")
         await router._journal_dispatcher.drain_once()
         await router._personal_room_lifecycle._reconcile()
+        # Missing the post-steward join is the bug, not a goal; older members and commands should stay silent.
         assert server.create_count == 0
         assert not server.invites
 
@@ -1974,7 +1985,7 @@ async def test_first_lobby_sync_does_not_onboard_from_history(
         assert server.create_count == 1
         assert server.invites == [("!personal1:localhost", "@bob:localhost")]
 
-    async with owned_router() as (router, session):
+    async with _owned_lobby_router(tmp_path, server, monkeypatch, config) as (router, session):
         await _consume_frame(router, session, frame("restart", joined.source, state=(own,), initial=True))
         await router._journal_dispatcher.drain_once()
         await router._personal_room_lifecycle._reconcile()
