@@ -6,6 +6,7 @@ This directory contains utility scripts for MindRoom self-hosting.
 
 ### 🧪 Testing
 - **`testing/benchmark_tool_call_overhead.py`** - Benchmark synthetic tool-call bridge overhead
+- **`testing/benchmark_idle_pruning.py`** - Compare warm idle compaction with cold tool-output pruning on fixed synthetic histories
 - **`testing/fuzz_live_matrix.py`** - Replay concurrent Matrix mutations through disposable Tuwunel and MindRoom stacks
 
 ### 🔧 Utilities
@@ -60,6 +61,20 @@ For another Docker deployment, set `POSTGRES_CONTAINER` to its PostgreSQL contai
 ```bash
 uv run python scripts/testing/benchmark_tool_call_overhead.py --iterations 1000 --warmup 100
 ```
+
+### Compare idle compaction with cold pruning
+
+```bash
+uv run --offline python -m scripts.testing.benchmark_idle_pruning
+```
+
+With project dependencies already installed, this prints a deterministic JSON report without reading local config or stored sessions, starting services, or calling a provider.
+The fixed examples use Anthropic and Ollama cache policies with a shared synthetic token counter, not the providers' tokenizers.
+The denominator counts fixtures that pass the warm idle replay budget and session checks, including the native and strict-prefix controls that cannot cold-prune.
+The numerator compares the projected size of the same history against the idle threshold and counts only strict crossings.
+Resume estimates append the same follow-up after cache expiry and compare preserving history via cold pruning (where allowed) with replaying a fixed assumed text summary instead of that history.
+The native control does not estimate a checkpoint or its resume cost.
+These token estimates are not billed usage, latency, or production prevalence, and do not justify changing idle eligibility on their own.
 
 ### Fuzz journal storage and ingestion
 
