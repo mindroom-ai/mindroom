@@ -19,6 +19,7 @@ from mindroom.llm.runs import (
 )
 from mindroom.run_metadata_keys import (
     AI_RUN_METADATA_KEY,
+    APPROVAL_REPLAY_BOUND_RUN_METADATA_KEY,
     CONTINUED_RUNS_METADATA_KEY,
     DIRECT_CHILD_RUNS_KEY,
     GOAL_START_INVOCATION_METADATA_KEY,
@@ -75,6 +76,7 @@ _SUMMARY_METADATA_OMIT_KEYS = frozenset(
         WORKFLOW_PEER_CONTINUED_ANSWER,
         CHILD_BUDGET_STOP,
         CHILD_CONTEXT_PEAK,
+        APPROVAL_REPLAY_BOUND_RUN_METADATA_KEY,
         RUN_LOOP_STOP_DETAIL,
         RUN_LOOP_STOP_REASON,
         # LEGACY_COMPAT: Run metadata stored with the route's ``model_params``.

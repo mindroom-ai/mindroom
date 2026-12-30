@@ -71,6 +71,7 @@ from mindroom.llm.runs import PROVIDER_CALLS_INCOMPLETE, RunRecord, RunStatus, T
 from mindroom.logging_config import get_logger
 from mindroom.run_metadata_keys import (
     AI_RUN_METADATA_KEY,
+    APPROVAL_REPLAY_BOUND_RUN_METADATA_KEY,
     PRIOR_USAGE_BY_RUN_METADATA_KEY,
     PRIOR_USAGE_RUN_METADATA_KEY,
 )
@@ -114,9 +115,15 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-# Run metadata keys holding usage that belongs to the run whose record holds them, which a run seeded from it drops.
-_PRIOR_USAGE_KEYS = (PRIOR_USAGE_RUN_METADATA_KEY, PRIOR_USAGE_BY_RUN_METADATA_KEY)
-_RUN_USAGE_METADATA_KEYS = frozenset({COMPACTED_REQUESTS_METADATA_KEY, PROVIDER_CALLS_INCOMPLETE, *_PRIOR_USAGE_KEYS})
+_RUN_SEED_EXCLUDED_METADATA_KEYS = frozenset(
+    {
+        APPROVAL_REPLAY_BOUND_RUN_METADATA_KEY,
+        COMPACTED_REQUESTS_METADATA_KEY,
+        PRIOR_USAGE_BY_RUN_METADATA_KEY,
+        PRIOR_USAGE_RUN_METADATA_KEY,
+        PROVIDER_CALLS_INCOMPLETE,
+    },
+)
 
 
 @dataclass
@@ -385,14 +392,14 @@ def mid_turn_compaction_hook(
 
 
 def without_run_usage(metadata: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Return a run's metadata for seeding a new run, without the usage and prepared context that belong to that run.
+    """Return a run's metadata for seeding a new run, without its usage, prepared context or replay bound.
 
     That is the usage of the requests its mid-turn folds carried out of its messages, the usage its turn spent before
     it (``with_prior_usage``), its provider-call integrity marker, and the prepared context it published.
     """
     if metadata is None:
         return None
-    seeded = {key: value for key, value in metadata.items() if key not in _RUN_USAGE_METADATA_KEYS}
+    seeded = {key: value for key, value in metadata.items() if key not in _RUN_SEED_EXCLUDED_METADATA_KEYS}
     ai_run = seeded.get(AI_RUN_METADATA_KEY)
     if isinstance(ai_run, dict):
         seeded[AI_RUN_METADATA_KEY] = {key: value for key, value in ai_run.items() if key != "prepared_context"}
@@ -634,6 +641,11 @@ async def _finish_fold(
     if state.run.tool_output_reader is not None:
         # The scoped checkpoint is still cancelled on disk, so only this run can recall its new folds yet.
         state.run.tool_output_reader.remember_folded(folded_messages)
+    if state.request_template.deferred_tools.portable and any(
+        message.role == "tool" and message.tool_name == "tool_search" and not message.tool_call_error
+        for message in folded_messages
+    ):
+        state.run.tool_search_state.clear()
     _disable_native_compaction(
         state,
         requested=requested,

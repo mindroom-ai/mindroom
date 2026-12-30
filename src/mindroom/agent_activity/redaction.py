@@ -12,7 +12,19 @@ def text(value: str, limit: int) -> str:
 
 def metadata_preview(raw_status: str | None) -> dict[str, str]:
     """Keep only allowlisted status metadata, never arbitrary source payloads."""
-    if raw_status in {"pending_approval", "expired", "denied", "cancelled", "interrupted", "suppressed", "skipped"}:
+    if raw_status in {
+        "pending_approval",
+        "expired",
+        "denied",
+        "cancelled",
+        "interrupted",
+        "suppressed",
+        "skipped",
+        "refused",
+        "partial",
+        "unknown",
+        "not_sent",
+    }:
         assert raw_status is not None
         return {"raw_status": raw_status}
     return {}

@@ -26,9 +26,10 @@ from mindroom.approval.receipt_readers import approval_receipt_context
 from mindroom.automations.steps import AUTOMATION_HOOK_PREFIX
 from mindroom.config.models import CompactionConfig, ModelConfig, ToolConfigEntry
 from mindroom.custom_tools.compact_context import CompactContextTools
+from mindroom.custom_tools.dynamic_tools import DynamicToolsToolkit
 from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.event_journal.approval_calls import approval_arguments_digest
-from mindroom.execution_preparation import prepared_history_with_scheduled_limit
+from mindroom.execution_preparation import _prepared_history_with_scheduled_limit
 from mindroom.helper_usage import HelperUsageOwner, helper_usage_owner_context
 from mindroom.history import compaction, mid_turn_compaction
 from mindroom.history.compaction import compact_running_turn
@@ -87,6 +88,7 @@ from mindroom.llm.prompt_cache import (
 )
 from mindroom.llm.provider import (
     Capabilities,
+    DeferredTools,
     ModelIdentity,
     ModelRequest,
     NativeCompactionReplay,
@@ -95,6 +97,7 @@ from mindroom.llm.provider import (
 )
 from mindroom.llm.request_identity import request_prefixes
 from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.llm.tool_search import portable_tool_search_request
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.media_inputs import MediaInputs
 from mindroom.model_usage import message_context_tokens
@@ -123,6 +126,7 @@ from mindroom.tool_jobs import notices as job_notices
 from mindroom.tool_jobs.notices import JobNotices, job_notice_context, job_notice_hook
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.context_scope import detached_requester_context
+from mindroom.tool_system.dynamic_toolkits import DeferredToolkit, defer_toolkit
 from mindroom.tool_system.events import CollectedStreamPresentation
 from mindroom.tool_system.owner_tools import tool_output_offer
 from mindroom.tool_system.runtime_context import DetachedRequesterContext, live_config_context, tool_runtime_context
@@ -250,6 +254,7 @@ class _Agent:
     lifecycle: CompactionLifecycle | None = None
     turn_recorder: TurnRecorder | None = None
     native_compaction: NativeCompactionReplay | None = None
+    deferred_tools: DeferredTools = field(default_factory=DeferredTools)
     max_tool_calls_per_turn: int | None = None
     before_request: tuple[BeforeRequestHook, ...] = ()
     system_messages: tuple[Message, ...] = ()
@@ -304,7 +309,7 @@ async def _run(
     settings = agent.config.resolve_scope("test_agent").history_settings
     replay_plan: ResolvedReplayPlan | None = configured_replay_plan(history_settings=settings, estimated_tokens=0)
     if agent.scheduled_history_limit is not None:
-        replay_plan = prepared_history_with_scheduled_limit(
+        replay_plan = _prepared_history_with_scheduled_limit(
             PreparedHistoryState(replay_plan=replay_plan, replays_persisted_history=True, native_history=None),
             agent.scheduled_history_limit,
         ).replay_plan
@@ -366,7 +371,11 @@ async def _run(
             on_loop_end=settle_compaction_at_loop_end,
         ),
         persist=persist,
-        request_template=ModelRequest(messages=(), native_compaction=agent.native_compaction),
+        request_template=ModelRequest(
+            messages=(),
+            native_compaction=agent.native_compaction,
+            deferred_tools=agent.deferred_tools,
+        ),
         metadata=metadata,
     )
     finished = [event async for event in events][-1]
@@ -466,6 +475,76 @@ async def test_run_local_tool_loop_compacts_and_finishes(
     assert all(message.role != "assistant" for message in compacted.messages)
     stored_roles = [message.role for message in output.messages]
     assert stored_roles.count("tool") < 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fold_fails", [False, True], ids=["committed", "failed"])
+async def test_portable_search_reoffers_definitions_and_instructions_only_after_a_committed_fold(
+    tmp_path: Path,
+    summary_calls: SummaryCalls,
+    *,
+    fold_fails: bool,
+) -> None:
+    config, paths = _config(tmp_path, enabled=False, context_window=48_000)
+    summary_calls.fail = fold_fails
+
+    def catalog_read(item_code: str) -> str:
+        """Find an item by its code."""
+        return item_code
+
+    instructions = "Use the synthetic inventory code."
+    deferral, catalog = defer_toolkit(
+        "catalog",
+        "Inventory lookup",
+        adapt_toolkit(Toolkit(name="catalog", tools=[catalog_read], instructions=instructions)),
+        portable_search=True,
+    )
+    deferred = DeferredToolkit(deferral, catalog.functions)
+    search = adapt_toolkit(DynamicToolsToolkit(deferred_toolkits=lambda: (deferred,)))
+    model = ScriptedModel(
+        [
+            calls(tool_call("tool_search", "initial", query="catalog")),
+            calls(tool_call("tool_search", "duplicate", query="catalog")),
+            calls(tool_call("compact_context", "fold")),
+            calls(tool_call("tool_search", "rediscover", query="catalog")),
+            answer("Done"),
+        ],
+    )
+    agent = _Agent(
+        model,
+        config,
+        paths,
+        extra_toolkits=(catalog, search, _compact_context_toolkit(config, paths)),
+        deferred_tools=DeferredTools(names=frozenset(deferred.wire_function_names), portable=True),
+    )
+    runtime, _ = _observed_compaction_hooks(config, paths)
+    with tool_runtime_context(runtime):
+        await _run(agent, "Find the inventory tool")
+
+    assert summary_calls.inputs
+    _, first_seen, duplicate_seen, rediscovery, final = model.requests
+    first = json.loads(first_seen.messages[-1].get_content_string())
+    assert first["matches"][0]["parameters"]["properties"]["item_code"]["type"] == "string"
+    assert first["instructions"] == {"catalog": instructions}
+    duplicate = json.loads(duplicate_seen.messages[-1].get_content_string())
+    assert duplicate["matches"] == [{"name": "catalog_read", "toolkit": "catalog", "already_returned": True}]
+    assert "instructions" not in duplicate
+
+    rediscovery = portable_tool_search_request(rediscovery)
+    assert "catalog_read" not in {tool.name for tool in rediscovery.tools}
+    rediscovered = json.loads(final.messages[-1].get_content_string())
+    if fold_fails:
+        assert "the live request was not compacted" in rediscovery.messages[-1].get_content_string()
+        assert not any(is_compaction_summary(message) for message in rediscovery.messages)
+        assert first_seen.messages[-1] in rediscovery.messages
+        assert rediscovered == duplicate
+    else:
+        assert any(is_compaction_summary(message) for message in rediscovery.messages)
+        assert all(
+            "item_code" not in message.get_content_string() and instructions not in message.get_content_string()
+            for message in rediscovery.messages
+        )
+        assert rediscovered == first
 
 
 @pytest.mark.asyncio

@@ -14,27 +14,43 @@ import hashlib
 import inspect
 import json
 import pkgutil
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime
+from functools import partial
+from threading import Event
 from typing import TYPE_CHECKING, Literal, get_origin, get_type_hints
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
+import httpx
 import nio
+import ollama
 import pytest
 import typing_extensions
 from aiohttp import ClientError
 from fastapi import HTTPException
 
 from mindroom import plugin_api, plugin_http, plugin_testing
+from mindroom.ai_policy import AIPolicyError, agent_ai_policy_scope
 from mindroom.api import room_reads
+from mindroom.config.ai_policy import AIPolicyConfig
+from mindroom.config.worker_projection import worker_config_data
+from mindroom.credentials.manager import get_runtime_shared_credentials_manager
+from mindroom.embeddings import factory, ollama_embedder
 from mindroom.history.types import HistoryScope
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system import plugin_imports
 from mindroom.tool_system.progress import tool_progress_reporter
+from mindroom.tool_system.runtime_context import live_config_context
 from tests.access_schema_support import membership_config, membership_index
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.identity_helpers import entity_ids
-from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup, runtime_paths_for
+from tests.runtime_fixture_helpers import (
+    make_conversation_reader_mock,
+    make_relation_lookup,
+    runtime_paths_for,
+    test_runtime_paths,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -255,6 +271,7 @@ _EXPORTS = [
     "current_plugin_context",
     "decide_tool_approval",
     "dump_worker_target",
+    "embed_texts",
     "emit_custom_event",
     "ensure_worker_service",
     "entity_directory",
@@ -561,6 +578,7 @@ _SIGNATURES = {
     "decide_tool_approval": "(approval_id, *, acting_user_id, approve, auto_approve_minutes, reason)",
     "answer_interactive_question": "(question_event_id, *, revision_event_id, option, acting_user_id)",
     "dump_worker_target": "(target)",
+    "embed_texts": "(config, runtime_paths, texts, *, purpose)",
     "emit_custom_event": "(plugin_name, event_name, payload)",
     "ensure_worker_service": "(context, service, target)",
     "entity_directory": "(config, runtime_paths)",
@@ -1000,7 +1018,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 75), "188d0344cd1ced62c68130ebce6a5e5d5e92e6de1a53039e877703c2abc019e7")
+_PINNED_VERSION = ((1, 76), "25fcce329cd1cf2ff413312f0178cf443679a83f5ef655a6e9ca44df554640ba")
 
 
 def _is_enum(obj: object) -> bool:
@@ -1025,6 +1043,129 @@ def test_plugin_api_exports_exactly_the_supported_names() -> None:
     """Adding or removing a supported name is a deliberate change to this list."""
     assert plugin_api.__all__ == _EXPORTS
     assert all(hasattr(plugin_api, name) for name in plugin_api.__all__)
+
+
+@pytest.fixture
+def plugin_embedder_config() -> plugin_api.Config:
+    """Configure one tagged Ollama endpoint and a caller with no additional cap."""
+    return plugin_api.Config.model_validate(
+        {
+            "memory": {"embedder": {"provider": "ollama", "config": {"model": "fixture-model"}, "tags": ["local"]}},
+            "agents": {"caller": {"display_name": "Caller"}},
+        },
+    )
+
+
+@pytest.fixture
+def plugin_embedding_requests(monkeypatch: pytest.MonkeyPatch) -> list[httpx.Request]:
+    """Run the real factory and Ollama client against an in-memory transport."""
+    requests: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        data = json.loads(request.content)
+        return httpx.Response(200, json={"model": data["model"], "embeddings": [[float(len(data["input"]))]]})
+
+    transport = httpx.MockTransport(handle)
+    monkeypatch.setattr(ollama_embedder, "AsyncClient", partial(ollama.AsyncClient, transport=transport))
+    return requests
+
+
+@pytest.mark.asyncio
+async def test_embed_texts_refuses_a_projected_worker_config_before_factory(
+    plugin_embedder_config: plugin_api.Config,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A runner never falls back to a default embedder from its projected configuration."""
+    config = plugin_api.Config.model_validate(worker_config_data(plugin_embedder_config.runtime_model_dump()))
+    assert config.memory.embedder != plugin_embedder_config.memory.embedder
+    runner = replace(test_runtime_paths(tmp_path), process_env={"MINDROOM_SANDBOX_RUNNER_MODE": "true"})
+    create = Mock(spec=factory.create_configured_embedder)
+    monkeypatch.setattr(factory, "create_configured_embedder", create)
+
+    with pytest.raises(RuntimeError, match="requires_primary_runtime=True"):
+        await plugin_api.embed_texts(config, runner, ["query"], purpose="query")
+    create.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reload", ["allows", "denies", "narrows-caller"])
+async def test_embed_texts_authorizes_the_live_embedder_under_the_live_caller_scope(
+    plugin_embedder_config: plugin_api.Config,
+    plugin_embedding_requests: list[httpx.Request],
+    tmp_path: Path,
+    reload: str,
+) -> None:
+    """Reloads override stale global policy in both directions and refresh the caller's cap."""
+    config = plugin_embedder_config
+    config.ai_policy = AIPolicyConfig(default=[] if reload == "allows" else ["local"])
+    live = config.model_copy(deep=True)
+    live.ai_policy = AIPolicyConfig(default=[] if reload == "denies" else ["local"])
+    live.memory.embedder.config.model = "live-model"
+    if reload == "narrows-caller":
+        live.agents["caller"].allow_ai_tags = []
+    paths = test_runtime_paths(tmp_path)
+
+    with live_config_context(lambda: live), agent_ai_policy_scope(config, "caller"):
+        if reload == "allows":
+            assert await plugin_api.embed_texts(config, paths, ["first", "a longer document"], purpose="document") == [
+                [5.0],
+                [17.0],
+            ]
+        else:
+            with pytest.raises(AIPolicyError, match=r"memory\.embedder"):
+                await plugin_api.embed_texts(config, paths, ["query"], purpose="query")
+
+    models = [json.loads(request.content)["model"] for request in plugin_embedding_requests]
+    assert models == (["live-model", "live-model"] if reload == "allows" else [])
+
+
+@pytest.mark.asyncio
+async def test_embed_texts_checks_policy_after_waiting_for_executor(
+    plugin_embedder_config: plugin_api.Config,
+    plugin_embedding_requests: list[httpx.Request],
+    tmp_path: Path,
+) -> None:
+    """A reload while construction is queued must deny embedding before any provider call."""
+    config = plugin_embedder_config
+    live = config
+    denied = config.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
+    paths = test_runtime_paths(tmp_path)
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+    release = Event()
+    blocker = loop.run_in_executor(None, release.wait, 10)
+    with live_config_context(lambda: live):
+        embedding = asyncio.create_task(plugin_api.embed_texts(config, paths, ["query"], purpose="query"))
+    try:
+        # Let the task submit construction while the only worker is occupied.
+        await asyncio.sleep(0)
+        assert not embedding.done()
+        live = denied
+    finally:
+        release.set()
+        assert await blocker
+
+    with pytest.raises(AIPolicyError, match=r"memory\.embedder"):
+        await embedding
+    assert not plugin_embedding_requests
+
+
+@pytest.mark.asyncio
+async def test_embed_texts_uses_the_saved_ollama_host_on_each_call(
+    plugin_embedder_config: plugin_api.Config,
+    plugin_embedding_requests: list[httpx.Request],
+    tmp_path: Path,
+) -> None:
+    """Changing the saved host without reloading YAML affects the next embedding."""
+    paths = test_runtime_paths(tmp_path)
+    credentials = get_runtime_shared_credentials_manager(paths)
+    for host in ("old.example", "rotated.example"):
+        credentials.save_credentials("ollama", {"host": f"http://{host}:11434"})
+        assert await plugin_api.embed_texts(plugin_embedder_config, paths, ["query"], purpose="query") == [[5.0]]
+
+    assert [request.url.host for request in plugin_embedding_requests] == ["old.example", "rotated.example"]
 
 
 def test_plugin_requester_identities_follow_live_aliases_and_account_kinds(tmp_path: Path) -> None:
