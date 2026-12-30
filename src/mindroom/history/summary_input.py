@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from html import escape
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from mindroom.history.conversation_text import spoken_message
 from mindroom.history.message_content import media_payload_snapshot, message_media_entries, render_message_content
@@ -46,7 +46,7 @@ if TYPE_CHECKING:
     from mindroom.llm.messages import Message
     from mindroom.llm.runs import AnyRunRecord
 
-__all__ = ["build_summary_input", "minimum_summary_input_tokens", "whole_run_input_tokens"]
+__all__ = ["SummaryInput", "build_summary_input", "minimum_summary_input_tokens", "whole_run_input_tokens"]
 
 _WRAPPER_OVERHEAD_TOKENS = 200
 
@@ -103,6 +103,14 @@ class _ExcerptBlock:
         return f"{self.open_tag}\n{snippet}\n{self.close_tag}"
 
 
+class SummaryInput(NamedTuple):
+    """Serialized XML and the runs it represents, which can include an excerpt rather than a whole run."""
+
+    text: str
+    included_runs: list[AnyRunRecord]
+    whole_runs: bool = True
+
+
 @timed("system_prompt_assembly.history_prepare.compaction.summary_input_build")
 def build_summary_input(
     *,
@@ -111,7 +119,7 @@ def build_summary_input(
     max_input_tokens: int,
     history_settings: ResolvedHistorySettings,
     token_estimator: Callable[[str], int],
-) -> tuple[str, list[AnyRunRecord]]:
+) -> SummaryInput:
     """Fit prior summary and ordered runs into one serialized summary request."""
     summary_block = _previous_summary_block(previous_summary)
     envelope_tokens = token_estimator(_compose_summary_input(summary_block, ""))
@@ -130,11 +138,11 @@ def build_summary_input(
             serialized_runs.append(serialized_run)
             remaining -= run_tokens
     if included_runs:
-        return _compose_summary_input(summary_block, "\n\n".join(serialized_runs)), included_runs
+        return SummaryInput(_compose_summary_input(summary_block, "\n\n".join(serialized_runs)), included_runs)
 
-    # Not even the first run fits whole, so it is excerpted.
-    oversized_excerpt = (
-        _serialize_oversized_run_excerpt(
+    # Without the conservative wrapper allowance, the first run may still fit whole or as an excerpt.
+    first = (
+        _fit_first_run(
             compacted_runs[0],
             history_settings=history_settings,
             max_tokens=max_input_tokens - envelope_tokens,
@@ -143,9 +151,10 @@ def build_summary_input(
         if compacted_runs
         else None
     )
-    if oversized_excerpt is None:
-        return summary_block, []
-    return _compose_summary_input(summary_block, oversized_excerpt), [compacted_runs[0]]
+    if first is None:
+        return SummaryInput(summary_block, [])
+    serialized_run, whole_run = first
+    return SummaryInput(_compose_summary_input(summary_block, serialized_run), [compacted_runs[0]], whole_run)
 
 
 def minimum_summary_input_tokens(
@@ -184,20 +193,21 @@ def whole_run_input_tokens(
     )
 
 
-def _serialize_oversized_run_excerpt(
+def _fit_first_run(
     run: AnyRunRecord,
     *,
     history_settings: ResolvedHistorySettings,
     max_tokens: int,
     token_estimator: Callable[[str], int],
-) -> str | None:
+) -> tuple[str, bool] | None:
+    """Return the first run and whether it fit whole, or None if even its minimal excerpt would not fit."""
     if max_tokens <= 0:
         return None
 
     full_run = _serialize_run(run, 0, history_settings)
     full_tokens = token_estimator(full_run)
     if full_tokens <= max_tokens:
-        return full_run
+        return full_run, True
 
     blocks = _excerpt_blocks(run, history_settings)
     # Start from as many characters as fit at this run's own rate of characters per token, then halve until one fits.
@@ -205,12 +215,12 @@ def _serialize_oversized_run_excerpt(
     while budget_chars > 0:
         excerpt = _serialize_run_excerpt(run, blocks=blocks, content_budget_chars=budget_chars)
         if token_estimator(excerpt) <= max_tokens:
-            return excerpt
+            return excerpt, False
         budget_chars //= 2
 
     minimal_excerpt = _serialize_run_excerpt(run, blocks=blocks, content_budget_chars=0)
     if token_estimator(minimal_excerpt) <= max_tokens:
-        return minimal_excerpt
+        return minimal_excerpt, False
     return None
 
 

@@ -33,6 +33,7 @@ __all__ = [
     "CompactionMode",
     "CompactionOutcome",
     "CompactionReplyOutcome",
+    "HistoricalCheckpointBlockedError",
     "HistoryPolicy",
     "HistoryPreparationInputs",
     "HistoryScope",
@@ -79,6 +80,10 @@ CompactionAvailabilityReason = Literal[
     "summary_input_budget_without_retry_headroom",
 ]
 _ReplayPlanMode = Literal["configured", "limited", "disabled"]
+
+
+class HistoricalCheckpointBlockedError(RuntimeError):
+    """A pause or reload blocks the historical checkpoint without invalidating the final fold."""
 
 
 class _HistoryScopeMetadata(TypedDict):

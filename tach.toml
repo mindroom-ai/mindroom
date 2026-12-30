@@ -5918,6 +5918,7 @@ visibility = [
 path = "mindroom.history.tool_pruning"
 depends_on = ["mindroom.llm", "mindroom.logging_config"]
 visibility = [
+    "mindroom.history.replay",
     "mindroom.history.idle_compaction",
     "mindroom.history.mid_turn_compaction",
     "mindroom.history.native",
@@ -5979,6 +5980,7 @@ depends_on = [
     "mindroom.prompts",
     "mindroom.providers.registry",
     "mindroom.token_counting.counts",
+    "mindroom.token_counting.families",
     "mindroom.logging_config",
     "mindroom.timing",
     "mindroom.history.summary_focus",
@@ -15257,6 +15259,7 @@ visibility = [
 [[modules]]
 path = "mindroom.history.replay"
 depends_on = [
+    "mindroom.history.tool_pruning",
     "mindroom.llm",
     "mindroom.history.summary_message",
     "mindroom.history.types",
@@ -17626,7 +17629,7 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.token_counting.families"
-depends_on = ["mindroom.llm", "mindroom.logging_config"]
+depends_on = ["mindroom.llm", "mindroom.logging_config", "mindroom.token_counting.counts"]
 
 [[modules]]
 path = "mindroom.token_counting.requests"

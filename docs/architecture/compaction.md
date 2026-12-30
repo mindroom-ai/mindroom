@@ -112,6 +112,25 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
 - A fold is run-local when its run may not replay stored history (team members, workflow participants, scheduled tasks with `history_limit: 0`), or when its run stores in no scope (listening turns).
   A run-local summary is an ordinary message of its own run, covers any history the request did replay, and is saved only when that run is.
   A conversation's first turn has no stored history yet, but its fold is still scoped.
+- A scoped mid-turn fold can save an intermediate XML summary only when it covers whole runs from the start of the stored history and fits the reply's history budget on its own.
+  The summary and the uncovered suffix together must not exceed the estimated size of the original replay projection; this does not guarantee a fit under a later replay policy.
+  The saved summary must leave room for at least an excerpt of the next run in the smallest planned summary route's XML input budget, with headroom for both the serving route's estimate and the largest tokenizer-family margin because a restart can change routes or warm a previously cold tokenizer.
+  Focused compaction and requests that did not replay the full stored basis do not save intermediate rows.
+  Any configured or effective replay limit, including a scheduled message cap that the current history fits within, disables intermediate rows because a later replay can drop older messages but keep their summary.
+  A turn paused in the same session blocks further intermediate rows without invalidating an otherwise valid final fold.
+  A config reload observed by the last admission check inside the write transaction blocks that checkpoint and stops further checkpoints during the fold, because approval can resume with different replay limits or provider settings.
+  Reload is not synchronized with commit, so a checkpoint admitted before reload can still commit.
+  Committed checkpoints remain ordinary saved summaries; later run or message caps limit raw history, not the saved summary.
+  Intermediate rows are also disabled when the request has a native checkpoint or enables native replay, the primary can bind pending tool calls or signed thinking to the replayed prefix, the turn has used a fallback, or the primary has configured fallbacks.
+  A route that manages its own history also blocks intermediate rows unless the request uses explicit portable replay without a native checkpoint.
+  When a model stage hides an explicitly stored Responses route, even the outer request's portable replay flag does not permit intermediate rows, because the stage can rebuild the request without that flag.
+  An approval resume rebuilds history from storage, so replacing the prefix could invalidate a native checkpoint or signed thinking, or prevent continuation of provider-stored history or a parked session.
+  Saving stops at the first chunk that cannot be saved independently, including a chunk with a budget-truncated run or a replayed pruned inline result that an approval resume might no longer be able to look up.
+  That chunk and all later chunks stay in memory until the final fold.
+  A restart can reuse a saved prefix, but later runs appended to storage during the fold are not absorbed into its proof or summary.
+  The live request stays unchanged until the final row atomically stores all current-turn fold effects, so a later failed or cancelled chunk can leave historical progress without folding any of the running turn.
+  A historical checkpoint runs the before hook for its own runs, but only the final fold reports success and runs the after hook.
+  Pre-reply compaction refreshes stored snapshots after each append, but rebasing a mid-turn proof must keep its original uncovered runs so its final fold still matches the live request.
 
 ## Sizing
 
