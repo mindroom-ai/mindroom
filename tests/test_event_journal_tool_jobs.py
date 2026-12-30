@@ -18,20 +18,20 @@ from mindroom.event_journal import tool_jobs as event_journal_tool_jobs
 from mindroom.event_journal.approval_calls import JOB_ENDED_REASON, BackgroundApprovalDecision, CallKey, tool_job_run_id
 from mindroom.event_journal.approval_cards import ApprovalCardReservation
 from mindroom.event_journal.schema import TOOL_JOB_HOT, TOOL_JOB_METADATA_COLUMNS
-from mindroom.event_journal.store import ToolJobStore
+from mindroom.event_journal.store import EventJournalStore, ToolJobStore
 from mindroom.event_journal.tool_jobs import ToolJobExistsError, ToolJobSnapshotUpdate, _ToolJobOwnershipLostError
 from mindroom.event_journal.write_queue import CLOSED_MESSAGE
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.tool_jobs.runtime import ToolJobRuntime
 from tests.approval_card_helpers import pending_card, terminal_edit
 from tests.journal_helpers import PlanRecorder, sqlite_plan_database
+from tests.support.postgres import postgres_schema_target
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
     from mindroom.event_journal.backend import Transaction
-    from mindroom.event_journal.store import EventJournalStore
 
 
 @pytest.mark.asyncio
@@ -333,6 +333,51 @@ def _create_legacy_tool_jobs_table(tx: Transaction) -> None:
     tx.execute(
         "CREATE TABLE tool_jobs (job_id TEXT NOT NULL PRIMARY KEY, job_json TEXT NOT NULL, result_payload_json TEXT)",
     )
+
+
+@pytest.mark.asyncio
+async def test_tool_jobs_upgrade_preserves_fallback_schema_indexes(postgres_journal_url: str) -> None:
+    """An upgrade must not drop another journal's indexes via the PostgreSQL search path."""
+    from psycopg import connect, sql  # noqa: PLC0415 - optional postgres extra
+    from psycopg.conninfo import make_conninfo  # noqa: PLC0415 - optional postgres extra
+
+    primary = postgres_schema_target(postgres_journal_url, prefix="journal_primary")
+    fallback = postgres_schema_target(postgres_journal_url, prefix="journal_fallback")
+    obsolete = (
+        "tool_jobs_list",
+        "tool_jobs_startup",
+        "tool_jobs_ended_rooms",
+        "tool_jobs_expiry",
+        "tool_jobs_prefix",
+    )
+    with connect(postgres_journal_url) as db:
+        for target in (primary, fallback):
+            db.execute(
+                sql.SQL(
+                    "CREATE TABLE {} (job_id TEXT PRIMARY KEY, job_json TEXT NOT NULL, result_payload_json TEXT)",
+                ).format(sql.Identifier(target.schema, "tool_jobs")),
+            )
+        for name in obsolete:
+            db.execute(
+                sql.SQL("CREATE INDEX {} ON {} (job_id)").format(
+                    sql.Identifier(name),
+                    sql.Identifier(fallback.schema, "tool_jobs"),
+                ),
+            )
+
+    dsn = make_conninfo(postgres_journal_url, options=f"-csearch_path={primary.schema},{fallback.schema}")
+    upgraded = EventJournalStore.open_postgres(dsn)
+    try:
+        assert await upgraded.tool_jobs("reader").load_startup() == ()
+        indexes = await upgraded.backend.read(
+            lambda tx: tx.fetchset(
+                "SELECT indexname FROM pg_indexes WHERE schemaname = ? AND tablename = 'tool_jobs'",
+                (fallback.schema,),
+            ),
+        )
+        assert indexes == {(name,) for name in (*obsolete, "tool_jobs_pkey")}
+    finally:
+        await upgraded.close()
 
 
 @pytest.mark.asyncio

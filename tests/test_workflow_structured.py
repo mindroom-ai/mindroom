@@ -338,7 +338,7 @@ async def test_schema_that_cannot_be_applied_to_an_answer_ends_the_call_and_save
 
 
 class _Forgetful:
-    """A job runtime that no longer keeps any job, as after the retention of the first turn's."""
+    """A job runtime that has forgotten the first turn both in memory and on disk."""
 
     def __init__(self, jobs: object) -> None:
         self._jobs = jobs
@@ -347,6 +347,9 @@ class _Forgetful:
         return ()
 
     def retained_job(self, _job_id: str) -> None:
+        return None
+
+    async def read_saved_job(self, _job_id: str) -> None:
         return None
 
     def __getattr__(self, name: str) -> object:

@@ -71,7 +71,13 @@ _BACKFILL_FIRST_PAGE_SQL = "SELECT job_id, job_json FROM tool_jobs WHERE {predic
 _BACKFILL_NEXT_PAGE_SQL = (
     "SELECT job_id, job_json FROM tool_jobs WHERE {predicate} AND {key} > ? ORDER BY {key} LIMIT ?"
 )
-_COLD_NODE_INDEXES = ("tool_jobs_startup", "tool_jobs_ended_rooms", "tool_jobs_expiry", "tool_jobs_prefix")
+_OBSOLETE_INDEXES = (
+    "tool_jobs_list",
+    "tool_jobs_startup",
+    "tool_jobs_ended_rooms",
+    "tool_jobs_expiry",
+    "tool_jobs_prefix",
+)
 
 # LEGACY_COMPAT: tool_jobs rows stored before session-indexed list metadata.
 # Legacy format: three snapshot columns alone, or six additional metadata columns plus a room-wide list index.
@@ -356,13 +362,14 @@ def upgrade_tool_jobs_metadata(transaction: Transaction, inspector: SchemaInspec
     columns = inspector.columns("tool_jobs")
     if not columns:
         return
-    indexes = transaction.fetchset(
-        "SELECT name FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'tool_jobs' "
-        "AND name IN ('tool_jobs_list', 'tool_jobs_startup')"
+    index_query = (
+        "SELECT name FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'tool_jobs' AND name"
         if inspector.dialect is SQLITE_DIALECT
         else "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'tool_jobs' "
-        "AND indexname IN ('tool_jobs_list', 'tool_jobs_startup')",
+        "AND indexname"
     )
+    placeholders = ", ".join("?" for _ in _OBSOLETE_INDEXES)
+    indexes = transaction.fetchset(f"{index_query} IN ({placeholders})", _OBSOLETE_INDEXES)
     if columns >= _METADATA_COLUMNS and not indexes:
         return
     for name, ddl in TOOL_JOB_METADATA_COLUMNS:
@@ -374,11 +381,12 @@ def upgrade_tool_jobs_metadata(transaction: Transaction, inspector: SchemaInspec
                 f"UPDATE tool_jobs SET {_METADATA_SET_SQL} WHERE job_id = ?",  # noqa: S608 - fixed columns
                 (*_extract_metadata(job_id, job_json), job_id),
             )
-        transaction.execute("DROP INDEX IF EXISTS tool_jobs_list")
     if "session_id" in columns and ("cold_node" not in columns or ("tool_jobs_startup",) in indexes):
         _backfill_cold_nodes(transaction)
-    for name in _COLD_NODE_INDEXES:
-        transaction.execute(f"DROP INDEX IF EXISTS {name}")
+    # An unqualified PostgreSQL name can otherwise resolve to an index in a fallback schema.
+    for name in _OBSOLETE_INDEXES:
+        if (name,) in indexes:
+            transaction.execute(f"DROP INDEX {name}")
 
 
 def take_ownership(transaction: Transaction, runtime_generation: str) -> None:
