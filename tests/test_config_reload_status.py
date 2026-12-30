@@ -8,12 +8,14 @@ import shutil
 import threading
 from functools import partial
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, create_autospec
 
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom.api import config_lifecycle as api_config_lifecycle
 from mindroom.api.config_lifecycle import load_config_into_app
+from mindroom.bot import AgentBot
 from mindroom.config.load_attempt import load_config_attempt
 from mindroom.config.reload_status import ConfigReloadStatus
 from mindroom.config.runtime import load_config
@@ -131,6 +133,70 @@ async def test_comment_only_edit_is_acknowledged(tmp_path: Path) -> None:
     assert lifecycle.status.fingerprint != current.source_fingerprint
     # The dashboard's generation advanced with the new bytes, so trigger delivery rebinds to it.
     lifecycle.rebind_published_config_consumers.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("original", "requested"), [("classic", "sliding"), ("sliding", "classic")])
+async def test_sync_mode_reload_refuses_to_disrupt_retained_bots(tmp_path: Path, original: str, requested: str) -> None:
+    """Reject the whole edit with a response still admitted; restoring the mode lets other edits apply."""
+    paths = _paths(tmp_path)
+    source = "models: {default: {provider: openai, id: synthetic-model}}\nagents: {helper: {display_name: Helper}}\n"
+    paths.config_path.write_text(f"{source}matrix_sync: {{mode: {original}}}\n")
+    current = load_config(paths)
+    bot = create_autospec(AgentBot, instance=True)
+    lifecycle = make_config_reload_lifecycle(paths, current_config=current, agent_bots={"helper": bot})
+    lifecycle._record_applied(current)
+    edits = "defaults: {enable_streaming: false}\n"
+    paths.config_path.write_text(f"{source}{edits}matrix_sync: {{mode: {requested}}}\n")
+    expected = load_config(paths).source_fingerprint
+    gate = lifecycle.response_admission_gate
+
+    assert gate.admit()
+    try:
+        with capture_logs() as logs:
+            await asyncio.wait_for(lifecycle._apply_queued_config_reload(), timeout=2)
+        assert lifecycle.status == ConfigReloadStatus(status="failed", fingerprint=expected)
+        assert lifecycle.fully_applied_config is current
+        assert not gate.closed
+        assert gate.in_flight_response_count == 1
+        lifecycle.apply_update_plan.assert_not_awaited()
+        lifecycle.before_runtime_replacement.assert_not_awaited()
+        assert any(f"matrix_sync.mode: {original}" in log.get("action", "") for log in logs)
+    finally:
+        gate.release()
+
+    paths.config_path.write_text(
+        f"{source}{edits}matrix_sync:\n"
+        f"  mode: {original}\n"
+        "  max_response_bytes: 8000000\n"
+        "  max_pending_bytes: 16000000\n"
+        "  sliding_timeline_limit: 12\n",
+    )
+    await lifecycle._apply_queued_config_reload()
+
+    assert lifecycle.status.status == "applied"
+    lifecycle.apply_update_plan.assert_awaited_once()
+    previous, plan = lifecycle.apply_update_plan.await_args.args
+    assert previous is current
+    assert plan.restart == {"helper"}
+    assert plan.new_config.matrix_sync.max_response_bytes == 8_000_000
+    assert plan.new_config.matrix_sync.max_pending_bytes == 16_000_000
+    assert plan.new_config.matrix_sync.sliding_timeline_limit == 12
+    assert plan.new_config.defaults.enable_streaming is False
+
+
+@pytest.mark.asyncio
+async def test_sync_mode_reload_without_retained_bots_is_applied(tmp_path: Path) -> None:
+    """The API-only runtime has no owned sync sessions to disrupt."""
+    paths = _paths(tmp_path)
+    paths.config_path.write_text("matrix_sync: {mode: sliding}\n")
+    lifecycle = make_config_reload_lifecycle(paths)
+
+    await lifecycle._apply_queued_config_reload()
+
+    assert lifecycle.status.status == "applied"
+    assert lifecycle.fully_applied_config is not None
+    assert lifecycle.fully_applied_config.matrix_sync.mode == "sliding"
 
 
 @pytest.mark.asyncio

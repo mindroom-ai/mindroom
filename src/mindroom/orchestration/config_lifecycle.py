@@ -15,7 +15,7 @@ from mindroom.config.yaml_includes import source_files_fingerprint
 from mindroom.database_runtime import pending_database_restart
 from mindroom.event_journal.opening import describe_event_journal, pending_event_journal_restart
 from mindroom.logging_config import get_logger
-from mindroom.orchestration.config_updates import build_config_update_plan, plugin_change_paths
+from mindroom.orchestration.config_updates import build_config_update_plan, configured_entity_names, plugin_change_paths
 from mindroom.orchestration.runtime import cancel_logged_task, create_logged_task, request_logged_task_cancel
 from mindroom.startup_pinned_settings import has_pending_restart
 
@@ -287,7 +287,7 @@ class ConfigReloadLifecycle:
         return published
 
     async def _update_config(self) -> bool | None:
-        """Reload config, returning whether agents changed or ``None`` when superseded."""
+        """Reload config, returning whether agents changed or ``None`` when rejected or superseded."""
         published = await self._load_reload_snapshot()
         if published is None:
             return None
@@ -299,9 +299,21 @@ class ConfigReloadLifecycle:
             if self.shutting_down:
                 return None
             runtime_config = self.current_config()
-            if self._fully_applied_config is None:
-                self._fully_applied_config = runtime_config
-            current_config = self._fully_applied_config
+            current_config = self._fully_applied_config or runtime_config
+            self._fully_applied_config = current_config
+
+            current_mode = current_config.matrix_sync.mode
+            requested_mode = new_config.matrix_sync.mode
+            if current_mode != requested_mode and self.agent_bots().keys() & set(configured_entity_names(new_config)):
+                self.status = ConfigReloadStatus(status="failed", fingerprint=new_config.source_fingerprint)
+                logger.warning(
+                    "config_reload_matrix_sync_mode_rejected",
+                    reason="Existing Matrix sync storage is bound to its original mode",
+                    current_mode=current_mode,
+                    requested_mode=requested_mode,
+                    action=f"Restore matrix_sync.mode: {current_mode} to apply other config edits",
+                )
+                return None
 
             self._warn_pending_store_restarts(new_config)
 
@@ -585,6 +597,8 @@ class ConfigReloadLifecycle:
             if self.status.status != "failed":
                 self.status = ConfigReloadStatus(status="failed", fingerprint=self.status.fingerprint)
             logger.exception("Configuration update failed; will retry if a new change is queued")
+            return
+        if self.status.status == "failed":
             return
         if updated is None:
             logger.info("Configuration reload superseded before publication; skipping")
