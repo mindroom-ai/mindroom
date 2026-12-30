@@ -643,6 +643,7 @@ def test_stalled_auxiliary_reply_retirement_does_not_hold_process_shutdown(tmp_p
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("library_logging")
 @pytest.mark.parametrize("stream_exports", [False, True], ids=["collected", "streamed"])
 async def test_explicit_files_use_the_authorized_workspace_and_require_success(  # noqa: PLR0915 - transfers share one live runner
     paths: RuntimePaths,
