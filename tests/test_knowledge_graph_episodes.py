@@ -449,10 +449,10 @@ def test_claude_agent_prose_exclusion_only_drops_send_and_legacy_claude_send() -
     """Historical claude_send and claude_agent_write(action='send') are excluded; lifecycle/status calls stay evidence."""
     assert not is_evidence(_tool("claude_send", "Bob owns it", prompt="who"))
     assert not is_evidence(_tool("claude_agent_write", "Bob owns it", action="send", prompt="who"))
-    assert is_evidence(_tool("claude_agent_write", "Started Claude session `s1`.", action="start"))
-    assert is_evidence(_tool("claude_agent_write", "Interrupt sent to Claude session `s1`.", action="interrupt"))
-    assert is_evidence(_tool("claude_agent_write", "Closed Claude session `s1`.", action="end"))
-    assert is_evidence(_tool("claude_agent_read", "Claude session `s1` is active."))
+    assert is_evidence(_tool("claude_agent_write", "Started Claude session.", action="start"))
+    assert is_evidence(_tool("claude_agent_write", "Interrupt sent to Claude session.", action="interrupt"))
+    assert is_evidence(_tool("claude_agent_write", "Closed Claude session.", action="end"))
+    assert is_evidence(_tool("claude_agent_read", "Claude session is active."))
 
 
 def test_knowledge_graph_evidence_keeps_unrelated_paths_and_urls_but_drops_wrapper_calls() -> None:

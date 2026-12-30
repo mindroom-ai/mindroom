@@ -66,6 +66,7 @@ from mindroom.tool_jobs.consumption import finalize_consumption as consumption_f
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_jobs.runtime import call_job_id, register_background_runtime
+from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.call_record import recording_tool_calls
 from mindroom.tool_system.context_scope import get_tool_runtime_context
@@ -73,9 +74,13 @@ from mindroom.tool_system.declarations import ToolCategory, ToolFileAccess, Tool
 from mindroom.tool_system.events import FailedReply, StructuredStreamChunk, tool_markers_in_text
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.owner_tools import OwnerToolOffer
+from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.registration import register_tool_with_metadata
+from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import current_execution_identity, detached_tool_scope
 from mindroom.tool_system.tool_function import ToolFunction
+from mindroom.tool_system.toolkit_builder import build_agent_toolkit
+from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.turn_record import SourceDisposition
 from tests.access_schema_support import with_responder_access
@@ -118,6 +123,7 @@ from tests.team_turn_helpers import (
     rendered,
     squad_turn,
 )
+from tests.test_claude_agent_tool import fake_manager  # noqa: F401 - shared fake Claude SDK fixture
 from tests.test_reply_records_turns import _last_trace_events
 from tests.test_tool_hooks import _plugin
 from tests.tool_job_helpers import saved_jobs, tool_job_runtime
@@ -607,33 +613,67 @@ async def test_a_member_s_todo_work_defaults_to_the_member(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("fake_manager")
 @pytest.mark.parametrize("as_job", [False, True], ids=["inline", "tool-job"])
 async def test_a_member_s_claude_sessions_are_the_member_s_own(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     as_job: bool,
 ) -> None:
-    """A member's Claude session is keyed by the member, so members of one team never share a session.
-
-    With background tool jobs on, the member's call runs as a managed job and still reaches the member's session.
-    """
+    """A delegated writer can end its own session, not the checker's, even when the call runs as a job."""
     team = squad_turn(
         tmp_path,
         monkeypatch,
-        leader=[delegate("call-team", "writer", "Check Claude"), answer("Checked.", usage(50, 5))],
-        writer=[calls(tool_call("claude_agent_read", "call-claude"), metrics=usage(10, 1)), answer("None yet.")],
+        leader=[delegate("call-team", "writer", "Close your Claude session"), answer("Done.", usage(50, 5))],
+        writer=[
+            calls(tool_call("claude_agent_write", "call-claude", action="end"), metrics=usage(10, 1)),
+            answer("Done."),
+        ],
     )
-    team.config.agents["writer"].tools = [PROBE_TOOL, "claude_agent"]
+    registry = builtin_tool_registry()
+    placement = tool_placement(team.runtime_paths, registry)
+    call_context = ToolCallContext(run_id="standalone", session_id=SESSION_ID, user_id=REQUESTER_ID)
 
-    if as_job:
-        job = await _stream_with_tool_jobs(team)
-        assert (job.tool_name, job.status, job.owner.agent_name) == ("claude_agent_read", "completed", "writer")
-    else:
-        await team.stream()
+    async def standalone_claude(agent: str, tool_name: str, **arguments: str) -> str:
+        identity = replace(team.identity, agent_name=agent)
+        toolkit = build_agent_toolkit(
+            "claude_agent",
+            agent_tools=resolve_agent_tools(team.config, agent, registry),
+            placement=placement,
+            runtime_paths=team.runtime_paths,
+            execution_identity=identity,
+        )
+        assert toolkit is not None
+        function = next(f for f in adapt_toolkit(toolkit, key="claude_agent").functions if f.name == tool_name)
+        with detached_tool_scope(identity):
+            result = await run_tool_call(function, arguments, call_context, middleware=())
+        assert isinstance(result.value, str)
+        return result.value
 
-    _, [member] = team.stored_runs()
-    assert member.tools is not None
-    assert member.tools[0].result == f"No active Claude session for `writer:{SESSION_ID}`."
+    for agent in ("writer", "checker"):
+        team.config.agents[agent].tools = [PROBE_TOOL, "claude_agent"]
+    try:
+        # Open the sessions outside the team so a wrong team binding cannot affect the setup and the call alike.
+        for agent in ("writer", "checker"):
+            reply = await standalone_claude(agent, "claude_agent_write", action="send", prompt=f"Note from {agent}")
+            assert reply.startswith(f"Echo: Note from {agent}")
+
+        if as_job:
+            job = await _stream_with_tool_jobs(team)
+            assert (job.tool_name, job.status, job.owner.agent_name) == ("claude_agent_write", "completed", "writer")
+        else:
+            await team.stream()
+
+        _, [member] = team.stored_runs()
+        assert member.tools is not None
+        assert member.tools[0].result == "Closed Claude session."
+        assert await standalone_claude("writer", "claude_agent_read") == (
+            "No active Claude session for this conversation and label."
+        )
+        assert (await standalone_claude("checker", "claude_agent_read")).startswith("Claude session is active.")
+    finally:
+        for agent in ("writer", "checker"):
+            await standalone_claude(agent, "claude_agent_write", action="end")
 
 
 @pytest.mark.asyncio
