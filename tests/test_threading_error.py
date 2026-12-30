@@ -16,8 +16,8 @@ from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.router.judgment import ResponderSelection
 from mindroom.router.relay import execute_router_relay
-from mindroom.routing_judgment import ResponderSelection
 from mindroom.turn_restrictions import TurnRestrictions
 from tests.bot_helpers import make_test_agent_bot
 from tests.response_attempt_helpers import install_direct_response_admission

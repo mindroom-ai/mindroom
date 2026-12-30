@@ -189,6 +189,7 @@ def compaction_fork_request(base: ModelRequest, *, warm_only: bool) -> ModelRequ
         ),
         prompt_hold_pin=hold_pin,
         refused_routes=None,
+        _request_digest_memo=None,
         rejected_inline_files=None,
         retry_budget=None,
     )

@@ -25,7 +25,7 @@ MATRIX_MESSAGE_TOOL_MODULE = Path("src/mindroom/custom_tools/matrix_message.py")
 RESPONSE_RUNNER_MODULE = Path("src/mindroom/response_runner.py")
 RESPONSE_LIFECYCLE_MODULE = Path("src/mindroom/response_lifecycle.py")
 KNOWLEDGE_AVAILABILITY_NOTICE_OWNER_MODULES = {
-    Path("src/mindroom/agent_run_context.py"),
+    Path("src/mindroom/knowledge/enrichment.py"),
     Path("src/mindroom/knowledge/__init__.py"),
     Path("src/mindroom/knowledge/utils.py"),
 }

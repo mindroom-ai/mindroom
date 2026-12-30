@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from mindroom.thread_summary.state import is_trusted_meta_notice, trusted_summary_metadata
-from mindroom.thread_tag_vocabulary import claim_vocabulary_check
+from mindroom.thread_summary.tag_vocabulary import claim_vocabulary_check
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Sequence

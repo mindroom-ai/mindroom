@@ -99,9 +99,9 @@ def _add_synthetic_model(models: Run, model: Run) -> str:
 
 
 def _turn_config(launch: Launch, raw: Run) -> tuple[Run, str | None]:
-    from mindroom._headless_config import build_ad_hoc_agent_config  # noqa: PLC0415
     from mindroom.config.models import split_model_reference  # noqa: PLC0415
     from mindroom.config.tool_aliases import canonical_tool_names  # noqa: PLC0415
+    from mindroom.headless_runtime.config import build_ad_hoc_agent_config  # noqa: PLC0415
 
     tools = canonical_tool_names(list(launch.tools))
     quiet_model: str | None = None
@@ -151,7 +151,7 @@ def _enable_local_tools(raw: Run) -> None:
 
 @asynccontextmanager
 async def _session_storage(store: Path) -> AsyncIterator[None]:
-    from mindroom._headless_config import isolate_session_storage  # noqa: PLC0415
+    from mindroom.headless_runtime.config import isolate_session_storage  # noqa: PLC0415
     from mindroom.providers.live_sessions import temporary_storage_live_sessions  # noqa: PLC0415
     from mindroom.runtime_env_policy import CONTROL_STATE_PATH_ENV  # noqa: PLC0415
     from mindroom.tool_system.tool_calls import aclose_tool_call_logs  # noqa: PLC0415
@@ -237,7 +237,7 @@ def _interruptions(timeout: float | None, interrupt: Callable[[], bool]) -> Iter
 def _error_fields(exc: Exception, *, starting: bool) -> Run:
     from pydantic import ValidationError  # noqa: PLC0415
 
-    from mindroom._headless_config import HeadlessConfigError  # noqa: PLC0415
+    from mindroom.headless_runtime.config import HeadlessConfigError  # noqa: PLC0415
     from mindroom.mcp.errors import MCPConnectionError  # noqa: PLC0415
     from mindroom.redaction import redact_sensitive_text  # noqa: PLC0415
 
@@ -299,7 +299,7 @@ async def execute_turn(  # noqa: C901, PLR0915 - keep startup, notification and 
             publish()
             try:
                 from mindroom import headless as sdk  # noqa: PLC0415
-                from mindroom._headless_gateway import bind_turn_readiness, bind_turn_result  # noqa: PLC0415
+                from mindroom.headless_runtime.gateway import bind_turn_readiness, bind_turn_result  # noqa: PLC0415
                 from mindroom.history.runtime import suppress_missing_window_compaction_warning  # noqa: PLC0415
 
                 # Let the loop read the signal wakeup pipe and run its callback before starting the turn.

@@ -13,7 +13,7 @@ import pytest
 from structlog.testing import capture_logs
 
 import mindroom.commands.handler as handler_module
-import mindroom.routing
+import mindroom.router.selection
 from mindroom.commands.handler import CommandHandlerContext, handle_command
 from mindroom.commands.parsing import Command, CommandType, command_parser, get_command_help
 from mindroom.config.agent import AgentConfig
@@ -348,7 +348,7 @@ async def test_runtime_room_override_selects_router_model(tmp_path: Path) -> Non
         return ScriptedModel([answer(json.dumps({"entity_name": "assistant", "reasoning": "Only candidate"}))])
 
     with patch("mindroom.providers.registry.build_model_provider", side_effect=load_model):
-        result = await mindroom.routing.suggest_responder(
+        result = await mindroom.router.selection.suggest_responder(
             "Help me",
             ["assistant"],
             context.config,

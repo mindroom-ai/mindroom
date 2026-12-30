@@ -17,7 +17,6 @@ from uuid import uuid4
 
 from fastapi import FastAPI
 
-from mindroom._headless_gateway import cli_reachable, headless_listener, include_agent_cli
 from mindroom.agent_cli.session import ScopedAgentCliEndpoint, scoped_agent_cli_endpoint
 from mindroom.api.script_gateway import bind_script_tool_broker
 from mindroom.api.script_gateway import router as script_router
@@ -34,6 +33,7 @@ from mindroom.delegation.lifecycle import bind_child_run, budget_for_child_admis
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.failure_text import failure_text
 from mindroom.file_locks import wait_for_exclusive_lock
+from mindroom.headless_runtime.gateway import cli_reachable, headless_listener, include_agent_cli
 from mindroom.mcp.toolkit import mcp_server_manager_scope
 from mindroom.path_confinement import (
     open_directory_within_root,

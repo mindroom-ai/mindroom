@@ -79,8 +79,8 @@ from mindroom.providers.openai.chat_wire import ChatWire, chat_request_kwargs
 from mindroom.providers.openai.errors import provider_error
 from mindroom.providers.openai.response_replay import RESPONSE_OUTPUT_KEY
 from mindroom.providers.openai.responses_wire import (
+    ConversationDigest,
     ResponsesWire,
-    conversation_digest,
     responses_request_kwargs,
 )
 from mindroom.providers.openai.settings import ChatSettings, ResponsesSettings
@@ -1426,7 +1426,7 @@ async def test_portable_replay_works_when_primary_recovers_after_fallback_tool_c
         provider_data={
             "response_id": "resp_project_b",
             "mindroom_response_stored": True,
-            "mindroom_conversation_sha256": conversation_digest([older_user, primary_checkpoint, user]),
+            "mindroom_conversation_sha256": ConversationDigest().through([older_user, primary_checkpoint, user]),
             RESPONSE_OUTPUT_KEY: [
                 {"type": "reasoning", "id": "rs_b", "encrypted_content": "cipher-from-b", "summary": []},
                 {

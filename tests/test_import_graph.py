@@ -414,7 +414,7 @@ def test_plugin_api_defers_memory_storage_and_embedder_construction() -> None:
 def test_participation_state_has_no_framework_dependencies() -> None:
     """Using turn participation state must not load execution or provider integration."""
     _assert_probe_clean(
-        "mindroom.participation",
+        "mindroom.participation.gate",
         ("agno", "mindroom.providers.tool_policy", "mindroom.hooks"),
     )
 
@@ -422,7 +422,7 @@ def test_participation_state_has_no_framework_dependencies() -> None:
 @pytest.mark.parametrize(
     ("statement", "extra_blocked"),
     [
-        ("from mindroom import _headless_approvals", ()),
+        ("import mindroom.headless_runtime.approvals", ()),
         ("from mindroom.approval import policy", ("mindroom.matrix", "mindroom.config.main", "mindroom.constants")),
     ],
 )

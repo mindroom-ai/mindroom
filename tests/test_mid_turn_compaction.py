@@ -107,7 +107,7 @@ from mindroom.prompts import BACKGROUND_JOBS_FOLLOW_UP_PROMPT
 from mindroom.providers.anthropic.wire import format_claude_messages
 from mindroom.providers.cache_ladder import mark_message_cache_rungs
 from mindroom.providers.gemini.wire import MediaRoute, format_contents
-from mindroom.providers.openai.responses_wire import ResponsesWire, conversation_digest, responses_request_kwargs
+from mindroom.providers.openai.responses_wire import ConversationDigest, ResponsesWire, responses_request_kwargs
 from mindroom.providers.openai.settings import ResponsesSettings
 from mindroom.providers.session_prompt import answer_of, plan_continuation
 from mindroom.response_turn import TurnSinks
@@ -4182,7 +4182,7 @@ async def test_context_gauge_is_append_only_and_rearms_after_a_fold(
     async def stamp_response() -> None:
         first_answer.message.provider_data = {
             "response_id": "resp_first",
-            "mindroom_conversation_sha256": conversation_digest(model.requests[0].messages),
+            "mindroom_conversation_sha256": ConversationDigest().through(model.requests[0].messages),
         }
 
     async def inspect_prefix() -> None:
@@ -4350,7 +4350,7 @@ async def test_gauge_inside_message_limit_replays_in_the_responses_prefix(
     async def store_answer() -> None:
         completed.message.provider_data = {
             "response_id": "resp_three",
-            "mindroom_conversation_sha256": conversation_digest(model.requests[-1].messages),
+            "mindroom_conversation_sha256": ConversationDigest().through(model.requests[-1].messages),
         }
 
     model = ScriptedModel(
@@ -4369,7 +4369,7 @@ async def test_gauge_inside_message_limit_replays_in_the_responses_prefix(
 
     _, metered, followup = model.requests
     prefix = followup.messages[: len(metered.messages)]
-    assert conversation_digest(prefix) == conversation_digest(metered.messages)
+    assert ConversationDigest().through(prefix) == ConversationDigest().through(metered.messages)
     assert prefix[-1].id == metered.messages[-1].id
     assert prefix[-1].from_history
     assert is_context_gauge_message(prefix[-1])

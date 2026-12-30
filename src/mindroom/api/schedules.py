@@ -76,6 +76,7 @@ class ScheduledTaskResponse(BaseModel):
     thread_id: str | None = None
     new_thread: bool
     silent: bool
+    skip_if_running: bool = False
     created_by: str | None = None
     created_at: datetime | None = None
 
@@ -106,6 +107,7 @@ class UpdateScheduleRequest(BaseModel):
     execute_at: datetime | None = None
     cron_expression: str | None = None
     silent: bool | None = None
+    skip_if_running: bool | None = None
 
 
 class CancelScheduleResponse(BaseModel):
@@ -211,6 +213,7 @@ def _task_response(
         thread_id=workflow.thread_id,
         new_thread=workflow.new_thread,
         silent=workflow.silent,
+        skip_if_running=workflow.skip_if_running,
         created_by=workflow.created_by,
         created_at=task.created_at,
     )
@@ -301,6 +304,7 @@ async def update_schedule(
                 execute_at=request.execute_at,
                 cron_expression=request.cron_expression,
                 silent=request.silent,
+                skip_if_running=request.skip_if_running,
             )
             updated_task = await save_edited_scheduled_task(
                 client=client,

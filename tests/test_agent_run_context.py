@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from mindroom.agent_run_context import append_knowledge_availability_enrichment
 from mindroom.hooks.types import EnrichmentItem
 from mindroom.knowledge.availability import KnowledgeAvailability
+from mindroom.knowledge.enrichment import append_knowledge_availability_enrichment
 from mindroom.knowledge.utils import KnowledgeAvailabilityDetail
 
 

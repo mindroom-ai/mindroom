@@ -7,7 +7,6 @@ from unittest.mock import Mock
 
 import pytest
 
-from mindroom._headless_approvals import InlineApprovals
 from mindroom.agent_loop.model_loop import LoopState
 from mindroom.agent_loop.spec import RunContext, UnstoredSession
 from mindroom.agent_loop.tools import PlannedCall, ToolBatch
@@ -17,6 +16,7 @@ from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.event_journal.approval_calls import ApprovalDecision
 from mindroom.headless import _headless_mcp_scope
+from mindroom.headless_runtime.approvals import InlineApprovals
 from mindroom.mcp.config import MCPServerConfig
 from mindroom.mcp.manager import MCPServerManager
 from mindroom.mcp.toolkit import MindRoomMCPToolkit, mcp_server_manager_scope
@@ -29,7 +29,7 @@ from tests.runtime_fixture_helpers import test_runtime_paths
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom._headless_approvals import HeadlessApprovalRequest
+    from mindroom.headless_runtime.approvals import HeadlessApprovalRequest
 
 
 @pytest.mark.asyncio

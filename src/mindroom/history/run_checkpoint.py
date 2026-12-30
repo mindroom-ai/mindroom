@@ -107,7 +107,7 @@ def checkpoint_hooks(
     """
     if storage is None or storage.store is None or storage.usage_kind is not None:
         return None
-    store, session = storage.store, storage.session
+    store, session = storage.store.for_checkpoints(), storage.session
 
     async def checkpoint(state: LoopState, results: Sequence[Message] = ()) -> None:
         record = state.record

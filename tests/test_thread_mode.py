@@ -42,8 +42,8 @@ from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE
 from mindroom.message_target import MessageTarget
 from mindroom.room_settings import MODEL, THREAD_MODE, refresh_room_setting, resolve_room_setting
+from mindroom.router.judgment import ResponderSelection
 from mindroom.router.relay import execute_router_relay
-from mindroom.routing_judgment import ResponderSelection
 from mindroom.session_ids import create_session_id
 from mindroom.streaming import _StreamingResponse, send_streaming_response
 from mindroom.thread_utils import RoomMentionAnalysis

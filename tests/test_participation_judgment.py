@@ -36,9 +36,9 @@ from mindroom.llm.media import File, Image
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import MEDIA_FOLLOW_UP_TEXT, Message, render_transient_context
 from mindroom.model_defaults import OPENAI_DECISIONS_MODEL
-from mindroom.participation import ParticipationDecision, ParticipationGate
-from mindroom.participation_hook import participation_hook
-from mindroom.participation_judgment import create_participation_decider
+from mindroom.participation.gate import ParticipationDecision, ParticipationGate
+from mindroom.participation.hook import participation_hook
+from mindroom.participation.judgment import create_participation_decider
 from mindroom.providers import registry as provider_registry
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_runner import _participation_for_request
