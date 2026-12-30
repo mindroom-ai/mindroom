@@ -2063,6 +2063,7 @@ class _MultiAgentOrchestrator:
             reactive_triggers=self.reactive_triggers,
             reminders=self._reminders,
             active_config=lambda: self.config,
+            rejects_sync_mode=lambda config: self.config_reload.matrix_sync_mode_conflict(config) is not None,
             owner_client=lambda: self.running_entity_client(ROUTER_AGENT_NAME),
             activity_store=None if self._activity is None else self._activity.store,
             redacted_event_ids=self._audit_redactions,

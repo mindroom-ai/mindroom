@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
+    from mindroom.config.matrix import MatrixSyncMode
     from mindroom.constants import RuntimePaths
     from mindroom.orchestration.config_updates import ConfigUpdatePlan
     from mindroom.response_admission import ResponseAdmissionGate
@@ -286,6 +287,18 @@ class ConfigReloadLifecycle:
         self.record_load_sources(published.source_files, loaded=published.config is not None)
         return published
 
+    def matrix_sync_mode_conflict(self, config: Config) -> MatrixSyncMode | None:
+        """Check a mode edit against the stores of bots the edit retains."""
+        requested_mode = config.matrix_sync.mode
+        if requested_mode == self.current_config().matrix_sync.mode:
+            return None
+        bots = self.agent_bots()
+        for name in configured_entity_names(config):
+            bot = bots.get(name)
+            if bot is not None and (bound_mode := bot.stored_sync_mode) is not None and bound_mode != requested_mode:
+                return bound_mode
+        return None
+
     async def _update_config(self) -> bool | None:
         """Reload config, returning whether agents changed or ``None`` when rejected or superseded."""
         published = await self._load_reload_snapshot()
@@ -302,16 +315,14 @@ class ConfigReloadLifecycle:
             current_config = self._fully_applied_config or runtime_config
             self._fully_applied_config = current_config
 
-            current_mode = current_config.matrix_sync.mode
-            requested_mode = new_config.matrix_sync.mode
-            if current_mode != requested_mode and self.agent_bots().keys() & set(configured_entity_names(new_config)):
+            if (bound_mode := self.matrix_sync_mode_conflict(new_config)) is not None:
                 self.status = ConfigReloadStatus(status="failed", fingerprint=new_config.source_fingerprint)
                 logger.warning(
                     "config_reload_matrix_sync_mode_rejected",
                     reason="Existing Matrix sync storage is bound to its original mode",
-                    current_mode=current_mode,
-                    requested_mode=requested_mode,
-                    action=f"Restore matrix_sync.mode: {current_mode} to apply other config edits",
+                    current_mode=bound_mode,
+                    requested_mode=new_config.matrix_sync.mode,
+                    action=f"Restore matrix_sync.mode: {bound_mode} to apply other config edits",
                 )
                 return None
 

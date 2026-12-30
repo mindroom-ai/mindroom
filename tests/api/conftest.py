@@ -271,14 +271,14 @@ def publish_api_payload(api_app: FastAPI, payload: dict[str, Any]) -> None:
 def save_config(request: Request, payload: dict[str, Any], *, expected_generation: int | None = None) -> int:
     """Commit a dashboard structured save and return its generation."""
     build = partial(ConfigCommit.from_payload, payload)
-    return config_lifecycle.commit_dashboard_config(request, build, expected_generation=expected_generation).generation
+    publication = config_lifecycle.commit_dashboard_config(request, build, expected_generation=expected_generation)
+    return publication.editor_generation
 
 
 def save_edited_config(request: Request, edit: Callable[[dict[str, Any]], object]) -> int:
     """Save the config the request pinned after `edit` changes its authored payload, as the dashboard editor does."""
     config_lifecycle.bind_current_request_snapshot(request)
-    config, _ = config_lifecycle.read_committed_runtime_config(request)
-    payload = config.authored_model_dump()
+    payload = config_lifecycle.read_authored_config(request).authored_model_dump()
     edit(payload)
     return save_config(request, payload)
 
@@ -286,7 +286,8 @@ def save_edited_config(request: Request, edit: Callable[[dict[str, Any]], object
 def save_raw_config(request: Request, source: str, *, expected_generation: int | None = None) -> int:
     """Commit a dashboard raw save and return its generation."""
     build = partial(ConfigCommit.from_source, source)
-    return config_lifecycle.commit_dashboard_config(request, build, expected_generation=expected_generation).generation
+    publication = config_lifecycle.commit_dashboard_config(request, build, expected_generation=expected_generation)
+    return publication.editor_generation
 
 
 def commit_tool_change(

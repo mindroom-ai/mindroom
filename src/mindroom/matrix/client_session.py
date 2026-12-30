@@ -57,6 +57,8 @@ if TYPE_CHECKING:
     from nio.durable import DurableSync
     from nio.durable.crypto import CryptoRequest
 
+    from mindroom.config.matrix import MatrixSyncMode
+
 
 logger = get_logger(__name__)
 
@@ -122,6 +124,15 @@ _PERMANENT_MATRIX_STARTUP_ERROR_CODES = frozenset(
 
 class PermanentMatrixStartupError(PermanentStartupError):
     """Raised for Matrix startup failures that should not be retried."""
+
+
+class MatrixSyncModeMismatchError(PermanentMatrixStartupError):
+    """The durable store already belongs to a different sync mode."""
+
+    def __init__(self, bound_mode: MatrixSyncMode) -> None:
+        """Explain how to reopen the existing store without migrating it."""
+        self.bound_mode = bound_mode
+        super().__init__(f"Durable store mode cannot change. Restore matrix_sync.mode: {bound_mode} to reopen it")
 
 
 class MatrixToDeviceSendAbortedError(RuntimeError):
@@ -950,6 +961,7 @@ async def login_flows(
 
 __all__ = [
     "MatrixRoomSendAbortedError",
+    "MatrixSyncModeMismatchError",
     "MatrixToDeviceSendAbortedError",
     "MindRoomAsyncClient",
     "PermanentMatrixStartupError",

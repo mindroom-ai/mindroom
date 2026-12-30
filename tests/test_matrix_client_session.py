@@ -46,6 +46,7 @@ from mindroom.matrix import _owned_session, client_session, server_features
 from mindroom.matrix.client_delivery import send_frozen_outcome, send_message_result, send_room_event_result
 from mindroom.matrix.client_session import (
     MatrixRoomSendAbortedError,
+    MatrixSyncModeMismatchError,
     MatrixToDeviceSendAbortedError,
     MindRoomAsyncClient,
     PermanentMatrixStartupError,
@@ -1341,7 +1342,7 @@ async def test_owned_matrix_session_factory_reopens_with_established_consumer_id
 
         before = await consumer_row()
         original_mode = "sliding" if sliding else "classic"
-        with pytest.raises(PermanentMatrixStartupError, match=f"Restore matrix_sync.mode: {original_mode}") as error:
+        with pytest.raises(MatrixSyncModeMismatchError, match=f"Restore matrix_sync.mode: {original_mode}") as error:
             await _owned_session.open_owned_matrix_session(
                 "https://matrix.example.org",
                 credentials,
@@ -1351,6 +1352,7 @@ async def test_owned_matrix_session_factory_reopens_with_established_consumer_id
                 config=DurableSyncConfig(sliding=None if sliding else SlidingSyncConfig()),
             )
         assert isinstance(error.value.__cause__, nio.LocalProtocolError)
+        assert error.value.bound_mode == original_mode
         assert str(error.value.__cause__) == "durable store transport cannot be changed"
 
         reopened = await _owned_session.open_owned_matrix_session(

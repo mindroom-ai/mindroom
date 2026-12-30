@@ -30,6 +30,8 @@ from mindroom.api import config_lifecycle
 from mindroom.api import external_triggers as external_triggers_api
 from mindroom.api import main as api_main
 from mindroom.api.app_state import app_state as get_app_state
+from mindroom.api.auth import verify_user
+from mindroom.api.auth_user import AuthSource, AuthUser
 from mindroom.config.main import Config
 from mindroom.delivery_replay import DeliveryEventClaim, DeliveryReplayStore
 from mindroom.external_triggers import executor as trigger_executor
@@ -54,9 +56,11 @@ from mindroom.matrix.state import MatrixState, resolve_room_id
 from mindroom.response_admission import ResponseAdmissionGate, admitted_response_decision
 from mindroom.thread_tags import ThreadTagsError, ThreadTagsPermissionError
 from tests.access_schema_support import refresh_memberships
+from tests.api.conftest import commit_tool_change
 from tests.identity_helpers import persist_entity_accounts
 from tests.matrix_state_helpers import save_matrix_state
-from tests.runtime_fakes import bind_test_embedded_runtime
+from tests.runtime_fakes import bind_test_embedded_runtime, ready_runtime
+from tests.support.config_reload import install_bots
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
@@ -811,6 +815,68 @@ def test_delivery_uses_single_snapshot_for_auth_readiness_and_execute(
     assert response.status_code == 202
     assert response.json()["matrix_event_id"] == "$matrix-event"
     assert execute_snapshots[0].owner_user_id == _OWNER
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("writer", ["file", "dashboard", "tool"])
+async def test_trigger_keeps_delivering_after_rejected_sync_mode_edit(
+    trigger_api: TriggerApiContext,
+    monkeypatch: pytest.MonkeyPatch,
+    writer: str,
+) -> None:
+    """The editor sees and can repair the saved YAML without replacing the live trigger config or binding."""
+    paths = trigger_api.runtime_paths
+    app = api_main.app
+    client = trigger_api.client
+    before = config_lifecycle.require_api_state(app).snapshot
+    assert before.runtime_config is not None
+    runtime = ready_runtime(before.runtime_config, paths)
+    binding = get_app_state(app).external_trigger_runtime
+    assert binding is not None
+    bot = binding.target_bot("research")
+    assert bot is not None
+    bot.stored_sync_mode = "classic"
+    install_bots(runtime, {"research": bot})
+    api_main.bind_embedded_runtime(app, runtime.embedded_runtime())
+    execute = AsyncMock(return_value="$matrix-event")
+    monkeypatch.setattr(external_triggers_api, "execute_external_trigger", execute)
+    monkeypatch.setitem(app.dependency_overrides, verify_user, lambda: AuthUser(_OWNER, None, AuthSource.STANDALONE))
+    assert _post_signed(trigger_api, nonce="before-rejection").status_code == 202
+
+    generation_header = config_lifecycle.CONFIG_GENERATION_HEADER
+    edit = {**before.runtime_config.authored_model_dump(), "matrix_sync": {"mode": "sliding"}}
+    if writer == "dashboard":
+        saved = client.put("/api/config/save", json=edit, headers={generation_header: str(before.generation)})
+        assert saved.status_code == 200
+    elif writer == "tool":
+        commit_tool_change(edit, paths, loaded=before.runtime_config)
+    else:
+        paths.config_path.write_text(yaml.safe_dump(edit), encoding="utf-8")
+    if writer != "file":
+        assert _post_signed(trigger_api, body=_body(event_id="pre-reload"), nonce="pre-reload").status_code == 202
+
+    await runtime.config_reload._apply_queued_config_reload()
+
+    assert runtime.config_reload.status.status == "failed"
+    assert _post_signed(trigger_api, body=_body(event_id="after-rejection"), nonce="after-rejection").status_code == 202
+    assert execute.call_args.kwargs["config"] is before.runtime_config
+    authored = client.post("/api/config/load")
+    assert authored.status_code == 200
+    assert authored.json()["matrix_sync"]["mode"] == "sliding"
+    assert authored.headers[generation_header] != str(before.generation)
+    restored = {**edit, "matrix_sync": {"mode": "classic"}}
+    stale = client.put("/api/config/save", json=restored, headers={generation_header: str(before.generation)})
+    assert stale.status_code == 409
+    raw = client.get("/api/config/raw")
+    assert raw.status_code == 200
+    assert yaml.safe_load(raw.json()["source"])["matrix_sync"]["mode"] == "sliding"
+    assert raw.headers[generation_header] == authored.headers[generation_header]
+    saved = client.put(
+        "/api/config/raw",
+        json={"source": yaml.safe_dump(restored)},
+        headers={generation_header: raw.headers[generation_header]},
+    )
+    assert saved.status_code == 200
 
 
 def test_post_external_trigger_accepts_private_agent_target(

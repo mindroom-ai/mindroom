@@ -9,8 +9,10 @@ import threading
 from functools import partial
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, create_autospec
+from uuid import uuid4
 
 import pytest
+from nio.durable import DurableSyncConfig, SlidingSyncConfig
 from structlog.testing import capture_logs
 
 from mindroom.api import config_lifecycle as api_config_lifecycle
@@ -21,14 +23,20 @@ from mindroom.config.reload_status import ConfigReloadStatus
 from mindroom.config.runtime import load_config
 from mindroom.config.yaml_includes import source_files_fingerprint
 from mindroom.constants import resolve_runtime_paths
+from mindroom.matrix._owned_session import MatrixCredentials, open_owned_matrix_session
+from mindroom.matrix.users import AgentMatrixUser
 from tests.api.conftest import api_snapshot, make_api_app
+from tests.runtime_fakes import ready_runtime
 from tests.support.config_reload import make_config_reload_lifecycle
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.config.load_attempt import ConfigLoad
+    from mindroom.config.main import Config
+    from mindroom.config.matrix import MatrixSyncMode
     from mindroom.constants import RuntimePaths
+    from mindroom.orchestration.config_updates import ConfigUpdatePlan
 
 
 def _paths(root: Path) -> RuntimePaths:
@@ -137,13 +145,17 @@ async def test_comment_only_edit_is_acknowledged(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("original", "requested"), [("classic", "sliding"), ("sliding", "classic")])
-async def test_sync_mode_reload_refuses_to_disrupt_retained_bots(tmp_path: Path, original: str, requested: str) -> None:
+async def test_sync_mode_reload_refuses_to_disrupt_retained_bots(
+    tmp_path: Path,
+    original: MatrixSyncMode,
+    requested: MatrixSyncMode,
+) -> None:
     """Reject the whole edit with a response still admitted; restoring the mode lets other edits apply."""
     paths = _paths(tmp_path)
     source = "models: {default: {provider: openai, id: synthetic-model}}\nagents: {helper: {display_name: Helper}}\n"
     paths.config_path.write_text(f"{source}matrix_sync: {{mode: {original}}}\n")
     current = load_config(paths)
-    bot = create_autospec(AgentBot, instance=True)
+    bot = create_autospec(AgentBot, instance=True, stored_sync_mode=original)
     lifecycle = make_config_reload_lifecycle(paths, current_config=current, agent_bots={"helper": bot})
     lifecycle._record_applied(current)
     edits = "defaults: {enable_streaming: false}\n"
@@ -183,6 +195,62 @@ async def test_sync_mode_reload_refuses_to_disrupt_retained_bots(tmp_path: Path,
     assert plan.new_config.matrix_sync.max_pending_bytes == 16_000_000
     assert plan.new_config.matrix_sync.sliding_timeline_limit == 12
     assert plan.new_config.defaults.enable_streaming is False
+
+
+@pytest.mark.asyncio
+async def test_sync_mode_reload_allows_recovery_after_startup_mismatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A disabled bot does not pin the wrong startup YAML when its store reports the original mode."""
+    paths = _paths(tmp_path)
+    source = "models: {default: {provider: openai, id: synthetic-model}}\nagents: {helper: {display_name: Helper}}\n"
+    paths.config_path.write_text(f"{source}matrix_sync: {{mode: sliding}}\n")
+    startup_config = load_config(paths)
+    runtime = ready_runtime(startup_config, paths)
+    agent = AgentMatrixUser("helper", "@helper:localhost", "Helper", password=None)
+    bot = AgentBot(agent, rooms=[], orchestrator=runtime)
+    runtime.fleet.add("helper", bot)
+    credentials = MatrixCredentials(agent.user_id, "DEVICE", uuid4().hex)
+    open_session = partial(
+        open_owned_matrix_session,
+        "http://localhost:8008",
+        credentials,
+        paths,
+        consumer_store=bot.journal_principal(),
+    )
+    monkeypatch.setattr(
+        "mindroom.matrix.users._owned_agent_credentials",
+        AsyncMock(return_value=(credentials, "test credentials")),
+    )
+    try:
+        first = await open_session(config=DurableSyncConfig(), new_consumer_generation=uuid4())
+        await first.session.close()
+        await first.client.close()
+        await runtime.fleet.try_start(["helper"])
+        assert runtime.fleet.is_disabled("helper")
+        lifecycle = make_config_reload_lifecycle(paths, current_config=startup_config, agent_bots=runtime.agent_bots)
+        lifecycle._record_applied(startup_config)
+        paths.config_path.write_text(f"{source}matrix_sync: {{mode: classic}}\n")
+
+        async def reopen_store(_previous: Config, plan: ConfigUpdatePlan) -> bool:
+            assert plan.restart == {"helper"}
+            sliding = SlidingSyncConfig() if plan.new_config.matrix_sync.mode == "sliding" else None
+            reopened = await open_session(config=DurableSyncConfig(sliding=sliding), new_consumer_generation=uuid4())
+            try:
+                assert reopened.consumer == first.consumer
+            finally:
+                await reopened.session.close()
+                await reopened.client.close()
+            return True
+
+        lifecycle.apply_update_plan = AsyncMock(side_effect=reopen_store)
+        await lifecycle._apply_queued_config_reload()
+
+        assert lifecycle.status.status == "applied"
+        lifecycle.apply_update_plan.assert_awaited_once()
+    finally:
+        await runtime.event_journal_store().close()
 
 
 @pytest.mark.asyncio
