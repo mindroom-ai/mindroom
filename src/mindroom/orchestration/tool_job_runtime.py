@@ -68,7 +68,6 @@ from mindroom.tool_jobs.runtime import (
     DESKTOP_PAIRING_REF_KEY,
     BackgroundJob,
     JobAccessError,
-    JobGrant,
     JobRecoveryBlockedError,
     ToolJobRuntime,
     is_workflow_node_job,
@@ -96,7 +95,7 @@ if TYPE_CHECKING:
     from mindroom.tool_jobs.conversation_key import ConversationKey
     from mindroom.tool_jobs.execution_authority import JobTool
     from mindroom.tool_jobs.instances import ToolJobInstance
-    from mindroom.tool_jobs.runtime import BackgroundOutcome
+    from mindroom.tool_jobs.runtime import BackgroundOutcome, JobAdmissionGrant
     from mindroom.tool_system.plugins import ConfigPlugins
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -318,6 +317,7 @@ class ToolJobRuntimeCoordinator:
                 grant=self._grant,
                 authorize_execution=self._authorize_execution,
                 cancel=self._interrupt,
+                wait_for_membership=self.agent_reply_memberships.wait_for_publication,
                 continues=_continues,
                 source_turn=current_source_turn,
                 reply_stopped=self._reply_stopped,
@@ -396,13 +396,16 @@ class ToolJobRuntimeCoordinator:
         reply = await bot.journal_principal().replies.load(job.reply_id)
         return reply is not None and reply.stop_receipt_order != job.reply_stop_order
 
-    def _grant(self, job: BackgroundJob) -> JobGrant:
+    def _grant(self, job: BackgroundJob) -> JobAdmissionGrant:
         """Recheck current delegation, team membership, and requester reply access."""
         config = self.config_provider()
         owner = job.owner
-        if owner.channel != "matrix" or owner.requester_id is None or owner.room_id is None:
-            return "denied"
-        if owner.agent_name not in config.agents:
+        if (
+            owner.channel != "matrix"
+            or owner.requester_id is None
+            or owner.room_id is None
+            or owner.agent_name not in config.agents
+        ):
             return "denied"
         answers_for_caller = job.depth == 0 or is_workflow_node_job(job)
         entities = (
@@ -455,7 +458,7 @@ class ToolJobRuntimeCoordinator:
             return "denied"
         if answers_for_caller and not transport_allows_actor(config, owner.recipient, owner.agent_name):
             return "denied"
-        access = requester_access(
+        access: JobAdmissionGrant = requester_access(
             config,
             owner.requester_id,
             owner.room_id,
@@ -463,7 +466,11 @@ class ToolJobRuntimeCoordinator:
             self.runtime_paths,
             self.agent_reply_memberships,
         )
-        return "pending" if runs is None and access == "allowed" else access
+        if access == "pending":
+            access = "membership_pending"
+        elif access == "allowed" and runs is None:
+            access = "pending"
+        return access
 
     def _authorize_execution(
         self,
@@ -759,7 +766,7 @@ class ToolJobRuntimeCoordinator:
         if grant == "allowed":
             return bot
         now = asyncio.get_running_loop().time()
-        if grant == "pending" and now - self._unresolved_since.setdefault(job.job_id, now) >= _ACCESS_WAIT_SECONDS:
+        if grant != "denied" and now - self._unresolved_since.setdefault(job.job_id, now) >= _ACCESS_WAIT_SECONDS:
             return "its requester's access stayed unresolved after the bot's first sync"
         return None
 

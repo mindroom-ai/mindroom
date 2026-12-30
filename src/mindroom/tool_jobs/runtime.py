@@ -102,6 +102,7 @@ __all__ = [
     "BackgroundOutcome",
     "EncodedResultPayload",
     "JobAccessError",
+    "JobAdmissionGrant",
     "JobClaim",
     "JobGrant",
     "JobRecoveryBlockedError",
@@ -168,6 +169,8 @@ _SUBAGENT_START_SLOTS = 4
 
 _RUNNING_STATUSES = frozenset({"running", "awaiting_approval"})
 _UNAVAILABLE = "Tool job is not available in this conversation."
+_MEMBERSHIP_LOADING = "Room membership is still loading; try again shortly."
+_MEMBERSHIP_CATCH_UP_SECONDS = 1.0
 _JOB_PREFIX_PATTERN = re.compile(r"[a-f0-9]{8,63}")
 _JOB_SUMMARY_MAX_CHARS = 500
 PRE_EXECUTION_APPROVAL_KEY = "pre_execution_approval"
@@ -194,6 +197,8 @@ type _Cleanup = Callable[[BackgroundJob], Awaitable[BackgroundOutcome | None]]
 type _Continues = Callable[[BackgroundJob], bool]
 # A job's current access: proven allowed, proven denied, or still resolving, such as while room membership loads.
 type JobGrant = Literal["allowed", "denied", "pending"]
+# Distinguish the pending grant that a room membership publication can help resolve for a new job.
+type JobAdmissionGrant = JobGrant | Literal["membership_pending"]
 
 
 def validate_source_turn(payload: object, *, allow_missing: bool = False) -> dict[str, Any]:
@@ -989,9 +994,10 @@ class ToolJobRuntime:
         self,
         store: ToolJobStore,
         *,
-        grant: Callable[[BackgroundJob], JobGrant],
+        grant: Callable[[BackgroundJob], JobAdmissionGrant],
         authorize_execution: Callable[[ToolExecutionIdentity, JobTool, Mapping[str, Any]], None],
         cancel: _Cleanup,
+        wait_for_membership: Callable[[], Awaitable[None]] | None = None,
         continues: _Continues = lambda _job: False,
         source_turn: Callable[[], dict[str, Any] | None] = lambda: None,
         reply_stopped: Callable[[BackgroundJob], Awaitable[bool]] | None = None,
@@ -1000,6 +1006,7 @@ class ToolJobRuntime:
         # Saves land only while this runtime's generation owns the jobs, which its creator takes before recovery.
         self._store = store
         self._grant = grant
+        self._wait_for_membership = wait_for_membership
         # Rechecks a retained function's current authority immediately before application entry; raises if revoked.
         self.authorize_execution = authorize_execution
         self._cancel = cancel
@@ -1606,14 +1613,8 @@ class ToolJobRuntime:
             progress_revision=spec.progress_revision,
         )
 
-    def _reattach_entry(
-        self,
-        existing: _Entry,
-        job: BackgroundJob,
-        owner: ToolExecutionIdentity,
-        depth: int,
-    ) -> tuple[_Entry, bool]:
-        entry, readable = self._check_waited_entry(existing, owner, depth)
+    def _reattach_entry(self, existing: _Entry, job: BackgroundJob) -> tuple[_Entry, bool]:
+        entry, readable = self._check_waited_entry(existing, job.owner, job.depth)
         if _admitted_operation(entry.job) != _admitted_operation(job):
             raise JobAccessError(_UNAVAILABLE)
         return entry, readable
@@ -1642,52 +1643,100 @@ class ToolJobRuntime:
     ) -> tuple[BackgroundJob, JobClaim | None]:
         """Durably accept exact operation ownership before spawning execution, claiming its outcome for the caller.
 
+        Only a fresh job pending requester membership waits for publication, outside the runtime lock.
         A job whose reply span ``span_stopped`` says a Stop reached is cancelled before it runs.
         The claim is taken after the last await, so a cancelled start leaves no claim its caller never received.
         """
-        async with self._lock:
-            self._ensure_open(accepting=True)
-            job = BackgroundJob(
-                job_id=job_id,
-                owner=self._canonical_owner(owner),
-                tool_name=tool_name,
-                depth=depth,
-                kind=kind,
-                toolkit_name=toolkit_name,
-                source_event_id=source_event_id,
-                source_kind=source_kind,
-                silent=silent,
-                # A subagent job updates this exact mapping; owns_execution verifies its identity.
-                adapter=adapter,
-                reply_id=reply_id,
-                reply_stop_order=reply_stop_order,
-                progress_revision=progress_revision,
-            )
-            readable = True
-            existing = self._entries.get(job_id)
-            if existing is not None:
-                if not reattach:
-                    msg = "Tool job already exists."
-                    raise ToolJobExistsError(msg)
-                entry, readable = self._reattach_entry(existing, job, owner, depth)
-            elif not owner.session_id or depth < 0 or self._grant(job) != "allowed":
-                if not reattach or (cold := await self._find_exact_entry(job_id)) is None:
+        wait_for_membership = self._wait_for_membership
+        clock = asyncio.get_running_loop().time
+        deadline = None
+        while True:
+            async with self._lock:
+                self._ensure_open(accepting=True)
+                job = BackgroundJob(
+                    job_id=job_id,
+                    owner=self._canonical_owner(owner),
+                    tool_name=tool_name,
+                    depth=depth,
+                    kind=kind,
+                    toolkit_name=toolkit_name,
+                    source_event_id=source_event_id,
+                    source_kind=source_kind,
+                    silent=silent,
+                    # A subagent job updates this exact mapping; owns_execution verifies its identity.
+                    adapter=adapter,
+                    reply_id=reply_id,
+                    reply_stop_order=reply_stop_order,
+                    progress_revision=progress_revision,
+                )
+                started = await self._start_locked(
+                    job,
+                    operation,
+                    cancel=cancel,
+                    reattach=reattach,
+                    span_stopped=span_stopped,
+                    pre_execution_approval=pre_execution_approval,
+                )
+                if started is not None:
+                    entry, readable = started
+                    snapshot = await self._snapshot(entry)
+                    if not readable:
+                        snapshot = _redacted_job(snapshot)
+                    return snapshot, self._claim_waited_entry(entry, readable=readable, claim=None)
+                if wait_for_membership is None:
                     raise JobAccessError(_UNAVAILABLE)
-                entry, readable = self._reattach_entry(cold, job, owner, depth)
-            else:
-                entry = _Entry(job, cancel=cancel)
-                try:
-                    await run_coroutine_until_complete(
-                        self._admit(entry, operation, span_stopped, pre_execution_approval=pre_execution_approval),
-                    )
-                except ToolJobExistsError:
-                    if not reattach or (cold := await self._find_exact_entry(job_id)) is None:
-                        raise
-                    entry, readable = self._reattach_entry(cold, job, owner, depth)
-            snapshot = await self._snapshot(entry)
-            if not readable:
-                snapshot = _redacted_job(snapshot)
-            return snapshot, self._claim_waited_entry(entry, readable=readable, claim=None)
+                now = clock()
+                if deadline is None:
+                    deadline = now + _MEMBERSHIP_CATCH_UP_SECONDS
+                if now >= deadline:
+                    raise JobAccessError(_MEMBERSHIP_LOADING)
+            # Start waiting without a scheduling gap after the pending check, then recheck even on timeout.
+            with suppress(TimeoutError):
+                async with asyncio.timeout_at(deadline):
+                    await wait_for_membership()
+
+    async def _start_locked(
+        self,
+        job: BackgroundJob,
+        operation: _Operation,
+        *,
+        cancel: _Cleanup | None,
+        reattach: bool,
+        span_stopped: Callable[[], bool] | None,
+        pre_execution_approval: bool,
+    ) -> tuple[_Entry, bool] | None:
+        """Admit or reattach under the lock; only a fresh job pending membership returns None."""
+        job_id = job.job_id
+        if (existing := self._entries.get(job_id)) is not None:
+            if not reattach:
+                msg = "Tool job already exists."
+                raise ToolJobExistsError(msg)
+            return self._reattach_entry(existing, job)
+        grant = self._grant(job) if job.owner.session_id and job.depth >= 0 else "denied"
+        if grant != "allowed" and reattach and (cold := await self._find_exact_entry(job_id)) is not None:
+            return self._reattach_entry(cold, job)
+        if grant == "membership_pending":
+            # Even a caller that disallows reattachment must not wait on an already accepted ID.
+            if not reattach and await self.has_job(job_id):
+                raise JobAccessError(_UNAVAILABLE)
+            # Publication may already have happened while reading the journal.
+            self._ensure_open(accepting=True)
+            grant = self._grant(job)
+            if grant == "membership_pending":
+                return None
+        if grant != "allowed":
+            raise JobAccessError(_UNAVAILABLE)
+
+        entry = _Entry(job, cancel=cancel)
+        try:
+            await run_coroutine_until_complete(
+                self._admit(entry, operation, span_stopped, pre_execution_approval=pre_execution_approval),
+            )
+        except ToolJobExistsError:
+            if not reattach or (cold := await self._find_exact_entry(job_id)) is None:
+                raise
+            return self._reattach_entry(cold, job)
+        return entry, True
 
     async def _admit(
         self,

@@ -238,9 +238,10 @@ async def test_a_wait_whose_access_is_still_resolving_is_released_not_refused(
 
 @pytest.mark.asyncio
 async def test_reattach_with_pending_access_withholds_the_saved_result(tmp_path: Path) -> None:
-    """Reattaching does not read the saved output while the original caller's grant is unresolved."""
-    grant = {"access": "allowed"}
-    runtime = await tool_job_runtime(tmp_path, grant=lambda _job: grant["access"])
+    """Reattaching neither waits for membership nor reads the saved output while its grant is unresolved."""
+    grant: runtime_module.JobAdmissionGrant = "allowed"
+    wait = AsyncMock(side_effect=AssertionError("Reattaching must not wait for membership"))
+    runtime = await tool_job_runtime(tmp_path, grant=lambda _job: grant, wait_for_membership=wait)
 
     async def operation() -> BackgroundOutcome:
         return BackgroundOutcome("completed", "paid " * 200)
@@ -249,10 +250,97 @@ async def test_reattach_with_pending_access_withholds_the_saved_result(tmp_path:
     try:
         await start_job(runtime, "job-1", **options)
         await wait_for_status(runtime, "job-1", "completed")
-        grant["access"] = "pending"
+        grant = "membership_pending"
 
         job, claim = await runtime.start("job-1", reattach=True, **options)
         assert (job.status, claim, job.result, job.summary_truncated) == ("completed", None, None, False)
+        wait.assert_not_awaited()
+    finally:
+        await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["reattach", "shutdown"])
+async def test_pending_start_does_not_reserve_the_runtime_or_own_execution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """Other starts can proceed while a fresh call waits, and a late grant cannot start a second or stopped job."""
+    monkeypatch.setattr(runtime_module, "_MEMBERSHIP_CATCH_UP_SECONDS", JOB_TEST_TIMEOUT)
+    waiting, publication = asyncio.Event(), asyncio.Event()
+    grant: runtime_module.JobAdmissionGrant = "membership_pending"
+
+    async def wait_for_membership() -> None:
+        waiting.set()
+        await publication.wait()
+
+    runtime = await tool_job_runtime(
+        tmp_path,
+        grant=lambda job: "allowed" if job.job_id == "other" else grant,
+        wait_for_membership=wait_for_membership,
+    )
+    operation = AsyncMock(return_value=BackgroundOutcome("completed", "paid"))
+    options = {"tool_name": "pay", "depth": 0, "adapter": {}, "owner": job_owner(), "operation": operation}
+    attempt = asyncio.create_task(start_job(runtime, "job-1", reattach=True, **options))
+    try:
+        await asyncio.wait_for(waiting.wait(), JOB_TEST_TIMEOUT)
+        await start_job(runtime, "other", **(options | {"operation": _completed}))
+        operation.assert_not_awaited()
+        grant = "allowed"
+        if change == "reattach":
+            # A direct start can win the ID while the first call is still waiting for publication.
+            await start_job(runtime, "job-1", **options)
+            await wait_for_status(runtime, "job-1", "completed")
+            publication.set()
+            assert (await attempt).result == "paid"
+            operation.assert_awaited_once()
+        else:
+            runtime.begin_shutdown()
+            publication.set()
+            with pytest.raises(JobAccessError, match="shutting down"):
+                await attempt
+            assert set(await saved_jobs(tmp_path)) == {"other"}
+            operation.assert_not_awaited()
+    finally:
+        attempt.cancel()
+        await asyncio.gather(attempt, return_exceptions=True)
+        await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reattach", [False, True])
+async def test_start_rechecks_membership_that_resolved_during_cold_lookup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reattach: bool,
+) -> None:
+    """A publication during the cold lookup cannot leave a new job waiting for a second publication."""
+    grant: runtime_module.JobAdmissionGrant = "membership_pending"
+    load_by_id = ToolJobStore.load_by_id
+
+    async def resolve_during_lookup(store: ToolJobStore, job_id: str, *, cold_only: bool = False) -> object:
+        nonlocal grant
+        saved = await load_by_id(store, job_id, cold_only=cold_only)
+        grant = "allowed"
+        return saved
+
+    monkeypatch.setattr(ToolJobStore, "load_by_id", resolve_during_lookup)
+    wait = AsyncMock(side_effect=AssertionError("Membership already resolved during the journal read"))
+    runtime = await tool_job_runtime(tmp_path, grant=lambda _job: grant, wait_for_membership=wait)
+    try:
+        await start_job(
+            runtime,
+            "job-1",
+            tool_name="pay",
+            depth=0,
+            adapter={},
+            owner=job_owner(),
+            operation=_completed,
+            reattach=reattach,
+        )
+        await wait_for_status(runtime, "job-1", "completed")
+        wait.assert_not_awaited()
     finally:
         await runtime.shutdown()
 
@@ -3835,8 +3923,9 @@ async def test_cold_reattach_handles_pending_grant_wrong_owner_and_operation_mis
     async with _open_runtime(tmp_path) as runtime:
         await _finish_and_ack(runtime, cold_id, owner=owner, adapter={"k": 1})
 
-    grant: dict[str, runtime_module.JobGrant] = {"access": "allowed"}
-    restored = await tool_job_runtime(tmp_path, grant=lambda _job: grant["access"])
+    grant: dict[str, runtime_module.JobAdmissionGrant] = {"access": "allowed"}
+    wait = AsyncMock(side_effect=AssertionError("Cold reattachment and non-membership pending must not wait"))
+    restored = await tool_job_runtime(tmp_path, grant=lambda _job: grant["access"], wait_for_membership=wait)
     try:
         await restored.recover()
         assert restored._entries == {}
@@ -3847,11 +3936,27 @@ async def test_cold_reattach_handles_pending_grant_wrong_owner_and_operation_mis
         with pytest.raises(JobAccessError):
             await restored.start(cold_id, adapter={"k": 2}, owner=owner, **base_kw)  # type: ignore[arg-type]
 
-        grant["access"] = "pending"
+        grant["access"] = "membership_pending"
         reattached, claim = await restored.start(cold_id, adapter={"k": 1}, owner=owner, **base_kw)  # type: ignore[arg-type]
-        assert (reattached.job_id, claim, cold_id in restored._entries) == (cold_id, None, False)
+        assert (reattached.job_id, claim, reattached.result, cold_id in restored._entries) == (
+            cold_id,
+            None,
+            None,
+            False,
+        )
+        with pytest.raises(JobAccessError, match="not available"):
+            await restored.start(
+                cold_id,
+                tool_name="tool",
+                depth=0,
+                operation=_completed,
+                adapter={"k": 1},
+                owner=owner,
+            )
+        grant["access"] = "pending"
         with pytest.raises(JobAccessError):
             await restored.start("missing-job", adapter={}, owner=owner, **base_kw)  # type: ignore[arg-type]
+        wait.assert_not_awaited()
 
         grant["access"] = "denied"
         with pytest.raises(runtime_module.JobUnavailableError):
