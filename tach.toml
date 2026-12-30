@@ -691,6 +691,7 @@ visibility = [
     "mindroom.workflow_runs.agent_nodes",
     "mindroom.tool_jobs.detached",
     "mindroom.workers.named",
+    "mindroom.scheduling.runtime",
 ]
 
 [[modules]]
@@ -5111,7 +5112,7 @@ visibility = ["mindroom.orchestrator"]
 
 [[modules]]
 path = "mindroom.custom_tools.tinyfish"
-depends_on = ["mindroom.tool_system.authoring", "mindroom.tools.native_helpers", "mindroom.logging_config"]
+depends_on = ["mindroom.tool_system.authoring", "mindroom.tool_system.native_helpers", "mindroom.logging_config"]
 
 [[modules]]
 path = "mindroom.custom_tools.workflow"
@@ -5138,7 +5139,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.output_files",
     "mindroom.tool_system.runtime_context",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.workflow_runs.agent_nodes",
     "mindroom.workflow_runs.answers",
     "mindroom.workflow_runs.limits",
@@ -5721,7 +5722,7 @@ depends_on = [
     "mindroom.custom_tools.tool_payloads",
     "mindroom.thread_tags",
     "mindroom.tool_system.authoring",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.logging_config",
 ]
 
@@ -5732,7 +5733,7 @@ depends_on = [
     "mindroom.custom_tools.tool_payloads",
     "mindroom.thread_tags",
     "mindroom.tool_system.authoring",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
 ]
 
 [[modules]]
@@ -5757,7 +5758,7 @@ depends_on = [
     "mindroom.thread_models",
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.tool_function",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.turn_model",
     "mindroom.authorization",
 ]
@@ -8262,7 +8263,7 @@ depends_on = [
     "mindroom.matrix_identifiers",
     "mindroom.matrix.state_failures",
     "mindroom.custom_tools.tool_payloads",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.logging_config",
     "mindroom.requester_identity",
     "mindroom.matrix.room_thread_pages",
@@ -10750,6 +10751,11 @@ depends_on = [
     "mindroom.scheduling.legacy_schedules",
     "mindroom.scheduling.slots",
     "mindroom.approval.manager",
+    "mindroom.authorization",
+    "mindroom.constants",
+    "mindroom.event_journal",
+    "mindroom.matrix.room_membership",
+    "mindroom.thread_utils",
     "mindroom.matrix_content_keys",
     "mindroom.entity_resolution",
     "mindroom.failure_text",
@@ -16605,7 +16611,7 @@ depends_on = [
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
     "mindroom.tool_system.runtime_context",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.redaction",
     "mindroom.tool_system.context_scope",
 ]
@@ -18085,7 +18091,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.logging_config",
 ]
 
@@ -18638,7 +18644,7 @@ depends_on = [
     "mindroom.knowledge_graph.store",
     "mindroom.tool_system.authoring",
     "mindroom.config.resolution",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.logging_config",
 ]
 visibility = ["mindroom.agents", "mindroom.tool_system.toolkit_builder"]
@@ -18919,7 +18925,7 @@ depends_on = [
     "mindroom.oauth.providers",
     "mindroom.oauth.service",
     "mindroom.custom_tools.tool_payloads",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.turn_restrictions",
 ]
 
@@ -19418,7 +19424,7 @@ depends_on = [
     "mindroom.oauth.providers",
     "mindroom.custom_tools.external_trigger_context",
     "mindroom.custom_tools.tool_payloads",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.config.triggers",
     "mindroom.external_triggers.policy",
     "mindroom.external_triggers.store",
@@ -19639,7 +19645,7 @@ visibility = ["mindroom.tools.boxd"]
 
 [[modules]]
 path = "mindroom.tools._sql_cursor"
-depends_on = ["mindroom.tool_system.authoring", "mindroom.tools.native_helpers", "mindroom.logging_config"]
+depends_on = ["mindroom.tool_system.authoring", "mindroom.tool_system.native_helpers", "mindroom.logging_config"]
 visibility = ["mindroom.tools.postgres", "mindroom.tools.redshift"]
 
 [[modules]]
@@ -19696,7 +19702,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.runtime_env_policy",
 ]
 
@@ -19722,7 +19728,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
 ]
 
 [[modules]]
@@ -19734,7 +19740,7 @@ depends_on = [
     "mindroom.tool_system.registration",
     "mindroom.tool_system.worker_routing",
     "mindroom.tools._boxd_io",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.tools.string_mapping",
     "mindroom.logging_config",
 ]
@@ -19745,7 +19751,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
 ]
 
 [[modules]]
@@ -19756,7 +19762,7 @@ depends_on = [
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
     "mindroom.tool_system.tool_function",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.logging_config",
 ]
 
@@ -19775,7 +19781,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.logging_config",
 ]
 
@@ -19785,7 +19791,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
 ]
 
 [[modules]]
@@ -19831,7 +19837,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
 ]
 
 [[modules]]
@@ -19844,7 +19850,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.vendor_telemetry",
 ]
 
@@ -19880,7 +19886,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.logging_config",
 ]
 
@@ -19904,7 +19910,7 @@ depends_on = [
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
     "mindroom.tool_system.worker_routing",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.tools.string_mapping",
 ]
 
@@ -19928,7 +19934,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
 ]
 
 [[modules]]
@@ -19937,7 +19943,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.logging_config",
 ]
 
@@ -19947,7 +19953,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.logging_config",
 ]
 
@@ -19998,7 +20004,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.logging_config",
 ]
 
@@ -20025,7 +20031,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.logging_config",
 ]
 
@@ -20098,7 +20104,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.redaction",
 ]
 
@@ -20166,7 +20172,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
 ]
 
 [[modules]]
@@ -20296,7 +20302,7 @@ depends_on = [
 ]
 
 [[modules]]
-path = "mindroom.tools.native_helpers"
+path = "mindroom.tool_system.native_helpers"
 depends_on = []
 visibility = [
     "mindroom.custom_tools.reminders",
@@ -20382,7 +20388,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.logging_config",
 ]
 
@@ -20402,7 +20408,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
 ]
 
 [[modules]]
@@ -20419,7 +20425,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.logging_config",
 ]
 
@@ -20445,7 +20451,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.logging_config",
 ]
 
@@ -20455,7 +20461,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.logging_config",
 ]
 
@@ -20465,7 +20471,7 @@ depends_on = [
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
     "mindroom.tools._sql_cursor",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.tool_system.libpq_env",
 ]
 
@@ -20507,7 +20513,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
 ]
 
 [[modules]]
@@ -20516,7 +20522,7 @@ depends_on = [
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
     "mindroom.tools._sql_cursor",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.runtime_env_policy",
 ]
 
@@ -20583,7 +20589,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
 ]
 
 [[modules]]
@@ -20604,7 +20610,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.logging_config",
 ]
 
@@ -20618,7 +20624,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.logging_config",
     "mindroom.tool_system.libpq_env",
 ]
@@ -20651,7 +20657,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
 ]
 
 [[modules]]
@@ -20732,7 +20738,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
 ]
 
 [[modules]]
@@ -20741,7 +20747,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.logging_config",
     "mindroom.public_fetch",
     "mindroom.trafilatura_call_limit",
@@ -20753,7 +20759,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
 ]
 
 [[modules]]
@@ -20762,7 +20768,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
 ]
 
 [[modules]]
@@ -20807,7 +20813,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
 ]
 
 [[modules]]
@@ -20840,7 +20846,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
 ]
 
 [[modules]]
@@ -20853,7 +20859,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
 ]
 
 [[modules]]
@@ -20863,7 +20869,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.redaction",
 ]
 
@@ -20873,7 +20879,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
 ]
 
 # Custom tools. Keep custom_tools/__init__.py undeclared, and hold config_manager until config lifecycle is extracted.
@@ -20887,7 +20893,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.tool_function",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.background_tasks",
     "mindroom.personal_agents",
 ]
@@ -20910,7 +20916,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.sandbox_proxy",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.credentials.manager",
     "mindroom.oauth.atlassian",
     "mindroom.oauth.atlassian_sites",
@@ -20982,7 +20988,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.custom_tools.calculator"
-depends_on = ["mindroom.tool_system.authoring", "mindroom.tools.native_helpers", "mindroom.logging_config"]
+depends_on = ["mindroom.tool_system.authoring", "mindroom.tool_system.native_helpers", "mindroom.logging_config"]
 
 [[modules]]
 path = "mindroom.custom_tools.callback_manager"
@@ -21023,7 +21029,7 @@ depends_on = [
     "mindroom.providers.names",
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.invocation",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.background_tasks",
     "mindroom.claude_sdk_process",
     "mindroom.logging_config",
@@ -21052,13 +21058,13 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.tool_function",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.background_tasks",
 ]
 
 [[modules]]
 path = "mindroom.custom_tools.ddgs_search"
-depends_on = ["mindroom.tool_system.authoring", "mindroom.tools.native_helpers", "mindroom.logging_config"]
+depends_on = ["mindroom.tool_system.authoring", "mindroom.tool_system.native_helpers", "mindroom.logging_config"]
 visibility = ["mindroom.tools.duckduckgo", "mindroom.tools.googlesearch"]
 
 [[modules]]
@@ -21093,7 +21099,7 @@ depends_on = [
     "mindroom.path_confinement",
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.tool_function",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
 ]
 
 [[modules]]
@@ -21177,7 +21183,7 @@ depends_on = [
     "mindroom.custom_tools.google_service",
     "mindroom.file_access",
     "mindroom.tool_system.tool_function",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.credentials.manager",
     "mindroom.oauth.google",
     "mindroom.logging_config",
@@ -21189,7 +21195,7 @@ path = "mindroom.custom_tools.google_bigquery"
 depends_on = [
     "mindroom.config.main",
     "mindroom.custom_tools.google_service",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.credentials.manager",
     "mindroom.oauth.google",
 ]
@@ -21198,7 +21204,7 @@ depends_on = [
 path = "mindroom.custom_tools.google_calendar"
 depends_on = [
     "mindroom.custom_tools.google_service",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.oauth.google",
     "mindroom.logging_config",
     "mindroom.config.retired_tool_renames",
@@ -21209,7 +21215,7 @@ path = "mindroom.custom_tools.google_docs"
 depends_on = [
     "mindroom.config.main",
     "mindroom.custom_tools.google_service",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.credentials.manager",
     "mindroom.oauth.google",
     "mindroom.logging_config",
@@ -21229,7 +21235,7 @@ depends_on = [
     "mindroom.path_confinement",
     "mindroom.tool_system.settings",
     "mindroom.tool_system.toolkits",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.credentials.manager",
     "mindroom.oauth.google",
     "mindroom.logging_config",
@@ -21262,7 +21268,7 @@ visibility = [
 path = "mindroom.custom_tools.google_sheets"
 depends_on = [
     "mindroom.custom_tools.google_service",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.oauth.google",
     "mindroom.logging_config",
     "mindroom.config.retired_tool_renames",
@@ -21280,7 +21286,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.custom_tools.hackernews"
-depends_on = ["mindroom.tool_system.authoring", "mindroom.tools.native_helpers", "mindroom.logging_config"]
+depends_on = ["mindroom.tool_system.authoring", "mindroom.tool_system.native_helpers", "mindroom.logging_config"]
 
 [[modules]]
 path = "mindroom.custom_tools.homeassistant"
@@ -21323,7 +21329,7 @@ depends_on = [
     "mindroom.file_access",
     "mindroom.path_confinement",
     "mindroom.tool_system.authoring",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.oauth.client",
     "mindroom.oauth.microsoft",
     "mindroom.oauth.providers",
@@ -21485,7 +21491,7 @@ depends_on = [
     "mindroom.custom_tools.tool_payloads",
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.settings",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.workers.models",
     "mindroom.script_runs.manager",
     "mindroom.tool_system.context_scope",
@@ -21514,14 +21520,14 @@ depends_on = ["mindroom.tool_system.authoring", "mindroom.logging_config"]
 
 [[modules]]
 path = "mindroom.custom_tools.serper"
-depends_on = ["mindroom.tool_system.authoring", "mindroom.tools.native_helpers", "mindroom.logging_config"]
+depends_on = ["mindroom.tool_system.authoring", "mindroom.tool_system.native_helpers", "mindroom.logging_config"]
 
 [[modules]]
 path = "mindroom.custom_tools.shared_directories"
 depends_on = [
     "mindroom.custom_tools.tool_payloads",
     "mindroom.tool_system.authoring",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.shared_directories.store",
     "mindroom.authorization",
     "mindroom.requester_identity",
@@ -21542,7 +21548,7 @@ path = "mindroom.custom_tools.spotify"
 depends_on = [
     "mindroom.config.main",
     "mindroom.tool_system.authoring",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.credentials.manager",
     "mindroom.oauth.client",
     "mindroom.oauth.providers",
@@ -21562,7 +21568,7 @@ depends_on = [
     "mindroom.terminal.session",
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.worker_routing",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.terminal.lines",
     "mindroom.terminal.resolution",
 ]
@@ -21719,7 +21725,7 @@ path = "mindroom.custom_tools.usage_stats"
 depends_on = [
     "mindroom.custom_tools.tool_payloads",
     "mindroom.tool_system.authoring",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.usage.stats",
     "mindroom.requester_identity",
     "mindroom.tool_system.context_scope",
@@ -21735,7 +21741,7 @@ depends_on = ["mindroom.tool_system.authoring", "mindroom.logging_config"]
 
 [[modules]]
 path = "mindroom.custom_tools.youtube"
-depends_on = ["mindroom.tool_system.authoring", "mindroom.tools.native_helpers", "mindroom.logging_config"]
+depends_on = ["mindroom.tool_system.authoring", "mindroom.tool_system.native_helpers", "mindroom.logging_config"]
 
 # Matrix modules.
 
@@ -23481,7 +23487,7 @@ depends_on = [
     "mindroom.personal_status.store",
     "mindroom.requester_identity",
     "mindroom.tool_system.authoring",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.turn_restrictions",
 ]
 
@@ -23520,7 +23526,7 @@ depends_on = [
     "mindroom.reminders.store",
     "mindroom.requester_identity",
     "mindroom.tool_system.authoring",
-    "mindroom.tools.native_helpers",
+    "mindroom.tool_system.native_helpers",
     "mindroom.turn_restrictions",
 ]
 

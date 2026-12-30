@@ -16,8 +16,8 @@ from mindroom.tool_system.declarations import (
     ToolStatus,
     bool_config_field,
 )
+from mindroom.tool_system.native_helpers import UNSET, UnsetType, require_non_empty, resolve_toggle
 from mindroom.tool_system.registration import register_tool_with_metadata
-from mindroom.tools.native_helpers import UNSET, UnsetType, require_non_empty, resolve_toggle
 
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
