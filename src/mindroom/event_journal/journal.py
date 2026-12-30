@@ -1498,7 +1498,7 @@ def _independent_schedule_addressee(
     responders: set[str],
     team_user_ids: frozenset[str],
 ) -> bool:
-    # Agent-only mentions ask for one ad hoc team. Configured teams can answer independently of other mentions.
+    # Two regular agents request one ad hoc team even when a configured team is also named.
     mentions = content.get("m.mentions")
     user_ids = mentions.get("user_ids") if isinstance(mentions, dict) else None
     if not isinstance(user_ids, list):
@@ -1507,7 +1507,7 @@ def _independent_schedule_addressee(
     return (
         len(addressed) > 1
         and matrix_user_of_principal(principal_id) in addressed
-        and not addressed.isdisjoint(team_user_ids)
+        and len(addressed - team_user_ids) < 2
     )
 
 

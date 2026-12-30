@@ -790,19 +790,23 @@ async def test_pending_schedule_ignores_observer_after_reply_ends(
 
 
 @pytest.mark.parametrize(
-    "teams",
+    ("team_names", "independent"),
     [
-        pytest.param(frozenset(), id="ad-hoc-team"),
-        pytest.param(frozenset({"@lead:example.org"}), id="team-and-agent"),
-        pytest.param(frozenset({"@lead:example.org", "@peer:example.org"}), id="configured-teams"),
+        pytest.param((), False, id="ad-hoc-team"),
+        pytest.param(("lead",), True, id="team-and-agent"),
+        pytest.param(("lead", "peer"), True, id="configured-teams"),
+        pytest.param(("ops",), False, id="ad-hoc-and-configured-team"),
     ],
 )
 async def test_pending_schedule_preserves_independent_addressees(
     journal_store: EventJournalStore,
-    teams: frozenset[str],
+    team_names: tuple[str, ...],
+    independent: bool,
 ) -> None:
     """One reply doesn't clear an independently targeted copy, and never masks another live owner."""
-    lead_id, peer_id = "lead@@lead:example.org", "peer@@peer:example.org"
+    addressees = {name: f"@{name}:example.org" for name in dict.fromkeys(("lead", "peer", *team_names))}
+    principal_ids = tuple(journal_principal_id(name, user_id) for name, user_id in addressees.items())
+    lead_id, peer_id, *_ = principal_ids
     lead, peer = journal_store.principal(lead_id), journal_store.principal(peer_id)
     wake = "$wake"
     await admit(
@@ -812,20 +816,20 @@ async def test_pending_schedule_preserves_independent_addressees(
         content={
             SOURCE_KIND_KEY: SCHEDULED_SOURCE_KIND,
             SCHEDULED_TASK_ID_KEY: "daily",
-            "m.mentions": {"user_ids": ["@lead:example.org", "@peer:example.org"]},
+            "m.mentions": {"user_ids": list(addressees.values())},
         },
     )
     overlap = partial(
         journal_store.has_pending_scheduled_task,
         room_id=ROOM,
         task_id="daily",
-        principal_ids=(lead_id, peer_id),
+        principal_ids=principal_ids,
         owner_sender=BOB,
-        team_user_ids=teams,
+        team_user_ids=frozenset(addressees[name] for name in team_names),
     )
     sources = ResponseSources((wake,), (wake,))
     await seed_finished_reply(lead, "$finished", sources=sources, room_id=ROOM, thread_id=None)
-    assert await overlap() is bool(teams)
+    assert await overlap() is independent
     span = await reply_shown_for_approval(peer, approval_continuation(room_id=ROOM, thread_id=None, sources=sources))
     assert span is not None
     assert await overlap()
