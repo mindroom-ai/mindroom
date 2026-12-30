@@ -329,6 +329,7 @@ def test_dispatch_pipeline_omits_incomplete_and_reversed_diagnostics() -> None:
         marks={
             "placeholder_send_start": 1.0,
             "first_model_request_sent": 2.0,
+            "first_model_run_start": 2.25,
             "model_first_token": 2.5,
             "first_ai_prepare_start": 3.0,
             "model_request_sent": 4.0,

@@ -642,6 +642,7 @@ async def _start_agent_run(
     storage: RunStorage,
     terminal: TerminalRecord[RunRecord],
     include_folded_tool_outputs: bool,
+    first_run_timing: DispatchPipelineTiming | None,
     on_usage_updated: TurnProgressHook | None = None,
     on_login_fallback: Callable[[ModelSelected], None] | None = None,
 ) -> AsyncIterator[RunEvent]:
@@ -706,6 +707,7 @@ async def _start_agent_run(
         persist=persist_into(terminal, storage),
         run=run,
     )
+    mark_pipeline_timing(first_run_timing, "first_model_run_start")
     events = await prepared.start(inputs, attempt)
     if cli:
         events = stream_cli_events(events)
@@ -1880,7 +1882,11 @@ async def _stream_agent_attempt_chunks(
             await sinks.on_attempt_start(attempt.run_id, run_context.prepared_run.runtime_model_name)
         request_context = _attempt_request_log_context(run_context)
         with bind_llm_request_log_context(**request_context):
+            first_run_timing = None
             if pipeline_timing is not None:
+                # Only the same attempt that owns the first request may finish this span, even if setup fails.
+                if "first_model_request_sent" not in pipeline_timing.marks:
+                    first_run_timing = pipeline_timing
                 pipeline_timing.mark_model_request()
             run_events = _start_agent_run(
                 run_context,
@@ -1888,6 +1894,7 @@ async def _stream_agent_attempt_chunks(
                 storage=storage,
                 terminal=state.terminal,
                 include_folded_tool_outputs=include_folded_tool_outputs,
+                first_run_timing=first_run_timing,
                 on_usage_updated=on_usage_updated,
                 on_login_fallback=state.login_fallback.note,
             )
