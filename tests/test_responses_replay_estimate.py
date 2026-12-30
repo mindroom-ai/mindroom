@@ -41,7 +41,7 @@ from mindroom.llm.messages import Message, stable_serialize
 from mindroom.llm.provider import ModelRequest, NativeCompactionReplay
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.providers.openai.replay_estimate import responses_visual_patch_version
-from mindroom.providers.openai.responses_wire import _responses_input, _responses_replay, conversation_digest
+from mindroom.providers.openai.responses_wire import ConversationDigest, _responses_input, _responses_replay
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.token_counting.counts import count, opaque_tokens
 from mindroom.token_counting.requests import MEDIA_ALLOWANCE_TOKENS
@@ -515,7 +515,10 @@ def test_a_chained_request_charges_the_reasoning_of_the_runs_own_answers(
     answer = Message(
         role="assistant",
         content="Ready",
-        provider_data={"response_id": "resp_plan", "mindroom_conversation_sha256": conversation_digest([question])},
+        provider_data={
+            "response_id": "resp_plan",
+            "mindroom_conversation_sha256": ConversationDigest().through([question]),
+        },
         metrics=MessageMetrics(tokens=TokenCounts(reasoning_tokens=700)),
         from_history=not own_turn,
     )
