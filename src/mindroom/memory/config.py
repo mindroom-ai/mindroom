@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import threading
-from contextlib import contextmanager
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
 from mindroom.ai_policy import require_embedder_allowed, require_mem0_llm_allowed
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.credentials.sync import get_api_key_for_provider, get_ollama_host, get_openai_base_url
 from mindroom.embeddings.errors import EmbedderRequestError, embedder_request_error, openai_embedder_error
@@ -25,23 +26,25 @@ from mindroom.model_defaults import (
     OPENROUTER_BASE_URL_DEFAULT,
     openai_rejects_sampling_controls,
 )
-from mindroom.timing import timed
+from mindroom.timing import timed_block
 from mindroom.tool_system.dependencies import ensure_optional_deps, optional_dependency_environment
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
-    from pathlib import Path
+    from collections.abc import AsyncIterator, Callable, Iterator
 
+    from chromadb.api.client import Client
     from mem0 import AsyncMemory
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.embeddings.base import Embedder, EmbeddingPurpose
+    from mindroom.embeddings.health_state import EmbedderHealthRecorder
     from mindroom.llm.errors import ProviderError
 
 __all__ = [
     "MEM0_COLLECTION_PREFIX",
     "create_memory_instance",
+    "mem0_chroma_client",
     "mem0_chroma_path",
     "mem0_collection_name",
     "mem0_ollama_host",
@@ -201,6 +204,15 @@ def mem0_chroma_path(store_root: Path) -> Path:
     return store_root / _CHROMA_DIRNAME
 
 
+def mem0_chroma_client(path: Path) -> Client:
+    """Open an owned client with the local Chroma settings Mem0 uses."""
+    with optional_dependency_environment():
+        from chromadb.api.client import Client  # noqa: PLC0415
+        from chromadb.config import Settings  # noqa: PLC0415
+
+        return Client(settings=Settings(anonymized_telemetry=False, persist_directory=str(path), is_persistent=True))
+
+
 def mem0_store_exists(store_root: Path) -> bool:
     """Return whether a Mem0 store was ever built under ``store_root``, without building one."""
     return mem0_chroma_path(store_root).is_dir()
@@ -334,15 +346,15 @@ def _get_memory_config(
     }
 
 
-@timed("system_prompt_assembly.memory_search.mem0.async_memory_from_config")
+@asynccontextmanager
 async def create_memory_instance(
     store_root: Path,
     config: Config,
     runtime_paths: RuntimePaths,
     *,
     needs_llm: bool = True,
-) -> AsyncMemory:
-    """Create a Mem0 memory instance with ChromaDB backend.
+) -> AsyncIterator[AsyncMemory]:
+    """Open a Mem0 memory instance and release its owned databases at the end of the operation.
 
     Args:
         store_root: The root of one Mem0 store: an agent's state root or the team memory root
@@ -350,7 +362,7 @@ async def create_memory_instance(
         runtime_paths: Explicit runtime context for credential-backed provider settings.
         needs_llm: Enable the configured extraction model. Reads, deletes, and direct text edits do not need it.
 
-    Returns:
+    Yields:
         Configured AsyncMemory instance
 
     """
@@ -359,8 +371,10 @@ async def create_memory_instance(
         require_mem0_llm_allowed(config)
     health_recorder = capture_embedder_health_recorder(config)
     config_dict = _get_memory_config(store_root, config, runtime_paths, needs_llm=needs_llm)
-    store_path = config_dict["vector_store"]["config"]["path"]
+    vector_config = config_dict["vector_store"]["config"]
+    store_path = vector_config["path"]
     store_lock = _STORE_LOCKS.setdefault(store_path, threading.Lock())
+    owned = ExitStack()
 
     def build_memory() -> AsyncMemory:
         # Mem0 and its Chroma store install on first use, and Mem0's huggingface embedder, which both local providers
@@ -383,18 +397,43 @@ async def create_memory_instance(
                 provider = "mindroom-no-llm"
                 LlmFactory.provider_to_class.setdefault(provider, (f"{__name__}._Mem0NoLLM", BaseLlmConfig))
                 config_dict["llm"] = LlmConfig.model_construct(provider=provider)
+            # Mem0 shares this client with its entity and telemetry stores; AsyncMemory.close() only closes history.
+            vector_config["client"] = owned.enter_context(mem0_chroma_client(Path(store_path)))
             try:
-                return AsyncMemory.from_config(config_dict)
+                memory = AsyncMemory.from_config(config_dict)
             except Exception as exc:
                 # Mem0's Ollama embedder asks the server for its model while the memory is built, the only request
                 # building it sends, so an Ollama failure here is the embedder's.
                 if config_dict["embedder"]["provider"] != "ollama" or (failure := _ollama_failure(exc)) is None:
                     raise
                 raise embedder_request_error(exc, failure) from exc
+            owned.callback(memory.close)
+            return memory
 
-    memory = await asyncio.to_thread(build_memory)
-    if needs_llm:
-        _configure_mem0_llm(memory, config)
+    def close_memory() -> None:
+        with store_lock:
+            owned.close()
+
+    try:
+        with timed_block("system_prompt_assembly.memory_search.mem0.async_memory_from_config"):
+            memory = await run_blocking_until_complete(build_memory)
+            if needs_llm:
+                _configure_mem0_llm(memory, config)
+            _configure_mem0_embedder(memory, config, runtime_paths, health_recorder)
+            _hold_store_lock(memory.vector_store, store_lock)
+            logger.info("created_memory_instance", path=store_path)
+        yield memory
+    finally:
+        # The cancelled build has drained, so it cannot register a client after this close.
+        await run_blocking_until_complete(close_memory)
+
+
+def _configure_mem0_embedder(
+    memory: AsyncMemory,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    health_recorder: EmbedderHealthRecorder,
+) -> None:
     embedder_provider = config.memory.embedder.provider
     if embedder_provider == "openai":
         # Mem0's own OpenAI embedder indexes response.data[0] without validation
@@ -410,10 +449,6 @@ async def create_memory_instance(
     # MindRoom's strict embedder raises typed errors itself.
     classify = _ollama_embedder_error if embedder_provider == "ollama" else openai_embedder_error
     cast("Any", memory).embedding_model = _Mem0Embedder(mem0_embedder, classify)
-    _hold_store_lock(memory.vector_store, store_lock)
-
-    logger.info("created_memory_instance", path=store_path)
-    return memory
 
 
 def _configure_mem0_llm(memory: AsyncMemory, config: Config) -> None:

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from mindroom.ai_policy import AIPolicyError
+from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.embeddings.errors import EmbedderRequestError, classified_embedder_error
 from mindroom.embeddings.health_state import (
     EmbedderHealthRecorder,
@@ -33,6 +35,8 @@ from .shared import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+    from contextlib import AbstractAsyncContextManager
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
@@ -42,7 +46,7 @@ if TYPE_CHECKING:
 
 __all__ = ["Mem0MemoryBackend"]
 
-_MemoryFactory = Callable[..., Awaitable[ScopedMemoryCrud]]
+type _MemoryFactory = Callable[..., AbstractAsyncContextManager[ScopedMemoryCrud]]
 
 logger = get_logger(__name__)
 
@@ -88,8 +92,9 @@ async def _strict_mem0_add(
     metadata: dict[str, object],
 ) -> None:
     """Add through Mem0 and raise the add's first embedding failure, which Mem0 may have caught."""
+    # Drain Mem0 calls before closing the store; cancellation alone does not stop its worker threads.
     with recorded_embedder_failures() as failures:
-        await memory.add(messages, user_id=user_id, metadata=metadata)
+        await run_coroutine_until_complete(memory.add(messages, user_id=user_id, metadata=metadata))
     if failures:
         raise failures[0]
 
@@ -121,15 +126,12 @@ async def _search_mem0_store(
     results: list[MemoryResult],
 ) -> None:
     """Build one store and add each of its scopes' hits to ``results``; the store, and a local model it loaded, go after."""
-    memory = await create_memory(store.root, ctx.config, runtime_paths=ctx.runtime_paths, needs_llm=False)
-    for user_id in store.user_ids:
-        payload = await memory.search(
-            query,
-            filters={"user_id": user_id},
-            top_k=limit,
-            threshold=_MEM0_SEARCH_THRESHOLD,
-        )
-        results.extend(_mem0_results(payload))
+    async with create_memory(store.root, ctx.config, runtime_paths=ctx.runtime_paths, needs_llm=False) as memory:
+        for user_id in store.user_ids:
+            payload = await run_coroutine_until_complete(
+                memory.search(query, filters={"user_id": user_id}, top_k=limit, threshold=_MEM0_SEARCH_THRESHOLD),
+            )
+            results.extend(_mem0_results(payload))
 
 
 def _agent_scope(ctx: MemoryCallContext) -> MemoryScope:
@@ -177,15 +179,26 @@ class Mem0MemoryBackend:
     context_label: ClassVar[str] = "agent"
     capabilities: ClassVar[MemoryCapabilities] = MemoryCapabilities(stores_conversations=True)
 
-    async def _find(self, ctx: MemoryCallContext, memory_id: str) -> tuple[ScopedMemoryCrud, MemoryResult] | None:
-        """Return the store holding one memory of a scope the agent reads, with that memory."""
+    @asynccontextmanager
+    async def _find(
+        self,
+        ctx: MemoryCallContext,
+        memory_id: str,
+    ) -> AsyncIterator[tuple[ScopedMemoryCrud, MemoryResult] | None]:
+        """Keep the matching store open for the caller, releasing each miss before opening the next store."""
         for store in _visible_stores(ctx):
-            memory = await self.create_memory(store.root, ctx.config, runtime_paths=ctx.runtime_paths, needs_llm=False)
-            result = await memory.get(memory_id)
-            if isinstance(result, dict) and result.get("user_id") in store.user_ids:
-                return memory, cast("MemoryResult", result)
+            async with self.create_memory(
+                store.root,
+                ctx.config,
+                runtime_paths=ctx.runtime_paths,
+                needs_llm=False,
+            ) as memory:
+                result = await run_coroutine_until_complete(memory.get(memory_id))
+                if isinstance(result, dict) and result.get("user_id") in store.user_ids:
+                    yield memory, cast("MemoryResult", result)
+                    return
             del memory  # Release this store's embedder before opening the next one.
-        return None
+        yield None
 
     async def add(
         self,
@@ -202,8 +215,8 @@ class Mem0MemoryBackend:
         health_recorder = capture_embedder_health_recorder(ctx.config)
 
         async def add_memory() -> None:
-            memory = await self.create_memory(scope.root, ctx.config, runtime_paths=ctx.runtime_paths)
-            await _strict_mem0_add(memory, messages, user_id=scope.user_id, metadata=metadata)
+            async with self.create_memory(scope.root, ctx.config, runtime_paths=ctx.runtime_paths) as memory:
+                await _strict_mem0_add(memory, messages, user_id=scope.user_id, metadata=metadata)
 
         with counted_mem0_usage() as calls:
             try:
@@ -267,31 +280,41 @@ class Mem0MemoryBackend:
     async def list_all(self, ctx: MemoryCallContext, *, limit: int) -> list[MemoryResult]:
         """List mem0 memories stored for an agent."""
         scope = _agent_scope(ctx)
-        memory = await self.create_memory(scope.root, ctx.config, runtime_paths=ctx.runtime_paths, needs_llm=False)
-        return _mem0_results(await memory.get_all(filters={"user_id": scope.user_id}, top_k=limit))
+        async with self.create_memory(
+            scope.root,
+            ctx.config,
+            runtime_paths=ctx.runtime_paths,
+            needs_llm=False,
+        ) as memory:
+            payload = await run_coroutine_until_complete(
+                memory.get_all(filters={"user_id": scope.user_id}, top_k=limit),
+            )
+            return _mem0_results(payload)
 
     async def get(self, ctx: MemoryCallContext, memory_id: str) -> MemoryResult | None:
         """Return one mem0 memory of a scope the agent reads."""
-        found = await self._find(ctx, memory_id)
-        return found[1] if found is not None else None
+        async with self._find(ctx, memory_id) as found:
+            return found[1] if found is not None else None
 
     async def update(self, ctx: MemoryCallContext, memory_id: str, content: str) -> None:
         """Update one mem0 memory of a scope the agent reads."""
         health_recorder = capture_embedder_health_recorder(ctx.config)
 
         async def update_memory() -> None:
-            if (found := await self._find(ctx, memory_id)) is None:
-                raise MemoryNotFoundError(memory_id)
-            await found[0].update(memory_id, content)
+            async with self._find(ctx, memory_id) as found:
+                if found is None:
+                    raise MemoryNotFoundError(memory_id)
+                await run_coroutine_until_complete(found[0].update(memory_id, content))
 
         await _run_mem0_embedder_mutation(update_memory, health_recorder)
         logger.info("Memory updated", memory_id=memory_id)
 
     async def delete(self, ctx: MemoryCallContext, memory_id: str) -> None:
         """Delete one mem0 memory of a scope the agent reads."""
-        if (found := await self._find(ctx, memory_id)) is None:
-            raise MemoryNotFoundError(memory_id)
-        await found[0].delete(memory_id)
+        async with self._find(ctx, memory_id) as found:
+            if found is None:
+                raise MemoryNotFoundError(memory_id)
+            await run_coroutine_until_complete(found[0].delete(memory_id))
         logger.info("Memory deleted", memory_id=memory_id)
 
     async def store_conversation(self, ctx: MemoryCallContext, messages: list[dict[str, str]]) -> None:
@@ -321,29 +344,32 @@ class Mem0MemoryBackend:
             metadata.update(is_team=True, team_members=list(caller))
             log_context = {"team_id": scope.user_id}
         health_recorder = capture_embedder_health_recorder(ctx.config)
-        try:
-            memory = await self.create_memory(scope.root, ctx.config, runtime_paths=ctx.runtime_paths)
-        except AIPolicyError:
-            return
-        except Exception as exc:
-            if (detail := _record_classified_embedder_failure(exc, health_recorder)) is None:
-                raise
-            logger.warning("Failed to add memory", error=detail, **log_context)
-            return
-        with counted_mem0_usage() as calls:
+        async with AsyncExitStack() as opened:
             try:
-                await _strict_mem0_add(memory, messages, user_id=scope.user_id, metadata=metadata)
-            except Exception as error:
-                if (detail := _record_classified_embedder_failure(error, health_recorder)) is None:
-                    logger.exception("Failed to add memory", error_type=type(error).__name__, **log_context)
-                else:
-                    logger.warning("Failed to add memory", error=detail, **log_context)
+                memory = await opened.enter_async_context(
+                    self.create_memory(scope.root, ctx.config, runtime_paths=ctx.runtime_paths),
+                )
+            except AIPolicyError:
                 return
-            else:
-                health_recorder.record(None)
-            finally:
-                # Extraction tokens are spent even when storing the extracted facts fails afterwards.
-                await _record_extraction_usage(ctx.runtime_paths, calls, owner, ctx.requester_id)
+            except Exception as exc:
+                if (detail := _record_classified_embedder_failure(exc, health_recorder)) is None:
+                    raise
+                logger.warning("Failed to add memory", error=detail, **log_context)
+                return
+            with counted_mem0_usage() as calls:
+                try:
+                    await _strict_mem0_add(memory, messages, user_id=scope.user_id, metadata=metadata)
+                except Exception as error:
+                    if (detail := _record_classified_embedder_failure(error, health_recorder)) is None:
+                        logger.exception("Failed to add memory", error_type=type(error).__name__, **log_context)
+                    else:
+                        logger.warning("Failed to add memory", error=detail, **log_context)
+                    return
+                else:
+                    health_recorder.record(None)
+                finally:
+                    # Extraction tokens are spent even when storing the extracted facts fails afterwards.
+                    await _record_extraction_usage(ctx.runtime_paths, calls, owner, ctx.requester_id)
         logger.info("Memory added", **log_context)
 
     async def load_entrypoint_context(self, ctx: MemoryCallContext) -> MemoryEntrypointContext:

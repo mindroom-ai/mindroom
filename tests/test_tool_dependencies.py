@@ -1094,6 +1094,9 @@ elif mode == 'mem0_reader':
         embedding_model = SimpleNamespace()
         vector_store = MagicMock()
 
+        def close(self):
+            pass
+
         @classmethod
         def from_config(cls, config):
             # Mem0 imports Chroma and the provider SDKs here, so it runs inside the import scope.
@@ -1118,8 +1121,12 @@ elif mode == 'mem0_reader':
     config.memory.embedder.provider = 'ollama'
     config.memory.llm = None
     paths = resolve_primary_runtime_paths(config_path=root / 'mem0-runtime' / 'config.yaml', process_env={})
+    async def read_mem0():
+        async with memory_config.create_memory_instance(root / 'memory', config, paths):
+            pass
+
     print('ready', flush=True)
-    asyncio.run(memory_config.create_memory_instance(root / 'memory', config, paths))
+    asyncio.run(read_mem0())
     print('imported complete metadata', flush=True)
 else:
     if mode != 'writer':

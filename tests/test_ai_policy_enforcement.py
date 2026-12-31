@@ -598,9 +598,11 @@ async def test_embedder_probe_build_gate_and_mem0(
         with pytest.raises(AIPolicyError, match=r"memory\.embedder"):
             create_configured_embedder(config, runtime_paths)
         with pytest.raises(AIPolicyError, match=r"memory\.embedder"):
-            await memory_module.create_memory_instance(tmp_path, config, runtime_paths)
+            async with memory_module.create_memory_instance(tmp_path, config, runtime_paths):
+                pass
     with pytest.raises(AIPolicyError, match=r"memory\.llm"):
-        await memory_module.create_memory_instance(tmp_path, config, runtime_paths)
+        async with memory_module.create_memory_instance(tmp_path, config, runtime_paths):
+            pass
     policy.purposes["embedding"] = []
     assert embedder_client_signature(config, runtime_paths) != signature
     assert memory_module.mem0_collection_name(config) == collection
@@ -608,7 +610,8 @@ async def test_embedder_probe_build_gate_and_mem0(
         create_configured_embedder(config, runtime_paths)
     assert "memory.embedder is blocked" in (probe_embedder(config, runtime_paths) or "")
     with pytest.raises(AIPolicyError, match=r"memory\.embedder"):
-        await memory_module.create_memory_instance(tmp_path, config, runtime_paths)
+        async with memory_module.create_memory_instance(tmp_path, config, runtime_paths):
+            pass
     assert forbid_outbound_network == []
     policy.purposes["embedding"] = ["local"]
     embedder = create_configured_embedder(config, runtime_paths, caller_retries=True)

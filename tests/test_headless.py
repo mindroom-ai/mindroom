@@ -12,6 +12,7 @@ import shlex
 import subprocess
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, Mock, patch
@@ -375,7 +376,7 @@ async def test_mem0_memory_runs_headless(tmp_path: Path, monkeypatch: pytest.Mon
     provider = _install(monkeypatch, "noted")
     config = _config()
     config.pop("memory")
-    with patch("mindroom.memory._backend.create_memory_instance", return_value=memory):
+    with patch("mindroom.memory._backend.create_memory_instance", return_value=nullcontext(memory)):
         result = await run_turn(config, agent="coder", prompt="what do I like?", storage=tmp_path / "storage")
 
     assert result.completed

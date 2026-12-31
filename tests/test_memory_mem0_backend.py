@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 import weakref
+from contextlib import asynccontextmanager, nullcontext
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 from unittest.mock import MagicMock, patch
@@ -59,7 +60,7 @@ from tests.memory_test_support import FakeMem0ScopedMemory, MockTeamConfig, fake
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable
     from pathlib import Path
 
     from mindroom.llm.usage import HelperUsage
@@ -152,7 +153,7 @@ async def test_store_conversation_memory_redacts_embedder_provider_error(
 
     try:
         with (
-            patch("mindroom.memory._backend.create_memory_instance", return_value=FailingMemory()),
+            patch("mindroom.memory._backend.create_memory_instance", return_value=nullcontext(FailingMemory())),
             capture_logs() as logs,
         ):
             await store_conversation_memory(
@@ -203,7 +204,7 @@ async def test_store_conversation_memory_detects_embedding_failure_swallowed_by_
 
     try:
         with (
-            patch("mindroom.memory._backend.create_memory_instance", return_value=SwallowingMemory()),
+            patch("mindroom.memory._backend.create_memory_instance", return_value=nullcontext(SwallowingMemory())),
             capture_logs() as logs,
         ):
             await store_conversation_memory(
@@ -336,7 +337,7 @@ async def test_a_failure_of_mem0_s_memory_model_is_not_an_embedder_failure(confi
 
     capture_embedder_health_recorder().record(None)
     with (
-        patch("mindroom.memory._backend.create_memory_instance", return_value=FailingMemory()),
+        patch("mindroom.memory._backend.create_memory_instance", return_value=nullcontext(FailingMemory())),
         pytest.raises(AuthenticationError),
     ):
         await add_agent_memory("Atlas ships Friday.", "general", config, runtime_paths_for(config))
@@ -358,7 +359,7 @@ async def test_mem0_write_failure_keeps_the_embedder_retry_judgment(config: Conf
 
     try:
         with (
-            patch("mindroom.memory._backend.create_memory_instance", return_value=FailingMemory()),
+            patch("mindroom.memory._backend.create_memory_instance", return_value=nullcontext(FailingMemory())),
             pytest.raises(EmbedderRequestError) as excinfo,
         ):
             await add_agent_memory("Atlas ships Friday.", "general", config, runtime_paths_for(config))
@@ -695,7 +696,7 @@ def _mem0_memory_reporting_usage(
                 msg = "the vector store rejected the extracted facts"
                 raise RuntimeError(msg)
 
-        return SimpleNamespace(llm=mem0_llm, add=add, vector_store=MagicMock())
+        return SimpleNamespace(llm=mem0_llm, add=add, vector_store=MagicMock(), close=MagicMock())
 
     return from_config
 
@@ -1041,7 +1042,7 @@ async def test_conversation_memory_removes_credentials_before_mem0(
         async def add(self, messages: list[dict], **_: object) -> None:
             sent.append(messages)
 
-    with patch("mindroom.memory._backend.create_memory_instance", return_value=FakeScopedMemory()):
+    with patch("mindroom.memory._backend.create_memory_instance", return_value=nullcontext(FakeScopedMemory())):
         await store_conversation_memory(
             # A line too long to redact is dropped without the rest; an unclosed quote hides the rest of its line.
             f'The staging token is {token}.\nenv:\n  password:\nSet the DB password: "correct horse\n{oversized}\n'
@@ -1109,8 +1110,9 @@ async def test_a_memory_both_scopes_return_appears_once_per_scope_ranked_within_
             del query, threshold
             return {"results": hits_by_scope[str(filters["user_id"])][:top_k]}
 
-    async def create_memory(_store_root: Path, _config: Config, **_kwargs: object) -> ScopedSearch:
-        return ScopedSearch()
+    @asynccontextmanager
+    async def create_memory(_store_root: Path, _config: Config, **_kwargs: object) -> AsyncIterator[ScopedSearch]:
+        yield ScopedSearch()
 
     backend = Mem0MemoryBackend(create_memory=create_memory)
 
@@ -1155,9 +1157,10 @@ async def test_a_team_store_s_embedder_failure_degrades_search_but_keeps_the_age
                 raise EmbedderRequestError(failure_detail)
             return {"results": [agent_hit]}
 
-    async def create_memory(store_root: Path, _config: Config, **_kwargs: object) -> StoreSearch:
+    @asynccontextmanager
+    async def create_memory(store_root: Path, _config: Config, **_kwargs: object) -> AsyncIterator[StoreSearch]:
         events.append(f"build {store_root.name}")
-        return StoreSearch()
+        yield StoreSearch()
 
     backend = Mem0MemoryBackend(create_memory=create_memory)
 
@@ -1187,9 +1190,9 @@ async def test_a_record_of_another_scope_in_an_agents_store_is_not_that_agents_m
     """A store answers for its own scope only: a team record an unmerged store still holds is not editable as the agent's."""
     stores, create_memory = fake_mem0_stores()
     backend = Mem0MemoryBackend(create_memory=create_memory)
-    agent_store = await create_memory(agent_scope_root_path(storage_path / "agent_state", "general"), config)
-    await agent_store.add([{"role": "user", "content": "Left team copy"}], user_id=_TEAM_ID, metadata={})
-    (left,) = (await agent_store.get_all(filters={"user_id": _TEAM_ID}))["results"]
+    async with create_memory(agent_scope_root_path(storage_path / "agent_state", "general"), config) as agent_store:
+        await agent_store.add([{"role": "user", "content": "Left team copy"}], user_id=_TEAM_ID, metadata={})
+        (left,) = (await agent_store.get_all(filters={"user_id": _TEAM_ID}))["results"]
 
     assert await backend.get(memory_context(config, "general", "get"), left["id"]) is None
     with pytest.raises(MemoryNotFoundError):
@@ -1207,11 +1210,16 @@ async def test_each_store_is_released_before_the_next_one_is_built(storage_path:
     built: list[weakref.ref[FakeMem0ScopedMemory]] = []
     alive_at_build: list[int] = []
 
-    async def create_memory(_store_root: Path, _config: Config, **_kwargs: object) -> FakeMem0ScopedMemory:
+    @asynccontextmanager
+    async def create_memory(
+        _store_root: Path,
+        _config: Config,
+        **_kwargs: object,
+    ) -> AsyncIterator[FakeMem0ScopedMemory]:
         alive_at_build.append(sum(ref() is not None for ref in built))
         memory = FakeMem0ScopedMemory()
         built.append(weakref.ref(memory))
-        return memory
+        yield memory
 
     backend = Mem0MemoryBackend(create_memory=create_memory)
 

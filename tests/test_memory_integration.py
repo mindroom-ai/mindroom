@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Generator  # noqa: TC003
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal
@@ -218,7 +219,7 @@ class TestMemoryIntegration:
 
         with (
             patch("mindroom.ai.create_agent", side_effect=Exception("Model error")),
-            patch("mindroom.memory._backend.create_memory_instance", return_value=mock_memory),
+            patch("mindroom.memory._backend.create_memory_instance", return_value=nullcontext(mock_memory)),
         ):
             response = await ai_response(
                 replace(make_turn_context("general", session_id="session"), prompt="Test"),
@@ -252,7 +253,7 @@ class TestMemoryIntegration:
         mock_memory.search.return_value = {"results": []}
 
         install_model_providers(monkeypatch, {"default": ScriptedModel([answer("First response"), answer("A is 1.")])})
-        with patch("mindroom.memory._backend.create_memory_instance", return_value=mock_memory):
+        with patch("mindroom.memory._backend.create_memory_instance", return_value=nullcontext(mock_memory)):
             # First interaction
             await ai_response(
                 replace(make_turn_context("general", session_id="session1"), prompt="Remember this: A=1"),

@@ -321,12 +321,16 @@ class TestMemoryConfig:
         with patch.object(
             AsyncMemory,
             "from_config",
-            return_value=SimpleNamespace(llm=mem0_llm, embedding_model=MagicMock(), vector_store=MagicMock()),
+            return_value=SimpleNamespace(
+                llm=mem0_llm,
+                embedding_model=MagicMock(),
+                vector_store=MagicMock(),
+                close=MagicMock(),
+            ),
         ):
-            instance = await create_memory_instance(tmp_path / "memory", config, _runtime_paths(tmp_path))
-
-        assert instance.llm is mem0_llm
-        instance.llm.generate_response([{"role": "user", "content": "remember this"}])
+            async with create_memory_instance(tmp_path / "memory", config, _runtime_paths(tmp_path)) as instance:
+                assert instance.llm is mem0_llm
+                instance.llm.generate_response([{"role": "user", "content": "remember this"}])
 
         request_params = create_completion.call_args.kwargs
         expected_sampling = {"temperature": expected_temperature, "top_p": expected_top_p}
@@ -372,12 +376,16 @@ class TestMemoryConfig:
         with patch("mem0.llms.openai.OpenAI", return_value=fake_client):
             mem0_llm = OpenAILLM(_get_memory_config(tmp_path / "memory", config, runtime_paths)["llm"]["config"])
 
-        mem0_memory = SimpleNamespace(llm=mem0_llm, embedding_model=MagicMock(), vector_store=MagicMock())
+        mem0_memory = SimpleNamespace(
+            llm=mem0_llm,
+            embedding_model=MagicMock(),
+            vector_store=MagicMock(),
+            close=MagicMock(),
+        )
         with patch.object(AsyncMemory, "from_config", return_value=mem0_memory):
-            instance = await create_memory_instance(tmp_path / "memory", config, runtime_paths)
-        instance.llm.generate_response([{"role": "user", "content": "remember this"}])
-
-        assert instance.llm.config.is_reasoning_model is expected_reasoning_model
+            async with create_memory_instance(tmp_path / "memory", config, runtime_paths) as instance:
+                instance.llm.generate_response([{"role": "user", "content": "remember this"}])
+                assert instance.llm.config.is_reasoning_model is expected_reasoning_model
         # Mem0 sends its default temperature to every model that does not get the reasoning-model request.
         assert ("temperature" in create_completion.call_args.kwargs) is (expected_reasoning_model is not True)
 
@@ -459,12 +467,11 @@ class TestMemoryConfig:
         mem0_llm.client._client = httpx2.Client(transport=httpx2.MockTransport(reply))
         for name in ("copy", "with_options"):
             monkeypatch.setattr(anthropic.Anthropic, name, MagicMock(side_effect=AssertionError("copied the client")))
-        stored = SimpleNamespace(llm=mem0_llm, embedding_model=MagicMock(), vector_store=MagicMock())
+        stored = SimpleNamespace(llm=mem0_llm, embedding_model=MagicMock(), vector_store=MagicMock(), close=MagicMock())
         with patch.object(AsyncMemory, "from_config", return_value=stored):
-            await create_memory_instance(tmp_path / "memory", config, runtime_paths)
-
-        with pytest.raises(anthropic.BadRequestError):
-            mem0_llm.client.messages.create(model="claude-haiku-5-5", max_tokens=1, messages=[])
+            async with create_memory_instance(tmp_path / "memory", config, runtime_paths):
+                with pytest.raises(anthropic.BadRequestError):
+                    mem0_llm.client.messages.create(model="claude-haiku-5-5", max_tokens=1, messages=[])
 
         headers = requests[0].headers
         assert {name: headers[name] for name in ("authorization", "x-api-key") if name in headers} == sent
@@ -1347,12 +1354,16 @@ class TestMemoryConfig:
             llm=None,
         )
         config = Config(memory=memory, router=RouterConfig(model="default"))
-        expected_memory = SimpleNamespace(llm=_fake_mem0_llm(), embedding_model=MagicMock(), vector_store=MagicMock())
+        expected_memory = SimpleNamespace(
+            llm=_fake_mem0_llm(),
+            embedding_model=MagicMock(),
+            vector_store=MagicMock(),
+            close=MagicMock(),
+        )
         mock_from_config.return_value = expected_memory
 
-        result = await create_memory_instance(tmp_path / "memory", config, _runtime_paths(tmp_path))
-
-        assert result is expected_memory
+        async with create_memory_instance(tmp_path / "memory", config, _runtime_paths(tmp_path)) as result:
+            assert result is expected_memory
         mock_ensure_sentence_transformers_dependencies.assert_called_once_with(_runtime_paths(tmp_path))
         mock_from_config.assert_called_once()
 
@@ -1381,9 +1392,14 @@ class TestMemoryConfig:
             llm=_fake_mem0_llm(),
             embedding_model=MagicMock(),
             vector_store=MagicMock(),
+            close=MagicMock(),
         )
         install_running = threading.Event()
         finish_install = threading.Event()
+
+        async def create_memory() -> None:
+            async with create_memory_instance(tmp_path / "memory", config, _runtime_paths(tmp_path)) as instance:
+                assert instance is mock_from_config.return_value
 
         def run_install() -> None:
             with optional_dependency_environment(exclusive=True):
@@ -1394,9 +1410,7 @@ class TestMemoryConfig:
         installer.start()
         try:
             assert install_running.wait(5)
-            creation = asyncio.create_task(
-                create_memory_instance(tmp_path / "memory", config, _runtime_paths(tmp_path)),
-            )
+            creation = asyncio.create_task(create_memory())
             started = time.monotonic()
             await asyncio.sleep(0.2)
             # A blocked event loop would only finish this sleep after the install's 5 s timeout.
@@ -1405,7 +1419,7 @@ class TestMemoryConfig:
         finally:
             finish_install.set()
             installer.join(5)
-        assert await creation is mock_from_config.return_value
+        await creation
         assert [call.args[0] for call in mock_check_deps_installed.call_args_list] == [
             ["mem0ai"],
             ["chromadb"],
@@ -1436,17 +1450,21 @@ class TestMemoryConfig:
             client=client,
             health_recorder=capture_embedder_health_recorder(),
         )
-        memory = SimpleNamespace(llm=_fake_mem0_llm(), embedding_model=object(), vector_store=MagicMock())
+        memory = SimpleNamespace(
+            llm=_fake_mem0_llm(),
+            embedding_model=object(),
+            vector_store=MagicMock(),
+            close=MagicMock(),
+        )
 
         with (
             patch.object(AsyncMemory, "from_config", return_value=memory),
             patch("mindroom.embeddings.factory.create_configured_embedder", return_value=strict_embedder),
         ):
-            result = await create_memory_instance(tmp_path / "memory", config, _runtime_paths(tmp_path))
-
-        assert result.embedding_model.embedder == _Mem0StrictOpenAIEmbedder(strict_embedder)
-        with pytest.raises(EmbedderRequestError, match="embedder returned 0 embeddings for 1 inputs"):
-            result.embedding_model.embed("query", "search")
+            async with create_memory_instance(tmp_path / "memory", config, _runtime_paths(tmp_path)) as result:
+                assert result.embedding_model.embedder == _Mem0StrictOpenAIEmbedder(strict_embedder)
+                with pytest.raises(EmbedderRequestError, match="embedder returned 0 embeddings for 1 inputs"):
+                    result.embedding_model.embed("query", "search")
 
     @pytest.mark.asyncio
     async def test_an_ollama_outage_reaches_mem0_callers_as_an_unreachable_embedder(self, tmp_path: Path) -> None:
@@ -1465,26 +1483,32 @@ class TestMemoryConfig:
         mem0_embedder = MagicMock()
         mem0_embedder.embed.side_effect = refused
         mem0_embedder.embed_batch.return_value = [[0.5]]
-        memory = SimpleNamespace(llm=_fake_mem0_llm(), embedding_model=mem0_embedder, vector_store=MagicMock())
+        memory = SimpleNamespace(
+            llm=_fake_mem0_llm(),
+            embedding_model=mem0_embedder,
+            vector_store=MagicMock(),
+            close=MagicMock(),
+        )
 
         with (
             patch.object(AsyncMemory, "from_config", side_effect=refused),
             pytest.raises(EmbedderRequestError) as build,
         ):
-            await create_memory_instance(tmp_path / "memory", config, _runtime_paths(tmp_path))
+            async with create_memory_instance(tmp_path / "memory", config, _runtime_paths(tmp_path)):
+                pass
         with patch.object(AsyncMemory, "from_config", return_value=memory):
-            result = await create_memory_instance(tmp_path / "memory", config, _runtime_paths(tmp_path))
-        with pytest.raises(EmbedderRequestError) as search:
-            result.embedding_model.embed("query", "search")
+            async with create_memory_instance(tmp_path / "memory", config, _runtime_paths(tmp_path)) as result:
+                with pytest.raises(EmbedderRequestError) as search:
+                    result.embedding_model.embed("query", "search")
 
-        for raised in (build.value, search.value):
-            assert (str(raised), raised.retryable) == ("embedder endpoint unreachable", True)
-        mem0_embedder.embed.assert_called_once_with("query", "search")
-        assert result.embedding_model.embed_batch(["memory"], "update") == [[0.5]]
-        mem0_embedder.embed_batch.assert_called_once_with(["memory"], "update")
-        mem0_embedder.embed_batch.side_effect = refused
-        with pytest.raises(EmbedderRequestError, match="embedder endpoint unreachable"):
-            result.embedding_model.embed_batch(["memory"])
+                for raised in (build.value, search.value):
+                    assert (str(raised), raised.retryable) == ("embedder endpoint unreachable", True)
+                mem0_embedder.embed.assert_called_once_with("query", "search")
+                assert result.embedding_model.embed_batch(["memory"], "update") == [[0.5]]
+                mem0_embedder.embed_batch.assert_called_once_with(["memory"], "update")
+                mem0_embedder.embed_batch.side_effect = refused
+                with pytest.raises(EmbedderRequestError, match="embedder endpoint unreachable"):
+                    result.embedding_model.embed_batch(["memory"])
 
     @pytest.mark.asyncio
     async def test_an_outage_of_another_mem0_embedder_reaches_mem0_callers_as_an_unreachable_embedder(
@@ -1507,12 +1531,17 @@ class TestMemoryConfig:
         refused.__cause__ = httpx.ConnectError("connection refused", request=request)
         mem0_embedder = MagicMock()
         mem0_embedder.embed.side_effect = refused
-        memory = SimpleNamespace(llm=_fake_mem0_llm(), embedding_model=mem0_embedder, vector_store=MagicMock())
+        memory = SimpleNamespace(
+            llm=_fake_mem0_llm(),
+            embedding_model=mem0_embedder,
+            vector_store=MagicMock(),
+            close=MagicMock(),
+        )
 
         with patch.object(AsyncMemory, "from_config", return_value=memory):
-            result = await create_memory_instance(tmp_path / "memory", config, _runtime_paths(tmp_path))
-        with pytest.raises(EmbedderRequestError) as search:
-            result.embedding_model.embed("query", "search")
+            async with create_memory_instance(tmp_path / "memory", config, _runtime_paths(tmp_path)) as result:
+                with pytest.raises(EmbedderRequestError) as search:
+                    result.embedding_model.embed("query", "search")
 
         assert (str(search.value), search.value.retryable) == ("embedder endpoint unreachable", True)
 
@@ -1531,7 +1560,8 @@ class TestMemoryConfig:
             patch.object(AsyncMemory, "from_config", side_effect=ValueError("bad vector store")),
             pytest.raises(ValueError, match="bad vector store"),
         ):
-            await create_memory_instance(tmp_path / "memory", config, _runtime_paths(tmp_path))
+            async with create_memory_instance(tmp_path / "memory", config, _runtime_paths(tmp_path)):
+                pass
 
     @pytest.mark.asyncio
     async def test_a_memory_reads_and_writes_a_store_only_between_another_memorys_writes(self, tmp_path: Path) -> None:
@@ -1551,63 +1581,74 @@ class TestMemoryConfig:
             router=RouterConfig(model="default"),
         )
         runtime_paths = _runtime_paths(tmp_path)
-        saver = await create_memory_instance(tmp_path / "memory", config, runtime_paths)
-        other = await create_memory_instance(tmp_path / "memory", config, runtime_paths)
-        vector = [1.0, 0.0, 0.0, 0.0]
-        scope = {"user_id": "agent_general"}
-        payload = {**scope, "data": "PR review"}
-        other_calls = {
-            "search": partial(other.vector_store.search, query="PR review", vectors=vector, top_k=5, filters=scope),
-            "get": partial(other.vector_store.get, vector_id="memory-1"),
-            "list": partial(other.vector_store.list, filters=scope),
-            "update": partial(other.vector_store.update, vector_id="memory-1", payload=payload),
-            "delete": partial(other.vector_store.delete, vector_id="memory-2"),
-        }
-        adding = threading.Event()
-        all_called = threading.Event()
-        called_while_adding: list[bool] = []
-        add_records = RustBindingsAPI._add
-
-        def slow_add(api: RustBindingsAPI, *args: object, **kwargs: object) -> object:
-            adding.set()
-            # The other memory's calls reach Chroma now unless they wait for the write.
-            all_called.wait(0.5)
-            try:
-                return add_records(api, *args, **kwargs)
-            finally:
-                adding.clear()
-
-        def watched(call: Callable[..., object]) -> Callable[..., object]:
-            def watched_call(api: RustBindingsAPI, *args: object, **kwargs: object) -> object:
-                called_while_adding.append(adding.is_set())
-                if len(called_while_adding) == len(other_calls):
-                    all_called.set()
-                return call(api, *args, **kwargs)
-
-            return watched_call
-
-        with (
-            patch.object(RustBindingsAPI, "_add", slow_add),
-            patch.multiple(
-                RustBindingsAPI,
-                **{name: watched(getattr(RustBindingsAPI, name)) for name in ("_query", "_get", "_update", "_delete")},
-            ),
+        async with (
+            create_memory_instance(tmp_path / "memory", config, runtime_paths) as saver,
+            create_memory_instance(tmp_path / "memory", config, runtime_paths) as other,
         ):
-            saving = asyncio.create_task(
-                asyncio.to_thread(saver.vector_store.insert, vectors=[vector], ids=["memory-1"], payloads=[payload]),
-            )
-            assert await asyncio.to_thread(adding.wait, 5)
-            results = dict(
-                zip(
-                    other_calls,
-                    await asyncio.gather(*(asyncio.to_thread(call) for call in other_calls.values())),
-                    strict=True,
-                ),
-            )
-            await saving
+            assert saver.entity_store.client is saver.vector_store.client
+            vector = [1.0, 0.0, 0.0, 0.0]
+            scope = {"user_id": "agent_general"}
+            payload = {**scope, "data": "PR review"}
+            other_calls = {
+                "search": partial(other.vector_store.search, query="PR review", vectors=vector, top_k=5, filters=scope),
+                "get": partial(other.vector_store.get, vector_id="memory-1"),
+                "list": partial(other.vector_store.list, filters=scope),
+                "update": partial(other.vector_store.update, vector_id="memory-1", payload=payload),
+                "delete": partial(other.vector_store.delete, vector_id="memory-2"),
+            }
+            adding = threading.Event()
+            all_called = threading.Event()
+            called_while_adding: list[bool] = []
+            add_records = RustBindingsAPI._add
 
-        assert called_while_adding == [False] * len(other_calls)
-        assert [hit.payload["data"] for hit in results["search"]] == ["PR review"]
+            def slow_add(api: RustBindingsAPI, *args: object, **kwargs: object) -> object:
+                adding.set()
+                # The other memory's calls reach Chroma now unless they wait for the write.
+                all_called.wait(0.5)
+                try:
+                    return add_records(api, *args, **kwargs)
+                finally:
+                    adding.clear()
+
+            def watched(call: Callable[..., object]) -> Callable[..., object]:
+                def watched_call(api: RustBindingsAPI, *args: object, **kwargs: object) -> object:
+                    called_while_adding.append(adding.is_set())
+                    if len(called_while_adding) == len(other_calls):
+                        all_called.set()
+                    return call(api, *args, **kwargs)
+
+                return watched_call
+
+            with (
+                patch.object(RustBindingsAPI, "_add", slow_add),
+                patch.multiple(
+                    RustBindingsAPI,
+                    **{
+                        name: watched(getattr(RustBindingsAPI, name))
+                        for name in ("_query", "_get", "_update", "_delete")
+                    },
+                ),
+            ):
+                saving = asyncio.create_task(
+                    asyncio.to_thread(
+                        saver.vector_store.insert,
+                        vectors=[vector],
+                        ids=["memory-1"],
+                        payloads=[payload],
+                    ),
+                )
+                assert await asyncio.to_thread(adding.wait, 5)
+                results = dict(
+                    zip(
+                        other_calls,
+                        await asyncio.gather(*(asyncio.to_thread(call) for call in other_calls.values())),
+                        strict=True,
+                    ),
+                )
+                await saving
+
+            assert called_while_adding == [False] * len(other_calls)
+            assert [hit.payload["data"] for hit in results["search"]] == ["PR review"]
 
     def test_mem0_embedder_records_every_failure_of_the_operation(self) -> None:
         """A later successful retry cannot hide a batch failure from the caller, whichever embedder Mem0 calls."""

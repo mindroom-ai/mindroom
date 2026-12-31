@@ -16,10 +16,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
-import chromadb
 import pytest
 from chromadb.api.client import Client
 from chromadb.api.models.Collection import Collection
+from chromadb.api.rust import RustBindingsAPI
 from chromadb.config import Settings
 
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
@@ -31,7 +31,7 @@ from mindroom.embeddings.errors import EmbedderRequestError
 from mindroom.memory import legacy_team_memory
 from mindroom.memory._mem0_backend import Mem0MemoryBackend
 from mindroom.memory._policy import team_scope, team_user_id
-from mindroom.memory.config import create_memory_instance
+from mindroom.memory.config import create_memory_instance, mem0_chroma_client
 from mindroom.memory.file_backend import FileMemoryBackend
 from mindroom.model_defaults import OPENAI_EMBEDDING_DIMENSIONS
 from mindroom.orchestration.storage_preparation import prepare_configured_storage, prepare_runtime_storage
@@ -51,8 +51,23 @@ _RECORDED = json.loads((_FIXTURES / "mem0_member_stores.json").read_text())
 _COLLECTION = "mindroom_memories_8f334045"
 
 
-def _client(path: Path) -> chromadb.ClientAPI:
-    return chromadb.Client(Settings(anonymized_telemetry=False, persist_directory=str(path), is_persistent=True))
+def _client(path: Path) -> Client:
+    return Client(settings=Settings(anonymized_telemetry=False, persist_directory=str(path), is_persistent=True))
+
+
+@pytest.fixture
+def assert_stores_released() -> Iterator[Callable[[], None]]:
+    """Observe real backing systems: the last client closing stops the system."""
+    with (
+        patch.object(RustBindingsAPI, "start", autospec=True, side_effect=RustBindingsAPI.start) as start,
+        patch.object(RustBindingsAPI, "stop", autospec=True, side_effect=RustBindingsAPI.stop) as stop,
+    ):
+
+        def assert_released() -> None:
+            assert start.call_count
+            assert {call.args[0] for call in stop.call_args_list} == {call.args[0] for call in start.call_args_list}
+
+        yield assert_released
 
 
 def _as_stored(*rows: dict) -> dict[str, dict]:
@@ -67,34 +82,35 @@ def _load_recorded(storage: Path, recorded: dict, *, legacy: bool = False) -> No
     """Store recorded member Mem0 records in their members' stores below ``storage``."""
     agent_root = storage if legacy else storage / "agent_state"
     for member, collections in recorded.items():
-        client = _client(agent_root / "agents" / member / "chroma")
-        for name, rows in collections.items():
-            client.get_or_create_collection(name, embedding_function=None).add(
-                ids=[row["id"] for row in rows],
-                embeddings=[row["embedding"] for row in rows],
-                metadatas=[row["metadata"] for row in rows],
-            )
+        with _client(agent_root / "agents" / member / "chroma") as client:
+            for name, rows in collections.items():
+                client.get_or_create_collection(name, embedding_function=None).add(
+                    ids=[row["id"] for row in rows],
+                    embeddings=[row["embedding"] for row in rows],
+                    metadatas=[row["metadata"] for row in rows],
+                )
 
 
 def _plant(storage: Path, member: str, rows: list[tuple[str, str, str]], team: str = _TEAM) -> None:
     """Store team records ``(id, turn, text)`` in a member's store the way Mem0 does, its hash of the text included."""
-    collection = _client(storage / "agent_state" / "agents" / member / "chroma").get_or_create_collection(
-        _COLLECTION,
-        embedding_function=None,
-    )
-    collection.add(
-        ids=[record_id for record_id, _turn, _text in rows],
-        embeddings=[[1.0, 0.0, 0.0, 0.0] for _row in rows],
-        metadatas=[
-            {
-                "user_id": team,
-                "data": text,
-                "hash": hashlib.md5(text.encode(), usedforsecurity=False).hexdigest(),
-                "mindroom_replica_key": turn,
-            }
-            for _id, turn, text in rows
-        ],
-    )
+    with _client(storage / "agent_state" / "agents" / member / "chroma") as client:
+        collection = client.get_or_create_collection(
+            _COLLECTION,
+            embedding_function=None,
+        )
+        collection.add(
+            ids=[record_id for record_id, _turn, _text in rows],
+            embeddings=[[1.0, 0.0, 0.0, 0.0] for _row in rows],
+            metadatas=[
+                {
+                    "user_id": team,
+                    "data": text,
+                    "hash": hashlib.md5(text.encode(), usedforsecurity=False).hexdigest(),
+                    "mindroom_replica_key": turn,
+                }
+                for _id, turn, text in rows
+            ],
+        )
 
 
 @pytest.fixture
@@ -195,8 +211,9 @@ def _delete_stopping_after(count: int) -> Callable[..., None]:
 
 
 def _stored(path: Path) -> dict[str, dict]:
-    collection = _client(path).get_or_create_collection(_COLLECTION, embedding_function=None)
-    records = collection.get(include=["embeddings", "metadatas"])
+    with _client(path) as client:
+        collection = client.get_or_create_collection(_COLLECTION, embedding_function=None)
+        records = collection.get(include=["embeddings", "metadatas"])
     return {
         record_id: {"metadata": metadata, "embedding": [float(value) for value in embedding]}
         for record_id, metadata, embedding in zip(
@@ -408,12 +425,13 @@ async def test_a_member_store_chroma_cannot_read_is_left_and_the_others_merge(st
 @pytest.mark.asyncio
 async def test_a_record_whose_replica_key_is_not_text_counts_as_a_turn_of_its_own(storage: Path) -> None:
     """A planted record with a list for its replica key neither stops startup nor joins another turn."""
-    planted = _client(storage / "agent_state" / "agents" / "general" / "chroma").get_collection(_COLLECTION)
-    planted.add(
-        ids=["planted"],
-        embeddings=[[1.0, 0.0, 0.0, 0.0]],
-        metadatas=[{"user_id": _TEAM, "data": "Planted fact", "mindroom_replica_key": ["turn"]}],
-    )
+    with _client(storage / "agent_state" / "agents" / "general" / "chroma") as client:
+        planted = client.get_collection(_COLLECTION)
+        planted.add(
+            ids=["planted"],
+            embeddings=[[1.0, 0.0, 0.0, 0.0]],
+            metadatas=[{"user_id": _TEAM, "data": "Planted fact", "mindroom_replica_key": ["turn"]}],
+        )
 
     await _migrate(storage)
 
@@ -427,14 +445,15 @@ async def test_a_record_of_another_embedding_size_stays_and_every_team_still_mer
     """The team store holds every team's records, so a planted record of another size, written first, would bind it."""
     # Planted under a scope naming its holder, so it merges from that store, and sorting before every real team.
     planted = "team_aaaa+planter"
-    _client(storage / "agent_state" / "agents" / "planter" / "chroma").get_or_create_collection(
-        _COLLECTION,
-        embedding_function=None,
-    ).add(
-        ids=["planted"],
-        embeddings=[[1.0, 0.0]],
-        metadatas=[{"user_id": planted, "data": "Planted fact", "mindroom_replica_key": "planted-turn"}],
-    )
+    with _client(storage / "agent_state" / "agents" / "planter" / "chroma") as client:
+        client.get_or_create_collection(
+            _COLLECTION,
+            embedding_function=None,
+        ).add(
+            ids=["planted"],
+            embeddings=[[1.0, 0.0]],
+            metadatas=[{"user_id": planted, "data": "Planted fact", "mindroom_replica_key": "planted-turn"}],
+        )
 
     await _migrate(storage, "planter")
 
@@ -445,18 +464,23 @@ async def test_a_record_of_another_embedding_size_stays_and_every_team_still_mer
 
 
 @pytest.mark.asyncio
-async def test_records_the_team_store_holds_set_the_size_without_asking_the_embedder(storage: Path) -> None:
+async def test_records_the_team_store_holds_set_the_size_without_asking_the_embedder(
+    storage: Path,
+    assert_stores_released: Callable[[], None],
+) -> None:
     """The primary-owned team store vouches for its embedder's size, so a merge it already began needs no embedder."""
-    _client(storage / "team_memory" / "chroma").get_or_create_collection(_COLLECTION, embedding_function=None).add(
-        ids=["held"],
-        embeddings=[[0.0, 0.0, 0.0, 1.0]],
-        metadatas=[{"user_id": _TEAM, "data": "Held team fact", "hash": "held"}],
-    )
+    with _client(storage / "team_memory" / "chroma") as client:
+        client.get_or_create_collection(_COLLECTION, embedding_function=None).add(
+            ids=["held"],
+            embeddings=[[0.0, 0.0, 0.0, 1.0]],
+            metadatas=[{"user_id": _TEAM, "data": "Held team fact", "hash": "held"}],
+        )
     unreachable = EmbedderRequestError("embedder endpoint unreachable")
 
     with patch("mindroom.embeddings.factory.create_configured_embedder", side_effect=unreachable):
         await _migrate(storage)
 
+    assert_stores_released()
     assert set(_team_records(storage)) == {"held", *_expected_team_records()}
     assert _receipt(storage).exists()
 
@@ -532,7 +556,10 @@ async def test_an_embedder_whose_settings_fix_its_size_is_never_asked(storage: P
 
 
 @pytest.mark.asyncio
-async def test_while_the_embedder_cannot_answer_the_mem0_copies_wait(storage: Path) -> None:
+async def test_while_the_embedder_cannot_answer_the_mem0_copies_wait(
+    storage: Path,
+    assert_stores_released: Callable[[], None],
+) -> None:
     """Without a size the team store, the embedder's settings, or the embedder vouches for, no Mem0 copy moves."""
     unreachable = EmbedderRequestError("embedder endpoint unreachable")
     with (
@@ -541,6 +568,7 @@ async def test_while_the_embedder_cannot_answer_the_mem0_copies_wait(storage: Pa
     ):
         await _migrate(storage)
 
+    assert_stores_released()
     assert _team_records(storage) == {}
     for member in ("calculator", "general"):
         assert set(_stored(storage / "agent_state" / "agents" / member / "chroma")) == {
@@ -594,7 +622,8 @@ async def test_a_copy_a_member_store_refuses_to_delete_is_not_remerged(storage: 
     assert _team_records(storage) == _expected_team_records()
     member = _stored(storage / "agent_state" / "agents" / "general" / "chroma")
     stale_id = min(member.keys() & _team_records(storage).keys())
-    _client(storage / "team_memory" / "chroma").get_collection(_COLLECTION).delete(ids=[stale_id])
+    with _client(storage / "team_memory" / "chroma") as client:
+        client.get_collection(_COLLECTION).delete(ids=[stale_id])
     assert not await prepare_configured_storage(paths, config)
     assert stale_id not in _team_records(storage)
     assert stale_id in _stored(storage / "agent_state" / "agents" / "general" / "chroma")
@@ -644,28 +673,30 @@ async def test_without_chroma_only_file_copies_merge_and_the_rest_waits(storage:
 @pytest.mark.asyncio
 async def test_copies_of_another_embedder_and_entity_rows_stay(storage: Path) -> None:
     """Only the configured embedder's records merge, the ones the runtime read; Mem0's entity rows are not facts."""
-    member_store = _client(storage / "agent_state" / "agents" / "general" / "chroma")
-    other = member_store.get_or_create_collection("mindroom_memories_0ther000", embedding_function=None)
-    # Another embedder of the same size, so only the collection tells its records apart.
-    other.add(
-        ids=["older-embedder"],
-        embeddings=[[0.0, 1.0, 0.0, 0.0]],
-        metadatas=[{"user_id": _TEAM, "data": "Older embedder fact", "hash": "h"}],
-    )
-    entities = member_store.get_or_create_collection(f"{_COLLECTION}_entities", embedding_function=None)
-    entities.add(
-        ids=["entity"],
-        embeddings=[[1.0, 0.0, 0.0, 0.0]],
-        metadatas=[{"user_id": _TEAM, "data": "Fridays", "entity_type": "DATE"}],
-    )
+    member_path = storage / "agent_state" / "agents" / "general" / "chroma"
+    with _client(member_path) as member_store:
+        other = member_store.get_or_create_collection("mindroom_memories_0ther000", embedding_function=None)
+        # Another embedder of the same size, so only the collection tells its records apart.
+        other.add(
+            ids=["older-embedder"],
+            embeddings=[[0.0, 1.0, 0.0, 0.0]],
+            metadatas=[{"user_id": _TEAM, "data": "Older embedder fact", "hash": "h"}],
+        )
+        entities = member_store.get_or_create_collection(f"{_COLLECTION}_entities", embedding_function=None)
+        entities.add(
+            ids=["entity"],
+            embeddings=[[1.0, 0.0, 0.0, 0.0]],
+            metadatas=[{"user_id": _TEAM, "data": "Fridays", "entity_type": "DATE"}],
+        )
 
     await _migrate(storage)
 
     _assert_merged(storage)
-    team_store = _client(storage / "team_memory" / "chroma")
-    assert {collection.name for collection in team_store.list_collections()} == {_COLLECTION}
-    assert other.get()["ids"] == ["older-embedder"]
-    assert entities.get()["ids"] == ["entity"]
+    with _client(storage / "team_memory" / "chroma") as team_store:
+        assert {collection.name for collection in team_store.list_collections()} == {_COLLECTION}
+    with _client(member_path) as member_store:
+        assert member_store.get_collection("mindroom_memories_0ther000").get()["ids"] == ["older-embedder"]
+        assert member_store.get_collection(f"{_COLLECTION}_entities").get()["ids"] == ["entity"]
 
 
 def _vector(text: str) -> list[float]:
@@ -685,14 +716,21 @@ class _RecordedEmbedder:
 
 
 @pytest.mark.asyncio
-async def test_both_members_find_and_edit_the_merged_team_memories(storage: Path) -> None:
+async def test_both_members_find_and_edit_the_merged_team_memories(
+    storage: Path,
+    assert_stores_released: Callable[[], None],
+) -> None:
     """Mem0 reads the moved records as stored, and an edit through one member is what the other member finds."""
-    await _migrate(storage)
     config = _config(storage, "mem0")
     backend = Mem0MemoryBackend(create_memory=create_memory_instance)
     standup = _recorded("general", "The team standup is at 9am")
 
-    with patch("mindroom.embeddings.factory.create_configured_embedder", return_value=_RecordedEmbedder()):
+    with (
+        patch("mindroom.embeddings.factory.create_configured_embedder", return_value=_RecordedEmbedder()),
+        patch.object(legacy_team_memory, "OPENAI_EMBEDDING_DIMENSIONS", {}),
+    ):
+        await _migrate(storage)
+        assert_stores_released()
         for member in ("general", "calculator"):
             outcome = await backend.search(
                 memory_context(config, member, "search"),
@@ -709,6 +747,7 @@ async def test_both_members_find_and_edit_the_merged_team_memories(storage: Path
 
     assert found is not None
     assert found["memory"] == "The team standup is at 10am"
+    assert_stores_released()
 
 
 @pytest.mark.asyncio
@@ -767,13 +806,12 @@ async def test_only_the_mem0_stores_the_runtime_opens_merge(storage: Path) -> No
     config.agents["filer"].memory_backend = "file"
     config.agents["secret"].private = AgentPrivateConfig(per="user")
     opened: list[Path] = []
-    client = legacy_team_memory._chroma_client
 
-    def recording_client(path: Path) -> object:
+    def recording_client(path: Path) -> Client:
         opened.append(path.relative_to(storage))
-        return client(path)
+        return mem0_chroma_client(path)
 
-    with patch.object(legacy_team_memory, "_chroma_client", side_effect=recording_client):
+    with patch.object(legacy_team_memory, "mem0_chroma_client", side_effect=recording_client):
         await legacy_team_memory.migrate_team_memory(runtime_paths_for(config), config)
 
     assert {path.parts[2] for path in opened if path.parts[:2] == ("agent_state", "agents")} == {
@@ -956,20 +994,24 @@ async def test_a_tied_copy_main_s_edit_bug_rewrote_is_stored_once(tmp_path: Path
 
 
 @pytest.mark.asyncio
-async def test_retryable_chroma_read_withholds_receipt_and_stamp(storage: Path) -> None:
+async def test_retryable_chroma_read_withholds_receipt_and_stamp(
+    storage: Path,
+    assert_stores_released: Callable[[], None],
+) -> None:
     """Do not merge from an incomplete view when one member's Chroma store is temporarily unreadable."""
     config = _config(storage, "mem0")
     paths = runtime_paths_for(config)
-    client = legacy_team_memory._chroma_client
+    list_collections = Client.list_collections
 
-    def readonly(path: Path) -> object:
-        if path.parent.name == "calculator":
+    def readonly(client: Client) -> list[Collection]:
+        if Path(client.get_settings().persist_directory).parent.name == "calculator":
             msg = "I/O error reading member Chroma store"
             raise PermissionError(msg)
-        return client(path)
+        return list_collections(client)
 
-    with patch.object(legacy_team_memory, "_chroma_client", side_effect=readonly):
+    with patch.object(Client, "list_collections", readonly):
         blockers = await prepare_configured_storage(paths, config)
+    assert_stores_released()
     assert any("Chroma could not read" in blocker for blocker in blockers)
     assert not _receipt(storage).exists()
     assert not (storage / "team_memory" / "chroma").exists()
