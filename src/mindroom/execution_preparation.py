@@ -22,7 +22,11 @@ from mindroom.constants import (
     SOURCE_KIND_KEY,
     RuntimePaths,
 )
-from mindroom.dispatch_source import hook_source_from_content, is_sender_authored_handoff
+from mindroom.dispatch_source import (
+    allows_historical_authorship_claim,
+    hook_source_from_content,
+    is_sender_authored_handoff,
+)
 from mindroom.entity_resolution import current_internal_sender_ids, entity_identity_registry
 from mindroom.history.conversation_text import own_thread_message, thread_context_note
 from mindroom.history.policy import resolve_history_preparation_inputs
@@ -212,7 +216,8 @@ def _without_untrusted_authorship_claims(
     for message in thread_history:
         marked = message.content.get(SENDER_AUTHORED_HANDOFF_KEY) is True
         managed = registry.is_managed_user_id(message.sender)
-        if message.sender not in internal_sender_ids or (marked and not managed):
+        internal = message.sender in internal_sender_ids
+        if not allows_historical_authorship_claim(message.content, internal=internal, managed=managed):
             keys = _AUTHORSHIP_CLAIM_KEYS
         elif marked and not is_sender_authored_handoff(message.content, is_human_requester, managed=managed):
             keys = (SENDER_AUTHORED_HANDOFF_KEY,)

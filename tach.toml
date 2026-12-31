@@ -18031,7 +18031,6 @@ depends_on = [
     "mindroom.matrix.sidecar_content",
     "mindroom.matrix.thread_diagnostics",
     "mindroom.matrix.thread_history_result",
-    "mindroom.matrix_content_keys",
     "mindroom.tool_system.events",
     "mindroom.requester_identity",
 ]

@@ -40,6 +40,7 @@ __all__ = [
     "TRUSTED_INTERNAL_RELAY_SOURCE_KIND",
     "VOICE_SOURCE_KIND",
     "ScheduledHistoryBudget",
+    "allows_historical_authorship_claim",
     "automation_origin_from_content",
     "content_owns_per_fire_thread_root",
     "hook_source_from_content",
@@ -169,6 +170,11 @@ def source_kind_from_content(content: Mapping[str, Any]) -> str | None:
     """Return canonical source-kind metadata from Matrix content."""
     source_kind = content.get(SOURCE_KIND_KEY)
     return _source_kind_from_value(source_kind)
+
+
+def allows_historical_authorship_claim(content: Mapping[str, Any], *, internal: bool, managed: bool) -> bool:
+    """Allow legacy internal claims, but require a managed sender for a marked handoff claim."""
+    return internal and (managed or content.get(SENDER_AUTHORED_HANDOFF_KEY) is not True)
 
 
 def is_sender_authored_handoff(content: Mapping[str, Any], is_human: Callable[[str], bool], *, managed: bool) -> bool:

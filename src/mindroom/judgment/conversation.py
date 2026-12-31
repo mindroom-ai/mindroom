@@ -6,13 +6,12 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 from mindroom.constants import ATTACHMENT_IDS_KEY, ORIGINAL_SENDER_KEY
-from mindroom.dispatch_source import is_sender_authored_handoff
+from mindroom.dispatch_source import allows_historical_authorship_claim, is_sender_authored_handoff
 from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.judgment.state import JudgmentMessage
 from mindroom.matrix.sidecar_content import holds_unresolved_sidecar
 from mindroom.matrix.thread_diagnostics import is_thread_history_degraded
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
-from mindroom.matrix_content_keys import SENDER_AUTHORED_HANDOFF_KEY
 from mindroom.requester_identity import is_human_requester_id, mindroom_user_id
 from mindroom.tool_system.events import body_with_tool_tags, message_tool_trace
 
@@ -80,8 +79,8 @@ def conversation_context_before_sources(
             return None
         role = "user"
         managed = message.sender in agent_senders
-        marked = message.content.get(SENDER_AUTHORED_HANDOFF_KEY) is True
-        if managed or (message.sender in internal_senders and not marked):
+        internal = message.sender in internal_senders
+        if allows_historical_authorship_claim(message.content, internal=internal, managed=managed):
             # A relay quotes its original author; a named handoff is written by the sending agent.
             author = message.content.get(ORIGINAL_SENDER_KEY)
             if (
