@@ -10,6 +10,7 @@ import wave
 from pathlib import Path
 from types import SimpleNamespace
 
+import av
 import pytest
 from PIL import Image
 from pydantic import ValidationError
@@ -140,6 +141,42 @@ async def test_video_duration_and_frames_use_the_container_clock_when_audio_star
     assert metadata == {"duration_seconds": 5, "width": 64, "height": 32, "source_fps": 4, "has_audio": True}
     assert isinstance(result, dict)
     assert [frame["timestamp_seconds"] for frame in dict(result)["frames"]] == [3.5, 4.0, 4.5]
+
+
+@_linux_decoder
+@pytest.mark.asyncio
+async def test_video_webm_without_duration_reads_through_the_last_frame() -> None:
+    """A browser-style WebM has packet timing even when its headers have no duration."""
+
+    class UnseekableOutput(io.BytesIO):
+        def seekable(self) -> bool:
+            return False
+
+    output = UnseekableOutput()
+    with av.open(output, "w", format="webm", options={"live": "1"}) as container:
+        video = container.add_stream("libvpx-vp9", rate=10)
+        video.width, video.height = 64, 32
+        image = Image.new("RGB", (64, 32), "red")
+        for index in range(60):
+            frame = av.VideoFrame.from_image(image)
+            frame.pts = 30 + index
+            container.mux(video.encode(frame))
+        container.mux(video.encode(None))
+    source = output.getvalue()
+    with av.open(io.BytesIO(source)) as container:
+        assert container.start_time == 3_000_000
+        assert container.duration is container.streams.video[0].duration is None
+
+    metadata = await _read_video(source, None)
+    assert metadata == {"duration_seconds": 6, "width": 64, "height": 32, "source_fps": 10, "has_audio": False}
+    result = await _read_video(
+        source,
+        _read(start_seconds=5.9, end_seconds=6.1, modalities=["frames"], frames={"fps": 2}),
+    )
+    assert isinstance(result, dict), result
+    (frame,) = dict(result)["frames"]
+    assert frame["timestamp_seconds"] == 5.9
+    assert _frame(frame["image_url"]).getpixel((0, 0))[0] > 240
 
 
 @_linux_decoder

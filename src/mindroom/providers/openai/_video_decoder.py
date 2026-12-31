@@ -99,6 +99,16 @@ def _open(source: bytes) -> av.container.InputContainer:
     )
 
 
+def _webm_duration(source: bytes, origin: Fraction) -> float:
+    # Live WebM may have no duration headers. Restart demuxing to include packets consumed by the first decode.
+    end = Fraction(0)
+    with _open(source) as container:
+        for packet in container.demux(*container.streams.video[:1], *container.streams.audio[:1]):
+            if packet.pts is not None and packet.duration and packet.duration > 0 and packet.time_base:
+                end = max(end, (packet.pts + packet.duration) * packet.time_base - origin)
+    return float(end)
+
+
 def _geometry(
     size: tuple[int, int],
     options: dict[str, Any],
@@ -225,6 +235,9 @@ def _decode(source: bytes, request: dict[str, Any]) -> dict[str, Any]:
             duration = float(offset + stream.duration * stream.time_base)
         fps = float(stream.average_rate or stream.guessed_rate or 0)
         has_audio = bool(container.streams.audio)
+        live_webm = duration <= 0 and fps > 0 and container.format.name == "matroska,webm"
+    if live_webm:
+        duration = _webm_duration(source, origin)
     if duration <= 0 or fps <= 0:
         raise ValueError
     read = request["read"]
