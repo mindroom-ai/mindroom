@@ -858,6 +858,7 @@ depends_on = [
     "mindroom.matrix.message_content",
     "mindroom.matrix.provenance",
     "mindroom.matrix.sidecar_content",
+    "mindroom.matrix.state_failures",
     "mindroom.matrix.transport_progress",
     "mindroom.matrix.legacy_media_edits",
     "mindroom.logging_config",
