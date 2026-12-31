@@ -66,6 +66,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths, ToolTracePreviewLimits
     from mindroom.event_journal.api_runs import ApiRun, ApiRunStore, ApprovalAnswer, EndState
     from mindroom.event_journal.approval_calls import DecisionStatus
+    from mindroom.llm.runs import ProviderCalls
     from mindroom.llm.usage import RunMetrics
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.runtime_context import DetachedRequesterContext
@@ -213,14 +214,20 @@ class _Resumed(NamedTuple):
     def paused(self) -> RunRecord | None:
         return self.record if self.record and self.record.status is RunStatus.paused else None
 
+    @property
+    def prior_calls(self) -> Decoded[ProviderCalls]:
+        if self.record is None:
+            return EMPTY_PROVIDER_CALLS
+        return self.record.prior_provider_calls if self.paused else carry_provider_calls(self.record)
+
 
 def _usage_record(
     store: ConversationStore,
     row: ApiRun,
     records: list[RunRecord],
-    usage: dict[str, RunMetrics],
+    usage: Mapping[str, RunMetrics],
     receipts: SubagentCost,
-) -> RunRecord:
+) -> tuple[RunRecord, dict[str, RunMetrics]]:
     latest = records[-1] if records else RunRecord(run_id=row.id)
     try:
         ledger = (
@@ -230,12 +237,12 @@ def _usage_record(
         logger.exception("api_run_usage_unavailable", session_id=row.session_id)
         ledger = Decoded(({}, ()), False)
     retained, calls = ledger.value
-    usage.update(merge_usage(usage, retained))
+    merged = merge_usage(usage, retained)
     replayed = {record.run_id for record in records}
     named = {key for record in records for key in predecessor_run_ids(record.metadata)} - replayed
     replay = [carry_provider_calls(record) for record in records[:-1]]
-    prior = {key: metrics for key, metrics in usage.items() if key not in {latest.run_id, keys.LEGACY_COST_ID}}
-    return replace(
+    prior = {key: metrics for key, metrics in merged.items() if key not in {latest.run_id, keys.LEGACY_COST_ID}}
+    record = replace(
         latest,
         metadata={**(with_prior_usage(latest.metadata, prior) or {}), **receipts.to_metadata()},
         prior_provider_calls=Decoded(
@@ -243,6 +250,7 @@ def _usage_record(
             ledger.complete and named <= retained.keys() and all(previous.complete for previous in replay),
         ),
     )
+    return record, merged
 
 
 async def _recover(
@@ -255,11 +263,11 @@ async def _recover(
 
     def read(store: ConversationStore, session_id: str) -> tuple[detached_run.Recovered, RunRecord]:
         run = detached_run.recover(store, session_id, row.id, identity, paused)
-        latest = _usage_record(store, row, run.records, run.attempt.usage, run.receipts)
+        latest, merged = _usage_record(store, row, run.records, run.attempt.usage, run.receipts)
         # A pause we gave up must never become the next leg's approval record.
         if paused is not None and latest.status is RunStatus.paused:
             latest = replace(latest, status=RunStatus.cancelled)
-        return run, latest
+        return run._replace(attempt=run.attempt._replace(usage=merged)), latest
 
     return await detached_run.with_agent_store(identity, config, paths, read)
 
@@ -282,7 +290,7 @@ async def _saved_usage(row: ApiRun, config: Config | None, paths: RuntimePaths) 
         records = [r for r in store.list_runs(session_id) if isinstance(r, RunRecord) and r.parent_run_id is None]
         usage = merge_usage(*map(turn_metrics_by_run, records))
         receipts = SubagentCost.from_metadata(*(record.metadata for record in records))
-        return _usage_record(store, row, records, usage, receipts)
+        return _usage_record(store, row, records, usage, receipts)[0]
 
     try:
         return await detached_run.with_agent_store(identity, config, paths, read)
@@ -457,9 +465,14 @@ class RunService:
                 state.openai_responses.add(live.activity)
                 access = await _wait_for_agent_access(self.app, row.agent, row.requester_id, paths)
                 if isinstance(access, str):
-                    return _Ending("failed", access, _record_cost(attempt.record, config_provider() or config))
+                    # No new dispatch: keep a complete quote from before the wait, if available.
+                    cost = _record_cost(attempt.record, config)
+                    return _Ending(
+                        "failed",
+                        access,
+                        cost if cost is not None else _record_cost(attempt.record, config_provider()),
+                    )
                 config, authority = access
-                prior = carry_provider_calls(attempt.record) if attempt.record else EMPTY_PROVIDER_CALLS
                 with (
                     detached_requester_context(authority),
                     live_config_context(config_provider),
@@ -486,10 +499,7 @@ class RunService:
                                 turn,
                                 paths,
                                 config,
-                                sinks=TurnSinks(
-                                    persist_interrupted=False,
-                                    prior_provider_calls=paused.prior_provider_calls if paused else prior,
-                                ),
+                                sinks=TurnSinks(persist_interrupted=False, prior_provider_calls=attempt.prior_calls),
                                 on_update=live._prose,
                                 resume=TurnResume(paused=resume, include_folded_tool_outputs=resume is None),
                             )

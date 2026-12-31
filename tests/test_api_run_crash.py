@@ -12,7 +12,6 @@ import pytest
 
 from mindroom import run_storage
 from mindroom.api import run_approvals
-from mindroom.api.openai_compat import api_execution_identity
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig
 from mindroom.constants import resolve_runtime_paths, subagent_sessions_dir
@@ -23,7 +22,6 @@ from mindroom.llm.messages import Message
 from mindroom.llm.provider import TurnCompleted
 from mindroom.llm.runs import RunStatus, joined_texts
 from mindroom.llm.usage import Decoded
-from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.store import ConversationStore
 from mindroom.session_storage.store import persist_to as store_persist_to
 from mindroom.tool_system.authoring import Toolkit, tool
@@ -39,6 +37,7 @@ from tests.test_api_run_service import (
     IDENTITY,
     PERSON,
     api_run_runtime,
+    api_run_storage,
     gated_run_config,
     run_config,
     wait_approvals,
@@ -257,8 +256,7 @@ async def _ledger_child(root: Path, stage: str, mode: str) -> None:
             if approval:
                 (pending,) = await wait_approvals(store.api_runs, row)
                 if stage == "again":
-                    identity = api_execution_identity(row.agent, row.requester_id, row.session_id, paths)
-                    (paused,) = create_session_storage(row.agent, config, paths, identity).list_runs(row.session_id)
+                    (paused,) = api_run_storage(row, config, paths).list_runs(row.session_id)
                     assert not predecessor_run_ids(paused.metadata)
                     await _hold()
                 assert await service.decide(row, pending["approval_id"], "approved", None) == "accepted"
@@ -285,8 +283,7 @@ async def test_recovery_counts_a_ledger_only_empty_retry(tmp_path: Path, mode: s
             assert row is not None
             paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
             config = run_config()
-            identity = api_execution_identity(row.agent, row.requester_id, row.session_id, paths)
-            assert not create_session_storage(row.agent, config, paths, identity).list_runs(row.session_id)
+            assert not api_run_storage(row, config, paths).list_runs(row.session_id)
             assert collect_admin_usage(config=config, runtime_paths=paths).totals.input_tokens == (
                 0 if mode == "ledger_unknown" else 100
             )

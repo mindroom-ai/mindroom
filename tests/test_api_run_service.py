@@ -15,6 +15,7 @@ from mindroom import detached_run
 from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE
 from mindroom.api import run_approvals, run_service
 from mindroom.api.app_state import app_state
+from mindroom.api.openai_compat import api_execution_identity
 from mindroom.api.run_service import RunService
 from mindroom.budgets.monitor import BudgetMonitor, budget_model
 from mindroom.config.access import ResponderAccessConfig
@@ -33,6 +34,7 @@ from mindroom.llm.provider import ModelIdentity, TextDelta, TurnCompleted
 from mindroom.llm.runs import RunRequirement, ToolExecution, joined_texts
 from mindroom.prompts import SUBAGENT_RESTART_CONTINUATION_PROMPT
 from mindroom.response_turn import PausedAttempt
+from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.shell import policy as shell_policy
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.context_scope import current_tool_call
@@ -56,6 +58,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.api_runs import ApiRun, EndState
     from mindroom.hooks.context import AfterAnswerContext
+    from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.tool_function import ToolFunction
 
 
@@ -69,6 +72,12 @@ def run_config() -> Config:
         agents={"general": AgentConfig(display_name="General", tools=[PROBE_TOOL])},
         models={"default": ModelConfig(provider="ollama", id="test-model", pricing=ModelPricing(input=1, output=2))},
     )
+
+
+def api_run_storage(row: ApiRun, config: Config, paths: RuntimePaths) -> ConversationStore:
+    """Open the real conversation store for a disposable API run."""
+    identity = api_execution_identity(row.agent, row.requester_id, row.session_id, paths)
+    return create_session_storage(row.agent, config, paths, identity)
 
 
 @asynccontextmanager
@@ -689,7 +698,7 @@ async def test_waiting_owner_retires_on_refused_expiry(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
-@pytest.mark.parametrize("removed", ["access", "agent", "tool", "function", "function-with-prior"])
+@pytest.mark.parametrize("removed", ["access", "agent", "agent-and-tariff", "tool", "function", "function-with-prior"])
 async def test_refusal_after_pause_retains_cost(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, removed: str) -> None:
     """Not executing the approved call does not discard the cost of reaching the pause."""
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
@@ -700,7 +709,10 @@ async def test_refusal_after_pause_retains_cost(tmp_path: Path, monkeypatch: pyt
         [*prior, calls(tool_call("read_file", "a", path="note"), metrics=usage(100, 20))],
         identity=IDENTITY,
     )
-    install_model_providers(monkeypatch, {"default": pipeline_provider(model) if prior else model})
+    install_model_providers(
+        monkeypatch,
+        {"default": pipeline_provider(model) if prior or removed == "agent-and-tariff" else model},
+    )
     async with api_run_runtime(tmp_path, paths, config=config) as (app, journal, service):
         with registered_probe_tools():
             await service.start()
@@ -709,9 +721,11 @@ async def test_refusal_after_pause_retains_cost(tmp_path: Path, monkeypatch: pyt
             if removed == "access":
                 config.agents["general"].access = ResponderAccessConfig(users=["@other:example.org"])
                 error = "Requester is no longer authorized for the agent"
-            elif removed == "agent":
+            elif removed in {"agent", "agent-and-tariff"}:
                 config = config.model_copy(deep=True)
                 del config.agents["general"]
+                if removed == "agent-and-tariff":
+                    config.models["default"].pricing = None
                 error = "Agent is no longer offered on /v1"
             elif removed == "tool":
                 config.agents["general"].tools = []
@@ -955,22 +969,25 @@ async def test_tool_can_ask_for_its_own_confirmation(tmp_path: Path, monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_failed_cost_read_preserves_turn_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_failed_approval_preparation_does_not_reopen_the_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Failed pause preparation uses the retained evidence even if the session is now unreadable."""
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
     model = ScriptedModel([calls(tool_call("read_file", "a", path="note"))])
     install_model_providers(monkeypatch, {"default": model})
-
-    async def fail_ask(*_args: object) -> None:
-        msg = "Original approval failure"
-        raise RuntimeError(msg)
 
     async with api_run_runtime(tmp_path, paths, config=gated_run_config()) as (_, _, service):
         with registered_probe_tools():
             await service.start()
             row, _ = await service.submit(PERSON, PERSON, None, "general", "Read the note")
             (call,) = await wait_approvals(service.store, row)
-            monkeypatch.setattr(run_service, "resume_approved_turn", fail_ask)
+            monkeypatch.setattr(
+                run_service,
+                "resume_approved_turn",
+                AsyncMock(side_effect=RuntimeError("Original approval failure")),
+            )
             read = AsyncMock(side_effect=OSError("Unreadable session"))
             monkeypatch.setattr(detached_run, "with_agent_store", read)
             assert await service.decide(row, call["approval_id"], "approved", None) == "accepted"
