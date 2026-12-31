@@ -2046,6 +2046,7 @@ depends_on = [
     "mindroom.hooks.context",
     "mindroom.hooks.types",
     "mindroom.usage.turn_storage",
+    "mindroom.logging_config",
 ]
 visibility = ["mindroom.bot"]
 
@@ -5753,14 +5754,20 @@ depends_on = [
 [[modules]]
 path = "mindroom.custom_tools.thread_model"
 depends_on = [
+    "mindroom.ai_policy",
+    "mindroom.budgets.monitor",
+    "mindroom.model_selection_scope",
+    "mindroom.config.main",
     "mindroom.config.models",
     "mindroom.custom_tools.tool_payloads",
     "mindroom.delegation.lifecycle",
+    "mindroom.matrix.room_membership",
     "mindroom.thread_models",
+    "mindroom.tool_jobs.control",
+    "mindroom.tool_jobs.execution_authority",
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.tool_function",
     "mindroom.tool_system.native_helpers",
-    "mindroom.turn_model",
     "mindroom.authorization",
 ]
 
@@ -7115,6 +7122,7 @@ depends_on = [
     "mindroom.turn_origin",
     "mindroom.cancellation",
     "mindroom.memory.functions",
+    "mindroom.logging_config",
 ]
 visibility = [
     "mindroom.bot",
@@ -7406,6 +7414,7 @@ depends_on = [
     "mindroom.hooks.enrichment",
     "mindroom.usage.turn",
     "mindroom.usage.turn_storage",
+    "mindroom.teams.logging",
 ]
 visibility = [
     "mindroom.headless_runtime.team",
@@ -7443,6 +7452,7 @@ depends_on = [
     "mindroom.providers.registry",
     "mindroom.teams.spec",
     "mindroom.logging_config",
+    "mindroom.teams.logging",
 ]
 visibility = [
     "mindroom.response_runner",
@@ -7453,6 +7463,11 @@ visibility = [
     "mindroom.turn_policy",
     "mindroom.turns.dispatch",
 ]
+
+[[modules]]
+path = "mindroom.teams.logging"
+depends_on = ["mindroom.ai_policy", "mindroom.llm", "mindroom.logging_config", "mindroom.redaction"]
+visibility = ["mindroom.teams", "mindroom.teams.formation"]
 
 [[modules]]
 path = "mindroom.teams.legacy_team_presentation"
@@ -10525,7 +10540,9 @@ depends_on = [
 [[modules]]
 path = "mindroom.commands.model_commands"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.config.models",
+    "mindroom.matrix.room_membership",
     "mindroom.model_selection_scope",
     "mindroom.model_selection",
     "mindroom.thread_models",
@@ -10535,6 +10552,9 @@ depends_on = [
 [[modules]]
 path = "mindroom.commands.room_model_commands"
 depends_on = [
+    "mindroom.ai_policy",
+    "mindroom.entity_resolution",
+    "mindroom.matrix.room_membership",
     "mindroom.commands.model_commands",
     "mindroom.config.models",
     "mindroom.matrix.client_room_admin",
@@ -12493,7 +12513,9 @@ visibility = ["mindroom.bot"]
 [[modules]]
 path = "mindroom.turns.dispatch"
 depends_on = [
+    "mindroom.config.models",
     "mindroom.llm",
+    "mindroom.model_selection_scope",
     "mindroom.ai_policy",
     "mindroom.bot_runtime_view",
     "mindroom.constants",
@@ -12515,6 +12537,7 @@ depends_on = [
     "mindroom.reply_turn.request",
     "mindroom.matrix.media",
     "mindroom.matrix.member_display_names",
+    "mindroom.matrix.room_membership",
     "mindroom.matrix.thread_diagnostics",
     "mindroom.matrix.thread_forks",
     "mindroom.attachments.storage",
@@ -16281,6 +16304,9 @@ depends_on = []
 [[modules]]
 path = "mindroom.model_selection_scope"
 depends_on = [
+    "mindroom.ai_policy",
+    "mindroom.config.models",
+    "mindroom.matrix.room_membership",
     "mindroom.matrix.event_info",
     "mindroom.entity_resolution",
     "mindroom.matrix.conversation_hydration",
@@ -16307,6 +16333,7 @@ visibility = ["mindroom.orchestration.bot_receivers"]
 [[modules]]
 path = "mindroom.model_catalog_receiver"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.config.models",
     "mindroom.matrix.olm_to_device",
     "mindroom.model_catalog",
@@ -16785,6 +16812,7 @@ visibility = [
     "mindroom.tool_jobs.runtime",
     "mindroom.response_lifecycle",
     "mindroom.tool_system.tool_hooks",
+    "mindroom.custom_tools.thread_model",
     "mindroom.tool_jobs.execution",
     "mindroom.tool_jobs.conversation",
     "mindroom.tool_jobs.approvals",
@@ -17079,6 +17107,7 @@ visibility = [
     "mindroom.tool_jobs.execution",
     "mindroom.tool_jobs.consumption",
     "mindroom.tool_system.tool_hooks",
+    "mindroom.custom_tools.thread_model",
     "mindroom.tool_jobs.approvals",
     "mindroom.headless_runtime.workflow",
     "mindroom.tool_system.sandbox_proxy",
@@ -19753,6 +19782,7 @@ depends_on = [
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
     "mindroom.tool_system.native_helpers",
+    "mindroom.logging_config",
 ]
 
 [[modules]]

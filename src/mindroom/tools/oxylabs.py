@@ -6,7 +6,7 @@ import json
 from typing import Any, Literal
 from urllib.parse import urlparse
 
-from mindroom.logging_config import get_logger
+from mindroom.logging_config import get_logger, text_shape
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.declarations import (
     ConfigField,
@@ -190,7 +190,11 @@ class _OxylabsTools(Toolkit):
             search_results = _extract_google_results(response.results[0]) if response.results else []
             return json.dumps({"tool": "search_google", "query": cleaned_query, "results": search_results}, indent=2)
         except Exception as exc:
-            logger.exception("oxylabs_google_search_failed")
+            logger.error(  # noqa: TRY400 - the exception can echo the search query
+                "oxylabs_google_search_failed",
+                error_type=type(exc).__name__,
+                query_shape=text_shape(query),
+            )
             return self._error_response("search_google", f"Google search failed: {exc}", {"query": query})
 
     def _amazon_product(self, asin: str, domain_code: str) -> str:
@@ -241,7 +245,11 @@ class _OxylabsTools(Toolkit):
                 indent=2,
             )
         except Exception as exc:
-            logger.exception("oxylabs_amazon_search_failed")
+            logger.error(  # noqa: TRY400 - the exception can echo the search query
+                "oxylabs_amazon_search_failed",
+                error_type=type(exc).__name__,
+                query_shape=text_shape(query),
+            )
             return self._error_response("search_amazon_products", f"Amazon search failed: {exc}", {"query": query})
 
     def _scrape(self, url: str, *, render_javascript: bool, markdown: bool | None) -> str:

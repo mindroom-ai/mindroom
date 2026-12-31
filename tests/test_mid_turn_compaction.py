@@ -140,6 +140,7 @@ from mindroom.usage.storage import COMPACTED_REQUESTS_METADATA_KEY, run_usage_sn
 from tests.agent_loop.helpers import collect, gated, spec
 from tests.agent_loop.helpers import context as loop_context
 from tests.approval_continuation_helpers import RECEIPT_CALLS, RECEIPT_TEXT
+from tests.bot_helpers import with_joined_tool_room
 from tests.fakes.scripted_model import (
     Await,
     ScriptedModel,
@@ -1230,7 +1231,7 @@ async def test_model_switch_and_empty_retry_keep_the_wake_and_handoff_not_replay
         prompt_meta=MessageMeta(runtime_event="wake"),
         scheduled_history_budget=None if scoped else ScheduledHistoryBudget(limit=0, source_event_id="$wake"),
     )
-    with tool_runtime_context(runtime), job_notice_context(JobNotices()):
+    with tool_runtime_context(with_joined_tool_room(runtime)), job_notice_context(JobNotices()):
         result = await ai_response(ctx, paths, config, sinks=TurnSinks(turn_recorder=recorder))
 
     assert "Recovered reply." in result.text
@@ -1288,7 +1289,7 @@ async def test_interrupted_switch_attempt_keeps_its_own_compacted_prompt(
         prompt_meta=MessageMeta(runtime_event="wake"),
         transient_enrichment_items=(EnrichmentItem(key="plugin", text="Standing context.", persist=False),),
     )
-    with tool_runtime_context(runtime), pytest.raises(asyncio.CancelledError):
+    with tool_runtime_context(with_joined_tool_room(runtime)), pytest.raises(asyncio.CancelledError):
         await ai_response(ctx, paths, config, sinks=TurnSinks(turn_recorder=recorder))
 
     assert recorder.prompt_folded

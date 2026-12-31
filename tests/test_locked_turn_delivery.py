@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom.bot import AgentBot
 from mindroom.delivery_gateway import DeliveryGateway
@@ -211,11 +212,13 @@ async def test_agent_post_delivery_failure_settles_error_outcome(tmp_path: Path)
         effect_outcomes.append(final_outcome)
         effect_response_outcomes.append(response_outcome)
 
+    error = RuntimeError("delivery pipe burst")
     with (
+        capture_logs() as logs,
         patch.object(
             DeliveryGateway,
             "deliver_final",
-            new=AsyncMock(side_effect=RuntimeError("delivery pipe burst")),
+            new=AsyncMock(side_effect=error),
         ) as mock_finalize,
         patch_response_runner_module(
             stream_agent_response=_turn_stream("The answer", run_id="run-attempt-1"),
@@ -238,6 +241,15 @@ async def test_agent_post_delivery_failure_settles_error_outcome(tmp_path: Path)
     assert effect_outcomes[0].ending == Failed(FailureCause.ERROR, "delivery pipe burst")
     # The turn's record keeps the real attempt id on raising paths.
     assert effect_response_outcomes[0].response_run_id == "run-attempt-1"
+    events = {event["event"]: event for event in logs}
+    assert str(error) not in repr(events["agent_error"])
+    generation = events["Error during response generation"]
+    delivery = events["Error in response delivery"]
+    assert generation["error_frames"]
+    assert generation["error_shape"] == delivery["failure_reason_shape"]
+    assert str(error) not in repr((generation, delivery))
+    assert "exc_info" not in generation
+    assert "exc_info" not in delivery
 
 
 @pytest.mark.asyncio

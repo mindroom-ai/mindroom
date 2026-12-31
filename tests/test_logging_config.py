@@ -20,11 +20,16 @@ from typing import TYPE_CHECKING, NoReturn, cast
 
 import aiohttp
 import httpx
+import httpx2
 import nio
 import pytest
+import requests
 import structlog
+import urllib3
 import uvicorn
+from anthropic import Anthropic
 from fastapi import FastAPI, WebSocket
+from fastapi.responses import RedirectResponse
 from mem0 import AsyncMemory
 from uvicorn.logging import AccessFormatter
 
@@ -38,6 +43,7 @@ from mindroom.logging_config import (
     setup_logging,
     setup_subprocess_logging,
     subprocess_logging_env,
+    text_shape,
 )
 from mindroom.message_target import MessageTarget
 from mindroom.redaction import REDACTED
@@ -47,6 +53,12 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
     from pathlib import Path
     from typing import TextIO
+
+
+@pytest.mark.parametrize(("text", "lines"), [("", 0), ("abc", 1), ("\n", 2), ("a\r\nb\n", 3), ("a\rb", 1)])
+def test_text_shape_line_convention(text: str, lines: int) -> None:
+    """Empty input has no lines, and LF counts even when trailing or part of CRLF."""
+    assert text_shape(text) == {"chars": len(text), "lines": lines, "triple_backticks": 0, "ascii": True}
 
 
 def _runtime_paths(tmp_path: Path) -> RuntimePaths:
@@ -1260,6 +1272,327 @@ def test_access_logs_scrub_only_the_report_view_link(*, rendered: bool) -> None:
         assert logger.filter(record)
         output = record.getMessage() if rendered else formatter.format(record)
         assert output == f'127.0.0.1:8000 - "GET {safe} HTTP/1.1" 206 Partial Content'
+
+
+def test_outbound_httpx_get_logs_request_without_its_query(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The app's log sinks retain request diagnostics without changing the provider's input."""
+    monkeypatch.setenv("MINDROOM_LOG_FORMAT", "json")
+    setup_logging(level="INFO", runtime_paths=_runtime_paths(tmp_path))
+    query = "invented search 雪"
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.url.params["term"] == query
+        return httpx.Response(200)
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        response = client.get("https://search.example/esearch.fcgi", params={"term": query})
+    for handler in logging.getLogger().handlers:
+        handler.flush()
+
+    assert response.status_code == 200
+    assert response.request.url.params["term"] == query
+    log_file = current_log_file()
+    assert log_file is not None
+    for output in (capsys.readouterr().err, log_file.read_text(encoding="utf-8")):
+        assert response.request.url.query.decode() not in output
+        assert query not in output
+        [event] = [record["event"] for line in output.splitlines() if (record := json.loads(line))["logger"] == "httpx"]
+        assert event == 'HTTP Request: GET https://search.example/esearch.fcgi "HTTP/1.1 200 OK"'
+
+
+@pytest.mark.parametrize(
+    ("logger_name", "template", "args", "expected"),
+    [
+        (
+            "urllib3.connectionpool",
+            '%s://%s:%s "%s %s %s" %s %s',
+            ("https", "search.example", 443, "GET", "/find?q=invented+search", "HTTP/1.1", 200, 0),
+            'https://search.example:443 "GET /find HTTP/1.1" 200 0',
+        ),
+        (
+            "urllib3.connectionpool",
+            "Retrying (%r) after connection broken by '%r': %s",
+            (0, OSError("invented search"), "/find?q=invented+search"),
+            "Retrying (0) after connection broken by ''OSError'': /find",
+        ),
+        (
+            "urllib3.connectionpool",
+            "Retry: %s",
+            ("/find?q=invented+search",),
+            "Retry: /find",
+        ),
+        *[
+            (
+                name,
+                "Redirecting %s -> %s",
+                ("/find?q=invented+search", "/next?q=invented+search"),
+                "Redirecting /find -> /next",
+            )
+            for name in ("urllib3.connectionpool", "urllib3.poolmanager")
+        ],
+        (
+            "urllib3.util.retry",
+            "Incremented Retry for (url='%s'): %r",
+            ("/find?q=invented+search", 1),
+            "Incremented Retry for (url='/find'): 1",
+        ),
+        (
+            "arxiv",
+            "Requesting page (first: %r, try: %d): %s",
+            (True, 0, "https://search.example/query?search_query=invented+search"),
+            "Requesting page (first: True, try: 0): https://search.example/query",
+        ),
+        (
+            "arxiv",
+            "Giving up (try %d): %s",
+            (1, ValueError("invented search")),
+            "Giving up (try 1): ValueError",
+        ),
+        (
+            "ddgs.ddgs",
+            "Error in engine %s: %r",
+            ("duckduckgo", ValueError("invented search")),
+            "Error in engine duckduckgo: 'ValueError'",
+        ),
+        (
+            "urllib3.connectionpool",
+            "Status %d from target %s, method %s: %s",
+            (503, "/find?q=invented+search", "GET", OSError("invented failure")),
+            "Status 503 from target /find, method GET: OSError",
+        ),
+        (
+            "urllib3.poolmanager",
+            "Destination %s, source %s",
+            ("next?q=invented+search", "https://search.example/find?q=invented+search"),
+            "Destination next, source https://search.example/find",
+        ),
+        (
+            "arxiv",
+            "Page %s failed with %s (try %d)",
+            ("https://search.example/query?search_query=invented+search", ValueError("invented failure"), 1),
+            "Page https://search.example/query failed with ValueError (try 1)",
+        ),
+    ],
+)
+def test_outbound_sdk_log_records_keep_only_safe_diagnostics(
+    caplog: pytest.LogCaptureFixture,
+    logger_name: str,
+    template: str,
+    args: tuple[object, ...],
+    expected: str,
+) -> None:
+    """Pinned SDKs can emit each of these records before control returns to the search tool."""
+    with caplog.at_level(logging.DEBUG, logger=logger_name):
+        logging.getLogger(logger_name).log(logging.DEBUG, template, *args)
+    assert caplog.messages == [expected]
+
+
+def test_urllib3_retry_keeps_the_real_retry_state_without_its_query(caplog: pytest.LogCaptureFixture) -> None:
+    """Use the pinned retry emitter without opening a connection."""
+    url = "/find?q=synthetic-search"
+    retry = urllib3.Retry(total=2)
+    with caplog.at_level(logging.DEBUG, logger="urllib3.util.retry"):
+        remaining = retry.increment(method="GET", url=url, response=urllib3.HTTPResponse(status=503))
+
+    assert remaining.history[-1].url == url
+    [message] = caplog.messages
+    assert "url='/find'" in message
+    assert "Retry(total=1," in message
+    assert "synthetic-search" not in message
+
+
+def test_sdk_filter_leaves_non_targets_and_unrelated_loggers_unchanged(caplog: pytest.LogCaptureFixture) -> None:
+    """Only structured targets on the known emitters are recognized."""
+    with (
+        caplog.at_level(logging.DEBUG, logger="urllib3.connectionpool"),
+        caplog.at_level(logging.DEBUG, logger="urllib3.unrelated"),
+    ):
+        logging.getLogger("urllib3.connectionpool").debug("%s | %s", "Question? No.", "/find#anchor?part")
+        logging.getLogger("urllib3.unrelated").debug("URL: %s", "/find?q=unrelated")
+
+    assert caplog.messages == ["Question? No. | /find#anchor?part", "URL: /find?q=unrelated"]
+
+
+def test_arxiv_log_does_not_require_the_optional_sdk(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Synthetic arXiv error records can be filtered without loading the optional package."""
+    monkeypatch.setitem(sys.modules, "arxiv", None)
+    with caplog.at_level(logging.DEBUG, logger="arxiv"):
+        logging.getLogger("arxiv").debug("Giving up (try %d): %s", 1, ValueError("invented search"))
+    assert caplog.messages == ["Giving up (try 1): ValueError"]
+
+
+@pytest.mark.parametrize(
+    ("suffix", "label"),
+    [("?q=invented+search", "HTTPError (HTTP 429)"), ("#part?not-a-query", None)],
+)
+def test_requests_error_log_label_depends_on_its_prepared_query(
+    monkeypatch: pytest.MonkeyPatch,
+    suffix: str,
+    label: str | None,
+) -> None:
+    """Requests failures do not depend on arXiv, and query-free errors keep their existing messages."""
+    monkeypatch.setitem(sys.modules, "arxiv", None)
+    response = requests.Response()
+    response.status_code = 429
+    response.request = requests.Request("GET", f"https://search.example/find{suffix}").prepare()
+    error = requests.HTTPError("invented failure", response=response)
+
+    assert logging_config.exception_log_label(error) == label
+
+
+@pytest.mark.parametrize(("name", "url_type"), [("httpx", httpx.URL), ("httpx2", httpx2.URL)])
+def test_httpx_filters_keep_url_arguments_typed(
+    caplog: pytest.LogCaptureFixture,
+    name: str,
+    url_type: type[httpx.URL | httpx2.URL],
+) -> None:
+    """The central filter handles typed URL arguments even outside the standard request template."""
+    url = url_type("https://search.example/find?q=synthetic-search")
+    with caplog.at_level(logging.DEBUG, logger=name):
+        logging.getLogger(name).debug("Request target: %s", url)
+    assert caplog.messages == ["Request target: https://search.example/find"]
+    [record] = caplog.records
+    assert isinstance(record.args, tuple)
+    assert isinstance(record.args[0], url_type)
+    assert url.params["q"] == "synthetic-search"
+
+
+@pytest.mark.parametrize("template", ["Request options: %s", "Preparing API call: %r"])
+def test_anthropic_debug_omits_request_options_only(caplog: pytest.LogCaptureFixture, template: str) -> None:
+    """The pinned SDK options record can include messages, unlike its separate transport event."""
+    logger = logging.getLogger("anthropic._base_client")
+    with caplog.at_level(logging.DEBUG, logger=logger.name):
+        logger.debug(
+            template,
+            {"method": "POST", "url": "/v1/messages", "json_data": {"messages": [{"content": "synthetic user text"}]}},
+        )
+        logger.debug("Sending HTTP Request: %s %s", "POST", "https://api.example/v1/messages")
+        logger.debug("Transport status: %(status)d", {"status": 200})
+    assert caplog.messages == ["Sending HTTP Request: POST https://api.example/v1/messages", "Transport status: 200"]
+
+
+def test_anthropic_sdk_keeps_transport_and_retry_without_request_options(caplog: pytest.LogCaptureFixture) -> None:
+    """Exercise the pinned SDK's real request, transport, and retry emitters without network access."""
+    attempts: list[httpx2.Request] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        assert json.loads(request.content)["messages"][0]["content"] == "synthetic prompt marker"
+        attempts.append(request)
+        if len(attempts) == 1:
+            return httpx2.Response(429, headers={"retry-after-ms": "1"}, json={"error": {"message": "busy"}})
+        return httpx2.Response(200, json={"input_tokens": 7})
+
+    with (
+        httpx2.Client(transport=httpx2.MockTransport(respond), trust_env=False) as transport,
+        Anthropic(api_key="synthetic-api-key", base_url="https://api.example", http_client=transport) as client,
+        caplog.at_level(logging.DEBUG, logger="anthropic._base_client"),
+    ):
+        counted = client.messages.count_tokens(
+            model="fixture",
+            messages=[{"role": "user", "content": "synthetic prompt marker"}],
+        )
+
+    assert counted.input_tokens == 7
+    assert len(attempts) == 2
+    assert caplog.messages.count("Sending HTTP Request: POST https://api.example/v1/messages/count_tokens") == 2
+    assert any(line.startswith("Retrying request to /v1/messages/count_tokens") for line in caplog.messages)
+    assert any('"429 ' in line for line in caplog.messages)
+    assert "synthetic prompt marker" not in caplog.text
+
+
+def test_oxylabs_http_error_uses_active_exception_not_log_site(caplog: pytest.LogCaptureFixture) -> None:
+    """Both a body and a traceback inside a typed HTTP failure can echo query data."""
+    logger = logging.getLogger("oxylabs.internal.api")
+    response = requests.Response()
+    response.status_code = 429
+    with caplog.at_level(logging.ERROR, logger=logger.name):
+        try:
+            msg = "synthetic request failure"
+            raise requests.HTTPError(msg, response=response)  # noqa: TRY301 - exercise the SDK's active handler
+        except requests.HTTPError:
+            logger.exception("The response body was %s", "synthetic response payload")
+        logger.error("Unrelated error")
+
+    [failed, unrelated] = caplog.records
+    assert failed.getMessage().startswith("Oxylabs request failed: HTTPError status=429 text_shape=")
+    assert failed.exc_info is None
+    assert unrelated.getMessage() == "Unrelated error"
+    assert "synthetic" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "name",
+    [f"{package}.{protocol}" for package in ("httpcore", "httpcore2") for protocol in ("http11", "http2")],
+)
+def test_httpcore_debug_trace_keeps_the_event_not_formatted_fields(caplog: pytest.LogCaptureFixture, name: str) -> None:
+    """Do not depend on the response-header value's field name or parse other diagnostic messages."""
+    logger = logging.getLogger(name)
+    with caplog.at_level(logging.DEBUG, logger=name):
+        logger.debug("receive_response_headers.complete headers=[('location', '/find?q=synthetic-search')] status=307")
+        logger.debug("send_request_headers.started request=<synthetic request>")
+        logger.debug("receive_response_headers.failed exception=ValueError('synthetic failure')")
+        logger.debug("receive_response_headers.complete")
+        logger.debug("Unrelated message: diagnostics=retained")
+        logger.debug("values.complete ready")
+        logger.debug("values.complete count=%s", 2)
+
+    assert caplog.messages == [
+        "receive_response_headers.complete",
+        "send_request_headers.started",
+        "receive_response_headers.failed",
+        "receive_response_headers.complete",
+        "Unrelated message: diagnostics=retained",
+        "values.complete ready",
+        "values.complete count=2",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("client_type", "name"), [(httpx.AsyncClient, "httpx"), (httpx2.AsyncClient, "httpx2")])
+async def test_outbound_redirect_debug_omits_header_contents(
+    caplog: pytest.LogCaptureFixture,
+    client_type: type[httpx.AsyncClient | httpx2.AsyncClient],
+    name: str,
+) -> None:
+    """Exercise both real HTTP transports rather than bypassing their loggers with MockTransport."""
+    app = FastAPI()
+
+    @app.get("/find")
+    async def redirect() -> RedirectResponse:
+        return RedirectResponse("/result?q=synthetic-search-marker")
+
+    @app.get("/result")
+    async def result(q: str) -> str:
+        return q
+
+    listener = socket.create_server(("127.0.0.1", 0))
+    base_url = f"http://127.0.0.1:{listener.getsockname()[1]}"
+    server = uvicorn.Server(uvicorn.Config(app, log_config=None, access_log=False))
+    serving = asyncio.create_task(server.serve(sockets=[listener]))
+    try:
+        with caplog.at_level(logging.DEBUG):
+            async with client_type(base_url=base_url, follow_redirects=True, trust_env=False) as client:
+                response = await client.get("/find")
+    finally:
+        server.should_exit = True
+        await serving
+
+    assert response.json() == "synthetic-search-marker"
+    assert "synthetic-search-marker" not in caplog.text
+    core = "httpcore" if name == "httpx" else "httpcore2"
+    core_messages = [record.getMessage() for record in caplog.records if record.name == f"{core}.http11"]
+    assert core_messages.count("receive_response_headers.complete") == 2
+    assert [record.getMessage() for record in caplog.records if record.name == name] == [
+        f'HTTP Request: GET {base_url}/find "HTTP/1.1 307 Temporary Redirect"',
+        f'HTTP Request: GET {base_url}/result "HTTP/1.1 200 OK"',
+    ]
 
 
 @pytest.mark.asyncio

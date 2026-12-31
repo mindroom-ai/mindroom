@@ -13,7 +13,7 @@ from mindroom.browser.destination_proxy import (
     browser_egress,
 )
 from mindroom.browser.fetch_guard import continue_or_abort_browser_fetch
-from mindroom.logging_config import get_logger
+from mindroom.logging_config import get_logger, text_shape
 from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
 from mindroom.server_fetch_url import validate_server_fetch_url
 from mindroom.tool_system.authoring import Toolkit
@@ -88,7 +88,7 @@ class _Crawl4aiTools(Toolkit):
 
                 if search_query:
                     content_filter = BM25ContentFilter(user_query=search_query, bm25_threshold=self.bm25_threshold)
-                    logger.debug("crawl4ai_using_bm25_filter", search_query=search_query)
+                    logger.debug("crawl4ai_using_bm25_filter", query_shape=text_shape(search_query))
                 else:
                     content_filter = PruningContentFilter(
                         threshold=self.pruning_threshold,
@@ -99,7 +99,11 @@ class _Crawl4aiTools(Toolkit):
 
                 config_params["markdown_generator"] = DefaultMarkdownGenerator(content_filter=content_filter)
             except ImportError as exc:
-                logger.warning("crawl4ai_content_filter_unavailable", error=str(exc))
+                logger.warning(
+                    "crawl4ai_content_filter_unavailable",
+                    error_type=type(exc).__name__,
+                    import_name=exc.name,
+                )
 
         return config_params
 
@@ -168,7 +172,7 @@ class _Crawl4aiTools(Toolkit):
                     content = content[: self.max_length] + "..."
                 return content
         except Exception as exc:
-            logger.warning("crawl4ai_crawl_failed", url=url, error=str(exc))
+            logger.warning("crawl4ai_crawl_failed", url=url, error_type=type(exc).__name__)
             return f"Error crawling {url}: {exc}"
         finally:
             if destination_proxy is not None:

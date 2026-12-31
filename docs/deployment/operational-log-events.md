@@ -254,13 +254,14 @@ A call stopped together with its turn logs `error_type` `CancelledError`.
 | `tool_name` | Name of the tool function |
 | `agent_name` | Agent that made the call, or `null` |
 | `error_type` | Class name of the error the tool raised |
-| `error_message` | The error's message, with credentials redacted |
+| `error_message` | A Code Mode or opt-out summary, a safe label (such as `HTTPError (HTTP 429)` for a local arXiv error), or the exception class. |
 | `duration_ms` | Milliseconds from the call's start until it failed |
 | `correlation_id` | ID shared by the tool calls that answer one message |
 | `channel` | `matrix`, `openai_compat`, `headless`, `mcp`, or `null` |
 
 Count it grouped by `tool_name` and alert when one tool fails far more often than usual.
 Failures that share a `correlation_id` came from a single turn, and `error_type` and `error_message` give the cause.
+For an in-process sandbox tool failure, `sandbox_tool_execution_failed` reports the tool and function, `error_type`, `error_shape`, `error_frames`, and any recognized `error_label`, without the exception text.
 For a tool that uses an OAuth connection, also check for [`oauth_credentials_refresh_failed`](#oauth_credentials_refresh_failed) records.
 
 ### `worker_cold_start`
@@ -380,7 +381,7 @@ Logged each time an agent's or team's reply fails and the user gets an error mes
 |-------|---------|
 | `agent` | Agent or team name |
 | `error_type` | Class name of the error that ended the reply |
-| `error` | The error's repr, with credentials redacted |
+| `error_shape` | Character, line, and triple-backtick counts and an ASCII flag, without the error text |
 | `error_code` | MindRoom's code for a provider error that its type alone does not tell apart, such as `quota_exhausted` or `missing_api_key`, otherwise `null` |
 | `status_code` | HTTP status of a provider error, `401` for a credential failure MindRoom found before sending a request, or `null` when there is none or the error is not a provider error |
 | `provider` | Provider name of the model route for a provider error, otherwise `null` |
@@ -418,7 +419,7 @@ The [heap probe](#memory-growth) reports the primary process's own `rss_bytes`.
 
 When a request to a model under `models` ends, completed or not, MindRoom logs an `LLM usage` event with provider and model identifiers, the `stop_reason` of a reply that finished (`output_limit` or `content_filter` for one the provider cut off), and, when the provider reports usage, input tokens, uncached input tokens, and a cache-read ratio, without prompt content.
 
-To record full provider requests, enable `debug.log_llm_requests`:
+To record provider requests and opt in to selected application log text, enable `debug.log_llm_requests`:
 
 ```yaml
 debug:
@@ -443,7 +444,12 @@ Set [`agents.<name>.log_llm_requests: false`](../configuration/agents.md#configu
 Its tool records still show timing and outcome but omit arguments, results, and exception text, including from the `tool_call_failed` warning.
 Tool successes are still recorded only when global request logging is enabled, and a team request omits payloads if any participating agent opts out.
 This setting does not change conversation history or remove existing records, and it does not control ordinary provider retry and fallback warnings or third-party diagnostics.
-Team prompt and reply previews still appear in the `team_prompt_preview` and `team_response_preview` INFO events, and the full text of long team replies still appears in the `team_response_full` DEBUG event.
+The `executing_team_response`, `team_response_completed`, and `team_mode_decided` events normally show only text shapes: character, line, and triple-backtick counts and whether the text is ASCII.
+With `debug.log_llm_requests: true`, those events can show the credential-redacted team prompt, successful terminal reply, or ad hoc mode reasoning instead, only when the current configuration identifies the full team and no member opts out.
+The reply event describes the model turn, not whether its reply was delivered.
+Reply text logging requires a clean final answer from the leader and from every member run that ended, not draft text followed by a tool call that ended the run.
+Ordinary search-input and interactive parser diagnostics remain shape-only regardless of this setting.
+Credential redaction does not make the text safe to share, and these ordinary log events do not use the provider request log's retention settings.
 
 Export `MINDROOM_TIMING=1` before startup to log timing for tool calls and one INFO-level `Dispatch pipeline timing` summary per turn, including `time_to_model_request_ms` and context, queue, payload, agent-build, and model spans.
 A reply whose tool call waited more than 1.5 seconds for a worker to start, or whose worker failed to start, also carries `worker_wait_ms`, the longest such wait, which matches `wait_ms` of that start's [`worker_cold_start`](#worker_cold_start) record; a streamed reply also shows a warmup notice during that wait.

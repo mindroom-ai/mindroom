@@ -42,6 +42,7 @@ from mindroom.final_delivery import (
 )
 from mindroom.goal_admission import finish_goal_turn
 from mindroom.judgment.conversation import conversation_context_before_sources
+from mindroom.logging_config import exception_log_fields, text_shape
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.thread_forks import has_deferred_cross_room_fork
 from mindroom.memory.contracts import MemoryBackendUnavailableError, MemoryPolicyError
@@ -261,15 +262,6 @@ class LockedTurns:
                 orchestrator.budgets.response_finished(requester_id, cost_usd, started_at)
 
         return notify
-
-    def _log_delivery_failure(self, *, response_kind: str, error: Exception) -> None:
-        """Log one response delivery failure with its raw error text; the attempt runner logged its traceback."""
-        self.deps.logger.error(
-            "Error in response delivery",
-            response_kind=response_kind,
-            failure_reason=str(error),
-            error_type=error.__class__.__name__,
-        )
 
     def thread_summary_message_count_hint(self, request: ResponseRequest) -> int:
         """Return the thread's size after this reply, counted from the request's visible history; it can over-count."""
@@ -580,7 +572,10 @@ class LockedTurns:
             try:
                 return await approval_suspension_handler(error)
             except Exception as suspension_error:
-                self.deps.logger.exception("approval_suspension_failed", error=str(suspension_error))
+                self.deps.logger.error(  # noqa: TRY400
+                    "approval_suspension_failed",
+                    **exception_log_fields(suspension_error),
+                )
                 # The span's exit shows the failure unless the pause already committed, which hands the reply to its
                 # approval's failure settlement.
                 return FinalDeliveryOutcome(
@@ -592,9 +587,17 @@ class LockedTurns:
                 raise
             if participation is not None and participation.decline("run_failed_before_decision"):
                 # A failure before the participation decision stays quiet.
-                self.deps.logger.exception("Response skipped before participation", error=str(error))
+                self.deps.logger.error(  # noqa: TRY400
+                    "Response skipped before participation",
+                    **exception_log_fields(error),
+                )
                 return participation_silence(participation)
-            self._log_delivery_failure(response_kind=response_kind, error=error)
+            self.deps.logger.error(  # noqa: TRY400
+                "Error in response delivery",
+                response_kind=response_kind,
+                error_type=type(error).__name__,
+                failure_reason_shape=text_shape(str(error)),
+            )
             if isinstance(error, PausePresentationError):
                 # The run paused, but its reply could not show the pause: no approval exists for it.
                 return FinalDeliveryOutcome(ending=Failed(FailureCause.APPROVAL_NOT_STARTED))

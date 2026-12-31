@@ -149,7 +149,7 @@ class _DaytonaTools(Toolkit):
         )
 
     def _reject_ambient_daytona_env(self) -> None:
-        """Fail closed before Daytona() starts if ambient env/.env values would leak into unset fields."""
+        """Reject unsupported or unscoped env/.env settings before constructing Daytona()."""
         from daytona._utils.env import DaytonaEnvReader
 
         env_reader = DaytonaEnvReader()
@@ -158,12 +158,12 @@ class _DaytonaTools(Toolkit):
             leaked.append("DAYTONA_TARGET")
         if self.organization_id is None and env_reader.get("DAYTONA_ORGANIZATION_ID"):
             leaked.append("DAYTONA_ORGANIZATION_ID")
-        if self.sandbox_target is None and env_reader.get("DAYTONA_JWT_TOKEN"):
+        if env_reader.get("DAYTONA_JWT_TOKEN"):
             leaked.append("DAYTONA_JWT_TOKEN")
         if leaked:
             msg = (
-                f"Ambient {', '.join(leaked)} detected while corresponding Daytona tool config is unset; "
-                "configure the field explicitly or unset the ambient variable."
+                f"Ambient {', '.join(leaked)} not allowed by Daytona tool config; "
+                "unset the ambient variables (target and organization can also be configured explicitly)."
             )
             raise ValueError(msg)
 

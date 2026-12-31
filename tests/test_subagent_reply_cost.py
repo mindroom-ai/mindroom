@@ -50,6 +50,7 @@ from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.access_schema_support import with_responder_access
 from tests.ai_user_id_helpers import team_orchestrator
+from tests.bot_helpers import with_joined_tool_room
 from tests.delegation_helpers import (
     ScriptedAgents,
     _deferred_call,
@@ -176,6 +177,7 @@ class _Conversation:
         telemetry: TurnTelemetry | None = None,
         thread_id: str | None = None,
         hook_registry: HookRegistry | None = None,
+        joined_room: bool = False,
     ) -> dict[str, Any]:
         """Run one leader reply whose model takes ``steps`` and return the run metadata it publishes.
 
@@ -208,7 +210,7 @@ class _Conversation:
             matrix_run_metadata=run_metadata,
         )
         collected: dict[str, Any] = {}
-        with tool_runtime_context(context):
+        with tool_runtime_context(with_joined_tool_room(context) if joined_room else context):
             if blocking:
                 result = await asyncio.wait_for(ai_response(ctx, self.paths, self.config), JOB_TEST_TIMEOUT)
                 return result.run_metadata[AI_RUN_METADATA_KEY]
@@ -307,6 +309,7 @@ async def test_switched_child_checks_its_cap_with_predecessor_attempt_costs(
         _delegate("delegate", "mid", max_cost_usd=1.4),
         answer("Got it", _LEADER_REQUEST),
         thread_id="$thread",
+        joined_room=True,
     )
 
     [child] = conversation.saved_children()

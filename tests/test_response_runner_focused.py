@@ -5491,6 +5491,7 @@ async def test_approval_suspension_is_not_logged_as_generation_failure() -> None
 
     assert raised.value is suspension
     logger.exception.assert_not_called()
+    logger.error.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -6392,9 +6393,7 @@ async def test_streaming_midstream_failure_records_the_stopped_turn_and_leaves_i
 ) -> None:
     """A delivery that fails mid-stream stops reading: the turn is recorded stopped once, nothing finalizes the stream."""
     bot = _bot(tmp_path)
-    # Mock the logger collaborator: the production rich traceback renderer is pathologically
-    # slow on mock-laden tracebacks, and the log call itself is part of the pinned fallback.
-    coordinator = replace_response_runner_deps(bot, logger=MagicMock())
+    coordinator = unwrap_extracted_collaborator(bot._response_runner)
     install_model_providers(monkeypatch, {"default": ScriptedModel([answer("partial body and the rest", chunk=8)])})
 
     async def failing_delivery(request: StreamingDeliveryRequest) -> StreamCompletion:
@@ -6423,8 +6422,7 @@ async def test_streaming_midstream_failure_records_the_stopped_turn_and_leaves_i
     ):
         await coordinator.generate_response(request)
 
-    # The failure does not propagate: it is logged, and the reply's span exit writes the error.
-    coordinator.deps.logger.exception.assert_any_call("Error during response generation", error="boom")
+    # The failure does not propagate; the reply's span exit writes the error.
     finalize.assert_not_awaited()
     # The partial reply was recorded as one interrupted-replay snapshot of the agent's session.
     persist.assert_called_once()

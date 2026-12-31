@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from unittest.mock import Mock
 
 import cartesia
 import httpx
 import pytest
+from structlog.testing import capture_logs
 
 import mindroom.custom_tools.eleven_labs as eleven_labs_module
 from mindroom.custom_tools.cartesia import CartesiaTools
@@ -153,6 +154,64 @@ def test_giphy_search_returns_image_artifacts(monkeypatch: pytest.MonkeyPatch) -
     assert len(result.images) == 1
     assert result.images[0].url == "https://media.giphy.com/cat.gif"
     assert result.images[0].alt_text == "Happy cat"
+
+
+def test_giphy_rate_limit_logs_shape_not_the_request_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed HTTP search logs its status without the URL from the exception."""
+    query = "invented search 雪"
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.url.params["q"] == query
+        return httpx.Response(429, text=query)
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client, capture_logs() as logs:
+        monkeypatch.setattr(httpx, "get", client.get)
+        result = GiphyTools(api_key="g-key").giphy_search_gifs(query)
+
+    assert result.content == "HTTP error occurred: 429"
+    assert logs == [
+        {
+            "event": "Giphy HTTP error",
+            "log_level": "error",
+            "error_type": "HTTPStatusError",
+            "status_code": 429,
+            "query_shape": {"chars": len(query), "lines": 1, "triple_backticks": 0, "ascii": False},
+        },
+    ]
+
+
+@pytest.mark.parametrize(("action", "path"), [("search", "/search/photos"), ("random", "/photos/random")])
+def test_unsplash_rate_limit_logs_shape_not_the_query(
+    monkeypatch: pytest.MonkeyPatch,
+    action: Literal["search", "random"],
+    path: str,
+) -> None:
+    """Unsplash preserves the search and its returned error without logging the request URL."""
+    query = "invented search 雪"
+    response = httpx.Response(429, text=query)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == path
+        assert request.url.params["query"] == query
+        return response
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client, capture_logs() as logs:
+        monkeypatch.setattr(httpx, "get", client.get)
+        result = UnsplashTools(access_key="u-key").unsplash(action, query=query)
+
+    with pytest.raises(httpx.HTTPStatusError) as failure:
+        response.raise_for_status()
+    assert result == f"Error executing Unsplash {action}: {failure.value}"
+    assert logs == [
+        {
+            "event": "Unsplash request failed",
+            "log_level": "error",
+            "action": action,
+            "error_type": "HTTPStatusError",
+            "status_code": 429,
+            "query_shape": {"chars": len(query), "lines": 1, "triple_backticks": 0, "ascii": False},
+        },
+    ]
 
 
 def test_unsplash_consolidated_actions_and_enable_flags(monkeypatch: pytest.MonkeyPatch) -> None:

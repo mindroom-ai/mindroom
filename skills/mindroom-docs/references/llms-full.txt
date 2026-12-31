@@ -3123,7 +3123,7 @@ A request that OpenAI, Anthropic, Gemini, or Moonshot refuses because the accoun
 Neither a proxy's HTTP `400` budget refusal nor an HTTP `402 Payment Required` response is retried.
 If no eligible fallback answers, the turn ends with "💳 Account quota reached — <provider> rejected this request because the account's quota or credits are exhausted. Add credit, renew the plan, or raise the spending limit, then try again."
 The reply may also include redacted provider details, such as which spending budget was exhausted.
-The `agent_error` log line records the redacted error `repr` and carries `error_code` `quota_exhausted`.
+The `agent_error` log line carries `error_code` `quota_exhausted`.
 
 ## Stalled Streams
 
@@ -3249,7 +3249,11 @@ Users can change that per thread or per room, and the most specific choice wins:
 5. The entity's configured model.
 
 Thread and room overrides name models from the `models:` section and survive restarts.
-A Matrix client's model picker lists the configured models and changes the thread override like `!model`.
+A Matrix client's model picker changes the thread override like `!model`.
+The picker and `!model` only offer and accept models that every joined agent or team you may address can use under the [AI policy for chat](https://docs.mindroom.chat/ai-policy/).
+Selection checks joined agents individually and configured teams as teams.
+An ad hoc team formed for a reply, even from mentions in the opening message, can refuse a model that each member may use separately.
+Choose a model with a tag all participating members allow.
 The picker works in encrypted and unencrypted rooms when at least one agent you may address is joined; teams alone do not qualify.
 It shows each model's key, display name, provider, model ID, icon, and [reasoning levels](#reasoning-levels), never API keys, hosts, local paths, or `extra_kwargs`.
 Catalogs with more than 256 models or over 64 KiB are not offered to the picker; `!model` still works.
@@ -3267,8 +3271,9 @@ Show or switch the model that the agents and teams you may address, and routing,
 !model reset
 ```
 
-`!model` and `!model list` show each thread override with the entities it applies to, plus the available model names.
-The override applies from the next message in the thread, and only to the entities whose `access` admits the user who set it in this room; every other entity keeps its own thread override or room-level model.
+`!model` and `!model list` report overrides for agents, teams, and routing you may address, including eligible workers that are not joined to the room.
+Available model names still depend on the joined responders you may address.
+The override applies from the next message in the thread to the agents, teams, and routing that your access and the chat policy permit, including eligible workers that are not joined to the room.
 During a configured team's turn, the team's thread override also applies to its member agents, because the team's `access` reaches them.
 `!model reset` removes the override only for the entities you may address.
 Other threads and rooms are unaffected.
@@ -3285,6 +3290,8 @@ Show or switch the default model for every agent and team, and for routing, in t
 ```
 
 `!room_model` and `!room_model list` show the current override and available model names to authorized room members.
+A room override must be allowed for chat by every joined responder and every responder configured for the room, including those the room admin cannot address.
+A delegated child that is neither joined nor configured for the room can still inherit that override and may need an explicit model its own chat policy allows.
 Setting and resetting require a Matrix room admin; other users get `❌ Room admin only.`
 `!room_model opus` sets the room's `model` [room setting](https://docs.mindroom.chat/configuration/threads/#room-settings) without modifying `config.yaml`, so it survives restarts and room-alias changes.
 When no MindRoom account in the room may send state events, the command changes nothing and answers `I need moderator rights in this room to change the room model.`
@@ -3311,10 +3318,12 @@ agents:
       - thread_model
 ```
 
-- `thread_model(action="list")` returns every configured model name with its provider, model ID, and any `reasoning` block, and works outside a thread.
-- `thread_model(action="get")` returns an `overrides` map from each entity with an active thread override to its model, plus the available model names; an override naming a model since removed from `models` is ignored and reported under `stale_overrides`.
-- `thread_model(action="switch", model_name=..., when=...)` accepts a configured model name or `name@level` and rejects unknown names with the available list.
+- `thread_model(action="list")` returns each selectable model name with its provider, model ID, and any `reasoning` block, and works outside a thread.
+- `thread_model(action="get")` reports active overrides for the entities the requester may address, including unjoined workers, in `overrides`, and reports overrides for removed models in `stale_overrides`.
+  Available model names still depend on the joined responders the requester may address.
+- `thread_model(action="switch", model_name=..., when=...)` accepts a configured model name or `name@level` and rejects unknown or disallowed choices without changing the saved override.
   `when` is `next-turn` (default), which keeps the current response on its model, or `after-toolcall`, which continues the current response with the new model after the tool call.
+  An immediate switch is refused if the model the reply would actually use, including a budget fallback, is not allowed for chat.
   In a team reply resumed after a tool approval, `after-toolcall` acts like `next-turn`.
 - `thread_model(action="reset")` removes the thread override so room-level selection applies again.
 
@@ -21893,7 +21902,8 @@ The token never leaves the primary: the route sends only to `https://api.github.
 So any page holding a user's session can act on GitHub as that user: with a saved token, within that token's own scopes and repositories, until the token is removed in MindRoom or revoked on GitHub; otherwise within the GitHub App's permissions and installations, until GitHub is disconnected; for `/graphql` neither is limited to one repository.
 Such a page can also replace the saved token, so later calls go out as the account of a token it chose, or remove it, so they fall back to the App connection.
 `GET /api/github/status` reports which of the two calls go out with, and its login, from stored state, without refreshing it or calling GitHub.
-The route's own log lines name the method, the path's kind (such as `/repos/{owner}/{repo}/pulls`), and GitHub's status, never the token or a body; httpx and httpcore may log the full URL, including the repository and query, as they do for every outbound call.
+The route's own log lines name the method, the path's kind (such as `/repos/{owner}/{repo}/pulls`), and GitHub's status, never the token or a body.
+The filters on the standard `httpx` and `httpx2` request logs omit queries process-wide, but these logs can still show the repository path and other transport diagnostics can include URLs or headers.
 `github_pr` reactive triggers created with `triggers_write(action="watch_pr", ...)`—whether poll-backed or webhook-nudged—reuse the same owner-scoped credential resolution on the primary: they authenticate with the trigger owner's own `github_user_token` or GitHub App OAuth connection—never another user's credentials or a process environment token—fail closed when a saved personal access token is unreadable, and fall back to anonymous public requests only when neither is configured.
 Their outbound ETag REST polls stay pinned to `https://api.github.com` with at most 3 same-host redirects (no userinfo or non-default port), webhook-nudged watches recheck their bound webhook source grant fail-closed without falling back to periodic polling, and observed PR facts are delivered inside `<untrusted_event_data>` boundaries only to Matrix rooms and agents the trigger owner is authorized to address.
 Turn restrictions are enforced before tool approval and execution, independently of requester identity. External watch turns deny automation writes, and sources can add denials (Slack watches also deny Slack writes). Queued deliveries retain their original denials if a plugin reloads.
@@ -32047,13 +32057,14 @@ A call stopped together with its turn logs `error_type` `CancelledError`.
 | `tool_name` | Name of the tool function |
 | `agent_name` | Agent that made the call, or `null` |
 | `error_type` | Class name of the error the tool raised |
-| `error_message` | The error's message, with credentials redacted |
+| `error_message` | A Code Mode or opt-out summary, a safe label (such as `HTTPError (HTTP 429)` for a local arXiv error), or the exception class. |
 | `duration_ms` | Milliseconds from the call's start until it failed |
 | `correlation_id` | ID shared by the tool calls that answer one message |
 | `channel` | `matrix`, `openai_compat`, `headless`, `mcp`, or `null` |
 
 Count it grouped by `tool_name` and alert when one tool fails far more often than usual.
 Failures that share a `correlation_id` came from a single turn, and `error_type` and `error_message` give the cause.
+For an in-process sandbox tool failure, `sandbox_tool_execution_failed` reports the tool and function, `error_type`, `error_shape`, `error_frames`, and any recognized `error_label`, without the exception text.
 For a tool that uses an OAuth connection, also check for [`oauth_credentials_refresh_failed`](#oauth_credentials_refresh_failed) records.
 
 ### `worker_cold_start`
@@ -32173,7 +32184,7 @@ Logged each time an agent's or team's reply fails and the user gets an error mes
 |-------|---------|
 | `agent` | Agent or team name |
 | `error_type` | Class name of the error that ended the reply |
-| `error` | The error's repr, with credentials redacted |
+| `error_shape` | Character, line, and triple-backtick counts and an ASCII flag, without the error text |
 | `error_code` | MindRoom's code for a provider error that its type alone does not tell apart, such as `quota_exhausted` or `missing_api_key`, otherwise `null` |
 | `status_code` | HTTP status of a provider error, `401` for a credential failure MindRoom found before sending a request, or `null` when there is none or the error is not a provider error |
 | `provider` | Provider name of the model route for a provider error, otherwise `null` |
@@ -32211,7 +32222,7 @@ The [heap probe](#memory-growth) reports the primary process's own `rss_bytes`.
 
 When a request to a model under `models` ends, completed or not, MindRoom logs an `LLM usage` event with provider and model identifiers, the `stop_reason` of a reply that finished (`output_limit` or `content_filter` for one the provider cut off), and, when the provider reports usage, input tokens, uncached input tokens, and a cache-read ratio, without prompt content.
 
-To record full provider requests, enable `debug.log_llm_requests`:
+To record provider requests and opt in to selected application log text, enable `debug.log_llm_requests`:
 
 ```yaml
 debug:
@@ -32236,7 +32247,12 @@ Set [`agents.<name>.log_llm_requests: false`](https://docs.mindroom.chat/configu
 Its tool records still show timing and outcome but omit arguments, results, and exception text, including from the `tool_call_failed` warning.
 Tool successes are still recorded only when global request logging is enabled, and a team request omits payloads if any participating agent opts out.
 This setting does not change conversation history or remove existing records, and it does not control ordinary provider retry and fallback warnings or third-party diagnostics.
-Team prompt and reply previews still appear in the `team_prompt_preview` and `team_response_preview` INFO events, and the full text of long team replies still appears in the `team_response_full` DEBUG event.
+The `executing_team_response`, `team_response_completed`, and `team_mode_decided` events normally show only text shapes: character, line, and triple-backtick counts and whether the text is ASCII.
+With `debug.log_llm_requests: true`, those events can show the credential-redacted team prompt, successful terminal reply, or ad hoc mode reasoning instead, only when the current configuration identifies the full team and no member opts out.
+The reply event describes the model turn, not whether its reply was delivered.
+Reply text logging requires a clean final answer from the leader and from every member run that ended, not draft text followed by a tool call that ended the run.
+Ordinary search-input and interactive parser diagnostics remain shape-only regardless of this setting.
+Credential redaction does not make the text safe to share, and these ordinary log events do not use the provider request log's retention settings.
 
 Export `MINDROOM_TIMING=1` before startup to log timing for tool calls and one INFO-level `Dispatch pipeline timing` summary per turn, including `time_to_model_request_ms` and context, queue, payload, agent-build, and model spans.
 A reply whose tool call waited more than 1.5 seconds for a worker to start, or whose worker failed to start, also carries `worker_wait_ms`, the longest such wait, which matches `wait_ms` of that start's [`worker_cold_start`](#worker_cold_start) record; a streamed reply also shows a warmup notice during that wait.
