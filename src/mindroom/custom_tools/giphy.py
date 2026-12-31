@@ -8,7 +8,7 @@ from uuid import uuid4
 import httpx
 
 from mindroom.llm.media import Image
-from mindroom.logging_config import get_logger
+from mindroom.logging_config import get_logger, text_shape
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.tool_function import ToolValue
 
@@ -77,8 +77,13 @@ class GiphyTools(Toolkit):
                 return ToolValue(content=f"Found {len(gif_urls)} GIF(s): {gif_urls}", images=tuple(images))
             return ToolValue(content="No gifs found")
         except httpx.HTTPStatusError as exc:
-            logger.exception("Giphy HTTP error", status_code=exc.response.status_code)
+            logger.error(  # noqa: TRY400 - the exception includes the query URL
+                "Giphy HTTP error",
+                status_code=exc.response.status_code,
+                error_type=type(exc).__name__,
+                query_shape=text_shape(query),
+            )
             return ToolValue(content=f"HTTP error occurred: {exc.response.status_code}")
         except Exception as exc:
-            logger.exception("Giphy search error")
+            logger.error("Giphy search error", error_type=type(exc).__name__, query_shape=text_shape(query))  # noqa: TRY400
             return ToolValue(content=f"An error occurred: {exc}")

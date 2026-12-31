@@ -56,7 +56,7 @@ from mindroom.config.yaml_includes import load_yaml_config_source
 from mindroom.constants import EXECUTION_ENV_TOOL_NAMES
 from mindroom.credentials.manager import CredentialsManager, get_runtime_credentials_manager, load_scoped_credentials
 from mindroom.file_access import agent_file_access
-from mindroom.logging_config import get_logger
+from mindroom.logging_config import exception_log_fields, exception_log_label, get_logger
 from mindroom.media_delivery import view_agent_image
 from mindroom.oauth.providers import OAuthConnectionRequired, oauth_connection_required_payload
 from mindroom.runtime_env_policy import (
@@ -1502,7 +1502,8 @@ async def _invoke_resolved_entrypoint(
                 "sandbox_tool_execution_failed",
                 tool_name=prepared.tool_name,
                 function_name=prepared.function_name,
-                exc_info=True,
+                error_label=exception_log_label(exc),
+                **exception_log_fields(exc),
             )
             return ExecuteResponse(
                 ok=False,

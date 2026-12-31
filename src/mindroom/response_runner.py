@@ -447,6 +447,9 @@ class _TeamResponseRequest:
 
     member_names: tuple[str, ...]
     team_mode: str
+    # The original kind, before the lock or payload preparation can see a different configuration.
+    configured_team_name: str | None = None
+    allow_text_logs: bool = True
 
 
 @dataclass(frozen=True)
@@ -1931,7 +1934,12 @@ class ResponseRunner:
         team = config.teams.get(self.deps.agent_name)
         if team is None:
             return await self.generate_response(request)
-        return await self.generate_team_response_helper(request, member_names=team.agents, team_mode=team.mode)
+        return await self.generate_team_response_helper(
+            request,
+            member_names=team.agents,
+            team_mode=team.mode,
+            configured_team=True,
+        )
 
     async def generate_team_response_helper(
         self,
@@ -1939,11 +1947,18 @@ class ResponseRunner:
         *,
         member_names: Sequence[str],
         team_mode: str,
+        configured_team: bool = False,
+        allow_text_logs: bool = True,
     ) -> SourceFate:
         """Generate a team response of ``member_names`` with lifecycle locking and queued-message state."""
         return await self._run_team_turn(
             request,
-            _TeamResponseRequest(member_names=tuple(member_names), team_mode=team_mode),
+            _TeamResponseRequest(
+                member_names=tuple(member_names),
+                team_mode=team_mode,
+                configured_team_name=self.deps.agent_name if configured_team else None,
+                allow_text_logs=allow_text_logs,
+            ),
         )
 
     async def deliver_fixed_reply(self, request: ResponseRequest, reply: FixedReply) -> SourceFate:
@@ -2311,6 +2326,7 @@ class ResponseRunner:
                     self.deps.runtime.config,
                     self.deps.runtime_paths,
                     fallback_mode=fallback_mode,
+                    allow_text_logs=team.allow_text_logs and team.configured_team_name is None,
                 )
             return replace(team, team_mode=mode.value)
         return team
@@ -2416,6 +2432,7 @@ class ResponseRunner:
             configured_team_name=configured_team_name,
             response_sender_id=self.deps.matrix_full_id,
             allow_standalone_no_report=request.silent_schedule is not None,
+            allow_text_logs=team.allow_text_logs and team.configured_team_name == configured_team_name,
         )
         # Team entries refine entity_label to the materialized team label and
         # append the knowledge-availability enrichment before the turn runs.

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
-from mindroom.logging_config import get_logger
+from mindroom.logging_config import get_logger, text_shape
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.declarations import (
     ConfigField,
@@ -204,10 +204,10 @@ class _ExaTools(Toolkit):
             if self.show_results:
                 logger.info(f"{event}_results", results=serialized)
         except (TimeoutError, self._timeout_error_cls) as exc:
-            logger.exception(f"{event}_timeout", timeout=self.timeout, error=str(exc))
+            logger.error(f"{event}_timeout", timeout=self.timeout, error_type=type(exc).__name__)  # noqa: TRY400
             return f"Error: {exc}"
         except Exception as exc:
-            logger.exception(f"{event}_failed")
+            logger.error(f"{event}_failed", error_type=type(exc).__name__)  # noqa: TRY400
             return f"Error: {exc}"
         else:
             return serialized
@@ -283,7 +283,7 @@ class _ExaTools(Toolkit):
         kwargs = {key: value for key, value in kwargs.items() if value is not None}
         return self._run_lookup(
             "exa_search",
-            {"query": query},
+            {"query_shape": text_shape(query)},
             lambda: self.exa.search_and_contents(query, **kwargs),
         )
 
@@ -318,7 +318,7 @@ class _ExaTools(Toolkit):
 
         return self._run_lookup(
             "exa_answer",
-            {"query": query},
+            {"query_shape": text_shape(query)},
             lambda: self.exa.answer(query=query, **answer_kwargs),
             serializer=_serialize_answer,
         )
@@ -357,7 +357,11 @@ class _ExaTools(Toolkit):
     def exa_research(self, instructions: str, output_schema: dict[str, Any] | None = None) -> str:
         """Perform deep research on `instructions` with optional `output_schema` JSON schema and return JSON data and citations."""
         try:
-            logger.debug("exa_research_create_run", instructions=instructions, has_schema=output_schema is not None)
+            logger.debug(
+                "exa_research_create_run",
+                instructions_shape=text_shape(instructions),
+                has_schema=output_schema is not None,
+            )
             create_kwargs: dict[str, Any] = {
                 "query": instructions,
                 "effort": _RESEARCH_MODEL_EFFORT.get(self.research_model, self.research_model),
@@ -374,13 +378,13 @@ class _ExaTools(Toolkit):
             result = self._serialize_research_run(terminal_run)
             if self.show_results and "error" not in result:
                 logger.info("exa_research_completed", run_id=run_id)
-        except (TimeoutError, self._timeout_error_cls):
+        except (TimeoutError, self._timeout_error_cls) as exc:
             error_msg = "Research task timed out"
-            logger.exception("exa_research_timeout")
+            logger.error("exa_research_timeout", error_type=type(exc).__name__)  # noqa: TRY400
             return json.dumps({"error": error_msg}, indent=4)
         except Exception as exc:
             error_msg = f"Research failed: {exc}"
-            logger.exception("exa_research_failed", error=str(exc))
+            logger.error("exa_research_failed", error_type=type(exc).__name__)  # noqa: TRY400
             return json.dumps({"error": error_msg}, indent=4)
         else:
             return json.dumps(result, indent=4)

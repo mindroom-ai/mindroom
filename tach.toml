@@ -2046,6 +2046,7 @@ depends_on = [
     "mindroom.hooks.context",
     "mindroom.hooks.types",
     "mindroom.usage.turn_storage",
+    "mindroom.logging_config",
 ]
 visibility = ["mindroom.bot"]
 
@@ -7121,6 +7122,7 @@ depends_on = [
     "mindroom.turn_origin",
     "mindroom.cancellation",
     "mindroom.memory.functions",
+    "mindroom.logging_config",
 ]
 visibility = [
     "mindroom.bot",
@@ -7412,6 +7414,7 @@ depends_on = [
     "mindroom.hooks.enrichment",
     "mindroom.usage.turn",
     "mindroom.usage.turn_storage",
+    "mindroom.teams.logging",
 ]
 visibility = [
     "mindroom.headless_runtime.team",
@@ -7449,6 +7452,7 @@ depends_on = [
     "mindroom.providers.registry",
     "mindroom.teams.spec",
     "mindroom.logging_config",
+    "mindroom.teams.logging",
 ]
 visibility = [
     "mindroom.response_runner",
@@ -7459,6 +7463,11 @@ visibility = [
     "mindroom.turn_policy",
     "mindroom.turns.dispatch",
 ]
+
+[[modules]]
+path = "mindroom.teams.logging"
+depends_on = ["mindroom.ai_policy", "mindroom.llm", "mindroom.logging_config", "mindroom.redaction"]
+visibility = ["mindroom.teams", "mindroom.teams.formation"]
 
 [[modules]]
 path = "mindroom.teams.legacy_team_presentation"
@@ -19773,6 +19782,7 @@ depends_on = [
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
     "mindroom.tool_system.native_helpers",
+    "mindroom.logging_config",
 ]
 
 [[modules]]

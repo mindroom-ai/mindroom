@@ -959,7 +959,7 @@ A request that OpenAI, Anthropic, Gemini, or Moonshot refuses because the accoun
 Neither a proxy's HTTP `400` budget refusal nor an HTTP `402 Payment Required` response is retried.
 If no eligible fallback answers, the turn ends with "💳 Account quota reached — <provider> rejected this request because the account's quota or credits are exhausted. Add credit, renew the plan, or raise the spending limit, then try again."
 The reply may also include redacted provider details, such as which spending budget was exhausted.
-The `agent_error` log line records the redacted error `repr` and carries `error_code` `quota_exhausted`.
+The `agent_error` log line carries `error_code` `quota_exhausted`.
 
 ## Stalled Streams
 

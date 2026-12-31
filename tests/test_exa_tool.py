@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import Any
+from unittest.mock import Mock
 
+import pytest
 from exa_py import ExaTimeoutError
 from exa_py.agent.types import AgentError, AgentGroundingCitation, AgentGroundingEntry, AgentOutput, AgentRun
+from structlog.testing import capture_logs
 
 from mindroom.tools import exa as exa_module
-
-if TYPE_CHECKING:
-    import pytest
 
 
 class _FakeAgentRuns:
@@ -269,3 +269,41 @@ def test_exa_lookup_actions_option_whitelists_and_toggle_narrowing(monkeypatch: 
         enable_answer=False,
     )
     assert list(none_enabled.functions) == []
+
+
+@pytest.mark.parametrize("show_results", [False, True], ids=["default", "opt-in"])
+def test_exa_search_logs_raw_results_only_when_opted_in(
+    monkeypatch: pytest.MonkeyPatch,
+    show_results: bool,
+) -> None:
+    """Only the opt-in result record may echo the query; start and error records omit it."""
+    query = "invented-exa-query"
+    result = SimpleNamespace(url="https://example.com", title=None, author=None, published_date=None, text=query)
+    search = Mock(side_effect=[SimpleNamespace(results=[result]), ExaTimeoutError(query), RuntimeError(query)])
+    client = Mock(search_and_contents=search)
+    monkeypatch.setattr(
+        exa_module,
+        "_require_exa",
+        lambda: exa_module._ExaImports(exa_cls=Mock(return_value=client), timeout_error_cls=ExaTimeoutError),
+    )
+    make_toolkit = exa_module.exa_tools()
+    toolkit = make_toolkit(api_key="test-key", show_results=True) if show_results else make_toolkit(api_key="test-key")
+
+    with capture_logs() as logs:
+        output, timeout, failure = (toolkit.exa_lookup("search", query=query) for _ in range(3))
+
+    assert json.loads(output) == [{"url": "https://example.com", "text": query}]
+    assert timeout == failure == f"Error: {query}"
+    assert [call.args for call in search.call_args_list] == [(query,)] * 3
+    timed_out = {"event": "exa_search_timeout", "log_level": "error", "timeout": 30, "error_type": "ExaTimeoutError"}
+    failed = {"event": "exa_search_failed", "log_level": "error", "error_type": "RuntimeError"}
+    if show_results:
+        start = {
+            "event": "exa_search",
+            "log_level": "info",
+            "query_shape": {"chars": len(query), "lines": 1, "triple_backticks": 0, "ascii": True},
+        }
+        result_log = {"event": "exa_search_results", "log_level": "info", "results": output}
+        assert logs == [start, result_log, start, timed_out, start, failed]
+    else:
+        assert logs == [timed_out, failed]

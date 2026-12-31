@@ -11,6 +11,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
@@ -30,6 +31,7 @@ from aiohttp import web
 from crawl4ai.models import CrawlResult, MarkdownGenerationResult
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import async_playwright
+from structlog.testing import capture_logs
 
 import mindroom.tool_system.plugins as plugins_module
 
@@ -783,6 +785,20 @@ def test_crawl4ai_tool_rejects_private_url_before_crawl(monkeypatch: pytest.Monk
         tool.crawl4ai_crawl("http://127.0.0.1:8000/private")
 
     assert exc_info.value.reason == "private_address"
+
+
+def test_crawl4ai_logs_the_unavailable_content_filter_import(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A missing optional filter names the import but does not prevent a crawl without it."""
+    module = "crawl4ai.content_filter_strategy"
+    monkeypatch.setitem(sys.modules, module, None)
+    tool = crawl4ai_tools()(runtime_paths=_CRAWL4AI_RUNTIME_PATHS)
+
+    with capture_logs() as logs:
+        assert "markdown_generator" not in tool._build_config("invented search")
+
+    [warning] = [log for log in logs if log["event"] == "crawl4ai_content_filter_unavailable"]
+    assert (warning["error_type"], warning["import_name"]) == ("ModuleNotFoundError", module)
+    assert {"error_message", "exc_info"}.isdisjoint(warning)
 
 
 def _crawl_result(raw_markdown: str, *, fit_markdown: str | None = None) -> CrawlResult:
