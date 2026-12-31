@@ -804,7 +804,7 @@ class ResponsesStream:
                 return events
         return []
 
-    def _output_item(self, event: ResponsesEvent, *, done: bool) -> list[StreamEvent]:  # noqa: C901, PLR0911
+    def _output_item(self, event: ResponsesEvent, *, done: bool) -> list[StreamEvent]:  # noqa: C901, PLR0911, PLR0912
         """Track an output item as it starts, or buffer the raw item at completion for possible replay."""
         if not isinstance(item := event.get("item"), Mapping):
             return []
@@ -816,6 +816,11 @@ class ResponsesStream:
             if self._video_items.setdefault(index, key) != key:
                 raise client_video_protocol_error(self.provider)
             return [StreamProgress(produced_work=True)]
+        if self.client_video == "capture" and index is not None and index >= 0:
+            if kind == "function_call":
+                self._items[index] = dict(item)
+            else:
+                self._items.pop(index, None)
         if not done and isinstance(kind, str) and kind not in _MODEL_ITEM_TYPES:
             return [hosted_tool_started(kind)]
         if self.client_video == "capture":
@@ -855,7 +860,7 @@ class ResponsesStream:
                 ready.append(ToolCallReady(call))
         return ready
 
-    def _end(self, response: Mapping[str, Any]) -> None:
+    def _end(self, response: Mapping[str, Any]) -> None:  # noqa: C901 - private capture or ordinary replay
         """Record what the ended response says about its turn.
 
         A completed and an incomplete response both end the turn, and ``responses_stop_reason`` reads its stop from the
@@ -885,6 +890,9 @@ class ResponsesStream:
             ):
                 raise client_video_protocol_error(self.provider)
             self.video_output = [dict(item) for item in selected]
+            if responses_stop_reason(parts) == "output_limit":
+                # A cutoff can omit trailing function items that had already started streaming.
+                self.video_output.extend(self._items[index] for index in sorted(self._items) if index >= len(selected))
             return
         if response_id := response.get("id"):
             parts.provider_data["response_id"] = response_id
@@ -926,12 +934,17 @@ class ResponsesStream:
         """Return the finished turn; private captures reach this only after validation and classification."""
         parts = self.parts
         parts.content = "".join(self._content) or None
-        if self.client_video == "capture" and parts.status == "completed":
+        cut_off = responses_stop_reason(parts) == "output_limit"
+        if self.client_video == "capture" and (parts.status == "completed" or cut_off):
             output = self.video_output
-            self._terminal_refusal(output)
-            parts.content = output_text(output) or None
+            if not cut_off:
+                self._terminal_refusal(output)
+                parts.content = output_text(output) or None
+            # The cutoff policy needs only call identities; JSON null cannot be dispatched as an argument object.
             parts.tool_calls = [
-                _function_call(item, item["arguments"]) for item in output if item["type"] == "function_call"
+                _function_call(item, "null" if cut_off else item["arguments"])
+                for item in output
+                if item["type"] == "function_call"
             ]
         else:
             parts.tool_calls = [self._completed_calls[index] for index in sorted(self._completed_calls)]

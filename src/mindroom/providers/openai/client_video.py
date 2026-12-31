@@ -407,6 +407,7 @@ def validate_video_batch(  # noqa: C901, PLR0912 - validate the whole batch atom
     provider: str,
     *,
     completed: bool,
+    cut_off: bool,
 ) -> list[_LocalCall]:
     """Validate local owners and replayable assistant items before any local read or handoff."""
     native = any(map(is_client_video_item, output))
@@ -421,7 +422,7 @@ def validate_video_batch(  # noqa: C901, PLR0912 - validate the whole batch atom
         kind = item.get("type")
         if not isinstance(kind, str) or (kind in _OUTPUTS and is_client_video_item(item)):
             raise client_video_protocol_error(provider)
-        local = completed and _local_call(item)
+        local = (completed or cut_off) and _local_call(item)
         for key, seen in (("id", item_ids), ("call_id", call_ids)) if local else (("id", item_ids),):
             value = item.get(key)
             if value is None and not local:
@@ -439,8 +440,10 @@ def validate_video_batch(  # noqa: C901, PLR0912 - validate the whole batch atom
             raise client_video_protocol_error(provider, "The model exceeded the client video batch call limit.")
         if kind == "function_call":
             if (
-                item.get("status") not in (None, "completed")
-                or not isinstance(item.get("arguments"), str)
+                (
+                    completed
+                    and (item.get("status") not in (None, "completed") or not isinstance(item.get("arguments"), str))
+                )
                 or not isinstance(item.get("name"), str)
                 or not item["name"].strip()
                 or (item.get("namespace") is not None and not isinstance(item["namespace"], str))

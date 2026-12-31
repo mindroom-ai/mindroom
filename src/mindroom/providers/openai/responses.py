@@ -789,6 +789,7 @@ class ResponsesAdapter:
                 sources,
                 provider,
                 completed=accumulator.parts.status == "completed",
+                cut_off=responses_stop_reason(accumulator.parts) == "output_limit",
             )
             if not calls:
                 break

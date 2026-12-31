@@ -11,7 +11,8 @@ import httpx
 import httpx2
 import pytest
 
-from mindroom.agent_loop.model_loop import NO_HOOKS
+from mindroom.agent_loop.model_loop import NO_HOOKS, LoopHooks
+from mindroom.agent_loop.output_limit import OutputLimitPolicy
 from mindroom.agent_loop.run import resume_agent, run_agent
 from mindroom.agent_loop.spec import AgentSpec
 from mindroom.ai_policy import AIPolicyError
@@ -406,6 +407,83 @@ async def test_video_offer_does_not_limit_an_ordinary_batch(tmp_path: Path) -> N
         ),
     )
     assert [call["call_id"] for call in turn.message.tool_calls or ()] == ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call_source", "correct"),
+    [("stream", True), ("terminal", True), ("both", True), pytest.param("both", False, id="without-policy")],
+)
+async def test_video_offer_preserves_ordinary_output_limit_correction(
+    tmp_path: Path,
+    call_source: str,
+    correct: bool,
+) -> None:
+    """A cut-off function is answered without running it, even after the model has sent text."""
+    text = "I will write the report."
+    partial = '{"content":"the unfinished report'
+    call = dict(_function(), name="write_file", arguments=partial, status="incomplete")
+    response = {
+        "status": "incomplete",
+        "incomplete_details": {"reason": "max_output_tokens"},
+        "output": [_answer(text), *([] if call_source == "stream" else [call])],
+        "usage": {"input_tokens": 10, "output_tokens": 20},
+    }
+    frames: list[dict[str, Any]] = [{"type": "response.output_text.delta", "delta": text}]
+    if call_source != "terminal":
+        frames.extend(
+            [
+                {
+                    "type": "response.output_item.added",
+                    "output_index": 1,
+                    "item": dict(call, arguments="", status="in_progress"),
+                },
+                {"type": "response.function_call_arguments.delta", "output_index": 1, "delta": partial},
+            ],
+        )
+    frames.append({"type": "response.incomplete", "response": response})
+    bodies: list[dict[str, Any]] = []
+
+    def write_file(content: str = "") -> str:
+        """Write the report."""
+        pytest.fail(f"Cut-off call unexpectedly executed: {content}")
+
+    def respond(request: SentRequest) -> httpx.Response:
+        bodies.append(body := json.loads(request.content))
+        assert offered_video_ids(body) == ["vid_0_0"]
+        return sse_response(frames, named=True) if len(bodies) == 1 else _reply([_answer("Done")], 2)
+
+    model = pipeline_provider(video_adapter(tmp_path, respond, "video-ordinary-output-limit"))
+    agent = AgentSpec(id="code", name="Code", model=model, system_messages=(), toolkits=(toolkit(write_file),))
+    _, record = await collect(
+        run_agent(
+            agent,
+            [Message(role="user", videos=[Video(content=b"original")])],
+            ctx=context(),
+            persist=None,
+            request_template=ModelRequest(messages=()),
+            hooks=LoopHooks(answer_tool_calls=OutputLimitPolicy().answer_tool_calls) if correct else NO_HOOKS,
+        ),
+    )
+    assert (record.content, len(bodies)) == (f"{text}\n\nDone", 2)
+    [replayed, correction] = bodies[1]["input"][-2:]
+    assert (replayed["name"], replayed["arguments"]) == ("write_file", "{}")
+    assert correction["call_id"] == replayed["call_id"] == "call_lookup"
+    expected = "none of its tool calls ran" if correct else "not a valid JSON object"
+    assert expected in correction["output"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["native", "invalid_function"])
+async def test_video_offer_rejects_invalid_cutoff_batches(tmp_path: Path, kind: str) -> None:
+    """The normal cutoff correction cannot release a native or malformed ordinary call."""
+    item = _frame_call("vid_0_0") if kind == "native" else dict(_function(), call_id=[], arguments=None)
+    response = {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}, "output": [item]}
+    reply = sse_response([{"type": "response.incomplete", "response": response}], named=True)
+    adapter = video_adapter(tmp_path, lambda _: reply, "video-invalid-cutoff")
+    with pytest.raises(ProviderError, match="invalid client video batch") as caught:
+        await complete(adapter, ModelRequest(messages=[Message(role="user", videos=[Video(content=b"original")])]))
+    assert caught.value.__cause__ is caught.value.__context__ is None
 
 
 @pytest.mark.asyncio
@@ -907,7 +985,14 @@ async def test_followup_error_cannot_echo_samples_or_restart_committed_work(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("terminal", "stop"),
-    [("reason", "incomplete"), ("status", "incomplete"), ("known", "output_limit"), ("text", None), ("tool", None)],
+    [
+        ("reason", "incomplete"),
+        ("status", "incomplete"),
+        ("known", "output_limit"),
+        ("cutoff_tool", "output_limit"),
+        ("text", None),
+        ("tool", None),
+    ],
 )
 async def test_video_terminal_output_does_not_echo_samples(
     tmp_path: Path,
@@ -932,8 +1017,10 @@ async def test_video_terminal_output_does_not_echo_samples(
             return _reply([dict(_function(), arguments=json.dumps({"path": sample}))], 2)
         response = {
             "status": sample if terminal == "status" else "incomplete",
-            "incomplete_details": {"reason": {"reason": sample, "known": "max_output_tokens"}.get(terminal)},
-            "output": [],
+            "incomplete_details": {"reason": sample if terminal == "reason" else "max_output_tokens"},
+            "output": [dict(_function(), arguments=f'{{"path":"{sample}', status="incomplete")]
+            if terminal == "cutoff_tool"
+            else [],
         }
         return sse_response(
             [
@@ -955,6 +1042,9 @@ async def test_video_terminal_output_does_not_echo_samples(
     assert turn.stop_reason == stop
     assert turn.raw_stop_reason is None
     assert turn.message.reasoning_content is None
+    if terminal == "cutoff_tool":
+        [call] = turn.message.tool_calls or []
+        assert (call["call_id"], call["function"]["arguments"]) == ("call_lookup", "null")
     assert sample not in repr(events)
 
 

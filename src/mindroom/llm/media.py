@@ -550,6 +550,7 @@ def ready_view_receipt(content: str | list[Any] | None) -> dict[str, Any] | None
 
 __all__ = [
     "IMAGE_HEADER_BYTES",
+    "INLINE_TOOL_VIDEO_VIEW_KEY",
     "MEDIA_MIME_FAMILIES",
     "VIEWED_IMAGE_ID_PREFIX",
     "VIEWED_VIDEO_ID_PREFIX",
