@@ -9,7 +9,7 @@ import os
 import shutil
 import sys
 import threading
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -65,8 +65,8 @@ class _Agent:
 class _Service:
     """A worker service speaking CDP through one bridge."""
 
-    def __init__(self, runtime: WorkerComputerRuntime) -> None:
-        self.bridge = AgentBrowserBridge(runtime, self._arrive, poll_seconds=0.05)
+    def __init__(self, runtime: WorkerComputerRuntime, *, poll_seconds: float) -> None:
+        self.bridge = AgentBrowserBridge(runtime, self._arrive, poll_seconds=poll_seconds)
         self.messages: list[dict[str, Any]] = []
         self._arrived = asyncio.Event()
         self._last_id = 0
@@ -112,8 +112,8 @@ class _Service:
 
 
 @asynccontextmanager
-async def _connected(runtime: WorkerComputerRuntime) -> AsyncIterator[_Service]:
-    service = _Service(runtime)
+async def _connected(runtime: WorkerComputerRuntime, *, poll_seconds: float = 0.05) -> AsyncIterator[_Service]:
+    service = _Service(runtime, poll_seconds=poll_seconds)
     tasks = [asyncio.create_task(service.bridge.follow()), asyncio.create_task(service.bridge.send())]
     try:
         yield service
@@ -336,13 +336,30 @@ async def test_taking_control_again_keeps_the_lease_it_holds(agent: _Agent) -> N
 async def test_a_dead_display_stops_input_before_the_computer_stops(agent: _Agent) -> None:
     """Input is checked against the Computer itself, so a display that died refuses it before the stop reaches the lease."""
     page = cast("Page", agent.shown)
-    async with _connected(agent.runtime) as service:
+    runtime = agent.runtime
+    # Keep the initial page attached and stop the display watcher before simulating display death.
+    async with _connected(runtime, poll_seconds=float("inf")) as service:
         assert await service.event("MindRoom.page") == {"page": True}
         await service.call("MindRoom.takeControl")
+        assert await service.event("MindRoom.control") == {"held": True}
         await _click(service, page, "#field")
-        cast("FakeDisplay", agent.runtime.display).alive = False
+        monitor = runtime._monitor
+        assert monitor is not None
+        monitor.cancel()
+        with suppress(asyncio.CancelledError):
+            await monitor
+        runtime._monitor = None
+
+        cdp, lease = service.bridge._cdp, service.bridge._lease
+        assert cdp is not None
+        assert lease is not None
+        assert not lease.is_set()
+        cast("FakeDisplay", runtime.display).alive = False
         assert "control" in await service.refused("Input.insertText", {"text": "late"})
         assert await page.input_value("#field") == ""
+        assert service.bridge._cdp is cdp
+        assert service.bridge._lease is lease
+        assert not lease.is_set()
 
 
 @pytest.mark.asyncio
