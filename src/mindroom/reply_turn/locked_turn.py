@@ -374,6 +374,7 @@ class LockedTurns:
                         execution_identity=execution_identity,
                         team_name=team_name,
                         source=source,
+                        handoff_author_id=origin.handoff_author_id,
                     )
                 except (MemoryPolicyError, MemoryBackendUnavailableError):
                     self._report_memory_failure(selector)

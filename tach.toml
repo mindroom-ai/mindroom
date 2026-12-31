@@ -7728,6 +7728,7 @@ visibility = [
     "mindroom.history.conversation_text",
     "mindroom.listening.turn",
     "mindroom.coalescing.batch",
+    "mindroom.memory.prompting",
 ]
 
 [[modules]]
@@ -7997,7 +7998,12 @@ visibility = ["mindroom.memory._backend"]
 
 [[modules]]
 path = "mindroom.memory.prompting"
-depends_on = ["mindroom.prompt_rendering.templates", "mindroom.tool_system.events", "mindroom.redaction"]
+depends_on = [
+    "mindroom.prompt_message_tags",
+    "mindroom.prompt_rendering.templates",
+    "mindroom.tool_system.events",
+    "mindroom.redaction",
+]
 visibility = [
     "mindroom.memory.auto_flush",
     "mindroom.memory.functions",
