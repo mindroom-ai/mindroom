@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from typing import TYPE_CHECKING, Any, override
 
@@ -21,7 +22,7 @@ from mindroom.history.request_messages import build_resume_request
 from mindroom.history.summary_fork import compaction_fork_request
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.live_vision import LiveVision
-from mindroom.llm.media import Image, Video
+from mindroom.llm.media import Audio, Image, Video
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     DeferredTools,
@@ -38,7 +39,7 @@ from mindroom.llm.provider import (
 )
 from mindroom.llm.runs import RunRecord
 from mindroom.providers import model_http_client, registry
-from mindroom.providers.openai import responses_wire
+from mindroom.providers.openai import client_video, responses_wire
 from mindroom.tool_system.runtime_context import live_config_context
 from tests.agent_loop.helpers import collect, context, gated, toolkit
 from tests.providers.golden_support import httpx2_transport, pipeline_provider, responses_events, sse_response
@@ -613,9 +614,10 @@ async def test_video_budget_survives_an_ordinary_function_handoff(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A turn with eight reads can hand off a function, but receives only one final grace batch."""
+    """A turn can read 64 times across a function handoff, then receives only one grace batch."""
     bodies: list[dict[str, Any]] = []
     reads: list[bytes] = []
+    limits: list[int] = []
     executed: list[str] = []
 
     def lookup() -> str:
@@ -623,31 +625,73 @@ async def test_video_budget_survives_an_ordinary_function_handoff(
         executed.append("lookup")
         return "found-value"
 
-    async def read(data: bytes, *_args: object, **_kwargs: object) -> str:
+    async def read(data: bytes, *_args: object, limit: int) -> str:
         reads.append(data)
+        limits.append(limit)
         return "Unavailable test metadata"
 
     def respond(request: SentRequest) -> httpx.Response:
         bodies.append(body := json.loads(request.content))
         post = len(bodies)
         (ref,) = offered_video_ids(body)
-        if post == 1:
-            return _reply([video_metadata_call(ref, f"vmc_{i}", f"call_{i}") for i in range(8)], post)
         if post == 2:
             return _reply([_function()], post)
-        assert "found-value" in json.dumps(body)
-        return _reply([video_metadata_call(ref, f"vmc_retry_{post}", f"call_retry_{post}")], post)
+        if post > 2:
+            assert "found-value" in json.dumps(body)
+        count = 16 if post <= 5 else 1
+        return _reply([video_metadata_call(ref, f"vmc_{post}_{i}", f"call_{post}_{i}") for i in range(count)], post)
 
-    monkeypatch.setattr("mindroom.providers.openai.client_video._read_video", read)
+    monkeypatch.setattr(client_video, "_MAX_EXCHANGE_BYTES", 64 * 1024)
+    monkeypatch.setattr(client_video, "_read_video", read)
     model = pipeline_provider(video_adapter(tmp_path, respond, "video-budget"))
     agent = AgentSpec(id="code", name="Code", model=model, system_messages=(), toolkits=(toolkit(lookup),))
     with pytest.raises(ProviderError, match="did not finish within the client video budget"):
         await _inspect(agent)
-    assert len(bodies) == 4
+    assert len(bodies) == 7
     assert executed == ["lookup"]
-    assert reads == [b"original"] * 8
+    assert reads == [b"original"] * 64
+    assert limits[0] > limits[1]
+    assert limits[16] > limits[15]
     assert "Unavailable test metadata" not in json.dumps(bodies[2])
-    assert "client video budget is exhausted" in json.dumps(bodies[3])
+    assert "client video budget is exhausted" in json.dumps(bodies[6])
+
+
+@pytest.mark.asyncio
+async def test_video_audio_budget_counts_ordinary_prefix_and_private_replay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject just the result that crosses the total decoded-audio cap, and allow a narrower read."""
+    monkeypatch.setattr(client_video, "_MAX_DECODED_AUDIO_BYTES", 64)
+    lengths = iter((33, 16, 17, 16))
+    posts = []
+
+    async def read(*_args: object, **_kwargs: object) -> dict[str, Any]:
+        data = base64.b64encode(b"a" * next(lengths)).decode("ascii")
+        return {"audio": {"start_seconds": 0.0, "audio_url": f"data:audio/wav;base64,{data}"}}
+
+    def respond(request: SentRequest) -> httpx.Response:
+        posts.append(body := json.loads(request.content))
+        post = len(posts)
+        (ref,) = offered_video_ids(body)
+        if post <= 4:
+            call = _frame_call(ref) | {"id": f"vrc_{post}", "call_id": f"call_{post}", "modalities": ["audio"]}
+            call.pop("frames")
+            return _reply([call], post)
+        return _reply([_answer("Done")], post)
+
+    monkeypatch.setattr(client_video, "_read_video", read)
+    adapter = video_adapter(tmp_path, respond, "video-audio-budget")
+    prompt = Message(role="user", audio=[Audio(content=b"b" * 32)], videos=[Video(content=b"original")])
+    reply = await complete(adapter, ModelRequest(messages=[prompt]))
+    assert reply.content == "Done"
+    outputs = [item["output"] for item in posts[-1]["input"] if item.get("type") == "video_read_call_output"]
+    assert len(outputs) == 4
+    for output in outputs[::2]:
+        assert isinstance(output, str)
+        assert "shorter interval" in output
+    for output in outputs[1::2]:
+        assert base64.b64decode(output["audio"]["audio_url"].split(",")[1]) == b"a" * 16
 
 
 @pytest.mark.asyncio
@@ -684,6 +728,7 @@ async def test_exhausted_video_is_not_offered_after_an_ordinary_handoff(
         assert "found-value" in json.dumps(body)
         return _reply([_answer("Done")], posts)
 
+    monkeypatch.setattr("mindroom.providers.openai.client_video._MAX_CALLS", 8)
     monkeypatch.setattr("mindroom.providers.openai.client_video._read_video", read)
     model = pipeline_provider(video_adapter(tmp_path, respond, "video-exhausted"))
     agent = AgentSpec(id="code", name="Code", model=model, system_messages=(), toolkits=(toolkit(lookup),))

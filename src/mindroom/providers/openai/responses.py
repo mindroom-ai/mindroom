@@ -55,6 +55,7 @@ from mindroom.providers.openai.adapter_common import (
 )
 from mindroom.providers.openai.chat_wire import SDK_OPTION_KEYS
 from mindroom.providers.openai.client_video import (
+    VideoExchangeBudget,
     answer_video_batch,
     client_video_protocol_error,
     echoes_video_sample,
@@ -743,6 +744,12 @@ class ResponsesAdapter:
         usage = None
         request_tokens: list[TokenCounts] = []
         provider = self.identity.provider
+        spend = VideoExchangeBudget()
+        if sources and not spend.accept(kwargs["input"]):
+            raise client_video_protocol_error(
+                provider,
+                "The client video request already exceeds the inline media limits.",
+            )
         while True:
             accumulator = accumulate()
             body = {**kwargs, "input": [*kwargs["input"], *exchange]} if exchange else kwargs
@@ -776,11 +783,19 @@ class ResponsesAdapter:
             )
             if not calls:
                 break
+            replayed = [
+                replay_safe_compaction(item)
+                for item in output
+                if item.get("type") != "reasoning"
+                or (isinstance(item.get("encrypted_content"), str) and item["encrypted_content"])
+            ]
+            if not spend.accept(replayed):
+                raise client_video_protocol_error(provider, "The client video exchange exceeds the local limits.")
             # Local work forbids replay without turning completed provider work into unmetered output.
             yield SteerableCommit(produced_work=not metered)
             if budget is None:
                 budget = VideoReadBudget()
-            paired = asyncio.create_task(answer_video_batch(calls, budget, provider))
+            paired = asyncio.create_task(answer_video_batch(calls, budget, spend, provider))
             try:
                 while not (await asyncio.wait((paired,), timeout=0.5))[0]:
                     yield StreamProgress()
@@ -789,12 +804,7 @@ class ResponsesAdapter:
                 if not paired.done():
                     paired.cancel()
                     await wait_for_future_until_complete(asyncio.gather(paired, return_exceptions=True))
-            exchange.extend(
-                replay_safe_compaction(item)
-                for item in output
-                if item.get("type") != "reasoning"
-                or (isinstance(item.get("encrypted_content"), str) and item["encrypted_content"])
-            )
+            exchange.extend(replayed)
             exchange.extend(results)
 
         parts = accumulator.finish()

@@ -18,7 +18,7 @@ from mindroom.attachments.storage import (
     register_local_attachment,
 )
 from mindroom.config.main import Config  # noqa: TC001 - resolved by tool contract introspection
-from mindroom.constants import SKIP_MENTIONS_KEY
+from mindroom.constants import RETAINED_MEDIA_MAX_BYTES, SKIP_MENTIONS_KEY
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.file_access import resolve_agent_file
 from mindroom.llm.image_encoding import MAX_IMAGE_SOURCE_BYTES
@@ -268,7 +268,7 @@ def _view_attachment(  # noqa: PLR0911
         return media_error("Attachment is outside the authorized conversation context.", metadata=metadata)
     payload = _read_attachment_bytes(
         attachment,
-        byte_limit=MAX_IMAGE_SOURCE_BYTES,
+        byte_limit=RETAINED_MEDIA_MAX_BYTES if attachment.kind == "video" else MAX_IMAGE_SOURCE_BYTES,
         limit_label="media viewing",
     )
     if isinstance(payload, AttachmentReadError):
@@ -603,7 +603,7 @@ class AttachmentTools(Toolkit):
         To view an attachment ID, use attachment(action="get", attachment_id=..., view=True) instead.
         Images (PNG, JPEG, GIF, WebP) are limited to 20 MiB and 40 million pixels.
         Large images shrink to 2048 pixels; animation shows only its first frame.
-        Video keeps the original bytes and needs a provider that can read it.
+        Video keeps the original bytes (up to 64 MiB, or 10 MiB when viewed in a worker) and needs a provider that can read it.
         Returns a reusable attachment handle where supported.
         Use read_file for ordinary text/code; use matrix_message only when sharing is requested.
         """
@@ -708,7 +708,7 @@ class AttachmentTools(Toolkit):
         """Manage conversation attachments.
 
         - `list`: list context attachments (optional `attachment_id` filter).
-        - `get`: inspect `attachment_id` metadata, save raw bytes to `mindroom_output_path`, or pass `view=True` to load image/audio/video/document (<=20 MiB) into model context.
+        - `get`: inspect `attachment_id` metadata, save raw bytes to `mindroom_output_path`, or pass `view=True` to load image/audio/document (<=20 MiB) or original video (<=64 MiB) into model context.
         - `register`: register a local file at `path` as a context `attachment_id`.
         - `inline_image`: upload an image by `attachment_id` or `path` (not both; optional `alt`) and return `markdown` for a reply or `matrix_message` (on refusal, use `matrix_message(action="send", attachments=[...])`; never use placeholder URLs).
 

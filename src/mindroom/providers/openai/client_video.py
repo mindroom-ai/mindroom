@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import re
+import signal
 import stat
 import sys
 from contextlib import suppress
@@ -16,9 +17,9 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, NotRequired, TypedDic
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter, ValidationError
 
-from mindroom.background_tasks import run_coroutine_until_complete
+from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
+from mindroom.constants import RETAINED_MEDIA_MAX_BYTES
 from mindroom.llm.errors import CLIENT_VIDEO_PROTOCOL_ERROR, ProviderError
-from mindroom.llm.image_encoding import MAX_IMAGE_SOURCE_BYTES
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -29,6 +30,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "VIDEO_TOOL",
+    "VideoExchangeBudget",
     "VideoRead",
     "VideoSource",
     "answer_video_batch",
@@ -40,10 +42,13 @@ __all__ = [
     "video_sources",
 ]
 
-_MAX_VIDEO_RESULT_BYTES = 4 * 1024 * 1024
+_MAX_VIDEO_RESULT_BYTES = 64 * 1024**2
+_MAX_EXCHANGE_BYTES = 96 * 1024**2
+_MAX_INLINE_PART_BYTES = 50 * 1024**2
+_MAX_DECODED_AUDIO_BYTES = 64 * 1024**2
 _MIN_VIDEO_RESULT_BYTES = 256
-_READ_WORKERS = BoundedSemaphore(4)
-_DECODER_TIMEOUT = 8
+_READ_WORKERS = BoundedSemaphore(1)
+_DECODER_TIMEOUT = 24
 _DECODER = Path(__file__).with_name("_video_decoder.py").resolve()
 # The Linux Nix shell opts in at launch; the decoder never inherits the parent's loader settings.
 _NIX_LIB_DIR = os.environ.get("MINDROOM_VIDEO_DECODER_NIX_LIB_DIR", "")
@@ -75,7 +80,7 @@ class _Crop(_Size):
 
 class _FrameOptions(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
-    fps: Annotated[float, Field(gt=0, le=120)]
+    fps: Annotated[float, Field(gt=0)]
     size: _Size | None = None
     crop: _Crop | None = None
 
@@ -197,6 +202,8 @@ async def _run(source: bytes, header: bytes, limit: int) -> tuple[int, bytes]:
 def _result(code: int, data: bytes, *, metadata: bool) -> _VideoResult:
     if code == 69:
         return _UNAVAILABLE
+    if code == -signal.SIGXCPU and not metadata:
+        return _DIAGNOSTICS["limits"]
     if code != 0:
         return _CANNOT_DECODE
     decoded = json.loads(data)
@@ -216,7 +223,7 @@ async def _read_video(  # noqa: PLR0911
     """Read metadata (``read=None``) or extract only the requested media from already authorized bytes."""
     if sys.platform != "linux":
         return _UNAVAILABLE
-    if not source or len(source) > MAX_IMAGE_SOURCE_BYTES:
+    if not source or len(source) > RETAINED_MEDIA_MAX_BYTES:
         return _CANNOT_DECODE
     if read is not None and (
         read.start_seconds >= read.end_seconds
@@ -227,18 +234,33 @@ async def _read_video(  # noqa: PLR0911
     limit = min(limit, _MAX_VIDEO_RESULT_BYTES)
     if limit < _MIN_VIDEO_RESULT_BYTES:
         return _DIAGNOSTICS["limits"]
-    header = json.dumps({"read": read.model_dump(exclude_none=True) if read else None, "limit": limit}).encode() + b"\n"
-    if not _READ_WORKERS.acquire(blocking=False):
-        return "The video decoder is busy. Try again."
+    request = {
+        "read": read.model_dump(exclude_none=True) if read else None,
+        "limit": limit,
+        "audio_url_limit": _MAX_INLINE_PART_BYTES,
+    }
+    header = json.dumps(request).encode() + b"\n"
     try:
         code, data = await _run(source, header, limit)
         result = _result(code, data, metadata=read is None)
+    except TimeoutError:
+        result = _DIAGNOSTICS["limits"] if read is not None else _CANNOT_DECODE
     except (OSError, ValueError, ExceptionGroup):
         return _CANNOT_DECODE
-    else:
-        if result == _DIAGNOSTICS["limits"] and limit < _MAX_VIDEO_RESULT_BYTES:
-            return f"{result} Available result budget: {limit:,} bytes."
-        return result
+    if result == _DIAGNOSTICS["limits"] and limit < _MAX_VIDEO_RESULT_BYTES:
+        return f"{result} Available result budget: {limit:,} bytes."
+    return result
+
+
+async def _read_source(source: VideoSource, read: VideoRead | None, limit: int) -> _VideoResult:
+    # Hold the slot through file read, child reaping and parsing; cancellation must not strand a large disk read.
+    if not _READ_WORKERS.acquire(blocking=False):
+        return "The video decoder is busy. Try again."
+    try:
+        original = await run_blocking_until_complete(source.read) if source.video.filepath else source.read()
+        if not original:
+            return "This video source is no longer available."
+        return await _read_video(original, read, limit=limit)
     finally:
         _READ_WORKERS.release()
 
@@ -246,12 +268,56 @@ async def _read_video(  # noqa: PLR0911
 VIDEO_TOOL = {"type": "video_read", "execution": "client"}
 _CALLS = ("video_metadata_call", "video_read_call")
 _OUTPUTS = tuple(f"{kind}_output" for kind in _CALLS)
-_MAX_CALLS = 8
+_MAX_CALLS = 64
 _MAX_BATCH = 16
 _MAX_CALL_ID = 256
 _GRACE_RESERVE = 2 * _MAX_BATCH * (2 * _MAX_CALL_ID + _MIN_VIDEO_RESULT_BYTES)
 _DEFERRED = "Deferred, not run; call again separately without any video calls."
 _EXHAUSTED = "The turn's client video budget is exhausted. This call was not read."
+
+
+@dataclass(slots=True)
+class VideoExchangeBudget:
+    """Charge the rendered prefix and each retained replay once, not every resend of the same items."""
+
+    used_bytes: int = 0
+    audio_bytes: int = 0
+    full: bool = False
+
+    @property
+    def remaining(self) -> int:
+        """Leave space for diagnostics for both the current and grace batches."""
+        return _MAX_EXCHANGE_BYTES - self.used_bytes - _GRACE_RESERVE
+
+    def accept(self, item: object) -> bool:
+        """Reserve room atomically using lengths, without encoding or copying media strings."""
+        size = audio = 0
+        pending = [("", item)]
+        while pending:
+            key, value = pending.pop()
+            size += len(key) + 4
+            if isinstance(value, dict):
+                pending.extend(value.items())
+            elif isinstance(value, list):
+                pending.extend(("", part) for part in value)
+            elif isinstance(value, str):
+                size += len(value) if value.isascii() else 4 * len(value)
+                if key in {"image_url", "audio_url"} and value.startswith("data:"):
+                    comma = value.find(",", 0, 256)
+                    decoded = len(value)
+                    if comma >= 7 and value.startswith(";base64", comma - 7):
+                        payload = len(value) - comma - 1
+                        decoded = max(0, payload * 3 // 4 - value.endswith("=") - value.endswith("=="))
+                    if (len(value) if key == "audio_url" else decoded) > _MAX_INLINE_PART_BYTES:
+                        return False
+                    if key == "audio_url":
+                        audio += decoded
+        # The local limit also implies the upstream aggregate inline-URL limit (<512 MiB).
+        if self.used_bytes + size > _MAX_EXCHANGE_BYTES or self.audio_bytes + audio > _MAX_DECODED_AUDIO_BYTES:
+            return False
+        self.used_bytes += size
+        self.audio_bytes += audio
+        return True
 
 
 def is_client_video_item(item: Mapping[str, Any]) -> bool:
@@ -264,7 +330,7 @@ def is_client_video_item(item: Mapping[str, Any]) -> bool:
 
 
 def _file_stamp(info: os.stat_result) -> tuple[int, ...] | None:
-    if stat.S_ISREG(info.st_mode) and 0 < info.st_size <= MAX_IMAGE_SOURCE_BYTES:
+    if stat.S_ISREG(info.st_mode) and 0 < info.st_size <= RETAINED_MEDIA_MAX_BYTES:
         return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
     return None
 
@@ -287,8 +353,9 @@ class VideoSource:
             with os.fdopen(fd, "rb") as handle:
                 if _file_stamp(os.fstat(fd)) != self.stamp:
                     return b""
-                data = handle.read(MAX_IMAGE_SOURCE_BYTES + 1)
-                if _file_stamp(os.fstat(fd)) == self.stamp:
+                size = self.stamp[2]
+                data = handle.read(size + 1)
+                if len(data) == size and _file_stamp(os.fstat(fd)) == self.stamp:
                     return data
         except (OSError, ValueError):
             pass
@@ -313,7 +380,7 @@ def video_sources(history: Sequence[Message]) -> dict[str, VideoSource]:
                     stamp = _file_stamp(Path(video.filepath).stat(follow_symlinks=False))
                 except (OSError, ValueError):
                     continue
-            if stamp is not None or (video.content and len(video.content) <= MAX_IMAGE_SOURCE_BYTES):
+            if stamp is not None or (video.content and len(video.content) <= RETAINED_MEDIA_MAX_BYTES):
                 sources[video_ref(index, slot)] = VideoSource(video, stamp)
     return sources
 
@@ -425,10 +492,11 @@ def _valid_message(item: dict[str, Any]) -> bool:
 async def answer_video_batch(
     calls: list[_LocalCall],
     budget: VideoReadBudget,
+    exchange: VideoExchangeBudget,
     provider: str,
 ) -> list[dict[str, Any]]:
     """Pair the complete mixed batch in wire order, never executing its ordinary functions."""
-    if budget.exhausted:
+    if budget.exhausted or exchange.full:
         raise client_video_protocol_error(provider, "The model did not finish within the client video budget.")
     results = []
     for item, source, options in calls:
@@ -439,20 +507,20 @@ async def answer_video_batch(
             result.update(type=f"{item['type']}_output", execution="client")
             if options is not None:
                 result["status"] = "completed"
-            # Leave space for the remaining fixed diagnostics in this batch and one grace batch.
-            limit = _MAX_VIDEO_RESULT_BYTES - budget.result_bytes - _GRACE_RESERVE
-            if budget.calls >= _MAX_CALLS or limit < _MIN_VIDEO_RESULT_BYTES:
+            if budget.calls >= _MAX_CALLS:
                 budget.exhausted = True
                 result["output"] = _EXHAUSTED
+            elif exchange.remaining < _MIN_VIDEO_RESULT_BYTES:
+                exchange.full = True
+                result["output"] = "The private video exchange has no room for another read."
             else:
                 budget.calls += 1
-                original = await asyncio.to_thread(source.read)
-                result["output"] = (
-                    await _read_video(original, options, limit=limit)
-                    if original
-                    else "This video source is no longer available."
-                )
-        budget.result_bytes += len(json.dumps(result, separators=(",", ":")))
+                result["output"] = await _read_source(source, options, exchange.remaining)
+        if not exchange.accept(result):
+            # The decoded-audio cap (including siblings) may be tighter than the decoder response cap.
+            result["output"] = _DIAGNOSTICS["limits"]
+            if not exchange.accept(result):
+                raise client_video_protocol_error(provider, "The client video exchange exceeds the local limits.")
         results.append(result)
     return results
 
@@ -465,6 +533,6 @@ def echoes_video_sample(exposed: str, exchange: list[dict[str, Any]]) -> bool:
         urls = [frame["image_url"] for frame in media.get("frames", ())]
         if "audio" in media:
             urls.append(media["audio"]["audio_url"])
-        if any(url.partition(",")[2] in exposed for url in urls):
+        if any(len(url) - (start := url.index(",") + 1) <= len(exposed) and url[start:] in exposed for url in urls):
             return True
     return False

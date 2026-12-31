@@ -11997,7 +11997,7 @@ depends_on = ["mindroom.llm", "mindroom.tool_system.tool_function", "mindroom.in
 
 [[modules]]
 path = "mindroom.media_delivery"
-depends_on = ["mindroom.file_access", "mindroom.llm", "mindroom.tool_system.tool_function"]
+depends_on = ["mindroom.constants", "mindroom.file_access", "mindroom.llm", "mindroom.tool_system.tool_function"]
 visibility = [
     "mindroom.api.sandbox_runner",
     "mindroom.custom_tools.attachments",

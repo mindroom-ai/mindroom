@@ -171,7 +171,7 @@ async def test_view_file_endpoint_keeps_event_loop_responsive_during_decode(
     loop = asyncio.get_running_loop()
     view_saw_loop_running: list[bool] = []
 
-    def blocking_view(_path: str, *, workspace: Path, file_access: FileAccess) -> ToolValue:
+    def blocking_view(_path: str, *, workspace: Path, file_access: FileAccess, **_limits: int) -> ToolValue:
         assert workspace.name == "workspace"
         assert file_access == "workspace"
         view_saw_loop_running.append(loop_runs_while_blocked(loop))

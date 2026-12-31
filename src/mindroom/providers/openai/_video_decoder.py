@@ -26,10 +26,10 @@ _ALLOWED_SYSCALLS = (  # noqa: SIM905 - keep the complete allowlist reviewable t
     "getpid gettid sched_getaffinity futex rt_sigaction rt_sigprocmask rt_sigreturn sigaltstack exit exit_group"
 ).split()
 _CONTAINERS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,ogg"
-_MAX_INPUT = 20 * 1024 * 1024
+# Keep in sync with RETAINED_MEDIA_MAX_BYTES; the isolated script has no package imports.
+_MAX_INPUT = 64 * 1024**2
 _MAX_DECODED_PIXELS = 16_000_000
-_MAX_FRAMES = 96
-_MAX_EDGE = 1536
+_MAX_FRAMES = 512
 _AUDIO_RATE = 24000
 
 
@@ -44,7 +44,7 @@ def _isolate() -> None:
     """Apply limits and install a default-deny seccomp policy without privileges or a shell."""
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     resource.setrlimit(resource.RLIMIT_AS, (768 * 1024**2, 768 * 1024**2))
-    resource.setrlimit(resource.RLIMIT_CPU, (5, 5))
+    resource.setrlimit(resource.RLIMIT_CPU, (15, 16))
     # Don't expose decoder bytes to another same-UID process inspecting /proc or collecting a core dump.
     if ctypes.CDLL(None).prctl(4, 0, 0, 0, 0):  # PR_SET_DUMPABLE
         raise OSError
@@ -128,9 +128,28 @@ def _geometry(
         raise _ReadError(code="crop")
     requested = options.get("size") or {"width": w, "height": h}
     target = (requested["width"], requested["height"])
-    if max(target) > _MAX_EDGE:
-        raise _ReadError(code="limits")
+    _bounded_pixels(*target)
     return (x, y, x + w, y + h), target
+
+
+def _frame_jpeg(
+    frame: av.VideoFrame,
+    rotation: int,
+    box: tuple[int, int, int, int],
+    target: tuple[int, int],
+) -> bytes:
+    from PIL import Image  # noqa: PLC0415
+
+    image = frame.to_image(threads=1)
+    if rotation:
+        image = image.rotate(rotation, expand=True)
+    if box != (0, 0, *image.size):
+        image = image.crop(box)
+    if target != image.size:
+        image = image.resize(target, Image.Resampling.LANCZOS)
+    jpeg = io.BytesIO()
+    image.save(jpeg, format="JPEG", quality=82)
+    return jpeg.getvalue()
 
 
 def _frames(
@@ -142,8 +161,6 @@ def _frames(
     options: dict[str, Any],
     limit: int,
 ) -> tuple[list[dict[str, Any]], int]:
-    from PIL import Image  # noqa: PLC0415
-
     start, end = (Fraction(str(value)) for value in interval)
     step = 1 / Fraction(str(options["fps"]))
     if math.ceil((end - start) / step) > _MAX_FRAMES:
@@ -165,17 +182,11 @@ def _frames(
             if stamp <= last or stamp + frame.time_base / 2 < next_sample or stamp < start:
                 continue
             _bounded_pixels(frame.width, frame.height)
-            image = frame.to_image(threads=1)
-            if rotation:
-                image = image.rotate(rotation, expand=True)
-            image = image.crop(box).resize(target, Image.Resampling.LANCZOS)
-            jpeg = io.BytesIO()
-            image.save(jpeg, format="JPEG", quality=82)
-            data = _url("image/jpeg", jpeg.getvalue())
-            limit -= len(data) + 96
+            encoded = _frame_jpeg(frame, rotation, box, target)
+            limit -= 4 * ((len(encoded) + 2) // 3) + 96
             if limit < 0:
                 raise _ReadError(code="limits")
-            frames.append({"timestamp_seconds": float(stamp), "image_url": data})
+            frames.append({"timestamp_seconds": float(stamp), "image_url": _url("image/jpeg", encoded)})
             last = stamp
             sample_index = max(sample_index + 1, math.floor((stamp - start) / step) + 1)
             next_sample = start + sample_index * step
@@ -184,13 +195,14 @@ def _frames(
     return frames, limit
 
 
-def _audio(source: bytes, origin: Fraction, start: float, end: float, limit: int) -> str:
+def _audio(source: bytes, origin: Fraction, start: float, end: float, limit: int, audio_url_limit: int) -> str:
     import av  # noqa: PLC0415
 
     count = round((end - start) * _AUDIO_RATE)
     if count < 300:
         raise _ReadError(code="short_audio")
-    if 4 * math.ceil((44 + 2 * count) / 3) + 128 > limit:
+    encoded_size = 4 * ((44 + 2 * count + 2) // 3)
+    if encoded_size + len("data:audio/wav;base64,") > audio_url_limit or encoded_size + 128 > limit:
         raise _ReadError(code="limits")
     # A fixed source interval: initial and internal gaps are silent, and decoded samples beyond either edge are dropped.
     samples = bytearray(2 * count)
@@ -266,7 +278,8 @@ def _decode(source: bytes, request: dict[str, Any]) -> dict[str, Any]:
     if "frames" in read["modalities"]:
         result["frames"], limit = _frames(source, size, rotation, (start, end), origin, read["frames"], limit)
     if "audio" in read["modalities"] and has_audio:
-        result["audio"] = {"start_seconds": start, "audio_url": _audio(source, origin, start, end, limit)}
+        url = _audio(source, origin, start, end, limit, request["audio_url_limit"])
+        result["audio"] = {"start_seconds": start, "audio_url": url}
     if not result:
         raise _ReadError(code="no_audio")
     return result

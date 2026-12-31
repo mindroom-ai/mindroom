@@ -328,6 +328,35 @@ async def test_register_matrix_media_attachment_stops_reading_an_oversized_downl
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("size", [64, 65])
+async def test_matrix_video_uses_retained_media_limit(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    size: int,
+) -> None:
+    """Matrix video ingress retains the exact payload at the shared cap and refuses one byte over."""
+    monkeypatch.setattr(media_module, "RETAINED_MEDIA_MAX_BYTES", 64)
+    data = b"\x00\x00\x00\x18ftypmp42".ljust(size, b"\x00")
+    client = make_matrix_client_mock()
+    client.send = AsyncMock(return_value=FakeMediaResponse(data))
+    event = _file_event("$clip", "clip.mp4", {"mimetype": "video/mp4"}, "m.video")
+    record = await register_matrix_media_attachment(
+        client,
+        tmp_path,
+        room_id="!room:localhost",
+        thread_id=None,
+        event=event,
+    )
+    if size == 64:
+        assert record is not None
+        assert record.kind == "video"
+        assert record.local_path.read_bytes() == data
+    else:
+        assert record is None
+        assert not (tmp_path / "incoming_media").exists()
+
+
+@pytest.mark.asyncio
 async def test_thread_history_media_that_failed_is_not_downloaded_again_every_turn(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

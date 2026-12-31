@@ -2345,8 +2345,8 @@ async def view_file_in_worker(request: Request, payload: ViewFileRequest) -> Vie
 
 def _view_file_result_envelope(path: str, workspace: Path, file_access: FileAccess) -> dict[str, object]:
     """Prepare and encode a media result outside the runner event loop."""
-    result = view_agent_media(path, workspace=workspace, file_access=file_access)
     _, item_limit, _ = media_limits()
+    result = view_agent_media(path, workspace=workspace, file_access=file_access, video_source_limit=item_limit)
     if result.videos and len(result.videos[0].content or b"") > item_limit:
         result = media_error(f"Video exceeds the worker's {item_limit}-byte transfer limit.", metadata={"path": path})
     return encode_media_result(result)

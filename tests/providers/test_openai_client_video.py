@@ -15,7 +15,18 @@ import pytest
 from PIL import Image
 from pydantic import ValidationError
 
-from mindroom.providers.openai.client_video import VideoRead, _read_video, _run, _trusted_nix_seccomp_dir
+from mindroom.constants import RETAINED_MEDIA_MAX_BYTES
+from mindroom.llm.media import Video
+from mindroom.llm.messages import Message
+from mindroom.providers.openai import _video_decoder, client_video
+from mindroom.providers.openai.client_video import (
+    VideoExchangeBudget,
+    VideoRead,
+    _read_video,
+    _run,
+    _trusted_nix_seccomp_dir,
+    video_sources,
+)
 from tests.support.video import clip_bytes
 
 _linux_decoder = pytest.mark.skipif(sys.platform != "linux", reason="The decoder requires the Linux process sandbox")
@@ -29,6 +40,49 @@ def _read(**options: object) -> VideoRead:
 def _frame(url: str) -> Image.Image:
     with Image.open(io.BytesIO(base64.b64decode(url.split(",", 1)[1]))) as image:
         return image.copy()
+
+
+def test_source_cap_matches_the_isolated_decoder() -> None:
+    """The standalone script cannot import MindRoom under isolated execution."""
+    assert _video_decoder._MAX_INPUT == RETAINED_MEDIA_MAX_BYTES
+
+
+@pytest.mark.parametrize("size", [64, 65])
+def test_video_source_admission_bounds_bytes_and_stamped_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    size: int,
+) -> None:
+    """Retained paths and immutable bytes share the same admission boundary."""
+    monkeypatch.setattr(client_video, "RETAINED_MEDIA_MAX_BYTES", 64)
+    payload = b"v" * size
+    path = tmp_path / "retained.mp4"
+    path.write_bytes(payload)
+    admitted = video_sources([Message(role="user", videos=[Video(filepath=str(path)), Video(content=payload)])])
+    assert [source.read() for source in admitted.values()] == ([payload, payload] if size == 64 else [])
+
+
+@pytest.mark.parametrize("kind", ["image", "audio"])
+@pytest.mark.parametrize("over", [False, True])
+def test_video_inline_part_boundary(monkeypatch: pytest.MonkeyPatch, kind: str, over: bool) -> None:
+    """The image limit applies before base64 encoding; the audio limit includes the complete data URL."""
+    raw = b"sample" * 8 + b"!"  # Padding matters at the exact decoded image boundary.
+    url = f"data:{kind}/{'jpeg' if kind == 'image' else 'wav'};base64,{base64.b64encode(raw).decode('ascii')}"
+    monkeypatch.setattr(client_video, "_MAX_INLINE_PART_BYTES", (len(raw) if kind == "image" else len(url)) - over)
+    assert VideoExchangeBudget().accept({"type": f"input_{kind}", f"{kind}_url": url}) is not over
+
+
+@pytest.mark.parametrize("over", [False, True])
+def test_video_exchange_byte_boundary(monkeypatch: pytest.MonkeyPatch, over: bool) -> None:
+    """Ordinary inline file bytes also take space in a private exchange's request body."""
+    prefix = {"type": "input_file", "file_data": "data:application/pdf;base64,AAAA"}
+    budget = VideoExchangeBudget()
+    assert budget.accept(prefix)
+    assert budget.used_bytes >= len(prefix["file_data"])
+    monkeypatch.setattr(client_video, "_MAX_EXCHANGE_BYTES", budget.used_bytes)
+    if over:
+        prefix["file_data"] += "A"
+    assert VideoExchangeBudget().accept(prefix) is not over
 
 
 @pytest.mark.asyncio
@@ -232,6 +286,51 @@ async def test_video_frames_are_cropped_then_scaled_at_requested_source_times() 
     assert blue.size == green.size == (15, 9)
     assert blue.getpixel((0, 0))[2] > 240
     assert green.getpixel((0, 0))[1] > 240
+
+
+@_linux_decoder
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [(1920, 1080), (3840, 2160)])
+async def test_video_reads_large_sources_at_native_resolution(size: tuple[int, int]) -> None:
+    """Raw AVI and high-detail frames exercise the real child beyond both old byte limits."""
+    output = io.BytesIO()
+    image = Image.effect_noise(size, 90).convert("RGB")
+    with av.open(output, "w", format="avi") as container:
+        stream = container.add_stream("rawvideo", rate=2)
+        stream.width, stream.height = size
+        stream.pix_fmt = "yuv420p"
+        for _ in range(2):
+            container.mux(stream.encode(av.VideoFrame.from_image(image)))
+        container.mux(stream.encode(None))
+    source = output.getvalue()
+    result = await _read_video(source, _read(start_seconds=0, end_seconds=1, modalities=["frames"], frames={"fps": 2}))
+    assert isinstance(result, dict), result
+    assert "frames" in result
+    first, second = result["frames"]
+    assert _frame(first["image_url"]).size == _frame(second["image_url"]).size == size
+    if size == (3840, 2160):
+        assert len(source) > 20 * 1024**2
+        assert (
+            sum(len(base64.b64decode(frame["image_url"].split(",", 1)[1])) for frame in (first, second)) > 4 * 1024**2
+        )
+
+
+@_linux_decoder
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fps", [256, 512, 513])
+async def test_video_frame_count_is_bounded_at_high_fps(fps: int) -> None:
+    """The sample count, not an arbitrary FPS ceiling, bounds a one-second read."""
+    result = await _read_video(
+        clip_bytes(rate=256),
+        _read(start_seconds=0, end_seconds=1, modalities=["frames"], frames={"fps": fps}),
+    )
+    if fps > 512:
+        assert isinstance(result, str)
+        assert "shorter interval" in result
+    else:
+        assert isinstance(result, dict)
+        assert "frames" in result
+        assert len(result["frames"]) == 256
 
 
 @_linux_decoder

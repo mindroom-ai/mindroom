@@ -294,9 +294,13 @@ async def test_retained_copy_is_created_with_private_permissions(
 
 
 @pytest.mark.asyncio
-async def test_view_video_retains_original_and_reopens_without_registering_again(tmp_path: Path) -> None:
+@pytest.mark.parametrize("minimum_size", [0, 21 * 1024**2])
+async def test_view_video_retains_original_and_reopens_without_registering_again(
+    tmp_path: Path,
+    minimum_size: int,
+) -> None:
     """The one path viewer returns original video bytes through the ordinary media follow-up."""
-    data = clip_bytes()
+    data = clip_bytes().ljust(minimum_size, b"\0")
     source = tmp_path / "clip.mp4"
     source.write_bytes(data)
     context = _tool_context(tmp_path)

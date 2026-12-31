@@ -195,3 +195,18 @@ def test_path_view_refuses_workspace_root_replaced_by_link(tmp_path: Path) -> No
     result = media_delivery.view_agent_media("image.png", workspace=workspace, file_access="workspace")
 
     assert not result.images
+
+
+@pytest.mark.parametrize("filename", ["still.png", "still.mp4"])
+def test_path_image_limit_does_not_depend_on_extension(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    filename: str,
+) -> None:
+    """Recognized images do not use the larger video allowance, even under a video filename."""
+    monkeypatch.setattr(media_delivery, "MAX_IMAGE_SOURCE_BYTES", 20)
+    (tmp_path / filename).write_bytes(image_bytes())
+    result = media_delivery.view_agent_media(filename, workspace=tmp_path, file_access="workspace")
+    assert not result.images
+    assert not result.videos
+    assert "20-byte source limit" in json.loads(result.content)["message"]

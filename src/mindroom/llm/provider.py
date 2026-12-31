@@ -232,7 +232,6 @@ class VideoReadBudget:
     """Local video work shared by requests in one live run, never written to history."""
 
     calls: int = 0
-    result_bytes: int = 0
     exhausted: bool = False
 
 
