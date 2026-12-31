@@ -5628,6 +5628,7 @@ depends_on = [
     "mindroom.tool_system.events",
     "mindroom.attachments.storage",
     "mindroom.dispatch_source",
+    "mindroom.entity_resolution",
     "mindroom.logging_config",
     "mindroom.requester_identity",
     "mindroom.turn_restrictions",

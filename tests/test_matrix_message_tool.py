@@ -60,6 +60,7 @@ from mindroom.matrix_content_keys import (
     THREAD_SUMMARY_CONTENT_KEY,
 )
 from mindroom.message_target import MessageTarget
+from mindroom.requester_identity import mindroom_user_id
 from mindroom.session_ids import create_session_id
 from mindroom.teams.members import _as_member
 from mindroom.thread_summary import automatic as thread_summary_automatic
@@ -2159,6 +2160,62 @@ async def test_matrix_message_read_room_preserves_only_trusted_attribution(
     assert hook_row["original_sender"] == "@sender:localhost"
     assert hook_row["hook_source"] == "build:progress"
     mock_trusted_sender_ids.assert_called_once_with(ctx.config, ctx.runtime_paths)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("thread_id", [None, "$handoff"], ids=["room", "thread"])
+async def test_matrix_message_read_distinguishes_handoff_author_and_requester(thread_id: str | None) -> None:
+    """Both read modes expose a handoff requester only when its author could make the claim."""
+    ctx = _make_context(thread_id=thread_id, mindroom_user=MindRoomUserConfig())
+    internal_user = mindroom_user_id(ctx.config, ctx.runtime_paths)
+    assert internal_user is not None
+    requester = "@requester:localhost"
+    agent = ctx.client.user_id
+    outside = "@outside:localhost"
+    claim = {"msgtype": "m.text", "body": "Check the logs", ORIGINAL_SENDER_KEY: requester}
+    handoff = {**claim, SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND, SENDER_AUTHORED_HANDOFF_KEY: True}
+    messages = [
+        make_visible_message(sender=sender, content=content, event_id=event_id, timestamp=ts, thread_id=thread_id)
+        for ts, (sender, event_id, content) in enumerate(
+            (
+                (agent, "$handoff", handoff),
+                (internal_user, "$sign-in", handoff),
+                (outside, "$outside", handoff),
+                (internal_user, "$legacy", {**claim, SOURCE_KIND_KEY: SCHEDULED_SOURCE_KIND}),
+            ),
+            start=1,
+        )
+    ]
+    if thread_id is None:
+        chunk = [
+            {
+                "type": "m.room.message",
+                "event_id": message.event_id,
+                "sender": message.sender,
+                "origin_server_ts": message.timestamp,
+                "content": message.content,
+            }
+            for message in reversed(messages)
+        ]
+        ctx.client.room_messages.return_value = nio.RoomMessagesResponse.from_dict(
+            {"chunk": chunk, "start": "s"},
+            ctx.room_id,
+        )
+    else:
+        serve_conversation_reader(ctx.conversation_reader, messages, room_id=ctx.room_id, thread_id=thread_id)
+
+    with tool_runtime_context(ctx):
+        payload = json.loads(await MatrixMessageTools().matrix_message(action="read"))
+
+    assert payload["status"] == "ok"
+    verified, signed_in, forged, legacy = payload["messages"]
+    assert (verified["sender"], verified["handoff_requester"]) == (agent, requester)
+    assert "original_sender" not in verified
+    for row, sender in ((signed_in, internal_user), (forged, outside)):
+        assert row["sender"] == sender
+        assert not row.keys() & {"handoff_requester", "original_sender"}
+    assert (legacy["original_sender"], legacy["automation_origin"]) == (requester, SCHEDULED_SOURCE_KIND)
+    assert "handoff_requester" not in legacy
 
 
 @pytest.mark.asyncio

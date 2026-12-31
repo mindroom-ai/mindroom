@@ -50,6 +50,7 @@ from mindroom.matrix.provenance import stamped
 from mindroom.matrix.source_provenance import TurnSource
 from mindroom.matrix_content_keys import (
     MEMBER_NOTIFICATION_CONTENT_KEY,
+    SENDER_AUTHORED_HANDOFF_KEY,
     STREAM_STATUS_COMPLETED,
     STREAM_STATUS_KEY,
     STREAM_STATUS_STREAMING,
@@ -652,23 +653,37 @@ async def test_a_member_notification_is_skipped_without_stalling_listening(liste
     assert listening.marker_event() == "$later"
 
 
-@pytest.mark.parametrize("source_kind", [TRUSTED_INTERNAL_RELAY_SOURCE_KIND, VOICE_SOURCE_KIND])
-async def test_a_relayed_message_is_heard_as_its_original_sender(listening: _Listening, source_kind: str) -> None:
-    """A message the router relays for a person is judged as that person, as a reply judges it, and shown as theirs."""
-    router = entity_ids(listening.config, listening.runtime_paths)["router"].full_id
+@pytest.mark.parametrize(
+    ("source_kind", "handoff"),
+    [
+        (TRUSTED_INTERNAL_RELAY_SOURCE_KIND, False),
+        (VOICE_SOURCE_KIND, False),
+        (TRUSTED_INTERNAL_RELAY_SOURCE_KIND, True),
+    ],
+    ids=["relay", "voice", "handoff"],
+)
+async def test_a_relayed_message_is_heard_with_the_correct_author(
+    listening: _Listening,
+    source_kind: str,
+    *,
+    handoff: bool,
+) -> None:
+    """Listening admits by requester, but hears a named handoff as the sending agent's own words."""
+    sender = entity_ids(listening.config, listening.runtime_paths)["helper" if handoff else "router"].full_id
     await listening.service._poll_once(T0)
     for event_id, original_sender, ts in (("$from-alice", ALICE, 10), ("$from-bob", BOB, 11)):
         await admit(
             listening.journal,
             event_id,
             room_id=ROOM,
-            sender=router,
+            sender=sender,
             ts=_ms(ts),
             content={
                 "msgtype": "m.text",
                 "body": f"Relayed for {original_sender}",
                 ORIGINAL_SENDER_KEY: original_sender,
                 SOURCE_KIND_KEY: source_kind,
+                **({SENDER_AUTHORED_HANDOFF_KEY: True} if handoff else {}),
             },
         )
 
@@ -676,7 +691,7 @@ async def test_a_relayed_message_is_heard_as_its_original_sender(listening: _Lis
 
     assert listening.turns.heard() == ["$from-alice"]
     prompt = listening.turns.contexts[0].prompt
-    assert f'from="{ALICE}"' in prompt
+    assert f'from="{sender if handoff else ALICE}"' in prompt
     assert BOB not in prompt
 
 
