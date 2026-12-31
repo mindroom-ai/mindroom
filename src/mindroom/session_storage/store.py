@@ -241,14 +241,14 @@ class ConversationStore:
         data = tool.to_dict()
         prepared = _split_row(data, "result", payload_digests=self._payload_digests)
         checkpoint_row = None
-        if prepared is not None and not self.is_postgres:
-            row, digest, _ = prepared
+        if prepared is None:
+            row = json.dumps(data)
+            digest = _digest(row)
+        elif self.is_postgres:
+            row, checkpoint_row = prepared[0], json.dumps(data)
+            digest = _digest(checkpoint_row)
         else:
-            text = json.dumps(data)
-            digest = _digest(text)
-            row = prepared[0] if prepared is not None else text
-            if prepared is not None:
-                checkpoint_row = text
+            row, digest, _ = prepared
         return SettledTool(
             row=row,
             digest=digest,

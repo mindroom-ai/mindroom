@@ -823,7 +823,7 @@ async def test_postgres_checkpoint_encodes_the_large_tool_row_once_before_the_te
         """Return a large result."""
         return payload
 
-    monkeypatch.setattr(store_module.json, "dumps", count_tool_row)
+    monkeypatch.setattr(json, "dumps", count_tool_row)
     monkeypatch.setattr(ConversationStore, "_save", save)
     model = ScriptedModel([calls(tool_call("read", "receipt")), answer("Done")])
     _, finished = await collect(

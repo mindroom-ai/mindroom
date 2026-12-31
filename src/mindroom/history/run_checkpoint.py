@@ -12,7 +12,6 @@ a run its user stopped, once a response of it had begun.
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -36,7 +35,7 @@ from mindroom.usage.storage import carry_request_usage
 from mindroom.usage.turn import merge_usage, turn_metrics_by_run, with_prior_usage
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 
     from mindroom.agent_loop.model_loop import (
         AfterPartialDispatchHook,
@@ -94,7 +93,7 @@ async def save_run_checkpoint(store: ConversationStore, session: ConversationSes
     )
 
 
-def checkpoint_hooks(
+def checkpoint_hooks(  # noqa: C901 - The three hooks share the checkpoint path and its snapshot lifetime.
     storage: RunStorage | None,
     *,
     on_saved: Callable[[AnyRunRecord], Awaitable[None]] | None = None,
@@ -114,7 +113,7 @@ def checkpoint_hooks(
         state: LoopState,
         results: Sequence[Message] = (),
         *,
-        settled: list[tuple[int, SettledTool]] | None = None,
+        settled: Sequence[tuple[int, SettledTool]] = (),
     ) -> None:
         record = state.record
         # The run's task waits here, so nothing changes the messages the copy shares. Siblings can still update
@@ -129,12 +128,23 @@ def checkpoint_hooks(
         if isinstance(run, TeamRunRecord):
             run.member_responses = list(run.member_responses)
         try:
-            with _checkpoint_tool_rows(record, run, settled):
-                outcome = await save_run_checkpoint(store, session, run)
+            for i, tool in settled:
+                assert record.tools is not None
+                assert run.tools is not None
+                record.tools[i] = replace(tool, checkpoint_row=None) if tool.checkpoint_row is not None else tool
+                run.tools[i] = tool
+            outcome = await save_run_checkpoint(store, session, run)
         except Exception:
             logger.warning("run_checkpoint_failed", run_id=run.run_id, exc_info=True)
             return
         if outcome == "written" and on_saved is not None:
+            # Release the full rows before handing the snapshot to the callback.
+            for i, tool in settled:
+                assert record.tools is not None
+                assert run.tools is not None
+                run.tools[i] = record.tools[i]
+                del tool
+            settled = ()
             await on_saved(run)
 
     async def before_request(state: LoopState) -> RequestDecision:
@@ -144,38 +154,13 @@ def checkpoint_hooks(
             or (state.record.content or "").strip()
             or (isinstance(state.record, RunRecord) and state.record.child_budget_stop is not None)
         ):
-            settled = await _prepare_settled_executions(state.record, store)
-            await checkpoint(state, settled=settled)
+            await checkpoint(state, settled=await _prepare_settled_executions(state.record, store))
         return SendRequest()
 
     async def before_dispatch(state: LoopState, _planned: Sequence[PlannedCall]) -> None:
         await checkpoint(state)
 
     return CheckpointHooks(before_request, before_dispatch, checkpoint)
-
-
-@contextmanager
-def _checkpoint_tool_rows(
-    record: AnyRunRecord,
-    snapshot: AnyRunRecord,
-    settled: list[tuple[int, SettledTool]] | None,
-) -> Iterator[None]:
-    """Keep a full PostgreSQL encoding only for the first save, not in the run or callback."""
-    if not settled:
-        yield
-        return
-    live_tools, snapshot_tools = record.tools, snapshot.tools
-    assert live_tools is not None
-    assert snapshot_tools is not None
-    for i, tool in settled:
-        live_tools[i] = replace(tool, checkpoint_row=None) if tool.checkpoint_row is not None else tool
-        snapshot_tools[i] = tool
-    try:
-        yield
-    finally:
-        for i, _tool in settled:
-            snapshot_tools[i] = live_tools[i]
-        settled.clear()
 
 
 async def _prepare_settled_executions(record: AnyRunRecord, store: ConversationStore) -> list[tuple[int, SettledTool]]:
