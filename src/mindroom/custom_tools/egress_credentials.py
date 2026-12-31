@@ -513,10 +513,11 @@ class EgressCredentialsTools(Toolkit):
         return function
 
     def list_egress_credentials(self, rules_for: str | None = None) -> str:
-        """List Agent Keys services, credential status and manage_url. Call with no arguments for status. Only for rule edits: managers can pass rules_for=<service ID> to read numbered rules instead.
+        """List Agent Keys services, credential status and manage_url. Call with no arguments for status. For rule edits, managers can pass rules_for=<service ID> to read numbered rules.
+
         After credential_not_configured, check status first. Never ask for a key in chat; use request_secret for missing API keys, manage_url as fallback.
-        source: config|user. active_source: key|oauth|github_app. oauth_reuse and oauth_access describe account permissions. If unconfigured see can_connect_account/provider. github_app_repositories limits GitHub Apps (no key). separate_account requires X-Agent-Keys-Service. Personal API-key services report restrict_to_rules.
-        """  # noqa: D205 - preserve the evaluated description verbatim
+        source: config|user. active_source: key|oauth|github_app. oauth_reuse and oauth_access describe account permissions. If unconfigured see can_connect_account/provider. github_app_repositories limits GitHub Apps (no key). Select separate_account with X-Agent-Keys-Service. Personal API-key services report restrict_to_rules.
+        """
         settable = self._settable()
         link = manage_url(self._runtime_paths) if settable else None
         if self._worker_target is None:
@@ -554,13 +555,14 @@ class EgressCredentialsTools(Toolkit):
 
     async def edit_egress_service(self, service: str, edit_service: dict[str, object]) -> str:
         """Propose one edit to a user-defined Agent Keys API-key service for human approval. Keep its key.
+
         Use list_egress_credentials(rules_for=...) for 1-based rule numbers. Pass edit_service in one of these forms:
         {"rule":{"action":"add","host":"api.example.test","path_prefix":"/v1","auth":{"type":"bearer"}}}
         {"rule":{"action":"update","number":2,"auth":{"type":"header","name":"X-Key"}}}
         {"rule":{"action":"remove","number":2}}
-        Update only changed fields (host, port, path_prefix, auth). Header and query auth require name.
+        Update changed fields only (host, port, path_prefix, whole auth). Header/query require name.
         Personal only: {"display_name":"...","description":"..."} (either or both), or {"restrict_to_rules":true}.
-        """  # noqa: D205 - preserve the evaluated description verbatim
+        """
 
         def error(reason: str) -> str:
             return self._request_error(f"{reason} Use the Agent Keys page instead (see `link` if available).")

@@ -5560,7 +5560,7 @@
     "functions": [
       {
         "name": "list_egress_credentials",
-        "description": "List Agent Keys services, credential status and manage_url. Call with no arguments for status. Only for rule edits: managers can pass rules_for=<service ID> to read numbered rules instead.\nAfter credential_not_configured, check status first. Never ask for a key in chat; use request_secret for missing API keys, manage_url as fallback.\nsource: config|user. active_source: key|oauth|github_app. oauth_reuse and oauth_access describe account permissions. If unconfigured see can_connect_account/provider. github_app_repositories limits GitHub Apps (no key). separate_account requires X-Agent-Keys-Service. Personal API-key services report restrict_to_rules.",
+        "description": "List Agent Keys services, credential status and manage_url. Call with no arguments for status. For rule edits, managers can pass rules_for=<service ID> to read numbered rules.\nAfter credential_not_configured, check status first. Never ask for a key in chat; use request_secret for missing API keys, manage_url as fallback.\nsource: config|user. active_source: key|oauth|github_app. oauth_reuse and oauth_access describe account permissions. If unconfigured see can_connect_account/provider. github_app_repositories limits GitHub Apps (no key). Select separate_account with X-Agent-Keys-Service. Personal API-key services report restrict_to_rules.",
         "parameters": {
           "type": "object",
           "properties": {
@@ -5616,7 +5616,7 @@
       },
       {
         "name": "edit_egress_service",
-        "description": "Propose one edit to a user-defined Agent Keys API-key service for human approval. Keep its key.\nUse list_egress_credentials(rules_for=...) for 1-based rule numbers. Pass edit_service in one of these forms:\n{\"rule\":{\"action\":\"add\",\"host\":\"api.example.test\",\"path_prefix\":\"/v1\",\"auth\":{\"type\":\"bearer\"}}}\n{\"rule\":{\"action\":\"update\",\"number\":2,\"auth\":{\"type\":\"header\",\"name\":\"X-Key\"}}}\n{\"rule\":{\"action\":\"remove\",\"number\":2}}\nUpdate only changed fields (host, port, path_prefix, auth). Header and query auth require name.\nPersonal only: {\"display_name\":\"...\",\"description\":\"...\"} (either or both), or {\"restrict_to_rules\":true}.",
+        "description": "Propose one edit to a user-defined Agent Keys API-key service for human approval. Keep its key.\nUse list_egress_credentials(rules_for=...) for 1-based rule numbers. Pass edit_service in one of these forms:\n{\"rule\":{\"action\":\"add\",\"host\":\"api.example.test\",\"path_prefix\":\"/v1\",\"auth\":{\"type\":\"bearer\"}}}\n{\"rule\":{\"action\":\"update\",\"number\":2,\"auth\":{\"type\":\"header\",\"name\":\"X-Key\"}}}\n{\"rule\":{\"action\":\"remove\",\"number\":2}}\nUpdate changed fields only (host, port, path_prefix, whole auth). Header/query require name.\nPersonal only: {\"display_name\":\"...\",\"description\":\"...\"} (either or both), or {\"restrict_to_rules\":true}.",
         "parameters": {
           "type": "object",
           "properties": {
