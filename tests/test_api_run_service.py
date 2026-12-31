@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from mindroom import detached_run
 from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE
 from mindroom.api import run_approvals, run_service
 from mindroom.api.app_state import app_state
@@ -968,7 +969,7 @@ async def test_failed_cost_read_preserves_turn_error(tmp_path: Path, monkeypatch
             row, _ = await service.submit(PERSON, PERSON, None, "general", "Read the note")
             (call,) = await wait_approvals(service.store, row)
             monkeypatch.setattr(run_service, "resume_approved_turn", fail_ask)
-            monkeypatch.setattr(run_service, "_recover", fail_read)
+            monkeypatch.setattr(detached_run, "with_agent_store", fail_read)
             assert await service.decide(row, call["approval_id"], "approved", None) == "accepted"
             ended = await wait_ended(service.store, row)
             assert (ended.state, ended.error, ended.cost_usd) == ("failed", "Original approval failure", None)

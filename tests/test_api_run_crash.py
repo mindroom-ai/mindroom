@@ -239,7 +239,7 @@ async def _ledger_child(root: Path, stage: str, mode: str) -> None:
             install_model_providers(patch, {"default": pipeline_provider(model)})
             if approval and stage == "again":
                 # Simulate an older owner reaching the pause without discovering the empty leg.
-                patch.setattr(ConversationStore, "ledger_only_run_usage", lambda *_: Decoded({}))
+                patch.setattr(ConversationStore, "ledger_only_run_usage", lambda *_: Decoded(({}, ())))
             await service.start()
             if stage == "start":
                 row, _ = await service.submit(

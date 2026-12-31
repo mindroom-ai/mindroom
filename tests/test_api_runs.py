@@ -22,7 +22,8 @@ from mindroom.approval import manager
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.constants import resolve_runtime_paths
-from mindroom.llm.provider import TextDelta
+from mindroom.llm.messages import Message
+from mindroom.llm.provider import TextDelta, TurnCompleted
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import ProviderCall, RunMetrics
 from mindroom.providers import registry
@@ -48,6 +49,10 @@ from tests.test_api_run_service import (
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
+    from mindroom.event_journal.api_runs import ApiRun
 
 
 @pytest.mark.asyncio
@@ -134,9 +139,64 @@ async def test_followers_get_unfinished_text_then_the_numbered_message(
             assert remaining[-1].startswith("id: 2\nevent: ended\n")
 
 
+async def _seed_empty_attempt(row: ApiRun, config: Config, paths: RuntimePaths, mode: str) -> None:
+    storage = create_session_storage(
+        row.agent,
+        config,
+        paths,
+        api_execution_identity(row.agent, row.requester_id, row.session_id, paths),
+    )
+    metrics = RunMetrics()
+    metrics.add(usage(100, 20), model_id=IDENTITY.id, provider=IDENTITY.provider)
+    call = ProviderCall(
+        provider_attempt_id="empty-dispatch",
+        provider=IDENTITY.provider,
+        model_id=IDENTITY.id,
+        run_id="empty",
+        started_at=1,
+        duration_ms=10,
+        outcome="completed",
+        tokens=metrics.tokens,
+        cost_usd=None if mode == "tariff-added" else 0.00014,
+    )
+    if mode == "malformed":
+        metrics.tokens = replace(metrics.tokens, input_tokens=-1)
+    await persist_to(
+        storage,
+        ConversationSession(kind="agent", session_id=row.session_id, owner_id=row.agent),
+        replays=lambda _: False,
+    )(RunRecord(run_id="empty", status=RunStatus.completed, metrics=metrics, provider_calls=[call]))
+
+
+def _resolved_run_config(config: Config, person: str, mode: str) -> Config:
+    reloaded = config.model_copy(deep=True)
+    reloaded.agents["general"].access = ResponderAccessConfig(
+        users=["@other:example.org" if mode == "access-refused" else person],
+    )
+    if mode == "tariff-removed":
+        reloaded.models["default"].pricing = None
+    elif mode == "tariff-added":
+        reloaded.models["default"].pricing = run_config().models["default"].pricing
+    elif mode == "policy-refused":
+        reloaded.ai_policy = AIPolicyConfig(default=[])
+    return reloaded
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
-@pytest.mark.parametrize("mode", ["priced", "tariff-removed", "access-refused", "policy-refused", "malformed"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "priced",
+        "tariff-added",
+        "tariff-removed",
+        "access-refused",
+        "policy-refused",
+        "retry-refused",
+        "retry-unmetered",
+        "malformed",
+    ],
+)
 async def test_pending_room_access_retries_only_the_already_admitted_run(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -153,6 +213,8 @@ async def test_pending_room_access_retries_only_the_already_admitted_run(
         },
     )
     config = run_config()
+    if mode == "tariff-added":
+        config.models["default"].pricing = None
     config.agents["general"].access = ResponderAccessConfig(members_of_rooms=["lobby"])
     waiting, refresh, asked_again = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
@@ -165,40 +227,29 @@ async def test_pending_room_access_retries_only_the_already_admitted_run(
 
     app = openai_compat_app(paths, refresh_agent_reply_memberships_when_needed=refresh_when_needed)
     app.include_router(router)
-    model = ScriptedModel([answer("Allowed", usage(200, 30))], identity=IDENTITY)
-    if mode == "policy-refused":
-        monkeypatch.setattr(registry, "_build_adapter", lambda *_a, **_kw: pytest.fail("Unexpected provider build"))
+
+    async def revoke_policy() -> None:
+        revoked = config.model_copy(deep=True, update={"ai_policy": AIPolicyConfig(default=[])})
+        publish_api_config(app, revoked)
+
+    retry = mode in {"retry-refused", "retry-unmetered"}
+    empty = (
+        [TurnCompleted(message=Message(role="assistant"), stop_reason="end")]
+        if mode == "retry-unmetered"
+        else answer("", usage(200, 30))
+    )
+    model = ScriptedModel(
+        [[Await(revoke_policy), *empty]] if retry else [answer("Allowed", usage(200, 30))],
+        identity=IDENTITY,
+    )
+    if retry or mode == "policy-refused":
+        monkeypatch.setattr(registry, "_build_adapter", lambda *_a, **_kw: model)
     else:
         install_model_providers(monkeypatch, {"default": pipeline_provider(model)})
     async with api_run_runtime(tmp_path, paths, app=app, config=config) as (_, store, service):
         app_state(app).run_service = service
         row, _ = await store.api_runs.submit("previous", person, person, None, "general", "Continue this")
-        storage = create_session_storage(
-            row.agent,
-            config,
-            paths,
-            api_execution_identity(row.agent, row.requester_id, row.session_id, paths),
-        )
-        metrics = RunMetrics()
-        metrics.add(usage(100, 20), model_id=IDENTITY.id, provider=IDENTITY.provider)
-        call = ProviderCall(
-            provider_attempt_id="empty-dispatch",
-            provider=IDENTITY.provider,
-            model_id=IDENTITY.id,
-            run_id="empty",
-            started_at=1,
-            duration_ms=10,
-            outcome="completed",
-            tokens=metrics.tokens,
-            cost_usd=0.00014,
-        )
-        if mode == "malformed":
-            metrics.tokens = replace(metrics.tokens, input_tokens=-1)
-        await persist_to(
-            storage,
-            ConversationSession(kind="agent", session_id=row.session_id, owner_id=row.agent),
-            replays=lambda _: False,
-        )(RunRecord(run_id="empty", status=RunStatus.completed, metrics=metrics, provider_calls=[call]))
+        await _seed_empty_attempt(row, config, paths, mode)
         await service.start()
         await asyncio.wait_for(waiting.wait(), 8)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
@@ -210,24 +261,21 @@ async def test_pending_room_access_retries_only_the_already_admitted_run(
             assert response.status_code == 503
             assert asked_again.is_set()
         assert not model.requests
-        reloaded = config.model_copy(deep=True)
-        reloaded.agents["general"].access = ResponderAccessConfig(
-            users=["@other:example.org" if mode == "access-refused" else person],
-        )
-        if mode == "tariff-removed":
-            reloaded.models["default"].pricing = None
-        elif mode == "policy-refused":
-            reloaded.ai_policy = AIPolicyConfig(default=[])
-        publish_api_config(app, reloaded)
+        publish_api_config(app, _resolved_run_config(config, person, mode))
         refresh.set()
         ended = await wait_ended(store.api_runs, row)
-        refused = mode.endswith("-refused")
-        assert (ended.state, ended.output, len(model.requests)) == (
-            ("failed", None, 0) if refused else ("completed", "Allowed", 1)
-        )
-        if mode == "policy-refused":
+        refused = retry or mode.endswith("-refused")
+        assert (ended.state, ended.output) == (("failed", None) if refused else ("completed", "Allowed"))
+        assert len(model.requests) == (0 if mode in {"access-refused", "policy-refused"} else 1)
+        if retry or mode == "policy-refused":
             assert "models.default is blocked for chat" in (ended.error or "")
-        expected = None if mode in {"tariff-removed", "malformed"} else pytest.approx(0.00014 if refused else 0.00040)
+        expected = (
+            None
+            if mode in {"tariff-removed", "malformed", "retry-unmetered"}
+            else pytest.approx(
+                0.00014 if refused and not retry else 0.00040,
+            )
+        )
         assert ended.cost_usd == expected
 
 

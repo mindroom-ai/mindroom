@@ -79,7 +79,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.database import ResolvedStoreDatabase
     from mindroom.llm.provider import ModelIdentity
-    from mindroom.llm.runs import AnyRunRecord
+    from mindroom.llm.runs import AnyRunRecord, ProviderCalls
     from mindroom.llm.usage import MessageMetrics, ProviderCall
     from mindroom.session_storage.activity import SessionActivityScope
     from mindroom.session_storage.postgres_backend import StoreKey
@@ -908,9 +908,10 @@ class ConversationStore:
                 calls.sort(key=lambda call: call.started_at)
         return Decoded(tuple(call for calls in by_run.values() for call in calls), complete and not missing)
 
-    def ledger_only_run_usage(self, session_id: str) -> Decoded[dict[str, RunMetrics]]:
-        """Read ordinary top-level counters with no corresponding replay row in this session."""
+    def ledger_only_run_usage(self, session_id: str) -> Decoded[tuple[dict[str, RunMetrics], ProviderCalls]]:
+        """Read ordinary top-level billing evidence with no corresponding replay row in this session."""
         usage: dict[str, RunMetrics] = {}
+        calls: list[ProviderCall] = []
         complete = True
         with self._read_connection() as connection:
             runs = relation(connection, self.names.log_runs)
@@ -925,11 +926,14 @@ class ConversationStore:
                 if data is None or not isinstance(run_id, str) or not run_id:
                     complete = False
                 elif data.get("kind", "run") == "run" and data.get("parent_run_id") is None:
+                    evidence = decode_provider_calls(data)
+                    calls.extend(evidence.value)
+                    complete &= evidence.complete
                     try:
                         usage[run_id] = _ledger_metrics(data.get("metrics"))
                     except (TypeError, ValueError):
                         complete = False
-        return Decoded(usage, complete)
+        return Decoded((usage, tuple(calls)), complete)
 
     def list_runs(self, session_id: str) -> list[AnyRunRecord]:
         """Return every stored run of the session, member runs included, in ``seq`` order, each in its replay view."""
