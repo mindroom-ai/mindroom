@@ -100,7 +100,7 @@ from mindroom.usage.storage import run_usage_snapshot
 from tests.access_schema_support import with_responder_access
 from tests.agent_loop.helpers import add, collect, context, gated, run_loop, spec, toolkit
 from tests.delegation_helpers import ScriptedAgents, _runtime_paths, inline_delegation_config, respond
-from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, raw_tool_call, tool_call, usage
 from tests.history_helpers import compact_runs
 from tests.identity_helpers import entity_ids
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
@@ -762,6 +762,59 @@ async def test_checkpoint_converts_an_early_settled_execution_only_once(  # noqa
     assert first.worker_approval_options == {"names": ["original"]}
     first.tool_args["request"]["names"].append("returned record")
     assert session.runs[0].tools[0].tool_args == {"request": args}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("arguments", "live", "durable"),
+    [
+        (
+            "{'request': {'values': ('first', 'second')}}",
+            {"values": ("first", "second")},
+            {"values": ["first", "second"]},
+        ),
+        ("{'request': {1: 'first'}}", {1: "first"}, {"1": "first"}),
+    ],
+    ids=["tuple", "integer-key"],
+)
+async def test_checkpoint_preserves_dispatched_python_arguments_in_the_finished_record(
+    tmp_path: Path,
+    arguments: str,
+    live: dict[Any, Any],
+    durable: dict[Any, Any],
+) -> None:
+    """The live record keeps what the tool saw, without changing the existing stored JSON format."""
+    config = _config(tmp_path)
+    session = new_scope_session(session_id=_SESSION, scope=_SCOPE)
+    checkpoint = checkpoint_hooks(RunStorage(_store(config), session, _SCOPE))
+    assert checkpoint is not None
+    dispatched = []
+
+    async def read(request: dict[Any, Any]) -> str:
+        """Record the values the dispatcher used."""
+        dispatched.append(request)
+        return "read"
+
+    model = ScriptedModel([calls(raw_tool_call("read", "literal", arguments)), answer("Done")])
+    _, record = await run_loop(
+        spec(model, toolkit(read)),
+        [Message(role="user", content="Start")],
+        hooks=LoopHooks(
+            before_request=(checkpoint.before_request,),
+            before_dispatch=checkpoint.before_dispatch,
+            after_partial_dispatch=checkpoint.after_partial_dispatch,
+        ),
+    )
+
+    reopened = _store(config).get_run(record.run_id)
+    assert reopened is not None
+    [saved] = reopened.editable_tools()
+    assert saved.result == "read"
+    assert saved.tool_args == {"request": durable}
+    assert dispatched == [live]
+    [finished] = record.tools or ()
+    assert isinstance(finished, ToolExecution)
+    assert finished.tool_args == {"request": dispatched[0]}
 
 
 @pytest.mark.asyncio

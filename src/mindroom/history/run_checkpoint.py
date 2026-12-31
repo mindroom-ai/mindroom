@@ -165,7 +165,8 @@ async def _settle_executions(record: AnyRunRecord, *, postgres: bool) -> None:
         sealed = []
         for i, tool in finished:
             try:
-                sealed.append((i, settle_tool(tool, postgres=postgres)))
+                if (settled := settle_tool(tool, postgres=postgres)) is not None:
+                    sealed.append((i, settled))
             except Exception:
                 logger.warning("run_checkpoint_tool_seal_failed", tool_call_id=tool.tool_call_id, exc_info=True)
         return sealed

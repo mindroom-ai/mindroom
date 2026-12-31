@@ -18,6 +18,7 @@ from uuid import uuid4
 import pytest
 
 from mindroom import agents, ai
+from mindroom.agent_loop import model_loop
 from mindroom.agent_loop.build import prompt_for_turn
 from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import RunContext
@@ -455,6 +456,50 @@ async def test_persisted_approval_resume_replays_honest_compaction_skip(
     assert saved.run_id == paused.run_id
     assert saved.status is RunStatus.completed
     _assert_compaction_result(saved, _PAUSE_SKIP)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("resume_probe")
+async def test_stop_restoring_a_pausing_run_settles_queued_compaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = ScriptedModel(
+        [
+            calls(tool_call("probe", "settled")),
+            calls(tool_call("compact_context", "fold"), tool_call("approve_me", "gate")),
+        ],
+    )
+    agent = _resumable(tmp_path, monkeypatch, model, context_window=1_000_000, with_compaction_tool=True)
+    restoring = asyncio.Event()
+    release = asyncio.Event()
+    restore = model_loop._restore_tool_executions
+
+    async def gated_restore(record: RunRecord) -> None:
+        [fold] = [tool for tool in record.tools or () if tool.tool_call_id == "fold"]
+        assert fold.result == MID_TURN_COMPACTION_QUEUED_TEXT
+        [requirement] = record.requirements
+        assert requirement.needs_confirmation
+        restoring.set()
+        await release.wait()
+        await restore(record)
+
+    monkeypatch.setattr(model_loop, "_restore_tool_executions", gated_restore)
+    task = asyncio.create_task(_run_first_leg(agent))
+    try:
+        await asyncio.wait_for(restoring.wait(), timeout=5)
+    finally:
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    [saved] = agent.stored_runs()
+    assert saved.status is RunStatus.cancelled
+    _assert_compaction_result(
+        saved,
+        "Mid-turn compaction skipped: the run was interrupted before compaction could finish.",
+    )
 
 
 @pytest.mark.asyncio

@@ -623,6 +623,10 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
         try:
             if any(isinstance(tool, SettledTool) for tool in record.tools or ()):
                 await run_coroutine_until_complete(_restore_tool_executions(record))
+        except asyncio.CancelledError:
+            # Restoration drains before propagating Stop, but the run will no longer be saved as paused.
+            completed = False
+            raise
         finally:
             if hooks.on_loop_end is not None:
                 hooks.on_loop_end(

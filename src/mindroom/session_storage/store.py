@@ -17,6 +17,7 @@ import copy
 import hashlib
 import json
 import math
+import re
 import sqlite3
 import stat
 import threading
@@ -1278,8 +1279,27 @@ def _split_row(
     return metadata, _digest(metadata) + payload_digest
 
 
-def settle_tool(tool: ToolExecution, *, postgres: bool) -> SettledTool:
-    """Encode a finished version off-loop, without retaining a second copy of a large result."""
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
+
+
+def _is_plain_json(value: object) -> bool:
+    """Recognize values the durable JSON can restore without coercing their live types or contents."""
+    if type(value) is dict:
+        return all(type(key) is str and _is_plain_json(key) and _is_plain_json(item) for key, item in value.items())
+    if type(value) is list:
+        return all(map(_is_plain_json, value))
+    if type(value) is str:
+        # JSON decoding can combine two surrogate code points into one character.
+        return value.isascii() or not _SURROGATE.search(value)
+    if type(value) is float:
+        return math.isfinite(value)
+    return value is None or type(value) in (bool, int)
+
+
+def settle_tool(tool: ToolExecution, *, postgres: bool) -> SettledTool | None:
+    """Encode a finished version off-loop, or keep it live if decoding would change its arguments or options."""
+    if not (_is_plain_json(tool.tool_args) and _is_plain_json(tool.worker_approval_options)):
+        return None
     data = tool.to_dict()
     payload = data.get("result")
     prepared = _split_row(data, "result", payload) if type(payload) is str and len(payload) >= 4096 else None

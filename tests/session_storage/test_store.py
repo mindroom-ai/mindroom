@@ -809,6 +809,8 @@ def test_a_settled_compaction_edit_replaces_only_the_latest_call_and_survives_ro
     message = Message(role="tool", tool_call_id="shared", tool_name="compact_context", content=latest.result)
     earlier, queued = (store_module.settle_tool(tool, postgres=False) for tool in (first, latest))
     run = _run("r1", RunStatus.cancelled, messages=[message])
+    assert earlier is not None
+    assert queued is not None
     run.tools = [earlier, queued]
     _save(checkpoint, run, session=session)
     [reader] = session.runs
@@ -820,7 +822,9 @@ def test_a_settled_compaction_edit_replaces_only_the_latest_call_and_survives_ro
     assert isinstance(edited, ToolExecution)
     assert edited.result == "Compaction failed"
     assert edited.is_error
-    run.tools[1] = store_module.settle_tool(edited, postgres=False)
+    sealed_edit = store_module.settle_tool(edited, postgres=False)
+    assert sealed_edit is not None
+    run.tools[1] = sealed_edit
     _execute(
         store,
         "CREATE TRIGGER refuse_state BEFORE UPDATE OF session_state ON code_sessions "
@@ -846,10 +850,18 @@ def test_settled_tool_preserves_the_existing_row_codec(postgres: bool, payload: 
     """Both backends get their existing digest and exact SQL JSON, including the split fallback."""
     tool = replace(_tool("", payload), read_only=True, counts_as_tool_failure=False)
     sealed = store_module.settle_tool(tool, postgres=postgres)
+    assert sealed is not None
     text, digest = store_module._encode_row(tool.to_dict(), None if postgres else "result", None)
     assert store_module._encode_tools([sealed], None, split=not postgres)[1] == [(0, text, digest)]
     assert sealed.editable().tool_call_id == ""
     assert sealed.editable().counts_as_tool_failure is False
+
+
+@pytest.mark.parametrize("option", [("a", "b"), "\ud800\udc00"], ids=["tuple", "surrogates"])
+def test_a_tool_with_lossy_worker_options_stays_live(option: object) -> None:
+    """Sealing cannot normalize the live worker options, even if the durable codec accepts them."""
+    tool = replace(_tool("call", "result"), worker_approval_options={"option": [option]})
+    assert store_module.settle_tool(tool, postgres=False) is None
 
 
 def test_a_save_writes_only_the_tool_rows_that_changed(store: ConversationStore) -> None:
