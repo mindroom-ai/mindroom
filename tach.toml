@@ -5698,6 +5698,7 @@ depends_on = [
     "mindroom.custom_tools.attachment_helpers",
     "mindroom.custom_tools.room_read_history",
     "mindroom.custom_tools.tool_payloads",
+    "mindroom.dispatch_source",
     "mindroom.entity_resolution",
     "mindroom.matrix.client_delivery",
     "mindroom.matrix.client_room_admin",
@@ -5876,6 +5877,7 @@ depends_on = [
     "mindroom.media_inputs",
     "mindroom.timing",
     "mindroom.reply_presentation",
+    "mindroom.requester_identity",
     "mindroom.run_metadata_keys",
     "mindroom.memory.prompting",
 ]
@@ -18029,6 +18031,7 @@ depends_on = [
     "mindroom.matrix.sidecar_content",
     "mindroom.matrix.thread_diagnostics",
     "mindroom.matrix.thread_history_result",
+    "mindroom.matrix_content_keys",
     "mindroom.tool_system.events",
     "mindroom.requester_identity",
 ]

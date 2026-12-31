@@ -23,7 +23,7 @@ from mindroom.constants import (
     RuntimePaths,
 )
 from mindroom.dispatch_source import hook_source_from_content, is_sender_authored_handoff
-from mindroom.entity_resolution import current_internal_sender_ids
+from mindroom.entity_resolution import current_internal_sender_ids, entity_identity_registry
 from mindroom.history.conversation_text import own_thread_message, thread_context_note
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.replay import configured_replay_plan
@@ -60,6 +60,7 @@ from mindroom.reply_presentation import (
     clean_partial_reply_text,
     is_interrupted_partial_reply,
 )
+from mindroom.requester_identity import is_human_requester_id
 from mindroom.run_metadata_keys import APPROVAL_REPLAY_BOUND_RUN_METADATA_KEY
 from mindroom.timing import mark_pipeline_timing, start_first_model_preparation, timed
 from mindroom.token_counting.requests import file_tokens_within_budget
@@ -201,16 +202,27 @@ def _without_untrusted_authorship_claims(
     config: Config,
     runtime_paths: RuntimePaths,
 ) -> Sequence[ResolvedVisibleMessage] | None:
-    """Drop relay or hook claims that a sender outside MindRoom wrote, so the prompt names each message's real author."""
+    """Strip untrusted relay and hook claims and verify named handoff attribution before rendering."""
     if not thread_history or not any(_has_authorship_claim(message) for message in thread_history):
         return thread_history
     internal_sender_ids = current_internal_sender_ids(config, runtime_paths)
-    return [
-        message
-        if message.sender in internal_sender_ids or not _has_authorship_claim(message)
-        else replace(message, content={k: v for k, v in message.content.items() if k not in _AUTHORSHIP_CLAIM_KEYS})
-        for message in thread_history
-    ]
+    registry = entity_identity_registry(config, runtime_paths)
+    is_human_requester = partial(is_human_requester_id, config=config, runtime_paths=runtime_paths)
+    history: list[ResolvedVisibleMessage] = []
+    for message in thread_history:
+        marked = message.content.get(SENDER_AUTHORED_HANDOFF_KEY) is True
+        managed = registry.is_managed_user_id(message.sender)
+        if message.sender not in internal_sender_ids or (marked and not managed):
+            keys = _AUTHORSHIP_CLAIM_KEYS
+        elif marked and not is_sender_authored_handoff(message.content, is_human_requester, managed=managed):
+            keys = (SENDER_AUTHORED_HANDOFF_KEY,)
+        else:
+            keys = ()
+        if message.content.keys().isdisjoint(keys):
+            history.append(message)
+        else:
+            history.append(replace(message, content={k: v for k, v in message.content.items() if k not in keys}))
+    return history
 
 
 def _relayed_sender(message: ResolvedVisibleMessage) -> str | None:
@@ -287,7 +299,8 @@ def _context_message_from_visible_message(
         body = f"{_HOOK_OUTPUT_LABEL.format(hook_source=hook_source)}\n{body}"
     event_id = message.event_id or None
     relayed_sender = _relayed_sender(message)
-    handoff_requester = relayed_sender if is_sender_authored_handoff(message.content) else None
+    # History sanitation reserves the literal true marker for verified handoffs.
+    handoff_requester = relayed_sender if message.content.get(SENDER_AUTHORED_HANDOFF_KEY) is True else None
     speaker_label = (None if handoff_requester else relayed_sender) or message.sender or missing_sender_label
     if speaker_label == _IN_PROGRESS_REPLY_LABEL and response_sender_id is not None:
         # The turn still writing this reply stores it, so this copy is context, not the agent's words.

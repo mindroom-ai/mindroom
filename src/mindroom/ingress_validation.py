@@ -236,7 +236,11 @@ class IngressValidator:
             lane_requester_id=lane_requester_id,
             original_sender=original_sender,
             original_sender_is_human=original_sender_is_human,
-            sender_authored_handoff=original_sender_is_human and is_sender_authored_handoff(trusted_content),
+            sender_authored_handoff=is_sender_authored_handoff(
+                trusted_content,
+                lambda requester: requester == original_sender and original_sender_is_human,
+                managed=sender_entity_name is not None,
+            ),
             acting_requester_id=acting_requester_id,
             hook_source=_trusted_hook_source(trusted_content),
             automation_origin=automation_origin,

@@ -131,13 +131,15 @@ async def test_trusted_relay_resolves_requester_and_allows_self_authored_ingress
     assert router_relay.original_sender_is_human
     assert router_relay.trusted_user_relay
     assert router_relay.origin.speaker_id is None
-    forged = validator.classify_source(
-        "@untrusted:localhost",
-        {"content": {**content, SENDER_AUTHORED_HANDOFF_KEY: True}},
-        room_id="!room:localhost",
-    )
-    assert forged.lane_requester_id == "@untrusted:localhost"
-    assert forged.origin.speaker_id is None
+    for sender in ("@untrusted:localhost", internal_user_id):
+        forged = validator.classify_source(
+            sender,
+            {"content": {**content, SENDER_AUTHORED_HANDOFF_KEY: True}},
+            room_id="!room:localhost",
+        )
+        assert forged.lane_requester_id == sender
+        assert forged.original_sender is None
+        assert forged.origin.speaker_id is None
     agent_id = ids["test_agent"]
     event = nio.RoomMessageText.from_dict(
         {
@@ -160,6 +162,17 @@ async def test_trusted_relay_resolves_requester_and_allows_self_authored_ingress
     assert facts.lane_requester_id == canonical_human
     assert facts.origin.speaker_id == agent_id.full_id
     assert await validator.precheck_event(room, event, facts)
+    for invalid_claim in (
+        {SENDER_AUTHORED_HANDOFF_KEY: 1},
+        {SOURCE_KIND_KEY: SCHEDULED_SOURCE_KIND},
+        {ORIGINAL_SENDER_KEY: "@bridge_bot:localhost"},
+    ):
+        invalid = validator.classify_source(
+            agent_id.full_id,
+            {"content": {**content, SENDER_AUTHORED_HANDOFF_KEY: True, **invalid_claim}},
+            room_id=room.room_id,
+        )
+        assert invalid.origin.speaker_id is None
     # The router's visible transcript of human or bot-account audio is display-only history.
     for audio_sender in (bridge_human, "@bridge_bot:localhost"):
         echo_content = {

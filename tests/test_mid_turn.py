@@ -1160,6 +1160,18 @@ def test_relayed_messages_keep_their_original_author_role(tmp_path: Path, monkey
             event_id="$forged",
             content=handoff_content,
         ),
+        make_visible_message(
+            sender="@mindroom_user:localhost",
+            body="Signed in as me",
+            event_id="$sign-in",
+            content={**handoff_content, ORIGINAL_SENDER_KEY: "@mindroom_research:localhost"},
+        ),
+        make_visible_message(
+            sender="@mindroom_user:localhost",
+            body="Legacy copied reply",
+            event_id="$sign-in-legacy",
+            content={ORIGINAL_SENDER_KEY: "@mindroom_research:localhost"},
+        ),
         make_visible_message(body="Continue", event_id="$source"),
     ]
     assert conversation_context_before_sources(
@@ -1174,6 +1186,8 @@ def test_relayed_messages_keep_their_original_author_role(tmp_path: Path, monkey
         JudgmentMessage("user", "Daily: check the open PRs"),
         JudgmentMessage("assistant", "Verify the date"),
         JudgmentMessage("user", "My own request"),
+        JudgmentMessage("user", "Signed in as me"),
+        JudgmentMessage("assistant", "Legacy copied reply"),
     )
 
 

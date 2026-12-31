@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.constants import (
     AUTOMATION_ORIGIN_KEY,
     HOOK_SOURCE_KEY,
+    ORIGINAL_SENDER_KEY,
     PER_FIRE_THREAD_ROOT_EVENT_ID_KEY,
     PER_FIRE_THREAD_ROOT_KEY,
     SOURCE_KIND_KEY,
@@ -19,6 +20,9 @@ from mindroom.matrix_content_keys import (
     SENDER_AUTHORED_HANDOFF_KEY,
     SILENT_SCHEDULE_CLEARTEXT_KEY,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 __all__ = [
     "ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND",
@@ -167,10 +171,16 @@ def source_kind_from_content(content: Mapping[str, Any]) -> str | None:
     return _source_kind_from_value(source_kind)
 
 
-def is_sender_authored_handoff(content: Mapping[str, Any]) -> bool:
-    """Recognize the tool's authorship marker after authenticating the Matrix sender."""
-    return content.get(SENDER_AUTHORED_HANDOFF_KEY) is True and (
-        source_kind_from_content(content) == TRUSTED_INTERNAL_RELAY_SOURCE_KIND
+def is_sender_authored_handoff(content: Mapping[str, Any], is_human: Callable[[str], bool], *, managed: bool) -> bool:
+    """Verify a named handoff from a current managed sender on a human's request."""
+    requester = content.get(ORIGINAL_SENDER_KEY)
+    return (
+        managed
+        and content.get(SENDER_AUTHORED_HANDOFF_KEY) is True
+        and source_kind_from_content(content) == TRUSTED_INTERNAL_RELAY_SOURCE_KIND
+        and isinstance(requester, str)
+        and bool(requester)
+        and is_human(requester)
     )
 
 
