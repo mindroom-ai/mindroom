@@ -33,6 +33,7 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.llm.errors import (
     QUOTA_EXHAUSTED,
     AuthenticationFailed,
+    InvalidRequest,
     ProviderError,
     ProviderUnavailable,
     RateLimited,
@@ -1737,6 +1738,40 @@ def _raw_responses_file(filename: str, mime: str, data: str = _RAW_FILE) -> list
     ]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("family", "body_key", "file_field"),
+    [("openai_chat", "messages", ".file"), ("openai_responses", "input", "")],
+)
+async def test_raw_webp_file_rejection_preserves_unrelated_webp_image(
+    tmp_path: Path,
+    family: str,
+    body_key: str,
+    file_field: str,
+) -> None:
+    """A raw file's exact MIME rejection gives no reason to transcode an image or change the route's image policy."""
+    raw: list[dict[str, Any]] = _raw_responses_file("map.png", "image/webp")
+    if file_field:
+        fields = {key: value for key, value in raw[1].items() if key != "type"}
+        raw = [{"type": "text", "text": _PROMPT}, {"type": "file", "file": fields}]
+    png = File(id="att_png", filename="map.png", mime_type="image/png", content=b"PNG file")
+    webp = _webp_photo()
+    current = Message(role="user", content=_PROMPT, files=[png, _REPORT], images=[webp])
+    param = f"{body_key}[0].content[1]{file_field}.file_data"
+    rejection = _rejected({"message": "Unsupported MIME type: image/webp", "param": param})
+
+    first, retry = await _sent_after(family, tmp_path, rejection, Message(role="user", content=raw), current)
+
+    assert first[body_key][0]["content"] == retry[body_key][0]["content"] == raw
+    assert sends(first, b"PNG file")
+    assert sends(first, b"%PDF-1.4 report")
+    webp_url = f"data:image/webp;base64,{base64.b64encode(webp.content or b'').decode()}"
+    assert webp_url in json.dumps(user_parts(first)[1])
+    assert user_parts(retry)[1:] == user_parts(first)[1:2]
+    assert prompt_text(retry) == f"{_PROMPT}\n\n{_NOTE}"
+    assert not webp_stage.LEARNED_WEBP_UNSUPPORTED
+
+
 def _openrouter_file_error(
     *,
     param: str | None = None,
@@ -2616,9 +2651,17 @@ _READER_BODY = {
 def test_an_openai_rejection_names_the_files_its_part_stands_for(error: dict[str, Any], named: set[str]) -> None:
     """A part at a URL names its file, a data URL every file of its type, and an unreadable part every file."""
     rejection = _sdk_rejection({"type": "invalid_request_error", "code": None, **error})
+    failure = InvalidRequest("Bad request", provider="openai")
     inline_file_ids = {id(_READER_BODY["input"][0]["content"][3]): _OTHER_PDF.id}
 
-    ids = openai_rejected_media(rejection, _READER_BODY, _READER_MESSAGES, chat=False, inline_file_ids=inline_file_ids)
+    ids = openai_rejected_media(
+        rejection,
+        failure,
+        _READER_BODY,
+        _READER_MESSAGES,
+        chat=False,
+        inline_file_ids=inline_file_ids,
+    )
 
     assert ids == named
 
@@ -2718,6 +2761,7 @@ def test_reading_any_openai_rejection_names_only_sent_attachments(
     inline_file_ids = {id(_FUZZ_BODY["messages"][0]["content"][2]["file"]): _REPORT.id}
     named = openai_rejected_media(
         error,
+        InvalidRequest("Bad request", provider="openai"),
         body if isinstance(body, dict) else {},
         _FUZZ_MESSAGES,
         chat=chat,

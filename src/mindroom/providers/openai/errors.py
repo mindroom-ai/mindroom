@@ -298,6 +298,7 @@ def codex_inline_file_rejection(
 
 def rejected_media(  # noqa: C901, PLR0911 - one branch per wire diagnostic
     error: Exception,
+    failure: ProviderError,
     body: Mapping[str, Any],
     messages: Sequence[Message],
     *,
@@ -313,7 +314,8 @@ def rejected_media(  # noqa: C901, PLR0911 - one branch per wire diagnostic
 
     1. A trustworthy ``param`` path names the part's kind, or for a file its type: the typed files the body sent under
        the part's data-URL type, or the file at the part's URL. A path that ends at a file part's ``type`` names every
-       file, as for a model without file input.
+       file, as for a model without file input. An inline MIME with no typed matches still marks an invalid request
+       as file-only, so the retry does not interpret it as an image failure.
     2. A download failure that quotes a URL names the media at that URL.
     3. Responses' "but got .md" names the files the body sent under a name with that extension.
     4. An image code, type, or wording names every image, and a file code, type, or wording every file.
@@ -338,7 +340,7 @@ def rejected_media(  # noqa: C901, PLR0911 - one branch per wire diagnostic
         part = part_at(body, tokens)
         if part is not None and (kind := _PART_KINDS.get(part["type"])) is not None:
             if kind == "file" and tokens[-1:] != ["type"]:
-                return _files_like(part, body, messages, inline_file_ids)
+                return _files_like(part, body, messages, inline_file_ids, failure)
             return media_ids(messages, kind)
     if "download" in lowered and (at_url := _media_at_urls(text, messages)):
         return at_url
@@ -436,6 +438,7 @@ def _files_like(
     body: Mapping[str, Any],
     messages: Sequence[Message],
     inline_file_ids: Mapping[int, str],
+    failure: ProviderError,
 ) -> frozenset[str]:
     """Return the files a rejected file part stands for: the file at its URL, else every file sent with its type."""
     fields = _file_fields(part)
@@ -443,7 +446,10 @@ def _files_like(
         return frozenset(file.id for message in messages for file in message.files or () if file.url == url)
     if (rejected_type := _data_url_type(fields.get("file_data"))) is None:
         return media_ids(messages, "file")
-    return _rendered_inline_file_ids(body, inline_file_ids, rejected_type, require_all=False)
+    ids = _rendered_inline_file_ids(body, inline_file_ids, rejected_type, require_all=False)
+    if not ids and isinstance(failure, InvalidRequest) and failure.inline_file_rejection is None:
+        failure.inline_file_rejection = InlineFileRejection(ids, None)
+    return ids
 
 
 def _files_named(names: set[str], messages: Sequence[Message], *, chat: bool) -> frozenset[str]:

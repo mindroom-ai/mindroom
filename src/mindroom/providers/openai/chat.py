@@ -306,6 +306,7 @@ class ChatAdapter:
         if self.wire.route != "openrouter":
             failure.rejected_media = rejected_media(
                 error,
+                failure,
                 kwargs,
                 request.messages,
                 chat=True,

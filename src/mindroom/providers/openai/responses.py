@@ -517,6 +517,7 @@ class ResponsesAdapter:
                 return
         failure.rejected_media = rejected_media(
             error,
+            failure,
             kwargs,
             replay.history[replay.sent_from :],
             chat=False,
