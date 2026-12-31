@@ -7924,6 +7924,7 @@ path = "mindroom.memory.config"
 depends_on = [
     "mindroom.background_tasks",
     "mindroom.embeddings.health_state",
+    "mindroom.embeddings.sentence_transformers_embedder",
     "mindroom.ai_policy",
     "mindroom.credentials.environment",
     "mindroom.credentials.sync",

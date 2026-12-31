@@ -344,6 +344,9 @@ class Mem0MemoryBackend:
             log_context = {"team_id": scope.user_id}
         health_recorder = capture_embedder_health_recorder(ctx.config)
         async with AsyncExitStack() as opened:
+            calls = opened.enter_context(counted_mem0_usage())
+            # Close Mem0 before recording usage, even when storing the extracted facts fails.
+            opened.push_async_callback(_record_extraction_usage, ctx.runtime_paths, calls, owner, ctx.requester_id)
             try:
                 memory = await opened.enter_async_context(
                     self.create_memory(scope.root, ctx.config, runtime_paths=ctx.runtime_paths),
@@ -355,20 +358,16 @@ class Mem0MemoryBackend:
                     raise
                 logger.warning("Failed to add memory", error=detail, **log_context)
                 return
-            with counted_mem0_usage() as calls:
-                try:
-                    await _strict_mem0_add(memory, messages, user_id=scope.user_id, metadata=metadata)
-                except Exception as error:
-                    if (detail := _record_classified_embedder_failure(error, health_recorder)) is None:
-                        logger.exception("Failed to add memory", error_type=type(error).__name__, **log_context)
-                    else:
-                        logger.warning("Failed to add memory", error=detail, **log_context)
-                    return
+            try:
+                await _strict_mem0_add(memory, messages, user_id=scope.user_id, metadata=metadata)
+            except Exception as error:
+                if (detail := _record_classified_embedder_failure(error, health_recorder)) is None:
+                    logger.exception("Failed to add memory", error_type=type(error).__name__, **log_context)
                 else:
-                    health_recorder.record(None)
-                finally:
-                    # Extraction tokens are spent even when storing the extracted facts fails afterwards.
-                    await _record_extraction_usage(ctx.runtime_paths, calls, owner, ctx.requester_id)
+                    logger.warning("Failed to add memory", error=detail, **log_context)
+                return
+            else:
+                health_recorder.record(None)
         logger.info("Memory added", **log_context)
 
     async def load_entrypoint_context(self, ctx: MemoryCallContext) -> MemoryEntrypointContext:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import threading
-from contextlib import ExitStack, asynccontextmanager, contextmanager
+from contextlib import ExitStack, asynccontextmanager, contextmanager, nullcontext
 from contextvars import Context, ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,6 +19,7 @@ from mindroom.credentials.sync import get_api_key_for_provider, get_ollama_host,
 from mindroom.embeddings.errors import EmbedderRequestError, embedder_request_error, openai_embedder_error
 from mindroom.embeddings.factory import resolve_embedder_settings
 from mindroom.embeddings.health_state import capture_embedder_health_recorder
+from mindroom.embeddings.sentence_transformers_embedder import LOCAL_EMBEDDING_LOCK
 from mindroom.embeddings.signatures import effective_mem0_embedder_signature, ensure_sentence_transformers_dependencies
 from mindroom.logging_config import get_logger
 from mindroom.memory._mem0_usage import install_mem0_usage_capture
@@ -82,11 +83,11 @@ class _Mem0LLMSlot:
     instance: object
 
 
-def _mem0_prebuilt_llm(config: _Mem0LLMSlot) -> object:
+def _reuse_mem0_llm(config: _Mem0LLMSlot) -> object:
     return config.instance
 
 
-def _mem0_prebuilt_embedder(config: BaseEmbedderConfig) -> object:
+def _reuse_mem0_embedder(config: BaseEmbedderConfig) -> object:
     return config.model_kwargs["instance"]
 
 
@@ -423,22 +424,21 @@ def _mem0_memory_type(store: _OwnedMem0Store, *, needs_llm: bool) -> type[AsyncM
 
             # A provider may block listing or downloading a model. Build both before admitting any database work.
             store.check_open()
+            provider = config.embedder.provider
             try:
-                embedder = EmbedderFactory.create(
-                    config.embedder.provider,
-                    config.embedder.config,
-                    config.vector_store.config,
-                )
+                with LOCAL_EMBEDDING_LOCK if provider == "huggingface" else nullcontext():
+                    store.check_open()
+                    embedder = EmbedderFactory.create(provider, config.embedder.config, config.vector_store.config)
             except Exception as exc:
-                if config.embedder.provider != "ollama" or (failure := _ollama_failure(exc)) is None:
+                if provider != "ollama" or (failure := _ollama_failure(exc)) is None:
                     raise
                 raise embedder_request_error(exc, failure) from exc
             store.check_open()
             llm = LlmFactory.create(config.llm.provider, config.llm.config) if needs_llm else _Mem0NoLLM()
 
             # Mem0's constructor calls both factories; give it the already built providers without revalidating names.
-            EmbedderFactory.provider_to_class.setdefault(_MEM0_PREBUILT, f"{__name__}._mem0_prebuilt_embedder")
-            LlmFactory.register_provider(_MEM0_PREBUILT, f"{__name__}._mem0_prebuilt_llm", _Mem0LLMSlot)
+            EmbedderFactory.provider_to_class.setdefault(_MEM0_PREBUILT, f"{__name__}.{_reuse_mem0_embedder.__name__}")
+            LlmFactory.register_provider(_MEM0_PREBUILT, f"{__name__}.{_reuse_mem0_llm.__name__}", _Mem0LLMSlot)
             storage_config = config.model_copy()
             storage_config.embedder = config.embedder.model_copy(
                 update={"provider": _MEM0_PREBUILT, "config": {"model_kwargs": {"instance": embedder}}},
@@ -446,7 +446,8 @@ def _mem0_memory_type(store: _OwnedMem0Store, *, needs_llm: bool) -> type[AsyncM
             storage_config.llm = config.llm.model_copy(
                 update={"provider": _MEM0_PREBUILT, "config": {"instance": llm}},
             )
-            vector_config = cast("ChromaDbConfig", config.vector_store.config)
+            # Mem0's validator replaces the declared dict with a Chroma config model.
+            vector_config: ChromaDbConfig = cast("Any", config.vector_store.config)
             path = Path(cast("str", vector_config.path))
             with store.lock:
                 store.check_open()

@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.embeddings.base import EmbeddingPurpose
 
-__all__ = ["create_sentence_transformers_embedder"]
+__all__ = ["LOCAL_EMBEDDING_LOCK", "create_sentence_transformers_embedder"]
 
 
 class _SentenceTransformerModel(Protocol):
@@ -44,7 +44,9 @@ class _SentenceTransformerModel(Protocol):
 #: either spins forever in a cache lookup or dies with SIGSEGV. Local
 #: embedding runs one call at a time. Nothing is lost by serializing, because
 #: the work already funnels through a single GPU queue.
-_LOCAL_EMBEDDING_LOCK = threading.RLock()
+#: All SentenceTransformer model loads, including Mem0's, also take this lock;
+#: Transformers temporarily changes process-wide defaults during construction.
+LOCAL_EMBEDDING_LOCK = threading.RLock()
 _LOCAL_EMBEDDING_THREAD = ThreadPoolExecutor(1, thread_name_prefix="local-embedding")
 #: The model loaded last, shared by every embedder for that model; a new model replaces it.
 _SENTENCE_TRANSFORMER_CLIENT: tuple[str, _SentenceTransformerModel] | None = None
@@ -74,7 +76,7 @@ class _SentenceTransformersEmbedder:
         encode = self.client.encode_query if purpose == "query" else self.client.encode_document
         vectors: list[list[float]] = []
         for text in texts:
-            with _LOCAL_EMBEDDING_LOCK:
+            with LOCAL_EMBEDDING_LOCK:
                 try:
                     embedding = encode(text, normalize_embeddings=False)
                 except Exception as exc:
@@ -102,7 +104,7 @@ def create_sentence_transformers_embedder(
     """Create a local sentence-transformers embedder after ensuring its optional extra exists."""
     ensure_sentence_transformers_dependencies(runtime_paths)
     global _SENTENCE_TRANSFORMER_CLIENT
-    with optional_dependency_environment(), _LOCAL_EMBEDDING_LOCK:
+    with optional_dependency_environment(), LOCAL_EMBEDDING_LOCK:
         if _SENTENCE_TRANSFORMER_CLIENT is None or _SENTENCE_TRANSFORMER_CLIENT[0] != model:
             _SENTENCE_TRANSFORMER_CLIENT = (model, _load_sentence_transformer(model))
         return _SentenceTransformersEmbedder(client=_SENTENCE_TRANSFORMER_CLIENT[1])

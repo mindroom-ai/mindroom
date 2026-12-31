@@ -47,6 +47,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mem0 import AsyncMemory
+    from mem0.configs.embeddings.base import BaseEmbedderConfig
 
     from mindroom.constants import RuntimePaths
     from mindroom.embeddings.base import EmbeddingPurpose
@@ -264,6 +265,29 @@ async def test_an_exact_team_memory_outranks_the_agents_loosely_related_memories
     assert [memory for memory, _ in search] == [_TEAM_MEMORY, "Recipe one", "Recipe two", "Recipe three"]
 
 
+@pytest.mark.asyncio
+async def test_conversation_memory_closes_chroma_before_recording_usage(config: Config) -> None:
+    """A blocked usage write cannot keep the conversation's Mem0 store open."""
+    stops_at_recording: list[int] = []
+
+    async def record_usage(*_args: object, **_kwargs: object) -> None:
+        stops_at_recording.append(stop_store.call_count)
+
+    with (
+        patch.object(RustBindingsAPI, "stop", autospec=True, side_effect=RustBindingsAPI.stop) as stop_store,
+        patch("mindroom.memory._mem0_backend.record_helper_usage", side_effect=record_usage),
+    ):
+        await store_conversation_memory(
+            "The meeting is Friday.",
+            "general",
+            "session-alice",
+            config,
+            runtime_paths_for(config),
+        )
+
+    assert stops_at_recording == [1]
+
+
 async def _team_facts(config: Config, member: str) -> dict[str, str]:
     """Return the team facts ``member`` finds, by text, with their IDs; unknown texts all embed as one vector."""
     runtime_paths = runtime_paths_for(config)
@@ -355,36 +379,51 @@ async def test_a_failed_memory_model_call_reaches_the_memory_tool_without_the_re
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["model", "store"])
 async def test_a_save_and_a_search_that_first_open_one_store_together_both_succeed(
     config: Config,
     claude_reply: list[AnthropicMessage | Exception],
+    phase: str,
 ) -> None:
     """After a restart, the last turn's memory save and the next message's search can first open one store together."""
     config.memory.embedder.provider = "sentence_transformers"
     first_start = threading.Event()
     finish_first_start = threading.Event()
     start_store = RustBindingsAPI.start
+    init_embedder = _TableLocalEmbedding.__init__
 
-    def slow_first_start(api: RustBindingsAPI) -> None:
-        # Chroma has registered the store's client and is starting it, which is when an overlapping build fails.
+    def block_first_start() -> None:
         if not first_start.is_set():
             first_start.set()
-            finish_first_start.wait(5)
+            assert finish_first_start.wait(5)
+        assert finish_first_start.is_set(), f"Overlapping {phase} construction"
+
+    def slow_model_load(embedder: _TableLocalEmbedding, settings: BaseEmbedderConfig) -> None:
+        if phase == "model":
+            block_first_start()
+        init_embedder(embedder, settings)
+
+    def slow_first_start(api: RustBindingsAPI) -> None:
+        # Chroma has registered the store's client but has not started it yet.
+        if phase == "store":
+            block_first_start()
         start_store(api)
 
     with (
         patch.dict(EmbedderFactory.provider_to_class, {"huggingface": f"{__name__}.{_TableLocalEmbedding.__name__}"}),
         patch("mindroom.memory.config.ensure_sentence_transformers_dependencies"),
+        patch.object(_TableLocalEmbedding, "__init__", slow_model_load),
         patch.object(RustBindingsAPI, "start", slow_first_start),
     ):
         saving = asyncio.create_task(_remember(config, claude_reply, ["PR review"]))
-        assert await asyncio.to_thread(first_start.wait, 5)
-        searching = asyncio.create_task(_search(config))
-        # An overlapping build reaches the store during this wait and fails both operations.
-        await asyncio.wait({searching}, timeout=0.5)
-        finish_first_start.set()
-        await saving
-        await searching
+        try:
+            assert await asyncio.to_thread(first_start.wait, 5)
+            searching = asyncio.create_task(_search(config))
+            # An overlapping build reaches the blocked constructor during this wait.
+            await asyncio.wait({searching}, timeout=0.5)
+        finally:
+            finish_first_start.set()
+        await asyncio.gather(saving, searching)
 
         assert [memory for memory, _ in await _search(config)] == ["PR review"]
 
