@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
@@ -9,7 +10,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from mindroom.ai_policy import AIPolicyError
-from mindroom.background_tasks import run_coroutine_until_complete
+from mindroom.background_tasks import create_background_task, run_coroutine_until_complete
 from mindroom.embeddings.errors import EmbedderRequestError, classified_embedder_error
 from mindroom.embeddings.health_state import (
     EmbedderHealthRecorder,
@@ -255,8 +256,17 @@ class Mem0MemoryBackend:
         results: list[MemoryResult] = []
         degraded_reason: str | None = None
         for store in _visible_stores(ctx):
+            store_task = create_background_task(
+                _search_mem0_store(store, query, ctx, self.create_memory, limit, results),
+                name="mem0_store_search",
+                log_exceptions=False,
+            )
             try:
-                await _search_mem0_store(store, query, ctx, self.create_memory, limit, results)
+                await asyncio.shield(store_task)
+            except asyncio.CancelledError:
+                # Stop at the current scope, but let the store task drain its worker and close without the reply.
+                store_task.cancel()
+                raise
             except AIPolicyError as exc:
                 degraded_reason = str(exc)
                 break

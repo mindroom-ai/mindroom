@@ -25,6 +25,7 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.memory import MemoryTools
 from mindroom.memory.functions import (
     add_agent_memory,
+    build_memory_prompt_parts,
     delete_agent_memory,
     list_all_agent_memories,
     search_agent_memories,
@@ -381,11 +382,13 @@ async def test_a_save_and_a_search_that_first_open_one_store_together_both_succe
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("phase", ["construction", "search"])
-async def test_cancelled_mem0_search_drains_before_releasing_chroma(config: Config, phase: str) -> None:
-    """A cancelled open or search waits for its worker before releasing the last Chroma client."""
+async def test_cancelled_mem0_recall_releases_the_response_before_chroma(config: Config, phase: str) -> None:
+    """A cancelled response can unwind while its Mem0 worker still owns the last Chroma client."""
     blocked = threading.Event()
     release = threading.Event()
+    stopped = threading.Event()
     start = RustBindingsAPI.start
+    stop = RustBindingsAPI.stop
     embed = _TableEmbedder.embed
 
     def wait_for_release() -> None:
@@ -397,6 +400,10 @@ async def test_cancelled_mem0_search_drains_before_releasing_chroma(config: Conf
         if phase == "construction":
             wait_for_release()
 
+    def stop_store(api: RustBindingsAPI) -> None:
+        stop(api)
+        stopped.set()
+
     def embed_query(embedder: _TableEmbedder, texts: Sequence[str], *, purpose: EmbeddingPurpose) -> list[list[float]]:
         if phase == "search" and list(texts) == [_QUERY]:
             wait_for_release()
@@ -404,21 +411,21 @@ async def test_cancelled_mem0_search_drains_before_releasing_chroma(config: Conf
 
     with (
         patch.object(RustBindingsAPI, "start", start_store),
-        patch.object(RustBindingsAPI, "stop", autospec=True, side_effect=RustBindingsAPI.stop) as stop,
+        patch.object(RustBindingsAPI, "stop", autospec=True, side_effect=stop_store) as stop_call,
         patch.object(_TableEmbedder, "embed", embed_query),
     ):
-        searching = asyncio.create_task(_search(config))
+        recall = asyncio.create_task(build_memory_prompt_parts(_QUERY, "general", config, runtime_paths_for(config)))
         try:
             assert await asyncio.to_thread(blocked.wait, 5)
-            searching.cancel()
-            done, _ = await asyncio.wait({searching}, timeout=0.1)
-            stop.assert_not_called()
+            recall.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(recall), timeout=1)
+            stop_call.assert_not_called()
         finally:
             release.set()
-            with pytest.raises(asyncio.CancelledError):
-                await searching
-        assert not done
-        stop.assert_called_once()
+            await asyncio.gather(recall, return_exceptions=True)
+            assert await asyncio.to_thread(stopped.wait, 5)
+        stop_call.assert_called_once()
 
     assert await _search(config) == []
 
