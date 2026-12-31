@@ -59,6 +59,9 @@
 {{- fail "auth.port must be an integer from 1 to 65535" -}}
 {{- end -}}
 {{- if $auth.localOnly.enabled -}}
+{{- if not (semverCompare ">=1.29.0-0" .Capabilities.KubeVersion.Version) -}}
+{{- fail "auth.localOnly.enabled requires Kubernetes 1.29 or newer with SidecarContainers enabled" -}}
+{{- end -}}
 {{- if not $auth.localOnly.image -}}
 {{- fail "auth.localOnly.image is required when auth.localOnly.enabled=true" -}}
 {{- end -}}
@@ -72,7 +75,8 @@
 {{- end -}}
 {{- $ownedEnv := list
   "LIVEKIT_URL" "LIVEKIT_KEY" "LIVEKIT_SECRET" "LIVEKIT_HS_SERVER_NAME" "LIVEKIT_AS_REGISTRATION_FILE"
-  "LIVEKIT_CAN_UPDATE_OWN_METADATA" "LIVEKIT_JWT_BIND" "LIVEKIT_LOG_LEVEL"
+  "LIVEKIT_CAN_UPDATE_OWN_METADATA" "LIVEKIT_JWT_BIND" "LIVEKIT_JWT_PORT" "LIVEKIT_LOG_LEVEL"
+  "LIVEKIT_KEY_FILE" "LIVEKIT_KEY_FROM_FILE" "LIVEKIT_SECRET_FROM_FILE"
   "LIVEKIT_FULL_ACCESS_HOMESERVERS" "LIVEKIT_REQUIRE_ROOM_MEMBERSHIP"
 -}}
 {{- range $auth.extraEnv -}}

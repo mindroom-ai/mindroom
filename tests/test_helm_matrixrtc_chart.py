@@ -91,6 +91,7 @@ def test_federated_issuer_uses_the_appservice_and_serves_the_service_directly() 
     env = _env_by_name(issuer)
 
     assert deployment["spec"]["strategy"] == {"type": "Recreate", "rollingUpdate": None}
+    assert pod_spec["terminationGracePeriodSeconds"] == 30
     assert "initContainers" not in pod_spec
     assert "restartPolicy" not in issuer
     assert issuer["image"] == "ghcr.io/element-hq/lk-jwt-service:0.11.0"
@@ -136,6 +137,7 @@ def test_local_only_issuer_runs_as_native_sidecar_to_the_gate() -> None:
     (gate,) = pod_spec["containers"]
     service_ports = _resource(docs, "Service", AUTH)["spec"]["ports"]
 
+    assert pod_spec["terminationGracePeriodSeconds"] == 15
     assert issuer["restartPolicy"] == "Always"
     assert _env_by_name(issuer)["LIVEKIT_JWT_BIND"]["value"] == "127.0.0.1:8081"
     assert not {"ports", "readinessProbe"} & issuer.keys()
@@ -242,6 +244,14 @@ def test_network_policy_admits_selected_proxies_and_open_media() -> None:
             ("auth.extraEnv[0].name=LIVEKIT_REQUIRE_ROOM_MEMBERSHIP", "auth.extraEnv[0].value=true"),
             "auth.extraEnv must not set LIVEKIT_REQUIRE_ROOM_MEMBERSHIP",
         ),
+        *[
+            (
+                None,
+                (f"auth.extraEnv[0].name={name}", "auth.extraEnv[0].value=example"),
+                f"auth.extraEnv must not set {name}",
+            )
+            for name in ("LIVEKIT_JWT_PORT", "LIVEKIT_KEY_FILE", "LIVEKIT_KEY_FROM_FILE", "LIVEKIT_SECRET_FROM_FILE")
+        ],
         (
             None,
             ("auth.livekitUrl=https://matrix.example.com/livekit/sfu",),

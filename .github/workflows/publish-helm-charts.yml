@@ -503,19 +503,28 @@ jobs:
           EOF
           helm template matrixrtc "$MATRIXRTC_CHART_DIR" \
             --namespace mindroom \
+            --kube-version 1.28.0 \
             --values "$render_dir/required-values.yaml" \
             > "$render_dir/default.yaml"
           grep -F 'node_ip: 203.0.113.10' "$render_dir/default.yaml"
           grep -F 'loadBalancerIP: "203.0.113.10"' "$render_dir/default.yaml"
           grep -F "value: '\"\$(MATRIXRTC_API_KEY)\": \"\$(MATRIXRTC_API_SECRET)\"'" "$render_dir/default.yaml"
-          helm template matrixrtc "$MATRIXRTC_CHART_DIR" \
-            --namespace mindroom \
-            --values "$render_dir/required-values.yaml" \
-            --set auth.localOnly.enabled=true \
-            --set auth.localOnly.image=registry.example.com/rtc/livekit-local-issuer:1.0.0 \
-            > "$render_dir/local-only.yaml"
+          strict_args=(
+            --namespace mindroom
+            --values "$render_dir/required-values.yaml"
+            --set auth.localOnly.enabled=true
+            --set auth.localOnly.image=registry.example.com/rtc/livekit-local-issuer:1.0.0
+          )
+          helm template matrixrtc "$MATRIXRTC_CHART_DIR" "${strict_args[@]}" \
+            --kube-version 1.29.0-example.1 > "$render_dir/local-only.yaml"
           grep -F 'value: "127.0.0.1:8081"' "$render_dir/local-only.yaml"
           grep -F 'name: local-only' "$render_dir/local-only.yaml"
+          if helm template matrixrtc "$MATRIXRTC_CHART_DIR" "${strict_args[@]}" \
+            --kube-version 1.28.0 > /dev/null 2> "$render_dir/old-kubernetes.err"; then
+            echo "matrixrtc chart unexpectedly accepted local-only mode on Kubernetes 1.28" >&2
+            exit 1
+          fi
+          grep -F 'auth.localOnly.enabled requires Kubernetes 1.29 or newer' "$render_dir/old-kubernetes.err"
           helm template matrixrtc "$MATRIXRTC_CHART_DIR" \
             --namespace mindroom \
             --values "$render_dir/required-values.yaml" \

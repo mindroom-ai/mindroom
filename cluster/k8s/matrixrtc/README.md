@@ -44,6 +44,7 @@ helm upgrade --install matrixrtc ./cluster/k8s/matrixrtc \
 ## Application-Service Registration
 
 The local homeserver must support MSC4502's room-membership check for application services.
+On Synapse, set `experimental_features.msc4502_enabled: true`.
 Register a dedicated application service on that homeserver with a unique ID and sender localpart and two distinct randomly generated tokens.
 Use the same registration YAML for the homeserver and the issuer:
 
@@ -66,25 +67,34 @@ Store the file in a Secret in the MatrixRTC release namespace and set `auth.apps
 `auth.appserviceRegistration.key` is the Secret data key and defaults to `registration.yaml`.
 Only the issuer mounts this file, read-only; the chart does not create the Secret or register the application service on the homeserver.
 For a homeserver using the [Tuwunel chart](../tuwunel/README.md#passwordless-mindroom-accounts), mount this dedicated registration through `tuwunel.appserviceRegistration` if that slot is available, without replacing other application services; use a Secret in the Tuwunel release namespace.
+Before exposing direct token exchange, probe the local homeserver with `GET /_matrix/client/unstable/io.element.msc4502/rooms/<encoded-room-id>/is_joined?mxid=<encoded-user-id>` using the registration's `as_token` as a bearer token.
+Confirm that the response reports `joined: true` for a joined user and `joined: false` for a non-member, then verify a direct OpenID token exchange for a joined user.
 When rotating registration credentials, update the mounted registration and reload or restart the homeserver so it reads the new file.
-Verify an authenticated MSC4502 membership check with the new application-service token before restarting the issuer with its matching Secret.
+Repeat the authenticated MSC4502 probe with the new application-service token before restarting the issuer with its matching Secret.
 After restarting the issuer, verify a fresh token exchange for a joined local user.
 
 ## Federated or Local-Only Authorization
 
-By default, a user from `auth.hsServerName` must be joined to the Matrix room to create a call or publish media.
-Users from other homeservers are listeners only: they can subscribe to an already-created LiveKit room but cannot create it or publish media.
+For direct token exchange, both local and remote users must be joined to the Matrix room according to the local homeserver.
+A joined user from `auth.hsServerName` can create a call and publish media.
+Joined users from other homeservers are listeners only: they can subscribe to an already-created LiveKit room but cannot create it or publish media.
+The upstream `LIVEKIT_REMOTE_CAN_PUBLISH_HOMESERVERS` allowlist deliberately enables publishing for selected homeservers via server-to-server requests only; it cannot override direct membership or listener rules.
 LiveKit keeps `room.auto_create: false`, so a listener token cannot start a room by connecting first.
 
 Set `auth.localOnly.enabled: true` to reject users from other homeservers at this backend, even as listeners.
 It defaults to `false` and does not change Matrix federation or access to other call backends.
 Local-only mode requires Kubernetes 1.29 or newer with `SidecarContainers` enabled (stable in 1.33); federated mode does not require native sidecars.
-The issuer starts as a native sidecar before the gate and stays up until the gate exits, giving in-flight exchanges time to finish within the pod's termination grace period.
+Helm can check the Kubernetes version but cannot tell whether the feature gate is enabled.
+When rendering offline with `helm template`, pass the target cluster's version with `--kube-version`.
+Kubernetes stops the gate before the issuer within a shared 15-second pod termination grace period, giving in-flight exchanges a chance to finish but not guaranteeing graceful shutdown.
+Even when idle, the upstream Element issuer may wait until Kubernetes force-kills it at the end of the grace period.
+Federated mode retains a 30-second grace period because direct homeserver discovery can take up to 30 seconds.
 Build the `livekit-local-issuer` CLI image from the root `Dockerfile` in the [livekit-sfu-router repository](https://github.com/mindroom-ai/livekit-sfu-router), or supply a compatible trusted image.
 Set `auth.localOnly.image` to its complete image reference with a tag or digest; the chart does not provide a default gate image.
 The gate entrypoint accepts `--server-name`, `--port`, and `--issuer-port` and listens on `0.0.0.0`.
 The gate checks the local server on direct OpenID token exchanges, such as `/sfu/get` after the public `/livekit/jwt/` prefix is stripped, and does not accept delegated requests or expose other issuer routes.
 It answers CORS preflight (`OPTIONS`) itself and forwards only permitted token requests and `/healthz` to the issuer on `127.0.0.1:8081`.
+Its 10-second timeout applies only to the forwarded request to the issuer, not to the entire request.
 Readiness through `/healthz` checks both the gate and the issuer.
 Liveness checks the gate's listener separately from the issuer so an issuer failure does not restart the gate.
 The `auth.port` Service port defaults to `8080` and targets the gate in this mode; it must not be `8081` because the issuer uses that loopback port.
@@ -104,9 +114,9 @@ The gate receives neither the registration nor LiveKit credentials; set `auth.lo
    Scale the authorization Deployment to zero and wait for all its pods to terminate before switching issuers.
 4. Run `helm upgrade matrixrtc ./cluster/k8s/matrixrtc --namespace mindroom --reset-values -f matrixrtc-values.yaml --wait` with your updated values.
    Do not use `--reuse-values`, which can carry over the obsolete issuer image and access settings.
-   The chart declares one authorization replica with `Recreate`, so updates do not serve both versions at once and token issuance pauses while the replacement starts.
+   With one authorization replica and `Recreate`, token issuance pauses through both old-pod termination and replacement startup, so drain before switching.
    If the API rejects `Recreate` because an older Deployment retains `rollingUpdate`, patch the drained Deployment with `kubectl -n mindroom patch deploy matrixrtc-mindroom-matrixrtc-auth --type=merge -p '{"spec":{"strategy":{"type":"Recreate","rollingUpdate":null}}}'` and rerun the upgrade.
-5. Before restoring normal traffic, verify that a joined local user can publish, a local non-member cannot, and a remote user gets listener-only access or is rejected as intended.
+5. Before restoring normal traffic, verify that a joined local user can publish, a non-member is denied, and a joined remote user gets listener-only access or is rejected as intended.
 
 If you need to roll back, repeat the drain with the running issuer: close admissions, wait for outstanding one-hour grants to expire, verify rooms are empty and any pending jobs have finished, then scale down and wait for the authorization pods to terminate.
 Restore the old issuer's preserved Redis database, if applicable, before starting it with `helm rollback matrixrtc PREVIOUS_REVISION --namespace mindroom --wait`.

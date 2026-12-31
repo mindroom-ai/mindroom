@@ -33,6 +33,7 @@ spec:
       {{- end }}
     spec:
       {{- include "mindroom-matrixrtc.podSpecCommon" . | nindent 6 }}
+      terminationGracePeriodSeconds: {{ ternary 15 30 $localOnly }}
       {{- if $localOnly }}
       initContainers:
       {{- else }}
