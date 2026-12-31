@@ -23,7 +23,6 @@ from mindroom.egress_broker.user_services import (
     delete_user_service,
     effective_config,
     inactive_user_services,
-    load_authored_user_service,
     load_user_services,
     save_user_service,
 )
@@ -350,28 +349,22 @@ def test_deleting_an_entry_with_a_name_the_store_rejects_still_succeeds(manager:
     assert list(load_user_services(manager, worker_target())) == ["good"]
 
 
-def test_malformed_document_reads_as_no_services(manager: CredentialsManager) -> None:
-    """A document without a services mapping is ignored with a warning instead of failing the scope."""
-    _store_raw(manager, ["not", "a", "mapping"])
-
-    with capture_logs() as logs:
-        assert load_user_services(manager, worker_target()) == {}
-
-    assert [entry["event"] for entry in logs] == ["egress_broker_user_services_malformed"]
-
-
 @pytest.mark.parametrize("document", [{}, {"services": []}], ids=["missing-services", "wrong-services-type"])
-def test_save_refuses_a_malformed_services_document(manager: CredentialsManager, document: dict[str, object]) -> None:
+def test_a_malformed_document_lists_no_services_but_refuses_saves(
+    manager: CredentialsManager,
+    document: dict[str, object],
+) -> None:
     """A saved but malformed envelope is not a new scope and cannot reset an existing key."""
     target = worker_target()
     store = manager.for_primary_runtime_scope(_ALICE, "code")
     store.save_credentials(_USER_SERVICES_CREDENTIAL_SERVICE, document)
     save_secret(manager, target, "notes", "invented-notes-key")
 
+    with capture_logs() as logs:
+        assert load_user_services(manager, target) == {}
+    assert [entry["event"] for entry in logs] == (["egress_broker_user_services_malformed"] if document else [])
     with pytest.raises(ValueError, match="Agent Keys services are unavailable"):
         _save(manager, target, "notes", _service())
-
-    assert load_authored_user_service(manager, target, "notes") is None
 
     assert store.read_saved_credentials(_USER_SERVICES_CREDENTIAL_SERVICE) == document
     assert load_secret(manager, target, "notes") == "invented-notes-key"

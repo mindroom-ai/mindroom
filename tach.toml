@@ -2317,6 +2317,7 @@ visibility = [
     "mindroom.desktop.pairing_receiver",
     "mindroom.egress_broker",
     "mindroom.egress_broker.secrets",
+    "mindroom.egress_broker.user_services",
     "mindroom.github_client",
     "mindroom.knowledge.git_source",
     "mindroom.knowledge.refresh_policy",
@@ -11369,6 +11370,7 @@ path = "mindroom.egress_broker.user_services"
 depends_on = [
     "mindroom.config.egress_broker",
     "mindroom.config.egress_presets",
+    "mindroom.credentials.manager",
     "mindroom.egress_broker.rules",
     "mindroom.egress_broker.secrets",
     "mindroom.logging_config",
@@ -11398,6 +11400,7 @@ expose = [
     "InactiveUserService",
     "ServiceSource",
     "UserServiceConflictError",
+    "UserServicesUnavailableError",
     "add_user_service",
     "consistent_read",
     "delete_user_service",
@@ -11407,14 +11410,18 @@ expose = [
     "save_user_service",
     "service_source",
     "services_for_agent",
-    "stored_user_service_names",
     "user_service_hosts_error",
 ]
 
 [[interfaces]]
 from = ["mindroom.egress_broker.user_services"]
+expose = ["UserServiceEditor", "user_service_editor"]
+visibility = ["mindroom.api.egress_credentials"]
+
+[[interfaces]]
+from = ["mindroom.egress_broker.user_services"]
 expose = ["load_authored_user_service"]
-visibility = ["mindroom.api.egress_credentials", "mindroom.custom_tools.egress_credentials"]
+visibility = ["mindroom.custom_tools.egress_credentials"]
 
 [[interfaces]]
 from = ["mindroom.egress_broker.user_services"]

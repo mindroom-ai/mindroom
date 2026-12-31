@@ -657,14 +657,7 @@ class CredentialsManager:
                 return {"api_key": get_secret_from_env(variable, runtime_paths)}
         return dict(declared.credentials) if declared is not None else None
 
-    def save_credentials(
-        self,
-        service: str,
-        credentials: dict[str, Any],
-        *,
-        replace_unreadable: bool = False,
-        before_write: Callable[[], None] | None = None,
-    ) -> None:
+    def save_credentials(self, service: str, credentials: dict[str, Any], *, replace_unreadable: bool = False) -> None:
         """Save credentials for a service.
 
         Args:
@@ -672,8 +665,6 @@ class CredentialsManager:
             credentials: Credentials dictionary to save
             replace_unreadable: Replace a saved document this store cannot read, which it refuses by default,
                 in the same one atomic publish as any save, so readers meet the old document or the new one.
-            before_write: Run after the overwrite guard and encoding, but before publishing the new document.
-                With this callback, a failed overwrite guard raises CredentialsUnreadableError instead.
 
         """
         normalized_service = validate_service_name(service)
@@ -683,7 +674,6 @@ class CredentialsManager:
             credentials_path,
             credentials,
             replace_unreadable=replace_unreadable,
-            before_write=before_write,
         )
 
     def _save_credentials_file(
@@ -693,29 +683,19 @@ class CredentialsManager:
         credentials: dict[str, Any],
         *,
         replace_unreadable: bool = False,
-        before_write: Callable[[], None] | None = None,
     ) -> None:
-        try:
-            stored_payload = None if replace_unreadable else _read_credentials_payload(credentials_path)
-            if stored_payload is not None:
-                if (
-                    self._encryption_key is not None
-                    and self._load_credentials_file(normalized_service, credentials_path) is None
-                ):
-                    msg = f"Stored credentials for {normalized_service} could not be loaded; refusing to overwrite"
-                    raise ValueError(msg)
-                if self._encryption_key is None and stored_payload.startswith(_ENCRYPTED_CREDENTIALS_MAGIC):
-                    msg = f"Stored credentials for {normalized_service} are encrypted; refusing to overwrite without a key"
-                    raise ValueError(msg)
-        except _UNREADABLE_CREDENTIALS_ERRORS as exc:
-            if before_write is None:
-                raise
-            msg = f"Stored credentials for {normalized_service} could not be loaded"
-            raise CredentialsUnreadableError(msg) from exc
-        payload = self.encode_credentials(normalized_service, credentials)
-        if before_write is not None:
-            before_write()
-        _atomic_write_private_file(credentials_path, payload)
+        stored_payload = None if replace_unreadable else _read_credentials_payload(credentials_path)
+        if stored_payload is not None:
+            if (
+                self._encryption_key is not None
+                and self._load_credentials_file(normalized_service, credentials_path) is None
+            ):
+                msg = f"Stored credentials for {normalized_service} could not be loaded; refusing to overwrite"
+                raise ValueError(msg)
+            if self._encryption_key is None and stored_payload.startswith(_ENCRYPTED_CREDENTIALS_MAGIC):
+                msg = f"Stored credentials for {normalized_service} are encrypted; refusing to overwrite without a key"
+                raise ValueError(msg)
+        _atomic_write_private_file(credentials_path, self.encode_credentials(normalized_service, credentials))
 
     def delete_credentials(self, service: str) -> None:
         """Delete credentials for a service.

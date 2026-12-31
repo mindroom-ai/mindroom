@@ -23,9 +23,10 @@ from mindroom.api import config_lifecycle
 from mindroom.api.app_state import app_state
 from mindroom.api.egress_status import agent_services, key_save_refusal, resolve_agent_keys_scope
 from mindroom.background_tasks import run_coroutine_until_complete
-from mindroom.egress_broker.secrets import UserServicesUnavailableError, egress_key_path, save_secret, validate_secret
+from mindroom.egress_broker.secrets import egress_key_path, save_secret, validate_secret
 from mindroom.egress_broker.user_services import (
     UserServiceConflictError,
+    UserServicesUnavailableError,
     add_user_service,
     consistent_read,
     user_service_hosts_error,
