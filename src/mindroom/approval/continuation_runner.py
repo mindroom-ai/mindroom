@@ -527,6 +527,7 @@ class ApprovalContinuationRunner:
                 team_mode=team_mode,
                 request_body=request.response_envelope.body,
                 attachment_ids=tuple(request.attachment_ids or ()),
+                trusted_attachment_ids=request.response_envelope._trusted_attachment_ids,
                 runtime_attachment_ids=paused.runtime_attachment_ids,
                 memory_exposures=_exposure_pairs(paused.memory_exposures),
                 mentioned_agents=request.response_envelope.mentioned_agents,
@@ -1341,6 +1342,7 @@ class ApprovalContinuationRunner:
             target=target,
             body=continuation.request_body,
             attachment_ids=continuation.attachment_ids,
+            _trusted_attachment_ids=continuation.trusted_attachment_ids,
             mentioned_agents=continuation.mentioned_agents,
             agent_name=continuation.entity_name,
             origin=continuation.origin,
@@ -1524,9 +1526,16 @@ class ApprovalContinuationRunner:
                 record = load_attachment(storage_path, attachment_id)
                 if record is None:
                     continue
+                # A cross-thread video needs the exact handoff or freshly vetted fork grant.
                 if (
                     record.room_id == target.room_id
-                    and (not require_thread or record.thread_id == target.resolved_thread_id)
+                    and (
+                        record.thread_id == target.resolved_thread_id
+                        or (
+                            not require_thread
+                            and (record.kind != "video" or attachment_id in continuation.trusted_attachment_ids)
+                        )
+                    )
                 ) or (record.room_id, record.thread_id, record.attachment_id) in authorized_parent_refs:
                     allowed.append(record.attachment_id)
             return tuple(allowed)
@@ -1585,6 +1594,7 @@ class ApprovalContinuationRunner:
         tool_context = replace(
             tool_context,
             runtime_attachment_ids=list(runtime_attachment_ids),
+            _attachment_approval_session_id=target.session_id,
             _memory_exposures=memory_exposures,
             tool_calls_shown=continuation.show_tool_calls
             and self.deps.delivery_gateway.allows_live_answer(request.response_envelope.origin),

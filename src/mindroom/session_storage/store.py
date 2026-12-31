@@ -35,8 +35,14 @@ from uuid import uuid4
 
 from mindroom.delegation.cost import receipts_metadata, received_delegation_ids, stored_receipts, subagent_cost_metadata
 from mindroom.history.types import HistoryScope, ScopeSummary, history_scope_state_from_metadata, owner_scope
+from mindroom.llm.media import INLINE_TOOL_VIDEO_VIEW_KEY
 from mindroom.llm.message_meta import ModelProvenance
-from mindroom.llm.messages import Message
+from mindroom.llm.messages import (
+    MEDIA_FOLLOW_UP_TEXT,
+    PRUNED_MEDIA_FOLLOW_UP_TEXT,
+    Message,
+    is_media_follow_up,
+)
 from mindroom.llm.runs import RunRecord, RunStatus, SettledTool, TeamRunRecord, ToolExecution, decode_provider_calls
 from mindroom.llm.usage import Decoded, HelperUsage, ModelMetrics, RequestUsage, RunMetrics, TokenCounts
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY
@@ -1358,13 +1364,41 @@ def _is_plain_json(value: object) -> bool:
     return value is None or type(value) in (bool, int)
 
 
+def _without_inline_video_views(message: Message) -> Message:
+    if not message.videos:
+        return message
+    videos = [
+        video
+        for video in message.videos
+        if video.content is None or (video.metadata or {}).get(INLINE_TOOL_VIDEO_VIEW_KEY) is not True
+    ]
+    if len(videos) == len(message.videos):
+        return message
+    content = message.content
+    if (
+        is_media_follow_up(message)
+        and isinstance(content, str)
+        and content.startswith(MEDIA_FOLLOW_UP_TEXT)
+        and not (videos or message.images or message.audio or message.files)
+    ):
+        content = PRUNED_MEDIA_FOLLOW_UP_TEXT + content[len(MEDIA_FOLLOW_UP_TEXT) :]
+    return replace(message, videos=videos or None, content=content)
+
+
+def stored_replay_messages(run: AnyRunRecord) -> list[Message]:
+    """Return the unfolded messages a save writes, preserving exact media in recovery checkpoints."""
+    paused = run.status is RunStatus.paused
+    completed = run.status is RunStatus.completed
+    return [
+        _without_inline_video_views(message) if completed else message
+        for message in run.messages
+        if not message.from_history and (paused or message.role != "system")
+    ]
+
+
 def _stored_dict(run: AnyRunRecord) -> dict[str, Any]:
-    """Return ``run.to_dict()`` without the history copies its messages carry, which no save stores."""
-    data = replace(
-        run,
-        messages=[message for message in run.messages if not message.from_history],
-        tools=None,
-    ).to_dict()
+    """Encode replay without transient completed video views or re-encoding settled tools."""
+    data = replace(run, messages=stored_replay_messages(run), tools=None).to_dict()
     if run.tools is not None:
         data["tools"] = [tool if isinstance(tool, SettledTool) else tool.to_dict() for tool in run.tools]
     return data
@@ -2695,6 +2729,7 @@ __all__ = [
     "save_native_after_checkpoint",
     "set_visible_messages",
     "store_fold",
+    "stored_replay_messages",
     "upsert_run",
     "watch_session_row",
     "write_with_session_state",

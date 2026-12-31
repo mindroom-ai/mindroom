@@ -89,6 +89,7 @@ __all__ = [
     "register_thread_history_media_attachments",
     "resolve_attachments",
     "resolve_thread_attachment_ids",
+    "retained_attachment_matches",
     "wait_for_attachment_cleanup_tasks",
 ]
 
@@ -819,6 +820,18 @@ def _hash_media_file(
     return size_bytes, digest
 
 
+def retained_attachment_matches(record: AttachmentRecord) -> bool:
+    """Check a retained record's bytes without following symlinks or exceeding the storage read cap."""
+    if record.content_sha256 is None:
+        return False
+    try:
+        with open_regular_file_within_root(record.local_path.parent, record.local_path.name) as fd:
+            _hash_media_file(fd, expected_sha256=record.content_sha256)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 def _retained_media_name(attachment_id: str, mime_type: str | None) -> str:
     return f"{attachment_id}{_extension_from_mime_type(mime_type)}"
 
@@ -1277,6 +1290,7 @@ def _load_attachment_payload(  # noqa: PLR0911
     *,
     incoming_media: Path | None = None,
     allow_unsaved_relocation: bool = False,
+    retained_only: bool = False,
 ) -> tuple[str, dict[str, Any]] | None:
     """Validate and recover metadata for both lookup and retention."""
     normalized_attachment_id = normalize_attachment_id(attachment_id)
@@ -1301,6 +1315,8 @@ def _load_attachment_payload(  # noqa: PLR0911
     if incoming_media is None:
         incoming_media = _incoming_media_dir(storage_path.resolve())
     if not _is_retained_attachment_path(local_path, incoming_media=incoming_media):
+        if retained_only:
+            return None
         raw_payload = _recover_attachment_record(
             storage_path,
             normalized_attachment_id,
@@ -1313,9 +1329,9 @@ def _load_attachment_payload(  # noqa: PLR0911
     return normalized_attachment_id, raw_payload
 
 
-def load_attachment(storage_path: Path, attachment_id: str) -> AttachmentRecord | None:
-    """Load attachment metadata by ID."""
-    loaded = _load_attachment_payload(storage_path, attachment_id)
+def load_attachment(storage_path: Path, attachment_id: str, *, retained_only: bool = False) -> AttachmentRecord | None:
+    """Load attachment metadata by ID, skipping relocation and legacy adoption in retained-only mode."""
+    loaded = _load_attachment_payload(storage_path, attachment_id, retained_only=retained_only)
     if loaded is None:
         return None
     normalized_attachment_id, raw_payload = loaded
@@ -1417,9 +1433,7 @@ def filter_attachments_for_context(
             continue
 
         if (record.room_id == room_id and record.thread_id == thread_id) or (
-            record.room_id is not None
-            and record.thread_id is not None
-            and (record.room_id, record.thread_id) in allowed_parent_scopes
+            (record.room_id, record.thread_id) in allowed_parent_scopes
         ):
             allowed_records.append(record)
         else:

@@ -57,11 +57,13 @@ from mindroom.llm.provider import (
     ProviderCallSink,
     ReasoningDelta,
     ReasoningReset,
+    SteerableCommit,
     StreamProgress,
     StreamTracker,
     TextDelta,
     TurnCompleted,
     UsageReported,
+    VideoReadBudget,
     answering_identity,
     commits_attempt,
 )
@@ -78,6 +80,7 @@ from mindroom.logging_config import get_logger
 from mindroom.native_compaction import native_replay
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.context_scope import turn_disallows_tools
+from mindroom.tool_system.video_snapshots import VideoSnapshotBudget
 from mindroom.turn_restrictions import NO_TOOLS_DENIAL_MESSAGE
 from mindroom.usage.storage import carry_request_usage
 
@@ -161,6 +164,11 @@ class LoopState:
     staged_message_ids: set[str] = field(default_factory=set)
     started_monotonic: float | None = None
     last_request_rewritten: bool = False
+    video_snapshots: VideoSnapshotBudget = field(init=False)
+
+    def __post_init__(self) -> None:
+        """Bound the snapshots in the live run, including any carried over from a pause."""
+        self.video_snapshots = VideoSnapshotBudget(self.messages)
 
     @property
     def history_messages(self) -> Sequence[Message]:
@@ -452,6 +460,7 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
             request_template,
             _request_digest_memo=digest_memo,
             rejected_inline_files={},
+            _video_budget=VideoReadBudget(),
             provider_call_sink=ProviderCallSink(
                 record=record.provider_calls.append,
                 run_id=record.run_id,
@@ -1000,7 +1009,12 @@ async def _dispatch_waves(
         for stage, wave in sorted(waves.items()):
             current_stage = stage
             remaining = sum(not call.execution.is_paused for call in wave)
-            finished = dispatch_tool_calls(wave, run=state.run, middleware=hooks.tool_middleware)
+            finished = dispatch_tool_calls(
+                wave,
+                run=state.run,
+                middleware=hooks.tool_middleware,
+                video_snapshots=state.video_snapshots,
+            )
             async with closing_async_stream(finished):
                 async for item in finished:
                     if isinstance(item, ToolProgress):
@@ -1088,7 +1102,12 @@ async def _answer_resumed(
                 # results of those before it.
                 await hooks.before_dispatch(state, [planned])
             yield ToolStarted(execution.call)
-            finished = dispatch_tool_calls([planned], run=state.run, middleware=hooks.tool_middleware)
+            finished = dispatch_tool_calls(
+                [planned],
+                run=state.run,
+                middleware=hooks.tool_middleware,
+                video_snapshots=state.video_snapshots,
+            )
             async with closing_async_stream(finished):
                 async for item in finished:
                     if isinstance(item, ToolProgress):
@@ -1280,7 +1299,8 @@ async def _request_events(  # noqa: C901, PLR0912
                     raise item
                 if isinstance(item, _StoppedBeforeOutput):
                     break
-                if waiter is not None and (isinstance(item, TurnCompleted) or commits_attempt(item)):
+                commit_barrier = commits_attempt(item) and not isinstance(item, SteerableCommit)
+                if waiter is not None and (isinstance(item, TurnCompleted) or commit_barrier):
                     await _cancel_stream_tasks(waiter)
                     waiter = None
                 yield item
@@ -1333,7 +1353,7 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
     handed_off = False
     stamped_model = False
     committed = False
-    committed_hosted_work = False
+    committed_work = False
     shown: list[str] = []
     try:
         interrupted = control.is_interrupted if control is not None else None
@@ -1357,9 +1377,9 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
                 elif isinstance(event, ModelSelected):
                     # A new route can follow reasoning that a refused attempt rolled back.
                     committed = False
-                    committed_hosted_work = False
+                    committed_work = False
                 elif isinstance(event, StreamProgress) and event.commits:
-                    committed_hosted_work = True
+                    committed_work = True
                 elif isinstance(event, TurnCompleted):
                     turn = event
         if steered is not None:
@@ -1378,7 +1398,7 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
         except ModelOutputLimitError:
             state.request_index += 1
             if (
-                committed_hosted_work
+                committed_work
                 or not state.can_request
                 or hooks.retry_empty_output is None
                 or (notice := hooks.retry_empty_output(state.messages)) is None

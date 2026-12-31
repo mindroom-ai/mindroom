@@ -18,6 +18,7 @@ from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.constants import llm_request_log_dir
 from mindroom.llm.errors import MALFORMED_TOOL_CALL, ModelSafeguardRefusal, ProviderError, ProviderUnavailable
 from mindroom.llm.provider import (
+    MissingRequestUsage,
     ReasoningDelta,
     ReasoningReset,
     ReportedUsage,
@@ -313,6 +314,7 @@ class _RequestAttempt:
     raw_stop_reason: str | None = None
     saw_response: bool = False
     unmetered_work: bool = False
+    missing_request_usage: bool = False
     outcome: ProviderCallOutcome = "interrupted"
 
     def observe(
@@ -326,7 +328,9 @@ class _RequestAttempt:
         if isinstance(event, ReasoningReset):
             return event
         self.saw_response = True
-        if isinstance(event, UsageReported):
+        if isinstance(event, MissingRequestUsage):
+            self.missing_request_usage = True
+        elif isinstance(event, UsageReported):
             self.reported.observe(replace(event, usage=replace(event.usage)))
             self.request_tokens = event.request_tokens
             self.unmetered_work = False
@@ -351,7 +355,9 @@ class _RequestAttempt:
             self.raw_stop_reason = event.raw_stop_reason
         else:
             output = isinstance(event, TextDelta | ReasoningDelta | ToolCallReady)
-            if output or (isinstance(event, StreamProgress) and (event.commits or event.produced_work)):
+            if output or (
+                isinstance(event, StreamProgress) and (event.produced_work or (event.commits and event.hosted_tool))
+            ):
                 self.unmetered_work = True
             if output and self.provider_attempt_id is not None and self.time_to_first_token_ms is None:
                 self.time_to_first_token_ms = (monotonic() - self.started_monotonic) * 1000
@@ -402,7 +408,7 @@ class _RequestAttempt:
             time_to_first_token_ms=self.time_to_first_token_ms,
             outcome=outcome,
             tokens=usage.tokens if usage is not None else None,
-            cost_unknown=cost_unknown,
+            cost_unknown=cost_unknown or self.missing_request_usage,
             request_tokens=self.request_tokens,
             codex_usage_scope=log.codex_usage_scope,
             claude_explicit_profile=log.claude_explicit_profile,

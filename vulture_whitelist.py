@@ -91,6 +91,8 @@ max_rules_per_service  # JSON response field consumed by the egress service edit
 max_service_bytes  # JSON response field consumed by the egress service editor (src/mindroom/api/egress_status.py)
 executing_agent  # JSON response field on ScriptCheckSummary consumed by room triggers API clients (src/mindroom/api/room_triggers.py)
 mcp_server  # JSON response field consumed by MindRoom Chat's agent card (src/mindroom/api/agent_profiles.py)
+source_fps  # Client video metadata returned on the Responses wire (src/mindroom/attachments/video.py)
+audio_url  # Client video audio returned on the Responses wire (src/mindroom/attachments/video.py)
 localhostProfile  # Kubernetes wire TypedDict key (src/mindroom/workers/backends/kubernetes_config.py)
 connection_url  # TypedDict field consumed by gateway clients (src/mindroom/mcp_gateway/types.py)
 inputSchema  # TypedDict field consumed by gateway clients (src/mindroom/mcp_gateway/types.py)
@@ -489,7 +491,5 @@ _._generate_reply
 _._update_instructions
 _._update_options
 _._update_tools
-_.pts  # aiortc's encoder reads the PyAV media clock.
-_.time_base  # aiortc's encoder reads the PyAV media clock.
 _.is_context  # Public RequestMessage field (src/mindroom/hooks/context.py)
 _.continue_with  # Public AfterAnswerContext method (src/mindroom/hooks/context.py)

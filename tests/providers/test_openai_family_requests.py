@@ -43,8 +43,9 @@ from mindroom.providers.openai.responses import ResponsesAdapter
 from mindroom.providers.openai.responses_wire import (
     ConversationDigest,
     ResponsesStream,
+    ResponsesWire,
     _responses_input,
-    _responses_replay,
+    request_replay,
     responses_request_kwargs,
 )
 from mindroom.providers.openai.schema import strict_response_schema
@@ -171,11 +172,13 @@ def _parsed(adapter: ResponsesAdapter, output: list[dict[str, Any]], **message: 
 
 def _input(messages: list[Message], *, store: bool | None = False, portable: bool = False, **kwargs: Any) -> list[Any]:  # noqa: ANN401
     return _responses_input(
-        _responses_replay(
-            messages,
-            store=store,
-            portable_replay=portable,
-            native_compaction=kwargs.get("native_compaction"),
+        request_replay(
+            ResponsesWire(route="openai", store=store, explicit_breakpoint=False, default_instructions=""),
+            ModelRequest(
+                messages=messages,
+                portable_replay=portable,
+                native_compaction=kwargs.get("native_compaction"),
+            ),
         ),
         cache_system_prompt=kwargs.get("cache_system_prompt", False),
         explicit_breakpoint=kwargs.get("explicit_breakpoint", False),

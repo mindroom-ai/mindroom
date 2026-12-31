@@ -26,7 +26,19 @@ Models without that support can still work with the file through the [`attachmen
 When a provider rejects inline media, MindRoom retries without it and tells the agent the content was not inspected; see [Media Fallback](images.md#media-fallback).
 Some provider integrations never send certain media kinds, so MindRoom leaves those out from the start with the same note.
 MindRoom tries native media wherever the configured endpoint's protocol can carry it alongside tools; the model may still reject an input.
-OpenRouter Responses and compatible Responses endpoints can receive audio and video, while official OpenAI and Codex Responses receive audio but not inline video.
+OpenRouter Responses and compatible Responses endpoints can receive audio and video using their existing media format.
+On direct OpenAI Responses with an API key, the model can request metadata, frames or audio from a locally retained video without uploading the original.
+This works for Matrix videos, `view_file(path)`, and `attachment(action="get", attachment_id=..., view=True)` when tools are available and the model accepts OpenAI's client video tool.
+Originals up to 64 MiB are eligible, subject to the worker limit below.
+The decoder accepts the QuickTime/MP4 family (MOV, MP4, M4A, 3GP, 3G2, and MJ2), Matroska/WebM, AVI, and Ogg containers.
+If your video uses another container, such as MPEG transport stream, convert it to one of these containers before sending it.
+A single read can request up to 512 frame samples, including native 1080p or 4K frames, subject to pixel, processing, and request-size limits.
+If a read is too large, the model can try a shorter interval, fewer or smaller frames, or audio alone.
+Codex Responses does not use this client tool.
+The local decoder requires Linux and `libseccomp.so.2`, which the MindRoom container images include.
+On NixOS, use the repository's `shell.nix` or `run-nix.sh` to make `libseccomp` available to the decoder.
+On a host without decoder isolation, reads return a diagnostic and the original stays available to save or reopen.
+When MindRoom recognizes an OpenAI rejection that says the client video tool is unsupported, it retries without video while preserving other media and ordinary tools.
 Chat Completions endpoints such as OpenRouter, llama.cpp, Z.ai, and Kimi can be tried with video, but official OpenAI, Azure OpenAI, and DeepSeek Chat omit it.
 Official Groq and Cerebras Chat accept images, but not inline audio, files, or video; Cerebras receives images as inline data rather than remote URLs.
 Native Ollama chat can receive images and original WAV or MP3 audio alongside tools, but not inline video or files.
@@ -95,7 +107,7 @@ agents:
 | `attachment(action="get", attachment_id=..., mindroom_output_path=None, view=False)` | Return metadata, save the file into the workspace, or show its content to the model |
 | `attachment(action="register", path=...)` | Turn a local file into a new attachment ID for this conversation |
 | `attachment(action="inline_image", ...)` (`attachment_id=...` or `path=...`, `alt=None`) | Upload an image (by context `attachment_id` or local `path`) and return Markdown to embed it in a reply |
-| `view_file(path)` | Show an image from the workspace to the model |
+| `view_file(path)` | Show an image or video from the workspace to the model |
 
 ```python
 attachment(action="list")
@@ -115,12 +127,20 @@ To post files into Matrix, pass attachment IDs or file paths to `matrix_message`
 
 ### Viewing Content
 
-`attachment(action="get", attachment_id=..., view=True)` sends an image, audio, video, or document (including PDF and plain text) to the model, up to 20 MiB.
+`attachment(action="get", attachment_id=..., view=True)` makes an attachment available to the model: up to 64 MiB for original videos and 20 MiB for images, audio, and documents (including PDF and plain text).
 The model and its provider must support that media type and may have stricter limits.
 `view=True` cannot be combined with `mindroom_output_path`.
 If the model cannot take the media, the agent is told so and can save the file and use other extraction or transcription tools instead.
 
-`view_file` shows one image to the calling model in one call; to view an attachment, use `attachment(action="get", attachment_id=..., view=True)`, and use `read_file` for ordinary text and code.
+`view_file` opens an image or video for the calling model.
+To view a retained attachment, use `attachment(action="get", attachment_id=..., view=True)`.
+Use `read_file` for ordinary text and code.
+Video views retain up to 64 MiB of original bytes and require a provider that can inspect video.
+A worker can return up to 10 MiB per media item.
+Video views share a 128 MiB limit for inline snapshots retained by a run, including across tool batches and approval pauses.
+If a view would exceed that limit, try a smaller clip or open it in a new turn.
+Completed turns keep the tool receipt and any retained attachment ID, not the inline copy of a viewed video; to inspect it again, reopen the attachment or file.
+Retained attachments still use disk space, and a turn waiting for approval can also store a separate copy of the video to resume from.
 Workspace paths resolve inside the agent's worker when it has one, otherwise inside its workspace, or in a [headless run](headless.md#files) with a `workdir`, inside that directory.
 Turns without a Matrix room, in [headless runs](headless.md) and through the [OpenAI-compatible API](openai-api.md), offer `view_file` alone of the `attachments` functions.
 It accepts PNG, JPEG, GIF, and WebP images up to 20 MiB and 40 million pixels.

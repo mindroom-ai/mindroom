@@ -368,6 +368,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.agent_cli.projection"
 depends_on = [
+    "mindroom.tool_system.media_attachments",
     "mindroom.agent_cli.json_io",
     "mindroom.agent_cli.shell_contract",
     "mindroom.tool_system.output_files",
@@ -1577,6 +1578,7 @@ expose = [
     "save_native_after_checkpoint",
     "set_visible_messages",
     "store_fold",
+    "stored_replay_messages",
     "upsert_run",
     "watch_session_row",
     "write_with_session_state",
@@ -1799,6 +1801,7 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.approval.execution"
 depends_on = [
+    "mindroom.tool_system.media_attachments",
     "mindroom.run_metadata_keys",
     "mindroom.goal_mode",
     "mindroom.tool_system.tool_function",
@@ -5447,6 +5450,7 @@ depends_on = [
     "mindroom.tool_system.tool_function",
     "mindroom.attachments.storage",
     "mindroom.tool_system.context_scope",
+    "mindroom.tool_system.video_snapshots",
 ]
 
 [[modules]]
@@ -5887,6 +5891,15 @@ depends_on = [
     "mindroom.run_metadata_keys",
     "mindroom.memory.prompting",
 ]
+
+[[modules]]
+path = "mindroom.attachments._video_decoder"
+depends_on = []
+
+[[modules]]
+path = "mindroom.attachments.video"
+depends_on = ["mindroom.background_tasks", "mindroom.constants"]
+visibility = ["mindroom.providers.openai"]
 
 [[modules]]
 path = "mindroom.attachments.media"
@@ -7408,6 +7421,7 @@ depends_on = [
     "mindroom.teams.spec",
     "mindroom.tool_system.context_bound_streams",
     "mindroom.tool_system.events",
+    "mindroom.tool_system.media_attachments",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.worker_routing",
     "mindroom.config.resolution",
@@ -8042,6 +8056,7 @@ visibility = [
     "mindroom.config.main",
     "mindroom.history.summarizer",
     "mindroom.prompt_rendering.templates",
+    "mindroom.providers.openai",
 ]
 
 [[interfaces]]
@@ -12028,15 +12043,20 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.tool_system.media_attachments"
-depends_on = ["mindroom.tool_system.runtime_context", "mindroom.attachments.storage", "mindroom.tool_system.context_scope"]
+depends_on = ["mindroom.llm", "mindroom.tool_system.runtime_context", "mindroom.attachments.storage", "mindroom.tool_system.context_scope"]
 
 [[modules]]
 path = "mindroom.tool_system.media_transport"
 depends_on = ["mindroom.llm", "mindroom.tool_system.tool_function", "mindroom.inline_byte_limits"]
 
 [[modules]]
+path = "mindroom.tool_system.video_snapshots"
+depends_on = []
+visibility = ["mindroom.agent_cli.cli_approval_recovery", "mindroom.agent_loop", "mindroom.custom_tools.attachments", "mindroom.media_delivery"]
+
+[[modules]]
 path = "mindroom.media_delivery"
-depends_on = ["mindroom.file_access", "mindroom.llm", "mindroom.tool_system.tool_function"]
+depends_on = ["mindroom.constants", "mindroom.file_access", "mindroom.llm", "mindroom.tool_system.tool_function", "mindroom.tool_system.video_snapshots"]
 visibility = [
     "mindroom.api.sandbox_runner",
     "mindroom.custom_tools.attachments",
@@ -12674,6 +12694,9 @@ depends_on = ["mindroom.logging_config", "mindroom.redaction"]
 [[modules]]
 path = "mindroom.providers.openai"
 depends_on = [
+    "mindroom.prompts",
+    "mindroom.attachments.video",
+    "mindroom.background_tasks",
     "mindroom.config.models",
     "mindroom.providers.model_families",
     "mindroom.providers.login_notices",
@@ -12754,6 +12777,7 @@ depends_on = [
     "mindroom.tool_system.context_scope",
     "mindroom.turn_restrictions",
     "mindroom.tool_system.progress",
+    "mindroom.tool_system.video_snapshots",
     "mindroom.usage.storage",
 ]
 
@@ -15107,6 +15131,7 @@ visibility = [
 [[modules]]
 path = "mindroom.delegation.execution"
 depends_on = [
+    "mindroom.tool_system.media_attachments",
     "mindroom.history.summarizer",
     "mindroom.delegation.audit",
     "mindroom.delegation.steering",
@@ -17272,6 +17297,7 @@ depends_on = [
     "mindroom.tool_system.agent_tool_calls",
     "mindroom.tool_system.context_bound_streams",
     "mindroom.tool_system.tool_environment",
+    "mindroom.tool_system.video_snapshots",
     "mindroom.tool_system.events",
     "mindroom.tool_system.tool_access",
     "mindroom.agent_cli.minimal_agent",

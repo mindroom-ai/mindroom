@@ -11,7 +11,7 @@ if TYPE_CHECKING:
     from asyncio import Future
     from collections.abc import Callable, Iterable
 
-    from mindroom.llm.provider import ModelIdentity
+    from mindroom.llm.provider import MediaKind, ModelIdentity
     from mindroom.llm.usage import ProviderCall
 
 # MindRoom's own ``ProviderError.code`` markers, which a code the provider sent never matches.
@@ -31,7 +31,9 @@ SAFEGUARD_REFUSAL = "refusal"
 DLP_BLOCKED = "dlp_blocked"
 # A Codex send was not permitted and the guard did not verify ordinary included-usage exhaustion.
 CODEX_INCLUDED_USAGE_BLOCKED = "codex_included_usage_blocked"
-NOT_REROUTABLE_CODES = frozenset({DLP_BLOCKED, CODEX_INCLUDED_USAGE_BLOCKED})
+# A local rejection of the completed client-video tool turn, not a reason to change input or route.
+CLIENT_VIDEO_PROTOCOL_ERROR = "client_video_protocol_error"
+NOT_REROUTABLE_CODES = frozenset({DLP_BLOCKED, CODEX_INCLUDED_USAGE_BLOCKED, CLIENT_VIDEO_PROTOCOL_ERROR})
 # The guard verified ordinary included-usage exhaustion before sending to Codex.
 CODEX_INCLUDED_USAGE_EXHAUSTED = "codex_included_usage_exhausted"
 # The marker of a request whose route has no credential at all, so the reply can say how to add one.
@@ -47,6 +49,8 @@ QUOTA_EXHAUSTED = "quota_exhausted"
 # The marker of a request rejected because it replayed provider-encrypted state another upstream created: the request
 # pipeline resends it once without that state, and the request's media did not cause it.
 ENCRYPTED_REPLAY_REJECTED = "encrypted_replay_rejected"
+# An exact capability rejection of the client video declaration, never set for local decoding failures.
+CLIENT_VIDEO_UNSUPPORTED = "client_video_unsupported"
 # The marker of a stream that went silent past the idle timeout and was retried once.
 STREAM_STALLED = "stream_stalled"
 # The marker of a stream stopped because the model kept repeating the same output.
@@ -60,6 +64,16 @@ _MODEL_SAFEGUARD_REFUSAL_MESSAGE = "The model's safeguards refused the response"
 
 class ModelStageError(RuntimeError):
     """A selected model stage rejected a request or could not run; never retry or fail over."""
+
+
+@dataclass(frozen=True, slots=True)
+class MediaRejection:
+    """Media retry facts that can survive removal of a provider's private diagnostics."""
+
+    named_kinds: frozenset[MediaKind]
+    learnable_kinds: frozenset[MediaKind]
+    transcode_webp: bool
+    learn_webp: bool
 
 
 class ProviderError(Exception):
@@ -78,6 +92,7 @@ class ProviderError(Exception):
     """
 
     retryable: ClassVar[bool] = False
+    media_rejection: MediaRejection | None = None
 
     def __init__(
         self,
@@ -146,6 +161,7 @@ class InvalidRequest(ProviderError):  # noqa: N818
     """The provider rejected the request body; retrying the same body cannot succeed."""
 
     inline_file_rejection: InlineFileRejection | None = None  # None means no recognized inline file rejection.
+    client_video_rejection_route: str | None = None
 
     def rejecting_files(self, ids: Iterable[str], route: str | None = None) -> Self:
         """Return this error naming ``ids`` as the only inline files it rejects, which the media retry then omits."""
@@ -284,6 +300,8 @@ def fails_over(error: BaseException) -> bool:
 
 
 __all__ = [
+    "CLIENT_VIDEO_PROTOCOL_ERROR",
+    "CLIENT_VIDEO_UNSUPPORTED",
     "CODEX_INCLUDED_USAGE_BLOCKED",
     "CODEX_INCLUDED_USAGE_EXHAUSTED",
     "CONNECTION_ERROR",
@@ -305,6 +323,7 @@ __all__ = [
     "ContextWindowExceeded",
     "InlineFileRejection",
     "InvalidRequest",
+    "MediaRejection",
     "ModelOutputLimitError",
     "ModelSafeguardRefusal",
     "ModelStageError",

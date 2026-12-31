@@ -11,18 +11,20 @@ from typing import TYPE_CHECKING, Any, override
 
 import httpx2
 
-from mindroom.llm.errors import InvalidRequest
+from mindroom.llm.errors import CLIENT_VIDEO_UNSUPPORTED, InvalidRequest
 from mindroom.model_defaults import CODEX_BASE_URL, OPENAI_BASE_URL_DEFAULT
 from mindroom.providers.errors import classify_provider_error, retry_after_seconds
 from mindroom.providers.model_families import parse_openai_gpt_version
 from mindroom.providers.names import ROUTE_PROVIDERS
-from mindroom.providers.openai.errors import body_retry_after
+from mindroom.providers.openai.errors import body_retry_after, is_client_video_tool_rejection
+from mindroom.providers.pipeline.media import remember_media_rejection
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import AsyncIterator, Callable, Sequence
 
     from mindroom.llm.errors import ProviderError
     from mindroom.llm.media import Image
+    from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelIdentity
     from mindroom.providers.openai.settings import ResponsesSettings
 
@@ -100,7 +102,12 @@ def _with_screen(request: httpx2.Request, jpeg: bytes) -> bytes | None:
     return json.dumps(body, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
 
 
-async def _screen_rejection(response: httpx2.Response, provider: str) -> ProviderError:
+async def _screen_rejection(
+    response: httpx2.Response,
+    provider: str,
+    *,
+    client_video_messages: Sequence[Message] | None,
+) -> ProviderError:
     """Classify privately: even a provider's code, message or request ID can echo the upload."""
     fields: dict[str, Any] = {}
     with suppress(ValueError, RecursionError, httpx2.RequestError):
@@ -127,6 +134,15 @@ async def _screen_rejection(response: httpx2.Response, provider: str) -> Provide
         error_type=kind if isinstance(kind, str) else None,
         retry_after_seconds=delay if delay is not None and isfinite(delay) else None,
     )
+    if client_video_messages is not None:
+        if isinstance(failure, InvalidRequest) and is_client_video_tool_rejection(
+            response.status_code,
+            param=fields.get("param"),
+            code=code,
+            message=message,
+        ):
+            failure.code = CLIENT_VIDEO_UNSUPPORTED
+        remember_media_rejection(failure, client_video_messages)
     failure.args = ("Screen request failed",)
     failure.provider_code = None
     return failure
@@ -135,31 +151,43 @@ async def _screen_rejection(response: httpx2.Response, provider: str) -> Provide
 class LiveImageClient(httpx2.AsyncClient):
     """One Responses send over the existing pooled transport, with neither redirects nor body-bearing errors."""
 
-    def __init__(self, inner: httpx2.AsyncClient, current: Callable[[], Image | None], provider: str) -> None:
+    def __init__(
+        self,
+        inner: httpx2.AsyncClient,
+        current: Callable[[], Image | None],
+        provider: str,
+        *,
+        client_video_messages: Sequence[Message] | None = None,
+    ) -> None:
         super().__init__(transport=httpx2.AsyncBaseTransport(), trust_env=False)
         self._inner = inner
-        self._current = current
+        self._current: Callable[[], Image | None] | None = current
         self._provider = provider
+        self._client_video_messages = client_video_messages
         self.attempted = False
         self.sent = False
 
     async def _wire_request(self, request: httpx2.Request) -> httpx2.Request | None:
-        if self.attempted or request.method != "POST" or str(request.url) != f"{_ENDPOINTS[self._provider]}/responses":
+        if request.method != "POST" or (read_image := self._current) is None:
             return None
-        image = self._current()
+        # Spend the screen opportunity on the first POST, even if no frame is ready.
+        self._current = None
+        if str(request.url) != f"{_ENDPOINTS[self._provider]}/responses":
+            return None
+        image = read_image()
         if not image or image.mime_type != "image/jpeg" or not (jpeg := image.content):
             return None
         if len(jpeg) > 256 * 1024 or not jpeg.startswith(b"\xff\xd8\xff") or not jpeg.endswith(b"\xff\xd9"):
             return None
         body = await asyncio.to_thread(_with_screen, request, jpeg)
         # Stop, a roster change or expiry can race serialization of a long conversation.
-        latest = self._current()
+        latest = read_image()
         if body is None or latest is None or latest.content != jpeg:
             return None
 
         async def guarded() -> AsyncIterator[bytes]:
             # Pool admission, DNS and TLS can stall after send(). Recheck at the transport's first read.
-            current = self._current()
+            current = read_image()
             if current is None or current.content != jpeg:
                 # A local revocation is not a connectivity failure or a reason to retry the send.
                 msg = "Live screen expired before upload"
@@ -189,7 +217,11 @@ class LiveImageClient(httpx2.AsyncClient):
             # Keep the SDK's 401 exception for managed login recovery, without its diagnostics.
             try:
                 if response.is_error and response.status_code != 401:
-                    raise await _screen_rejection(response, self._provider)
+                    raise await _screen_rejection(
+                        response,
+                        self._provider,
+                        client_video_messages=self._client_video_messages,
+                    )
             finally:
                 await response.aclose()
             return httpx2.Response(

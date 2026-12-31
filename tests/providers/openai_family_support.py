@@ -144,6 +144,38 @@ def openai_family_adapter(
     return build_provider(ModelConfig(**config), runtime)
 
 
+def video_adapter(
+    root: Path,
+    respond: Callable[[SentRequest], httpx.Response],
+    model_id: str,
+    **extra_kwargs: Any,  # noqa: ANN401 - model config fields vary by test
+) -> ResponsesAdapter:
+    """Build the official Responses route with a canned transport for a native video test."""
+    adapter = openai_family_adapter(
+        {"provider": "openai", "id": model_id, "api": "responses", "api_key": "test-key", "extra_kwargs": extra_kwargs},
+        root,
+        respond,
+    )
+    assert isinstance(adapter, ResponsesAdapter)
+    return adapter
+
+
+def offered_video_ids(body: dict[str, Any]) -> list[str]:
+    """Return the offered wire references in input order."""
+    return [
+        part["video_id"]
+        for item in body["input"]
+        if isinstance(item.get("content"), list)
+        for part in item["content"]
+        if isinstance(part, dict) and part.get("type") == "input_video_reference"
+    ]
+
+
+def video_metadata_call(ref: str, item_id: str, call_id: str) -> dict[str, Any]:
+    """Build one genuine client metadata call for a canned response."""
+    return {"type": "video_metadata_call", "execution": "client", "id": item_id, "call_id": call_id, "video_id": ref}
+
+
 def golden_provider(
     golden: dict[str, Any],
     root: Path,

@@ -6756,6 +6756,7 @@ class TestApprovalContinuations:
             team_member_model_names=(("helper", "large"),),
             team_mode="coordinate",
             attachment_ids=("att_input",),
+            trusted_attachment_ids=("att_input",),
             runtime_attachment_ids=("att_output",),
             memory_exposures=(("plugin:notes", "token"),),
             memory_destination="plugin:notes",
@@ -6880,6 +6881,7 @@ class TestApprovalContinuations:
             "team_member_model_names": [["helper", "large"]],
             "team_mode": "coordinate",
             "thread_summary_message_count_hint": 4,
+            "trusted_attachment_ids": ["att_input"],
             "turn_id": "turn-paused",
         }
 
@@ -7002,16 +7004,18 @@ class TestApprovalContinuations:
         assert saved.runtime_attachment_ids == ("att_first", "att_second", "att_third")
 
     async def test_legacy_continuation_has_no_runtime_attachments(self, alice: PrincipalStore) -> None:
-        """An older paused row still loads with its incoming attachments and no runtime grants."""
+        """An older paused row keeps its incoming attachment IDs without inferring additional grants."""
         await self.admit_sources(alice)
         await paused_for_approval(alice, replace(self.continuation(), attachment_ids=("att_input",)))
         context = await self.stored_context(alice)
         del context["runtime_attachment_ids"]
+        del context["trusted_attachment_ids"]
         await self.store_context(alice, context)
         loaded = await alice.approvals.approval_continuation("approval-1")
         assert loaded is not None
         assert loaded.attachment_ids == ("att_input",)
         assert loaded.runtime_attachment_ids == ()
+        assert loaded.trusted_attachment_ids == ()
 
     async def test_legacy_delegation_bindings_are_ignored(self, alice: PrincipalStore) -> None:
         """Old approval context keys must not change how ordinary continuations load."""

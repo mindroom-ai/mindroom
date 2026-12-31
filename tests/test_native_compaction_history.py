@@ -79,7 +79,7 @@ from mindroom.native_compaction import (
 from mindroom.providers.anthropic.native_compaction import native_replay_messages_for_route
 from mindroom.providers.assistant_turn import _stamp_model
 from mindroom.providers.claude_wire_blocks import CLAUDE_BLOCKS_KEY
-from mindroom.providers.openai.responses_wire import ConversationDigest, _responses_replay
+from mindroom.providers.openai.responses_wire import ConversationDigest, request_replay
 from mindroom.providers.registry import build_model_provider
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage import summary_rows
@@ -2020,16 +2020,14 @@ def test_incomplete_checkpoint_suppresses_earlier_checkpoint_in_claude_and_respo
         Message(role="user", content="Latest prompt"),
     ]
     native_settings = NativeCompactionReplay(route=route, threshold=10_000, basis="next-basis")
-    replay_state = _responses_replay(
-        responses_messages,
-        store=False,
+    adapter = responses_adapter(tmp_path)
+    request = ModelRequest(
+        messages=responses_messages,
         portable_replay=True,
         native_compaction=native_settings,
     )
-    assert replay_state.native_route is None
-    wire_input = responses_adapter(tmp_path)._request_kwargs(
-        ModelRequest(messages=tuple(responses_messages), portable_replay=True, native_compaction=native_settings),
-    )["input"]
+    assert request_replay(adapter.wire, request).native_route is None
+    wire_input = adapter._request_kwargs(request)["input"]
     assert not any(isinstance(item, dict) and item.get("type") == "compaction" for item in wire_input)
     rendered = json.dumps(wire_input)
     assert "Earlier canonical prompt" in rendered

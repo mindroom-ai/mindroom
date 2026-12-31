@@ -54,6 +54,7 @@ from mindroom.session_storage.store import (
     report_created_row,
     save_native_after_checkpoint,
     store_fold,
+    stored_replay_messages,
 )
 
 if TYPE_CHECKING:
@@ -173,10 +174,7 @@ def _select_covered_runs(
 
 
 def _messages_match(expected: AnyRunRecord, stored: Sequence[Message]) -> bool:
-    paused = expected.status is RunStatus.paused
-    kept = [
-        message for message in expected.messages if not message.from_history and (paused or message.role != "system")
-    ]
+    kept = stored_replay_messages(expected)
     if kept == list(stored):
         return True
     return len(kept) == len(stored) and all(

@@ -13,27 +13,35 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Literal
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import httpx
 import nio
 import pytest
 
+from mindroom.agent_loop.run import run_agent
+from mindroom.agent_loop.spec import AgentSpec
 from mindroom.attachments.media import attachment_records_to_media
 from mindroom.attachments.storage import format_attachments_prompt, load_attachment, register_local_attachment
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.constants import SKIP_MENTIONS_KEY, resolve_runtime_paths
+from mindroom.constants import RETAINED_MEDIA_MAX_BYTES, SKIP_MENTIONS_KEY, resolve_runtime_paths
 from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
+from mindroom.llm.image_encoding import MAX_IMAGE_SOURCE_BYTES
+from mindroom.llm.media import IMAGE_HEADER_BYTES, Video, named_mime_type
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, complete
 from mindroom.matrix.client_delivery import MatrixDeliveryFailure, MatrixDeliveryFailureKind
 from mindroom.matrix.message_builder import markdown_to_html
 from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
+from mindroom.media_delivery import view_agent_media
 from mindroom.message_target import MessageTarget
 from mindroom.session_ids import create_session_id
+from mindroom.session_storage.store import persist_to
+from mindroom.session_storage.types import ConversationSession
+from mindroom.tool_system import video_snapshots
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.metadata import get_tool_by_name
@@ -48,19 +56,22 @@ from mindroom.tool_system.runtime_context import (
 from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_target
 from tests.access_schema_support import with_current_room_member_access
+from tests.agent_loop.helpers import collect, context, toolkit
 from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
 from tests.providers.family_support import FAMILIES, sends
-from tests.providers.golden_support import Wire, pipeline_provider
-from tests.providers.openai_family_support import openai_family_adapter
+from tests.providers.golden_support import Wire, pipeline_provider, streamed_reply
+from tests.providers.openai_family_support import openai_family_adapter, video_adapter
 from tests.runtime_fixture_helpers import bind_runtime_paths, make_relation_lookup
 from tests.support.delivery import delivered_matrix_event, make_latest_thread_event_id_mock, patch_send_file_outcome
+from tests.support.video import clip_bytes
 from tests.test_media_delivery import image_bytes
 
 if TYPE_CHECKING:
     from mindroom.config.models import FileAccess
+    from mindroom.session_storage.store import ConversationStore
 
 
 def _tool_context(
@@ -379,6 +390,43 @@ async def test_get_attachment_view_returns_other_media(
         assert result.audios[0].format == "mp3"
     if result.files:
         assert result.files[0].filename == filename
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("filename", "container", "mime"),
+    [("clip.MKV", "matroska", "video/x-matroska"), ("clip.m4v", "ipod", "video/x-m4v")],
+)
+async def test_view_and_register_video_without_host_mime_data(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    filename: str,
+    container: str,
+    mime: str,
+) -> None:
+    """The original container works by path and attachment ID even on a host that knows neither suffix."""
+    monkeypatch.setattr("mindroom.llm.media.mimetypes.guess_type", lambda _: (None, None))
+    original = clip_bytes(container_format=container)
+    (tmp_path / filename).write_bytes(original)
+    assert named_mime_type(filename) == mime
+    by_path = view_agent_media(filename, workspace=tmp_path, file_access="workspace")
+    tool = AttachmentTools(tool_output_workspace_root=tmp_path)
+    with tool_runtime_context(_tool_context(tmp_path)):
+        registered = json.loads(await tool.attachment("register", path=filename))
+        by_id = await toolkit_offers(tool, "attachment").entrypoint(
+            action="get",
+            attachment_id=registered["attachment_id"],
+            view=True,
+        )
+    assert isinstance(by_id, ToolValue)
+    for viewed in (by_path, by_id):
+        [video] = viewed.videos
+        assert (video.mime_type, video.content) == (mime, original)
+
+    (tmp_path / filename).write_bytes(image_bytes())
+    disguised = view_agent_media(filename, workspace=tmp_path, file_access="workspace")
+    assert disguised.images
+    assert not disguised.videos
 
 
 @pytest.mark.asyncio
@@ -1021,6 +1069,27 @@ async def test_view_file_in_a_worker_needs_no_tool_runtime_context(tmp_path: Pat
 
     assert result == viewed
     assert view.call_args.kwargs["runtime_config"] is config
+
+
+@pytest.mark.asyncio
+async def test_worker_video_view_charges_the_snapshot_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Worker transfer keeps its own limit but admitted bytes still count toward ordinary run retention."""
+    monkeypatch.setattr(video_snapshots, "_MAX_VIDEO_SNAPSHOT_BYTES", 4)
+    tool = AttachmentTools(
+        runtime_paths=resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path),
+        workspace_in_worker=True,
+    )
+    viewed = ToolValue(content="", videos=(Video(content=b"clip"),))
+    with (
+        patch("mindroom.custom_tools.attachments.view_file_from_worker", return_value=viewed),
+        video_snapshots.VideoSnapshotBudget([]).bind(),
+    ):
+        first = await tool.view_file("clip.mp4")
+        second = await tool.view_file("clip.mp4")
+
+    assert [video.content for video in first.videos] == [b"clip"]
+    assert not second.videos
+    assert "video snapshot limit" in json.loads(second.content)["message"]
 
 
 @pytest.mark.asyncio
@@ -2304,6 +2373,198 @@ async def test_inline_image_strictly_separates_attachment_id_and_path(tmp_path: 
         assert by_att_filename["status"] == "ok"
         assert by_att_filename["markdown"] == "![Chart](mxc://hs/att-file)"
         upload.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("size", "reads"),
+    [
+        (MAX_IMAGE_SOURCE_BYTES, [call(IMAGE_HEADER_BYTES), call(MAX_IMAGE_SOURCE_BYTES + 1)]),
+        (MAX_IMAGE_SOURCE_BYTES + 1, [call(IMAGE_HEADER_BYTES)]),
+        (RETAINED_MEDIA_MAX_BYTES + 1, []),
+    ],
+    ids=["bounded-image-body", "reject-after-header", "reject-before-header"],
+)
+async def test_video_attachment_view_caps_mislabeled_image_before_body_read(
+    tmp_path: Path,
+    size: int,
+    reads: list[object],
+) -> None:
+    """A video-labeled PNG uses the image cap, without allocating a body to check its size."""
+    png = image_bytes()
+    source = tmp_path / "clip.mp4"
+    source.write_bytes(png)
+    scope = _tool_context(tmp_path, attachment_ids=("att_mislabeled",))
+    assert (
+        register_local_attachment(
+            tmp_path,
+            source,
+            kind="video",
+            attachment_id="att_mislabeled",
+            mime_type="video/mp4",
+            room_id=scope.room_id,
+            thread_id=scope.resolved_thread_id,
+        )
+        is not None
+    )
+    reader = MagicMock()
+    reader.__enter__.return_value = reader
+    reader.read.side_effect = lambda count: png[:count]
+    with patch("mindroom.custom_tools.attachments.os", wraps=os) as reader_os, tool_runtime_context(scope):
+        reader_os.fstat.return_value = SimpleNamespace(st_size=size)
+        reader_os.fdopen.return_value = reader
+        result = await AttachmentTools().attachment("get", attachment_id="att_mislabeled", view=True)
+    assert reader.read.call_args_list == reads
+    if size > MAX_IMAGE_SOURCE_BYTES:
+        assert isinstance(result, str)
+        assert "exceeds media viewing size limit" in json.loads(result)["message"]
+    else:
+        assert isinstance(result, ToolValue)
+        assert len(result.images) == 1
+        assert not result.videos
+
+
+@pytest.mark.asyncio
+async def test_repeated_attachment_video_views_share_a_batch_without_losing_references(tmp_path: Path) -> None:
+    """Two scoped reads keep the same attachment id and admit both slots of the joined tool media message."""
+    scope = _tool_context(tmp_path, attachment_ids=("att_repeat",))
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"synthetic video")
+    assert (
+        register_local_attachment(
+            tmp_path,
+            clip,
+            kind="video",
+            attachment_id="att_repeat",
+            room_id=scope.room_id,
+            thread_id=scope.resolved_thread_id,
+        )
+        is not None
+    )
+    params = {"action": "get", "attachment_id": "att_repeat", "view": True}
+    output = [
+        {
+            "type": "function_call",
+            "id": f"fc_{index}",
+            "call_id": f"call_{index}",
+            "name": "attachment",
+            "arguments": json.dumps(params),
+            "status": "completed",
+        }
+        for index in range(2)
+    ]
+    wire = Wire(
+        *(
+            streamed_reply({"object": "response", "id": f"resp_{index}", "status": "completed", "output": items})
+            for index, items in enumerate((output, []))
+        ),
+    )
+    model = video_adapter(tmp_path, wire.respond, "video-attachment-model")
+    tools = AttachmentTools()
+    spec = AgentSpec(id="code", name="Code", model=model, system_messages=(), toolkits=(toolkit(tools.attachment),))
+    with tool_runtime_context(scope):
+        _, record = await collect(
+            run_agent(
+                spec,
+                [Message(role="user", content="Open the attachment twice")],
+                ctx=context(),
+                persist=None,
+                request_template=ModelRequest(messages=()),
+            ),
+        )
+
+    assert len(wire.requests) == 2
+    follow_up = wire.body(1)
+    assert [video.id for message in record.messages for video in message.videos or ()] == ["att_repeat"] * 2
+    parts = follow_up["input"][-1]["content"]
+    assert isinstance(parts, list)
+    assert len({part["video_id"] for part in parts if part["type"] == "input_video_reference"}) == 2
+    assert "Not sent:" not in json.dumps(follow_up)
+
+
+@pytest.mark.asyncio
+async def test_video_views_share_a_snapshot_limit_across_batches_and_save(
+    store: ConversationStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Parallel calls cannot overfill a live run, and its receipts survive without the completed video snapshots."""
+    monkeypatch.setattr(video_snapshots, "_MAX_VIDEO_SNAPSHOT_BYTES", 64)
+    scope = _tool_context(tmp_path, attachment_ids=("att_clip",))
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"v" * 32)
+    (tmp_path / "extra.mp4").write_bytes(b"x" * 32)
+    (tmp_path / "chart.png").write_bytes(image_bytes())
+    assert register_local_attachment(
+        tmp_path,
+        clip,
+        kind="video",
+        attachment_id="att_clip",
+        room_id=scope.room_id,
+        thread_id=scope.resolved_thread_id,
+    )
+
+    def call(index: int, name: str, **arguments: object) -> dict[str, object]:
+        return {
+            "type": "function_call",
+            "id": f"fc_{index}",
+            "call_id": f"call_{index}",
+            "name": name,
+            "arguments": json.dumps(arguments),
+            "status": "completed",
+        }
+
+    batches = (
+        [call(0, "view_file", path="clip.mp4")],
+        [
+            call(1, "attachment", action="get", attachment_id="att_clip", view=True),
+            call(2, "view_file", path="extra.mp4"),
+        ],
+        [call(3, "view_file", path="clip.mp4"), call(4, "view_file", path="chart.png")],
+        [],
+    )
+    wire = Wire(
+        *(
+            streamed_reply({"object": "response", "id": f"resp_{index}", "status": "completed", "output": items})
+            for index, items in enumerate(batches)
+        ),
+    )
+    model = video_adapter(tmp_path, wire.respond, "video-attachment-model")
+    tools = AttachmentTools(tool_output_workspace_root=tmp_path)
+    spec = AgentSpec(
+        id="code",
+        name="Code",
+        model=model,
+        system_messages=(),
+        toolkits=(toolkit(tools.attachment, tools.view_file),),
+    )
+    session = ConversationSession(session_id="session-1", kind="agent", owner_id=spec.id)
+    with tool_runtime_context(scope):
+        _, record = await collect(
+            run_agent(
+                spec,
+                [Message(role="user", content="Review the videos and image")],
+                ctx=dataclasses.replace(context(), session=session),
+                persist=persist_to(store, session),
+                request_template=ModelRequest(messages=()),
+            ),
+        )
+
+    stored = store.get_run(record.run_id)
+    assert stored is not None
+    first, second = [video.content for message in record.messages for video in message.videos or ()]
+    assert first == b"v" * 32
+    assert second in {b"v" * 32, b"x" * 32}
+    assert not any(message.videos for message in stored.messages)
+    assert [image.content for message in stored.messages for image in message.images or ()] == [image_bytes()]
+    receipts = [json.loads(message.content or "{}") for message in stored.messages if message.role == "tool"]
+    refused = [
+        receipt["message"]
+        for receipt in receipts
+        if receipt.get("view_status") == "error" or receipt.get("status") == "error"
+    ]
+    assert len(refused) == 2
+    assert all("video snapshot limit" in message for message in refused)
 
 
 def _bulk_attachment_context(tmp_path: Path) -> tuple[ToolRuntimeContext, list[str], bytes]:

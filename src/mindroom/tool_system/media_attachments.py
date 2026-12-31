@@ -1,62 +1,152 @@
-"""Retain tool-produced images as authorized attachments without publishing them."""
+"""Retain viewed media and recheck saved video inputs against the resumed turn's grants."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from hashlib import sha256
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from mindroom.attachments.storage import register_bytes_attachment
+from mindroom.attachments.storage import (
+    filter_attachments_for_context,
+    load_attachment,
+    register_bytes_attachment,
+    retained_attachment_matches,
+)
+from mindroom.llm.media import VIEWED_VIDEO_ID_PREFIX, Video, ready_view_receipt
 from mindroom.tool_system.context_scope import get_tool_runtime_context
-from mindroom.tool_system.runtime_context import append_tool_runtime_attachment_id
+from mindroom.tool_system.runtime_context import append_tool_runtime_attachment_id, current_execution_identity
 
 if TYPE_CHECKING:
+    from mindroom.attachments.storage import AttachmentRecord
+    from mindroom.llm.messages import Message
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolValue
 
-__all__ = ["finalize_tool_media"]
-
-
-def _ready_receipt(result: ToolValue) -> dict[str, Any] | None:
-    """Return the JSON receipt of a ready image view, or None when ``result`` is not one."""
-    try:
-        receipt = json.loads(result.content)
-    except ValueError:
-        return None
-    return receipt if isinstance(receipt, dict) and receipt.get("view_status") == "ready" else None
+__all__ = ["finalize_tool_media", "reauthorize_resumed_videos", "reusable_inline_video_attachment"]
 
 
 def finalize_tool_media(result: ToolValue) -> ToolValue:
-    """Keep a ready image view's delivered bytes as an attachment for reuse; never resolve paths supplied by a worker.
-
-    The request pipeline marks the view unsupported for a model that cannot see images.
-    """
+    """Keep a ready view's delivered bytes as an attachment without reopening the source path."""
     context = get_tool_runtime_context()
-    if context is None or context.storage_path is None or len(result.images) != 1:
+    if context is None or context.storage_path is None or len(result.images) + len(result.videos) != 1:
         return result
-    metadata = _ready_receipt(result)
+    metadata = ready_view_receipt(result.content)
     if metadata is None or metadata.get("attachment_id"):
         return result
-    image = result.images[0]
-    if not isinstance(image.content, bytes) or image.mime_type not in {"image/png", "image/jpeg"}:
+    media = (result.images or result.videos)[0]
+    kind = "video" if isinstance(media, Video) else "image"
+    mime = media.mime_type
+    if not isinstance(media.content, bytes) or not mime:
+        return result
+    if kind == "video":
+        extension = f".{media.format}" if media.format and media.format.isascii() and media.format.isalnum() else ""
+    elif mime in {"image/png", "image/jpeg"}:
+        extension = ".png" if mime == "image/png" else ".jpg"
+    else:
         return result
     attachment_id = f"att_{uuid4().hex[:16]}"
-    extension = ".png" if image.mime_type == "image/png" else ".jpg"
     record = register_bytes_attachment(
         context.storage_path,
-        image.content,
-        kind="image",
+        media.content,
+        kind=kind,
         attachment_id=attachment_id,
-        filename=f"viewed-image{extension}",
-        mime_type=image.mime_type,
+        filename=f"viewed-{kind}{extension}",
+        mime_type=mime,
         room_id=context.room_id,
         thread_id=context.resolved_thread_id,
         sender=context.requester_id,
     )
     if record is None:
-        metadata["attachment_warning"] = "Image is viewable, but a reusable attachment could not be retained."
+        metadata["attachment_warning"] = (
+            f"{kind.capitalize()} is viewable, but a reusable attachment could not be retained."
+        )
     else:
         append_tool_runtime_attachment_id(record.attachment_id)
         metadata["attachment_id"] = record.attachment_id
         metadata["attachment_is_viewed_copy"] = True
+        if isinstance(media, Video):
+            metadata.pop("view_id", None)
+            result = replace(result, videos=(replace(media, id=record.attachment_id),))
     return replace(result, content=json.dumps(metadata, sort_keys=True))
+
+
+def _scoped_video_record(
+    context: ToolRuntimeContext,
+    attachment_id: str,
+    *,
+    resumed: bool = False,
+) -> AttachmentRecord | None:
+    granted = attachment_id in context.attachment_ids or attachment_id in context.runtime_attachment_ids
+    if context.storage_path is None or not granted or attachment_id in context.runtime_media_attachments:
+        return None
+    record = load_attachment(context.storage_path, attachment_id, retained_only=True)
+    if record is None or record.kind != "video":
+        return None
+    if record.room_id == context.room_id and attachment_id in context._trusted_attachment_ids:
+        return record
+    allowed, _ = filter_attachments_for_context(
+        [record],
+        room_id=context.room_id,
+        thread_id=context.resolved_thread_id,
+        parent_scopes=(
+            context.fork_parent_scopes
+            if not resumed or context._attachment_approval_session_id == context.target.session_id
+            else ()
+        ),
+    )
+    return allowed[0] if allowed else None
+
+
+def reusable_inline_video_attachment(
+    context: ToolRuntimeContext,
+    video: Video,
+) -> str | None:
+    """Return the granted retained handle for these exact bytes."""
+    if (
+        not isinstance(video.content, bytes)
+        or (record := _scoped_video_record(context, video.id)) is None
+        or record.content_sha256 != sha256(video.content).hexdigest()
+        or not retained_attachment_matches(record)
+    ):
+        return None
+    return record.attachment_id
+
+
+async def reauthorize_resumed_videos(
+    messages: list[Message],
+    *,
+    context: ToolRuntimeContext | None = None,
+) -> list[Message]:
+    """Recheck retained Matrix video inputs before replay, leaving generated bytes and URLs alone."""
+    context = context if context is not None else get_tool_runtime_context()
+    identity = context.execution_identity if context is not None else current_execution_identity()
+    if (identity is not None and identity.channel != "matrix") or not any(m.videos for m in messages):
+        return messages
+
+    def authorized_messages() -> list[Message]:
+        def allowed(video: Video) -> bool:
+            if video.filepath is None and (
+                video.url is not None or not video.id.startswith(("att_", VIEWED_VIDEO_ID_PREFIX))
+            ):
+                return True
+            if context is None or (record := _scoped_video_record(context, video.id, resumed=True)) is None:
+                return False
+            if video.filepath is not None:
+                matches_input = video.filepath == str(record.local_path)
+            else:
+                matches_input = (
+                    isinstance(video.content, bytes) and record.content_sha256 == sha256(video.content).hexdigest()
+                )
+            return matches_input and retained_attachment_matches(record)
+
+        return [
+            replace(message, videos=[video for video in message.videos if allowed(video)] or None)
+            if message.videos
+            else message
+            for message in messages
+        ]
+
+    return await asyncio.to_thread(authorized_messages)

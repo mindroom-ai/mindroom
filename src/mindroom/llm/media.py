@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import codecs
 import io
+import json
 import mimetypes
 import struct
 from dataclasses import dataclass, field, fields, replace
@@ -25,6 +26,10 @@ if TYPE_CHECKING:
 # Images that ``attachment(action="get", ..., view=True)`` produced carry ids with this prefix, so a route that rejects image
 # input can mark their tool receipts as unsupported.
 VIEWED_IMAGE_ID_PREFIX = "mindroom_viewed_"
+# A local video view without a retained handle is not a generated video that can be replayed on Matrix resume.
+VIEWED_VIDEO_ID_PREFIX = "mindroom_video_view_"
+# Storage hint set by the primary tool-video viewer, not a source grant or an attachment identity.
+INLINE_TOOL_VIDEO_VIEW_KEY = "mindroom.inline_tool_video_view"
 # How many header bytes identify an image format, and the formats by their header: (offset, signature, format).
 IMAGE_HEADER_BYTES = 12
 _IMAGE_SIGNATURES = (
@@ -471,6 +476,8 @@ MEDIA_MIME_FAMILIES: dict[type, str] = {Image: "image/", Audio: "audio/", Video:
 # Responses API reads a shell script typed ``text/x-sh``, not Python's ``application/x-sh``.
 _SUFFIX_MIME_TYPES = {
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".m4v": "video/x-m4v",
+    ".mkv": "video/x-matroska",
     ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
     ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     ".sh": "text/x-sh",
@@ -529,10 +536,24 @@ def named_by_resource[T: Image | Audio | Video | File](
     return replace(media, mime_type=mime_type, format=media_format)
 
 
+def ready_view_receipt(content: str | list[Any] | None) -> dict[str, Any] | None:
+    """Read the structured receipt of a tool that delivered viewable media."""
+    if isinstance(content, str):
+        try:
+            receipt = json.loads(content)
+        except ValueError:
+            return None
+        if isinstance(receipt, dict) and receipt.get("view_status") == "ready":
+            return receipt
+    return None
+
+
 __all__ = [
     "IMAGE_HEADER_BYTES",
+    "INLINE_TOOL_VIDEO_VIEW_KEY",
     "MEDIA_MIME_FAMILIES",
     "VIEWED_IMAGE_ID_PREFIX",
+    "VIEWED_VIDEO_ID_PREFIX",
     "Audio",
     "File",
     "Image",
@@ -548,6 +569,7 @@ __all__ = [
     "named_audio_mime_type",
     "named_by_resource",
     "named_mime_type",
+    "ready_view_receipt",
     "rendered_label",
     "url_file_name",
 ]
