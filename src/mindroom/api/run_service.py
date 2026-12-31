@@ -495,7 +495,7 @@ class RunService:
         return await self._ending(row, attempt, result, config)
 
     def _retained_cost(self, attempt: _Resumed | _Ending | None, live: SubagentCost | None = None) -> float | None:
-        """A refusal before dispatch keeps a complete quote at the retained evidence's original rates."""
+        """An ending without a new request keeps a complete quote at the retained evidence's original rates."""
         if not isinstance(attempt, _Resumed) or attempt.record is None:
             return None
         for config in (attempt.capture_config, current_config(self.app, self.paths)):
@@ -523,7 +523,7 @@ class RunService:
     async def _ending(self, row: ApiRun, attempt: _Resumed, result: TurnResult, config: Config) -> _Ending:
         paused, failed, completed = attempt.paused, result.failed, result.completed
         started = max(attempt.model_calls, paused.model_calls_before_resume if paused else 0)
-        if failed and result.model_calls <= started:
+        if result.model_calls <= started and (failed or attempt.record):
             cost = self._retained_cost(attempt, result.subagent_cost)
         elif failed and failed.build_run_metadata is None:
             # A retry can settle before preparing the next request fails.

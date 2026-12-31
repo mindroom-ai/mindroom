@@ -6,7 +6,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from shlex import quote
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from unittest.mock import AsyncMock
 
 import pytest
@@ -756,6 +756,34 @@ async def test_refusal_after_pause_retains_cost(
             assert error in (ended.error or "")
             assert len(model.requests) == 1 + len(prior)
             assert ended.cost_usd == pytest.approx(0.00028 if prior else 0.00014)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decision", ["approved", "denied"])
+async def test_completion_without_new_request_retains_cost(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    decision: Literal["approved", "denied"],
+) -> None:
+    """A run that ends at its request limit after a pause keeps the cost of its only request."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
+    config = gated_run_config()
+    config.agents["general"].max_model_calls_per_turn = 1
+    model = ScriptedModel([calls(tool_call("read_file", "a", path="note"), metrics=usage(100, 20))], identity=IDENTITY)
+    install_model_providers(monkeypatch, {"default": pipeline_provider(model)})
+    async with api_run_runtime(tmp_path, paths, config=config) as (app, journal, service):
+        with registered_probe_tools():
+            await service.start()
+            row, _ = await service.submit(PERSON, PERSON, None, "general", "Read the note")
+            (approval,) = await wait_approvals(journal.api_runs, row)
+            config = config.model_copy(deep=True)
+            config.models["default"].pricing = None
+            publish_api_config(app, config)
+            assert await service.decide(row, approval["approval_id"], decision, None) == "accepted"
+            ended = await wait_ended(journal.api_runs, row)
+            assert ended.state == "completed", ended.error
+            assert len(model.requests) == 1
+            assert ended.cost_usd == pytest.approx(0.00014)
 
 
 @pytest.mark.asyncio
