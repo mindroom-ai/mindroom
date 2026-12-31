@@ -44,7 +44,7 @@ from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.sidecar_content import sidecar_mxc_url
 from mindroom.matrix.thread_fork_access import authorize_cross_room_fork_access
 from mindroom.matrix.thread_forks import with_fork_prefix
-from mindroom.matrix_content_keys import SUPPRESS_PUSH_KEY, is_tool_approval_event
+from mindroom.matrix_content_keys import SENDER_AUTHORED_HANDOFF_KEY, SUPPRESS_PUSH_KEY, is_tool_approval_event
 from mindroom.matrix_identifiers import valid_matrix_mxc_uri
 from mindroom.requester_identity import is_human_requester_id
 from mindroom.thread_summary.notices import set_initial_thread_summary
@@ -260,6 +260,7 @@ class MatrixMessageOperations:
             ):
                 extra_content[ORIGINAL_SENDER_KEY] = context.requester_id
                 extra_content[SOURCE_KIND_KEY] = TRUSTED_INTERNAL_RELAY_SOURCE_KIND
+                extra_content[SENDER_AUTHORED_HANDOFF_KEY] = True
             elif context.requester_id in context.config.bot_accounts:
                 # Name a bot-account requester the way ordinary agent replies do, so the recipient checks its access.
                 acting_requester = context.requester_id

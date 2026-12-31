@@ -52,6 +52,7 @@ from mindroom.config.judgment import LLMJudgmentConfig, TypeSafeJudgmentConfig
 from mindroom.config.main import Config
 from mindroom.config.mid_turn import MidTurnConfig
 from mindroom.config.models import ModelConfig
+from mindroom.constants import ORIGINAL_SENDER_KEY, SOURCE_KIND_KEY
 from mindroom.conversation_resolver import ConversationResolver, MessageContext
 from mindroom.delivery_gateway import (
     DeliveryGateway,
@@ -109,6 +110,7 @@ from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.matrix_content_keys import (
+    SENDER_AUTHORED_HANDOFF_KEY,
     STREAM_STATUS_APPROVAL_PENDING,
     STREAM_STATUS_CANCELLED,
     STREAM_STATUS_COMPLETED,
@@ -8943,6 +8945,61 @@ async def test_a_completed_response_links_its_reply_event_onto_its_stored_run(
     [run] = stored_runs(coordinator.deps.runtime.config, coordinator.deps.runtime_paths, target.session_id)
     assert run.metadata is not None
     assert run.metadata[MATRIX_RESPONSE_EVENT_ID_METADATA_KEY] == "$response"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sender_name", ["general", "research"])
+async def test_sender_authored_handoff_names_the_agent_at_the_model_boundary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sender_name: str,
+) -> None:
+    """A managed handoff supplies the model's speaker without changing who owns the run."""
+    bot = _bot(tmp_path)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    config = runner.deps.runtime.config
+    config.agents["research"] = AgentConfig(display_name="Research")
+    persist_entity_accounts(config, runner.deps.runtime_paths)
+    assert bot.client is not None
+    bot.client.room_send.return_value = nio.RoomSendResponse(event_id="$response", room_id="!room:localhost")
+    model = ScriptedModel([answer("The library opens at nine.")])
+    install_model_providers(monkeypatch, {"default": model})
+    target = _target()
+    request = _plain_request(target)
+    sender = f"@mindroom_{sender_name}:localhost"
+    body = "Check the library hours."
+    facts = bot._ingress_validator.classify_source(
+        sender,
+        {
+            "content": {
+                "msgtype": "m.text",
+                "body": body,
+                "m.mentions": {"user_ids": [bot.matrix_id.full_id]},
+                ORIGINAL_SENDER_KEY: "@user:localhost",
+                SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+                SENDER_AUTHORED_HANDOFF_KEY: True,
+            },
+        },
+        room_id=target.room_id,
+    )
+    assert facts.run_identity == ("@user:localhost", None)
+    assert facts.origin.intent is TurnIntent.TRUSTED_INTERNAL_RELAY
+    request = replace(request, prompt=body, response_envelope=replace(request.response_envelope, origin=facts.origin))
+    with patch_response_runner_module(
+        typing_indicator=_noop_typing,
+        should_use_streaming=AsyncMock(return_value=False),
+    ):
+        await runner.generate_response(request)
+
+    [model_request] = model.requests
+    current = next(
+        message.get_content_string() for message in model_request.messages if body in message.get_content_string()
+    )
+    assert f'from="{sender}"' in current
+    assert 'requester="@user:localhost"' in current
+    assert ('sent_by_you="true"' in current) is (sender_name == "general")
+    [run] = stored_runs(config, runner.deps.runtime_paths, target.session_id)
+    assert run.user_id == "@user:localhost"
 
 
 @pytest.mark.asyncio

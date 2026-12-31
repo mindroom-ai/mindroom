@@ -53,7 +53,12 @@ from mindroom.matrix.message_builder import build_thread_relation
 from mindroom.matrix.provenance import TurnOutput, stamped
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
-from mindroom.matrix_content_keys import STREAM_VISIBLE_BODY_KEY, SUPPRESS_PUSH_KEY, THREAD_SUMMARY_CONTENT_KEY
+from mindroom.matrix_content_keys import (
+    SENDER_AUTHORED_HANDOFF_KEY,
+    STREAM_VISIBLE_BODY_KEY,
+    SUPPRESS_PUSH_KEY,
+    THREAD_SUMMARY_CONTENT_KEY,
+)
 from mindroom.message_target import MessageTarget
 from mindroom.session_ids import create_session_id
 from mindroom.teams.members import _as_member
@@ -302,6 +307,7 @@ async def test_matrix_message_active_mentions_mark_trusted_human_relay() -> None
     assert SKIP_MENTIONS_KEY not in sent_content
     assert sent_content[ORIGINAL_SENDER_KEY] == ctx.requester_id
     assert sent_content[SOURCE_KIND_KEY] == TRUSTED_INTERNAL_RELAY_SOURCE_KIND
+    assert sent_content[SENDER_AUTHORED_HANDOFF_KEY] is True
     assert sent_content[TURN_RESTRICTIONS_KEY] == {"denied": [AUTOMATION_WRITE_CAPABILITY]}
 
 

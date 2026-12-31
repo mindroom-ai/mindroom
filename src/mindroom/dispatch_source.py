@@ -14,7 +14,11 @@ from mindroom.constants import (
     SOURCE_KIND_KEY,
     VISIBLE_ROUTER_VOICE_ECHO_KEY,
 )
-from mindroom.matrix_content_keys import SCHEDULED_HISTORY_LIMIT_KEY, SILENT_SCHEDULE_CLEARTEXT_KEY
+from mindroom.matrix_content_keys import (
+    SCHEDULED_HISTORY_LIMIT_KEY,
+    SENDER_AUTHORED_HANDOFF_KEY,
+    SILENT_SCHEDULE_CLEARTEXT_KEY,
+)
 
 __all__ = [
     "ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND",
@@ -36,6 +40,7 @@ __all__ = [
     "content_owns_per_fire_thread_root",
     "hook_source_from_content",
     "is_automation_source_kind",
+    "is_sender_authored_handoff",
     "is_silent_wake_content",
     "is_visible_router_voice_echo_content",
     "per_fire_thread_root_event_id_from_content",
@@ -160,6 +165,13 @@ def source_kind_from_content(content: Mapping[str, Any]) -> str | None:
     """Return canonical source-kind metadata from Matrix content."""
     source_kind = content.get(SOURCE_KIND_KEY)
     return _source_kind_from_value(source_kind)
+
+
+def is_sender_authored_handoff(content: Mapping[str, Any]) -> bool:
+    """Recognize the tool's authorship marker after authenticating the Matrix sender."""
+    return content.get(SENDER_AUTHORED_HANDOFF_KEY) is True and (
+        source_kind_from_content(content) == TRUSTED_INTERNAL_RELAY_SOURCE_KIND
+    )
 
 
 def is_silent_wake_content(content: Mapping[str, Any]) -> bool:

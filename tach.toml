@@ -1039,6 +1039,8 @@ visibility = [
 [[modules]]
 path = "mindroom.response_turn"
 depends_on = [
+    "mindroom.prompt_message_tags",
+    "mindroom.timestamp_formatting",
     "mindroom.hooks.enrichment",
     "mindroom.media_inputs",
     "mindroom.approval.placement",
@@ -7701,6 +7703,7 @@ visibility = ["mindroom.reply_turn.enrichment"]
 path = "mindroom.timestamp_formatting"
 depends_on = []
 visibility = [
+    "mindroom.response_turn",
     "mindroom.commands.now_command",
     "mindroom.reply_turn.enrichment",
     "mindroom.bot",
@@ -7718,6 +7721,7 @@ visibility = [
 path = "mindroom.prompt_message_tags"
 depends_on = []
 visibility = [
+    "mindroom.response_turn",
     "mindroom.history.redacted_messages",
     "mindroom.execution_preparation",
     "mindroom.history.interrupted_replay",

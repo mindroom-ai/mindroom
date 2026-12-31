@@ -22,7 +22,7 @@ from mindroom.constants import (
     SOURCE_KIND_KEY,
     RuntimePaths,
 )
-from mindroom.dispatch_source import hook_source_from_content
+from mindroom.dispatch_source import hook_source_from_content, is_sender_authored_handoff
 from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.history.conversation_text import own_thread_message, thread_context_note
 from mindroom.history.policy import resolve_history_preparation_inputs
@@ -42,6 +42,7 @@ from mindroom.matrix.client_visible_messages import replace_visible_message
 from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
 from mindroom.matrix_content_keys import (
     NON_TURN_META_NOTICE_CONTENT_KEYS,
+    SENDER_AUTHORED_HANDOFF_KEY,
     STREAM_STATUS_CANCELLED,
     STREAM_STATUS_COMPLETED,
     STREAM_STATUS_ERROR,
@@ -102,7 +103,7 @@ _NO_MEMBER_DISPLAY_NAMES: Mapping[str, str] = MappingProxyType({})
 _IN_PROGRESS_REPLY_LABEL = "You (reply still streaming)"
 _HOOK_OUTPUT_LABEL = "[posted automatically by hook {hook_source}, not written by you or any agent]"
 # Claims about who wrote a message; only MindRoom's own accounts may make them.
-_AUTHORSHIP_CLAIM_KEYS = (ORIGINAL_SENDER_KEY, SOURCE_KIND_KEY)
+_AUTHORSHIP_CLAIM_KEYS = (ORIGINAL_SENDER_KEY, SOURCE_KIND_KEY, SENDER_AUTHORED_HANDOFF_KEY)
 # Notices that are not turns: lifecycle notices describe the runtime, a Chat UI request is a tool
 # call's fallback text for other clients (answers and error reports name the canvas themselves),
 # a thread summary is the thread's title, and workflow run cards are live status views of runs the agent inspects via tools.
@@ -288,7 +289,9 @@ def _context_message_from_visible_message(
     if hook_source is not None:
         body = f"{_HOOK_OUTPUT_LABEL.format(hook_source=hook_source)}\n{body}"
     event_id = message.event_id or None
-    speaker_label = _relayed_sender(message) or message.sender or missing_sender_label
+    relayed_sender = _relayed_sender(message)
+    handoff_requester = relayed_sender if is_sender_authored_handoff(message.content) else None
+    speaker_label = (None if handoff_requester else relayed_sender) or message.sender or missing_sender_label
     if speaker_label == _IN_PROGRESS_REPLY_LABEL and response_sender_id is not None:
         # The turn still writing this reply stores it, so this copy is context, not the agent's words.
         return thread_context_note(
@@ -300,7 +303,8 @@ def _context_message_from_visible_message(
         body=body,
         event_id=event_id,
         display_name=member_display_names.get(sender),
-        sent_by_you=own,
+        sent_by_you=own or (handoff_requester is not None and sender == response_sender_id),
+        requester_id=handoff_requester,
     )
     if own:
         # The agent's own message is a thread message marked as sent by it, never an assistant turn: providers merge
@@ -394,6 +398,8 @@ def render_current_prompt(
     event_id: str | None,
     structured: bool,
     member_display_names: Mapping[str, str],
+    handoff_requester: str | None = None,
+    sent_by_you: bool = False,
 ) -> str:
     """Render the current user message with the same attribution for live requests and saved workflow replies."""
     if sender_id is None:
@@ -407,6 +413,8 @@ def render_current_prompt(
             event_id=event_id,
             ts=format_timestamp_ms(timestamp_ms, timezone=timezone),
             display_name=member_display_names.get(sender_id),
+            requester_id=handoff_requester,
+            sent_by_you=sent_by_you,
         )
     )
     return f"{config.get_prompt('CURRENT_MESSAGE_PROMPT_INTRO')}{block}"
@@ -947,6 +955,9 @@ async def prepare_execution_context(  # noqa: PLR0915 - time the actual await bo
     current_sender_id = (
         None if ctx.outside_matrix or ctx.stored_turn_context is not None else ctx.current_sender_id or ctx.requester_id
     )
+    handoff_prompt = ctx.render_handoff_prompt(prompt, timezone=timezone)
+    prompt = handoff_prompt or prompt
+    current_prompt_is_structured = ctx.current_prompt_is_structured or handoff_prompt is not None
     thread_history = _without_untrusted_authorship_claims(ctx.thread_history, config, runtime_paths)
     current_event_id = ctx.reply_to_event_id
     history_boundary_event_id = ctx.history_boundary_event_id or current_event_id
@@ -978,7 +989,7 @@ async def prepare_execution_context(  # noqa: PLR0915 - time the actual await bo
                 current_sender_id=current_sender_id,
                 current_timestamp_ms=ctx.current_timestamp_ms,
                 current_event_id=current_event_id,
-                current_prompt_is_structured=ctx.current_prompt_is_structured,
+                current_prompt_is_structured=current_prompt_is_structured,
                 config=config,
                 timezone=timezone,
                 member_display_names=ctx.member_display_names,
@@ -995,7 +1006,7 @@ async def prepare_execution_context(  # noqa: PLR0915 - time the actual await bo
             current_sender_id=current_sender_id,
             current_timestamp_ms=ctx.current_timestamp_ms,
             prompt_event_id=current_event_id,
-            current_prompt_is_structured=ctx.current_prompt_is_structured,
+            current_prompt_is_structured=current_prompt_is_structured,
             config=config,
             timezone=timezone,
             attachment_context=attachment_context,
@@ -1095,7 +1106,7 @@ async def prepare_execution_context(  # noqa: PLR0915 - time the actual await bo
             current_sender_id=current_sender_id,
             current_timestamp_ms=ctx.current_timestamp_ms,
             current_event_id=current_event_id,
-            current_prompt_is_structured=ctx.current_prompt_is_structured,
+            current_prompt_is_structured=current_prompt_is_structured,
             config=config,
             timezone=timezone,
             max_messages=render_limits.max_messages,

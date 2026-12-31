@@ -51,6 +51,7 @@ from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, RUN_LOOP_STOP_REASON, RunReq
 from mindroom.logging_config import exception_log_fields, get_logger
 from mindroom.media_inputs import MediaInputs
 from mindroom.owner_run_options import owner_run_metadata
+from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.run_metadata_keys import (
     AI_RUN_METADATA_KEY,
     MATRIX_EVENT_ID_METADATA_KEY,
@@ -59,6 +60,7 @@ from mindroom.run_metadata_keys import (
     MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY,
     MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY,
 )
+from mindroom.timestamp_formatting import format_timestamp_ms
 from mindroom.timing import mark_pipeline_timing
 from mindroom.tool_jobs.consumption import finalize_consumption, set_consumption_storage
 from mindroom.tool_jobs.execution_scope import owned_tool_execution
@@ -356,6 +358,7 @@ class ResponseTurnContext:
     recovered_model_calls: int = 0
     # The current message's author when it is not the requester: an entity's reply written for that human.
     current_sender_id: str | None = None
+    handoff_recipient_id: str | None = None
     # Interactive selections reply to the question but consume history through the selecting source.
     history_boundary_event_id: str | None = None
     # The messages the prompt already holds, a route's named sources, which are left out of the thread's history.
@@ -429,6 +432,21 @@ class ResponseTurnContext:
     reusable_build: AgentBuild | None = None
     owner_run: OwnerRun | None = None
     goal_start_invocation: str | None = None
+
+    def render_handoff_prompt(self, prompt: str, *, timezone: str | None = None) -> str | None:
+        """Tag a handoff's author for the live prompt and for interruptions before a request was prepared."""
+        sender = self.current_sender_id
+        if self.handoff_recipient_id is None or sender is None or self.current_prompt_is_structured:
+            return None
+        return render_msg_tag(
+            sender=sender,
+            body=prompt,
+            event_id=self.reply_to_event_id,
+            ts=format_timestamp_ms(self.current_timestamp_ms, timezone=timezone) if timezone is not None else None,
+            display_name=self.member_display_names.get(sender),
+            requester_id=self.requester_id,
+            sent_by_you=sender == self.handoff_recipient_id,
+        )
 
     @property
     def outside_matrix(self) -> bool:
@@ -1380,9 +1398,10 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
         turn_input=TurnInput(prompt_runtime_event=wake_prompt_event(ctx.prompt_meta)),
         paused=resume.paused,
     )
+    handoff_prompt = ctx.render_handoff_prompt(adapter.user_message)
     run.record.start(
-        user_message=adapter.user_message,
-        user_message_is_structured=ctx.current_prompt_is_structured,
+        user_message=adapter.user_message if handoff_prompt is None else handoff_prompt,
+        user_message_is_structured=ctx.current_prompt_is_structured or handoff_prompt is not None,
         run_metadata=_interrupted_run_metadata(ctx, run),
     )
     try:

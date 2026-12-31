@@ -77,6 +77,8 @@ class TurnOrigin:
     automation_origin: str | None = None
     restrictions: TurnRestrictions = field(default_factory=TurnRestrictions)
     silent: bool = False
+    # Presentation only; the handoff retains the relay's requester and policy.
+    sender_authored_handoff: bool = False
     # Matrix ingress verified this one direct physical author for the whole turn.
     _human_authored: bool = field(default=False, kw_only=True, repr=False)
 
@@ -113,7 +115,11 @@ class TurnOrigin:
     @property
     def speaker_id(self) -> str | None:
         """Return the sender the model reads as the message's author when that is not the requester."""
-        return self.transport_sender_id if self.acts_for_requester else self.acting_sender_id
+        return (
+            self.transport_sender_id
+            if self.acts_for_requester or self.sender_authored_handoff
+            else self.acting_sender_id
+        )
 
     @property
     def blocks_unmentioned_managed_sender(self) -> bool:
@@ -168,6 +174,7 @@ def classify_turn_origin(
     automation_origin: str | None = None,
     restrictions: TurnRestrictions | None = None,
     silent: bool = False,
+    sender_authored_handoff: bool = False,
 ) -> TurnOrigin:
     """Return the canonical origin policy for one inbound turn; `routed` marks one a room's steward routed."""
     sender_kind = SenderKind.MANAGED_ENTITY if sender_entity_name is not None else SenderKind.USER
@@ -200,6 +207,7 @@ def classify_turn_origin(
         ),
         restrictions=restrictions if restrictions is not None else TurnRestrictions(),
         silent=silent and sender_kind is SenderKind.MANAGED_ENTITY,
+        sender_authored_handoff=sender_authored_handoff,
     )
 
 

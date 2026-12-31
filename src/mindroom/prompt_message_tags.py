@@ -38,10 +38,12 @@ def render_msg_tag(
     display_name: str | None = None,
     thread_id: str | None = None,
     sent_by_you: bool = False,
+    requester_id: str | None = None,
 ) -> str:
     """Render one Matrix message as a ``<msg ...><![CDATA[...]]></msg>`` tag; ``thread_id`` names its thread's root.
 
     ``sent_by_you`` tells the reading model the message is its own, which needs no knowledge of its Matrix ID.
+    For a handoff, ``requester_id`` names whom the sender wrote for, not who wrote the message.
     """
     attrs: list[str] = []
     if event_id is not None:
@@ -55,6 +57,8 @@ def render_msg_tag(
         attrs.append(f"thread_id={xml_quoteattr(thread_id)}")
     if sent_by_you:
         attrs.append('sent_by_you="true"')
+    if requester_id is not None:
+        attrs.append(f"requester={xml_quoteattr(requester_id)}")
     return f"<msg {' '.join(attrs)}><![CDATA[{_cdata_body(body)}]]></msg>"
 
 
