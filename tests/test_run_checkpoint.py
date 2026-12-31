@@ -73,7 +73,7 @@ from mindroom.llm.messages import (
 )
 from mindroom.llm.provider import TextDelta, ToolCallReady, TurnCompleted, UsageReported
 from mindroom.llm.request_identity import request_prefixes
-from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
+from mindroom.llm.runs import RunRecord, RunStatus, SettledTool, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import MessageMetrics, ProviderCall, RunMetrics
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption, restore_owner_run
 from mindroom.providers.anthropic.wire import format_claude_messages
@@ -91,6 +91,7 @@ from mindroom.run_metadata_keys import (
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage import store as store_module
 from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.session_storage.postgres_backend import PostgresBackend, StoreKey
 from mindroom.session_storage.store import ConversationStore, persist_to
 from mindroom.session_storage.summary_rows import Fold, StoredPrefixProof, append_summary
 from mindroom.tool_system.events import ToolTraceEntry
@@ -767,6 +768,83 @@ async def test_checkpoint_converts_an_early_settled_execution_only_once(  # noqa
     assert first.worker_approval_options == {"names": ["original"]}
     first.tool_args["request"]["names"].append("returned record")
     assert session.runs[0].tools[0].tool_args == {"request": args}
+
+
+@pytest.mark.asyncio
+async def test_postgres_checkpoint_encodes_the_large_tool_row_once_before_the_terminal_save(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise both saves' PostgreSQL tool encoder without connecting to a database."""
+    payload = "réçu " * 4096
+    store = ConversationStore(
+        tmp_path / "unused.sqlite3",
+        postgres=Mock(spec=PostgresBackend),
+        store_key=StoreKey("test", "test", "shared_agent", "agent", "code"),
+    )
+    session = new_scope_session(session_id=_SESSION, scope=_SCOPE)
+
+    async def saved(run: AnyRunRecord) -> None:
+        for tool in run.tools or ():
+            if isinstance(tool, SettledTool):
+                assert tool.checkpoint_row is None
+
+    checkpoint = checkpoint_hooks(RunStorage(store, session, _SCOPE), on_saved=saved)
+    assert checkpoint is not None
+    dumps = json.dumps
+    full_encodes = 0
+    loop_thread = threading.get_ident()
+    known = None
+    saves = []
+
+    def count_tool_row(data: object, **kwargs: object) -> str:
+        nonlocal full_encodes
+        if isinstance(data, dict) and data.get("tool_call_id") == "receipt" and data.get("result") == payload:
+            assert threading.get_ident() != loop_thread
+            full_encodes += 1
+        return dumps(data, **kwargs)
+
+    def save(
+        _store: ConversationStore,
+        _session: ConversationSession,
+        data: dict[str, Any],
+        *_: object,
+        **__: object,
+    ) -> SaveOutcome:
+        nonlocal known
+        rows, changed, _trim = store_module._encode_tools(data["tools"], known)
+        known = store_module._saved_rows(1, {}, rows, rev=1)
+        results = [json.loads(text).get("result") for _, text, _ in changed]
+        assert all(result in (None, payload) for result in results)
+        saves.append((data["status"], full_encodes, [result is not None for result in results]))
+        return "written"
+
+    async def read() -> str:
+        """Return a large result."""
+        return payload
+
+    monkeypatch.setattr(store_module.json, "dumps", count_tool_row)
+    monkeypatch.setattr(ConversationStore, "_save", save)
+    model = ScriptedModel([calls(tool_call("read", "receipt")), answer("Done")])
+    _, finished = await collect(
+        run_agent(
+            spec(model, toolkit(read)),
+            [Message(role="user", content="Start")],
+            ctx=context(session_id=_SESSION),
+            hooks=LoopHooks(
+                before_request=(checkpoint.before_request,),
+                before_dispatch=checkpoint.before_dispatch,
+                after_partial_dispatch=checkpoint.after_partial_dispatch,
+            ),
+            persist=persist_to(store, session),
+            request_template=EMPTY_REQUEST,
+        ),
+    )
+
+    assert saves == [("CANCELLED", 0, [False]), ("CANCELLED", 1, [True]), ("COMPLETED", 2, [])]
+    [tool] = finished.tools or ()
+    assert isinstance(tool, ToolExecution)
+    assert tool.result == payload
 
 
 @pytest.mark.asyncio

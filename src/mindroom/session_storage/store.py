@@ -240,12 +240,15 @@ class ConversationStore:
             return None
         data = tool.to_dict()
         prepared = _split_row(data, "result", payload_digests=self._payload_digests)
+        checkpoint_row = None
         if prepared is not None and not self.is_postgres:
             row, digest, _ = prepared
         else:
             text = json.dumps(data)
             digest = _digest(text)
             row = prepared[0] if prepared is not None else text
+            if prepared is not None:
+                checkpoint_row = text
         return SettledTool(
             row=row,
             digest=digest,
@@ -258,6 +261,7 @@ class ConversationStore:
             counts_as_tool_failure=tool.counts_as_tool_failure,
             human_approved=tool.human_approved,
             approved_worker_digest=tool.approved_worker_digest,
+            checkpoint_row=checkpoint_row,
         )
 
     @classmethod
@@ -2061,7 +2065,8 @@ def _encode_tools(
             value = tool.to_dict() if tool.external_result else tool.row
             tools.append((value, tool.digest))
             if prior != tool.digest:
-                changed.append((i, value if isinstance(value, str) else json.dumps(value), tool.digest))
+                text = tool.checkpoint_row or (value if isinstance(value, str) else json.dumps(value))
+                changed.append((i, text, tool.digest))
             continue
         value, digest = _encode_row(tool, key, prior, payload_digests)
         tools.append((value, digest))

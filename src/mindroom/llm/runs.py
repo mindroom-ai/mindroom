@@ -225,6 +225,8 @@ class SettledTool:
     counts_as_tool_failure: bool
     human_approved: bool
     approved_worker_digest: str | None
+    # Only the first checkpoint snapshot carries a full encoding when PostgreSQL needs one for the digest.
+    checkpoint_row: str | None = field(default=None, repr=False, compare=False)
 
     @property
     def is_paused(self) -> Literal[False]:
