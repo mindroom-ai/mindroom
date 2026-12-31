@@ -25,6 +25,7 @@ from mindroom.matrix.journal_ingress import _inbound_event
 from mindroom.matrix.projected_events import projected_event
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix_content_keys import SENDER_AUTHORED_HANDOFF_KEY
+from mindroom.personal_status.store import DEFAULT_LENGTH, new_status, save_status
 from mindroom.reply_lifecycle import ReplyState, SpanOutcome
 from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY
 from mindroom.skill_learning.transcript import build_session_digest
@@ -250,6 +251,8 @@ async def test_rerun_keeps_the_original_handoff_author(
     author = "@mindroom_writer:localhost"
     requester = "@user:localhost"
     body = "Check the library hours."
+    status = new_status("Focus mode", DEFAULT_LENGTH)
+    assert save_status(bot.runtime_paths, requester, status, by_agent=False)
     dispatcher = bot._journal_dispatcher
     dispatcher.release_turn_replay()
     await _dispatch_room_message(
@@ -290,6 +293,7 @@ async def test_rerun_keeps_the_original_handoff_author(
 
     first, second = turn.models["default"].requests
     for request in (first, second):
+        assert status.text not in "\n".join(message.get_content_string() for message in request.messages)
         current = request.messages[-1].get_content_string()
         assert body in current
         assert f'from="{author}"' in current
