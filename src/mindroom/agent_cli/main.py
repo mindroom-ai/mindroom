@@ -361,6 +361,15 @@ def _worker_signal_handlers() -> Iterator[_WorkerSignals]:
             signal.signal(signum, handler)
 
 
+def _wait_for_shell_teardown() -> None:
+    """Park inside the worker signal scope until the owner kills the group or the lost-owner bound expires."""
+    # Exiting on SIGTERM can let a foreground Bash with a TERM trap run its continuation before SIGKILL.
+    if threading.current_thread() is threading.main_thread():
+        for signum in _WORKER_SIGNALS:
+            signal.signal(signum, signal.SIG_IGN)
+    time.sleep(_OUTPUT_UNREACHABLE_SECONDS)
+
+
 class _WorkerStderr:
     """Best-effort stderr writer for `workers run`; rewrites progress in place on a TTY.
 
@@ -662,8 +671,8 @@ def _run_in_worker(args: argparse.Namespace) -> int:  # noqa: C901 - One signal 
 
     The command is a call of the agent's own shell tool that names the worker, so it runs under the same rules as
     every other call. It is read however long it runs, since its own time limit stops it. A signal while it is
-    submitted or read cancels it, and so does a stdout that takes no more; the CLI's own closing lines are printed
-    under the signal handlers it started with.
+    submitted or read cancels it, and so does a stdout that takes no more. After a listener handoff, the shell
+    owner takes over. The CLI's own closing lines are printed under the signal handlers it started with.
     """
     stderr = _WorkerStderr()
     worker_env = {}
@@ -702,9 +711,8 @@ def _run_in_worker(args: argparse.Namespace) -> int:  # noqa: C901 - One signal 
                     result = _relay(client, call_id, args.name, ended, stderr)
                 except AgentCliStreamDrainedError as exc:
                     error = exc
-                    # The relay has closed and stopped forwarding stdin. Do not let Bash continue while the
-                    # listener is down but our shell owner has not yet stopped the process group.
-                    time.sleep(_OUTPUT_UNREACHABLE_SECONDS)
+                    # The relay has closed the stream and stopped forwarding stdin.
+                    _wait_for_shell_teardown()
                 except (_StdoutClosedError, AgentCliUnavailableError, ValueError) as exc:
                     error = exc
                 # A signal held through a refused submit is raised now; after that nothing is left to cancel.

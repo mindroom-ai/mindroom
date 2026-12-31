@@ -373,10 +373,18 @@ async def test_cli_worker_catalog_miss_distinguishes_route_from_filter(
 async def test_listener_drain_leaves_bash_and_its_worker_to_their_owners(tmp_path: Path, background: bool) -> None:
     """Restart releases the real CLI's HTTP request without making its Bash continuation runnable."""
     outer, cli, worker, continued = (tmp_path / name for name in ("bash", "cli", "worker", "continued"))
-    command = shlex.join(
-        [sys.executable, "-c", _CLI, "workers", "run", "w", "--", f"echo $$ > {worker}; exec sleep 300"],
+    parked = tmp_path / "parked"
+    # Observe the CLI entering its bounded wait, so owner teardown cannot overtake receipt of the drain.
+    cli_code = (
+        "import sys; from pathlib import Path; from mindroom.agent_cli.main import main, _OUTPUT_UNREACHABLE_SECONDS; "
+        f"sys.addaudithook(lambda event, args: Path({str(parked)!r}).touch() "
+        "if event == 'time.sleep' and args == (_OUTPUT_UNREACHABLE_SECONDS,) else None); "
+        "raise SystemExit(main(sys.argv[1:]))"
     )
-    script = f"echo $$ > {outer}; {command} & cli=$!; echo $cli > {cli}; wait $cli || :; touch {continued}"
+    command = shlex.join(
+        [sys.executable, "-c", cli_code, "workers", "run", "w", "--", f"echo $$ > {worker}; exec sleep 300"],
+    )
+    script = f"echo $$ > {outer}; trap ':' TERM; (echo $BASHPID > {cli}; exec {command}) || :; touch {continued}"
     async with _stack(tmp_path, outer_command=script, background=background) as stack:
         bash_pid, cli_pid, worker_pid = await _pid(outer), await _pid(cli), await _pid(worker)
         (call,) = stack.owner._calls.values()
@@ -388,6 +396,7 @@ async def test_listener_drain_leaves_bash_and_its_worker_to_their_owners(tmp_pat
         stack.registry.begin_shutdown()
         stack.primary.should_exit = True
         await asyncio.wait_for(asyncio.shield(stack.primary_serving), SETTLE_TIMEOUT_SECONDS)
+        await _until(parked.exists, what="the CLI never parked after the drain")
         # Forced listener cancellation takes the normal reader-drop path and requests call cancellation instead.
         assert call.stream.closed
         assert not call.cancel_requested

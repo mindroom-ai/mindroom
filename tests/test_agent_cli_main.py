@@ -767,9 +767,9 @@ class _Clock:
         return self.now
 
 
-@pytest.mark.parametrize("mode", ["lost-owner", "owner-stop", "worker-object", "reported-exit"])
+@pytest.mark.parametrize("mode", ["lost-owner", "graceful-signals", "worker-object", "reported-exit"])
 def test_workers_run_waits_only_for_listener_drain(mode, capsys, monkeypatch) -> None:
-    """Close the stream before parking in released signal handlers, with no new HTTP requests."""
+    """Close the stream before parking, with no new requests or early exit on graceful signals."""
     body = b'"shutdown-drain"\n'
     if mode == "worker-object":
         body = b'{"t":"shutdown-drain"}\n{"t":"exit","code":7}\n'
@@ -787,7 +787,8 @@ def test_workers_run_waits_only_for_listener_drain(mode, capsys, monkeypatch) ->
     def wait(seconds: float) -> None:
         assert response.closed
         waits.append(seconds)
-        if mode == "owner-stop":
+        if mode == "graceful-signals":
+            signal.raise_signal(signal.SIGTERM)
             signal.raise_signal(signal.SIGTERM)
 
     monkeypatch.setenv("MINDROOM_AGENT_CLI_URL", "http://primary:8765")
@@ -802,7 +803,7 @@ def test_workers_run_waits_only_for_listener_drain(mode, capsys, monkeypatch) ->
         assert code == 7
         assert not waits
     else:
-        assert code == (128 + signal.SIGTERM if mode == "owner-stop" else 255)
+        assert code == 255
         assert waits == [_OUTPUT_UNREACHABLE_SECONDS]
         assert "the command may still be running" in capsys.readouterr().err
 
