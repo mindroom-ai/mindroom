@@ -38,7 +38,7 @@ from mindroom.history.types import HistoryScope, ScopeSummary, history_scope_sta
 from mindroom.llm.message_meta import ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, SettledTool, TeamRunRecord, ToolExecution, decode_provider_calls
-from mindroom.llm.usage import Decoded, HelperUsage, RequestUsage, RunMetrics
+from mindroom.llm.usage import Decoded, HelperUsage, ModelMetrics, RequestUsage, RunMetrics, TokenCounts
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY
 from mindroom.path_confinement import OS_NOISE_ENTRY_NAMES, read_regular_file_within_root
 from mindroom.postgres_utils import run_with_retry
@@ -68,6 +68,7 @@ from mindroom.session_storage.schema import (
 )
 from mindroom.session_storage.types import ConversationSession, session_state_snapshot
 from mindroom.sqlite_utils import begun
+from mindroom.usage.evidence import stored_token_counts
 from mindroom.usage.storage import helper_usage_snapshot, run_usage_snapshot
 
 if TYPE_CHECKING:
@@ -907,6 +908,29 @@ class ConversationStore:
                 calls.sort(key=lambda call: call.started_at)
         return Decoded(tuple(call for calls in by_run.values() for call in calls), complete and not missing)
 
+    def ledger_only_run_usage(self, session_id: str) -> Decoded[dict[str, RunMetrics]]:
+        """Read ordinary top-level counters with no corresponding replay row in this session."""
+        usage: dict[str, RunMetrics] = {}
+        complete = True
+        with self._read_connection() as connection:
+            runs = relation(connection, self.names.log_runs)
+            rows = connection.execute(
+                f"SELECT usage.run_id, usage.usage_data FROM {relation(connection, self.names.usage)} AS usage "  # noqa: S608
+                f"WHERE usage.session_id = ? AND NOT EXISTS (SELECT 1 FROM {runs} AS run "
+                "WHERE run.run_id = usage.run_id AND run.session_id = usage.session_id) ORDER BY usage.id",
+                (session_id,),
+            )
+            for run_id, raw in rows:
+                data = decoded_mapping(raw)
+                if data is None or not isinstance(run_id, str) or not run_id:
+                    complete = False
+                elif data.get("kind", "run") == "run" and data.get("parent_run_id") is None:
+                    try:
+                        usage[run_id] = _ledger_metrics(data.get("metrics"))
+                    except (TypeError, ValueError):
+                        complete = False
+        return Decoded(usage, complete)
+
     def list_runs(self, session_id: str) -> list[AnyRunRecord]:
         """Return every stored run of the session, member runs included, in ``seq`` order, each in its replay view."""
         with self._read_connection() as connection:
@@ -1376,6 +1400,29 @@ def _mirror(session: ConversationSession, saved: _Saved) -> None:
     # A new list, so a reader of the old one is unaffected. Only the store assigns a session's runs and summary, and
     # async callers run its writes in the database's lane one at a time, so no write's assignment overtakes another's.
     session.runs = runs
+
+
+def _ledger_metrics(data: object) -> RunMetrics:
+    """Decode projected counters without treating invalid counter shapes as zero."""
+    if not isinstance(data, dict):
+        raise TypeError
+    details = data.get("details")
+    if details is not None and (
+        not isinstance(details, dict) or any(not isinstance(entries, list) for entries in details.values())
+    ):
+        raise TypeError
+    metrics = RunMetrics.from_dict({"details": details})
+    metrics.tokens = stored_token_counts(data) or TokenCounts()
+    for entries in (metrics.details or {}).values():
+        for entry in entries:
+            if (
+                not isinstance(entry, ModelMetrics)
+                or not isinstance(entry.id, str)
+                or not isinstance(entry.provider, str)
+            ):
+                raise TypeError
+            entry.tokens = stored_token_counts(entry.tokens.to_dict()) or TokenCounts()
+    return metrics
 
 
 def _upsert_usage(

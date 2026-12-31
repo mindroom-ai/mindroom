@@ -20,6 +20,7 @@ Supply `Idempotency-Key` on submit to retry safely: the same caller, key, agent,
 Keys longer than 255 characters return `400 Bad Request`.
 A caller is the mapped requester when there is one, otherwise the key itself; other callers' runs return `404 Not Found`.
 A run is `running` or `waiting` for tool approval, then ends as `completed`, `failed`, or `cancelled`.
+An ended run's `cost_usd` includes recorded usage across attempts and the cost of subagent results it received, and is `null` if a complete price cannot be determined from that evidence.
 Submission is unavailable while the runtime starts or stops.
 Ended runs are kept for 30 days, then removed when another run is submitted, but the agent's conversation stays in its session store.
 An `Idempotency-Key` stops matching 30 days after its run ended, so a retry after that starts a new run.

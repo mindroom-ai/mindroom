@@ -38,6 +38,7 @@ from mindroom.tool_system.tool_function import ToolGate
 from tests.api.conftest import publish_api_config
 from tests.budget_helpers import budget_monitor_with_spend, set_month_spend
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
+from tests.providers.golden_support import pipeline_provider
 from tests.runtime_fakes import openai_compat_app
 from tests.scripted_agent_helpers import PROBE_TOOL, ProbeTools, registered_probe_tools, registered_toolkit
 from tests.support.plugins import publish_hook_plugin
@@ -686,14 +687,18 @@ async def test_waiting_owner_retires_on_refused_expiry(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
-@pytest.mark.parametrize("removed", ["access", "tool", "function"])
+@pytest.mark.parametrize("removed", ["access", "tool", "function", "function-with-prior"])
 async def test_refusal_after_pause_retains_cost(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, removed: str) -> None:
     """Not executing the approved call does not discard the cost of reaching the pause."""
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
     config = gated_run_config()
     config.agents["general"].access = ResponderAccessConfig(users=[PERSON])
-    model = ScriptedModel([calls(tool_call("read_file", "a", path="note"), metrics=usage(100, 20))], identity=IDENTITY)
-    install_model_providers(monkeypatch, {"default": model})
+    prior = [answer("", usage(100, 20))] if removed == "function-with-prior" else []
+    model = ScriptedModel(
+        [*prior, calls(tool_call("read_file", "a", path="note"), metrics=usage(100, 20))],
+        identity=IDENTITY,
+    )
+    install_model_providers(monkeypatch, {"default": pipeline_provider(model) if prior else model})
     async with api_run_runtime(tmp_path, paths, config=config) as (app, journal, service):
         with registered_probe_tools():
             await service.start()
@@ -713,7 +718,7 @@ async def test_refusal_after_pause_retains_cost(tmp_path: Path, monkeypatch: pyt
             ended = await wait_ended(journal.api_runs, row)
             assert ended.state == "failed"
             assert error in (ended.error or "")
-            assert ended.cost_usd == pytest.approx(0.00014)
+            assert ended.cost_usd == pytest.approx(0.00028 if prior else 0.00014)
 
 
 @pytest.mark.asyncio
