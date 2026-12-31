@@ -409,6 +409,7 @@ class _MultiAgentOrchestrator:
     _incoming_reload_config: Config | None = field(default=None, init=False, repr=False)
     _mcp_manager: MCPServerManager | None = field(default=None, init=False)
     _config_update_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
+    _agent_keys_edit_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
     turn_recovery: TurnJournalRecovery = field(init=False, repr=False)
     response_admission_gate: ResponseAdmissionGate = field(default_factory=ResponseAdmissionGate, init=False)
     _mcp_catalog_change_task_owner: object = field(default_factory=object, init=False, repr=False)
@@ -1228,18 +1229,19 @@ class _MultiAgentOrchestrator:
 
     @asynccontextmanager
     async def hold_agent_keys_edit_config(self) -> AsyncIterator[None]:
-        """Fence bot config publication for one approved Agent Keys write on the runtime loop."""
-        # Reload may be draining this job, so refuse rather than waiting behind it.
-        try:
-            async with asyncio.timeout(0):
-                await self._config_update_lock.acquire()
-        except TimeoutError:
-            msg = "Runtime configuration is being updated; the edit was not saved."
-            raise ValueError(msg) from None
-        try:
-            yield
-        finally:
-            self._config_update_lock.release()
+        """Serialize approved Agent Keys writes without waiting behind a config update."""
+        async with self._agent_keys_edit_lock:
+            # Reload may be draining this job, so refuse rather than waiting behind it.
+            try:
+                async with asyncio.timeout(0):
+                    await self._config_update_lock.acquire()
+            except TimeoutError:
+                msg = "Runtime configuration is being updated; the edit was not saved."
+                raise ValueError(msg) from None
+            try:
+                yield
+            finally:
+                self._config_update_lock.release()
 
     def authorize_retained_tool_call(self, config: Config, owner: ToolExecutionIdentity, call: JobCall) -> None:
         """Recheck the call's exact grant against the supplied policy without reading another config."""

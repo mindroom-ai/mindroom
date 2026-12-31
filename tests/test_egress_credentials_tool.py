@@ -3282,6 +3282,8 @@ async def _run_retained_edit(
     target: ResolvedWorkerTarget,
     *,
     executor: ThreadPoolExecutor | None = None,
+    service: str = "github-acme",
+    patch: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Enter the exact configured call using its registered live execution authorizer."""
     runtime = context.orchestrator
@@ -3289,6 +3291,7 @@ async def _run_retained_edit(
     retained = _configured_egress_tools(context, target)["edit_egress_service"]
     tool = retained.toolkit
     assert isinstance(tool, EgressCredentialsTools)
+    patch = _ADD_PATH if patch is None else patch
     runtime._tool_job_runtime.publish_authorizer()
     try:
         with (
@@ -3296,15 +3299,64 @@ async def _run_retained_edit(
             _bound_egress_call(
                 context,
                 retained,
-                service="github-acme",
-                edit_service=_ADD_PATH,
+                service=service,
+                edit_service=patch,
             ),
         ):
             check_current_execution_authority(require_live=True)
             async with owned_sync_tool_completion(executor):
-                return json.loads(await tool.edit_egress_service("github-acme", _ADD_PATH))
+                return json.loads(await tool.edit_egress_service(service, patch))
     finally:
         runtime._tool_job_runtime.release_instance()
+
+
+@pytest.mark.asyncio
+async def test_approved_edits_serialize_after_review(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A peer's approved write waits instead of being mistaken for a reload."""
+    _, context, _, manager, target = _embedded_shared_service(tmp_path, monkeypatch)
+    _save_service(manager, "other", {"rules": [_OTHER_HOST_RULE]}, target=target)
+    other_patch = {"rule": {**_ADD_PATH["rule"], "host": _OTHER_HOST_RULE["host"]}}
+    waiting = asyncio.Queue[asyncio.Event]()
+    saving, second_approved = asyncio.Event(), asyncio.Event()
+    finish = Event()
+    loop = asyncio.get_running_loop()
+
+    async def approve(*_args: object, **_kwargs: object) -> tuple[str, None]:
+        release = asyncio.Event()
+        waiting.put_nowait(release)
+        await release.wait()
+        if saving.is_set():
+            second_approved.set()
+        return "approved", None
+
+    def save(
+        manager: CredentialsManager,
+        target: ResolvedWorkerTarget | None,
+        name: str,
+        document: dict[str, Any],
+    ) -> None:
+        loop.call_soon_threadsafe(saving.set)
+        assert finish.wait(10)
+        save_egress_document(manager, target, name, document)
+
+    monkeypatch.setattr(egress_credentials_module, "ask_tool_call_review", approve)
+    monkeypatch.setattr(user_services, "save_egress_document", save)
+    async with asyncio.timeout(JOB_TEST_TIMEOUT), asyncio.TaskGroup() as tasks:
+        try:
+            first = tasks.create_task(_run_retained_edit(context, target))
+            allow_first = await waiting.get()
+            second = tasks.create_task(_run_retained_edit(context, target, service="other", patch=other_patch))
+            allow_second = await waiting.get()
+            allow_first.set()
+            await saving.wait()
+            allow_second.set()
+            await second_approved.wait()
+        finally:
+            finish.set()
+    assert first.result() == {"status": "saved", "service": "github-acme"}
+    assert second.result() == {"status": "saved", "service": "other"}
+    services = load_user_services(manager, target)
+    assert len(services["github-acme"].rules) == len(services["other"].rules) == 2
 
 
 @pytest.mark.asyncio

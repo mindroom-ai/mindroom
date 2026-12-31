@@ -74,7 +74,7 @@ class OrchestratorRuntime(SupportsRunningState, Protocol):
         ...
 
     def hold_agent_keys_edit_config(self) -> AbstractAsyncContextManager[None]:
-        """Fence bot config publication or refuse immediately if the lock is busy."""
+        """Serialize approved Agent Keys writes, refusing rather than waiting behind a config update."""
         ...
 
     def authorize_retained_tool_call(self, config: Config, owner: ToolExecutionIdentity, call: JobCall) -> None:
