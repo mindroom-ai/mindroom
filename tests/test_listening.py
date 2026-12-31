@@ -668,7 +668,7 @@ async def test_a_relayed_message_is_heard_with_the_correct_author(
     *,
     handoff: bool,
 ) -> None:
-    """Listening admits by requester, but hears a named handoff as the sending agent's own words."""
+    """Listening names a handoff's author and requester separately without changing ordinary relays."""
     sender = entity_ids(listening.config, listening.runtime_paths)["helper" if handoff else "router"].full_id
     await listening.service._poll_once(T0)
     for event_id, original_sender, ts in (("$from-alice", ALICE, 10), ("$from-bob", BOB, 11)):
@@ -680,7 +680,7 @@ async def test_a_relayed_message_is_heard_with_the_correct_author(
             ts=_ms(ts),
             content={
                 "msgtype": "m.text",
-                "body": f"Relayed for {original_sender}",
+                "body": "Check the logs",
                 ORIGINAL_SENDER_KEY: original_sender,
                 SOURCE_KIND_KEY: source_kind,
                 **({SENDER_AUTHORED_HANDOFF_KEY: True} if handoff else {}),
@@ -692,6 +692,7 @@ async def test_a_relayed_message_is_heard_with_the_correct_author(
     assert listening.turns.heard() == ["$from-alice"]
     prompt = listening.turns.contexts[0].prompt
     assert f'from="{sender if handoff else ALICE}"' in prompt
+    assert re.findall(r'requester="([^"]+)"', prompt) == ([ALICE] if handoff else [])
     assert BOB not in prompt
 
 

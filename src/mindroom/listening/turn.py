@@ -53,6 +53,7 @@ class HeardMessage:
 
     message: ResolvedVisibleMessage
     restrictions: TurnRestrictions
+    requester_id: str | None = None  # Only for a verified handoff.
 
 
 def _listed(tools: tuple[str, ...], function: ToolFunction) -> bool:
@@ -61,19 +62,21 @@ def _listed(tools: tuple[str, ...], function: ToolFunction) -> bool:
     return toolkit is not None and persona_allows(tools, toolkit, function.name)
 
 
-def _heard_tag(message: ResolvedVisibleMessage, timezone: str) -> str:
+def _heard_tag(item: HeardMessage, timezone: str) -> str:
+    message = item.message
     return render_msg_tag(
         sender=message.sender,
         body=message.body,
         event_id=message.event_id,
         ts=format_timestamp_ms(message.timestamp, timezone=timezone),
         thread_id=message.thread_id,
+        requester_id=item.requester_id,
     )
 
 
 def _prompt(room_id: str, heard: Sequence[HeardMessage], timezone: str) -> str:
     """Return what the turn is told: that it only listens, its text is never posted, and what it heard is data."""
-    messages = (_heard_tag(item.message, timezone) for item in heard)
+    messages = (_heard_tag(item, timezone) for item in heard)
     return "\n".join(
         (
             f"You are listening in room {room_id}. Nobody asked you anything.",
@@ -99,7 +102,7 @@ def _oldest_that_fit(
     budget -= count(counter, _prompt(room_id, (), timezone))
     kept = 0
     for item in heard:
-        budget -= count(counter, _heard_tag(item.message, timezone))
+        budget -= count(counter, _heard_tag(item, timezone))
         # The oldest message is always kept, so a turn always hears something; one too large for the model fails its
         # turns until the service skips it.
         if budget < 0 and kept:
