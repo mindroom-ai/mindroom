@@ -426,6 +426,11 @@ class StreamProgress:
 
 
 @dataclass(frozen=True, slots=True)
+class MissingRequestUsage(StreamProgress):
+    """Internal marker for a finished upstream request that supplied no usage report."""
+
+
+@dataclass(frozen=True, slots=True)
 class SteerableCommit(StreamProgress):
     """Internal progress for local work that cannot be replayed but can still be interrupted by Steer."""
 
@@ -741,6 +746,7 @@ __all__ = [
     "Capabilities",
     "DeferredTools",
     "MediaKind",
+    "MissingRequestUsage",
     "ModelIdentity",
     "ModelProvider",
     "ModelRequest",

@@ -20,7 +20,7 @@ from mindroom.config.main import Config
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
 from mindroom.history.request_messages import build_resume_request
 from mindroom.history.summary_fork import compaction_fork_request
-from mindroom.llm.errors import ProviderError
+from mindroom.llm.errors import ModelSafeguardRefusal, ProviderError
 from mindroom.llm.live_vision import LiveVision
 from mindroom.llm.media import Audio, Image, Video
 from mindroom.llm.messages import Message
@@ -535,11 +535,17 @@ async def test_wrong_reference_invalidates_the_whole_video_batch(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("missing_post", [None, 1, 2], ids=["complete", "first-missing", "last-missing"])
+@pytest.mark.parametrize(
+    ("missing_post", "refused"),
+    [(None, False), (1, False), (2, False), (1, True)],
+    ids=["complete", "first-missing", "last-missing", "metered-refusal-after-missing"],
+)
 async def test_completed_video_exchange_keeps_known_tokens_with_incomplete_cost(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     missing_post: int | None,
+    *,
+    refused: bool,
 ) -> None:
     """A cumulative report prices the reported POSTs without implying all POSTs reported."""
     billed: list[ProviderCall] = []
@@ -553,10 +559,17 @@ async def test_completed_video_exchange_keeps_known_tokens_with_incomplete_cost(
         posts += 1
         if posts == 1:
             (ref,) = offered_video_ids(json.loads(request.content))
-            output = [video_metadata_call(ref, "vmc_meter", "call_meter")]
-        else:
-            output = [_answer("Finished")]
-        return _reply(output, posts, report_usage=posts != missing_post)
+            return _reply([video_metadata_call(ref, "vmc_meter", "call_meter")], posts, report_usage=missing_post != 1)
+        if refused:
+            terminal = {
+                "id": "resp_2",
+                "object": "response",
+                "status": "completed",
+                "output": [dict(_answer(""), content=[{"type": "refusal", "refusal": "Cannot help."}])],
+                "usage": {"input_tokens": 20, "output_tokens": 2},
+            }
+            return sse_response([{"type": "response.completed", "response": terminal}], named=True)
+        return _reply([_answer("Finished")], posts, report_usage=posts != missing_post)
 
     monkeypatch.setattr("mindroom.providers.openai.client_video._read_video", read)
     model = pipeline_provider(video_adapter(tmp_path, respond, "metered-video"))
@@ -564,12 +577,18 @@ async def test_completed_video_exchange_keeps_known_tokens_with_incomplete_cost(
         messages=[Message(role="user", videos=[Video(content=b"original")])],
         provider_call_sink=ProviderCallSink(record=billed.append),
     )
-    events = [event async for event in model.stream(request)]
+    if refused:
+        with pytest.raises(ModelSafeguardRefusal) as error:
+            await complete(model, request)
+        usage = error.value.usage
+    else:
+        turn = await complete(model, request)
+        assert turn.stop_reason == "end"
+        usage = turn.message.metrics
     assert posts == 2
-    [turn] = [event for event in events if isinstance(event, TurnCompleted)]
     [attempt] = billed
-    assert attempt.outcome == "completed"
-    assert attempt.tokens == turn.message.metrics.tokens
+    assert attempt.outcome == ("failed" if refused else "completed")
+    assert attempt.tokens == usage.tokens
     known = [index * 10 for index in (1, 2) if index != missing_post]
     assert attempt.tokens.input_tokens == sum(known)
     assert [tokens.input_tokens for tokens in attempt.request_tokens or ()] == known
@@ -577,21 +596,26 @@ async def test_completed_video_exchange_keeps_known_tokens_with_incomplete_cost(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("initial_usage", [True, False], ids=["fully-metered", "first-missing"])
 async def test_cancellation_settles_prior_video_usage_and_stops_the_read(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    initial_usage: bool,
 ) -> None:
-    """The received POST is reported before decode, and cancelling never leaves a follow-up or read running."""
+    """Cancelling the second decode preserves known POST usage without forgetting a missing first report."""
     started, heartbeat, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
     billed: list[ProviderCall] = []
     reports: list[UsageReported] = []
     commits: list[StreamProgress] = []
     posts = 0
 
-    async def blocked(*_args: object, **_kwargs: object) -> None:
+    async def blocked(*_args: object, **_kwargs: object) -> dict[str, float]:
+        if posts == 1:
+            return {"duration_seconds": 1.0}
         started.set()
         try:
-            await asyncio.Future()
+            return await asyncio.Future()
         finally:
             closed.set()
 
@@ -599,7 +623,11 @@ async def test_cancellation_settles_prior_video_usage_and_stops_the_read(
         nonlocal posts
         posts += 1
         (ref,) = offered_video_ids(json.loads(request.content))
-        return _reply([video_metadata_call(ref, "vmc_cancel", "call_cancel")], 1)
+        return _reply(
+            [video_metadata_call(ref, f"vmc_cancel_{posts}", f"call_cancel_{posts}")],
+            posts,
+            report_usage=initial_usage or posts > 1,
+        )
 
     monkeypatch.setattr("mindroom.providers.openai.client_video._read_video", blocked)
     model = pipeline_provider(video_adapter(tmp_path, respond, "cancel-video"))
@@ -626,18 +654,18 @@ async def test_cancellation_settles_prior_video_usage_and_stops_the_read(
     with pytest.raises(asyncio.CancelledError):
         await task
     assert closed.is_set()
-    assert posts == 1
-    [commit] = commits
-    assert isinstance(commit, SteerableCommit)
-    assert not commit.produced_work
-    [partial] = reports
+    assert posts == 2
+    assert all(isinstance(commit, SteerableCommit) for commit in commits)
+    assert [commit.produced_work for commit in commits] == [not initial_usage, False]
+    partial = reports[-1]
     assert not partial.final
-    assert partial.usage.tokens.input_tokens == 10
-    assert partial.request_tokens == (partial.usage.tokens,)
+    known = [10, 20] if initial_usage else [20]
+    assert partial.usage.tokens.input_tokens == sum(known)
     [attempt] = billed
     assert attempt.tokens == partial.usage.tokens
+    assert [tokens.input_tokens for tokens in attempt.request_tokens or ()] == known
     assert attempt.outcome == "interrupted"
-    assert not attempt.cost_unknown
+    assert attempt.cost_unknown is (not initial_usage)
 
 
 async def _inspect(

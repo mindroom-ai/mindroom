@@ -28,6 +28,7 @@ from mindroom.llm.errors import (
 )
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.provider import (
+    MissingRequestUsage,
     NativeCompactionReplay,
     SteerableCommit,
     StreamProgress,
@@ -718,6 +719,8 @@ class ResponsesAdapter:
                 for delta in timer.chunk(accumulator.add(event)):
                     yield delta
                 if accumulator.client_video == "capture" and accumulator.ended:
+                    if accumulator.parts.usage is None:
+                        yield MissingRequestUsage()
                     return
         finally:
             await sdk_stream.close()
@@ -754,7 +757,6 @@ class ResponsesAdapter:
         budget = request._video_budget
         exchange: list[dict[str, Any]] = []
         usage = None
-        usage_incomplete = False
         request_tokens: list[TokenCounts] = []
         provider = self.identity.provider
         while True:
@@ -780,7 +782,6 @@ class ResponsesAdapter:
                 return
             if not sources:
                 break
-            usage_incomplete |= accumulator.parts.usage is None
             output = accumulator.video_output
             calls = validate_video_batch(
                 output,
@@ -825,11 +826,8 @@ class ResponsesAdapter:
             # A rebuilt function needs only its canonical call and result, not private hosted discovery or reasoning.
             parts.meta = MessageMeta(attempt_rewritten=True)
             parts.usage = usage
-            parts.usage_incomplete = usage_incomplete
             parts.request_tokens = tuple(request_tokens)
             timer.decode_unreliable = True
-            if usage is None:
-                yield StreamProgress(produced_work=True)
             if parts.content:
                 yield timer.output(TextDelta(parts.content))
             for call in parts.tool_calls:
@@ -995,13 +993,11 @@ class ResponsesAdapter:
                         ),
                         request_tokens=parts.request_tokens,
                     ):
-                        # Keep known spend pending rather than settling it as the full exchange cost.
-                        if isinstance(final, UsageReported) and parts.usage_incomplete:
-                            yield replace(final, final=False)
-                        elif received and completed and isinstance(final, TurnCompleted):
-                            yield replace(final, live_image_received=True)
-                        else:
-                            yield final
+                        yield (
+                            replace(final, live_image_received=True)
+                            if received and completed and isinstance(final, TurnCompleted)
+                            else final
+                        )
         except sdk_failures() as error:
             failure = provider_error(error, provider=self.identity.provider, endpoint=self.identity.endpoint)
             self._record_codex_failure(failure, auth, allowance_scope, error)
