@@ -5441,6 +5441,7 @@ depends_on = [
     "mindroom.tool_system.tool_function",
     "mindroom.attachments.storage",
     "mindroom.tool_system.context_scope",
+    "mindroom.tool_system.video_snapshots",
 ]
 
 [[modules]]
@@ -11996,8 +11997,13 @@ path = "mindroom.tool_system.media_transport"
 depends_on = ["mindroom.llm", "mindroom.tool_system.tool_function", "mindroom.inline_byte_limits"]
 
 [[modules]]
+path = "mindroom.tool_system.video_snapshots"
+depends_on = []
+visibility = ["mindroom.agent_loop", "mindroom.custom_tools.attachments", "mindroom.media_delivery"]
+
+[[modules]]
 path = "mindroom.media_delivery"
-depends_on = ["mindroom.constants", "mindroom.file_access", "mindroom.llm", "mindroom.tool_system.tool_function"]
+depends_on = ["mindroom.constants", "mindroom.file_access", "mindroom.llm", "mindroom.tool_system.tool_function", "mindroom.tool_system.video_snapshots"]
 visibility = [
     "mindroom.api.sandbox_runner",
     "mindroom.custom_tools.attachments",
@@ -12717,6 +12723,7 @@ depends_on = [
     "mindroom.tool_system.context_scope",
     "mindroom.turn_restrictions",
     "mindroom.tool_system.progress",
+    "mindroom.tool_system.video_snapshots",
     "mindroom.usage.storage",
 ]
 

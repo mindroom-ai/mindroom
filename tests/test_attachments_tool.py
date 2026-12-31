@@ -28,7 +28,7 @@ from mindroom.config.main import Config
 from mindroom.constants import SKIP_MENTIONS_KEY, resolve_runtime_paths
 from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
-from mindroom.llm.media import named_mime_type
+from mindroom.llm.media import Video, named_mime_type
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, complete
 from mindroom.matrix.client_delivery import MatrixDeliveryFailure, MatrixDeliveryFailureKind
@@ -38,6 +38,9 @@ from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
 from mindroom.media_delivery import view_agent_media
 from mindroom.message_target import MessageTarget
 from mindroom.session_ids import create_session_id
+from mindroom.session_storage.store import persist_to
+from mindroom.session_storage.types import ConversationSession
+from mindroom.tool_system import video_snapshots
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.metadata import get_tool_by_name
@@ -67,6 +70,7 @@ from tests.test_media_delivery import image_bytes
 
 if TYPE_CHECKING:
     from mindroom.config.models import FileAccess
+    from mindroom.session_storage.store import ConversationStore
 
 
 def _tool_context(
@@ -1064,6 +1068,27 @@ async def test_view_file_in_a_worker_needs_no_tool_runtime_context(tmp_path: Pat
 
     assert result == viewed
     assert view.call_args.kwargs["runtime_config"] is config
+
+
+@pytest.mark.asyncio
+async def test_worker_video_view_charges_the_snapshot_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Worker transfer keeps its own limit but admitted bytes still count toward ordinary run retention."""
+    monkeypatch.setattr(video_snapshots, "_MAX_VIDEO_SNAPSHOT_BYTES", 4)
+    tool = AttachmentTools(
+        runtime_paths=resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path),
+        workspace_in_worker=True,
+    )
+    viewed = ToolValue(content="", videos=(Video(content=b"clip"),))
+    with (
+        patch("mindroom.custom_tools.attachments.view_file_from_worker", return_value=viewed),
+        video_snapshots.VideoSnapshotBudget([]).bind(),
+    ):
+        first = await tool.view_file("clip.mp4")
+        second = await tool.view_file("clip.mp4")
+
+    assert [video.content for video in first.videos] == [b"clip"]
+    assert not second.videos
+    assert "video snapshot limit" in json.loads(second.content)["message"]
 
 
 @pytest.mark.asyncio
@@ -2405,6 +2430,90 @@ async def test_repeated_attachment_video_views_share_a_batch_without_losing_refe
     assert isinstance(parts, list)
     assert len({part["video_id"] for part in parts if part["type"] == "input_video_reference"}) == 2
     assert "Not sent:" not in json.dumps(follow_up)
+
+
+@pytest.mark.asyncio
+async def test_video_views_share_a_snapshot_limit_across_batches_and_save(
+    store: ConversationStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Parallel calls cannot overfill an ordinary run, and its admitted snapshots survive the terminal save."""
+    monkeypatch.setattr(video_snapshots, "_MAX_VIDEO_SNAPSHOT_BYTES", 64)
+    scope = _tool_context(tmp_path, attachment_ids=("att_clip",))
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"v" * 32)
+    (tmp_path / "extra.mp4").write_bytes(b"x" * 32)
+    (tmp_path / "chart.png").write_bytes(image_bytes())
+    assert register_local_attachment(
+        tmp_path,
+        clip,
+        kind="video",
+        attachment_id="att_clip",
+        room_id=scope.room_id,
+        thread_id=scope.resolved_thread_id,
+    )
+
+    def call(index: int, name: str, **arguments: object) -> dict[str, object]:
+        return {
+            "type": "function_call",
+            "id": f"fc_{index}",
+            "call_id": f"call_{index}",
+            "name": name,
+            "arguments": json.dumps(arguments),
+            "status": "completed",
+        }
+
+    batches = (
+        [call(0, "view_file", path="clip.mp4")],
+        [
+            call(1, "attachment", action="get", attachment_id="att_clip", view=True),
+            call(2, "view_file", path="extra.mp4"),
+        ],
+        [call(3, "view_file", path="clip.mp4"), call(4, "view_file", path="chart.png")],
+        [],
+    )
+    wire = Wire(
+        *(
+            streamed_reply({"object": "response", "id": f"resp_{index}", "status": "completed", "output": items})
+            for index, items in enumerate(batches)
+        ),
+    )
+    model = video_adapter(tmp_path, wire.respond, "video-attachment-model")
+    tools = AttachmentTools(tool_output_workspace_root=tmp_path)
+    spec = AgentSpec(
+        id="code",
+        name="Code",
+        model=model,
+        system_messages=(),
+        toolkits=(toolkit(tools.attachment, tools.view_file),),
+    )
+    session = ConversationSession(session_id="session-1", kind="agent", owner_id=spec.id)
+    with tool_runtime_context(scope):
+        _, record = await collect(
+            run_agent(
+                spec,
+                [Message(role="user", content="Review the videos and image")],
+                ctx=dataclasses.replace(context(), session=session),
+                persist=persist_to(store, session),
+                request_template=ModelRequest(messages=()),
+            ),
+        )
+
+    stored = store.get_run(record.run_id)
+    assert stored is not None
+    first, second = [video.content for message in stored.messages for video in message.videos or ()]
+    assert first == b"v" * 32
+    assert second in {b"v" * 32, b"x" * 32}
+    assert [image.content for message in stored.messages for image in message.images or ()] == [image_bytes()]
+    receipts = [json.loads(message.content or "{}") for message in stored.messages if message.role == "tool"]
+    refused = [
+        receipt["message"]
+        for receipt in receipts
+        if receipt.get("view_status") == "error" or receipt.get("status") == "error"
+    ]
+    assert len(refused) == 2
+    assert all("video snapshot limit" in message for message in refused)
 
 
 def _bulk_attachment_context(tmp_path: Path) -> tuple[ToolRuntimeContext, list[str], bytes]:

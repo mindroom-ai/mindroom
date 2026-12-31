@@ -29,6 +29,7 @@ from mindroom.llm.media import (
     named_mime_type,
 )
 from mindroom.tool_system.tool_function import ToolValue
+from mindroom.tool_system.video_snapshots import read_video_snapshot
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -163,13 +164,17 @@ def _read_authorized_media(authorized: AuthorizedFile, *, video_limit: int | Non
     with authorized.open() as file:
         limit = MAX_IMAGE_SOURCE_BYTES
         if video_limit is not None:
-            if not _supported_image(file.read(IMAGE_HEADER_BYTES)):
+            video = not _supported_image(file.read(IMAGE_HEADER_BYTES))
+            if video:
                 limit = video_limit
             file.seek(0)
-        if os.fstat(file.fileno()).st_size > limit:
+        else:
+            video = False
+        size = os.fstat(file.fileno()).st_size
+        if size > limit:
             message = f"Media exceeds the {limit}-byte source limit."
             raise ValueError(message)
-        return file.read(limit + 1)
+        return read_video_snapshot(file, size) if video else file.read(limit + 1)
 
 
 def view_agent_media(

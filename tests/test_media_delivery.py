@@ -5,11 +5,15 @@ import json
 import os
 import random
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from PIL import Image
 
 from mindroom import media_delivery
+from mindroom.llm.media import Video
+from mindroom.llm.messages import Message
+from mindroom.tool_system import video_snapshots
 
 
 def image_bytes(size: tuple[int, int] = (80, 60), *, image_format: str = "PNG") -> bytes:
@@ -17,6 +21,26 @@ def image_bytes(size: tuple[int, int] = (80, 60), *, image_format: str = "PNG") 
     buffer = io.BytesIO()
     Image.new("RGB", size, (37, 119, 211)).save(buffer, format=image_format)
     return buffer.getvalue()
+
+
+def test_snapshot_budget_reserves_before_reading_and_refunds_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A resumed snapshot and an in-flight reservation both consume capacity without rereading bytes."""
+    monkeypatch.setattr(video_snapshots, "_MAX_VIDEO_SNAPSHOT_BYTES", 4)
+    budget = video_snapshots.VideoSnapshotBudget([Message(role="user", videos=[Video(content=b"abc")])])
+    second = Mock(spec=io.BytesIO, **{"read.return_value": b"x"})
+
+    def failed_read(size: int) -> bytes:
+        assert size == 2
+        with pytest.raises(video_snapshots.VideoSnapshotError, match="snapshot limit"):
+            video_snapshots.read_video_snapshot(second, 1)
+        second.read.assert_not_called()
+        return b"xx"  # The authorized file grew beyond its reservation.
+
+    first = Mock(spec=io.BytesIO, **{"read.side_effect": failed_read})
+    with budget.bind():
+        with pytest.raises(video_snapshots.VideoSnapshotError, match="size changed"):
+            video_snapshots.read_video_snapshot(first, 1)
+        assert video_snapshots.read_video_snapshot(second, 1) == b"x"
 
 
 def test_image_result_carries_image_bytes_separately() -> None:

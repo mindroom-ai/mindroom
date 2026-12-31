@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from time import monotonic
 from typing import TYPE_CHECKING, Any, cast
@@ -44,6 +45,7 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.tool_system.invocation import ToolMiddleware
     from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction, ToolValue
+    from mindroom.tool_system.video_snapshots import VideoSnapshotBudget
 
 logger = get_logger(__name__)
 
@@ -492,6 +494,7 @@ async def dispatch_tool_calls(
     *,
     run: RunContext,
     middleware: Sequence[ToolMiddleware],
+    video_snapshots: VideoSnapshotBudget | None = None,
 ) -> AsyncIterator[ToolProgress | tuple[PlannedCall, Message]]:
     """Run the batch's unpaused calls concurrently and yield each with its result message as soon as it finishes.
 
@@ -506,8 +509,9 @@ async def dispatch_tool_calls(
     runnable = [call for call in calls if not call.execution.is_paused]
 
     async def run_batch(emit: Callable[[object], None]) -> None:
-        async with asyncio.TaskGroup() as group:
-            tasks = [group.create_task(_run_call(call, run, middleware, emit)) for call in runnable]
+        with video_snapshots.bind() if video_snapshots is not None else nullcontext():
+            async with asyncio.TaskGroup() as group:
+                tasks = [group.create_task(_run_call(call, run, middleware, emit)) for call in runnable]
         for task in tasks:
             task.result()  # A call cancelled on its own cancels the batch once its siblings finished.
 

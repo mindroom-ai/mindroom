@@ -135,6 +135,8 @@ To view a retained attachment, use `attachment(action="get", attachment_id=..., 
 Use `read_file` for ordinary text and code.
 Video views retain up to 64 MiB of original bytes and require a provider that can inspect video.
 A worker can return up to 10 MiB per media item.
+Video views share a 128 MiB limit for inline snapshots retained by a run, including across tool batches and approval pauses.
+If a view would exceed that limit, try a smaller clip or open it in a new turn.
 Workspace paths resolve inside the agent's worker when it has one, otherwise inside its workspace, or in a [headless run](headless.md#files) with a `workdir`, inside that directory.
 Turns without a Matrix room, in [headless runs](headless.md) and through the [OpenAI-compatible API](openai-api.md), offer `view_file` alone of the `attachments` functions.
 It accepts PNG, JPEG, GIF, and WebP images up to 20 MiB and 40 million pixels.

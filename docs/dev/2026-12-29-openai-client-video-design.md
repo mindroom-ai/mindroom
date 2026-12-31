@@ -29,6 +29,10 @@ One adapter stream is one logical model request, with a single dispatch notifica
 The native video transport rechecks live route policy at dispatch and again when the transport first reads a private body, and never follows redirects.
 Cumulative and interrupted usage reflects completed POSTs even if the next decode or response is interrupted, without implying a reusable cache or context anchor.
 Original videos share the 64 MiB retained-media limit for direct file viewing, scoped attachment viewing, Matrix ingress, and decoder admission.
+Ordinary video views also share a 128 MiB inline snapshot budget per model loop, separate from the adapter's private exchange budget.
+Local viewers reserve bytes on the authorized open file before reading, and worker views count against the same budget before retention without changing their transfer cap.
+The byte budget includes snapshots already in the run at approval resume and leaves headroom for the base64 and JSON copies made during persistence.
+An over-budget view returns a short diagnostic without altering snapshots the run already admitted.
 Image, document, code-mode and worker transfer limits are unchanged.
 The live run shares a numeric limit of 64 metadata or sample calls across ordinary handoffs, with at most 16 local calls per mixed batch and one final chance to finish after an exhaustion notice.
 The private exchange has a separate 96 MiB accounted input budget and at most 64 MiB per decoder result.

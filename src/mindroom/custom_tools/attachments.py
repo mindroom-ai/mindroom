@@ -22,7 +22,7 @@ from mindroom.constants import RETAINED_MEDIA_MAX_BYTES, SKIP_MENTIONS_KEY
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.file_access import resolve_agent_file
 from mindroom.llm.image_encoding import MAX_IMAGE_SOURCE_BYTES
-from mindroom.llm.media import Audio, File, is_document_mime_type, named_mime_type
+from mindroom.llm.media import IMAGE_HEADER_BYTES, Audio, File, is_document_mime_type, named_mime_type
 from mindroom.matrix.client_delivery import (
     DeliveredMatrixEvent,
     MatrixDeliveryFailure,
@@ -65,6 +65,7 @@ from mindroom.tool_system.sandbox_proxy import (
     view_file_from_worker,
 )
 from mindroom.tool_system.tool_function import ToolValue, normalize_output_path_argument
+from mindroom.tool_system.video_snapshots import VideoSnapshotError, read_video_snapshot, reserve_video_snapshot
 
 if TYPE_CHECKING:
     from mindroom.config.models import FileAccess
@@ -214,6 +215,7 @@ def _read_attachment_bytes(
     *,
     byte_limit: int,
     limit_label: str,
+    video_view: bool = False,
 ) -> bytes | AttachmentReadError:
     """Read attachment bytes with a bounded no-follow read and the selected destination cap."""
     try:
@@ -228,7 +230,15 @@ def _read_attachment_bytes(
                     f"Attachment {attachment.attachment_id} exceeds {limit_label} size limit "
                     f"({size_bytes} bytes > {byte_limit} bytes).",
                 )
+            if video_view:
+                # A mislabeled image still uses the existing image viewer, not the video snapshot budget.
+                head = attachment_file.read(IMAGE_HEADER_BYTES)
+                attachment_file.seek(0)
+                if resolve_image_mime_type(head, attachment.mime_type).detected_mime_type is None:
+                    return read_video_snapshot(attachment_file, size_bytes)
             payload = attachment_file.read(byte_limit + 1)
+    except VideoSnapshotError as exc:
+        return AttachmentReadError("too_large", str(exc))
     except (OSError, ValueError):
         return AttachmentReadError("unavailable", f"Attachment file is missing on disk: {attachment.attachment_id}")
     if len(payload) > byte_limit:
@@ -270,6 +280,7 @@ def _view_attachment(  # noqa: PLR0911
         attachment,
         byte_limit=RETAINED_MEDIA_MAX_BYTES if attachment.kind == "video" else MAX_IMAGE_SOURCE_BYTES,
         limit_label="media viewing",
+        video_view=attachment.kind == "video",
     )
     if isinstance(payload, AttachmentReadError):
         return media_error(payload.message, metadata=metadata)
@@ -623,7 +634,9 @@ class AttachmentTools(Toolkit):
                     data = result.videos[0].content
                     if len(result.videos) != 1 or not isinstance(data, bytes):
                         return media_error("Invalid worker video view.", metadata={"path": path})
-                    result = video_result(data, filename=path, metadata={"path": path})
+                    # The transfer already has its own smaller cap; charge before retaining it in the run.
+                    with reserve_video_snapshot(len(data)):
+                        result = video_result(data, filename=path, metadata={"path": path})
             except (OSError, RuntimeError, TypeError, ValueError) as exc:
                 result = media_error(str(exc), metadata={"tool": "view_file", "path": path})
         else:
