@@ -15,18 +15,13 @@ import threading
 import time
 from contextlib import closing, contextmanager, suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import UUID, uuid4
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterator
 
-from mindroom.agent_cli.client import (
-    AgentCliClient,
-    AgentCliRefusedError,
-    AgentCliStreamDrainedError,
-    AgentCliUnavailableError,
-)
+from mindroom.agent_cli.client import AgentCliClient, AgentCliRefusedError, AgentCliUnavailableError
 from mindroom.agent_cli.json_io import MAX_ENVELOPE_BYTES, MAX_LONG_POLL_SECONDS, canonical_json, read_json
 from mindroom.agent_cli.ptc_runner import run_python
 from mindroom.script_runs.launch_contract import RUN_ID_ENV
@@ -322,25 +317,42 @@ class _WorkerSignals:
 
     The first signal raises `_WorkerSignal`, which cancels the command. It is held instead until the command is
     submitted, since a cancel must not overtake the submit, and once the outcome is known. A second signal ends
-    the CLI at once, as a signal without a handler does.
+    the CLI at once, as a signal without a handler does. A listener handoff ignores even repeated signals so
+    a Bash TERM trap cannot resume the foreground command's continuation before the owner kills the group.
     """
 
     def __init__(self) -> None:
-        self.held = True
+        self._mode: Literal["hold", "cancel", "drain"] = "hold"
         self.first: int | None = None
 
+    @property
+    def draining(self) -> bool:
+        """Whether the relay has consumed the listener's handoff."""
+        return self._mode == "drain"
+
+    def drain(self) -> None:
+        """Commit to ignoring graceful signals before unwinding the stream."""
+        self._mode = "drain"
+
+    def hold(self) -> None:
+        """Defer further signals while restoring handlers, without undoing a drain."""
+        if not self.draining:
+            self._mode = "hold"
+
     def handle(self, signum: int, _frame: object) -> None:
-        """Raise the first signal unless it is held, and let a second one end the CLI."""
+        """Handle graceful signals according to the current worker phase."""
+        if self.draining:
+            return
         if self.first is not None:
             signal.signal(signum, signal.SIG_DFL)
             signal.raise_signal(signum)
         self.first = signum
-        if not self.held:
+        if self._mode == "cancel":
             raise _WorkerSignal(signum)
 
     def release(self) -> None:
         """Stop holding signals, and raise one that arrived meanwhile."""
-        self.held = False
+        self._mode = "cancel"
         if self.first is not None:
             raise _WorkerSignal(self.first)
 
@@ -356,18 +368,9 @@ def _worker_signal_handlers() -> Iterator[_WorkerSignals]:
     try:
         yield signals
     finally:
-        signals.held = True
+        signals.hold()
         for signum, handler in previous:
             signal.signal(signum, handler)
-
-
-def _wait_for_shell_teardown() -> None:
-    """Park inside the worker signal scope until the owner kills the group or the lost-owner bound expires."""
-    # Exiting on SIGTERM can let a foreground Bash with a TERM trap run its continuation before SIGKILL.
-    if threading.current_thread() is threading.main_thread():
-        for signum in _WORKER_SIGNALS:
-            signal.signal(signum, signal.SIG_IGN)
-    time.sleep(_OUTPUT_UNREACHABLE_SECONDS)
 
 
 class _WorkerStderr:
@@ -454,7 +457,13 @@ def _discard_stdout() -> None:
         os.close(nowhere)
 
 
-def _forward_stdin(client: AgentCliClient, call_id: str, done: threading.Event, refused: list[str]) -> None:
+def _forward_stdin(
+    client: AgentCliClient,
+    call_id: str,
+    done: threading.Event,
+    refused: list[str],
+    signals: _WorkerSignals,
+) -> None:
     """Send the CLI's stdin to the command in order as it arrives, then its end; a terminal sends its end at once.
 
     Each chunk is answered once the command took it, so a command that reads slowly slows this down. It runs in a
@@ -470,12 +479,13 @@ def _forward_stdin(client: AgentCliClient, call_id: str, done: threading.Event, 
             data = b""
         taking_more, delay = None, _STDIN_RETRY_SECONDS / 4
         while taking_more is None:
-            if done.is_set():
+            if done.is_set() or signals.draining:
                 return
             try:
                 taking_more = bool(client.stdin(call_id, seq, data, eof=not data).get("open"))
             except ValueError as exc:
-                if done.is_set():
+                # A reply that arrives after handoff must not start a new cancellation.
+                if done.is_set() or signals.draining:
                     return
                 refused.append(str(exc))
                 with suppress(AgentCliUnavailableError, ValueError):
@@ -490,7 +500,7 @@ def _forward_stdin(client: AgentCliClient, call_id: str, done: threading.Event, 
         seq += 1
 
 
-def _frames(client: AgentCliClient, call_id: str) -> Generator[dict[str, object]]:
+def _frames(client: AgentCliClient, call_id: str) -> Generator[dict[str, object] | None]:
     """Yield a streamed call's frames as they arrive.
 
     The command runs on in its worker, so a stream that cannot be reached is tried again for a minute. Once its
@@ -519,6 +529,8 @@ def _relay(
     worker: str,
     ended: dict[str, object],
     stderr: _WorkerStderr,
+    *,
+    signals: _WorkerSignals,
 ) -> dict[str, object]:
     """Write a command's output as it arrives, stdout to stdout and stderr to stderr, and return its call's receipt.
 
@@ -527,15 +539,11 @@ def _relay(
     """
     done = threading.Event()
     refused: list[str] = []
-    forwarding = threading.Thread(target=_forward_stdin, args=(client, call_id, done, refused), daemon=True)
+    forwarding = threading.Thread(target=_forward_stdin, args=(client, call_id, done, refused, signals), daemon=True)
     # Leaving closes the stream at once, which cancels the call of a reader that left, whatever became of a cancel.
     with closing(_frames(client, call_id)) as frames:
         try:
-            return _relay_frames(frames, forwarding, refused, worker, ended, stderr)
-        except AgentCliStreamDrainedError:
-            if ended:
-                return {}
-            raise
+            return _relay_frames(frames, forwarding, refused, worker, ended, stderr=stderr, signals=signals)
         except _StdoutClosedError:
             with suppress(AgentCliUnavailableError, ValueError):
                 client.cancel(call_id, timeout=_CANCEL_TIMEOUT_SECONDS)
@@ -546,14 +554,20 @@ def _relay(
 
 
 def _relay_frames(  # noqa: C901 - One branch for each kind of frame.
-    frames: Iterator[dict[str, object]],
+    frames: Iterator[dict[str, object] | None],
     forwarding: threading.Thread,
     refused: list[str],
     worker: str,
     ended: dict[str, object],
+    *,
     stderr: _WorkerStderr,
+    signals: _WorkerSignals,
 ) -> dict[str, object]:
     for frame in frames:
+        if frame is None:
+            if not ended:
+                signals.drain()
+            continue  # Resume the client to close the HTTP response before parking.
         kind = frame.get("t")
         if refused:
             # The cancel for the refused chunk goes out before the CLI writes anything more.
@@ -577,7 +591,11 @@ def _relay_frames(  # noqa: C901 - One branch for each kind of frame.
             ended.update(frame)
     if ended:
         return {}
-    msg = "The command's output stream ended early"
+    msg = (
+        "MindRoom released the command's output stream during shutdown"
+        if signals.draining
+        else "The command's output stream ended early"
+    )
     raise AgentCliUnavailableError(msg)
 
 
@@ -708,19 +726,19 @@ def _run_in_worker(args: argparse.Namespace) -> int:  # noqa: C901 - One signal 
                     )
                     client = submitting
                     signals.release()
-                    result = _relay(client, call_id, args.name, ended, stderr)
-                except AgentCliStreamDrainedError as exc:
-                    error = exc
-                    # The relay has closed the stream and stopped forwarding stdin.
-                    _wait_for_shell_teardown()
+                    result = _relay(client, call_id, args.name, ended, stderr, signals=signals)
                 except (_StdoutClosedError, AgentCliUnavailableError, ValueError) as exc:
                     error = exc
-                # A signal held through a refused submit is raised now; after that nothing is left to cancel.
-                signals.release()
-                signals.held = True
+                if signals.draining:
+                    # The HTTP response is closed and stdin forwarding stopped; only the owner can stop the group.
+                    time.sleep(_OUTPUT_UNREACHABLE_SECONDS)
+                else:
+                    # Raise any signal held through a refused submit before restoring the original handlers.
+                    signals.release()
+                    signals.hold()
             except _WorkerSignal as exc:
                 signum, result = exc.signum, None if client is None else {}
-                if client is not None and not isinstance(error, AgentCliStreamDrainedError):
+                if client is not None:
                     with suppress(AgentCliUnavailableError, ValueError):
                         result = client.cancel(call_id, timeout=_CANCEL_TIMEOUT_SECONDS)
     finally:

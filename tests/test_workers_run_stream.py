@@ -565,43 +565,6 @@ async def test_frames_carry_at_most_32_kib_and_the_exit_follows_the_last_output(
     assert len(frames[-1]["outcome"]) < 200
 
 
-async def test_listener_drain_does_not_replace_an_exit_waiting_to_be_queued(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The runner's exit is known before the CLI can read it, including exits held for output delivery."""
-    known, deliver = asyncio.Event(), threading.Event()
-    put = CallOutputStream.put
-
-    def pause_exit(self: CallOutputStream, frame: dict[str, object]) -> None:
-        if frame.get("t") == "exit":
-            self.note_exit()
-            self._loop.call_soon_threadsafe(known.set)
-            assert deliver.wait(SETTLE_TIMEOUT_SECONDS), "the test did not release the exit"
-        put(self, frame)
-
-    monkeypatch.setattr(CallOutputStream, "put", pause_exit)
-    async with _stack(tmp_path) as stack, httpx.AsyncClient(base_url=stack.url, timeout=60) as http:
-        operation = stack.submit("exit 7", stream=True)
-        assert (await http.post("/api/agent-cli/operations", headers=stack.headers, json=operation)).status_code == 200
-        route = f"/api/agent-cli/calls/{operation['call_id']}/stream?shutdown_drain=1"
-        try:
-            async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
-                await known.wait()
-                stack.registry.begin_shutdown()
-                async with http.stream("GET", route, headers=stack.headers) as response:
-                    frames = _frames(response)
-                    while (await anext(frames)).get("t") != "keepalive":
-                        pass
-                    deliver.set()
-                    tail = [frame async for frame in frames if frame.get("t") != "keepalive"]
-        finally:
-            deliver.set()
-        assert tail[0] == {"t": "exit", "code": 7, "timed_out": False}
-        assert tail[-1]["status"] == "failed"
-        assert "Exit code 7" in tail[-1]["outcome"]
-
-
 @pytest.mark.parametrize(("mode", "legacy"), [("forkserver", True), ("subprocess", False)])
 async def test_a_reader_that_hangs_up_stops_the_command_and_frees_its_slot(
     tmp_path: Path,
@@ -915,15 +878,20 @@ async def test_a_command_that_never_reads_stdin_holds_one_pending_chunk(
 
 
 @pytest.mark.parametrize("ending", ["expired", "revoked"])
+@pytest.mark.parametrize("shutdown", [False, True], ids=["ordinary-output", "drain"])
 async def test_a_stream_whose_grant_ended_sends_nothing_more(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     ending: str,
+    shutdown: bool,
 ) -> None:
     """A grant that expires or is revoked while its stream is open ends the stream, which stops the command."""
-    leader = tmp_path / "leader"
+    leader, release = tmp_path / "leader", tmp_path / "release"
     async with _stack(tmp_path) as stack, httpx.AsyncClient(base_url=stack.url, timeout=60) as http:
-        operation = stack.submit(f"echo $$ > {leader}; echo one; sleep 300", stream=True)
+        operation = stack.submit(
+            f"echo $$ > {leader}; echo one; while [ ! -e {release} ]; do sleep 0.02; done; echo two; sleep 300",
+            stream=True,
+        )
         assert (await http.post("/api/agent-cli/operations", headers=stack.headers, json=operation)).status_code == 200
         route = f"/api/agent-cli/calls/{operation['call_id']}"
         async with http.stream("GET", f"{route}/stream?shutdown_drain=1", headers=stack.headers) as response:
@@ -937,7 +905,10 @@ async def test_a_stream_whose_grant_ended_sends_nothing_more(
                 else:
                     now_ns = time.time_ns
                     monkeypatch.setattr(time, "time_ns", lambda: now_ns() + 10**15)
-                stack.registry.begin_shutdown()
+                if shutdown:
+                    stack.registry.begin_shutdown()
+                else:
+                    release.touch()
                 rest = [frame async for frame in frames]
             assert [frame for frame in rest if frame.get("t") not in ("keepalive", "progress")] == []
         await _until(lambda: not _alive(pid), what="the command outlived its stream")

@@ -17,7 +17,8 @@ So a call has exactly that response's authority, and only a pending approval sur
 Only the authenticated CLI listener may end a negotiated stream with the JSON string `"shutdown-drain"`; worker frames are JSON objects, and EOF alone carries no control meaning.
 A drain hands the still-active call back to its existing owner without cancelling it or inventing a result, and it does not replace a known command exit, a pending transfer after exit, an explicit cancel, or a terminal receipt.
 The CLI closes the stream and stops forwarding stdin, but waits for its shell process group to be stopped so Bash cannot run a continuation merely because the listener drained first.
-Once parked, the CLI ignores graceful cancellation signals because a Bash `TERM` trap can return normally and run a continuation if the foreground CLI exits before the owner force-kills the group.
+Graceful signals still cancel normally before the CLI consumes the drain marker; the listener sending it is not a guarantee that the CLI received it.
+From the moment the CLI consumes the marker for an active command, it ignores even repeated graceful signals, including while closing the stream, so a Bash `TERM` trap cannot resume the continuation before the owner force-kills the group.
 A Bash window that handed off a stream cannot report a completion while waiting for its existing teardown, even if its shell already auto-backgrounded and its nested call has settled.
 If the shell owner is lost, the CLI gives up with an unknown outcome after the existing output-unreachable bound, not the worker command's timeout.
 The handoff releases a quiet stream, not a blocked connection or a failed remote stop, and does not change who owns teardown or any shutdown deadline.

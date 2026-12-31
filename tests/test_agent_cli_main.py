@@ -767,15 +767,35 @@ class _Clock:
         return self.now
 
 
-@pytest.mark.parametrize("mode", ["lost-owner", "graceful-signals", "worker-object", "reported-exit"])
-def test_workers_run_waits_only_for_listener_drain(mode, capsys, monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("mode", "body", "expected_code"),
+    [
+        ("lost-owner", b'"shutdown-drain"\n', 255),
+        ("signals-parked", b'"shutdown-drain"\n', 255),
+        ("signals-unwinding", b'"shutdown-drain"\n', 255),
+        ("signal-before-marker", b'"shutdown-drain"\n', 143),
+        ("worker-object", b'{"t":"shutdown-drain"}\n{"t":"exit","code":7}\n', 7),
+        ("reported-exit", b'{"t":"exit","code":7}\n"shutdown-drain"\n', 7),
+    ],
+)
+def test_workers_run_waits_only_for_listener_drain(mode, body, expected_code, capsys, monkeypatch) -> None:
     """Close the stream before parking, with no new requests or early exit on graceful signals."""
-    body = b'"shutdown-drain"\n'
-    if mode == "worker-object":
-        body = b'{"t":"shutdown-drain"}\n{"t":"exit","code":7}\n'
-    elif mode == "reported-exit":
-        body = b'{"t":"exit","code":7}\n' + body
-    response = FakeHTTPResponse(body)
+
+    class DrainResponse(FakeHTTPResponse):
+        def readline(self, size: int | None = -1, /) -> bytes:
+            if mode == "signal-before-marker":
+                signal.raise_signal(signal.SIGTERM)
+            return super().readline(size)
+
+        def close(self) -> None:
+            if self.closed:
+                return
+            super().close()
+            if mode == "signals-unwinding":
+                signal.raise_signal(signal.SIGTERM)
+                signal.raise_signal(signal.SIGTERM)
+
+    response = DrainResponse(body)
     requests: list[str] = []
     waits: list[float] = []
 
@@ -787,7 +807,7 @@ def test_workers_run_waits_only_for_listener_drain(mode, capsys, monkeypatch) ->
     def wait(seconds: float) -> None:
         assert response.closed
         waits.append(seconds)
-        if mode == "graceful-signals":
+        if mode == "signals-parked":
             signal.raise_signal(signal.SIGTERM)
             signal.raise_signal(signal.SIGTERM)
 
@@ -795,17 +815,15 @@ def test_workers_run_waits_only_for_listener_drain(mode, capsys, monkeypatch) ->
     monkeypatch.setenv("MINDROOM_AGENT_CLI_TOKEN", "test-grant")
     monkeypatch.setattr(AgentCliClient, "_exchange", exchange)
     monkeypatch.setattr("mindroom.agent_cli.main.time.sleep", wait)
+    monkeypatch.setattr("mindroom.agent_cli.main._discard_stdout", lambda: None)
 
-    code = main(["workers", "run", "w", "--timeout", "1", "--", "true"])
-    assert len(requests) == 2
-    assert requests[1].endswith("/stream?shutdown_drain=1")
-    if mode in {"worker-object", "reported-exit"}:
-        assert code == 7
-        assert not waits
-    else:
-        assert code == 255
-        assert waits == [_OUTPUT_UNREACHABLE_SECONDS]
-        assert "the command may still be running" in capsys.readouterr().err
+    assert main(["workers", "run", "w", "--timeout", "1", "--", "true"]) == expected_code
+    expected_routes = ["operations", "stream?shutdown_drain=1"]
+    if mode == "signal-before-marker":
+        expected_routes.append("cancel")
+    assert [route.rsplit("/", 1)[-1] for route in requests] == expected_routes
+    assert waits == ([_OUTPUT_UNREACHABLE_SECONDS] if expected_code == 255 else [])
+    assert ("released the command's output stream during shutdown" in capsys.readouterr().err) == bool(waits)
 
 
 def _unreachable_worker_client(

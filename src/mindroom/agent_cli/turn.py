@@ -626,22 +626,25 @@ class LiveTurnTools(TurnToolBridge):
                 if receipt.progress is not None and receipt.progress_revision > revision:
                     revision = receipt.progress_revision
                     yield {"t": "progress", "text": receipt.progress}
-                elif not stream.frames.empty():
+                    continue
+                if not stream.frames.empty():
                     yield stream.frames.get_nowait()
-                elif receipt.status in _TERMINAL_STATUSES:
+                    continue
+                if receipt.status in _TERMINAL_STATUSES:
                     yield receipt.model_dump(mode="json")
                     return
-                elif (
-                    authorize_drain is not None and self._shutting_down and not (stream.closed or stream.ended.is_set())
-                ):
+                if authorize_drain is not None and self._shutting_down and not (stream.closed or stream.exit_seen):
                     window = self._windows.get(call.window_secret)
-                    if window is not None and authorize_drain():
+                    if window is None or not authorize_drain():
+                        return
+                    # This last read is the handoff point: the worker can report an exit during authorization.
+                    if not stream.exit_seen:
                         # Fence the Bash result before sending; a failed send still takes reader-drop cancellation.
                         window.stream_handed_off = True
                         yield None
                         handed_off = True
-                    return
-                elif (frame := await self._wait_for_stream_frame(call, stream)) is not None:
+                        return
+                if (frame := await self._wait_for_stream_frame(call, stream)) is not None:
                     yield frame
         finally:
             stream.close()

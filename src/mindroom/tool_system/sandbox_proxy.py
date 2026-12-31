@@ -1714,7 +1714,7 @@ class WorkerStandIns:
                         stream.close()
                         # The exit of a streamed command says its stop took effect, which its caller's cancel reports.
                         with suppress(TimeoutError):
-                            await asyncio.wait_for(stream.ended.wait(), STOP_CONFIRMATION_SECONDS)
+                            await asyncio.wait_for(stream.wait_for_exit(), STOP_CONFIRMATION_SECONDS)
                     raise
 
         return proxy_entrypoint

@@ -282,7 +282,6 @@ from = ["mindroom.agent_cli.client"]
 expose = [
     "AgentCliClient",
     "AgentCliRefusedError",
-    "AgentCliStreamDrainedError",
     "AgentCliUnavailableError",
 ]
 
