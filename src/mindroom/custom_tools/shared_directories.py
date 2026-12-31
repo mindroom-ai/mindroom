@@ -12,6 +12,8 @@ from mindroom.requester_identity import is_access_checked_requester_id
 from mindroom.shared_directories.paths import agent_reads_shares_in_worker, agent_shared_directory_views
 from mindroom.shared_directories.store import (
     PendingInvitation,
+    SharedDirectory,
+    SharedDirectoryAccess,
     SharedDirectoryError,
     accept_shared_directory_invitation,
     add_shared_directory_member,
@@ -35,7 +37,7 @@ if TYPE_CHECKING:
 
 __all__ = ["SharedDirectoryTools"]
 
-_WRITE_ACTIONS: dict[str, tuple[str, ...]] = {
+_REQUIRED_PARAMS: dict[str, tuple[str, ...]] = {
     "create": (),
     "invite": ("agent_name",),
     "accept": ("owner",),
@@ -43,6 +45,7 @@ _WRITE_ACTIONS: dict[str, tuple[str, ...]] = {
     "remove": ("agent_name",),
     "delete": (),
 }
+_ALLOWED_PARAMS = {**_REQUIRED_PARAMS, "invite": ("agent_name", "access")}
 
 
 def _payload(status: str, **fields: object) -> str:
@@ -51,7 +54,12 @@ def _payload(status: str, **fields: object) -> str:
 
 def _pending_entries(invitations: Iterable[PendingInvitation]) -> list[dict[str, str]]:
     return [
-        {"agent": invitation.agent, "requested_by": invitation.requester, "requested_at": invitation.requested_at}
+        {
+            "agent": invitation.agent,
+            "access": invitation.access,
+            "requested_by": invitation.requester,
+            "requested_at": invitation.requested_at,
+        }
         for invitation in invitations
     ]
 
@@ -81,11 +89,38 @@ def _changed_message(context: ToolRuntimeContext, agent_names: Iterable[str], do
     return f"{done} {joined}: worker restarts on the next tool call, ending running background shells."
 
 
-def _invite_pending(context: ToolRuntimeContext, agent: str, name: str, agent_name: str) -> str:
+def _member_payload(
+    context: ToolRuntimeContext,
+    directory: SharedDirectory,
+    agent_name: str,
+    *,
+    changed: bool,
+) -> str:
+    access = directory.member_access(agent_name)
+    return _payload(
+        "ok",
+        name=directory.name,
+        agent=agent_name,
+        members=list(directory.members),
+        writers=list(directory.writers),
+        message=_changed_message(context, [agent_name], f"{agent_name} now has {access} access.")
+        if changed
+        else f"{agent_name} already has {access} access.",
+    )
+
+
+def _invite_pending(
+    context: ToolRuntimeContext,
+    agent: str,
+    name: str,
+    agent_name: str,
+    access: SharedDirectoryAccess | None,
+) -> str:
     invitation = PendingInvitation(
         agent=agent_name,
         requester=context.requester_id,
         requested_at=datetime.now(UTC).isoformat(timespec="seconds"),
+        access=access or "read",
     )
     try:
         before, after = invite_pending_shared_directory_member(
@@ -93,12 +128,13 @@ def _invite_pending(context: ToolRuntimeContext, agent: str, name: str, agent_na
             owner=agent,
             name=name,
             invitation=invitation,
+            keep_access=access is None,
         )
     except SharedDirectoryError as exc:
         return _payload("error", name=name, agent=agent_name, message=str(exc))
-    if agent_name in before.members:
-        message = f"{agent_name} is already a member."
-    elif before.pending_for(agent_name) is not None:
+    if agent_name in after.members:
+        return _member_payload(context, after, agent_name, changed=after != before)
+    if after == before:
         message = f"The invitation to {agent_name} is already waiting to be accepted."
     else:
         message = (
@@ -127,7 +163,7 @@ def _answer_error(context: ToolRuntimeContext, agent: str, action: str) -> str |
 
 
 class SharedDirectoryTools(Toolkit):
-    """Create directories other agents can read from their own workers."""
+    """Create directories other agents can use from their own workers."""
 
     offer_background_after = False
     offer_output_path = False
@@ -176,26 +212,29 @@ class SharedDirectoryTools(Toolkit):
         )
         return _payload("ok", name=name, path=path, message=_changed_message(context, [agent], "Created."))
 
-    def _invite(self, context: ToolRuntimeContext, agent: str, name: str, agent_name: str) -> str:
+    def _invite(
+        self,
+        context: ToolRuntimeContext,
+        agent: str,
+        name: str,
+        agent_name: str,
+        access: SharedDirectoryAccess | None,
+    ) -> str:
         if (error := self._invitation_error(context, agent, agent_name)) is not None:
             return _payload("error", name=name, agent=agent_name, message=error)
         if not _requester_may_use(context, agent_name):
-            return _invite_pending(context, agent, name, agent_name)
+            return _invite_pending(context, agent, name, agent_name, access)
         try:
-            directory, added = add_shared_directory_member(
+            directory, changed = add_shared_directory_member(
                 context.runtime_paths,
                 owner=agent,
                 name=name,
                 member=agent_name,
+                access=access,
             )
         except SharedDirectoryError as exc:
             return _payload("error", name=name, agent=agent_name, message=str(exc))
-        message = (
-            _changed_message(context, [agent_name], f"{agent_name} can now read it.")
-            if added
-            else f"{agent_name} is already a member."
-        )
-        return _payload("ok", name=name, agent=agent_name, members=list(directory.members), message=message)
+        return _member_payload(context, directory, agent_name, changed=changed)
 
     def _accept(self, context: ToolRuntimeContext, agent: str, owner: str, name: str) -> str:
         if (error := _answer_error(context, agent, "accepted")) is not None:
@@ -222,7 +261,11 @@ class SharedDirectoryTools(Toolkit):
             owner=owner,
             name=name,
             path=path,
-            message=_changed_message(context, [agent], "Accepted; you can now read it."),
+            message=_changed_message(
+                context,
+                [agent],
+                f"Accepted; you now have {directory.member_access(agent)} access.",
+            ),
         )
 
     def _decline(self, context: ToolRuntimeContext, agent: str, owner: str, name: str) -> str:
@@ -245,7 +288,7 @@ class SharedDirectoryTools(Toolkit):
         except SharedDirectoryError as exc:
             return _payload("error", name=name, agent=agent_name, message=str(exc))
         if agent_name in before.members:
-            message = _changed_message(context, [agent_name], f"{agent_name} can no longer read it.")
+            message = _changed_message(context, [agent_name], f"{agent_name} can no longer use it.")
         elif before.pending_for(agent_name) is not None:
             message = f"The invitation to {agent_name} is cancelled."
         else:
@@ -277,9 +320,10 @@ class SharedDirectoryTools(Toolkit):
                 "owner": view.directory.owner,
                 "name": view.directory.name,
                 "members": list(view.directory.members),
+                "writers": list(view.directory.writers),
                 "access": "read-write" if view.writable else "read-only",
                 "path": str(view.path),
-                **({"pending": _pending_entries(view.directory.pending)} if view.writable else {}),
+                **({"pending": _pending_entries(view.directory.pending)} if view.directory.owner == agent else {}),
             }
             for view in agent_shared_directory_views(context.config, context.runtime_paths, agent)
         ]
@@ -287,6 +331,7 @@ class SharedDirectoryTools(Toolkit):
             {
                 "owner": directory.owner,
                 "name": directory.name,
+                "access": invitation.access,
                 "requested_by": invitation.requester,
                 "requested_at": invitation.requested_at,
             }
@@ -304,14 +349,15 @@ class SharedDirectoryTools(Toolkit):
         name: str,
         agent_name: str | None = None,
         owner: str | None = None,
+        access: Literal["read", "write"] | None = None,
     ) -> str:
         """Create, share, join, or delete shared directories.
 
         Actions:
-        - `create`: Create a directory (`name`) you can write and later share read-only with other agents.
-        - `invite`: Let `agent_name` read your shared directory (`name`) from its own worker; waits for acceptance when the user may not use `agent_name`.
-        - `accept`: Accept a pending invitation from `owner` to read shared directory `name`, once the user agrees.
-        - `decline`: Decline a pending invitation from `owner` to read shared directory `name`.
+        - `create`: Create a directory (`name`) you can write and later share with other agents.
+        - `invite`: Let `agent_name` use your shared directory (`name`) from its own worker, or change a member's `access`; waits for acceptance when the user may not use `agent_name`.
+        - `accept`: Accept a pending invitation from `owner` to shared directory `name`, once the user agrees.
+        - `decline`: Decline a pending invitation from `owner` to shared directory `name`.
         - `remove`: Stop sharing your directory (`name`) with `agent_name`, or cancel its pending invitation.
         - `delete`: Delete your shared directory (`name`) and every file in it.
 
@@ -320,14 +366,15 @@ class SharedDirectoryTools(Toolkit):
             name: Directory name: 1-64 lowercase letters, digits, '-' or '_', starting with a letter or digit.
             agent_name: Target agent name (required for `invite` and `remove`).
             owner: Owning agent name (required for `accept` and `decline`).
+            access: Access `invite` gives; omitted, a new member can only read and a member keeps its access.
 
         """
         if error := validate_action_params(
             None,
             action,
-            _WRITE_ACTIONS,
-            {"agent_name": agent_name, "owner": owner},
-            required_by_action=_WRITE_ACTIONS,
+            _ALLOWED_PARAMS,
+            {"agent_name": agent_name, "owner": owner, "access": access},
+            required_by_action=_REQUIRED_PARAMS,
             reject_blank_required=True,
         ):
             return _payload("error", action=action, name=name, message=error)
@@ -337,7 +384,7 @@ class SharedDirectoryTools(Toolkit):
         context, agent = resolved
         handlers = {
             "create": lambda: self._create(context, agent, name),
-            "invite": lambda: self._invite(context, agent, name, agent_name or ""),
+            "invite": lambda: self._invite(context, agent, name, agent_name or "", access),
             "accept": lambda: self._accept(context, agent, owner or "", name),
             "decline": lambda: self._decline(context, agent, owner or "", name),
             "remove": lambda: self._remove(context, agent, name, agent_name or ""),

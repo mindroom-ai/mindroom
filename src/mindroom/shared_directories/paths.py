@@ -79,7 +79,7 @@ def agent_shared_directory_views(
     runtime_paths: RuntimePaths,
     agent_name: str,
 ) -> tuple[_SharedDirectoryView, ...]:
-    """Return the shared directories one agent owns, writable, or joined, read-only, at the paths its tools see."""
+    """Return the shared directories one agent owns or joined, at the paths its tools see and with its access."""
     reachable = [
         (directory, access)
         for directory in load_shared_directories(runtime_paths)
@@ -102,7 +102,9 @@ def agent_shared_directory_views(
 def describe_agent_shared_directories(config: Config, runtime_paths: RuntimePaths, agent_name: str) -> tuple[str, ...]:
     """Describe each shared directory one agent reaches by its path, owner, and access."""
     return tuple(
-        f"`{view.path}` " + ("(yours, read-write)" if view.writable else f"(from {view.directory.owner}, read-only)")
+        f"`{view.path}` "
+        f"({'yours' if view.directory.owner == agent_name else f'from {view.directory.owner}'}, "
+        f"{'read-write' if view.writable else 'read-only'})"
         for view in agent_shared_directory_views(config, runtime_paths, agent_name)
     )
 
@@ -112,10 +114,10 @@ def describe_agent_pending_invitations(
     runtime_paths: RuntimePaths,
     agent_name: str,
 ) -> tuple[str, ...]:
-    """Name each invitation waiting for one agent by its owner and directory only, never by path."""
+    """Name each invitation waiting for one agent by its owner, directory, and access only, never by path."""
     return tuple(
-        f"`{directory.owner}/{directory.name}`"
-        for directory, _invitation in pending_shared_directory_invitations(config, runtime_paths, agent_name)
+        f"`{directory.owner}/{directory.name}` ({'read-write' if invitation.access == 'write' else 'read-only'})"
+        for directory, invitation in pending_shared_directory_invitations(config, runtime_paths, agent_name)
     )
 
 
@@ -125,7 +127,7 @@ def _real_subdirectories(directory: Path) -> list[str]:
 
 
 def _mounted_roots(root: Path) -> tuple[SharedDirectoryRoot, ...]:
-    # A dedicated worker mounts exactly the directories its agents own or joined, read-only where they only joined;
+    # A dedicated worker mounts exactly the directories its agents own or joined, read-only where they may only read;
     # the shared sidecar sees every directory.
     if not root.is_dir():
         return ()

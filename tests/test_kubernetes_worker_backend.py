@@ -8541,7 +8541,7 @@ def test_kubernetes_workers_mount_shared_directories_for_owner_and_members(tmp_p
 
 
 def test_kubernetes_ready_cache_rechecks_shared_directories(tmp_path: Path) -> None:
-    """A cached ready worker is not reused after an invitation, so its Deployment gains the mount."""
+    """A cached ready worker is not reused after an invitation or access change, so its Deployment gets the mount."""
     backend, apps_api, runtime_paths = _shared_directory_backend(tmp_path)
     first = backend.ensure_worker(_spec("v1:tenant-123:shared:beta"), now=10.0)
     backend.ensure_worker(_spec("v1:tenant-123:shared:beta"), now=15.0)
@@ -8558,6 +8558,18 @@ def test_kubernetes_ready_cache_rechecks_shared_directories(tmp_path: Path) -> N
             "mountPath": "/app/worker/shared_directories/alpha/report",
             "subPath": "shared_directories/alpha/report",
             "readOnly": True,
+        },
+    ]
+
+    add_shared_directory_member(runtime_paths, owner="alpha", name="report", member="beta", access="write")
+    backend.ensure_worker(_spec("v1:tenant-123:shared:beta"), now=25.0)
+
+    assert apps_api.deleted_names == [first.worker_id, first.worker_id]
+    assert _share_mounts(apps_api.created_bodies[-1]) == [
+        {
+            "name": "worker-storage",
+            "mountPath": "/app/worker/shared_directories/alpha/report",
+            "subPath": "shared_directories/alpha/report",
         },
     ]
 

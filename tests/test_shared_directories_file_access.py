@@ -337,7 +337,7 @@ def test_primary_roots_follow_the_ledger(tmp_path: Path) -> None:
 
 
 def test_primary_tools_never_reach_shares_beside_dedicated_workers(tmp_path: Path) -> None:
-    """Owners' workers write their shares, so primary-process path tools must not search anything there."""
+    """Workers write shares, so primary-process path tools must not search anything there."""
     runtime_paths = resolve_runtime_paths(
         config_path=tmp_path / "config.yaml",
         storage_path=tmp_path / "storage",
@@ -469,7 +469,7 @@ def test_worker_without_shared_directories_has_no_roots(tmp_path: Path) -> None:
 
 
 def test_built_filesystem_tools_reach_the_calling_agents_shares(tmp_path: Path) -> None:
-    """Toolkits built for an agent get its shared directories, so the owner writes and a member only reads."""
+    """Toolkits built for an agent get its shared directories, so writers edit and other members only read."""
     runtime_paths = test_runtime_paths(tmp_path)
     config = _ledger_config(runtime_paths)
     share = runtime_paths.storage_root / "shared_directories" / "alice" / "report"
@@ -491,4 +491,8 @@ def test_built_filesystem_tools_reach_the_calling_agents_shares(tmp_path: Path) 
     assert build("filesystem", "bob").read_file(str(share / "summary.md")) == "1| shared"
     assert "only read" in build("file", "bob").write_file(str(share / "summary.md"), "x")
     assert "only read" in build("coding", "bob").write_file(str(share / "summary.md"), "x")
+    add_shared_directory_member(runtime_paths, owner="alice", name="report", member="bob", access="write")
+    edits = [{"old_text": "shared", "new_text": "edited by bob"}]
+    assert not build("filesystem", "bob").edit_file(str(share / "summary.md"), edits).startswith("Error")
+    assert build("filesystem", "alice").read_file(str(share / "summary.md")) == "1| edited by bob"
     assert build("filesystem", "dave").read_file(str(share / "summary.md")).startswith("Error")

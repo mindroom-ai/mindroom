@@ -8,13 +8,15 @@ so worker code cannot replace a directory another worker mounts with a link.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
 import threading
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 from mindroom.constants import tracking_dir
 from mindroom.durable_write import write_json_file_durable
@@ -32,6 +34,7 @@ if TYPE_CHECKING:
 __all__ = [
     "PendingInvitation",
     "SharedDirectory",
+    "SharedDirectoryAccess",
     "SharedDirectoryError",
     "accept_shared_directory_invitation",
     "add_shared_directory_member",
@@ -53,6 +56,8 @@ _ledger_lock = threading.Lock()
 _MAX_PENDING_INVITATIONS_PER_AGENT = 10
 logger = get_logger(__name__)
 
+type SharedDirectoryAccess = Literal["read", "write"]
+
 
 class SharedDirectoryError(ValueError):
     """A shared directory request that cannot be applied; the message is shown to the model."""
@@ -65,17 +70,26 @@ class PendingInvitation:
     agent: str
     requester: str
     requested_at: str
+    access: SharedDirectoryAccess = "read"
 
 
 @dataclass(frozen=True, slots=True)
 class SharedDirectory:
-    """One directory an agent owns, the agents that may read it, and the invitations not yet accepted."""
+    """One directory an agent owns, the agents that may use it, and the invitations not yet accepted."""
 
     owner: str
     name: str
     members: tuple[str, ...]
     # Recorded apart from members, which grant access, so a reader that knows only members ignores them.
     pending: tuple[PendingInvitation, ...] = ()
+    # The members that may also write, recorded apart for the same reason: such a reader lets them only read.
+    writers: tuple[str, ...] = ()
+
+    def member_access(self, agent_name: str) -> SharedDirectoryAccess | None:
+        """Return what one member may do, or ``None`` for an agent that is not a member."""
+        if agent_name not in self.members:
+            return None
+        return "write" if agent_name in self.writers else "read"
 
     def pending_for(self, agent_name: str) -> PendingInvitation | None:
         """Return the invitation waiting for one agent, if any."""
@@ -96,12 +110,18 @@ def _parse_pending(raw: object, members: tuple[str, ...]) -> tuple[PendingInvita
     for entry in cast("list[object]", raw) if isinstance(raw, list) else ():
         if not isinstance(entry, dict):
             continue
-        fields = [cast("dict[str, object]", entry).get(field) for field in ("agent", "requester", "requested_at")]
+        record = cast("dict[str, object]", entry)
+        fields = [record.get(field) for field in ("agent", "requester", "requested_at")]
         if all(isinstance(field, str) for field in fields) and fields[0] not in members:
             agent, requester, requested_at = cast("list[str]", fields)
             invitations.setdefault(
                 agent,
-                PendingInvitation(agent=agent, requester=requester, requested_at=requested_at),
+                PendingInvitation(
+                    agent=agent,
+                    requester=requester,
+                    requested_at=requested_at,
+                    access="write" if record.get("access") == "write" else "read",
+                ),
             )
     return tuple(invitations[agent] for agent in sorted(invitations))
 
@@ -123,11 +143,13 @@ def _parse_record(key: str, raw: object) -> SharedDirectory | None:
     if not all(isinstance(member, str) for member in member_names):
         return None
     member_tuple = tuple(sorted(set(cast("list[str]", member_names))))
+    writers = record.get("writers")
     return SharedDirectory(
         owner=owner,
         name=name,
         members=member_tuple,
         pending=_parse_pending(record.get("pending"), member_tuple),
+        writers=tuple(member for member in member_tuple if isinstance(writers, list) and member in writers),
     )
 
 
@@ -161,8 +183,14 @@ def _write_ledger(runtime_paths: RuntimePaths, directories: dict[str, SharedDire
             "owner": directory.owner,
             "name": directory.name,
             "members": list(directory.members),
+            "writers": list(directory.writers),
             "pending": [
-                {"agent": invitation.agent, "requester": invitation.requester, "requested_at": invitation.requested_at}
+                {
+                    "agent": invitation.agent,
+                    "requester": invitation.requester,
+                    "requested_at": invitation.requested_at,
+                    "access": invitation.access,
+                }
                 for invitation in directory.pending
             ],
         }
@@ -188,14 +216,15 @@ def shared_directory_access(
     agent_names: Iterable[str],
     is_shareable: Callable[[str], bool],
 ) -> bool | None:
-    """Return ``True`` when the agents own a directory, ``False`` when one only joined it, ``None`` without access.
+    """Return ``True`` when one of the agents may write a directory, ``False`` when they may only read it.
 
+    Return ``None`` without access. The owner and the members given write access may write.
     Agents that cannot share, such as private ones, neither own nor join a directory.
     """
     if not is_shareable(directory.owner):
         return None
     agents = {agent_name for agent_name in agent_names if is_shareable(agent_name)}
-    if directory.owner in agents:
+    if directory.owner in agents or agents.intersection(directory.writers):
         return True
     if agents.intersection(directory.members):
         return False
@@ -262,12 +291,25 @@ def _without(directory: SharedDirectory, agent_name: str) -> SharedDirectory:
         directory,
         members=tuple(member for member in directory.members if member != agent_name),
         pending=tuple(invitation for invitation in directory.pending if invitation.agent != agent_name),
+        writers=tuple(writer for writer in directory.writers if writer != agent_name),
     )
 
 
-def _with_member(directory: SharedDirectory, agent_name: str) -> SharedDirectory:
+def _with_member(
+    directory: SharedDirectory,
+    agent_name: str,
+    access: SharedDirectoryAccess | None = None,
+) -> SharedDirectory:
+    """Return the directory with one agent a member, by default with the access it has or was invited with."""
+    if access is None:
+        invitation = directory.pending_for(agent_name)
+        access = directory.member_access(agent_name) or (invitation.access if invitation is not None else "read")
     without = _without(directory, agent_name)
-    return replace(without, members=tuple(sorted({*without.members, agent_name})))
+    return replace(
+        without,
+        members=tuple(sorted((*without.members, agent_name))),
+        writers=tuple(sorted((*without.writers, agent_name))) if access == "write" else without.writers,
+    )
 
 
 def add_shared_directory_member(
@@ -276,13 +318,18 @@ def add_shared_directory_member(
     owner: str,
     name: str,
     member: str,
+    access: SharedDirectoryAccess | None = None,
 ) -> tuple[SharedDirectory, bool]:
-    """Add one member, replacing any invitation waiting for it; return the directory and whether it changed."""
+    """Add one member or change its access, replacing any invitation waiting for it.
+
+    Without ``access``, a member or invited agent keeps the access recorded for it and any other agent only reads.
+    Return the directory and whether it changed.
+    """
     before, after = _update_directory(
         runtime_paths,
         owner=owner,
         name=name,
-        update=lambda directory: _with_member(directory, member),
+        update=lambda directory: _with_member(directory, member, access),
     )
     return after, after != before
 
@@ -309,26 +356,34 @@ def invite_pending_shared_directory_member(
     owner: str,
     name: str,
     invitation: PendingInvitation,
+    keep_access: bool = False,
 ) -> tuple[SharedDirectory, SharedDirectory]:
-    """Record an invitation unless the agent is already a member or invited; return the directory before and after.
+    """Record an invitation, or give an agent already a member or invited the invitation's access.
 
+    ``keep_access`` leaves such an agent's access as it is. Return the directory before and after.
     Refuse it when the agent already holds the most pending invitations, which keeps the agent's prompt short.
     """
     agent_name = invitation.agent
     with _ledger_lock:
         directories = _read_ledger(runtime_paths, for_update=True)
         directory = _existing(directories, owner, name)
-        if agent_name in directory.members or directory.pending_for(agent_name) is not None:
+        waiting = directory.pending_for(agent_name)
+        recorded_access = directory.member_access(agent_name) or (waiting.access if waiting is not None else None)
+        if recorded_access is not None and (keep_access or recorded_access == invitation.access):
             return directory, directory
         held = sum(1 for existing in directories.values() if existing.pending_for(agent_name) is not None)
-        if held >= _MAX_PENDING_INVITATIONS_PER_AGENT:
+        if recorded_access is None and held >= _MAX_PENDING_INVITATIONS_PER_AGENT:
             msg = (
                 f"{agent_name} already has {_MAX_PENDING_INVITATIONS_PER_AGENT} pending invitations, so it cannot be "
                 "invited until it accepts or declines one, or an owner cancels one."
             )
             raise SharedDirectoryError(msg)
-        pending = sorted((*directory.pending, invitation), key=lambda existing: existing.agent)
-        updated = replace(directory, pending=tuple(pending))
+        if agent_name in directory.members:
+            updated = _with_member(directory, agent_name, invitation.access)
+        else:
+            others = _without(directory, agent_name).pending
+            pending = sorted((*others, invitation), key=lambda existing: existing.agent)
+            updated = replace(directory, pending=tuple(pending))
         directories[f"{owner}/{name}"] = updated
         _write_ledger(runtime_paths, directories)
         return directory, updated
@@ -358,7 +413,7 @@ def accept_shared_directory_invitation(
     name: str,
     agent_name: str,
 ) -> SharedDirectory:
-    """Make an invited agent a member; refuse when no invitation waits for it."""
+    """Make an invited agent a member with the access it was offered; refuse when no invitation waits for it."""
     return _answer_invitation(runtime_paths, owner=owner, name=name, agent_name=agent_name, answer=_with_member)
 
 
@@ -392,10 +447,14 @@ def _empty_directory(directory_fd: int) -> None:
     with os.scandir(directory_fd) as entries:
         names = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries]
     for name, is_directory in names:
-        if is_directory:
-            remove_directory_tree_at(directory_fd, name)
-        else:
-            os.unlink(name, dir_fd=directory_fd)
+        # Another agent's worker may remove an entry first.
+        with suppress(FileNotFoundError):
+            if is_directory:
+                remove_directory_tree_at(directory_fd, name)
+            else:
+                os.unlink(name, dir_fd=directory_fd)
+    if os.listdir(directory_fd):
+        raise OSError(errno.ENOTEMPTY, os.strerror(errno.ENOTEMPTY))
 
 
 def delete_shared_directory(runtime_paths: RuntimePaths, *, owner: str, name: str) -> SharedDirectory:
