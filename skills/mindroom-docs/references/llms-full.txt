@@ -1706,6 +1706,8 @@ Container `env_file`/`--env-file` injection sets process variables and therefore
 | `MINDROOM_LOG_FORMAT` | `text` for readable logs or `json` for structured logs | `text` |
 | `NO_COLOR` | Any nonempty value disables console colors and styled tracebacks; installed background services set this to `1` | _(unset)_ |
 
+`mindroom config init` and first-run `mindroom run` generate a credential encryption key only when writing a new or replacement `.env`, the storage root is missing or empty, and no key is set.
+
 ### Matrix
 
 | Variable | Description | Default |
@@ -3120,7 +3122,7 @@ A request that OpenAI, Anthropic, Gemini, or Moonshot refuses because the accoun
 Neither a proxy's HTTP `400` budget refusal nor an HTTP `402 Payment Required` response is retried.
 If no eligible fallback answers, the turn ends with "💳 Account quota reached — <provider> rejected this request because the account's quota or credits are exhausted. Add credit, renew the plan, or raise the spending limit, then try again."
 The reply may also include redacted provider details, such as which spending budget was exhausted.
-The `agent_error` log line records the redacted error `repr` and carries `error_code` `quota_exhausted`.
+The `agent_error` log line carries `error_code` `quota_exhausted`.
 
 ## Stalled Streams
 
@@ -3246,7 +3248,11 @@ Users can change that per thread or per room, and the most specific choice wins:
 5. The entity's configured model.
 
 Thread and room overrides name models from the `models:` section and survive restarts.
-A Matrix client's model picker lists the configured models and changes the thread override like `!model`.
+A Matrix client's model picker changes the thread override like `!model`.
+The picker and `!model` only offer and accept models that every joined agent or team you may address can use under the [AI policy for chat](https://docs.mindroom.chat/ai-policy/).
+Selection checks joined agents individually and configured teams as teams.
+An ad hoc team formed for a reply, even from mentions in the opening message, can refuse a model that each member may use separately.
+Choose a model with a tag all participating members allow.
 The picker works in encrypted and unencrypted rooms when at least one agent you may address is joined; teams alone do not qualify.
 It shows each model's key, display name, provider, model ID, icon, and [reasoning levels](#reasoning-levels), never API keys, hosts, local paths, or `extra_kwargs`.
 Catalogs with more than 256 models or over 64 KiB are not offered to the picker; `!model` still works.
@@ -3264,8 +3270,9 @@ Show or switch the model that the agents and teams you may address, and routing,
 !model reset
 ```
 
-`!model` and `!model list` show each thread override with the entities it applies to, plus the available model names.
-The override applies from the next message in the thread, and only to the entities whose `access` admits the user who set it in this room; every other entity keeps its own thread override or room-level model.
+`!model` and `!model list` report overrides for agents, teams, and routing you may address, including eligible workers that are not joined to the room.
+Available model names still depend on the joined responders you may address.
+The override applies from the next message in the thread to the agents, teams, and routing that your access and the chat policy permit, including eligible workers that are not joined to the room.
 During a configured team's turn, the team's thread override also applies to its member agents, because the team's `access` reaches them.
 `!model reset` removes the override only for the entities you may address.
 Other threads and rooms are unaffected.
@@ -3282,6 +3289,8 @@ Show or switch the default model for every agent and team, and for routing, in t
 ```
 
 `!room_model` and `!room_model list` show the current override and available model names to authorized room members.
+A room override must be allowed for chat by every joined responder and every responder configured for the room, including those the room admin cannot address.
+A delegated child that is neither joined nor configured for the room can still inherit that override and may need an explicit model its own chat policy allows.
 Setting and resetting require a Matrix room admin; other users get `❌ Room admin only.`
 `!room_model opus` sets the room's `model` [room setting](https://docs.mindroom.chat/configuration/threads/#room-settings) without modifying `config.yaml`, so it survives restarts and room-alias changes.
 When no MindRoom account in the room may send state events, the command changes nothing and answers `I need moderator rights in this room to change the room model.`
@@ -3308,10 +3317,12 @@ agents:
       - thread_model
 ```
 
-- `thread_model(action="list")` returns every configured model name with its provider, model ID, and any `reasoning` block, and works outside a thread.
-- `thread_model(action="get")` returns an `overrides` map from each entity with an active thread override to its model, plus the available model names; an override naming a model since removed from `models` is ignored and reported under `stale_overrides`.
-- `thread_model(action="switch", model_name=..., when=...)` accepts a configured model name or `name@level` and rejects unknown names with the available list.
+- `thread_model(action="list")` returns each selectable model name with its provider, model ID, and any `reasoning` block, and works outside a thread.
+- `thread_model(action="get")` reports active overrides for the entities the requester may address, including unjoined workers, in `overrides`, and reports overrides for removed models in `stale_overrides`.
+  Available model names still depend on the joined responders the requester may address.
+- `thread_model(action="switch", model_name=..., when=...)` accepts a configured model name or `name@level` and rejects unknown or disallowed choices without changing the saved override.
   `when` is `next-turn` (default), which keeps the current response on its model, or `after-toolcall`, which continues the current response with the new model after the tool call.
+  An immediate switch is refused if the model the reply would actually use, including a budget fallback, is not allowed for chat.
   In a team reply resumed after a tool approval, `after-toolcall` acts like `next-turn`.
 - `thread_model(action="reset")` removes the thread override so room-level selection applies again.
 
@@ -3909,7 +3920,6 @@ A message addressing only other joined agents or people neither sends a wrap-up 
 Outside a thread in a `mentions` room, an unmentioned message gets neither notice nor ⏳ unless the person being answered uses it to Steer (see [Reply Mode](#reply-mode)).
 A person's edit of a text message still waiting in the coalescing queue decides it again, though a ⏳ already on it stays; an edited media caption, or a message not yet queued, is not decided again.
 A transcribed voice message for someone else sends no notice and gets no ⏳.
-A voice message without a transcript cannot directly Steer a reply.
 Set `defaults.mid_turn` or `agents.<name>.mid_turn` to let a judge decide whether messages sent as Auto and messages from other people can wait until the task finishes.
 Queue always bypasses the judge, whoever sends it.
 An omitted or `null` per-agent block inherits `defaults.mid_turn`, and per-agent fields override the corresponding default fields.
@@ -3979,8 +3989,10 @@ With `defer_reaction` set, each message that can wait gets that reaction once.
 ### Steer, Queue and Auto
 
 A client chooses what a message does when it arrives during a reply by adding `io.mindroom.mid_turn` to its content, with the value `steer`, `queue`, or `auto`.
+An explicit mode applies to attachments and voice messages too, even without a caption or transcript.
 If the mode is missing or unknown, a person's message defaults to Steer outside [contact rooms](https://docs.mindroom.chat/agent-contacts/).
 Messages in contact rooms and messages from agents or automations default to Auto.
+An upload with neither a caption nor a mention, or a voice message without a transcript, also defaults to Auto.
 When messages are combined into one turn, each uses its own explicit mode or default: any Steer makes the batch Steer, all Queue makes it Queue, and otherwise it is Auto.
 There is no config setting for this; the mode travels on each message.
 
@@ -3993,7 +4005,8 @@ The person being answered can steer without a mention, even when several agents 
 The current human requester of a scheduled task can steer its visible or silent run by sending a Steer message in the same conversation.
 A substantive edit through the `scheduler` tool can transfer steering to the human who requested the edit.
 In room mode, even a human reply sent in a thread joins the room conversation and cannot steer a scheduled run in its own thread.
-Other Steer messages are handled as Auto, including an upload without text or a mention, or a voice message without a transcript.
+Other Steer messages are handled as Auto.
+Each part before the last in a multi-part send uses Auto instead of Steer, because a later caption may name the recipient.
 If the model has not started producing output or doing work, Steer can stop the reply immediately; otherwise it lets the current tool batch finish.
 A reply cut short keeps its text and tool calls so far, with no wrap-up notice or summary.
 If you do not address anyone, the agent you stopped answers unless the room steward routes the message or the usual [reply rules](#reply-mode) give the thread to another agent or team.
@@ -5761,8 +5774,8 @@ agents:
 
 | Function | Notes |
 | --- | --- |
-| `scheduler(action="create", message, new_thread, execute_at=None, delay_seconds=None, cron=None, description=None, timezone=None, history_limit=None, silent=False, model=None)` | Provide `new_thread` and exactly one of `execute_at`, `delay_seconds`, or `cron` |
-| `scheduler(action="edit", task_id, message=None, description=None, execute_at=None, delay_seconds=None, cron=None, timezone=None, history_limit=None, clear_history_limit=False, silent=None, model=None)` | Patch semantics: omitted arguments keep current values; schedule type (`once` vs `cron`) cannot change |
+| `scheduler(action="create", message, new_thread, execute_at=None, delay_seconds=None, cron=None, description=None, timezone=None, history_limit=None, silent=False, model=None, skip_if_running=None)` | Provide `new_thread` and exactly one of `execute_at`, `delay_seconds`, or `cron` |
+| `scheduler(action="edit", task_id, message=None, description=None, execute_at=None, delay_seconds=None, cron=None, timezone=None, history_limit=None, clear_history_limit=False, silent=None, model=None, skip_if_running=None)` | Patch semantics: omitted arguments keep current values; schedule type (`once` vs `cron`) cannot change |
 | `scheduler(action="list")` | Lists pending tasks in the current room or thread |
 | `scheduler(action="cancel", task_id)` | Cancels one pending task by ID |
 | `schedule_tool_call(tool_name, arguments_json, execute_at, description)` | Offered when the agent has an approval-gated tool (or via `include_tools`); see [Pre-Approved Tool Calls](#pre-approved-tool-calls) |
@@ -5777,6 +5790,17 @@ agents:
 - `description` sets a short label for listings and defaults to the trimmed `message`.
 - `timezone` accepts an IANA timezone name and defaults to the scheduling agent's configured timezone.
 - `history_limit` caps how many recent messages each run sees: `0` for none, a positive integer for that many, unset for unlimited history; on edits, pass `clear_history_limit=True` to remove an existing limit.
+- `skip_if_running=True` skips a recurring wake when MindRoom can see still-pending work from an earlier wake of that same schedule.
+  A skipped occurrence advances the schedule without posting or being replayed.
+  New recurring schedules skip overlaps by default; pass `skip_if_running=False` on creation or edit to allow overlapping runs.
+  Stored recurring schedules without this setting allow overlaps.
+  This setting does not block unrelated schedules or a first wake behind other work.
+  Only work admitted for processing counts, not a wake or responder handoff still in transit through Matrix.
+  Selected or approval-paused work counts regardless of bot readiness.
+  A queued wake counts for a clear, ready responder or for an ordinary posting agent's own unmentioned wake when that agent is ready.
+  A queued handoff requires a ready, joined recipient and a sender that is still managed, even if the room's steward changed.
+  This is best effort: a wake with several possible responders and no selected turn may overlap.
+  Retries of an already-prepared Matrix transaction do not check for overlap again.
 - `silent=True` turns on [silent delivery](#silent-delivery); defaults to `False`.
 - `model` picks a model alias (or `name@level`) for each run; see [Model selection](#model-selection).
 
@@ -5960,7 +5984,9 @@ scheduler_catch_up_grace_seconds: 3600  # default; 0 disables catch-up
 ```
 
 Recurring progress is kept in `tracking/recurring_schedules/` under the storage directory, which must persist across restarts.
-Without it, or after a schedule edit, MindRoom resumes from the next future occurrence without replaying past ones.
+Without it, MindRoom resumes from the next future occurrence without replaying past ones.
+Schedule edits reset progress, including when a different editor takes over as creator.
+Changing only `skip_if_running` with the same creator preserves progress and any already-prepared delivery.
 Restarts do not post the same trigger twice.
 For `schedule:fired` hooks that run more than once for the same occurrence, see [Hooks](https://docs.mindroom.chat/hooks/#event-notes).
 
@@ -16183,7 +16209,7 @@ Without an owner device, encrypted messages cannot be read, and the homeserver s
 `matrix_user_write(action, room_id=None, user_id=None, message=None, event_id=None, thread_id=None, emoji=None, attachment=None, name=None)` acts as the requester in any turn that runs for them, such as a chat with the agent, one of their scheduled tasks, a hook or trigger, or a team run, but not through the MCP gateway.
 In a shared room, everyone in that room sees what the agent posts from the requester's account.
 Whether a call asks the requester first is decided by the [approval rules](https://docs.mindroom.chat/tool-approval/), as for any tool, so with no rule that requires approval and `tool_approval.default: auto_approve`, an unattended turn such as a scheduled task writes as the requester too.
-A deployment that wants a card for every write sets:
+A deployment that wants a card for every write sets this rule, which the `mindroom config init` starter config already includes:
 
 ```yaml
 tool_approval:
@@ -16208,7 +16234,7 @@ A rule with `arguments` (or a `script` rule) can decide per call from the argume
 What it sends shows as the requester's to everyone, but MindRoom never takes it as the requester speaking: it starts no reply, runs no command, and approves or denies nothing, so the agent talks to other agents as itself.
 Without an owner device, the tool refuses to send, react, or edit in an encrypted room.
 
-Add `matrix_user` to an agent's tools, then [connect your Matrix account](https://docs.mindroom.chat/connections-portal/#matrix-account).
+Add `matrix_user` to an agent's tools (the `mindroom config init` starter agent already has it; new hosted instances do not), then [connect your Matrix account](https://docs.mindroom.chat/connections-portal/#matrix-account).
 A generated personal agent uses its active Encrypted rooms device first, if it has one; otherwise it uses your personal login, then the operator's application service only if you have no saved login.
 A saved login that no longer works must be reconnected in Connections; it does not fall back to the application service.
 
@@ -21014,7 +21040,7 @@ The issuer and browser verification links must use HTTPS or loopback HTTP.
 An issuer on a separate origin receives its own OAuth requests directly.
 If the public origin changes, reconnect logins routed through the internal homeserver; logins that go directly to their issuer keep working as long as `MATRIX_HOMESERVER` is unchanged and still usable.
 On an existing deployment, plan a migration before enabling the key: setting it makes existing plaintext credentials and the egress broker's plaintext CA key unreadable.
-If the homeserver returns HTTP 403 for registration (as `mindroom.chat` currently does), ask its administrator to allow MindRoom's loopback redirect `http://127.0.0.1/mindroom-device-login`.
+If the homeserver returns HTTP 403 for registration, ask its administrator to allow MindRoom's loopback redirect `http://127.0.0.1/mindroom-device-login`.
 
 ## Model Accounts
 
@@ -21891,7 +21917,8 @@ The token never leaves the primary: the route sends only to `https://api.github.
 So any page holding a user's session can act on GitHub as that user: with a saved token, within that token's own scopes and repositories, until the token is removed in MindRoom or revoked on GitHub; otherwise within the GitHub App's permissions and installations, until GitHub is disconnected; for `/graphql` neither is limited to one repository.
 Such a page can also replace the saved token, so later calls go out as the account of a token it chose, or remove it, so they fall back to the App connection.
 `GET /api/github/status` reports which of the two calls go out with, and its login, from stored state, without refreshing it or calling GitHub.
-The route's own log lines name the method, the path's kind (such as `/repos/{owner}/{repo}/pulls`), and GitHub's status, never the token or a body; httpx and httpcore may log the full URL, including the repository and query, as they do for every outbound call.
+The route's own log lines name the method, the path's kind (such as `/repos/{owner}/{repo}/pulls`), and GitHub's status, never the token or a body.
+The filters on the standard `httpx` and `httpx2` request logs omit queries process-wide, but these logs can still show the repository path and other transport diagnostics can include URLs or headers.
 `github_pr` reactive triggers created with `triggers_write(action="watch_pr", ...)`—whether poll-backed or webhook-nudged—reuse the same owner-scoped credential resolution on the primary: they authenticate with the trigger owner's own `github_user_token` or GitHub App OAuth connection—never another user's credentials or a process environment token—fail closed when a saved personal access token is unreadable, and fall back to anonymous public requests only when neither is configured.
 Their outbound ETag REST polls stay pinned to `https://api.github.com` with at most 3 same-host redirects (no userinfo or non-default port), webhook-nudged watches recheck their bound webhook source grant fail-closed without falling back to periodic polling, and observed PR facts are delivered inside `<untrusted_event_data>` boundaries only to Matrix rooms and agents the trigger owner is authorized to address.
 Turn restrictions are enforced before tool approval and execution, independently of requester identity. External watch turns deny automation writes, and sources can add denials (Slack watches also deny Slack writes). Queued deliveries retain their original denials if a plugin reloads.
@@ -31433,6 +31460,7 @@ The session volume cannot be the main storage root, contain a worker-writable tr
 ### Backups
 
 Back up the whole storage directory, and keep `tracking/` on persistent storage.
+If `MINDROOM_CREDENTIALS_ENCRYPTION_KEY` is set, for example in the `.env` that `mindroom config init` writes, back it up too: saved credentials cannot be read without it.
 When `MINDROOM_SESSION_STORAGE_PATH` is set in a container, mount that path on persistent storage and back it up too.
 The [conversation storage v2 upgrade notes](https://docs.mindroom.chat/deployment/upgrades/#upgrading-to-conversation-storage-v2) cover the `<name>.db.pre-storage-v2` backups it leaves beside each conversation database and what a database restored from a backup taken before that upgrade needs when it converts again.
 The [one-owner upgrade notes](https://docs.mindroom.chat/deployment/upgrades/#upgrading-to-one-owner-per-conversation-database) cover the `<name>.db.pre-storage-v4` backups that upgrade leaves.
@@ -32029,13 +32057,14 @@ A call stopped together with its turn logs `error_type` `CancelledError`.
 | `tool_name` | Name of the tool function |
 | `agent_name` | Agent that made the call, or `null` |
 | `error_type` | Class name of the error the tool raised |
-| `error_message` | The error's message, with credentials redacted |
+| `error_message` | A Code Mode or opt-out summary, a safe label (such as `HTTPError (HTTP 429)` for a local arXiv error), or the exception class. |
 | `duration_ms` | Milliseconds from the call's start until it failed |
 | `correlation_id` | ID shared by the tool calls that answer one message |
 | `channel` | `matrix`, `openai_compat`, `headless`, `mcp`, or `null` |
 
 Count it grouped by `tool_name` and alert when one tool fails far more often than usual.
 Failures that share a `correlation_id` came from a single turn, and `error_type` and `error_message` give the cause.
+For an in-process sandbox tool failure, `sandbox_tool_execution_failed` reports the tool and function, `error_type`, `error_shape`, `error_frames`, and any recognized `error_label`, without the exception text.
 For a tool that uses an OAuth connection, also check for [`oauth_credentials_refresh_failed`](#oauth_credentials_refresh_failed) records.
 
 ### `worker_cold_start`
@@ -32155,7 +32184,7 @@ Logged each time an agent's or team's reply fails and the user gets an error mes
 |-------|---------|
 | `agent` | Agent or team name |
 | `error_type` | Class name of the error that ended the reply |
-| `error` | The error's repr, with credentials redacted |
+| `error_shape` | Character, line, and triple-backtick counts and an ASCII flag, without the error text |
 | `error_code` | MindRoom's code for a provider error that its type alone does not tell apart, such as `quota_exhausted` or `missing_api_key`, otherwise `null` |
 | `status_code` | HTTP status of a provider error, `401` for a credential failure MindRoom found before sending a request, or `null` when there is none or the error is not a provider error |
 | `provider` | Provider name of the model route for a provider error, otherwise `null` |
@@ -32193,7 +32222,7 @@ The [heap probe](#memory-growth) reports the primary process's own `rss_bytes`.
 
 When a request to a model under `models` ends, completed or not, MindRoom logs an `LLM usage` event with provider and model identifiers, the `stop_reason` of a reply that finished (`output_limit` or `content_filter` for one the provider cut off), and, when the provider reports usage, input tokens, uncached input tokens, and a cache-read ratio, without prompt content.
 
-To record full provider requests, enable `debug.log_llm_requests`:
+To record provider requests and opt in to selected application log text, enable `debug.log_llm_requests`:
 
 ```yaml
 debug:
@@ -32218,7 +32247,12 @@ Set [`agents.<name>.log_llm_requests: false`](https://docs.mindroom.chat/configu
 Its tool records still show timing and outcome but omit arguments, results, and exception text, including from the `tool_call_failed` warning.
 Tool successes are still recorded only when global request logging is enabled, and a team request omits payloads if any participating agent opts out.
 This setting does not change conversation history or remove existing records, and it does not control ordinary provider retry and fallback warnings or third-party diagnostics.
-Team prompt and reply previews still appear in the `team_prompt_preview` and `team_response_preview` INFO events, and the full text of long team replies still appears in the `team_response_full` DEBUG event.
+The `executing_team_response`, `team_response_completed`, and `team_mode_decided` events normally show only text shapes: character, line, and triple-backtick counts and whether the text is ASCII.
+With `debug.log_llm_requests: true`, those events can show the credential-redacted team prompt, successful terminal reply, or ad hoc mode reasoning instead, only when the current configuration identifies the full team and no member opts out.
+The reply event describes the model turn, not whether its reply was delivered.
+Reply text logging requires a clean final answer from the leader and from every member run that ended, not draft text followed by a tool call that ended the run.
+Ordinary search-input and interactive parser diagnostics remain shape-only regardless of this setting.
+Credential redaction does not make the text safe to share, and these ordinary log events do not use the provider request log's retention settings.
 
 Export `MINDROOM_TIMING=1` before startup to log timing for tool calls and one INFO-level `Dispatch pipeline timing` summary per turn, including `time_to_model_request_ms` and context, queue, payload, agent-build, and model spans.
 A reply whose tool call waited more than 1.5 seconds for a worker to start, or whose worker failed to start, also carries `worker_wait_ms`, the longest such wait, which matches `wait_ms` of that start's [`worker_cold_start`](#worker_cold_start) record; a streamed reply also shows a warmup notice during that wait.
@@ -33019,7 +33053,7 @@ Create a starter `config.yaml` and `.env` with the personal Mind agent, starter 
 | `--provider` | Default model provider: `anthropic`, `azure`, `bedrock_claude`, `claude_code`, `codex`, `github_copilot`, `kimi`, `llama.cpp`, `ollama`, `openai`, `openrouter`, or `vertexai_claude`. Omitting it in an interactive terminal (without `--no-input` or `--print`) runs the provider auto-detection wizard for both `mindroom.chat` and `self-hosted`; piped `self-hosted` still prompts for the preset, while non-interactive `mindroom.chat` defaults to `openai`. |
 | `--print` | Print the generated `config.yaml` with syntax highlighting without writing `config.yaml`, `.env`, or starter workspace files. |
 | `--no-input` | Never prompt: keep an existing `config.yaml` unchanged, create anything missing, and use `openai` unless `--provider` is given. |
-| `--force` | Overwrite without asking: replaces `config.yaml`, `.env` (including API keys and pairing credentials), the Mind starter workspace files such as `MEMORY.md` and `USER.md`, and the `AGENTS.md` beside the config; back up anything you want to keep first. |
+| `--force` | Overwrite without asking: replaces `config.yaml`, `.env` (keeps its credential encryption key but replaces API keys and pairing credentials), the Mind starter workspace files such as `MEMORY.md` and `USER.md`, and the `AGENTS.md` beside the config; back up anything you want to keep first. |
 
 Generated configs include commented model alternatives for providers with common variants, such as other OpenAI model tiers.
 

@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Literal, LiteralString
 
 from mindroom.logging_config import get_logger
 from mindroom.tool_system.authoring import Toolkit
-from mindroom.tools.native_helpers import format_tabular_rows, require_non_empty
+from mindroom.tool_system.native_helpers import format_tabular_rows, require_non_empty
 
 if TYPE_CHECKING:
     from contextlib import AbstractContextManager

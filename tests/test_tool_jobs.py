@@ -3394,7 +3394,7 @@ async def test_current_and_legacy_job_ids_survive_restart(tmp_path: Path, monkey
 
 @pytest.mark.asyncio
 async def test_recover_skips_cold_jobs_with_lookup_and_reattach_parity(tmp_path: Path) -> None:
-    """recover() keeps cold consumed non-workflow jobs out of memory while preserving lookup, prefix, and reattach parity."""
+    """Recovery keeps consumed terminal jobs lazy except for workflow owners, preserving lookup and claims."""
     owner = job_owner()
     cold_list_id, hot_unconsumed_id = "abcdef01" + "0" * 56, "abcdef01" + "1" * 56
     cold_unique_id, workflow_id = "cafebabe" + "4" * 56, "11111111" + "6" * 56
@@ -3427,8 +3427,29 @@ async def test_recover_skips_cold_jobs_with_lookup_and_reattach_parity(tmp_path:
     await rewrite_saved_job(tmp_path, active_id, status="running", consumed=False)
 
     async with _open_runtime(tmp_path, recover=True) as restored:
-        assert set(restored._entries) == {active_id, hot_unconsumed_id, workflow_id, workflow_node_id}
-        assert (restored._job_standing(workflow_id), restored._job_standing(workflow_node_id)) == ("ended", "ended")
+        assert set(restored._entries) == {active_id, hot_unconsumed_id, workflow_id}
+        assert restored._job_standing(workflow_id) == "ended"
+        assert restored.admission_job_id(workflow_node_id[:16], legacy_id=workflow_node_id) == workflow_node_id
+        assert (await lookup(restored, workflow_node_id[:8], owner=owner, depth=0)).job_id == workflow_node_id
+        with pytest.raises(runtime_module.JobUnavailableError):
+            await lookup(restored, workflow_node_id, owner=replace(owner, session_id="elsewhere"), depth=0)
+        assert restored.retained_job(workflow_node_id) is None
+        never_run = AsyncMock(side_effect=AssertionError("Consumed node ran again"))
+        node, node_claim = await restored.start(
+            workflow_node_id,
+            tool_name="worker",
+            depth=0,
+            kind="delegation",
+            adapter={"child": wf_node_child},
+            owner=owner,
+            operation=never_run,
+            reattach=True,
+        )
+        assert node.consumed
+        assert node_claim is not None
+        assert (await restored.wait(workflow_node_id, owner=owner, depth=0)).claim is None
+        await restored.release_wait(workflow_node_id, node_claim)
+        never_run.assert_not_called()
         with pytest.raises(ValueError, match=f"{cold_list_id}, {hot_unconsumed_id}"):
             await restored.wait("abcdef01", owner=owner, depth=0, timeout=0)
         assert (await restored.cancel("cafebabe", owner=owner, depth=0)).job_id == cold_unique_id
@@ -3496,7 +3517,7 @@ async def test_cold_jobs_list_team_visibility_and_carried_receipts_parity(
         await rewrite_saved_job(tmp_path, jid, updated_at=timestamp)
 
     async with _open_runtime(tmp_path, recover=True) as restored:
-        assert set(restored._entries) == {hot_unconsumed_id, workflow_node_id}
+        assert set(restored._entries) == {hot_unconsumed_id}
         assert ("team", "!team:test") in restored.ended_rooms()
         expected_order = [cold_tool_id, hot_unconsumed_id, cold_deleg_id]
         assert [j.job_id for j in await restored.list_jobs(owner=owner, depth=0, limit=10)] == expected_order

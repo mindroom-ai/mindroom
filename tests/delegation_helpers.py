@@ -62,6 +62,7 @@ from mindroom.tool_system.tool_function import ToolOutcome
 from tests.ai_user_id_helpers import team_orchestrator
 from tests.approval_continuation_helpers import approval_continuation, decided_calls
 from tests.authorization_helpers import make_test_tool_runtime_context
+from tests.bot_helpers import with_joined_tool_room
 from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
 from tests.scripted_agent_helpers import registered_toolkit
 from tests.support.session_continuation import SessionContinuation
@@ -322,6 +323,7 @@ async def respond(
     run_id: str | None = None,
     hook_registry: HookRegistry | None = None,
     correlation_id: str | None = None,
+    joined_room: bool = False,
 ) -> str | PausedAttempt:
     """Run one reply of ``agent_name`` as the response runner does: its text, or the pause it suspended on, as it shows.
 
@@ -350,6 +352,8 @@ async def respond(
         execution_identity=runtime.execution_identity,
         supports_native_tool_approval=True,
     )
+    if joined_room:
+        runtime = with_joined_tool_room(runtime)
     # The turn's tool context says whether its reply shows tool calls, as the response runner builds it.
     with tool_runtime_context(replace(runtime, tool_calls_shown=ctx.show_tool_calls)):
         try:

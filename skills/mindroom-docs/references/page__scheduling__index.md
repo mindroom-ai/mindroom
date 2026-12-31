@@ -57,8 +57,8 @@ agents:
 
 | Function | Notes |
 | --- | --- |
-| `scheduler(action="create", message, new_thread, execute_at=None, delay_seconds=None, cron=None, description=None, timezone=None, history_limit=None, silent=False, model=None)` | Provide `new_thread` and exactly one of `execute_at`, `delay_seconds`, or `cron` |
-| `scheduler(action="edit", task_id, message=None, description=None, execute_at=None, delay_seconds=None, cron=None, timezone=None, history_limit=None, clear_history_limit=False, silent=None, model=None)` | Patch semantics: omitted arguments keep current values; schedule type (`once` vs `cron`) cannot change |
+| `scheduler(action="create", message, new_thread, execute_at=None, delay_seconds=None, cron=None, description=None, timezone=None, history_limit=None, silent=False, model=None, skip_if_running=None)` | Provide `new_thread` and exactly one of `execute_at`, `delay_seconds`, or `cron` |
+| `scheduler(action="edit", task_id, message=None, description=None, execute_at=None, delay_seconds=None, cron=None, timezone=None, history_limit=None, clear_history_limit=False, silent=None, model=None, skip_if_running=None)` | Patch semantics: omitted arguments keep current values; schedule type (`once` vs `cron`) cannot change |
 | `scheduler(action="list")` | Lists pending tasks in the current room or thread |
 | `scheduler(action="cancel", task_id)` | Cancels one pending task by ID |
 | `schedule_tool_call(tool_name, arguments_json, execute_at, description)` | Offered when the agent has an approval-gated tool (or via `include_tools`); see [Pre-Approved Tool Calls](#pre-approved-tool-calls) |
@@ -73,6 +73,17 @@ agents:
 - `description` sets a short label for listings and defaults to the trimmed `message`.
 - `timezone` accepts an IANA timezone name and defaults to the scheduling agent's configured timezone.
 - `history_limit` caps how many recent messages each run sees: `0` for none, a positive integer for that many, unset for unlimited history; on edits, pass `clear_history_limit=True` to remove an existing limit.
+- `skip_if_running=True` skips a recurring wake when MindRoom can see still-pending work from an earlier wake of that same schedule.
+  A skipped occurrence advances the schedule without posting or being replayed.
+  New recurring schedules skip overlaps by default; pass `skip_if_running=False` on creation or edit to allow overlapping runs.
+  Stored recurring schedules without this setting allow overlaps.
+  This setting does not block unrelated schedules or a first wake behind other work.
+  Only work admitted for processing counts, not a wake or responder handoff still in transit through Matrix.
+  Selected or approval-paused work counts regardless of bot readiness.
+  A queued wake counts for a clear, ready responder or for an ordinary posting agent's own unmentioned wake when that agent is ready.
+  A queued handoff requires a ready, joined recipient and a sender that is still managed, even if the room's steward changed.
+  This is best effort: a wake with several possible responders and no selected turn may overlap.
+  Retries of an already-prepared Matrix transaction do not check for overlap again.
 - `silent=True` turns on [silent delivery](#silent-delivery); defaults to `False`.
 - `model` picks a model alias (or `name@level`) for each run; see [Model selection](#model-selection).
 
@@ -256,7 +267,9 @@ scheduler_catch_up_grace_seconds: 3600  # default; 0 disables catch-up
 ```
 
 Recurring progress is kept in `tracking/recurring_schedules/` under the storage directory, which must persist across restarts.
-Without it, or after a schedule edit, MindRoom resumes from the next future occurrence without replaying past ones.
+Without it, MindRoom resumes from the next future occurrence without replaying past ones.
+Schedule edits reset progress, including when a different editor takes over as creator.
+Changing only `skip_if_running` with the same creator preserves progress and any already-prepared delivery.
 Restarts do not post the same trigger twice.
 For `schedule:fired` hooks that run more than once for the same occurrence, see [Hooks](https://docs.mindroom.chat/hooks/#event-notes).
 

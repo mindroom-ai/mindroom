@@ -87,16 +87,18 @@ The private reply type is `io.mindroom.models.response`:
 ```
 
 The response omits `thread_id` when the request did.
-`selection.override` is always present and is `null` for absent or deleted model overrides.
-It names a thread override only when every requester-visible responding entity uses that override, and is `null` when those entities have different thread overrides or some have none.
+`selection.override` is always present and names a thread override only when every requester-visible joined responder has the same override and its key is in `models`.
+Otherwise it is `null`, including after a policy change makes a saved shared override unselectable.
 `inherited` lists requester-visible responding entities with their room-level model, ignoring thread overrides.
 Each `inherited[].user_id` is that agent's or team's own Matrix account, and each `inherited[].source` names what chose that model: `room` for the room's `model` setting, `room_config` for the room's authored `room_models` entry, or `agent` for the entity's own configured model.
 `reasoning_levels` and `reasoning_default` appear only on models with [reasoning levels](../configuration/models.md#reasoning-levels).
-`selection.override` and each `inherited[].model` are catalog keys; when the chosen reference is `key@level`, a `reasoning` field beside them carries the level, and it is absent otherwise.
+Each `inherited[].model` can name a model that is not selectable for the whole group and therefore absent from `models`.
+When the chosen reference is `key@level`, a `reasoning` field beside `selection.override` or `inherited[].model` carries the level, and it is absent otherwise.
 This explains what resetting the thread will use, including different defaults across agents and teams.
 
 Each request reads current config.
-Models are sorted by stable key; the SHA-256 revision covers only published entries, including labels and resolved Matrix icons.
+`models` contains only the aliases allowed for chat across the requester-visible joined responders, sorted by stable key.
+The SHA-256 revision covers only published entries, including labels and resolved Matrix icons.
 Display names may repeat and fall back to the key.
 Icons use Matrix `mxc://` URIs only; other local icon rules are on the [model configuration page](../configuration/models.md).
 
@@ -130,15 +132,19 @@ Edits and runtime relays cannot supply or replace a choice.
 The resolved thread root must be among that turn's source events and no more than seven days old, so ordinary replies and old replays cannot seed it.
 A root timestamp more than five minutes in the future is ignored.
 An opening pick uses the same sender rule as `!model`, including reply-authorized bridge accounts.
-At opening, the pick applies only to responders the sender may address that do not already have an explicit choice, and it takes precedence over fork inheritance for those responders.
+At opening, the pick must be allowed for chat by every joined responder the sender may address.
+This check does not predict ad hoc teams: a team formed for the opening reply still checks the model against the tags all its members allow.
+The pick applies to each responder the sender may address that is allowed to use the model and does not already have an explicit choice, even if that responder is not joined.
+For those responders, the pick takes precedence over fork inheritance.
 The opening pick is stored before `message:received` hooks, so a hook can suppress the reply without discarding the pick.
 A handled `!model` set or reset consumes the opening pick for the entire thread, even if the reset found no override to remove.
 While the thread's bounded record is retained, later handling does not reapply the pick, even after a reset or expanded access.
 Known limit: more than 1,000 thread model records within the seven-day window can evict a consumed marker and let a still-eligible pick apply again on replay.
 A `!model reset` handled before a fork's first turn does not stop that turn from inheriting the parent's models.
-The pick applies when the opening turn is prepared, not when the opening event arrives: a reply in the new thread that an agent handles before that (for example while a voice opener is still being transcribed, or while all root-preparation slots are busy) uses the inherited model; the opener and later replies use the pick once it is applied.
+The pick applies when the opening turn is prepared, not when the opening event arrives: a reply in the new thread that an agent handles before that (for example while a voice opener is still being transcribed, or while all root-preparation slots are busy) uses the inherited model.
+The opening reply and later replies can use the stored pick when their responder policy permits it.
 If the runtime cannot save an opening pick, it logs a warning and the reply uses the inherited model without a separate acknowledgement.
-Invalid or unauthorized picks are ignored without an acknowledgement, and the reply uses the inherited model.
+Invalid, unauthorized, or policy-disallowed picks are ignored without an acknowledgement, and the reply uses the inherited model.
 The key has the same visibility as the message it travels in.
 
 ### Thread Changes and Acknowledgements
@@ -156,6 +162,7 @@ The required runtime device ID comes from authenticated discovery, routes the co
 Actual room and canonical thread come from Matrix event routing.
 Malformed structured metadata is rejected without falling back to text parsing; unrelated runtime users/devices ignore targeted commands.
 Existing authorization, command policy, and durable deduplication still apply.
+A submitted key is checked against current scope and chat policy before it is saved, even if an older catalog offered it.
 
 The normal command reply carries the persisted result alongside readable text:
 

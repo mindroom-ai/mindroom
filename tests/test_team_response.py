@@ -17,7 +17,9 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import pytest
+from structlog.testing import capture_logs
 
+from mindroom.agent_loop.tools import MAX_CONSECUTIVE_TOOL_FAILURES
 from mindroom.agents import create_agent
 from mindroom.ai_runtime import queued_message_signal_context
 from mindroom.approval.response import require_ordered_pause_presentation
@@ -50,7 +52,7 @@ from mindroom.llm.media import Image
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message, system_text
 from mindroom.llm.provider import TextDelta
-from mindroom.llm.request_context import current_llm_request_log_context
+from mindroom.llm.request_context import bind_logging_config, current_llm_request_log_context
 from mindroom.llm.runs import RunRequirement, RunStatus, TeamRunRecord
 from mindroom.llm.usage import MessageMetrics
 from mindroom.media_inputs import MediaInputs
@@ -102,6 +104,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Iterator, Sequence
     from pathlib import Path
 
+    from mindroom.config.main import Config
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.hooks.types import HookCallback
     from mindroom.teams.envelope import TeamStreamChunk
@@ -129,11 +132,12 @@ def _team(
     general: Sequence[Sequence[ScriptStep]] = (),
     research: Sequence[Sequence[ScriptStep]] = (),
     members: Sequence[str] = ("general",),
+    team_name: str | None = None,
     mode: TeamMode = TeamMode.COORDINATE,
     approval_rules: Sequence[ApprovalRuleConfig] = (),
     agents: dict[str, dict[str, Any]] | None = None,
 ) -> TeamTurn:
-    """Build an ad hoc team of ``members``: ``general`` runs on ``general-model``, ``research`` on ``research-model``.
+    """Build a team of ``members``: ``general`` runs on ``general-model``, ``research`` on ``research-model``.
 
     The leader of an ad hoc team runs on ``default``; ``agents`` adds or replaces agent configs.
     """
@@ -153,6 +157,9 @@ def _team(
             },
             **(agents or {}),
         },
+        teams={team_name: {"display_name": "Squad", "role": "Answers.", "agents": list(members)}}
+        if team_name
+        else None,
         models=("default", "general-model", "research-model"),
     )
     team = build_team_turn(
@@ -160,6 +167,7 @@ def _team(
         monkeypatch,
         authored,
         members=members,
+        team_name=team_name,
         scripts={"default": leader, "general-model": general, "research-model": research},
         mode=mode,
     )
@@ -277,7 +285,12 @@ async def test_a_member_that_fails_to_build_is_a_failed_delegation_the_leader_re
         members=("general", "research"),
     )
 
-    with patch("mindroom.teams.members.create_agent", side_effect=_research_fails_to_build):
+    team.config.debug.log_llm_requests = True
+    with (
+        bind_logging_config(lambda: team.config),
+        capture_logs() as logs,
+        patch("mindroom.teams.members.create_agent", side_effect=_research_fails_to_build),
+    ):
         text = await team.reply(stream=stream, show_tool_calls=False)
 
     reason = "research is misconfigured: api_key=***redacted***"
@@ -288,6 +301,15 @@ async def test_a_member_that_fails_to_build_is_a_failed_delegation_the_leader_re
     assert record.status is RunStatus.completed
     assert (failed.agent_id, failed.status) == ("research", RunStatus.error)
     assert (failed.content, failed.error) == (None, reason)
+    [warning] = [log for log in logs if log["event"] == "team_member_build_failed"]
+    assert warning["error_type"] == "RuntimeError"
+    assert any(frame.endswith("(_research_fails_to_build)") for frame in warning["error_frames"])
+    assert "exc_info" not in warning
+    assert "research is misconfigured" not in repr(warning)
+
+    [finished] = [event for event in logs if event["event"] == "team_response_completed"]
+    assert "response_shape" in finished
+    assert "response_text" not in finished
 
 
 @pytest.mark.asyncio
@@ -1030,6 +1052,46 @@ async def test_a_team_turn_stores_its_own_notice_once_and_leaves_an_earlier_one_
     assert _notices(team, notice_context.response_turn_id) == [("run-1", True, "Custom team queued notice.")]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answers_after_notice", [False, True])
+async def test_team_reply_text_requires_an_answer_after_a_queued_notice(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    answers_after_notice: bool,
+) -> None:
+    """A refused tool can end the leader's completed run without a final answer."""
+    member_text = "Invented violet delegation draft."
+    leader_text = "The delegation is complete."
+    last = answer(leader_text) if answers_after_notice else delegate("refused", "general", "Work again")
+    team = _team(
+        tmp_path,
+        monkeypatch,
+        leader=[delegate("first", "general", "Work"), last],
+        general=[answer(member_text)],
+    )
+    team.config.debug.log_llm_requests = True
+    with (
+        queued_message_signal_context(NewerMessageWaits()),
+        bind_logging_config(lambda: team.config),
+        capture_logs() as logs,
+    ):
+        reply = await team.respond(show_tool_calls=False)
+
+    assert _leader(team).requests[-1].messages[-1].content == QUEUED_MESSAGE_NOTICE_TEXT
+    assert member_text in reply
+    assert (leader_text in reply) is answers_after_notice
+    leader, [_] = team.stored_runs()
+    assert leader.status is RunStatus.completed
+    assert leader.loop_stop_reason is None
+    [completed] = [log for log in logs if log["event"] == "team_response_completed"]
+    if answers_after_notice:
+        assert completed["response_text"] == reply
+    else:
+        assert "response_shape" in completed
+        assert member_text not in repr(completed)
+
+
 async def _resolved_members(team: TeamTurn) -> ResolvedExactTeamMembers:
     return await resolve_team_members(
         list(team.member_names),
@@ -1293,15 +1355,28 @@ async def test_a_failed_leader_request_answers_with_the_friendly_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    team = _team(
-        tmp_path,
-        monkeypatch,
-        leader=[_raises(ProviderError("validation failed in team", provider="Synthetic"))],
-    )
+    reason = "validation failed for invented-team-failure-猫"
+    error = ProviderError(reason, provider="Synthetic", status_code=400)
+    team = _team(tmp_path, monkeypatch, leader=[_raises(error)])
 
-    text = await team.respond()
+    team.config.debug.log_llm_requests = True
+    with bind_logging_config(lambda: team.config), capture_logs() as logs:
+        text = await team.respond()
 
-    assert text == "[Team (GeneralAgent)] ⚠️ validation failed in team"
+    assert text == f"[Team (GeneralAgent)] ⚠️ {reason}"
+    assert "invented-team-failure" not in repr(logs)
+    assert [log for log in logs if log["event"] == "agent_error"] == [
+        {
+            "event": "agent_error",
+            "log_level": "error",
+            "agent": "Team (GeneralAgent)",
+            "error_type": "ProviderError",
+            "error_shape": {"chars": len(reason), "lines": 1, "triple_backticks": 0, "ascii": False},
+            "error_code": None,
+            "status_code": 400,
+            "provider": "Synthetic",
+        },
+    ]
     record, _members = team.stored_runs()
     # The turn driver stores the failed turn as its interrupted record, in the failed run's place.
     assert record.status is RunStatus.completed
@@ -1321,6 +1396,31 @@ async def test_a_failed_streamed_team_reply_ends_with_a_failed_reply_that_carrie
     chunks = await team.stream()
 
     assert chunks[-1] == FailedReply("[Team (GeneralAgent)] ⚠️ validation failed in team", error)
+
+
+@pytest.mark.asyncio
+async def test_team_stream_logs_frame_locations_without_a_failed_event_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    team = _team(tmp_path, monkeypatch, leader=[answer("Done.")])
+    error = KeyError("invented team event key")
+
+    team.config.debug.log_llm_requests = True
+    with (
+        bind_logging_config(lambda: team.config),
+        capture_logs() as logs,
+        patch("mindroom.teams.attempt.TeamAttempt.apply", side_effect=error),
+    ):
+        chunks = await team.stream()
+
+    assert isinstance(chunks[-1], FailedReply)
+    assert chunks[-1].error is error
+    [failure] = [log for log in logs if log["event"] == "team_response_failed"]
+    assert failure["error_type"] == "KeyError"
+    assert any(frame.startswith("envelope.py:") for frame in failure["error_frames"])
+    assert "exc_info" not in failure
+    assert "invented team event key" not in repr(logs)
 
 
 @pytest.mark.asyncio
@@ -1499,6 +1599,176 @@ async def test_a_denied_resume_shows_the_saved_document_before_the_member_answer
     assert published[0] == (0, paused.response_text)
     assert published[-1][1] == result.response_text
     assert "I did not touch it." in result.response_text
+
+
+@pytest.mark.asyncio
+async def test_a_completed_member_stopped_by_a_failing_tool_keeps_the_document_shape_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    probe: type[ProbeToolkit],
+) -> None:
+    """The rendered member diagnostic stays out of the opt-in log even when both runs are marked completed."""
+    detail = "Invented member tool failure"
+
+    async def touch(_self: ProbeToolkit, label: str) -> str:
+        """Fail a call with an invented error."""
+        assert label == "invented input"
+        raise RuntimeError(detail)
+
+    monkeypatch.setattr(probe, "touch", touch)
+    team = _team(
+        tmp_path,
+        monkeypatch,
+        leader=[delegate("call-general", "general", "Try the tool."), answer("The member could not finish.")],
+        general=[
+            calls(tool_call("touch", f"touch-{i}", label="invented input"))
+            for i in range(MAX_CONSECUTIVE_TOOL_FAILURES + 2)
+        ],
+    )
+    team.config.debug.log_llm_requests = True
+    with bind_logging_config(lambda: team.config), capture_logs() as logs:
+        reply = await team.respond(show_tool_calls=False)
+
+    leader, [member] = team.stored_runs()
+    assert leader.status is member.status is RunStatus.completed, member.error
+    assert member.loop_stop_reason == "failing_tool"
+    assert detail in reply
+    assert any("prompt_text" in event for event in logs if event["event"] == "executing_team_response")
+    [finished] = [event for event in logs if event["event"] == "team_response_completed"]
+    assert "response_shape" in finished
+    assert detail not in repr(finished)
+
+
+@pytest.mark.asyncio
+async def test_unbound_team_logs_keep_shapes_even_with_global_opt_in(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prompt = "invented-team-input-猫\n```\n" + "η" * 520 + "\n```"
+    answer_text = "invented-team-output-雪\n```\n" + "λ" * 540 + "\n```"
+    team = _team(tmp_path, monkeypatch, leader=[answer(answer_text)])
+    team.config.debug.log_llm_requests = True
+
+    with capture_logs() as logs:
+        reply = await team.respond(message=prompt)
+
+    sent = render_prepared_messages_text([m for m in _leader(team).requests[0].messages if m.role != "system"])
+    assert prompt in sent
+    assert reply == f"{HEADER}\n**Team Consensus**:\n\n{answer_text}"
+    assert "invented-team-input" not in repr(logs)
+    assert "invented-team-output" not in repr(logs)
+    assert [
+        log for log in logs if log["event"].startswith(("executing_team_response", "team_prompt", "team_response"))
+    ] == [
+        {
+            "event": "executing_team_response",
+            "log_level": "info",
+            "agent_count": 1,
+            "mode": "coordinate",
+            "prompt_shape": {"chars": len(sent), "lines": sent.count("\n") + 1, "triple_backticks": 2, "ascii": False},
+        },
+        {
+            "event": "team_response_completed",
+            "log_level": "info",
+            "agents": ["GeneralAgent"],
+            "response_shape": {"chars": len(reply), "lines": 9, "triple_backticks": 2, "ascii": False},
+        },
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("team_name", "veto"), [(None, False), ("squad", False), ("squad", True)])
+async def test_ordinary_team_text_requires_every_member_to_allow_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    team_name: str | None,
+    *,
+    veto: bool,
+) -> None:
+    """Even a member who never runs can veto the team's text, without changing the reply."""
+    prompt = "Invented team prompt api_key=synthetic-input-secret"
+    answer_text = "Invented team reply api_key=synthetic-output-secret"
+    team = _team(
+        tmp_path,
+        monkeypatch,
+        leader=[answer(answer_text)],
+        members=("general", "research"),
+        team_name=team_name,
+    )
+    team.config.debug.log_llm_requests = True
+    team.config.agents["research"].log_llm_requests = not veto
+
+    with bind_logging_config(lambda: team.config), capture_logs() as logs:
+        reply = await team.respond(message=prompt)
+
+    assert reply.endswith(answer_text)
+    [started] = [event for event in logs if event["event"] == "executing_team_response"]
+    [finished] = [event for event in logs if event["event"] == "team_response_completed"]
+    assert "synthetic-input-secret" not in repr(started)
+    assert "synthetic-output-secret" not in repr(finished)
+    for event, field, marker in (
+        (started, "prompt", "Invented team prompt"),
+        (finished, "response", "Invented team reply"),
+    ):
+        if veto:
+            assert f"{field}_shape" in event
+            assert marker not in repr(event)
+        else:
+            assert f"{field}_shape" not in event
+            assert f"{marker} api_key=***redacted***" in event[f"{field}_text"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["veto", "roster", "removed", "unknown", "unpublished", "unavailable"])
+async def test_configured_team_rechecks_publication_before_logging_the_reply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """The prompt may log under the old policy but the reply cannot inherit that decision."""
+    updated = False
+
+    async def publish_change() -> None:
+        nonlocal updated
+        updated = True
+
+    answer_text = "Invented late reply"
+    team = _team(
+        tmp_path,
+        monkeypatch,
+        leader=[[Await(publish_change), *answer(answer_text)]],
+        members=("general", "research"),
+        team_name="squad",
+    )
+    original = team.config.model_copy(deep=True)
+    original.debug.log_llm_requests = True
+    live = original.model_copy(deep=True)
+    if change == "veto":
+        live.agents["research"].log_llm_requests = False
+    elif change == "roster":
+        live.teams["squad"].agents = ["general"]
+    elif change == "removed":
+        del live.teams["squad"]
+    elif change == "unknown":
+        del live.agents["research"]
+
+    def published() -> Config | None:
+        if not updated:
+            return original
+        if change == "unavailable":
+            msg = "Invented publication failure"
+            raise RuntimeError(msg)
+        return None if change == "unpublished" else live
+
+    with bind_logging_config(published), capture_logs() as logs:
+        reply = await team.respond()
+
+    assert reply.endswith(answer_text)
+    [started] = [event for event in logs if event["event"] == "executing_team_response"]
+    [finished] = [event for event in logs if event["event"] == "team_response_completed"]
+    assert "prompt_text" in started
+    assert "response_shape" in finished
+    assert answer_text not in repr(finished)
 
 
 @pytest.mark.asyncio

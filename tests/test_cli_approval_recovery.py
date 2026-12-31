@@ -115,7 +115,7 @@ from tests.approval_continuation_helpers import (
     receipts,
     resumed_approval,
 )
-from tests.bot_helpers import make_test_agent_bot
+from tests.bot_helpers import _matrix_room, make_test_agent_bot
 from tests.delegation_helpers import ScriptedAgents
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
@@ -2562,6 +2562,11 @@ async def test_scheduled_zero_history_stays_local_through_saved_approval_and_mod
     )
     bot = make_test_agent_bot(user, config, paths, rooms=[runtime.room_id])
     bot.client = make_matrix_client_mock(user_id=user.user_id)
+    bot.client.rooms[runtime.room_id] = _matrix_room(
+        runtime.room_id,
+        user.user_id,
+        user_ids=(user.user_id, runtime.requester_id),
+    )
     bot.client.room_send.side_effect = lambda *_args, **_kwargs: nio.RoomSendResponse(
         event_id=f"$approval-edit-{uuid4().hex}",
         room_id=runtime.room_id,
@@ -2807,6 +2812,11 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
     )
     bot = make_test_agent_bot(user, runtime.config, runtime.runtime_paths, rooms=[runtime.room_id])
     client = make_matrix_client_mock(user_id=user.user_id)
+    client.rooms[runtime.room_id] = _matrix_room(
+        runtime.room_id,
+        user.user_id,
+        user_ids=(user.user_id, runtime.requester_id),
+    )
     client.room_send.side_effect = lambda *_args, **_kwargs: nio.RoomSendResponse(
         event_id=f"$approval-edit-{uuid4().hex}",
         room_id=runtime.room_id,

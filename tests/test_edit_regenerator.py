@@ -1485,7 +1485,12 @@ async def test_a_regeneration_runs_as_the_configured_team_answers_now(tmp_path: 
     assert await _handle_edit(harness, event, event_info) is True
 
     harness.runner.team_entry.assert_awaited_once()
-    assert harness.runner.team_entry.await_args.kwargs == {"member_names": (MEMBER_NAME,), "team_mode": "coordinate"}
+    assert harness.runner.team_entry.await_args.kwargs == {
+        "member_names": (MEMBER_NAME,),
+        "team_mode": "coordinate",
+        "configured_team": True,
+        "allow_text_logs": True,
+    }
     assert harness.runner.team_entry.await_args.args[0].existing_event_id == RESPONSE_EVENT_ID
     harness.generate_response.assert_not_awaited()
     harness.runner.rejection_entry.assert_not_awaited()

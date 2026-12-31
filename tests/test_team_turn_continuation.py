@@ -10,19 +10,23 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom.agent_loop.build import tool_owners_by_agent
 from mindroom.agents import create_agent
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.projection import ProjectedEvent
+from mindroom.final_delivery import Failed, FailureCause
 from mindroom.hooks.types import EnrichmentItem
+from mindroom.llm.errors import InvalidRequest
 from mindroom.llm.provider import TextDelta
-from mindroom.llm.request_context import current_llm_request_log_context
+from mindroom.llm.request_context import bind_logging_config, current_llm_request_log_context
 from mindroom.llm.runs import RunRecord, TeamRunRecord
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.response_turn import CompletedApprovalRun, PausedAnswer, ResponsePausedForApproval
@@ -58,6 +62,8 @@ from tests.turn_model_helpers import turn_model
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
     from pathlib import Path
+
+    from mindroom.final_delivery import TurnEnding
 
 PROMPT = "Switch to the large model and finish the task."
 CONTINUATION_MARK = "MODEL SWITCH TOOL CALL COMPLETED"
@@ -244,6 +250,77 @@ async def test_a_config_reload_mid_turn_does_not_reach_the_rebuilt_members(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["before-stream", "added-member", "tightened-member"])
+async def test_team_budget_fallback_uses_live_caps_of_running_members(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """An added member doesn't cap the running turn, but a retained member's live restriction does."""
+    authored = authored_team_config(
+        {
+            "a": {
+                "display_name": "A",
+                "allow_ai_tags": ["shared", "local"],
+                "model": "member",
+                "tools": ["thread_model"],
+            },
+            "b": {"display_name": "B", "allow_ai_tags": ["shared", "local"]},
+            "c": {"display_name": "C", "allow_ai_tags": ["shared"]},
+        },
+        teams={"pair": {"display_name": "Pair", "role": "Work together", "agents": ["a", "b"]}},
+        models=("default", "member", "shared", "local"),
+    )
+    for name, model in authored["models"].items():
+        model["id"] = f"test-{name}"
+        model["tags"] = ["local" if name == "local" else "shared"]
+    authored["models"]["shared"]["pricing"] = {"input": 1, "output": 1}
+    authored["budgets"] = {"fallback_model": "local", "monthly_limit_usd": 0}
+
+    async def reload_the_config() -> None:
+        live = team.config.model_copy(deep=True)
+        if change == "tightened-member":
+            live.agents["b"].allow_ai_tags = ["shared"]
+        else:
+            live.teams["pair"].agents.append("c")
+        team.orchestrator.config = live
+
+    switch = calls(_switch("after-toolcall", model_name="shared"))
+    if change != "before-stream":
+        switch.insert(0, Await(reload_the_config))
+    team = build_team_turn(
+        tmp_path,
+        monkeypatch,
+        authored,
+        members=("a", "b"),
+        team_name="pair",
+        scripts={
+            "default": [delegate("delegate-a", "a", "Switch"), answer("Initial attempt finished.")],
+            "member": [switch, answer("Refused.")],
+            "local": [answer("Continued on local.")],
+        },
+    )
+    team.runtime = replace(team.runtime, config_provider=lambda: team.orchestrator.config)
+    if change == "before-stream":
+        await reload_the_config()
+
+    text = await team.respond(message="Switch to shared and continue.")
+    active = resolve_thread_model_override(team.runtime_paths, THREAD_ID, config=team.orchestrator.config).active
+    if change == "tightened-member":
+        followup = team.models["member"].requests[-1]
+        [rejection] = [item for item in followup.messages if item.tool_call_id == "call-switch"]
+        assert json.loads(rejection.get_content_string())["message"] == (
+            "The budget-adjusted model is not allowed for this response."
+        )
+        assert not active
+        assert not team.models["local"].requests
+    else:
+        assert text.endswith("Continued on local.")
+        assert "**Team Response** (A, B)" in text
+        assert active["pair"] == "shared"
+
+
+@pytest.mark.asyncio
 async def test_an_after_call_switch_rebuilds_the_leader_and_members_on_the_new_model(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -253,7 +330,7 @@ async def test_an_after_call_switch_rebuilds_the_leader_and_members_on_the_new_m
     team = _team(
         tmp_path,
         monkeypatch,
-        default=[delegate("call-team", "general", "Switch"), answer("Switching.")],
+        default=[delegate("call-team", "general", "Switch"), answer("Discarded violet switch draft.")],
         general=[calls(tool_call("model", "call-model")), calls(_switch("after-toolcall"))],
         large=[
             delegate("call-again", "general", "Finish"),
@@ -263,27 +340,62 @@ async def test_an_after_call_switch_rebuilds_the_leader_and_members_on_the_new_m
         ],
     )
 
-    text = await team.respond(message=PROMPT)
+    team.config.debug.log_llm_requests = True
+    with bind_logging_config(lambda: team.config), capture_logs() as logs:
+        text = await team.respond(message=PROMPT)
 
     assert text.endswith("Finished with the new model.")
+    [completed] = [log for log in logs if log["event"] == "team_response_completed"]
+    assert completed["response_text"].endswith("Finished with the new model.")
+    assert "Discarded violet switch draft." not in completed["response_text"]
     # A member's tools run under the member's own model: its configured one first, the switched one after the rebuild.
     assert probe.active_models == ["general-model", "large"]
     assert len(team.models["large"].requests) == 4
 
 
+def _assert_team_resume_error(failed: TurnEnding, logs: list[dict[str, Any]], *, message: str) -> None:
+    assert isinstance(failed, Failed)
+    assert failed.cause is FailureCause.ERROR
+    assert failed.detail is not None
+    assert message.splitlines()[0] in failed.detail
+    assert failed.error_info is not None
+    assert failed.error_info["status_code"] == 400
+    assert message.splitlines()[0] not in repr(logs)
+    shape = {"chars": len(message), "lines": 2, "triple_backticks": 0, "ascii": False}
+    events = {event["event"]: event for event in logs}
+    generation = events["Error during response generation"]
+    assert generation["error_shape"] == shape
+    assert generation["error_frames"]
+    assert "exc_info" not in generation
+    assert events["Error in response delivery"]["failure_reason_shape"] == shape
+    assert events["agent_error"]["error_shape"] == shape
+    assert events["agent_error"]["provider"] == "Synthetic"
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("leader_fails", [False, True], ids=["finishes", "provider-error"])
 async def test_a_switch_after_an_approval_applies_from_the_next_message_and_says_so(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     probe: type[ProbeToolkit],
+    *,
+    leader_fails: bool,
 ) -> None:
     """A resumed team reply cannot continue on another model, so the switch must neither stop it nor promise that."""
+    message = "Invented provider echo \n秘密"
+
+    async def fail_leader() -> None:
+        raise InvalidRequest(message, provider="Synthetic", status_code=400)
+
     bot = _bot(tmp_path)
     runner = unwrap_extracted_collaborator(bot._response_runner)
     team = _team(
         tmp_path,
         monkeypatch,
-        default=[delegate("call-team", "general", "Touch it"), answer("Finished the task.")],
+        default=[
+            delegate("call-team", "general", "Touch it"),
+            [Await(fail_leader)] if leader_fails else answer("Finished the task."),
+        ],
         general=[
             calls(tool_call("touch", "call-touch", label="approved")),
             calls(_switch("after-toolcall")),
@@ -347,6 +459,12 @@ async def test_a_switch_after_an_approval_applies_from_the_next_message_and_says
         patch("mindroom.reply_turn.request.typing_indicator", _noop_typing),
     ):
         async with resumed_approval(bot, continuation) as claimed:
+            if leader_fails:
+                with capture_logs() as logs:
+                    failed = await runner.approvals._run_claimed_approval_lifecycle(claimed, target=team.runtime.target)
+                _assert_team_resume_error(failed, logs, message=message)
+                assert probe.calls == ["approved"]
+                return
             result = await runner.approvals._continue_entity_call(
                 claimed,
                 request=_plain_request(team.runtime.target, source_event_id="$source"),
@@ -502,18 +620,21 @@ async def test_a_stop_during_the_continuation_records_only_its_text_and_the_firs
     team = _team(
         tmp_path,
         monkeypatch,
-        default=[delegate("call-team", "general", "Switch"), answer("Switching.")],
+        default=[delegate("call-team", "general", "Switch"), answer("Discarded violet switch draft.")],
         general=[calls(_switch("after-toolcall"))],
         large=[[TextDelta("Half"), Await(wait_to_be_stopped)]],
     )
-    task = asyncio.create_task(team.stream(message=PROMPT))
-    await asyncio.wait_for(streaming.wait(), timeout=5)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
+    team.config.debug.log_llm_requests = True
+    with bind_logging_config(lambda: team.config), capture_logs() as logs:
+        task = asyncio.create_task(team.stream(message=PROMPT))
+        await asyncio.wait_for(streaming.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert not any(log["event"] == "team_response_completed" for log in logs)
 
     snapshot = team.recorder.interrupted_snapshot()
-    assert "Switching." not in snapshot.partial_text
+    assert "Discarded violet switch draft." not in snapshot.partial_text
     assert snapshot.partial_text.endswith("Half")
     assert [tool.tool_name for tool in snapshot.completed_tools] == ["thread_model", "delegate_task_to_member"]
 

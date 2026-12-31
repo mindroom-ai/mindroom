@@ -244,6 +244,25 @@ class EventJournalStore:
             _approval_signals=self.approval_signals,
         )
 
+    async def scheduled_wake_evidence(
+        self,
+        *,
+        room_id: str,
+        task_id: str,
+        principal_ids: tuple[str, ...],
+        owner_sender: str | None,
+    ) -> journal_rows.ScheduledWakeEvidence:
+        """Read durable evidence about work from earlier wakes of this task in the room."""
+        return await self.backend.read(
+            partial(
+                journal_rows.scheduled_wake_evidence,
+                room_id=room_id,
+                task_id=task_id,
+                principal_ids=principal_ids,
+                owner_sender=owner_sender,
+            ),
+        )
+
     async def has_open_interactive_text_prompt(
         self,
         *,
@@ -493,7 +512,7 @@ class ToolJobStore:
         return await self._backend.read(tool_jobs.load_all)
 
     async def load_startup(self) -> tuple[SavedToolJob, ...]:
-        """Return only active, unconsumed, workflow, or workflow-node jobs."""
+        """Return jobs that need startup recovery."""
         return await self._backend.read(tool_jobs.load_startup)
 
     async def load_cold_ids(self, *, length: int) -> set[str]:

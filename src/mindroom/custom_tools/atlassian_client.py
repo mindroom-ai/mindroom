@@ -7,7 +7,6 @@ message, and non-sensitive details, never a request URL, header, or response bod
 from __future__ import annotations
 
 import asyncio
-import logging
 import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -52,23 +51,6 @@ _UPLOAD_TIMEOUT = httpx.Timeout(connect=20.0, read=60.0, write=120.0, pool=20.0)
 _DOWNLOAD_HEADERS = {"Accept": "*/*", "Accept-Encoding": "identity"}
 # Path segments that are plain words are logged as they are; anything else could be an identifier.
 _LOGGED_PATH_WORD_PATTERN = re.compile(r"[A-Za-z_-]{1,40}")
-
-
-class _SignedMediaUrlLogFilter(logging.Filter):
-    """Drop the signature query from httpx request logs for Atlassian media downloads."""
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        if isinstance(record.args, tuple):
-            record.args = tuple(
-                arg.copy_with(query=None) if isinstance(arg, httpx.URL) and arg.host in _MEDIA_HOSTS else arg
-                for arg in record.args
-            )
-        return True
-
-
-_HTTPX_LOGGER = logging.getLogger("httpx")
-if not any(isinstance(log_filter, _SignedMediaUrlLogFilter) for log_filter in _HTTPX_LOGGER.filters):
-    _HTTPX_LOGGER.addFilter(_SignedMediaUrlLogFilter())
 
 
 @dataclass(frozen=True, slots=True)

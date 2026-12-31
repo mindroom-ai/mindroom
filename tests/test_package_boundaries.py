@@ -106,7 +106,6 @@ ALLOWED_BIDIRECTIONAL_PACKAGE_PAIRS = frozenset(
         ("custom_tools", "skill_learning"),
         ("custom_tools", "tool_jobs"),
         ("custom_tools", "tool_system"),
-        ("custom_tools", "tools"),
         ("delegation", "live_frames"),
         ("delegation", "session_storage"),
         ("delegation", "tool_jobs"),

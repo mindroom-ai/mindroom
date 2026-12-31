@@ -204,6 +204,33 @@ def test_trafilatura_extracts_public_page(monkeypatch: pytest.MonkeyPatch) -> No
     assert {request.headers["user-agent"] for request in requests} == {USER_AGENT}
 
 
+def test_trafilatura_batch_counts_successful_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Count duplicate successes and articles beginning with Error: as successful attempts."""
+    article_url = "https://example.com/article"
+    error_heading_url = "https://example.com/error-heading"
+    missing_url = "https://example.com/missing"
+    refused_url = "http://127.0.0.1/"
+    error_heading_html = _ARTICLE_HTML.replace("Matrix bridges", "Error: Matrix bridges")
+    serve_routes(
+        monkeypatch,
+        {
+            article_url: httpx.Response(200, text=_ARTICLE_HTML),
+            error_heading_url: httpx.Response(200, text=error_heading_html),
+        },
+    )
+    urls = [article_url, missing_url, error_heading_url, article_url, refused_url]
+    batch = json.loads(trafilatura_tools()().trafilatura_extract("batch", urls=urls))
+
+    assert batch["failed_urls"] == [missing_url, refused_url]
+    assert set(batch["results"]) == {article_url, error_heading_url, refused_url}
+    assert "Bridges connect Matrix rooms" in batch["results"][article_url]
+    assert batch["results"][error_heading_url].startswith("Error: Matrix bridges")
+    assert batch["results"][refused_url].startswith(f"Error: {_DENIED}")
+    assert batch["total_urls"] == 5
+    assert batch["failed_extractions"] == 2
+    assert batch["successful_extractions"] == 3
+
+
 def test_trafilatura_rejects_oversized_download(monkeypatch: pytest.MonkeyPatch) -> None:
     """Responses beyond Trafilatura's size limit should not be buffered or extracted."""
     url = "https://example.com/large"

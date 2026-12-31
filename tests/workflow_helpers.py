@@ -91,6 +91,7 @@ from mindroom.workflow_runs.store import WorkflowRunStore
 from mindroom.workflow_runs.view import RunViews
 from tests.access_schema_support import with_responder_access
 from tests.authorization_helpers import make_test_tool_runtime_context
+from tests.bot_helpers import _matrix_room
 from tests.delegation_helpers import ScriptedAgents
 from tests.fakes.scripted_model import ScriptedModel
 from tests.identity_helpers import entity_ids
@@ -595,15 +596,18 @@ def owner_context(
         ),
         runtime_paths,
     )
+    account = entity_ids(config, runtime_paths)["watcher"].full_id
+    room_id, requester = "!room:example.test", "@alice:example.test"
     return make_test_tool_runtime_context(
         agent_name="watcher",
         target=MessageTarget.resolve(
-            room_id="!room:example.test",
+            room_id=room_id,
             thread_id=thread_id,
             reply_to_event_id=None,
         ),
-        requester_id="@alice:example.test",
-        client=SimpleNamespace(),
+        requester_id=requester,
+        client=SimpleNamespace(user_id=account),
+        room=_matrix_room(room_id, account, user_ids=(account, requester)),
         config=config,
         runtime_paths=runtime_paths_for(config),
         storage_path=runtime_paths.storage_root,

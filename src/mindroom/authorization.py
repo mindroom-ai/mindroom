@@ -46,6 +46,7 @@ __all__ = [
     "administrators_pass_access",
     "classify_responder_candidates_from_cached_room",
     "configured_responder_entities_for_room",
+    "discover_responders_from_cached_room",
     "filter_responders_by_sender_permissions",
     "get_available_responders_in_room",
     "is_requester_joined_to_room",
@@ -417,14 +418,7 @@ def classify_responder_candidates_from_cached_room(
 
     A proven grant remains usable when an ad-hoc member snapshot is partial.
     """
-    responders = configured_responder_entities_for_room(room, config, runtime_paths)
-    complete = room_membership_is_complete(room)
-    discovery_complete = responders is not None or complete
-    if responders is None:
-        responders = get_available_responders_in_room(room, config, runtime_paths)
-    elif complete:
-        joined = cached_joined_member_ids(room)
-        responders = [responder for responder in responders if responder.full_id in joined]
+    responders, discovery_complete = discover_responders_from_cached_room(room, config, runtime_paths)
     registry = entity_identity_registry(config, runtime_paths)
     allowed: list[MatrixID] = []
     pending: list[MatrixID] = []
@@ -465,6 +459,22 @@ def responder_candidate_entities_from_cached_room(
         runtime_paths,
         membership_index,
     ).allowed
+
+
+def discover_responders_from_cached_room(
+    room: nio.MatrixRoom,
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> tuple[list[MatrixID], bool]:
+    """Return responder IDs before permission checks, and whether all candidates are known."""
+    responders = configured_responder_entities_for_room(room, config, runtime_paths)
+    complete = room_membership_is_complete(room)
+    if responders is None:
+        return get_available_responders_in_room(room, config, runtime_paths), complete
+    if complete:
+        joined = cached_joined_member_ids(room)
+        responders = [responder for responder in responders if responder.full_id in joined]
+    return responders, True
 
 
 def configured_responder_entities_for_room(

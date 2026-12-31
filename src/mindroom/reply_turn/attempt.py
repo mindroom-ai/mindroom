@@ -13,7 +13,7 @@ from mindroom.cancellation import (
     task_cancel_source_from_message,
 )
 from mindroom.final_delivery import Cancelled
-from mindroom.logging_config import bound_log_context
+from mindroom.logging_config import bound_log_context, exception_log_fields
 from mindroom.matrix.presence import is_user_online
 from mindroom.orchestration.runtime import log_cancelled_response
 from mindroom.tool_system.events import StreamingLifecycleSuspensionError
@@ -40,7 +40,7 @@ def _log_attempt_unwind_failure(task: asyncio.Task[Any], *, logger: structlog.st
         logger.error(
             "Response attempt task failed while unwinding forwarded cancellation",
             task_name=task.get_name(),
-            error=str(error),
+            **exception_log_fields(error),
         )
 
 
@@ -258,7 +258,10 @@ class ResponseAttemptRunner:
             except StreamingLifecycleSuspensionError:
                 raise
             except Exception as error:
-                self.deps.logger.exception("Error during response generation", error=str(error))
+                self.deps.logger.error(  # noqa: TRY400 - an exception traceback would include reply text.
+                    "Error during response generation",
+                    **exception_log_fields(error),
+                )
                 # What failed around the attempt, such as recording its Stop button, must not leave the attempt
                 # running after its span ends, where a Stop no longer reaches it.
                 if not task.done():

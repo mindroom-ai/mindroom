@@ -13,6 +13,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom import reply_lifecycle as rl
+from mindroom import response_runner
 from mindroom.ai_run_metadata import (
     build_ai_run_metadata_content,
     build_prepared_history_metadata_content,
@@ -53,8 +54,10 @@ from mindroom.reply_lifecycle import NoteKind
 from mindroom.reply_presentation import AGENT_PLACEHOLDER, TEAM_PLACEHOLDER, Presentation, decode_presentation
 from mindroom.reply_scope import SpanHandle
 from mindroom.response_sources import Owned, ResponseSources
+from mindroom.room_tree.note import with_room_tree
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.streaming import StreamCompletion, send_streaming_response
+from mindroom.thread_models import resolve_thread_model_override
 from mindroom.tool_system.events import FailedReply
 from mindroom.turn_model import resolve_turn_model
 from mindroom.turn_policy import ResponseAction
@@ -105,8 +108,10 @@ if TYPE_CHECKING:
     from mindroom.event_journal.store import EventJournalStore
     from mindroom.final_delivery import FinalDeliveryOutcome
     from mindroom.history.types import PreparedHistoryState
+    from mindroom.hooks.types import EnrichmentItem
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.response_turn import PausedAttempt
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.turn_model import ModelScope, TurnBudget, TurnModel
 
 _SOURCE = SOURCE
@@ -730,6 +735,63 @@ async def test_mid_turn_switch_thread_model_after_toolcall_updates_streaming_mod
     assert final_ai_run is not None
     assert final_ai_run["status"] == "completed"
     assert final_ai_run["model"] == large_model
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reload_during_loop", [False, True], ids=["before-loop", "during-loop"])
+async def test_immediate_switch_checks_the_config_the_model_loop_captured(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    reload_during_loop: bool,
+) -> None:
+    """A reload during preparation is visible to the loop; a later reload cannot replace its destination."""
+    switch = tool_call("thread_model", "switch-1", action="switch", model_name="large", when="after-toolcall")
+    first_attempt = calls(switch)
+    turn = await _setup_turn(
+        tmp_path,
+        monkeypatch,
+        tools=["thread_model"],
+        thread_id=_THREAD,
+        scripts={"default": [first_attempt, answer("Stayed on default.")], "large": [answer("Switched to large.")]},
+    )
+    ambient = turn.bot.config
+    loop_config = ambient.model_copy(deep=True)
+    for config in (ambient, loop_config):
+        config.agents["general"].allow_ai_tags = ["local"]
+        for model in config.models.values():
+            model.tags = ["local"]
+    loop_config.models["large"].id = "claude-reloaded"
+    turn.models["large"].identity = replace(turn.models["large"].identity, id=loop_config.models["large"].id)
+
+    async def publish_before_loop(
+        items: Sequence[EnrichmentItem],
+        context: ToolRuntimeContext,
+    ) -> tuple[EnrichmentItem, ...]:
+        assert context.config is ambient
+        turn.bot.orchestrator.config = loop_config
+        return await with_room_tree(items, context)
+
+    async def publish_during_loop() -> None:
+        # Restore the original destination: a check against the ambient config would now incorrectly accept it.
+        turn.bot.orchestrator.config = ambient.model_copy(deep=True)
+
+    monkeypatch.setattr(response_runner, "with_room_tree", publish_before_loop)
+    if reload_during_loop:
+        turn.models["default"].turns[0] = [Await(publish_during_loop), *first_attempt]
+
+    assert await turn.runner.generate_response(_plain_request(_target(thread_id=_THREAD))) == Owned()
+    active = resolve_thread_model_override(turn.bot.runtime_paths, _THREAD, config=turn.bot.config).active
+    final = _ai_run(turn.homeserver.writes[-1])
+    expected = "default" if reload_during_loop else "large"
+    assert final is not None
+    assert final["status"] == "completed"
+    assert final["model"] == model_payload(loop_config, expected)
+    assert len(turn.models["large"].requests) == (0 if reload_during_loop else 1)
+    if reload_during_loop:
+        assert not active
+    else:
+        assert active["general"] == "large"
 
 
 @pytest.mark.asyncio

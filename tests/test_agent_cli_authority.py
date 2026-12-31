@@ -53,6 +53,7 @@ from tests.access_schema_support import (
     with_responder_access,
 )
 from tests.authorization_helpers import make_test_tool_runtime_context
+from tests.bot_helpers import _matrix_room
 from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a pytest fixture
     agent_cli_api,
     settled_receipt,
@@ -83,6 +84,7 @@ def _runtime_context(tmp_path: Path, *, cli_registry: TurnToolRegistry | None = 
         env_path=tmp_path / ".env",
         storage_root=tmp_path / "storage",
         control_state_root=tmp_path / "control",
+        process_env={"MATRIX_HOMESERVER": "https://example.test"},
     )
     config = bind_runtime_paths(
         Config(
@@ -95,18 +97,21 @@ def _runtime_context(tmp_path: Path, *, cli_registry: TurnToolRegistry | None = 
     orchestrator = None
     if cli_registry is not None:
         orchestrator = SimpleNamespace(config=config, agent_cli_registry=cli_registry, budgets=None)
+    room_id, requester = "!room-a:example.test", "@alice:example.test"
+    account = "@mindroom_helper:example.test"
+    room = _matrix_room(room_id, account, user_ids=(account, requester))
     return replace(
         make_test_tool_runtime_context(
             agent_name="helper",
             target=MessageTarget(
-                room_id="!room-a:example.test",
+                room_id=room_id,
                 source_thread_id="$thread:example.test",
                 resolved_thread_id="$thread:example.test",
                 reply_to_event_id="$reply:example.test",
                 session_id="session-1",
             ),
-            requester_id="@alice:example.test",
-            client=SimpleNamespace(),
+            requester_id=requester,
+            client=SimpleNamespace(user_id=account, rooms={room_id: room}),
             config=config,
             runtime_paths=runtime_paths_for(config),
             relations=make_relation_lookup(),

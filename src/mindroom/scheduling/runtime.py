@@ -9,6 +9,7 @@ waits through its owner's restarts and never uses a client that a stop closed.
 from __future__ import annotations
 
 import asyncio
+import sys
 import weakref
 from contextlib import asynccontextmanager, contextmanager, nullcontext
 from contextvars import Context
@@ -21,11 +22,16 @@ import nio
 from aiohttp import ClientError
 
 from mindroom.approval import manager as approval_manager
+from mindroom.authorization import discover_responders_from_cached_room
+from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.entity_resolution import entity_identity_registry, owner_matrix_id
+from mindroom.event_journal.identity import agent_of_principal, journal_principal_id, matrix_user_of_principal
+from mindroom.event_journal.models import EventKind
 from mindroom.failure_text import failure_text
 from mindroom.legacy_thread_tags import prepare_thread_tag_upgrade
 from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.matrix.mentions import parse_mentions_in_text
+from mindroom.matrix.room_membership import cached_joined_member_ids
 from mindroom.matrix_content_keys import (
     SCHEDULED_SLOT_EVENT_TYPE,
     SCHEDULED_TASK_EVENT_TYPE,
@@ -56,6 +62,7 @@ from mindroom.scheduling.tasks import (
     task_records,
     withdraw_scheduled_call,
 )
+from mindroom.thread_utils import analyze_message_mentions
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Coroutine, Iterator, Mapping
@@ -65,8 +72,10 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.entity_resolution import EntityIdentityRegistry
+    from mindroom.event_journal.journal_rows import QueuedScheduledWake
     from mindroom.event_journal.models import RoomMembershipPosition
     from mindroom.event_journal.scheduled_approvals import ScheduledApprovalArmState
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.hooks.registry import HookRegistryLifetime
     from mindroom.scheduling.recurring_schedule import RecurringOccurrence
     from mindroom.scheduling.tasks import ScheduledTaskRecord, ScheduledWorkflow
@@ -90,6 +99,15 @@ _OWNER_REMOVED_REASON = "Schedule failed because its agent was removed."
 _RESTORE_IO_ERRORS = (ClientError, OSError, nio.LocalProtocolError)
 
 
+def _journal_operational_errors() -> tuple[type[Exception], ...]:
+    # PostgreSQL's optional driver is already loaded if the bound store raised one of its errors.
+    if "psycopg" in sys.modules:
+        from psycopg import OperationalError as PostgresOperationalError  # noqa: PLC0415
+
+        return (OperationalError, PostgresOperationalError)
+    return (OperationalError,)
+
+
 def _ancient(workflow: ScheduledWorkflow) -> bool:
     return (
         workflow.schedule_type == "once"
@@ -108,6 +126,7 @@ class ScheduledTaskRuntime:
     # The hook registry schedule:fired hooks run under; runners outlive their owners' restarts, so it ends with this
     # runtime's stop rather than with any bot generation.
     hooks: HookRegistryLifetime
+    event_journal: Callable[[], EventJournalStore] | None = None
     _runners: dict[str, tuple[_TaskRunner, asyncio.Task[None]]] = field(default_factory=dict, init=False)
     _recoveries: dict[asyncio.Task[None], AgentBot] = field(default_factory=dict, init=False)
     # Bots that are stopping; a replacement bot is a new object and is never fenced.
@@ -835,7 +854,8 @@ class _TaskRunner:
             sender=sender,
             room_id=self.room_id,
             task_id=self.execution_id,
-            workflow_json=workflow.model_dump_json(),
+            # An overlap policy edit must retain the cursor and any prepared delivery.
+            workflow_json=workflow.model_dump_json(exclude={"skip_if_running"}),
             cron=cron,
             now=now,
             grace_seconds=self.runtime.config_provider().scheduler_catch_up_grace_seconds,
@@ -891,6 +911,55 @@ class _TaskRunner:
             # A selected cron remains due across this wait, even when catch-up is disabled.
             waited = True
             await asyncio.sleep(_TASK_STATE_POLL_INTERVAL_SECONDS)
+
+    async def _has_pending_wake(self, journal: EventJournalStore, *, sender: AgentBot) -> bool:
+        config, paths = self.runtime.config_provider(), self.runtime.runtime_paths
+        current_ids = entity_identity_registry(config, paths).current_ids
+        owner = current_ids.get(self.owner)
+        owner_sender = (
+            owner.full_id
+            if owner is not None and sender.client is not None and sender.client.user_id == owner.full_id
+            else None
+        )
+        evidence = await journal.scheduled_wake_evidence(
+            room_id=self.room_id,
+            task_id=self.execution_id,
+            principal_ids=tuple(journal_principal_id(name, user.full_id) for name, user in current_ids.items()),
+            owner_sender=owner_sender,
+        )
+        return evidence.owned or any(self._has_clear_queued_recipient(wake, config) for wake in evidence.queued)
+
+    def _has_clear_queued_recipient(self, wake: QueuedScheduledWake, config: Config) -> bool:
+        name, user_id = agent_of_principal(wake.principal_id), matrix_user_of_principal(wake.principal_id)
+        recipient = self.runtime._ready_bot(name)
+        if recipient is None or name == ROUTER_AGENT_NAME:
+            return False
+        client = recipient.client
+        if client is None or client.user_id != user_id:
+            return False
+        room = client.rooms.get(self.room_id)
+        if room is None or user_id not in cached_joined_member_ids(room):
+            return False
+        ingress = recipient.ingress_validator
+        if wake.kind == EventKind.ROUTE:
+            # As on replay, trust the managed sender, not the sender's current steward role.
+            return ingress.sender_is_trusted_for_ingress_metadata(wake.sender)
+        paths = self.runtime.runtime_paths
+        mentions = analyze_message_mentions(wake.source, None, config, paths, room=room, trust_skip_mentions=True)
+        if mentions.raw_mentioned_agents:
+            clear = [agent.full_id for agent in mentions.raw_mentioned_agents] == [user_id]
+        elif mentions.has_non_agent_mentions:
+            clear = False
+        elif name in config.agents and wake.sender == user_id:
+            clear = True
+        else:
+            responders, discovery_complete = discover_responders_from_cached_room(room, config, paths)
+            clear = discovery_complete and [responder.full_id for responder in responders] == [user_id]
+        if not clear:
+            return False
+        # A bot posting a human's schedule is not a self-echo. Use the admitted requester's lane identity.
+        facts = ingress.classify_source(wake.sender, wake.source, room_id=self.room_id)
+        return not facts.contact_refused and facts.lane_requester_id != user_id
 
     async def _execute(
         self,
@@ -969,6 +1038,40 @@ class _TaskRunner:
                     return
             await asyncio.sleep(_OWNER_POLL_INTERVAL_SECONDS)
 
+    async def _run_due_cron(self, task: ScheduledTaskRecord, occurrence: RecurringOccurrence) -> bool:
+        """Return whether the selected occurrence can advance, even after a transient journal outage."""
+        journal = self.runtime.event_journal
+        while True:
+            sender = await self._wait_until_due(task, occurrence.checkpoint.next_run_at)
+            if sender is None or sender == "expired":
+                return False
+            if journal is None or not task.workflow.skip_if_running or occurrence.checkpoint.prepared is not None:
+                break
+            try:
+                overlap = await self._has_pending_wake(journal(), sender=sender)
+            except _journal_operational_errors():
+                logger.warning("scheduled_overlap_probe_unavailable", task_id=self.task_id, exc_info=True)
+                await asyncio.sleep(_TASK_STATE_POLL_INTERVAL_SECONDS)
+                continue  # Retry the selected tick without reapplying the restart catch-up window.
+            if not _same_task_version(task, await self._runnable_task()):
+                return False
+            if self.runtime._ready_bot(self.owner) is not sender:
+                continue
+            if overlap:
+                logger.info(
+                    "recurring_schedule_skipped_pending_wake",
+                    task_id=self.task_id,
+                    scheduled_at=occurrence.checkpoint.next_run_at.isoformat(),
+                )
+                return True
+            break
+
+        outcome = await self._execute(task.workflow, occurrence, sender=sender)
+        if outcome.status in {"retry", "held"}:
+            await asyncio.sleep(_TASK_STATE_POLL_INTERVAL_SECONDS)
+            return False
+        return True
+
     async def run_cron(self, workflow: ScheduledWorkflow) -> None:
         """Run a recurring task based on its cron schedule.
 
@@ -998,13 +1101,7 @@ class _TaskRunner:
                     except RecurringCheckpointUnavailableError:
                         await asyncio.sleep(_TASK_STATE_POLL_INTERVAL_SECONDS)
                         continue
-                    sender = await self._wait_until_due(latest_task, occurrence.checkpoint.next_run_at)
-                    if sender is None or sender == "expired":
-                        continue
-
-                    outcome = await self._execute(workflow, occurrence, sender=sender)
-                    if outcome.status in {"retry", "held"}:
-                        await asyncio.sleep(_TASK_STATE_POLL_INTERVAL_SECONDS)
+                    if not await self._run_due_cron(latest_task, occurrence):
                         continue
                     await complete_recurring_occurrence(
                         occurrence,
