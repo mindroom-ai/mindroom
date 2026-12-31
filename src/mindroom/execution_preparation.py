@@ -53,7 +53,7 @@ from mindroom.matrix_content_keys import (
 )
 from mindroom.media_inputs import MediaInputs
 from mindroom.memory.prompting import strip_user_turn_time_prefix
-from mindroom.prompt_message_tags import render_msg_tag
+from mindroom.prompt_message_tags import render_current_prompt, render_msg_tag
 from mindroom.reply_presentation import (
     PROGRESS_PLACEHOLDER,
     TEAM_PROGRESS_PLACEHOLDER,
@@ -61,7 +61,6 @@ from mindroom.reply_presentation import (
     is_interrupted_partial_reply,
 )
 from mindroom.run_metadata_keys import APPROVAL_REPLAY_BOUND_RUN_METADATA_KEY
-from mindroom.timestamp_formatting import format_timestamp_ms
 from mindroom.timing import mark_pipeline_timing, start_first_model_preparation, timed
 from mindroom.token_counting.requests import file_tokens_within_budget
 from mindroom.tool_system.context_scope import turn_disallows_tools
@@ -92,14 +91,12 @@ __all__ = [
     "PreparedExecutionContext",
     "ThreadHistoryRenderLimits",
     "prepare_execution_context",
-    "render_current_prompt",
     "render_prepared_messages_text",
     "restore_prepared_history",
     "transient_turn_messages",
 ]
 
 _NO_MEMBER_DISPLAY_NAMES: Mapping[str, str] = MappingProxyType({})
-
 _IN_PROGRESS_REPLY_LABEL = "You (reply still streaming)"
 _HOOK_OUTPUT_LABEL = "[posted automatically by hook {hook_source}, not written by you or any agent]"
 # Claims about who wrote a message; only MindRoom's own accounts may make them.
@@ -388,70 +385,6 @@ def _messages_with_capped_context(
     return newest_from(high)
 
 
-def render_current_prompt(
-    prompt: str,
-    *,
-    config: Config,
-    timezone: str,
-    sender_id: str | None,
-    timestamp_ms: float | None,
-    event_id: str | None,
-    structured: bool,
-    member_display_names: Mapping[str, str],
-    handoff_requester: str | None = None,
-    sent_by_you: bool = False,
-) -> str:
-    """Render the current user message with the same attribution for live requests and saved workflow replies."""
-    if sender_id is None:
-        return prompt
-    block = (
-        prompt
-        if structured
-        else render_msg_tag(
-            sender=sender_id,
-            body=prompt,
-            event_id=event_id,
-            ts=format_timestamp_ms(timestamp_ms, timezone=timezone),
-            display_name=member_display_names.get(sender_id),
-            requester_id=handoff_requester,
-            sent_by_you=sent_by_you,
-        )
-    )
-    return f"{config.get_prompt('CURRENT_MESSAGE_PROMPT_INTRO')}{block}"
-
-
-def _messages_with_current_prompt(
-    prompt: str,
-    *,
-    context_messages: Sequence[Message] = (),
-    transient_context_messages: Sequence[Message] = (),
-    prompt_meta: MessageMeta = EMPTY_META,
-    current_sender_id: str | None = None,
-    current_timestamp_ms: float | None = None,
-    current_event_id: str | None = None,
-    current_prompt_is_structured: bool = False,
-    config: Config,
-    timezone: str,
-    member_display_names: Mapping[str, str] = _NO_MEMBER_DISPLAY_NAMES,
-) -> TurnMessages:
-    """Return the canonical live turn: its context messages, the current user prompt, and its transient context."""
-    current_prompt = render_current_prompt(
-        prompt,
-        config=config,
-        timezone=timezone,
-        sender_id=current_sender_id,
-        timestamp_ms=current_timestamp_ms,
-        event_id=current_event_id,
-        structured=current_prompt_is_structured,
-        member_display_names=member_display_names,
-    )
-    return TurnMessages(
-        prompt=Message(role="user", content=current_prompt, meta=prompt_meta),
-        context=tuple(deepcopy(message) for message in context_messages),
-        transient=tuple(deepcopy(message) for message in transient_context_messages),
-    )
-
-
 def transient_turn_messages(ctx: ResponseTurnContext, standing: str) -> tuple[Message, ...]:
     """Place standing context before the runtime's separate turn-start messages."""
     stem = (Message(role="user", content=standing, is_turn_context=True),) if standing else ()
@@ -464,22 +397,15 @@ def render_prepared_messages_text(messages: Sequence[Message]) -> str:
 
 
 def _build_unseen_context_messages(
-    prompt: str,
+    turn: TurnMessages,
     thread_history: Sequence[ResolvedVisibleMessage],
     *,
-    transient_context_messages: Sequence[Message],
-    prompt_meta: MessageMeta = EMPTY_META,
     seen_event_ids: set[str],
     current_event_id: str,
     active_event_ids: Collection[str],
     response_sender_id: str | None,
-    current_sender_id: str | None,
     member_display_names: Mapping[str, str],
-    current_timestamp_ms: float | None,
-    prompt_event_id: str | None,
-    current_prompt_is_structured: bool,
     config: Config,
-    timezone: str,
     attachment_context: _ThreadAttachmentContext | None,
 ) -> tuple[TurnMessages, list[str]]:
     """Return the canonical turn for unseen thread context plus the current prompt, and the unseen event ids."""
@@ -504,19 +430,7 @@ def _build_unseen_context_messages(
             *context_messages,
         )
     return (
-        _messages_with_current_prompt(
-            prompt,
-            context_messages=context_messages,
-            transient_context_messages=transient_context_messages,
-            prompt_meta=prompt_meta,
-            current_sender_id=current_sender_id,
-            current_timestamp_ms=current_timestamp_ms,
-            current_event_id=prompt_event_id,
-            current_prompt_is_structured=current_prompt_is_structured,
-            config=config,
-            timezone=timezone,
-            member_display_names=member_display_names,
-        ),
+        replace(turn, context=context_messages),
         _get_unseen_event_ids_for_metadata(
             unseen_messages,
             in_progress_event_ids=in_progress_event_ids,
@@ -525,19 +439,12 @@ def _build_unseen_context_messages(
 
 
 def _build_thread_history_messages(
-    prompt: str,
+    turn: TurnMessages,
     thread_history: Sequence[ResolvedVisibleMessage] | None,
     *,
-    transient_context_messages: Sequence[Message],
-    prompt_meta: MessageMeta = EMPTY_META,
     response_sender_id: str | None,
-    current_sender_id: str | None,
     member_display_names: Mapping[str, str],
-    current_timestamp_ms: float | None,
-    current_event_id: str | None,
-    current_prompt_is_structured: bool,
     config: Config,
-    timezone: str,
     max_messages: int | None,
     max_message_length: int | None,
     missing_sender_label: str | None,
@@ -549,20 +456,7 @@ def _build_thread_history_messages(
     """Return the canonical turn for fallback full-thread replay."""
 
     def with_context(context_messages: Sequence[Message] = ()) -> TurnMessages:
-        turn = _messages_with_current_prompt(
-            prompt,
-            context_messages=context_messages,
-            transient_context_messages=transient_context_messages,
-            prompt_meta=prompt_meta,
-            current_sender_id=current_sender_id,
-            current_timestamp_ms=current_timestamp_ms,
-            current_event_id=current_event_id,
-            current_prompt_is_structured=current_prompt_is_structured,
-            config=config,
-            timezone=timezone,
-            member_display_names=member_display_names,
-        )
-        return _with_prompt_note(turn, prompt_note)
+        return _with_prompt_note(replace(turn, context=tuple(context_messages)), prompt_note)
 
     if not thread_history:
         return with_context()
@@ -952,15 +846,29 @@ async def prepare_execution_context(  # noqa: PLR0915 - time the actual await bo
     )
     attachment_context = _ThreadAttachmentContext(storage_path=runtime_paths.storage_root, room_id=ctx.room_id)
     # Outside Matrix no message has a sender to name; a restored prompt is already rendered.
-    current_sender_id = (
-        None if ctx.outside_matrix or ctx.stored_turn_context is not None else ctx.current_sender_id or ctx.requester_id
+    current_prompt = (
+        prompt
+        if ctx.outside_matrix or ctx.stored_turn_context is not None
+        else render_current_prompt(
+            prompt,
+            intro=config.get_prompt("CURRENT_MESSAGE_PROMPT_INTRO"),
+            timezone=timezone,
+            sender_id=ctx.current_sender_id,
+            requester_id=ctx.requester_id,
+            handoff_author_id=ctx.handoff_author_id,
+            response_sender_id=ctx.response_sender_id,
+            timestamp_ms=ctx.current_timestamp_ms,
+            event_id=ctx.reply_to_event_id,
+            structured=ctx.current_prompt_is_structured,
+            member_display_names=ctx.member_display_names,
+        )
     )
-    handoff_prompt = ctx.render_handoff_prompt(prompt, timezone=timezone)
-    prompt = handoff_prompt or prompt
-    current_prompt_is_structured = ctx.current_prompt_is_structured or handoff_prompt is not None
+    base_turn = TurnMessages(
+        prompt=Message(role="user", content=current_prompt, meta=ctx.prompt_meta),
+        transient=tuple(deepcopy(message) for message in transient_context_messages),
+    )
     thread_history = _without_untrusted_authorship_claims(ctx.thread_history, config, runtime_paths)
-    current_event_id = ctx.reply_to_event_id
-    history_boundary_event_id = ctx.history_boundary_event_id or current_event_id
+    history_boundary_event_id = ctx.history_boundary_event_id or ctx.reply_to_event_id
     # The prompt already holds a route's named messages; the current one stays as the history's boundary.
     held = set(ctx.prompt_source_event_ids) - {history_boundary_event_id}
     thread_history = thread_history and [message for message in thread_history if message.event_id not in held]
@@ -982,33 +890,15 @@ async def prepare_execution_context(  # noqa: PLR0915 - time the actual await bo
     def turn_messages(seen_event_ids: set[str]) -> tuple[TurnMessages, list[str]]:
         """Return the turn, with the thread's unseen context when it has a history boundary, and the unseen ids."""
         if not (history_boundary_event_id and thread_history):
-            return _messages_with_current_prompt(
-                prompt,
-                transient_context_messages=transient_context_messages,
-                prompt_meta=ctx.prompt_meta,
-                current_sender_id=current_sender_id,
-                current_timestamp_ms=ctx.current_timestamp_ms,
-                current_event_id=current_event_id,
-                current_prompt_is_structured=current_prompt_is_structured,
-                config=config,
-                timezone=timezone,
-                member_display_names=ctx.member_display_names,
-            ), []
+            return base_turn, []
         return _build_unseen_context_messages(
-            prompt,
+            base_turn,
             thread_history,
-            transient_context_messages=transient_context_messages,
-            prompt_meta=ctx.prompt_meta,
             seen_event_ids=seen_event_ids,
             current_event_id=history_boundary_event_id,
             active_event_ids=ctx.active_event_ids,
             response_sender_id=response_sender_id,
-            current_sender_id=current_sender_id,
-            current_timestamp_ms=ctx.current_timestamp_ms,
-            prompt_event_id=current_event_id,
-            current_prompt_is_structured=current_prompt_is_structured,
             config=config,
-            timezone=timezone,
             attachment_context=attachment_context,
             member_display_names=ctx.member_display_names,
         )
@@ -1098,17 +988,10 @@ async def prepare_execution_context(  # noqa: PLR0915 - time the actual await bo
         # Fitting the thread to the budget counts it repeatedly, so it runs in a worker thread.
         final_messages = await asyncio.to_thread(
             _build_thread_history_messages,
-            prompt,
+            base_turn,
             fallback_thread_history,
-            transient_context_messages=transient_context_messages,
-            prompt_meta=ctx.prompt_meta,
             response_sender_id=response_sender_id,
-            current_sender_id=current_sender_id,
-            current_timestamp_ms=ctx.current_timestamp_ms,
-            current_event_id=current_event_id,
-            current_prompt_is_structured=current_prompt_is_structured,
             config=config,
-            timezone=timezone,
             max_messages=render_limits.max_messages,
             max_message_length=render_limits.max_message_length,
             missing_sender_label=render_limits.missing_sender_label,

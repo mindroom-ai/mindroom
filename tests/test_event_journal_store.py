@@ -7351,7 +7351,7 @@ class TestApprovalContinuations:
         continuation = self.continuation()
         origin = replace(
             continuation.origin,
-            handoff_author_id="@mindroom_research:localhost",
+            _handoff_author_id="@mindroom_research:localhost",
         )
         await paused_for_approval(alice, replace(continuation, origin=origin))
 

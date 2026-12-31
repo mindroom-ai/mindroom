@@ -1040,7 +1040,6 @@ visibility = [
 path = "mindroom.response_turn"
 depends_on = [
     "mindroom.prompt_message_tags",
-    "mindroom.timestamp_formatting",
     "mindroom.hooks.enrichment",
     "mindroom.media_inputs",
     "mindroom.approval.placement",
@@ -5869,7 +5868,6 @@ depends_on = [
     "mindroom.matrix.client_visible_messages",
     "mindroom.matrix.event_types",
     "mindroom.prompt_message_tags",
-    "mindroom.timestamp_formatting",
     "mindroom.tool_system.events",
     "mindroom.token_counting.requests",
     "mindroom.attachments.storage",
@@ -7045,7 +7043,7 @@ expose = [
 path = "mindroom.reply_turn.workflow"
 depends_on = [
     "mindroom.config.resolution",
-    "mindroom.execution_preparation",
+    "mindroom.prompt_message_tags",
     "mindroom.llm",
     "mindroom.logging_config",
     "mindroom.workflow_runs.start",
@@ -7703,12 +7701,11 @@ visibility = ["mindroom.reply_turn.enrichment"]
 path = "mindroom.timestamp_formatting"
 depends_on = []
 visibility = [
-    "mindroom.response_turn",
+    "mindroom.prompt_message_tags",
     "mindroom.commands.now_command",
     "mindroom.reply_turn.enrichment",
     "mindroom.bot",
     "mindroom.edit_regenerator",
-    "mindroom.execution_preparation",
     "mindroom.listening.turn",
     "mindroom.turn_record",
     "mindroom.turns.dispatch",
@@ -7719,9 +7716,10 @@ visibility = [
 
 [[modules]]
 path = "mindroom.prompt_message_tags"
-depends_on = []
+depends_on = ["mindroom.timestamp_formatting"]
 visibility = [
     "mindroom.response_turn",
+    "mindroom.reply_turn.workflow",
     "mindroom.history.redacted_messages",
     "mindroom.execution_preparation",
     "mindroom.history.interrupted_replay",
@@ -18025,6 +18023,7 @@ visibility = ["mindroom.response_runner"]
 path = "mindroom.judgment.conversation"
 depends_on = [
     "mindroom.constants",
+    "mindroom.dispatch_source",
     "mindroom.entity_resolution",
     "mindroom.judgment.state",
     "mindroom.matrix.sidecar_content",

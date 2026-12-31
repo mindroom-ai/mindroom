@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from mindroom.constants import ATTACHMENT_IDS_KEY, ORIGINAL_SENDER_KEY
+from mindroom.dispatch_source import is_sender_authored_handoff
 from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.judgment.state import JudgmentMessage
 from mindroom.matrix.sidecar_content import holds_unresolved_sidecar
@@ -76,9 +77,13 @@ def conversation_context_before_sources(
             return None
         role = "user"
         if message.sender in internal_senders:
-            # A relay speaks for its original author: a person, MindRoom's internal user (a requester), or an agent.
+            # A relay quotes its original author; a named handoff is written by the sending agent.
             author = message.content.get(ORIGINAL_SENDER_KEY)
-            if not author or (isinstance(author, str) and author in agent_senders):
+            if (
+                not author
+                or (isinstance(author, str) and author in agent_senders)
+                or (message.sender in agent_senders and is_sender_authored_handoff(message.content))
+            ):
                 role = "assistant"
         context.append(JudgmentMessage(role, text))
     return None

@@ -46,12 +46,12 @@ from mindroom.dispatch_source import (
     source_kind_bypasses_coalescing,
 )
 from mindroom.event_journal.approval_signals import PausedReply
-from mindroom.execution_preparation import _messages_with_current_prompt
 from mindroom.matrix.segmented_messages import SEGMENT_COUNT_KEY
 from mindroom.matrix_content_keys import DURABLE_DELIVERY_ID_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn import MidTurnGate, MidTurnMode, MidTurnOutcome
 from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY
+from mindroom.prompt_message_tags import render_current_prompt
 from mindroom.response_lifecycle import QueuedHumanNoticeReservation, ResponseLifecycleCoordinator
 from mindroom.runtime_shutdown import SYNC_RESTART_SHUTDOWN
 from mindroom.timestamp_formatting import format_timestamp_ms
@@ -561,16 +561,15 @@ def test_tagged_coalesced_prompt_is_safe_inside_current_message_wrapper() -> Non
         timestamp_formatter=lambda timestamp_ms: format_timestamp_ms(timestamp_ms, timezone="America/Los_Angeles"),
     )
 
-    messages = _messages_with_current_prompt(
+    content = render_current_prompt(
         batch.event.body,
-        current_sender_id="@alice:localhost",
-        current_timestamp_ms=1_774_019_760_000,
-        current_prompt_is_structured=batch.current_prompt_is_structured,
-        config=Config(),
+        requester_id="@alice:localhost",
+        timestamp_ms=1_774_019_760_000,
+        structured=batch.current_prompt_is_structured,
+        intro=Config().get_prompt("CURRENT_MESSAGE_PROMPT_INTRO"),
         timezone="America/Los_Angeles",
-    ).in_request_order()
-
-    content = messages[0].content
+        member_display_names={},
+    )
     assert content == (
         "Current message:\n"
         "The user sent the following messages in quick succession. "
@@ -597,16 +596,15 @@ def test_structured_coalesced_prompt_with_model_tail_is_not_wrapped() -> None:
         "Attachment context:\n- file.txt"
     )
 
-    messages = _messages_with_current_prompt(
+    content = render_current_prompt(
         prompt,
-        current_sender_id="@alice:localhost",
-        current_timestamp_ms=1_774_019_760_000,
-        current_prompt_is_structured=True,
-        config=Config(),
+        requester_id="@alice:localhost",
+        timestamp_ms=1_774_019_760_000,
+        structured=True,
+        intro=Config().get_prompt("CURRENT_MESSAGE_PROMPT_INTRO"),
         timezone="America/Los_Angeles",
-    ).in_request_order()
-
-    content = messages[0].content
+        member_display_names={},
+    )
     assert content == f"Current message:\n{prompt}"
     assert '<msg from="@alice:localhost"' not in content
 

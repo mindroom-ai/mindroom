@@ -222,7 +222,7 @@ async def _prepare_rerun(  # noqa: C901, PLR0911 - one status per refusal
             agent_name=agent,
             origin=replace(
                 IngressFacts(sender, "rerun", requester, restrictions=presentation.turn_restrictions).origin,
-                handoff_author_id=presentation.handoff_author_id,
+                _handoff_author_id=presentation.handoff_author_id,
             ),
         ),
         # A synthetic source belongs only to this reply. Neither the original sources nor the reaction journal

@@ -908,7 +908,7 @@ class ResponseRunner:
             placeholder=TEAM_PLACEHOLDER if history_scope.kind == "team" else AGENT_PLACEHOLDER,
             show_tool_calls=self._show_tool_calls(),
             turn_restrictions=request.response_envelope.origin.restrictions,
-            handoff_author_id=request.response_envelope.origin.handoff_author_id,
+            handoff_author_id=request.response_envelope.origin._handoff_author_id,
             driving_edit_id=request.response_envelope.source_event_id if request.edit_regeneration else None,
             existing_event_id=request.existing_event_id,
             interactive_span_id=request.interactive_span_id,
@@ -1386,9 +1386,8 @@ class ResponseRunner:
             recovered_model_calls=request.recovered_model_calls,
             owner_run=request.owner_run,
             current_sender_id=request.response_envelope.origin.speaker_id,
-            handoff_recipient_id=(
-                self.deps.matrix_full_id if request.response_envelope.origin.handoff_author_id is not None else None
-            ),
+            handoff_author_id=request.response_envelope.origin._handoff_author_id,
+            response_sender_id=self.deps.matrix_full_id,
             history_boundary_event_id=request.history_boundary_event_id,
             prompt_source_event_ids=request.prompt_source_event_ids,
             member_display_names=merge_fork_parent_display_names(

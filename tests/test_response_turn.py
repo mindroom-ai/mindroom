@@ -857,7 +857,7 @@ def test_external_cancel_before_prepare_builds_fallback_metadata(
     with pytest.raises(asyncio.CancelledError):
         _run_turn(
             _streamed(_attempt),
-            ctx=_ctx(current_sender_id="@research:hs", handoff_recipient_id="@helper:hs"),
+            ctx=_ctx(handoff_author_id="@research:hs", response_sender_id="@helper:hs"),
         )
 
     [(run_id, snapshot)] = persisted

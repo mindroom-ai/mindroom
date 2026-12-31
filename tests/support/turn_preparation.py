@@ -32,6 +32,7 @@ from mindroom.history.types import (
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
+from mindroom.prompt_message_tags import render_current_prompt
 from mindroom.response_turn import ResponseTurnContext
 from tests.fakes.scripted_model import estimate_only_model
 
@@ -69,24 +70,33 @@ async def prepare_agent_and_prompt_for_test(
 def build_unseen_context_messages_for_test(
     prompt: str,
     thread_history: Sequence[ResolvedVisibleMessage],
+    *,
+    current_sender_id: str | None = None,
+    prompt_event_id: str | None = None,
+    current_prompt_is_structured: bool = False,
+    config: Config,
     **options: Any,  # noqa: ANN401
 ) -> "tuple[TurnMessages, list[str]]":
-    """Build one turn's unseen thread context through ``_build_unseen_context_messages`` with a plain reply's options.
-
-    ``options`` names the options a test sets; the others take the values a thread reply without a sender, display
-    names, timestamp, transient context, or attachments passes, in UTC.
-    """
-    turn_options: dict[str, Any] = {
-        "transient_context_messages": (),
-        "current_sender_id": None,
-        "member_display_names": {},
-        "current_timestamp_ms": None,
-        "prompt_event_id": None,
-        "current_prompt_is_structured": False,
-        "timezone": "UTC",
-        "attachment_context": None,
-    }
-    return _build_unseen_context_messages(prompt, thread_history, **(turn_options | options))
+    """Build a plain turn with the unseen messages before its current Matrix event."""
+    turn = TurnMessages(
+        prompt=Message(
+            role="user",
+            content=render_current_prompt(
+                prompt,
+                requester_id=current_sender_id,
+                event_id=prompt_event_id,
+                structured=current_prompt_is_structured,
+                member_display_names={},
+                intro=config.get_prompt("CURRENT_MESSAGE_PROMPT_INTRO"),
+            ),
+        ),
+    )
+    return _build_unseen_context_messages(
+        turn,
+        thread_history,
+        config=config,
+        **({"member_display_names": {}, "attachment_context": None} | options),
+    )
 
 
 def request_frame(

@@ -27,9 +27,10 @@ from mindroom.config.judgment_resolution import mid_turn, mid_turn_judgment
 from mindroom.config.main import Config
 from mindroom.config.mid_turn import MidTurnConfig
 from mindroom.config.models import BackgroundToolJobsConfig
-from mindroom.constants import ATTACHMENT_IDS_KEY, MID_TURN_MODE_KEY, ORIGINAL_SENDER_KEY
+from mindroom.constants import ATTACHMENT_IDS_KEY, MID_TURN_MODE_KEY, ORIGINAL_SENDER_KEY, SOURCE_KIND_KEY
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.custom_tools.job import JobTools
+from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
 from mindroom.history.request_messages import build_resume_request
 from mindroom.judgment.conversation import conversation_context_before_sources
@@ -37,6 +38,7 @@ from mindroom.judgment.state import MAX_REQUEST_BYTES, JudgmentMessage
 from mindroom.judgment.typesafe import _PINNED_MODEL
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.matrix_content_keys import SENDER_AUTHORED_HANDOFF_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn import (
     MidTurnGate,
@@ -1114,13 +1116,19 @@ def test_traced_agent_reply_reaches_the_judge_with_tool_tags(tmp_path: Path, mon
 
 
 def test_relayed_messages_keep_their_original_author_role(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A thread move copy of an agent reply stays an assistant turn; a relayed person or the internal user stays a user."""
+    """Agent handoffs and copied agent replies are assistant history; actual human relays remain user history."""
     agents = {"@mindroom_router:localhost", "@mindroom_research:localhost"}
     monkeypatch.setattr(
         "mindroom.judgment.conversation.current_internal_sender_ids",
         lambda *_: frozenset({*agents, "@mindroom_user:localhost"}),
     )
     monkeypatch.setattr("mindroom.judgment.conversation.mindroom_user_id", lambda *_: "@mindroom_user:localhost")
+    handoff_content = {
+        "msgtype": "m.text",
+        ORIGINAL_SENDER_KEY: "@alice:localhost",
+        SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+        SENDER_AUTHORED_HANDOFF_KEY: True,
+    }
     history = [
         make_visible_message(
             sender="@mindroom_router:localhost",
@@ -1140,6 +1148,18 @@ def test_relayed_messages_keep_their_original_author_role(tmp_path: Path, monkey
             event_id="$automation",
             content={"msgtype": "m.text", ORIGINAL_SENDER_KEY: "@mindroom_user:localhost"},
         ),
+        make_visible_message(
+            sender="@mindroom_research:localhost",
+            body="Verify the date",
+            event_id="$handoff",
+            content=handoff_content,
+        ),
+        make_visible_message(
+            sender="@bob:localhost",
+            body="My own request",
+            event_id="$forged",
+            content=handoff_content,
+        ),
         make_visible_message(body="Continue", event_id="$source"),
     ]
     assert conversation_context_before_sources(
@@ -1152,6 +1172,8 @@ def test_relayed_messages_keep_their_original_author_role(tmp_path: Path, monkey
         JudgmentMessage("user", "Find the release notes"),
         JudgmentMessage("assistant", "I found the release notes."),
         JudgmentMessage("user", "Daily: check the open PRs"),
+        JudgmentMessage("assistant", "Verify the date"),
+        JudgmentMessage("user", "My own request"),
     )
 
 

@@ -77,8 +77,8 @@ class TurnOrigin:
     automation_origin: str | None = None
     restrictions: TurnRestrictions = field(default_factory=TurnRestrictions)
     silent: bool = False
-    # Presentation only; the handoff retains the relay's requester and policy.
-    handoff_author_id: str | None = None
+    # Verified presentation data, not a dispatch-policy input or a plugin constructor parameter.
+    _handoff_author_id: str | None = field(default=None, kw_only=True, repr=False)
     # Matrix ingress verified this one direct physical author for the whole turn.
     _human_authored: bool = field(default=False, kw_only=True, repr=False)
 
@@ -115,7 +115,7 @@ class TurnOrigin:
     @property
     def speaker_id(self) -> str | None:
         """Return the sender the model reads as the message's author when that is not the requester."""
-        return self.handoff_author_id or (
+        return self._handoff_author_id or (
             self.transport_sender_id if self.acts_for_requester else self.acting_sender_id
         )
 
@@ -205,7 +205,7 @@ def classify_turn_origin(
         ),
         restrictions=restrictions if restrictions is not None else TurnRestrictions(),
         silent=silent and sender_kind is SenderKind.MANAGED_ENTITY,
-        handoff_author_id=handoff_author_id,
+        _handoff_author_id=handoff_author_id,
     )
 
 

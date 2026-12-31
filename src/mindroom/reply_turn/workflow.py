@@ -9,11 +9,11 @@ from typing import TYPE_CHECKING
 
 from mindroom.cancellation import current_task_is_process_shutdown
 from mindroom.config.resolution import entity_timezone
-from mindroom.execution_preparation import render_current_prompt
 from mindroom.history.interrupted_replay import persist_interrupted_replay_snapshot
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.logging_config import get_logger
+from mindroom.prompt_message_tags import render_current_prompt
 from mindroom.redaction import redact_sensitive_text
 from mindroom.response_turn import build_matrix_run_metadata
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
@@ -176,17 +176,16 @@ async def stream_workflow_reply(
     recorder.start(
         user_message=render_current_prompt(
             request.prompt,
-            config=context.config,
+            intro=context.config.get_prompt("CURRENT_MESSAGE_PROMPT_INTRO"),
             timezone=entity_timezone(context.config, context.agent_name),
-            sender_id=turn_origin.speaker_id or context.requester_id,
+            sender_id=turn_origin.speaker_id,
+            requester_id=context.requester_id,
+            handoff_author_id=turn_origin._handoff_author_id,
+            response_sender_id=context.client.user_id,
             timestamp_ms=request.current_timestamp_ms,
             event_id=request.reply_to_event_id,
             structured=request.current_prompt_is_structured,
             member_display_names=request.member_display_names,
-            handoff_requester=context.requester_id if turn_origin.handoff_author_id is not None else None,
-            sent_by_you=(
-                turn_origin.handoff_author_id is not None and turn_origin.handoff_author_id == context.client.user_id
-            ),
         ),
         user_message_is_structured=True,
         run_metadata=metadata,
