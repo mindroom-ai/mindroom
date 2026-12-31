@@ -776,7 +776,7 @@ class ResponsesAdapter:
             if not calls:
                 break
             # Local work forbids replay without turning completed provider work into unmetered output.
-            yield StreamProgress(commits=True, produced_work=not metered)
+            yield StreamProgress(commits=True, produced_work=not metered, steerable=True)
             if budget is None:
                 budget = VideoReadBudget()
             paired = asyncio.create_task(answer_video_batch(calls, budget, provider))
@@ -905,17 +905,20 @@ class ResponsesAdapter:
             )
             allowance_scope, generation = await self._before_send(request, client, auth, force_fresh=not refresh_login)
             await request.on_send(sdk_request_body(kwargs, SDK_OPTION_KEYS))
-            video_client = _VideoHttpClient(client._client, request.check_dispatch) if replay.videos else None
-            http_client = video_client or client._client
-            if current is not None and self.capabilities.live_screen:
-                live_client = LiveImageClient(
-                    http_client,
-                    current,
-                    self.identity.provider,
-                    client_video=video_client is not None,
-                )
-                http_client = live_client
-            if http_client is not client._client:
+            use_screen = current is not None and self.capabilities.live_screen
+            if replay.videos or use_screen:
+                http_client = client._client
+                if replay.videos:
+                    video_client = _VideoHttpClient(http_client, request.check_dispatch)
+                    http_client = video_client
+                if use_screen:
+                    live_client = LiveImageClient(
+                        http_client,
+                        current,
+                        self.identity.provider,
+                        client_video=video_client is not None,
+                    )
+                    http_client = live_client
                 # with_options rereads OPENAI_CUSTOM_HEADERS, including a foreign Codex account ID.
                 admitted_headers = client._custom_headers
                 client = client.with_options(http_client=http_client, max_retries=0)

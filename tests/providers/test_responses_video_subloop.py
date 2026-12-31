@@ -527,6 +527,7 @@ async def test_cancellation_settles_prior_video_usage_and_stops_the_read(
     started, heartbeat, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
     billed: list[ProviderCall] = []
     reports: list[UsageReported] = []
+    commits: list[StreamProgress] = []
     posts = 0
 
     async def blocked(*_args: object, **_kwargs: object) -> None:
@@ -553,8 +554,11 @@ async def test_cancellation_settles_prior_video_usage_and_stops_the_read(
         async for event in model.stream(request):
             if isinstance(event, UsageReported):
                 reports.append(event)
-            if isinstance(event, StreamProgress) and started.is_set() and not event.commits:
-                heartbeat.set()
+            if isinstance(event, StreamProgress):
+                if event.commits:
+                    commits.append(event)
+                elif started.is_set():
+                    heartbeat.set()
 
     task = asyncio.create_task(consume())
     try:
@@ -565,6 +569,9 @@ async def test_cancellation_settles_prior_video_usage_and_stops_the_read(
         await task
     assert closed.is_set()
     assert posts == 1
+    [commit] = commits
+    assert commit.steerable
+    assert not commit.produced_work
     [partial] = reports
     assert not partial.final
     assert partial.usage.tokens.input_tokens == 10

@@ -414,7 +414,7 @@ class StreamProgress:
 
     It shows that the provider is still sending: idle limits count it as activity, and output consumers skip it.
     ``commits`` marks local or hosted work whose rerun would repeat work or cost, so a later failure is final.
-    Local commits remain steerable and do not imply the provider has more unreported usage.
+    ``steerable`` opts local work out of the Steer barrier without making it retryable.
     ``produced_work`` marks buffered model output that can incur spend but does not itself block retries.
     ``hosted_tool`` marks any hosted tool start, even if it does not block retries.
     ``tool_args`` carries only the new argument text, keyed by the provider's call ID or index when available.
@@ -425,6 +425,7 @@ class StreamProgress:
     hosted_tool: bool = False
     tool_args: str = ""
     tool_call_key: int | str | None = None
+    steerable: bool = False
 
 
 # Hosted tools whose rerun repeats no work: a tool search only looks up deferred tool definitions, and a compaction

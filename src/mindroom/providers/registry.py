@@ -247,14 +247,15 @@ def _check_model_policy(
 
 
 def _policy_guard_stage(
-    inner: ModelProvider,
-    request: ModelRequest,
-    *,
     check_policy: Callable[[], None],
-) -> AsyncIterator[StreamEvent]:
+) -> Callable[[ModelProvider, ModelRequest], AsyncIterator[StreamEvent]]:
     """Refuse a request under the model's live policy and bound scope."""
-    check_policy()
-    return inner.stream(request)
+
+    def guard(inner: ModelProvider, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+        check_policy()
+        return inner.stream(request)
+
+    return guard
 
 
 def build_model_provider(
@@ -429,10 +430,7 @@ def _build_model_provider(
             ),
         )
         # Cooldown can put a fallback first; require primary authorization before every chain entry.
-        policy_guard = partial(
-            _policy_guard_stage,
-            check_policy=partial(_check_model_policy, config, model_name, purpose, bound_scope),
-        )
+        policy_guard = _policy_guard_stage(partial(_check_model_policy, config, model_name, purpose, bound_scope))
         provider = WrappedProvider(WrappedProvider(provider, stage), policy_guard)
     return WrappedProvider(provider, partial(connectivity_retry_stream, runtime_paths=runtime_paths))
 
@@ -694,7 +692,7 @@ def _build_single_provider(
         request_log=request_log,
         model_stage=model_stage,
     )
-    return WrappedProvider(provider, partial(_policy_guard_stage, check_policy=check_policy))
+    return WrappedProvider(provider, _policy_guard_stage(check_policy))
 
 
 def model_token_counter(config: Config, runtime_paths: RuntimePaths, model_name: str) -> TokenCounter:
