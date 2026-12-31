@@ -45,6 +45,7 @@ from mindroom.egress_broker.service import manage_url
 from mindroom.egress_broker.user_services import (
     UserServiceConflictError,
     consistent_read,
+    edit_user_service,
     effective_config,
     load_authored_user_service,
     save_user_service,
@@ -77,6 +78,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
 
+    from mindroom.config.egress_broker import EgressBrokerConfig
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.credentials.manager import CredentialsManager
@@ -401,60 +403,56 @@ def _prepare_edit(
     with _current_edit_scope(context, bound, rule_edit=rule_edit) as (config, approver, target):
         manager = get_runtime_credentials_manager(context.runtime_paths)
         broker = config.egress_broker
-        if name in broker.services:
-            raise UserServiceConflictError(name)
-        stored = load_authored_user_service(manager, target, name)
-        slot = egress_key_path(manager, target, name)
-        if stored is None or slot is None or not _is_api_key_service(stored[1]):
-            msg = "Unknown service or not an editable API-key service."
-            raise ValueError(msg)
-        authored, old = stored
-        key = _key_identity(slot)
-        if rule_edit:
-            candidate, rule, effect = review_rule_edit(
-                old,
-                patch["rule"],
-                key_present=key is not None,
-                service_name=name,
-                operator=broker,
-                effective=effective_config(broker, manager, target),
+
+        def prepare(
+            authored: object,
+            old: EgressService,
+            effective: EgressBrokerConfig,
+        ) -> tuple[EgressService, _EditSnapshot]:
+            slot = egress_key_path(manager, target, name)
+            if slot is None or not _is_api_key_service(old):
+                msg = "Unknown service or not an editable API-key service."
+                raise ValueError(msg)
+            key = _key_identity(slot)
+            if rule_edit:
+                candidate, rule, effect = review_rule_edit(
+                    old,
+                    patch["rule"],
+                    key_present=key is not None,
+                    service_name=name,
+                    operator=broker,
+                    effective=effective,
+                )
+                review = {"target": _rule_review_target(target, name), "rule": rule, "effect": effect}
+            else:
+                candidate, review = _edit_labels(old, name, patch)
+            if refusal := user_service_hosts_error(broker, candidate):
+                # A rule proposal or an unrelated stored rule can contain private text in a host field.
+                msg = "The service destinations are not allowed by the administrator." if rule_edit else refusal
+                raise ValueError(msg)
+            snapshot = _EditSnapshot(
+                approver=approver,
+                target=target,
+                slot=slot,
+                key=key,
+                authored=json.dumps(authored, sort_keys=True),
+                effective=old.model_dump_json(),
+                candidate=json.dumps(candidate.authored_model_dump(), sort_keys=True),
+                candidate_effective=candidate.model_dump_json(),
+                review=json.dumps(review),
             )
-            review = {"target": _rule_review_target(target, name), "rule": rule, "effect": effect}
-        else:
-            candidate, review = _edit_labels(old, name, patch)
-        if refusal := user_service_hosts_error(broker, candidate):
-            # A rule proposal or an unrelated stored rule can contain private text in a host field.
-            raise ValueError("The service destinations are not allowed by the administrator." if rule_edit else refusal)
-        snapshot = _EditSnapshot(
-            approver=approver,
-            target=target,
-            slot=slot,
-            key=key,
-            authored=json.dumps(authored, sort_keys=True),
-            effective=old.model_dump_json(),
-            candidate=json.dumps(candidate.authored_model_dump(), sort_keys=True),
-            candidate_effective=candidate.model_dump_json(),
-            review=json.dumps(review),
-        )
-        if baseline is not None:
-            if snapshot != baseline:
-                msg = "The service, key store, or reviewed change changed while awaiting approval."
-                raise ValueError(msg)
-            # A Stop can land while this worker waits for the store lock after the approval checkpoint.
-            job_checkpoint(approval=True)
-            if (grant := current_execution_grant()) is None or grant[1].tool.function.name != "edit_egress_service":
-                msg = "This edit requires a live tool grant."
-                raise ValueError(msg)
-        save_user_service(
-            manager,
-            target,
-            name,
-            candidate,
-            config_services=broker.services,
-            oauth_providers=(),
-            write=baseline is not None,
-        )
-        return snapshot
+            if baseline is not None:
+                if snapshot != baseline:
+                    msg = "The service, key store, or reviewed change changed while awaiting approval."
+                    raise ValueError(msg)
+                # A Stop can land while this worker waits for the store lock after the approval checkpoint.
+                job_checkpoint(approval=True)
+                if (grant := current_execution_grant()) is None or grant[1].tool.function.name != "edit_egress_service":
+                    msg = "This edit requires a live tool grant."
+                    raise ValueError(msg)
+            return candidate, snapshot
+
+        return edit_user_service(broker, manager, target, name, prepare=prepare, write=baseline is not None)
 
 
 def _list_rules(context: ToolRuntimeContext, bound: ResolvedWorkerTarget, name: str) -> str:

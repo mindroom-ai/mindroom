@@ -24,8 +24,7 @@ Require both the editor and broker’s published policy and the bot’s applied 
 Require an exact entering list grant from a managed conversation before disclosing numbered rule summaries; leave ordinary credential status available without that grant.
 Check the retained function’s configured grant, not whole-config equality, so unrelated changes and comment-only reloads do not block a valid edit.
 Direct YAML edits change that authority at publication, not when file bytes change.
-Acquire the bot's existing config update lock without waiting after approval, then keep it through the offloaded final check and write even if the tool is cancelled.
-Under it, take the store, published API policy, and applicable roster locks in that order and read the bot policy only under the API lock.
+The [Security posture](../architecture/security-posture.md) owns the final save's lock order.
 If the bot lock is busy, refuse and direct the requester to the editor rather than blocking a reload that might be draining the job.
 Hold no lock while waiting for approval.
 Never read or rewrite the key value.

@@ -38,7 +38,8 @@ from mindroom.config.load_attempt import load_config_attempt
 from mindroom.config.main import Config
 from mindroom.config.personal_agents import personal_agent_roster_path
 from mindroom.constants import resolve_runtime_paths
-from mindroom.credentials.manager import get_runtime_credentials_manager
+from mindroom.credentials import manager as credential_storage
+from mindroom.credentials.manager import get_runtime_credentials_manager, scoped_credentials_path
 from mindroom.custom_tools import egress_credentials as egress_credentials_module
 from mindroom.custom_tools.egress_credentials import EgressCredentialsTools
 from mindroom.egress_broker import user_services
@@ -1950,6 +1951,26 @@ def _with_embedded_policy(
     return context, app
 
 
+def _embedded_shared_service(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    service: dict[str, object] | None = None,
+) -> tuple[EgressCredentialsTools, ToolRuntimeContext, FastAPI, CredentialsManager, ResolvedWorkerTarget]:
+    """Publish an Alice-managed shared store with one authored service and no key yet."""
+    tool, context = _asking(
+        tmp_path,
+        services={},
+        worker_scope="shared",
+        agent_fields={"credential_managers": [_ALICE]},
+    )
+    context, app = _with_embedded_policy(context, monkeypatch)
+    manager = get_runtime_credentials_manager(context.runtime_paths)
+    target = worker_target(scope="shared")
+    _save_service(manager, "github-acme", _GITHUB_ACME if service is None else service, target=target)
+    return tool, context, app, manager, target
+
+
 def _configured_egress_tools(context: ToolRuntimeContext, target: ResolvedWorkerTarget) -> dict[str, JobTool]:
     """Build the functions and retained authority from the applied registry, as agent assembly does."""
     config, paths = context.current_config, context.runtime_paths
@@ -2166,7 +2187,6 @@ async def _assert_disjoint_rule_routing(
         "committed-revocation",
         "watcher-revocation",
         "comment-reload",
-        "unchanged-grant",
         "unrelated-policy",
         "exclude-edit",
         "include-list-only",
@@ -2181,7 +2201,7 @@ async def test_service_edit_requires_an_exact_job_approval(  # noqa: C901, PLR09
 ) -> None:
     """The generic card reviews the exact edits; approval saves them without touching the key."""
     grant_removed = decision in {"exclude-edit", "include-list-only"}
-    published_add = decision in {"comment-reload", "unchanged-grant", "unrelated-policy"}
+    published_add = decision in {"comment-reload", "unrelated-policy"}
     published = grant_removed or published_add or decision in {"committed-revocation", "watcher-revocation"}
     shared = published or decision in {"shared-add", "restricted-add", "revoked-manager"}
     operator = {"rules": [{**_GITHUB_ACME["rules"][0], "path_prefix": "/approved"}]}
@@ -2246,15 +2266,7 @@ async def test_service_edit_requires_an_exact_job_approval(  # noqa: C901, PLR09
             restrict_to_rules="false → true",
             effect="On matching hosts and ports, requests not covered by any of your personal rules will be blocked.",
         )
-    if published or decision in {
-        "shared-add",
-        "revoked-manager",
-        "restricted-add",
-        "stale-key",
-        "stale-preset",
-        "preset-add",
-        "policy-changed",
-    }:
+    if shared or decision in {"stale-key", "stale-preset", "preset-add", "policy-changed"}:
         patch = _ADD_PATH
     added_host = "reports.ops.example.test" if decision in {"stale-preset", "preset-add"} else "api.github.com"
     if decision in {"stale-preset", "preset-add"}:
@@ -2706,18 +2718,9 @@ async def test_rule_discovery_is_on_demand_and_for_the_current_store_manager(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A named lookup shows ordered summaries only while the requester can manage that store."""
-    tool, context = _asking(
-        tmp_path,
-        services={},
-        worker_scope="shared",
-        agent_fields={"credential_managers": [_ALICE]},
-    )
-    context, _ = _with_embedded_policy(context, monkeypatch)
-    manager = get_runtime_credentials_manager(context.runtime_paths)
-    target = worker_target(scope="shared")
     basic = {"host": "api.github.com", "port": 8443, "auth": {"type": "basic", "username": "invented-private-name"}}
-    service = EgressService.model_validate({**_GITHUB_ACME, "rules": [basic, _PRIVATE_AUTH]})
-    save_user_service(manager, target, "github-acme", service, config_services={}, oauth_providers=())
+    service = {**_GITHUB_ACME, "rules": [basic, _PRIVATE_AUTH]}
+    tool, context, _, manager, target = _embedded_shared_service(tmp_path, monkeypatch, service=service)
     save_secret(manager, target, "github-acme", _SECRET)
     assert "rules" not in _entry(_list(tool, context), "github-acme")
     listing = _configured_egress_tools(context, target)["list_egress_credentials"]
@@ -2859,16 +2862,17 @@ async def test_script_style_rule_discovery_refuses_without_an_exact_grant_after_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The script resolver still sees bot policy but its ordinary non-job dispatch cannot disclose numbered rules."""
-    _, context = _asking(tmp_path, services={}, worker_scope="shared", agent_fields={"credential_managers": [_ALICE]})
-    context, app = _with_embedded_policy(context, monkeypatch)
-    target = worker_target(scope="shared")
-    _save_service(get_runtime_credentials_manager(context.runtime_paths), "github-acme", _GITHUB_ACME, target=target)
+    tool, context, app, _, target = _embedded_shared_service(tmp_path, monkeypatch)
+    assert "rules" in _list_as_granted(tool, context, target, "github-acme")
     save_edited_config(
         request_for(app),
         lambda data: data["agents"]["code"].update(
             tools=["shell", {"egress_credentials": {"exclude_tools": ["list_egress_credentials"]}}],
         ),
     )
+    denied = _list_as_granted(tool, context, target, "github-acme")
+    assert denied["status"] == "error"
+    assert "rules" not in denied
     grant = ScriptToolGrant("egress_credentials", "list_egress_credentials")
     published, _ = config_lifecycle.read_app_committed_runtime_config(app)
     assert resolve_current_script_tool(replace(context, config=published, config_provider=None), grant) is None
@@ -2893,15 +2897,7 @@ def test_rule_discovery_requires_the_entering_named_list_grant(
     binding: str,
 ) -> None:
     """Neither an unrelated retained call nor an inherited grant authorizes this lookup."""
-    tool, context = _asking(
-        tmp_path,
-        services={},
-        worker_scope="shared",
-        agent_fields={"credential_managers": [_ALICE]},
-    )
-    context, _ = _with_embedded_policy(context, monkeypatch)
-    target = worker_target(scope="shared")
-    _save_service(get_runtime_credentials_manager(context.runtime_paths), "github-acme", _GITHUB_ACME, target=target)
+    tool, context, _, _, target = _embedded_shared_service(tmp_path, monkeypatch)
     authored = _configured_egress_tools(context, target)
     function = "request_secret" if binding == "wrong-function" else "list_egress_credentials"
     service = "other" if binding == "wrong-service" else "github-acme"
@@ -2917,7 +2913,7 @@ def test_rule_discovery_requires_the_entering_named_list_grant(
 
 @pytest.mark.parametrize(
     "change",
-    ["deleted-generated", "failed-load", "unavailable", "unloaded", "other-runtime", "no-api", "list-grant-removed"],
+    ["deleted-generated", "failed-load", "unavailable", "unloaded", "other-runtime", "no-api"],
 )
 def test_rule_discovery_requires_valid_published_policy(
     tmp_path: Path,
@@ -2950,16 +2946,6 @@ def test_rule_discovery_requires_valid_published_policy(
     if change == "deleted-generated":
         assert old_config.generated_agent_owners("code") == (_ALICE,)
         delete_created_agent(old_config, paths, agent_name="code", requester_id=_ALICE)
-    elif change == "list-grant-removed":
-        save_edited_config(
-            request_for(app),
-            lambda data: data["agents"]["code"].update(
-                tools=["shell", {"egress_credentials": {"exclude_tools": ["list_egress_credentials"]}}],
-            ),
-        )
-        assert _entry(_list(tool, context), "github-acme")["source"] == "user"
-        assert "rules" not in _list_as_granted(tool, context, target, "github-acme")
-        return
     elif change == "failed-load":
         paths.config_path.write_text("invented-private-config-detail: [", encoding="utf-8")
         assert load_published_config(paths, api_enabled=True).error is not None
@@ -2992,17 +2978,8 @@ def test_approved_rule_write_excludes_concurrent_policy_commit_or_key_write(  # 
     mutation: str,
 ) -> None:
     """A competing writer cannot land in the final approval-check-to-save window."""
-    _, context = _asking(
-        tmp_path,
-        services={},
-        worker_scope="shared",
-        agent_fields={"credential_managers": [_ALICE]},
-    )
+    _, context, app, manager, target = _embedded_shared_service(tmp_path, monkeypatch)
     paths = context.runtime_paths
-    context, app = _with_embedded_policy(context, monkeypatch)
-    manager = get_runtime_credentials_manager(paths)
-    target = worker_target(scope="shared")
-    _save_service(manager, "github-acme", _GITHUB_ACME, target=target)
     save_secret(manager, target, "github-acme", _SECRET)
     key_path = egress_key_path(manager, target, "github-acme")
     assert key_path is not None
@@ -3019,12 +2996,14 @@ def test_approved_rule_write_excludes_concurrent_policy_commit_or_key_write(  # 
         target: ResolvedWorkerTarget | None,
         name: str,
         document: dict[str, Any],
+        *,
+        already_read: bool = False,
     ) -> None:
         checked.set()
         assert finish_edit.wait(10)
         assert not wrote.is_set()
         assert key_path.stat() == prior_key
-        save_egress_document(manager, target, name, document)
+        save_egress_document(manager, target, name, document, already_read=already_read)
 
     if mutation == "config":
         bind = config_lifecycle.bind_current_request_snapshot
@@ -3152,6 +3131,77 @@ def test_rule_review_refuses_overlapping_broker_selectors_without_details(
     assert load_user_services(manager, target) == before
 
 
+@pytest.mark.parametrize("failed_read", [1, 2], ids=["first-read", "upsert-reread"])
+def test_reviewed_edit_reads_existing_document_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failed_read: int,
+) -> None:
+    """A failed read must not turn a reviewed edit into a key-deleting creation."""
+    _, context = _asking(tmp_path, services={})
+    context = _with_edit_policy(context)
+    manager = get_runtime_credentials_manager(context.runtime_paths)
+    target = worker_target()
+    siblings = {"disabled": {**_GITHUB_ACME, "enabled": False}, "invalid": {"rules": "invalid"}}
+    service = _USER_SERVICES_CREDENTIAL_SERVICE
+    save_egress_document(manager, target, service, {"services": {"github-acme": _GITHUB_ACME, **siblings}})
+    save_secret(manager, target, "github-acme", _SECRET)
+    key = egress_key_path(manager, target, "github-acme")
+    assert key is not None
+    key_bytes, key_stat = key.read_bytes(), key.stat()
+    path = scoped_credentials_path(service, credentials_manager=manager, worker_target=target)
+    document_bytes, document_mtime = path.read_bytes(), path.stat().st_mtime_ns
+    prepare = egress_credentials_module._prepare_edit
+    baseline = prepare(context, target, "github-acme", _ADD_PATH)
+    tool = _configured_egress_tools(context, target)["edit_egress_service"]
+    read_payload = credential_storage._read_credentials_payload
+    reads = 0
+
+    def fail_once(file: Path) -> bytes | None:
+        nonlocal reads
+        if file == path:
+            reads += 1
+            if reads == failed_read:
+                raise OSError(errno.EIO, "invented transient read failure")
+        return read_payload(file)
+
+    with (
+        monkeypatch.context() as patch,
+        _bound_egress_call(context, tool, service="github-acme", edit_service=_ADD_PATH),
+    ):
+        patch.setattr(credential_storage, "_read_credentials_payload", fail_once)
+        if failed_read == 1:
+            with pytest.raises(ValueError, match="Unknown service"):
+                prepare(context, target, "github-acme", _ADD_PATH, baseline=baseline)
+        else:
+            prepare(context, target, "github-acme", _ADD_PATH, baseline=baseline)
+    if failed_read == 1:
+        assert (path.read_bytes(), path.stat().st_mtime_ns) == (document_bytes, document_mtime)
+    else:
+        stored = load_egress_document(manager, target, service)
+        assert stored is not None
+        entries = stored["services"]
+        assert len(entries.pop("github-acme")["rules"]) == 2
+        assert (key.exists(), entries) == (True, siblings)
+    assert key.stat() == key_stat
+    assert key.read_bytes() == key_bytes
+    assert reads == 1
+
+
+def test_rule_review_checks_siblings_even_with_cached_empty_store(tmp_path: Path) -> None:
+    """A stale empty merge is not evidence that the authored rule has no sibling overlap."""
+    _, context = _asking(tmp_path, services={})
+    context = _with_edit_policy(context)
+    manager = get_runtime_credentials_manager(context.runtime_paths)
+    target = worker_target()
+    assert not effective_config(context.config.egress_broker, manager, target).services
+    rule = {"host": "api.github.com", "path_prefix": "/v1/decisions", "auth": {"type": "bearer"}}
+    entries = {"github-acme": _GITHUB_ACME, "other": {"rules": [rule]}}
+    save_egress_document(manager, target, _USER_SERVICES_CREDENTIAL_SERVICE, {"services": entries})
+    with pytest.raises(ValueError, match="overlaps"):
+        egress_credentials_module._prepare_edit(context, target, "github-acme", _ADD_PATH)
+
+
 _PUBLIC_RULE = {"host": "api.example.test", "port": 443, "path_prefix": "/public", "auth": {"type": "bearer"}}
 _OTHER_HOST_RULE = {**_PUBLIC_RULE, "host": "other.example.test"}
 
@@ -3264,19 +3314,14 @@ async def _run_retained_edit(
 
 
 @pytest.mark.asyncio
-async def test_approved_edit_refuses_admitted_bot_reload_after_dashboard_restore(  # noqa: PLR0915 - one coordinated reload and edit
+async def test_approved_edit_refuses_admitted_bot_reload_after_dashboard_restore(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An admitted A-to-B bot transition still owns publication after the dashboard restores A."""
-    _, context = _asking(tmp_path, services={}, worker_scope="shared", agent_fields={"credential_managers": [_ALICE]})
-    context, app = _with_embedded_policy(context, monkeypatch)
+    _, context, app, manager, target = _embedded_shared_service(tmp_path, monkeypatch)
     runtime = context.orchestrator
     assert isinstance(runtime, _MultiAgentOrchestrator)
-    paths = context.runtime_paths
-    target = worker_target(scope="shared")
-    manager = get_runtime_credentials_manager(paths)
-    _save_service(manager, "github-acme", _GITHUB_ACME, target=target)
     save_secret(manager, target, "github-acme", _SECRET)
     key_path = egress_key_path(manager, target, "github-acme")
     assert key_path is not None
@@ -3332,19 +3377,15 @@ async def test_approved_edit_refuses_admitted_bot_reload_after_dashboard_restore
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancel", [False, True])
-async def test_approved_edit_holds_bot_publication_until_leaf_completion(  # noqa: PLR0915 - one coordinated reload and edit
+async def test_approved_edit_holds_bot_publication_until_leaf_completion(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     cancel: bool,
 ) -> None:
     """Bot publication cannot land after the final checks, even if the tool task is cancelled."""
-    _, context = _asking(tmp_path, services={}, worker_scope="shared", agent_fields={"credential_managers": [_ALICE]})
-    context, _ = _with_embedded_policy(context, monkeypatch)
+    _, context, _, manager, target = _embedded_shared_service(tmp_path, monkeypatch)
     runtime = context.orchestrator
     assert isinstance(runtime, _MultiAgentOrchestrator)
-    target = worker_target(scope="shared")
-    manager = get_runtime_credentials_manager(context.runtime_paths)
-    _save_service(manager, "github-acme", _GITHUB_ACME, target=target)
     leaf_started, attempted, publishing = asyncio.Event(), asyncio.Event(), asyncio.Event()
     finish = Event()
     loop = asyncio.get_running_loop()
@@ -3357,11 +3398,13 @@ async def test_approved_edit_holds_bot_publication_until_leaf_completion(  # noq
         target: ResolvedWorkerTarget | None,
         name: str,
         document: dict[str, Any],
+        *,
+        already_read: bool = False,
     ) -> None:
         loop.call_soon_threadsafe(leaf_started.set)
         assert finish.wait(10)
         assert runtime.config is old
-        save_egress_document(manager, target, name, document)
+        save_egress_document(manager, target, name, document, already_read=already_read)
 
     async def apply(_old: Config, plan: ConfigUpdatePlan) -> bool:
         publishing.set()
@@ -3411,11 +3454,7 @@ async def test_cancelled_approved_edit_does_not_start_a_queued_write(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Draining a cancelled tool must not let its queued synchronous leaf start."""
-    _, context = _asking(tmp_path, services={}, worker_scope="shared", agent_fields={"credential_managers": [_ALICE]})
-    context, _ = _with_embedded_policy(context, monkeypatch)
-    target = worker_target(scope="shared")
-    manager = get_runtime_credentials_manager(context.runtime_paths)
-    _save_service(manager, "github-acme", _GITHUB_ACME, target=target)
+    _, context, _, manager, target = _embedded_shared_service(tmp_path, monkeypatch)
     release = Event()
     queued = asyncio.Event()
     with ThreadPoolExecutor(max_workers=1) as pool:
