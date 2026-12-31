@@ -30,6 +30,7 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.api import main, secret_requests
 from mindroom.api.client_api import create_client_api_app
 from mindroom.api.client_sessions import client_session_store
+from mindroom.api.egress_status import agent_services
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.egress_broker import EgressService
@@ -691,7 +692,7 @@ async def test_a_proposed_service_that_is_not_the_one_the_card_showed_takes_no_k
     """The whole definition must be the card's, not only its hosts; otherwise the added service is taken back."""
     request = ask(new_service=ACME)
     other_path = EgressService.model_validate({"rules": [{"host": "api.acme.test", "auth": {"type": "bearer"}}]})
-    monkeypatch.setattr(secret_requests, "agent_services", lambda *_args: {"acme": other_path})
+    monkeypatch.setattr(secret_requests, "agent_services", lambda *_args, **_kwargs: {"acme": other_path})
 
     response = await _answer(room, ALICE, request.request_id, {"secret": SECRET})
 
@@ -701,36 +702,78 @@ async def test_a_proposed_service_that_is_not_the_one_the_card_showed_takes_no_k
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("prior", "fail_initial_read"),
+    [("absent", True), ("absent", False), ("saved-sibling", False), ("seeded-sibling", False)],
+    ids=["initial-read", "verify-absent", "verify-saved-sibling", "verify-seeded-sibling"],
+)
 async def test_a_proposed_service_answer_can_retry_an_unavailable_store(
-    room: _Room,
+    tmp_path: Path,
     ask: Callable[..., PendingSecretRequest],
     monkeypatch: pytest.MonkeyPatch,
+    prior: str,
+    *,
+    fail_initial_read: bool,
 ) -> None:
-    """A read error is retryable on the same card and leaves nothing partially added."""
-    request = ask(new_service=ACME)
-    manager = get_runtime_credentials_manager(room.paths)
-    target = request.target.worker_target
+    """An unreadable services document must not strand a partly saved proposal or consume its card."""
+    config, agent, runtime_env = _config(), "code", {}
+    sibling = EgressService.model_validate({"rules": [{"host": "api.sibling.test", "auth": {"type": "bearer"}}]})
+    if prior == "seeded-sibling":
+        agent = "old"
+        config.agents[agent] = AgentConfig(
+            display_name="Old",
+            tools=TOOLS,
+            include_default_tools=False,
+            credential_managers=[ALICE],
+            access=ResponderAccessConfig(users=[ALICE]),
+        )
+        runtime_env["MINDROOM_CREDENTIAL_SEEDS_JSON"] = json.dumps(
+            {
+                "service": "egress__services",
+                "credentials": {"services": {"value": {"sibling": sibling.authored_model_dump()}}},
+            },
+        )
+    room = _answering_room(tmp_path, config, **runtime_env)
+    request = ask(agent, new_service=ACME)
+    manager, target = get_runtime_credentials_manager(room.paths), request.target.worker_target
+    if prior == "saved-sibling":
+        save_user_service(manager, target, "sibling", sibling, config_services={}, oauth_providers=())
     document = scoped_credentials_path("egress__services", credentials_manager=manager, worker_target=target)
-    read = credential_storage._read_credentials_payload
+    before = document.read_bytes() if document.is_file() else None
+    original_services = {} if prior == "absent" else {"sibling": sibling}
+    assert _own_services(room, request) == original_services
+    cached = agent_services(config, manager, target)
+    read, publish = credential_storage._read_credentials_payload, credential_storage._atomic_write_private_file
+    proposed_written = False
 
-    def unreadable(path: Path) -> bytes | None:
-        if path == document:
+    def stop_reading(path: Path) -> bytes | None:
+        if path == document and (fail_initial_read or proposed_written):
             msg = "internal-store-detail"
             raise OSError(errno.EIO, msg, path)
         return read(path)
 
+    def publish_proposal(path: Path, payload: bytes) -> None:
+        nonlocal proposed_written
+        publish(path, payload)
+        if path == document:
+            proposed_written = True
+
     with monkeypatch.context() as failing:
-        failing.setattr(credential_storage, "_read_credentials_payload", unreadable)
+        failing.setattr(credential_storage, "_read_credentials_payload", stop_reading)
+        failing.setattr(credential_storage, "_atomic_write_private_file", publish_proposal)
         failed = await _answer(room, ALICE, request.request_id, {"secret": SECRET})
 
+    assert proposed_written is not fail_initial_read
     assert failed.status_code == 503, failed.text
     assert "internal-store-detail" not in failed.text
     assert not request.outcome.done()
-    assert _own_services(room, request) == {}
+    assert (document.read_bytes() if document.is_file() else None) == before
+    assert _own_services(room, request) == original_services
+    assert agent_services(config, manager, target) == cached
     assert load_secret(manager, target, "acme") is None
     assert (await _answer(room, ALICE, request.request_id, {"secret": SECRET})).status_code == 204
     assert request.outcome.result() == "saved"
-    assert set(_own_services(room, request)) == {"acme"}
+    assert set(_own_services(room, request)) == {*original_services, "acme"}
     assert load_secret(manager, target, "acme") == SECRET
 
 

@@ -106,8 +106,8 @@ async def answer_secret_request(
     keeps the agent's keys in another scope, changed the service, or would no longer add the service the card proposed;
     that ends the request as expired, so the agent can ask again with a new card. 403 when the caller is not the
     requester or may no longer set the agent's keys; 422
-    with the reason when the value is refused, or when a key's answer names a keep. A 403 or 422 leaves the request
-    pending.
+    with the reason when the value is refused, or when a key's answer names a keep; 503 when the services store
+    cannot be read while adding or verifying a proposal. A 403, 422, or 503 leaves the request pending.
     """
     sender = AuthenticatedMatrixUser.from_scope(request.scope)
     recipient = None if sender is None else sender.recipient
@@ -284,7 +284,7 @@ def _add_service_and_save(
 
     def save_key() -> bool:
         # The service as this agent's requests now match it must be the whole one the card showed.
-        if agent_services(scope.config, scope.manager, scope.target).get(target.service) != service:
+        if agent_services(scope.config, scope.manager, scope.target, strict=True).get(target.service) != service:
             return False
         save_secret(scope.manager, target.worker_target, target.service, secret)
         return True

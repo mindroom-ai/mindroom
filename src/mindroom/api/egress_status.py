@@ -217,12 +217,19 @@ def agent_services(
     config: Config,
     manager: CredentialsManager,
     target: ResolvedWorkerTarget,
+    *,
+    strict: bool = False,
 ) -> dict[str, EgressService]:
-    """Return the services one agent's scope offers that agent: `effective_services`, less those its `agents` leave out.
+    """Return the effective services that serve this agent, optionally refusing unreadable stored services.
 
     The Connections page lists and accepts these; the dashboard, which an administrator uses, lists every service.
     """
-    return services_for_agent(effective_services(config, manager, target), target.routing_agent_name)
+    services = (
+        effective_config(config.egress_broker, manager, target, strict=True).services
+        if strict
+        else effective_services(config, manager, target)
+    )
+    return services_for_agent(services, target.routing_agent_name)
 
 
 class EgressPresetResponse(BaseModel):
