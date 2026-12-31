@@ -252,7 +252,7 @@ def _answer_delegation(
     pause notice, and a team that pauses again stores it. A provider may reuse a call id in a later request, so the
     call's message is the latest under its id.
     """
-    call = answer_delegation(record.tools or (), member, resumed)
+    call = answer_delegation(record.editable_tools(), member, resumed)
     if call is None:
         return
     for index in reversed(range(len(messages))):

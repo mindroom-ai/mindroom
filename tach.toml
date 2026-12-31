@@ -11695,6 +11695,7 @@ visibility = [
 path = "mindroom.goal_mode"
 depends_on = [
     "mindroom.goal_rules",
+    "mindroom.llm",
     "mindroom.run_metadata_keys",
     "mindroom.tool_system.owner_tools",
     "mindroom.tool_system.tool_function",

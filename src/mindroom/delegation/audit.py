@@ -261,7 +261,7 @@ async def _append_response_events(
 
     pending_approval = False
     tool_events: list[DelegationEvent] = []
-    for tool in response.tools or ():
+    for tool in response.editable_tools():
         call = tool.call
         tool_events.append(_tool_call_event(call, run_id=run_id))
         if tool.result is not None or tool.is_error:

@@ -23,7 +23,8 @@ from weakref import ref
 
 import pytest
 
-from mindroom.history.types import HistoryScope
+from mindroom.history.compaction_status import report_compaction_status
+from mindroom.history.types import MID_TURN_COMPACTION_QUEUED_TEXT, HistoryScope
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import TOKEN_FIELDS, HelperUsage, MessageMetrics, RequestUsage, RunMetrics, TokenCounts
@@ -795,6 +796,73 @@ def test_checkpoint_payload_reuse_is_bounded_to_one_turn(
     hashed.clear()
     _save(store, run, run, session=session)
     assert hashed == [first, second, first, second]
+
+
+def test_a_settled_compaction_edit_replaces_only_the_latest_call_and_survives_rollback(
+    store: ConversationStore,
+) -> None:
+    """A reused id and a failed save do not change older versions or publish uncommitted results."""
+    session = _session()
+    checkpoint = store.for_checkpoints()
+    first = _tool("shared", "Earlier output " * 4096)
+    latest = replace(first, tool_name="compact_context", result=MID_TURN_COMPACTION_QUEUED_TEXT)
+    message = Message(role="tool", tool_call_id="shared", tool_name="compact_context", content=latest.result)
+    earlier, queued = (checkpoint.settle_tool(tool) for tool in (first, latest))
+    run = _run("r1", RunStatus.cancelled, messages=[message])
+    assert earlier is not None
+    assert queued is not None
+    run.tools = [earlier, queued]
+    _save(checkpoint, run, session=session)
+    [reader] = session.runs
+
+    report_compaction_status(run.messages, run, {"shared"}, "Compaction failed", strict=True, is_error=True)
+    unchanged, edited = run.tools
+    assert unchanged is earlier
+    assert queued.result == MID_TURN_COMPACTION_QUEUED_TEXT
+    assert isinstance(edited, ToolExecution)
+    assert edited.result == "Compaction failed"
+    assert edited.is_error
+    sealed_edit = checkpoint.settle_tool(edited)
+    assert sealed_edit is not None
+    run.tools[1] = sealed_edit
+    _execute(
+        store,
+        "CREATE TRIGGER refuse_state BEFORE UPDATE OF session_state ON code_sessions "
+        "WHEN json_extract(NEW.session_state, '$.fail') BEGIN SELECT RAISE(ABORT, 'test rollback'); END",
+    )
+
+    with pytest.raises(sqlite3.IntegrityError, match="test rollback"):
+        checkpoint.save_run(session, run, record_usage=False, state={"fail": True})
+    assert session.runs[0] is reader
+    assert _loaded(ConversationStore(store.path)).runs[0] == reader
+
+    _save(checkpoint, run, session=session)
+    [current] = session.runs
+    assert current == _loaded(ConversationStore(store.path)).runs[0]
+    assert current.tools == [first, edited]
+    assert reader.tools == [first, latest]
+    assert current.messages[0].content == "Compaction failed"
+
+
+@pytest.mark.parametrize("postgres", [False, True], ids=["sqlite", "postgres"])
+@pytest.mark.parametrize("payload", ["réçu " * 4096, "x" * 4096 + "\ud800\udc00"], ids=["unicode", "surrogates"])
+def test_settled_tool_preserves_the_existing_row_codec(store: ConversationStore, postgres: bool, payload: str) -> None:
+    """Both backends get their existing digest and exact SQL JSON, including the split fallback."""
+    tool = replace(_tool("", payload), read_only=True, counts_as_tool_failure=False)
+    checkpoint = (replace(store, postgres=Mock(spec=PostgresBackend)) if postgres else store).for_checkpoints()
+    sealed = checkpoint.settle_tool(tool)
+    assert sealed is not None
+    text, digest = store_module._encode_row(tool.to_dict(), None if postgres else "result", None)
+    assert store_module._encode_tools([sealed], None, split=not postgres)[1] == [(0, text, digest)]
+    assert sealed.editable().tool_call_id == ""
+    assert sealed.editable().counts_as_tool_failure is False
+
+
+@pytest.mark.parametrize("option", [("a", "b"), "\ud800\udc00"], ids=["tuple", "surrogates"])
+def test_a_tool_with_lossy_worker_options_stays_live(store: ConversationStore, option: object) -> None:
+    """Sealing cannot normalize the live worker options, even if the durable codec accepts them."""
+    tool = replace(_tool("call", "result"), worker_approval_options={"option": [option]})
+    assert store.for_checkpoints().settle_tool(tool) is None
 
 
 def test_a_save_writes_only_the_tool_rows_that_changed(store: ConversationStore) -> None:

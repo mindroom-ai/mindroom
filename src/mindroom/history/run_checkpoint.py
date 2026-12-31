@@ -20,7 +20,7 @@ from mindroom.agent_loop.tools import media_follow_up, tool_result_message
 from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.history.run_visibility import is_model_history_visible_run, run_in_scope
 from mindroom.llm.messages import Message
-from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution, joined_texts
+from mindroom.llm.runs import RunRecord, RunStatus, SettledTool, TeamRunRecord, ToolExecution, joined_texts
 from mindroom.logging_config import get_logger
 from mindroom.owner_run_options import restore_owner_run
 from mindroom.run_metadata_keys import (
@@ -93,7 +93,7 @@ async def save_run_checkpoint(store: ConversationStore, session: ConversationSes
     )
 
 
-def checkpoint_hooks(
+def checkpoint_hooks(  # noqa: C901 - The three hooks share the checkpoint path and its snapshot lifetime.
     storage: RunStorage | None,
     *,
     on_saved: Callable[[AnyRunRecord], Awaitable[None]] | None = None,
@@ -109,23 +109,42 @@ def checkpoint_hooks(
         return None
     store, session = storage.store.for_checkpoints(), storage.session
 
-    async def checkpoint(state: LoopState, results: Sequence[Message] = ()) -> None:
+    async def checkpoint(
+        state: LoopState,
+        results: Sequence[Message] = (),
+        *,
+        settled: Sequence[tuple[int, SettledTool]] = (),
+    ) -> None:
         record = state.record
         # The run's task waits here, so nothing changes the messages the copy shares. Siblings can still update
         # their executions and append paused team members while the checkpoint is written.
         run = replace(
             record,
             messages=[*state.history_messages, *results],
-            tools=[replace(tool) for tool in record.tools] if record.tools is not None else None,
+            tools=[replace(tool) if isinstance(tool, ToolExecution) else tool for tool in record.tools]
+            if record.tools is not None
+            else None,
         )
         if isinstance(run, TeamRunRecord):
             run.member_responses = list(run.member_responses)
         try:
+            for i, tool in settled:
+                assert record.tools is not None
+                assert run.tools is not None
+                record.tools[i] = replace(tool, checkpoint_row=None) if tool.checkpoint_row is not None else tool
+                run.tools[i] = tool
             outcome = await save_run_checkpoint(store, session, run)
         except Exception:
             logger.warning("run_checkpoint_failed", run_id=run.run_id, exc_info=True)
             return
         if outcome == "written" and on_saved is not None:
+            # Release the full rows before handing the snapshot to the callback.
+            for i, tool in settled:
+                assert record.tools is not None
+                assert run.tools is not None
+                run.tools[i] = record.tools[i]
+                del tool
+            settled = ()
             await on_saved(run)
 
     async def before_request(state: LoopState) -> RequestDecision:
@@ -135,13 +154,38 @@ def checkpoint_hooks(
             or (state.record.content or "").strip()
             or (isinstance(state.record, RunRecord) and state.record.child_budget_stop is not None)
         ):
-            await checkpoint(state)
+            await checkpoint(state, settled=await _prepare_settled_executions(state.record, store))
         return SendRequest()
 
     async def before_dispatch(state: LoopState, _planned: Sequence[PlannedCall]) -> None:
         await checkpoint(state)
 
     return CheckpointHooks(before_request, before_dispatch, checkpoint)
+
+
+async def _prepare_settled_executions(record: AnyRunRecord, store: ConversationStore) -> list[tuple[int, SettledTool]]:
+    """Seal the finished versions at the request barrier, after dispatch and unsent-result edits."""
+    finished = [
+        (i, tool)
+        for i, tool in enumerate(record.tools or ())
+        if isinstance(tool, ToolExecution)
+        and not tool.is_paused
+        and (tool.result is not None or tool.is_error is not None or tool.confirmed is False)
+    ]
+    if not finished:
+        return []
+
+    def seal() -> list[tuple[int, SettledTool]]:
+        sealed = []
+        for i, tool in finished:
+            try:
+                if (settled := store.settle_tool(tool)) is not None:
+                    sealed.append((i, settled))
+            except Exception:
+                logger.warning("run_checkpoint_tool_seal_failed", tool_call_id=tool.tool_call_id, exc_info=True)
+        return sealed
+
+    return await asyncio.to_thread(seal)
 
 
 def is_recovered_run(run: AnyRunRecord) -> bool:
@@ -208,7 +252,7 @@ def _recover_run_tail(
     while end < len(messages) and messages[end].role == "tool":
         end += 1
     answered = {message.tool_call_id for message in messages[start:] if message.role == "tool"}
-    tools = list(run.tools or ())
+    tools = run.editable_tools()
     # A provider may reuse a call id within one run; the last batch's executions are the last recorded.
     places = {tool.tool_call_id: place for place, tool in enumerate(tools)}
     results = [replace(message) for message in messages[start:end]]
