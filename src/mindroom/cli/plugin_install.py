@@ -16,7 +16,7 @@ from urllib.parse import quote
 
 import httpx
 
-from mindroom.plugin_check import check_plugin
+from mindroom.cli.plugin_check import check_plugin
 
 __all__ = ["InstallResult", "find_locked_plugin_dirs", "install_plugin", "parse_plugin_spec", "update_plugin"]
 

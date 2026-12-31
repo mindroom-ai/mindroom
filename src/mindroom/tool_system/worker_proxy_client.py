@@ -22,12 +22,12 @@ from pydantic import ValidationError
 from mindroom.credentials.manager import load_scoped_credentials
 from mindroom.credentials.policy import credential_service_policy
 from mindroom.logging_config import get_logger
+from mindroom.outbound_http.tls_trust import httpx_ssl_context
 from mindroom.runtime_env_policy import (
     SANDBOX_RUNTIME_ENV_BY_KEY,
     scrub_active_service_venv_path_prepends,
     shell_path_prepend_entries,
 )
-from mindroom.tls_trust import httpx_ssl_context
 from mindroom.tool_jobs.control import job_owns_execution
 from mindroom.tool_system.media_transport import decode_media_result, is_media_result_envelope
 from mindroom.tool_system.output_files import saved_output_envelope

@@ -13,8 +13,8 @@ import typer
 from .config import CONFIG_PATH_OPTION, activate_cli_runtime, console, print_literal
 
 if TYPE_CHECKING:
-    from mindroom.plugin_check import OutsideImport
-    from mindroom.plugin_install import InstallResult
+    from mindroom.cli.plugin_check import OutsideImport
+    from mindroom.cli.plugin_install import InstallResult
 
 __all__ = ["plugin_check", "plugin_install", "plugin_update", "plugins_app"]
 
@@ -39,7 +39,7 @@ def plugin_check(
     json_output: bool = typer.Option(False, "--json", help="Print machine-readable JSON."),
 ) -> None:
     """Strictly validate one plugin against this MindRoom version."""
-    from mindroom.plugin_check import check_plugin, imports_outside_plugin_api, resolve_plugin_root  # noqa: PLC0415
+    from mindroom.cli.plugin_check import check_plugin, imports_outside_plugin_api, resolve_plugin_root  # noqa: PLC0415
 
     outside_imports: list[OutsideImport] = []
     try:
@@ -110,7 +110,7 @@ def plugin_install(
     plugins_dir: Path | None = _PLUGINS_DIR_OPTION,
 ) -> None:
     """Install one plugin from GitHub after a strict compatibility check."""
-    from mindroom.plugin_install import install_plugin, parse_plugin_spec  # noqa: PLC0415
+    from mindroom.cli.plugin_install import install_plugin, parse_plugin_spec  # noqa: PLC0415
 
     config_dir = activate_cli_runtime(path).config_dir
     try:
@@ -133,7 +133,7 @@ def plugin_update(
     plugins_dir: Path | None = _PLUGINS_DIR_OPTION,
 ) -> None:
     """Update vendored plugins to the latest commit of their pinned reference."""
-    from mindroom.plugin_install import find_locked_plugin_dirs, update_plugin  # noqa: PLC0415
+    from mindroom.cli.plugin_install import find_locked_plugin_dirs, update_plugin  # noqa: PLC0415
 
     if update_all == (name is not None):
         console.print("[red]Pass exactly one of NAME or --all.[/red]")

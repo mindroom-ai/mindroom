@@ -10,7 +10,7 @@ import secrets
 from typing import TYPE_CHECKING
 
 from mindroom.browser.fetch_guard import validate_browser_fetch_url
-from mindroom.server_fetch_url import ServerFetchUrlError
+from mindroom.outbound_http.server_fetch import ServerFetchUrlError
 
 if TYPE_CHECKING:
     from asyncio import StreamReader, StreamWriter

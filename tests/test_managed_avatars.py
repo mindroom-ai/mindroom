@@ -16,11 +16,11 @@ from PIL import Image, UnidentifiedImageError
 from structlog.testing import capture_logs
 
 from mindroom import constants as constants_mod
-from mindroom import managed_avatars
 from mindroom.access_policy import resolve_room_policy
 from mindroom.bounded_bytes import ByteLimitExceededError
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.logging_config import get_logger
+from mindroom.matrix import managed_avatars
 from mindroom.matrix import rooms as matrix_rooms
 
 if TYPE_CHECKING:

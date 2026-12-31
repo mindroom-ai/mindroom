@@ -803,7 +803,7 @@ def test_skills_deduplication_diagnostics_overrides_and_cache_stability(
     (broken / "SKILL.md").write_text("---\nname: broken\ndescription: [unterminated\n---\n", encoding="utf-8")
 
     frozen = datetime(2026, 11, 24, 9, 0, tzinfo=ZoneInfo("UTC"))
-    with patch("mindroom.system_prompt.datetime") as mock_datetime:
+    with patch("mindroom.prompt_rendering.session_context.datetime") as mock_datetime:
         mock_datetime.now.return_value = frozen
 
         def build_skills() -> tuple[AgentBuild, RuntimePaths]:

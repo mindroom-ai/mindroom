@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 import pytest
 import pytest_asyncio
 
+from mindroom.cli.plugin_check import check_plugin, imports_outside_plugin_api
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.config.plugin import PluginEntryConfig
@@ -20,7 +21,6 @@ from mindroom.memory.contracts import MemoryBackendUnavailableError
 from mindroom.memory.file_backend import FileMemoryBackend
 from mindroom.memory.functions import search_agent_memories, store_conversation_memory
 from mindroom.memory.shared import MemoryNotFoundError
-from mindroom.plugin_check import check_plugin, imports_outside_plugin_api
 from tests.memory_plugin_support import PROVIDER_SOURCE, bound_memory_plugins, memory_provider, write_memory_plugin
 from tests.memory_test_support import fake_mem0_stores, memory_context
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for

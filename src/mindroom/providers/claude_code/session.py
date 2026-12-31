@@ -27,7 +27,6 @@ from claude_agent_sdk import (
 
 from mindroom import __version__
 from mindroom.atomic_file import atomic_write_bytes_at
-from mindroom.claude_sdk_process import ClaudeProcess, user_message
 from mindroom.constants import CLAUDE_CODE_PARKED_TTL_SECONDS
 from mindroom.llm.errors import AuthenticationFailed, ModelStageError, ProviderError, ProviderUnavailable
 from mindroom.logging_config import get_logger
@@ -35,6 +34,7 @@ from mindroom.path_confinement import open_directory_within_root
 from mindroom.providers.claude_code.bridge import ToolBridge, tool_names
 from mindroom.providers.claude_code.launcher import CLI_ENV, KEEP_ENV
 from mindroom.providers.claude_code.tool_naming import SERVER_NAME, TOOL_PREFIX
+from mindroom.providers.claude_sdk_process import ClaudeProcess, user_message
 from mindroom.providers.live_sessions import SWEEP_INTERVAL_SECONDS, LiveProcess, SessionRegistry
 from mindroom.usage.limit_store import record_claude_rate_limit
 

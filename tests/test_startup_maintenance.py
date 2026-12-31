@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from mindroom.startup_maintenance import StartupMaintenanceController
+from mindroom.orchestration.startup_maintenance import StartupMaintenanceController
 
 
 async def _wait_for_controller(controller: StartupMaintenanceController) -> None:

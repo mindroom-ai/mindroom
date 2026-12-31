@@ -20,9 +20,9 @@ from mindroom import github_client as ghc
 from mindroom.config.triggers import GitHubEventSourceConfig
 from mindroom.credentials.manager import CredentialsUnreadableError
 from mindroom.external_triggers.policy import is_source_subscriber_allowed
-from mindroom.http_pool import LoopHttpPool, stateless_http_client
 from mindroom.logging_config import get_logger
 from mindroom.oauth.providers import OAuthProviderError
+from mindroom.outbound_http.pool import LoopHttpPool, stateless_http_client
 from mindroom.reactive_triggers import models as rm
 from mindroom.redaction import redact_sensitive_text
 

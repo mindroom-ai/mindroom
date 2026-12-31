@@ -988,7 +988,11 @@ def test_debug_report_reads_postgres_runs_without_emitting_dsn(
     tmp_path: Path,
     pg_database: ResolvedStoreDatabase,
 ) -> None:
-    from mindroom.debug_report import DebugReportSources, _DebugReportIds, build_debug_report  # noqa: PLC0415
+    from mindroom.cli.debug_report_collection import (  # noqa: PLC0415
+        DebugReportSources,
+        _DebugReportIds,
+        build_debug_report,
+    )
 
     store = _store(tmp_path, pg_database)
     store.save_run(_session(), _run("report"), record_usage=False)

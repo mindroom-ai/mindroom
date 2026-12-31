@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
 __all__ = ["ClaudeProcess", "user_message"]
 
-logger = get_logger(__name__)
+logger = get_logger("mindroom.claude_sdk_process")
 _START_CLEANUP_TIMEOUT_SECONDS = 5.0
 
 

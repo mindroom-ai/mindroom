@@ -24,8 +24,8 @@ from mindroom.matrix.olm_to_device import (
     register_admitted_to_device_callback,
     send_encrypted_to_device,
 )
-from mindroom.model_catalog import ModelCatalog
 from mindroom.model_selection_scope import model_picker_thread_root_denial, validate_model_picker_scope
+from mindroom.orchestration.catalogs.models import ModelCatalog
 from mindroom.thread_models import resolve_thread_model_override
 from mindroom.turn_model import resolve_inherited_model
 
@@ -49,7 +49,7 @@ _MAX_USER_REQUESTS = 8
 _MAX_RATE_USERS = 1024
 _MAX_MODELS = 256
 _MAX_RESPONSE_BYTES = 64 * 1024
-logger = get_logger(__name__)
+logger = get_logger("mindroom.model_catalog_receiver")
 
 
 @dataclass(frozen=True)

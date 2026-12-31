@@ -19,7 +19,7 @@ from uuid import uuid4
 from playwright.async_api import Error as PlaywrightError
 from pydantic import BaseModel, ConfigDict, StrictInt, ValidationError
 
-from mindroom.server_fetch_url import ServerFetchUrlError, validate_server_fetch_url
+from mindroom.outbound_http.server_fetch import ServerFetchUrlError, validate_server_fetch_url
 from mindroom.worker_computer.runtime import ComputerControlError
 
 if TYPE_CHECKING:

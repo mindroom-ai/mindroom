@@ -19,7 +19,7 @@ import pytest
 from mindroom.config.egress_broker import EgressAuth, EgressBrokerConfig, EgressRule, EgressService
 from mindroom.egress_broker.env import broker_execution_env
 from mindroom.egress_broker.tokens import TokenSigner
-from mindroom.server_fetch_url import ServerFetchUrlError
+from mindroom.outbound_http.server_fetch import ServerFetchUrlError
 from tests.egress_broker.conftest import (
     AMBIGUOUS_PATH,
     BODY_TOO_LARGE,

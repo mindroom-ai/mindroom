@@ -113,7 +113,7 @@ def atlassian_portal(
     key = trusted_upstream_jwt_key()
     monkeypatch.setattr(jwt.PyJWKClient, "fetch_data", lambda _client: trusted_upstream_jwks(key))
     monkeypatch.setattr(
-        "mindroom.server_fetch_url.socket.getaddrinfo",
+        "mindroom.outbound_http.server_fetch.socket.getaddrinfo",
         lambda *_args, **_kwargs: [(0, 0, 0, "", ("93.184.216.34", 0))],
     )
     env = {

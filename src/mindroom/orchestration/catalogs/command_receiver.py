@@ -43,7 +43,7 @@ _MAX_USER_REQUESTS = 8  # Per sender, in a rolling _DEADLINE_SECONDS window.
 _MAX_RATE_USERS = 1024
 _MAX_COMMANDS = 256
 _MAX_RESPONSE_BYTES = 64 * 1024
-logger = get_logger(__name__)
+logger = get_logger("mindroom.command_catalog_receiver")
 
 
 @dataclass(frozen=True, slots=True)

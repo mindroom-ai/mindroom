@@ -15,7 +15,7 @@ from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.credentials.manager import CredentialsManager
 from mindroom.custom_tools.homeassistant import HomeAssistantTools
 from mindroom.homeassistant_url_validation import homeassistant_url_error_detail
-from mindroom.server_fetch_url import ServerFetchUrlError
+from mindroom.outbound_http.server_fetch import ServerFetchUrlError
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.worker_routing import resolve_worker_target

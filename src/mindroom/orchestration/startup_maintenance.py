@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 
 __all__ = ["StartupMaintenanceController"]
 
-logger = get_logger(__name__)
+logger = get_logger("mindroom.startup_maintenance")
 
 type _SetupRooms = Callable[[list[AgentBot]], Awaitable[None]]
 type _SyncRuntimeSupport = Callable[[Config], Awaitable[None]]

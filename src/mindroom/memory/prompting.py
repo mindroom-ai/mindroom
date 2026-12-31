@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING
 
-from mindroom.prompt_templates import render_prompt_template
+from mindroom.prompt_rendering.templates import render_prompt_template
 from mindroom.redaction import REDACTION_FAILED, redact_private_keys, redact_sensitive_text
 from mindroom.tool_system.events import body_without_tool_markers
 

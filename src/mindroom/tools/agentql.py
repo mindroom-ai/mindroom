@@ -19,8 +19,8 @@ from mindroom.browser.destination_proxy import (
     browser_egress,
 )
 from mindroom.logging_config import get_logger
+from mindroom.outbound_http.server_fetch import ServerFetchUrlError, validate_server_fetch_url
 from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
-from mindroom.server_fetch_url import ServerFetchUrlError, validate_server_fetch_url
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.declarations import (
     ConfigField,

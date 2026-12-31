@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from mindroom.preload_cap import cap_preload_text
+from mindroom.prompt_rendering.preload import cap_preload_text
 
 
 def test_text_within_the_limit_is_kept_whole() -> None:

@@ -62,9 +62,9 @@ from mindroom.mcp.manager import MCPServerManager
 from mindroom.mcp.toolkit import MindRoomMCPToolkit
 from mindroom.mcp.types import MCPDiscoveredTool, MCPServerCatalog
 from mindroom.message_target import MessageTarget
+from mindroom.outbound_http.server_fetch import ServerFetchUrlError
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption, resolve_owner_run
 from mindroom.redaction import REDACTED
-from mindroom.server_fetch_url import ServerFetchUrlError
 from mindroom.session_storage.types import ConversationSession
 from mindroom.shared_directories.store import (
     add_shared_directory_member,

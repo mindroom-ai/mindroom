@@ -480,7 +480,7 @@ def avatars_generate(
     _load_active_config_or_exit(runtime_paths)
 
     try:
-        from mindroom.avatar_generation import run_avatar_generation  # noqa: PLC0415
+        from mindroom.cli.avatar_generation import run_avatar_generation  # noqa: PLC0415
 
         asyncio.run(run_avatar_generation(runtime_paths, force=force))
     except (AIPolicyError, AvatarGenerationError) as exc:
@@ -506,7 +506,7 @@ def avatars_sync(
     _load_active_config_or_exit(runtime_paths)
 
     try:
-        from mindroom.avatar_generation import set_room_avatars_in_matrix  # noqa: PLC0415
+        from mindroom.cli.avatar_generation import set_room_avatars_in_matrix  # noqa: PLC0415
 
         asyncio.run(set_room_avatars_in_matrix(runtime_paths, force=force))
     except AvatarSyncError as exc:

@@ -157,7 +157,7 @@ async def test_every_turn_extends_the_prompt_cache_prefix(  # noqa: C901, PLR091
     clock = Mock()
     start = datetime(2026, 12, 23, 23, 59, tzinfo=UTC)
     clock.now.side_effect = lambda tz: start.replace(tzinfo=tz)
-    monkeypatch.setattr("mindroom.system_prompt.datetime", clock)
+    monkeypatch.setattr("mindroom.prompt_rendering.session_context.datetime", clock)
     origins = _origins()
     assert {origin.intent for origin in origins.values()} == set(TurnIntent)
     bot = await _streaming_bot(tmp_path)
