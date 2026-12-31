@@ -26,7 +26,7 @@ from contextlib import closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import astuple, dataclass, field, fields, replace
 from datetime import UTC, datetime
-from itertools import islice
+from itertools import chain, islice
 from sys import getsizeof
 from time import time
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
@@ -923,15 +923,16 @@ class ConversationStore:
             )
             for run_id, raw in rows:
                 data = decoded_mapping(raw)
-                if data is None or not isinstance(run_id, str) or not run_id:
+                parent = data.get("parent_run_id") if data else None
+                if not data or not run_id or not isinstance(parent, str | None):
                     complete = False
-                elif data.get("kind", "run") == "run" and data.get("parent_run_id") is None:
+                elif parent is None and data.get("kind", "run") == "run":
                     evidence = decode_provider_calls(data)
                     calls.extend(evidence.value)
                     complete &= evidence.complete
                     try:
                         usage[run_id] = _ledger_metrics(data.get("metrics"))
-                    except (TypeError, ValueError):
+                    except (AttributeError, TypeError, ValueError):
                         complete = False
         return Decoded((usage, tuple(calls)), complete)
 
@@ -1406,26 +1407,14 @@ def _mirror(session: ConversationSession, saved: _Saved) -> None:
     session.runs = runs
 
 
-def _ledger_metrics(data: object) -> RunMetrics:
-    """Decode projected counters without treating invalid counter shapes as zero."""
-    if not isinstance(data, dict):
-        raise TypeError
-    details = data.get("details")
-    if details is not None and (
-        not isinstance(details, dict) or any(not isinstance(entries, list) for entries in details.values())
-    ):
-        raise TypeError
-    metrics = RunMetrics.from_dict({"details": details})
+def _ledger_metrics(data: Any) -> RunMetrics:  # noqa: ANN401 - a damaged row can hold any shape
+    """Decode projected counters, raising on an invalid shape instead of treating it as zero."""
+    metrics = RunMetrics.from_dict({"details": data.get("details")})
     metrics.tokens = stored_token_counts(data) or TokenCounts()
-    for entries in (metrics.details or {}).values():
-        for entry in entries:
-            if (
-                not isinstance(entry, ModelMetrics)
-                or not isinstance(entry.id, str)
-                or not isinstance(entry.provider, str)
-            ):
-                raise TypeError
-            entry.tokens = stored_token_counts(entry.tokens.to_dict()) or TokenCounts()
+    for entry in chain.from_iterable((metrics.details or {}).values()):
+        if not (isinstance(entry, ModelMetrics) and isinstance(entry.id, str) and isinstance(entry.provider, str)):
+            raise TypeError
+        entry.tokens = stored_token_counts(entry.tokens.to_dict()) or TokenCounts()
     return metrics
 
 

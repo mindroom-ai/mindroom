@@ -8,7 +8,7 @@ import time
 from contextlib import aclosing
 from dataclasses import replace
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock
 
 import httpx
@@ -161,7 +161,15 @@ async def _seed_empty_attempt(row: ApiRun, config: Config, paths: RuntimePaths, 
         storage,
         ConversationSession(kind="agent", session_id=row.session_id, owner_id=row.agent),
         replays=lambda _: False,
-    )(RunRecord(run_id="empty", status=RunStatus.completed, metrics=metrics, provider_calls=[call]))
+    )(
+        RunRecord(
+            run_id="empty",
+            parent_run_id=cast("Any", ["damaged"]) if mode == "malformed-parent" else None,
+            status=RunStatus.completed,
+            metrics=metrics,
+            provider_calls=[call],
+        ),
+    )
 
 
 def _resolved_run_config(config: Config, mode: str) -> Config:
@@ -201,6 +209,7 @@ _POLICY_REFUSAL = "models.default is blocked for chat"
         pytest.param("retry-unreadable", 1, _POLICY_REFUSAL, None, id="retry-unreadable"),
         pytest.param("retry-unmetered", 1, _POLICY_REFUSAL, None, id="retry-unmetered"),
         pytest.param("malformed", 1, None, None, id="malformed"),
+        pytest.param("malformed-parent", 1, None, None, id="malformed-parent"),
     ],
 )
 async def test_pending_room_access_retries_only_the_already_admitted_run(

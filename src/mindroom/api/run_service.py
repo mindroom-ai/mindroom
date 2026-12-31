@@ -231,9 +231,7 @@ def _usage_record(
 ) -> tuple[RunRecord, dict[str, RunMetrics]]:
     latest = records[-1] if records else RunRecord(run_id=row.id)
     try:
-        ledger = (
-            store.ledger_only_run_usage(row.session_id) if row.session_id == f"api-run:{row.id}" else Decoded(({}, ()))
-        )
+        ledger = store.ledger_only_run_usage(row.session_id)
     except Exception:
         logger.exception("api_run_usage_unavailable", session_id=row.session_id)
         ledger = Decoded(({}, ()), False)
@@ -273,31 +271,11 @@ async def _recover(
     return await detached_run.with_agent_store(identity, config, paths, read)
 
 
-def _record_cost(record: RunRecord | None, config: Config | None, live: SubagentCost | None = None) -> float | None:
-    if record is None or config is None:
-        return None
+def _record_cost(record: RunRecord, config: Config, live: SubagentCost | None = None) -> float | None:
     receipts = live or SubagentCost()
     receipts.add_stored(record.metadata)
     usage = project_turn_usage(record, config, scope="turn")
     return _total_cost(None if usage.cost_unknown else usage.cost_usd, receipts)
-
-
-async def _saved_usage(row: ApiRun, config: Config | None, paths: RuntimePaths) -> RunRecord | None:
-    if config is None or row.session_id != f"api-run:{row.id}":
-        return None
-    identity = api_execution_identity(row.agent, row.requester_id, row.session_id, paths)
-
-    def read(store: ConversationStore, session_id: str) -> RunRecord:
-        records = [r for r in store.list_runs(session_id) if isinstance(r, RunRecord) and r.parent_run_id is None]
-        usage = merge_usage(*map(turn_metrics_by_run, records))
-        receipts = SubagentCost.from_metadata(*(record.metadata for record in records))
-        return _usage_record(store, row, records, usage, receipts)[0]
-
-    try:
-        return await detached_run.with_agent_store(identity, config, paths, read)
-    except Exception:
-        logger.exception("api_run_usage_unavailable", session_id=row.session_id)
-        return None
 
 
 def _total_cost(model_cost: float | None, receipts: SubagentCost) -> float | None:
@@ -512,11 +490,7 @@ class RunService:
             await live.flush(record.content if record else None)
         except Exception as error:
             logger.exception("API run failed", run_id=row.id)
-            if reread:
-                record = await _saved_usage(row, config, paths)
-                cost = _record_cost(record, config_provider() or config)
-            else:
-                cost = self._retained_cost(attempt)
+            cost = await self._saved_cost(row, config) if reread and config else self._retained_cost(attempt)
             return _Ending("failed", redact_sensitive_text(failure_text(error)), cost)
         return await self._ending(row, attempt, result, config)
 
@@ -524,11 +498,27 @@ class RunService:
         """A refusal before dispatch keeps a complete quote at the retained evidence's original rates."""
         if not isinstance(attempt, _Resumed) or attempt.record is None:
             return None
-        cost = _record_cost(attempt.record, attempt.capture_config, live)
-        if cost is not None:
-            return cost
-        current = current_config(self.app, self.paths)
-        return _record_cost(attempt.record, current, live) if current is not attempt.capture_config else None
+        for config in (attempt.capture_config, current_config(self.app, self.paths)):
+            if config and (cost := _record_cost(attempt.record, config, live)) is not None:
+                return cost
+        return None
+
+    async def _saved_cost(self, row: ApiRun, config: Config, live: SubagentCost | None = None) -> float | None:
+        """Read the run's saved usage again, without recovery writes, after a new request may have added to it."""
+        identity = api_execution_identity(row.agent, row.requester_id, row.session_id, self.paths)
+
+        def read(store: ConversationStore, session_id: str) -> RunRecord:
+            records = [r for r in store.list_runs(session_id) if isinstance(r, RunRecord) and r.parent_run_id is None]
+            usage = merge_usage(*map(turn_metrics_by_run, records))
+            receipts = SubagentCost.from_metadata(*(record.metadata for record in records))
+            return _usage_record(store, row, records, usage, receipts)[0]
+
+        try:
+            record = await detached_run.with_agent_store(identity, config, self.paths, read)
+            return _record_cost(record, current_config(self.app, self.paths) or config, live)
+        except Exception:
+            logger.exception("api_run_usage_unavailable", session_id=row.session_id)
+            return None
 
     async def _ending(self, row: ApiRun, attempt: _Resumed, result: TurnResult, config: Config) -> _Ending:
         paused, failed, completed = attempt.paused, result.failed, result.completed
@@ -537,9 +527,7 @@ class RunService:
             cost = self._retained_cost(attempt, result.subagent_cost)
         elif failed and failed.build_run_metadata is None:
             # A retry can settle before preparing the next request fails.
-            record = await _saved_usage(row, config, self.paths)
-            pricing = current_config(self.app, self.paths) or config
-            cost = _record_cost(record, pricing, result.subagent_cost)
+            cost = await self._saved_cost(row, config, result.subagent_cost)
         else:
             wire = result.run_metadata
             usd = None if wire.get(keys.AI_RUN_METADATA_KEY, {}).get("cost_unknown") else published_run_cost_usd(wire)
@@ -592,9 +580,8 @@ class RunService:
             None,
         )
         if paused is None and answer is not None:
-            assert answer.content is not None
             after = (answer.metadata or {}).get(_PROSE_CURSOR, 0)
-            text = storable_run_text(answer.content).strip()
+            text = storable_run_text(answer.content or "").strip()
             for event in events:
                 if event.number > after and event.kind == "message":
                     text = text.removeprefix(event.data["text"].strip()).lstrip()
