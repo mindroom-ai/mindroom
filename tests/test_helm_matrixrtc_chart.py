@@ -21,10 +21,13 @@ REQUIRED = (
     "keys.existingSecret=matrixrtc-keys",
     "livekit.media.loadBalancerIP=203.0.113.10",
     "auth.livekitUrl=wss://matrix.example.com/livekit/sfu",
-    "auth.fullAccessHomeservers[0]=example.com",
+    "auth.hsServerName=example.com",
+    "auth.appserviceRegistration.existingSecret=matrixrtc-appservice",
 )
 LIVEKIT = "matrixrtc-mindroom-matrixrtc-livekit"
 AUTH = "matrixrtc-mindroom-matrixrtc-auth"
+REGISTRATION_PATH = "/etc/matrixrtc/appservice/registration.yaml"
+HTTP_PROBE = {"path": "/healthz", "port": "http"}
 
 
 def _render(*set_args: str) -> list[dict[str, Any]]:
@@ -70,9 +73,80 @@ def test_both_components_share_one_secret_without_putting_keys_in_the_config() -
         "key": "LIVEKIT_SECRET",
     }
     assert auth_env["LIVEKIT_URL"]["value"] == "wss://matrix.example.com/livekit/sfu"
-    assert auth_env["LIVEKIT_FULL_ACCESS_HOMESERVERS"]["value"] == "example.com"
     assert "keys" not in _livekit_config(docs)
     assert "key_file" not in _livekit_config(docs)
+
+
+def test_federated_issuer_uses_the_appservice_and_serves_the_service_directly() -> None:
+    """The upstream issuer checks membership on the local homeserver and keeps the existing HTTP Service."""
+    docs = _render(
+        "auth.extraEnv[0].name=LIVEKIT_CS_API_URL_OVERRIDES",
+        "auth.extraEnv[0].value=example.com|https://matrix.example.com",
+    )
+    deployment = _resource(docs, "Deployment", AUTH)
+    pod_spec = deployment["spec"]["template"]["spec"]
+    (issuer,) = pod_spec["containers"]
+    env = _env_by_name(issuer)
+
+    assert deployment["spec"]["strategy"] == {"type": "Recreate", "rollingUpdate": None}
+    assert issuer["image"] == "ghcr.io/element-hq/lk-jwt-service:0.11.0"
+    assert env["LIVEKIT_HS_SERVER_NAME"]["value"] == "example.com"
+    assert env["LIVEKIT_AS_REGISTRATION_FILE"]["value"] == REGISTRATION_PATH
+    assert env["LIVEKIT_CAN_UPDATE_OWN_METADATA"]["value"] == "true"
+    assert env["LIVEKIT_JWT_BIND"]["value"] == ":8080"
+    assert env["LIVEKIT_CS_API_URL_OVERRIDES"]["value"] == "example.com|https://matrix.example.com"
+    assert "LIVEKIT_FULL_ACCESS_HOMESERVERS" not in env
+    assert issuer["volumeMounts"] == [
+        {"name": "appservice-registration", "mountPath": "/etc/matrixrtc/appservice", "readOnly": True},
+    ]
+    assert pod_spec["volumes"] == [
+        {
+            "name": "appservice-registration",
+            "secret": {
+                "secretName": "matrixrtc-appservice",
+                "items": [{"key": "registration.yaml", "path": "registration.yaml"}],
+            },
+        },
+    ]
+    assert issuer["ports"] == [{"name": "http", "containerPort": 8080, "protocol": "TCP"}]
+    assert issuer["readinessProbe"]["httpGet"] == issuer["livenessProbe"]["httpGet"] == HTTP_PROBE
+    assert _resource(docs, "Service", AUTH)["spec"]["ports"] == [
+        {"name": "http", "port": 8080, "targetPort": "http", "protocol": "TCP"},
+    ]
+
+
+def test_local_only_gate_owns_the_service_and_issuer_owns_liveness() -> None:
+    """The gate owns the HTTP port and readiness without receiving the issuer's credentials."""
+    image = "registry.example.com/rtc/livekit-local-issuer:1.0.0"
+    docs = _render(
+        "auth.localOnly.enabled=true",
+        f"auth.localOnly.image={image}",
+        "auth.port=8090",
+        "auth.appserviceRegistration.key=matrixrtc.yaml",
+        "networkPolicy.enabled=true",
+        "networkPolicy.clientPodSelector.matchLabels.app=client",
+    )
+    deployment = _resource(docs, "Deployment", AUTH)
+    issuer = _container(deployment, "auth")
+    gate = _container(deployment, "local-only")
+    pod_spec = deployment["spec"]["template"]["spec"]
+    service_ports = _resource(docs, "Service", AUTH)["spec"]["ports"]
+
+    assert _env_by_name(issuer)["LIVEKIT_JWT_BIND"]["value"] == "127.0.0.1:8081"
+    assert not {"ports", "readinessProbe"} & issuer.keys()
+    assert issuer["livenessProbe"]["exec"]["command"] == ["/lk-jwt-service-healthcheck"]
+    assert pod_spec["volumes"][0]["secret"]["items"] == [{"key": "matrixrtc.yaml", "path": "registration.yaml"}]
+    assert gate["image"] == image
+    assert gate["args"] == ["--server-name", "example.com", "--port", "8090", "--issuer-port", "8081"]
+    assert not {"volumeMounts", "env", "envFrom"} & gate.keys()
+    assert gate["securityContext"] == issuer["securityContext"]
+    assert gate["resources"]["requests"]
+    assert gate["resources"]["limits"]
+    assert gate["ports"] == [{"name": "http", "containerPort": 8090, "protocol": "TCP"}]
+    assert gate["readinessProbe"]["httpGet"] == HTTP_PROBE
+    assert gate["livenessProbe"]["tcpSocket"] == {"port": "http"}
+    assert service_ports == [{"name": "http", "port": 8090, "targetPort": "http", "protocol": "TCP"}]
+    assert _resource(docs, "NetworkPolicy", AUTH)["spec"]["ingress"][0]["ports"] == [{"protocol": "TCP", "port": 8090}]
 
 
 @pytest.mark.parametrize(("set_args", "level"), [((), "warn"), (("auth.logLevel=debug",), "debug")])
@@ -135,7 +209,33 @@ def test_network_policy_admits_selected_proxies_and_open_media() -> None:
         ("keys.existingSecret", (), "keys.existingSecret is required"),
         ("livekit.media.loadBalancerIP", (), "livekit.media.loadBalancerIP is required"),
         ("auth.livekitUrl", (), "auth.livekitUrl is required"),
-        ("auth.fullAccessHomeservers", (), "auth.fullAccessHomeservers must list at least one Matrix server name"),
+        ("auth.hsServerName", (), "auth.hsServerName is required"),
+        ("auth.appserviceRegistration.existingSecret", (), "auth.appserviceRegistration.existingSecret is required"),
+        (None, ("auth.hsServerName=https://matrix.example.com",), "auth.hsServerName must be a Matrix server name"),
+        (None, ("auth.appserviceRegistration.key=",), "auth.appserviceRegistration.key is required"),
+        (None, ("auth.fullAccessHomeservers[0]=example.com",), "auth.fullAccessHomeservers was removed"),
+        (None, ("auth.port=65536",), "auth.port must be an integer from 1 to 65535"),
+        (None, ("auth.localOnly.enabled=true",), "auth.localOnly.image is required"),
+        (
+            None,
+            ("auth.localOnly.enabled=true", "auth.localOnly.image=registry.example.com/rtc/livekit-local-issuer"),
+            "auth.localOnly.image must include a tag or digest",
+        ),
+        (
+            None,
+            ("auth.localOnly.enabled=true", "auth.localOnly.image=example.com/gate:1.0.0", "auth.port=8081"),
+            "auth.port must not be 8081 when auth.localOnly.enabled=true",
+        ),
+        (
+            None,
+            ("auth.extraEnv[0].name=LIVEKIT_JWT_BIND", "auth.extraEnv[0].value=:8081"),
+            "auth.extraEnv must not set LIVEKIT_JWT_BIND",
+        ),
+        (
+            None,
+            ("auth.extraEnv[0].name=LIVEKIT_REQUIRE_ROOM_MEMBERSHIP", "auth.extraEnv[0].value=true"),
+            "auth.extraEnv must not set LIVEKIT_REQUIRE_ROOM_MEMBERSHIP",
+        ),
         (
             None,
             ("auth.livekitUrl=https://matrix.example.com/livekit/sfu",),

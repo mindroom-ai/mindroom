@@ -33,14 +33,52 @@
 {{- if not .Values.livekit.media.loadBalancerIP -}}
 {{- fail "livekit.media.loadBalancerIP is required; reserve a static public IP for WebRTC media" -}}
 {{- end -}}
-{{- if not .Values.auth.livekitUrl -}}
+{{- $auth := .Values.auth -}}
+{{- if hasKey $auth "fullAccessHomeservers" -}}
+{{- fail "auth.fullAccessHomeservers was removed; use auth.hsServerName and auth.appserviceRegistration.existingSecret" -}}
+{{- end -}}
+{{- if not $auth.livekitUrl -}}
 {{- fail "auth.livekitUrl is required, for example wss://matrix.example.com/livekit/sfu" -}}
 {{- end -}}
-{{- if not (or (hasPrefix "wss://" .Values.auth.livekitUrl) (hasPrefix "ws://" .Values.auth.livekitUrl)) -}}
+{{- if not (or (hasPrefix "wss://" $auth.livekitUrl) (hasPrefix "ws://" $auth.livekitUrl)) -}}
 {{- fail "auth.livekitUrl must be a ws:// or wss:// URL" -}}
 {{- end -}}
-{{- if not .Values.auth.fullAccessHomeservers -}}
-{{- fail "auth.fullAccessHomeservers must list at least one Matrix server name" -}}
+{{- if not $auth.hsServerName -}}
+{{- fail "auth.hsServerName is required" -}}
+{{- end -}}
+{{- if or (not (kindIs "string" $auth.hsServerName)) (not (regexMatch "^([A-Za-z0-9.-]+|\\[[0-9A-Fa-f:.]+\\])(:[0-9]+)?$" $auth.hsServerName)) -}}
+{{- fail "auth.hsServerName must be a Matrix server name, not a URL" -}}
+{{- end -}}
+{{- if not $auth.appserviceRegistration.existingSecret -}}
+{{- fail "auth.appserviceRegistration.existingSecret is required" -}}
+{{- end -}}
+{{- if not $auth.appserviceRegistration.key -}}
+{{- fail "auth.appserviceRegistration.key is required" -}}
+{{- end -}}
+{{- if or (not (regexMatch "^[1-9][0-9]{0,4}$" (toString $auth.port))) (gt (int $auth.port) 65535) -}}
+{{- fail "auth.port must be an integer from 1 to 65535" -}}
+{{- end -}}
+{{- if $auth.localOnly.enabled -}}
+{{- if not $auth.localOnly.image -}}
+{{- fail "auth.localOnly.image is required when auth.localOnly.enabled=true" -}}
+{{- end -}}
+{{- if or (not (kindIs "string" $auth.localOnly.image)) (not (regexMatch "^[^[:space:]]+:[^/:@[:space:]]+$" $auth.localOnly.image)) -}}
+{{- fail "auth.localOnly.image must include a tag or digest" -}}
+{{- end -}}
+{{- $issuerPort := include "mindroom-matrixrtc.issuerLoopbackPort" . -}}
+{{- if eq (toString $auth.port) $issuerPort -}}
+{{- fail (printf "auth.port must not be %s when auth.localOnly.enabled=true" $issuerPort) -}}
+{{- end -}}
+{{- end -}}
+{{- $ownedEnv := list
+  "LIVEKIT_URL" "LIVEKIT_KEY" "LIVEKIT_SECRET" "LIVEKIT_HS_SERVER_NAME" "LIVEKIT_AS_REGISTRATION_FILE"
+  "LIVEKIT_CAN_UPDATE_OWN_METADATA" "LIVEKIT_JWT_BIND" "LIVEKIT_LOG_LEVEL"
+  "LIVEKIT_FULL_ACCESS_HOMESERVERS" "LIVEKIT_REQUIRE_ROOM_MEMBERSHIP"
+-}}
+{{- range $auth.extraEnv -}}
+{{- if has .name $ownedEnv -}}
+{{- fail (printf "auth.extraEnv must not set %s; this variable is managed or retired by the chart" .name) -}}
+{{- end -}}
 {{- end -}}
 {{- if and .Values.networkPolicy.enabled (not .Values.networkPolicy.clientPodSelector) (not .Values.networkPolicy.extraFrom) -}}
 {{- fail "networkPolicy.enabled requires networkPolicy.clientPodSelector or networkPolicy.extraFrom" -}}

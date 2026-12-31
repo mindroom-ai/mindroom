@@ -483,7 +483,8 @@ jobs:
             --set keys.existingSecret=matrixrtc-keys \
             --set livekit.media.loadBalancerIP=203.0.113.10 \
             --set auth.livekitUrl=wss://matrix.example.com/livekit/sfu \
-            --set 'auth.fullAccessHomeservers[0]=example.com'
+            --set auth.hsServerName=example.com \
+            --set auth.appserviceRegistration.existingSecret=matrixrtc-appservice
 
       - name: Render matrixrtc chart
         run: |
@@ -496,8 +497,9 @@ jobs:
               loadBalancerIP: 203.0.113.10
           auth:
             livekitUrl: wss://matrix.example.com/livekit/sfu
-            fullAccessHomeservers:
-              - example.com
+            hsServerName: example.com
+            appserviceRegistration:
+              existingSecret: matrixrtc-appservice
           EOF
           helm template matrixrtc "$MATRIXRTC_CHART_DIR" \
             --namespace mindroom \
@@ -506,6 +508,14 @@ jobs:
           grep -F 'node_ip: 203.0.113.10' "$render_dir/default.yaml"
           grep -F 'loadBalancerIP: "203.0.113.10"' "$render_dir/default.yaml"
           grep -F "value: '\"\$(MATRIXRTC_API_KEY)\": \"\$(MATRIXRTC_API_SECRET)\"'" "$render_dir/default.yaml"
+          helm template matrixrtc "$MATRIXRTC_CHART_DIR" \
+            --namespace mindroom \
+            --values "$render_dir/required-values.yaml" \
+            --set auth.localOnly.enabled=true \
+            --set auth.localOnly.image=registry.example.com/rtc/livekit-local-issuer:1.0.0 \
+            > "$render_dir/local-only.yaml"
+          grep -F 'value: "127.0.0.1:8081"' "$render_dir/local-only.yaml"
+          grep -F 'name: local-only' "$render_dir/local-only.yaml"
           helm template matrixrtc "$MATRIXRTC_CHART_DIR" \
             --namespace mindroom \
             --values "$render_dir/required-values.yaml" \
