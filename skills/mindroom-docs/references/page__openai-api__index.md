@@ -11,10 +11,10 @@ For runs that continue after the client disconnects or the server restarts, use 
 
 ### 1. Choose authentication
 
-For the API-only quickstart, create `~/.mindroom-api/` and its `.env` file if needed, and on Unix set owner-only permissions (`0700` for the directory and `0600` for `.env`) before adding any key.
-Add one of the settings below to that file before starting MindRoom.
+For a fresh API-only setup, [start MindRoom on loopback](https://docs.mindroom.chat/cli/#api-without-matrix) to generate `~/.mindroom-api/.env`, then stop it with Ctrl+C.
 For other direct installs, use the `.env` beside your `config.yaml` (`~/.mindroom/.env` on a default fresh install).
 For a container, pass the setting in the [container environment](https://docs.mindroom.chat/deployment/docker/#environment-variables).
+Set one of the following, keeping any existing settings in `.env`:
 
 ```bash
 # Require API keys (recommended)
@@ -30,7 +30,7 @@ Unauthenticated access answers only requests addressed to allowed host names and
 
 ### 2. Start MindRoom
 
-For an API-only setup, follow [API without Matrix](https://docs.mindroom.chat/cli/#api-without-matrix); otherwise, use the startup instructions for [your deployment](https://docs.mindroom.chat/deployment/).
+For the API-only quickstart, run the [same loopback command](https://docs.mindroom.chat/cli/#api-without-matrix) again; otherwise, use the startup instructions for [your deployment](https://docs.mindroom.chat/deployment/).
 Restart a direct install if MindRoom was already running when you edited `.env`.
 If you changed the environment passed to a running container, recreate the container to apply it.
 

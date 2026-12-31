@@ -181,7 +181,8 @@ If MindRoom cannot write a required key there, make `.env` writable, supply a ke
 
 Install [uv](https://docs.astral.sh/uv/getting-started/installation/) for `uvx`, or omit `uvx` if `mindroom` is already on your PATH.
 Use a fresh `~/.mindroom-api/` directory so the API-only setup does not share config or storage with MindRoom Chat.
-Before starting, [configure API authentication](openai-api.md#1-choose-authentication).
+Let MindRoom create `.env` on first run so it can generate the storage encryption key.
+On Unix, run `umask 077` in that terminal before launching to keep the new directory owner-only.
 If `MINDROOM_STORAGE_PATH` is exported, unset it before launch or pass `--storage-path` with a separate directory, since the export overrides the default storage path.
 On first run, use an interactive terminal to choose a model provider.
 
@@ -189,8 +190,8 @@ On first run, use an interactive terminal to choose a model provider.
 uvx mindroom run --no-matrix --api-host 127.0.0.1 --config ~/.mindroom-api/config.yaml
 ```
 
-Run the same command to restart this instance.
-Its default storage is `mindroom_data/` beside `config.yaml` and `.env` in `~/.mindroom-api/`.
+Its default storage is `mindroom_data/` beside `config.yaml` and the private `.env` in `~/.mindroom-api/`.
+After first startup, stop MindRoom with Ctrl+C, [configure API authentication](openai-api.md#1-choose-authentication) in the generated `.env`, then run the same command again.
 For unattended first runs, keep the options above and pass [`--provider`](getting-started.md#set-up-from-a-script-or-service).
 This mode requires the API and cannot be installed with `--service`.
 See [Verify the API](openai-api.md#3-verify) to send a request.
