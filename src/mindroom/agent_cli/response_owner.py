@@ -30,7 +30,6 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import RunRecord
     from mindroom.response_turn import ResponseTurnContext
     from mindroom.run_storage import RunStorage
-    from mindroom.tool_system.agent_tool_calls import PreparedAgentToolBinding
     from mindroom.tool_system.output_files import ToolOutputFilePolicy
     from mindroom.tool_system.runtime_context import ToolExecutionContext
     from mindroom.tool_system.tool_access import ToolKey
@@ -101,8 +100,6 @@ def _build_cli_authorizer(
     *,
     reload_ends_run: bool,
 ) -> Callable[[LiveTurnTools, ToolKey | str, dict[str, object]], Awaitable[None]]:
-    bindings: dict[tuple[int, ToolKey], PreparedAgentToolBinding] = {}
-
     async def authorize(owner: LiveTurnTools, key: ToolKey | str, _arguments: dict[str, object]) -> None:
         current = owner.catalog
 
@@ -119,15 +116,12 @@ def _build_cli_authorizer(
 
         # Before binding, so a refused catalog builds no deferred toolkit.
         check_authority(key)
-        binding = None if isinstance(key, str) else bindings.get((id(current), key))
-        if binding is None:
-            try:
-                binding = await current.bind(key, check_current=lambda: check_authority(key))
-            except UnknownToolkitError as exc:
-                if suggestion := await _toolkit_suggestion(current, exc.toolkit, expected_target):
-                    raise UnknownToolkitError(exc.toolkit, suggestion=suggestion) from None
-                raise
-            bindings[(id(current), binding.key)] = binding
+        try:
+            binding = await current.bind(key, check_current=lambda: check_authority(key))
+        except UnknownToolkitError as exc:
+            if suggestion := await _toolkit_suggestion(current, exc.toolkit, expected_target):
+                raise UnknownToolkitError(exc.toolkit, suggestion=suggestion) from None
+            raise
         # Again after the bind's awaits, so the same check in the call below, which runs first, never refuses.
         check_authority(binding.key)
         await authorize_prepared_tool_call(binding, expected_worker_target=expected_target)
