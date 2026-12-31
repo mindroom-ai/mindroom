@@ -1,5 +1,7 @@
 {{- $auth := .Values.auth -}}
+{{- $localOnly := $auth.localOnly.enabled -}}
 {{- $issuerPort := include "mindroom-matrixrtc.issuerLoopbackPort" . -}}
+{{- $issuerHealthcheck := list "/lk-jwt-service-healthcheck" | toJson -}}
 {{- $registrationDir := "/etc/matrixrtc/appservice" -}}
 {{- $registrationFile := "registration.yaml" -}}
 apiVersion: apps/v1
@@ -31,7 +33,11 @@ spec:
       {{- end }}
     spec:
       {{- include "mindroom-matrixrtc.podSpecCommon" . | nindent 6 }}
+      {{- if $localOnly }}
+      initContainers:
+      {{- else }}
       containers:
+      {{- end }}
         - name: auth
           image: {{ include "mindroom-matrixrtc.image" (dict "root" $ "image" $auth.image) | quote }}
           imagePullPolicy: {{ $auth.image.pullPolicy }}
@@ -55,19 +61,26 @@ spec:
             - name: LIVEKIT_CAN_UPDATE_OWN_METADATA
               value: "true"
             - name: LIVEKIT_JWT_BIND
-              value: {{ ternary (printf "127.0.0.1:%s" $issuerPort) (printf ":%v" $auth.port) $auth.localOnly.enabled | quote }}
+              value: {{ ternary (printf "127.0.0.1:%s" $issuerPort) (printf ":%v" $auth.port) $localOnly | quote }}
             - name: LIVEKIT_LOG_LEVEL
               value: {{ $auth.logLevel | quote }}
             {{- with $auth.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
-          {{- if not $auth.localOnly.enabled }}
+          {{- if $localOnly }}
+          restartPolicy: Always
+          startupProbe:
+            exec:
+              command: {{ $issuerHealthcheck }}
+            periodSeconds: 2
+            failureThreshold: 30
+          {{- else }}
           {{- include "mindroom-matrixrtc.authHTTP" . | nindent 10 }}
           {{- end }}
           livenessProbe:
-            {{- if $auth.localOnly.enabled }}
+            {{- if $localOnly }}
             exec:
-              command: ["/lk-jwt-service-healthcheck"]
+              command: {{ $issuerHealthcheck }}
             {{- else }}
             httpGet:
               path: /healthz
@@ -85,7 +98,8 @@ spec:
             - name: appservice-registration
               mountPath: {{ $registrationDir }}
               readOnly: true
-        {{- if $auth.localOnly.enabled }}
+      {{- if $localOnly }}
+      containers:
         - name: local-only
           image: {{ $auth.localOnly.image | quote }}
           args:
@@ -108,7 +122,7 @@ spec:
           securityContext:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-        {{- end }}
+      {{- end }}
       volumes:
         - name: appservice-registration
           secret:
