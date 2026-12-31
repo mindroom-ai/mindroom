@@ -23,7 +23,6 @@ from __future__ import annotations
 import contextlib
 import json
 import re
-import stat
 import threading
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
@@ -276,19 +275,6 @@ class UserServiceEditor:
         document = _updated_service_document(self._entries, self._name, service)
         self._pending = document, new or service.restrict_only or service.oauth_separate_account
 
-    def _publish(self, manager: CredentialsManager, store: CredentialsManager) -> None:
-        if self._pending is None:
-            return
-        document, reset_key = self._pending
-        try:
-            if reset_key:
-                delete_secret(manager, self._target, self._name)
-            # The strict read of this same store is the guard: other service writers wait on this process-local
-            # lock, and the editor's cleanup touches only key and account storage. No reread is needed.
-            store.save_credentials(_USER_SERVICES_CREDENTIAL_SERVICE, document, replace_unreadable=True)
-        finally:
-            _cache.invalidate()
-
 
 @contextlib.contextmanager
 def user_service_editor(
@@ -300,24 +286,28 @@ def user_service_editor(
     write: bool = True,
 ) -> Iterator[UserServiceEditor]:
     """Read the writable scope once and publish a staged edit only on successful exit."""
-    with _checked_service_edit(manager, target, name, config_services) as (store, _, editor):
-        yield editor
-        if write:
-            editor._publish(manager, store)
-
-
-@contextlib.contextmanager
-def _checked_service_edit(
-    manager: CredentialsManager,
-    target: ResolvedWorkerTarget | None,
-    name: str,
-    config_services: Mapping[str, EgressService],
-) -> Iterator[tuple[CredentialsManager, dict[str, object] | None, UserServiceEditor]]:
     if name in config_services:
         raise UserServiceConflictError(name)
     with egress_store_write_lock:
         store, document = _read_service_document(manager, target)
-        yield store, document, UserServiceEditor(_service_entries(document, strict=True), target, name)
+        editor = UserServiceEditor(_service_entries(document, strict=True), target, name)
+        yield editor
+        if not write or editor._pending is None:
+            return
+        document, reset_key = editor._pending
+        try:
+            if reset_key:
+                delete_secret(manager, target, name)
+            # The strict read of this same store is the guard: other service writers wait on this process-local
+            # lock, and the editor's cleanup touches only key and account storage. No reread is needed.
+            store.save_credentials(_USER_SERVICES_CREDENTIAL_SERVICE, document, replace_unreadable=True)
+        finally:
+            _cache.invalidate()
+
+
+def _service_store(manager: CredentialsManager, target: ResolvedWorkerTarget | None) -> CredentialsManager:
+    layers = credential_layers(_USER_SERVICES_CREDENTIAL_SERVICE, credentials_manager=manager, worker_target=target)
+    return layers.writable_store()
 
 
 def _read_service_document(
@@ -325,11 +315,7 @@ def _read_service_document(
     target: ResolvedWorkerTarget | None,
 ) -> tuple[CredentialsManager, dict[str, object] | None]:
     try:
-        store = credential_layers(
-            _USER_SERVICES_CREDENTIAL_SERVICE,
-            credentials_manager=manager,
-            worker_target=target,
-        ).writable_store()
+        store = _service_store(manager, target)
         return store, store.load_credentials(_USER_SERVICES_CREDENTIAL_SERVICE, fail_on_unreadable=True)
     except (OSError, CredentialsUnreadableError) as exc:
         raise UserServicesUnavailableError from exc
@@ -419,36 +405,37 @@ def add_user_service(
 ) -> bool:
     """Add `service` as the scope's new key-only service `name`, then run `then` before any other user-service write.
 
-    `then` stores its key and says whether to keep it; when it returns False or raises, the service and any key are
-    taken back, which removes only this entry, since no other write could land meanwhile. Raises as
-    `save_user_service(only_new=True)` does before adding anything.
+    `then` verifies the published definition and stores its key. If it refuses or raises, restore the saved document
+    (not a declared fallback) and remove any key. The process-local lock excludes other service writers throughout.
     """
-    with _checked_service_edit(manager, target, name, config_services) as (store, document, editor):
-        editor.stage(service, (), only_new=True)
-        before = document
-        if before is not None:
-            # The strict read may have returned a declaration, not a file to restore.
-            path = store.get_credentials_path(_USER_SERVICES_CREDENTIAL_SERVICE)
-            try:
-                if not stat.S_ISREG(path.stat(follow_symlinks=False).st_mode):
-                    before = None
-            except FileNotFoundError:
-                before = None
-            except OSError as exc:
-                raise UserServicesUnavailableError from exc
-        editor._publish(manager, store)
+    if name in config_services:
+        raise UserServiceConflictError(name)
+    with egress_store_write_lock:
+        try:
+            store = _service_store(manager, target)
+            before = store.read_saved_credentials(_USER_SERVICES_CREDENTIAL_SERVICE)
+        except (OSError, CredentialsUnreadableError) as exc:
+            raise UserServicesUnavailableError from exc
+        save_user_service(
+            manager,
+            target,
+            name,
+            service,
+            config_services=config_services,
+            oauth_providers=(),
+            only_new=True,
+        )
         kept = False
         try:
             kept = then()
         finally:
             if not kept:
                 try:
-                    # Use the checked snapshot even when verification could not read the new document.
-                    # Delete rather than persist a fallback when the original document was only declared.
-                    if before is not None:
-                        store.save_credentials(_USER_SERVICES_CREDENTIAL_SERVICE, before, replace_unreadable=True)
-                    else:
+                    # Restore the checked snapshot even if reading the provisional document failed.
+                    if before is None:
                         store.delete_credentials(_USER_SERVICES_CREDENTIAL_SERVICE)
+                    else:
+                        store.save_credentials(_USER_SERVICES_CREDENTIAL_SERVICE, before, replace_unreadable=True)
                     delete_secret(manager, target, name)
                 finally:
                     _cache.invalidate()
