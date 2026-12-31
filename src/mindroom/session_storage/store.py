@@ -26,7 +26,7 @@ from contextlib import closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import astuple, dataclass, field, fields, replace
 from datetime import UTC, datetime
-from itertools import islice
+from itertools import chain, islice
 from sys import getsizeof
 from time import time
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
@@ -38,7 +38,7 @@ from mindroom.history.types import HistoryScope, ScopeSummary, history_scope_sta
 from mindroom.llm.message_meta import ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, SettledTool, TeamRunRecord, ToolExecution, decode_provider_calls
-from mindroom.llm.usage import Decoded, HelperUsage, RequestUsage, RunMetrics
+from mindroom.llm.usage import Decoded, HelperUsage, ModelMetrics, RequestUsage, RunMetrics, TokenCounts
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY
 from mindroom.path_confinement import OS_NOISE_ENTRY_NAMES, read_regular_file_within_root
 from mindroom.postgres_utils import run_with_retry
@@ -68,6 +68,7 @@ from mindroom.session_storage.schema import (
 )
 from mindroom.session_storage.types import ConversationSession, session_state_snapshot
 from mindroom.sqlite_utils import begun
+from mindroom.usage.evidence import stored_token_counts
 from mindroom.usage.storage import helper_usage_snapshot, run_usage_snapshot
 
 if TYPE_CHECKING:
@@ -78,7 +79,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.database import ResolvedStoreDatabase
     from mindroom.llm.provider import ModelIdentity
-    from mindroom.llm.runs import AnyRunRecord
+    from mindroom.llm.runs import AnyRunRecord, ProviderCalls
     from mindroom.llm.usage import MessageMetrics, ProviderCall
     from mindroom.session_storage.activity import SessionActivityScope
     from mindroom.session_storage.postgres_backend import StoreKey
@@ -907,6 +908,34 @@ class ConversationStore:
                 calls.sort(key=lambda call: call.started_at)
         return Decoded(tuple(call for calls in by_run.values() for call in calls), complete and not missing)
 
+    def ledger_only_run_usage(self, session_id: str) -> Decoded[tuple[dict[str, RunMetrics], ProviderCalls]]:
+        """Read ordinary top-level billing evidence with no corresponding replay row in this session."""
+        usage: dict[str, RunMetrics] = {}
+        calls: list[ProviderCall] = []
+        complete = True
+        with self._read_connection() as connection:
+            runs = relation(connection, self.names.log_runs)
+            rows = connection.execute(
+                f"SELECT usage.run_id, usage.usage_data FROM {relation(connection, self.names.usage)} AS usage "  # noqa: S608
+                f"WHERE usage.session_id = ? AND NOT EXISTS (SELECT 1 FROM {runs} AS run "
+                "WHERE run.run_id = usage.run_id AND run.session_id = usage.session_id) ORDER BY usage.id",
+                (session_id,),
+            )
+            for run_id, raw in rows:
+                data = decoded_mapping(raw)
+                parent = data.get("parent_run_id") if data else None
+                if not data or not run_id or not isinstance(parent, str | None):
+                    complete = False
+                elif parent is None and data.get("kind", "run") == "run":
+                    evidence = decode_provider_calls(data)
+                    calls.extend(evidence.value)
+                    complete &= evidence.complete
+                    try:
+                        usage[run_id] = _ledger_metrics(data.get("metrics"))
+                    except (AttributeError, TypeError, ValueError):
+                        complete = False
+        return Decoded((usage, tuple(calls)), complete)
+
     def list_runs(self, session_id: str) -> list[AnyRunRecord]:
         """Return every stored run of the session, member runs included, in ``seq`` order, each in its replay view."""
         with self._read_connection() as connection:
@@ -1376,6 +1405,17 @@ def _mirror(session: ConversationSession, saved: _Saved) -> None:
     # A new list, so a reader of the old one is unaffected. Only the store assigns a session's runs and summary, and
     # async callers run its writes in the database's lane one at a time, so no write's assignment overtakes another's.
     session.runs = runs
+
+
+def _ledger_metrics(data: Any) -> RunMetrics:  # noqa: ANN401 - a damaged row can hold any shape
+    """Decode projected counters, raising on an invalid shape instead of treating it as zero."""
+    metrics = RunMetrics.from_dict({"details": data.get("details")})
+    metrics.tokens = stored_token_counts(data) or TokenCounts()
+    for entry in chain.from_iterable((metrics.details or {}).values()):
+        if not (isinstance(entry, ModelMetrics) and isinstance(entry.id, str) and isinstance(entry.provider, str)):
+            raise TypeError
+        entry.tokens = stored_token_counts(entry.tokens.to_dict()) or TokenCounts()
+    return metrics
 
 
 def _upsert_usage(
