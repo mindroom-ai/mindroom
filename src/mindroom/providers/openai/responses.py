@@ -56,7 +56,7 @@ from mindroom.providers.openai.chat_wire import SDK_OPTION_KEYS
 from mindroom.providers.openai.client_video import (
     answer_video_batch,
     client_video_protocol_error,
-    contains_video_input,
+    echoes_video_sample,
     validate_video_batch,
 )
 from mindroom.providers.openai.codex_auth import (
@@ -798,7 +798,7 @@ class ResponsesAdapter:
 
         parts = accumulator.finish()
         if sources:
-            if contains_video_input(dumps((parts.content, parts.tool_calls)), exchange, sources):
+            if echoes_video_sample(dumps((parts.content, parts.tool_calls)), exchange):
                 raise client_video_protocol_error(
                     provider,
                     "The provider returned private video input instead of an answer.",

@@ -14,6 +14,7 @@ from mindroom.agent_loop.model_loop import NO_HOOKS
 from mindroom.agent_loop.run import resume_agent, run_agent
 from mindroom.agent_loop.spec import AgentSpec
 from mindroom.ai_policy import AIPolicyError
+from mindroom.attachments.storage import register_local_attachment
 from mindroom.config.main import Config
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
 from mindroom.history.request_messages import build_resume_request
@@ -408,10 +409,15 @@ async def test_mixed_batch_waits_for_reissued_approval_then_can_reread(
     bodies: list[dict[str, Any]] = []
     reads: list[bytes] = []
     executed: list[str] = []
+    source = tmp_path / "clip.mp4"
+    source.write_bytes(b"original")
+    retained = register_local_attachment(tmp_path, source, kind="video", mime_type="video/mp4")
+    assert retained is not None
+    path = str(retained.local_path)
 
-    def lookup() -> str:
+    def lookup(path: str) -> str:
         """Find the requested test value."""
-        executed.append("lookup")
+        executed.append(path)
         return "found-value"
 
     async def read(source: bytes, *_args: object, **_kwargs: object) -> dict[str, float]:
@@ -422,8 +428,10 @@ async def test_mixed_batch_waits_for_reissued_approval_then_can_reread(
         bodies.append(body := json.loads(request.content))
         post = len(bodies)
         (ref,) = offered_video_ids(body)
-        function = _function()
+        function = dict(_function(), arguments=json.dumps({"path": path}))
         if post == 1:
+            reference = {"type": "input_video_reference", "execution": "client", "video_id": ref}
+            assert reference in body["input"][0]["content"]
             return _reply([function, video_metadata_call(ref, "vmc_first", "call_first")], post)
         if post == 2:
             return _reply([dict(function, id="fc_approved", call_id="call_approved")], post)
@@ -441,8 +449,8 @@ async def test_mixed_batch_waits_for_reissued_approval_then_can_reread(
     template = ModelRequest(messages=())
     prompt = Message(
         role="user",
-        content="Inspect the video and look up the value.",
-        videos=[Video(content=b"original")],
+        content=f"Inspect the video and look up the path listed in the attachment metadata: {path}",
+        videos=[Video(id=retained.attachment_id, filepath=path)],
     )
     _, paused = await collect(run_agent(spec, [prompt], ctx=context(), persist=None, request_template=template))
     assert paused.model_calls == 1
@@ -460,7 +468,7 @@ async def test_mixed_batch_waits_for_reissued_approval_then_can_reread(
         decision=ApprovalDecision.APPROVED,
         human_approval_required=True,
         toolkit_name="gated",
-        arguments_digest=approval_arguments_digest({}),
+        arguments_digest=approval_arguments_digest({"path": path}),
     )
     _, finished = await collect(
         resume_agent(
@@ -478,7 +486,7 @@ async def test_mixed_batch_waits_for_reissued_approval_then_can_reread(
     assert finished.content == "Ready"
     assert len(bodies) == 4
     assert reads == [b"original", b"original"]
-    assert executed == ["lookup"]
+    assert executed == [path]
     assert all("previous_response_id" not in body for body in bodies)
 
 
@@ -730,15 +738,15 @@ async def test_followup_error_cannot_echo_samples_or_restart_committed_work(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("terminal", "stop"),
-    [("reason", "incomplete"), ("status", "incomplete"), ("known", "output_limit")],
+    [("reason", "incomplete"), ("status", "incomplete"), ("known", "output_limit"), ("text", None), ("tool", None)],
 )
-async def test_video_terminal_stop_does_not_echo_samples(
+async def test_video_terminal_output_does_not_echo_samples(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     terminal: str,
-    stop: str,
+    stop: str | None,
 ) -> None:
-    """A private post only publishes the normalized stop, never wire diagnostics or reasoning."""
+    """Private samples never escape through diagnostics, reasoning, text or tool arguments."""
     sample = "data:image/jpeg;base64,c2FtcGxlLW9ubHk="
 
     async def read(*_args: object, **_kwargs: object) -> dict[str, Any]:
@@ -749,6 +757,10 @@ async def test_video_terminal_stop_does_not_echo_samples(
             (ref,) = offered_video_ids(json.loads(request.content))
             return _reply([_frame_call(ref)], 1)
         assert sample.encode() in request.content
+        if terminal == "text":
+            return _reply([_answer(sample)], 2)
+        if terminal == "tool":
+            return _reply([dict(_function(), arguments=json.dumps({"path": sample}))], 2)
         response = {
             "status": sample if terminal == "status" else "incomplete",
             "incomplete_details": {"reason": {"reason": sample, "known": "max_output_tokens"}.get(terminal)},
@@ -764,7 +776,11 @@ async def test_video_terminal_stop_does_not_echo_samples(
 
     monkeypatch.setattr("mindroom.providers.openai.client_video._read_video", read)
     adapter = video_adapter(tmp_path, respond, "video-stop")
-    request = ModelRequest(messages=[Message(role="user", videos=[Video(content=b"original")])])
+    request = ModelRequest(messages=[Message(role="user", videos=[Video(content=b"original")])], tools=(_LOOKUP,))
+    if stop is None:
+        with pytest.raises(ProviderError, match="returned private video input"):
+            await complete(adapter, request)
+        return
     events = [event async for event in adapter.stream(request)]
     [turn] = [event for event in events if isinstance(event, TurnCompleted)]
     assert turn.stop_reason == stop

@@ -33,7 +33,7 @@ __all__ = [
     "VideoSource",
     "answer_video_batch",
     "client_video_protocol_error",
-    "contains_video_input",
+    "echoes_video_sample",
     "is_client_video_item",
     "validate_video_batch",
     "video_ref",
@@ -457,10 +457,8 @@ async def answer_video_batch(
     return results
 
 
-def contains_video_input(exposed: str, exchange: list[dict[str, Any]], sources: Mapping[str, VideoSource]) -> bool:
-    """Check serialized canonical output for verbatim sample or source locator echoes."""
-    if any(json.dumps(path)[1:-1] in exposed for source in sources.values() if (path := source.video.filepath)):
-        return True
+def echoes_video_sample(exposed: str, exchange: list[dict[str, Any]]) -> bool:
+    """Check serialized text and tool calls for verbatim private frame or audio samples."""
     for item in exchange:
         if item.get("type") != "video_read_call_output" or not isinstance(media := item.get("output"), dict):
             continue

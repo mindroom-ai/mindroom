@@ -30,5 +30,6 @@ The native video transport rechecks live route policy at dispatch and again when
 Cumulative and interrupted usage reflects completed POSTs even if the next decode or response is interrupted, without implying a reusable cache or context anchor.
 The run retains only numeric in-memory video spend across ordinary handoffs: eight reads and four MiB including metadata and diagnostics, at most sixteen calls per batch, and a bounded chance to finish after exhaustion.
 Resume or restart can start a fresh budget but must recheck source authority and identity.
-No native exchange, sample, source locator, raw error echo or dependent reasoning becomes durable history, a request log, a later turn, or another provider's projection.
+No native exchange, sample, raw error echo or dependent reasoning becomes durable history, a request log, a later turn, or another provider's projection.
+Native video references and decoder results do not include source locators, but ordinary tools can still expose and use paths under their existing authorization.
 Both metadata and decoding use an isolated, resource-bounded PyAV child without credentials, external media resolution or model-supplied executable arguments.
