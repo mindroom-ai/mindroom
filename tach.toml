@@ -1552,6 +1552,7 @@ depends_on = [
     "mindroom.session_storage.schema",
     "mindroom.session_storage.types",
     "mindroom.sqlite_utils",
+    "mindroom.usage.evidence",
     "mindroom.usage.storage",
 ]
 
@@ -3466,9 +3467,9 @@ depends_on = [
     "mindroom.api.run_approvals",
     "mindroom.authorization",
     "mindroom.background_tasks",
-    "mindroom.budgets.pricing",
     "mindroom.shell.background_scope",
     "mindroom.cancellation",
+    "mindroom.delegation.cost",
     "mindroom.detached_run",
     "mindroom.failure_text",
     "mindroom.event_journal",
@@ -3483,7 +3484,6 @@ depends_on = [
     "mindroom.tool_system.context_scope",
     "mindroom.tool_system.events",
     "mindroom.tool_system.runtime_context",
-    "mindroom.usage.settlement",
     "mindroom.delegation.state",
     "mindroom.usage.turn",
 ]

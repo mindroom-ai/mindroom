@@ -35,7 +35,7 @@ from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import PRUNED_MEDIA_FOLLOW_UP_TEXT, Message
 from mindroom.llm.provider import ModelIdentity
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
-from mindroom.llm.usage import HelperUsage, MessageMetrics, ProviderCall, RunMetrics, TokenCounts
+from mindroom.llm.usage import Decoded, HelperUsage, MessageMetrics, ProviderCall, RunMetrics, TokenCounts
 from mindroom.media_delivery import video_result
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY, replay_basis
 from mindroom.postgres_utils import PostgresPoolSettings, close_all_postgres_pools
@@ -177,6 +177,7 @@ def test_full_conversation_round_trip(tmp_path: Path, conversation_database: Res
         usage=MessageMetrics(tokens=TokenCounts(input_tokens=3)),
         initial_session=None,
     )
+    assert store.ledger_only_run_usage("s") == Decoded(({}, ()))
     deleted = store.write_transaction(
         "s",
         lambda db: delete_runs_in_transaction(db, store.names, ["first"], session_id="s"),
@@ -184,6 +185,7 @@ def test_full_conversation_round_trip(tmp_path: Path, conversation_database: Res
     assert deleted == {"first"}
     assert store.get_run("first") is None
     assert store.run_provider_calls("s", ["first"], include_members=False).value == (call,)
+    assert store.ledger_only_run_usage("s") == Decoded(({"first": RunMetrics()}, (call,)))
     if store.is_postgres:
         assert not store.path.exists()
 
