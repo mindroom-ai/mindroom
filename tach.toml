@@ -6892,6 +6892,7 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.orchestrator"
 depends_on = [
+    "mindroom.memory.config",
     "mindroom.embeddings.health_state",
     "mindroom.matrix.owner_devices",
     "mindroom.agent_activity.approvals",
@@ -7921,6 +7922,7 @@ visibility = [
 [[modules]]
 path = "mindroom.memory.config"
 depends_on = [
+    "mindroom.background_tasks",
     "mindroom.embeddings.health_state",
     "mindroom.ai_policy",
     "mindroom.credentials.environment",
@@ -7938,6 +7940,8 @@ depends_on = [
 ]
 visibility = [
     "mindroom.cli.doctor",
+    "mindroom.headless",
+    "mindroom.orchestrator",
     "mindroom.memory._backend",
     "mindroom.memory._mem0_backend",
     "mindroom.memory.legacy_team_memory",
@@ -22724,6 +22728,7 @@ depends_on = ["mindroom.constants", "mindroom.file_locks"]
 [[modules]]
 path = "mindroom.headless"
 depends_on = [
+    "mindroom.memory.config",
     "mindroom.memory.runtime",
     "mindroom.tool_system.plugin_imports",
     "mindroom.headless_runtime.approvals",

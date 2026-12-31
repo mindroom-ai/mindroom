@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 import weakref
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 from unittest.mock import MagicMock, patch
@@ -56,7 +56,13 @@ from mindroom.tool_system.worker_routing import (
     private_instance_scope_root_path,
     resolve_worker_key,
 )
-from tests.memory_test_support import FakeMem0ScopedMemory, MockTeamConfig, fake_mem0_stores, memory_context
+from tests.memory_test_support import (
+    FakeMem0ScopedMemory,
+    MockTeamConfig,
+    fake_mem0_stores,
+    memory_context,
+    patch_mem0_store,
+)
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
 
 if TYPE_CHECKING:
@@ -153,7 +159,7 @@ async def test_store_conversation_memory_redacts_embedder_provider_error(
 
     try:
         with (
-            patch("mindroom.memory._backend.create_memory_instance", return_value=nullcontext(FailingMemory())),
+            patch_mem0_store(FailingMemory()),
             capture_logs() as logs,
         ):
             await store_conversation_memory(
@@ -204,7 +210,7 @@ async def test_store_conversation_memory_detects_embedding_failure_swallowed_by_
 
     try:
         with (
-            patch("mindroom.memory._backend.create_memory_instance", return_value=nullcontext(SwallowingMemory())),
+            patch_mem0_store(SwallowingMemory()),
             capture_logs() as logs,
         ):
             await store_conversation_memory(
@@ -337,7 +343,7 @@ async def test_a_failure_of_mem0_s_memory_model_is_not_an_embedder_failure(confi
 
     capture_embedder_health_recorder().record(None)
     with (
-        patch("mindroom.memory._backend.create_memory_instance", return_value=nullcontext(FailingMemory())),
+        patch_mem0_store(FailingMemory()),
         pytest.raises(AuthenticationError),
     ):
         await add_agent_memory("Atlas ships Friday.", "general", config, runtime_paths_for(config))
@@ -359,7 +365,7 @@ async def test_mem0_write_failure_keeps_the_embedder_retry_judgment(config: Conf
 
     try:
         with (
-            patch("mindroom.memory._backend.create_memory_instance", return_value=nullcontext(FailingMemory())),
+            patch_mem0_store(FailingMemory()),
             pytest.raises(EmbedderRequestError) as excinfo,
         ):
             await add_agent_memory("Atlas ships Friday.", "general", config, runtime_paths_for(config))
@@ -1042,7 +1048,7 @@ async def test_conversation_memory_removes_credentials_before_mem0(
         async def add(self, messages: list[dict], **_: object) -> None:
             sent.append(messages)
 
-    with patch("mindroom.memory._backend.create_memory_instance", return_value=nullcontext(FakeScopedMemory())):
+    with patch_mem0_store(FakeScopedMemory()):
         await store_conversation_memory(
             # A line too long to redact is dropped without the rest; an unclosed quote hides the rest of its line.
             f'The staging token is {token}.\nenv:\n  password:\nSet the DB password: "correct horse\n{oversized}\n'

@@ -12,10 +12,9 @@ import shlex
 import subprocess
 import sys
 import time
-from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import nio
@@ -51,6 +50,7 @@ from tests.budget_helpers import COUNT_SCHEMA, priced_model
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.fakes.summary_model import formatted_summary
 from tests.identity_helpers import persist_entity_accounts
+from tests.memory_test_support import patch_mem0_store
 from tests.minimal_agent_fixtures import ScriptedProvider, offered_tools
 from tests.providers.anthropic_family_support import claude_message
 from tests.providers.family_support import FAMILIES, gemini_chunk
@@ -376,7 +376,7 @@ async def test_mem0_memory_runs_headless(tmp_path: Path, monkeypatch: pytest.Mon
     provider = _install(monkeypatch, "noted")
     config = _config()
     config.pop("memory")
-    with patch("mindroom.memory._backend.create_memory_instance", return_value=nullcontext(memory)):
+    with patch_mem0_store(memory):
         result = await run_turn(config, agent="coder", prompt="what do I like?", storage=tmp_path / "storage")
 
     assert result.completed

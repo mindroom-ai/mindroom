@@ -87,6 +87,7 @@ from mindroom.matrix_rtc.call_manager import preload_matrix_call_dependencies
 from mindroom.mcp.manager import MCPServerManager
 from mindroom.mcp.toolkit import bind_mcp_server_manager
 from mindroom.memory.auto_flush import MemoryAutoFlushService
+from mindroom.memory.config import drain_retired_mem0_stores
 from mindroom.memory.runtime import bind_memory, retire_memory
 from mindroom.orchestration.startup_maintenance import StartupMaintenanceController
 from mindroom.outbound_http.pool import runtime_http_pool
@@ -2748,7 +2749,10 @@ async def main(
     if runtime_lock is None:
         msg = f"Another MindRoom is already running with the storage at {runtime_paths.storage_root}"
         raise PermanentStartupError(msg)
-    try:
+    async with AsyncExitStack() as storage:
+        storage.callback(release_file_lock, runtime_lock)
+        storage.push_async_callback(drain_retired_mem0_stores, runtime_paths.storage_root)
+        storage.push_async_callback(aclose_tool_call_logs, runtime_paths.storage_root)
         if no_matrix:
             require_offline_storage(runtime_paths)
         await _run_runtime(
@@ -2761,11 +2765,6 @@ async def main(
             api_socket_holder=api_socket_holder,
             no_matrix=no_matrix,
         )
-    finally:
-        try:
-            await aclose_tool_call_logs(runtime_paths.storage_root)
-        finally:
-            release_file_lock(runtime_lock)
 
 
 async def _run_runtime(  # noqa: C901, PLR0915

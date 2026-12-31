@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Generator  # noqa: TC003
-from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal
@@ -38,6 +37,7 @@ from mindroom.tool_system.worker_routing import agent_workspace_root_path
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.identity_helpers import persist_entity_accounts
 from tests.memory_plugin_support import SYNTHETIC_PLUGIN, memory_provider, memory_turn
+from tests.memory_test_support import patch_mem0_store
 from tests.support.turn_inputs import message_origin
 from tests.support.turn_mocks import install_model_providers, make_turn_context, make_visible_message
 
@@ -219,7 +219,7 @@ class TestMemoryIntegration:
 
         with (
             patch("mindroom.ai.create_agent", side_effect=Exception("Model error")),
-            patch("mindroom.memory._backend.create_memory_instance", return_value=nullcontext(mock_memory)),
+            patch_mem0_store(mock_memory),
         ):
             response = await ai_response(
                 replace(make_turn_context("general", session_id="session"), prompt="Test"),
@@ -253,7 +253,7 @@ class TestMemoryIntegration:
         mock_memory.search.return_value = {"results": []}
 
         install_model_providers(monkeypatch, {"default": ScriptedModel([answer("First response"), answer("A is 1.")])})
-        with patch("mindroom.memory._backend.create_memory_instance", return_value=nullcontext(mock_memory)):
+        with patch_mem0_store(mock_memory):
             # First interaction
             await ai_response(
                 replace(make_turn_context("general", session_id="session1"), prompt="Remember this: A=1"),

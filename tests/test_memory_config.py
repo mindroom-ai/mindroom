@@ -79,6 +79,16 @@ def _fake_mem0_llm() -> SimpleNamespace:
     return SimpleNamespace(config=SimpleNamespace(model="gemma4"), client=SimpleNamespace(chat=MagicMock()))
 
 
+def _fake_mem0_memory(*, llm: object | None = None, embedding_model: object | None = None) -> SimpleNamespace:
+    return SimpleNamespace(
+        llm=_fake_mem0_llm() if llm is None else llm,
+        embedding_model=MagicMock() if embedding_model is None else embedding_model,
+        vector_store=MagicMock(),
+        db=MagicMock(),
+        close=MagicMock(),
+    )
+
+
 _SAVED_OLLAMA = "http://saved-ollama:11434"
 _DOTENV_URL = "http://dotenv.local/v1"
 _DOTENV_BASE_URL = f"OPENAI_BASE_URL={_DOTENV_URL}\n"
@@ -321,13 +331,7 @@ class TestMemoryConfig:
         with patch.object(
             AsyncMemory,
             "from_config",
-            return_value=SimpleNamespace(
-                llm=mem0_llm,
-                embedding_model=MagicMock(),
-                vector_store=MagicMock(),
-                db=MagicMock(),
-                close=MagicMock(),
-            ),
+            return_value=_fake_mem0_memory(llm=mem0_llm),
         ):
             async with create_memory_instance(tmp_path / "memory", config, _runtime_paths(tmp_path)) as instance:
                 assert instance.llm is mem0_llm
@@ -377,13 +381,7 @@ class TestMemoryConfig:
         with patch("mem0.llms.openai.OpenAI", return_value=fake_client):
             mem0_llm = OpenAILLM(_get_memory_config(tmp_path / "memory", config, runtime_paths)["llm"]["config"])
 
-        mem0_memory = SimpleNamespace(
-            llm=mem0_llm,
-            embedding_model=MagicMock(),
-            vector_store=MagicMock(),
-            db=MagicMock(),
-            close=MagicMock(),
-        )
+        mem0_memory = _fake_mem0_memory(llm=mem0_llm)
         with patch.object(AsyncMemory, "from_config", return_value=mem0_memory):
             async with create_memory_instance(tmp_path / "memory", config, runtime_paths) as instance:
                 instance.llm.generate_response([{"role": "user", "content": "remember this"}])
@@ -469,13 +467,7 @@ class TestMemoryConfig:
         mem0_llm.client._client = httpx2.Client(transport=httpx2.MockTransport(reply))
         for name in ("copy", "with_options"):
             monkeypatch.setattr(anthropic.Anthropic, name, MagicMock(side_effect=AssertionError("copied the client")))
-        stored = SimpleNamespace(
-            llm=mem0_llm,
-            embedding_model=MagicMock(),
-            vector_store=MagicMock(),
-            db=MagicMock(),
-            close=MagicMock(),
-        )
+        stored = _fake_mem0_memory(llm=mem0_llm)
         with patch.object(AsyncMemory, "from_config", return_value=stored):
             async with create_memory_instance(tmp_path / "memory", config, runtime_paths):
                 with pytest.raises(anthropic.BadRequestError):
@@ -1362,13 +1354,7 @@ class TestMemoryConfig:
             llm=None,
         )
         config = Config(memory=memory, router=RouterConfig(model="default"))
-        expected_memory = SimpleNamespace(
-            llm=_fake_mem0_llm(),
-            embedding_model=MagicMock(),
-            vector_store=MagicMock(),
-            db=MagicMock(),
-            close=MagicMock(),
-        )
+        expected_memory = _fake_mem0_memory()
         mock_from_config.return_value = expected_memory
 
         async with create_memory_instance(tmp_path / "memory", config, _runtime_paths(tmp_path)) as result:
@@ -1397,13 +1383,7 @@ class TestMemoryConfig:
             llm=None,
         )
         config = Config(memory=memory, router=RouterConfig(model="default"))
-        mock_from_config.return_value = SimpleNamespace(
-            llm=_fake_mem0_llm(),
-            embedding_model=MagicMock(),
-            vector_store=MagicMock(),
-            db=MagicMock(),
-            close=MagicMock(),
-        )
+        mock_from_config.return_value = _fake_mem0_memory()
         install_running = threading.Event()
         finish_install = threading.Event()
 
@@ -1460,13 +1440,7 @@ class TestMemoryConfig:
             client=client,
             health_recorder=capture_embedder_health_recorder(),
         )
-        memory = SimpleNamespace(
-            llm=_fake_mem0_llm(),
-            embedding_model=object(),
-            vector_store=MagicMock(),
-            db=MagicMock(),
-            close=MagicMock(),
-        )
+        memory = _fake_mem0_memory(embedding_model=object())
 
         with (
             patch.object(AsyncMemory, "from_config", return_value=memory),
@@ -1494,13 +1468,7 @@ class TestMemoryConfig:
         mem0_embedder = MagicMock()
         mem0_embedder.embed.side_effect = refused
         mem0_embedder.embed_batch.return_value = [[0.5]]
-        memory = SimpleNamespace(
-            llm=_fake_mem0_llm(),
-            embedding_model=mem0_embedder,
-            vector_store=MagicMock(),
-            db=MagicMock(),
-            close=MagicMock(),
-        )
+        memory = _fake_mem0_memory(embedding_model=mem0_embedder)
 
         with (
             patch.object(AsyncMemory, "from_config", side_effect=refused),
@@ -1543,13 +1511,7 @@ class TestMemoryConfig:
         refused.__cause__ = httpx.ConnectError("connection refused", request=request)
         mem0_embedder = MagicMock()
         mem0_embedder.embed.side_effect = refused
-        memory = SimpleNamespace(
-            llm=_fake_mem0_llm(),
-            embedding_model=mem0_embedder,
-            vector_store=MagicMock(),
-            db=MagicMock(),
-            close=MagicMock(),
-        )
+        memory = _fake_mem0_memory(embedding_model=mem0_embedder)
 
         with patch.object(AsyncMemory, "from_config", return_value=memory):
             async with create_memory_instance(tmp_path / "memory", config, _runtime_paths(tmp_path)) as result:

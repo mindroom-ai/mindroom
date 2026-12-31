@@ -7,11 +7,13 @@ the team of `general` and `calculator` after three turns: both members extracted
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import math
 import os
 import shutil
+import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -20,7 +22,7 @@ import pytest
 from chromadb.api.client import Client
 from chromadb.api.models.Collection import Collection
 from chromadb.api.rust import RustBindingsAPI
-from chromadb.config import Settings
+from mem0.memory.storage import SQLiteManager
 
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
 from mindroom.config.main import Config
@@ -51,10 +53,6 @@ _RECORDED = json.loads((_FIXTURES / "mem0_member_stores.json").read_text())
 _COLLECTION = "mindroom_memories_8f334045"
 
 
-def _client(path: Path) -> Client:
-    return Client(settings=Settings(anonymized_telemetry=False, persist_directory=str(path), is_persistent=True))
-
-
 @pytest.fixture
 def assert_stores_released() -> Iterator[Callable[[], None]]:
     """Observe real backing systems: the last client closing stops the system."""
@@ -82,7 +80,7 @@ def _load_recorded(storage: Path, recorded: dict, *, legacy: bool = False) -> No
     """Store recorded member Mem0 records in their members' stores below ``storage``."""
     agent_root = storage if legacy else storage / "agent_state"
     for member, collections in recorded.items():
-        with _client(agent_root / "agents" / member / "chroma") as client:
+        with mem0_chroma_client(agent_root / "agents" / member / "chroma") as client:
             for name, rows in collections.items():
                 client.get_or_create_collection(name, embedding_function=None).add(
                     ids=[row["id"] for row in rows],
@@ -93,7 +91,7 @@ def _load_recorded(storage: Path, recorded: dict, *, legacy: bool = False) -> No
 
 def _plant(storage: Path, member: str, rows: list[tuple[str, str, str]], team: str = _TEAM) -> None:
     """Store team records ``(id, turn, text)`` in a member's store the way Mem0 does, its hash of the text included."""
-    with _client(storage / "agent_state" / "agents" / member / "chroma") as client:
+    with mem0_chroma_client(storage / "agent_state" / "agents" / member / "chroma") as client:
         collection = client.get_or_create_collection(
             _COLLECTION,
             embedding_function=None,
@@ -211,7 +209,7 @@ def _delete_stopping_after(count: int) -> Callable[..., None]:
 
 
 def _stored(path: Path) -> dict[str, dict]:
-    with _client(path) as client:
+    with mem0_chroma_client(path) as client:
         collection = client.get_or_create_collection(_COLLECTION, embedding_function=None)
         records = collection.get(include=["embeddings", "metadatas"])
     return {
@@ -425,7 +423,7 @@ async def test_a_member_store_chroma_cannot_read_is_left_and_the_others_merge(st
 @pytest.mark.asyncio
 async def test_a_record_whose_replica_key_is_not_text_counts_as_a_turn_of_its_own(storage: Path) -> None:
     """A planted record with a list for its replica key neither stops startup nor joins another turn."""
-    with _client(storage / "agent_state" / "agents" / "general" / "chroma") as client:
+    with mem0_chroma_client(storage / "agent_state" / "agents" / "general" / "chroma") as client:
         planted = client.get_collection(_COLLECTION)
         planted.add(
             ids=["planted"],
@@ -445,7 +443,7 @@ async def test_a_record_of_another_embedding_size_stays_and_every_team_still_mer
     """The team store holds every team's records, so a planted record of another size, written first, would bind it."""
     # Planted under a scope naming its holder, so it merges from that store, and sorting before every real team.
     planted = "team_aaaa+planter"
-    with _client(storage / "agent_state" / "agents" / "planter" / "chroma") as client:
+    with mem0_chroma_client(storage / "agent_state" / "agents" / "planter" / "chroma") as client:
         client.get_or_create_collection(
             _COLLECTION,
             embedding_function=None,
@@ -469,7 +467,7 @@ async def test_records_the_team_store_holds_set_the_size_without_asking_the_embe
     assert_stores_released: Callable[[], None],
 ) -> None:
     """The primary-owned team store vouches for its embedder's size, so a merge it already began needs no embedder."""
-    with _client(storage / "team_memory" / "chroma") as client:
+    with mem0_chroma_client(storage / "team_memory" / "chroma") as client:
         client.get_or_create_collection(_COLLECTION, embedding_function=None).add(
             ids=["held"],
             embeddings=[[0.0, 0.0, 0.0, 1.0]],
@@ -622,7 +620,7 @@ async def test_a_copy_a_member_store_refuses_to_delete_is_not_remerged(storage: 
     assert _team_records(storage) == _expected_team_records()
     member = _stored(storage / "agent_state" / "agents" / "general" / "chroma")
     stale_id = min(member.keys() & _team_records(storage).keys())
-    with _client(storage / "team_memory" / "chroma") as client:
+    with mem0_chroma_client(storage / "team_memory" / "chroma") as client:
         client.get_collection(_COLLECTION).delete(ids=[stale_id])
     assert not await prepare_configured_storage(paths, config)
     assert stale_id not in _team_records(storage)
@@ -674,7 +672,7 @@ async def test_without_chroma_only_file_copies_merge_and_the_rest_waits(storage:
 async def test_copies_of_another_embedder_and_entity_rows_stay(storage: Path) -> None:
     """Only the configured embedder's records merge, the ones the runtime read; Mem0's entity rows are not facts."""
     member_path = storage / "agent_state" / "agents" / "general" / "chroma"
-    with _client(member_path) as member_store:
+    with mem0_chroma_client(member_path) as member_store:
         other = member_store.get_or_create_collection("mindroom_memories_0ther000", embedding_function=None)
         # Another embedder of the same size, so only the collection tells its records apart.
         other.add(
@@ -692,9 +690,9 @@ async def test_copies_of_another_embedder_and_entity_rows_stay(storage: Path) ->
     await _migrate(storage)
 
     _assert_merged(storage)
-    with _client(storage / "team_memory" / "chroma") as team_store:
+    with mem0_chroma_client(storage / "team_memory" / "chroma") as team_store:
         assert {collection.name for collection in team_store.list_collections()} == {_COLLECTION}
-    with _client(member_path) as member_store:
+    with mem0_chroma_client(member_path) as member_store:
         assert member_store.get_collection("mindroom_memories_0ther000").get()["ids"] == ["older-embedder"]
         assert member_store.get_collection(f"{_COLLECTION}_entities").get()["ids"] == ["entity"]
 
@@ -716,6 +714,48 @@ class _RecordedEmbedder:
 
 
 @pytest.mark.asyncio
+async def test_cancelled_dimension_probe_waits_for_store_close_not_the_provider(storage: Path) -> None:
+    """Cancellation cannot leave the probe's databases open, even if the provider has not answered."""
+    config = _config(storage, "mem0")
+    embedding, release_embed = threading.Event(), threading.Event()
+    closing, release_close, closed = threading.Event(), threading.Event(), threading.Event()
+    close = SQLiteManager.close
+
+    def embed(_embedder: _RecordedEmbedder, _texts: Sequence[str], *, purpose: EmbeddingPurpose) -> list[list[float]]:
+        del purpose
+        embedding.set()
+        assert release_embed.wait(5)
+        return [[1.0, 0.0, 0.0, 0.0]]
+
+    def close_history(manager: SQLiteManager) -> None:
+        closing.set()
+        assert release_close.wait(5)
+        close(manager)
+        closed.set()
+
+    with (
+        patch.object(_RecordedEmbedder, "embed", embed),
+        patch.object(legacy_team_memory, "OPENAI_EMBEDDING_DIMENSIONS", {}),
+        patch.object(SQLiteManager, "close", close_history),
+    ):
+        probe = asyncio.create_task(legacy_team_memory._trusted_embedding_size(runtime_paths_for(config), config))
+        try:
+            assert await asyncio.to_thread(embedding.wait, 5)
+            probe.cancel()
+            assert await asyncio.to_thread(closing.wait, 5)
+            assert not probe.done()
+            release_close.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(probe), timeout=1)
+            assert closed.is_set()
+        finally:
+            release_close.set()
+            release_embed.set()
+            await asyncio.gather(probe, return_exceptions=True)
+            assert await asyncio.to_thread(closed.wait, 5)
+
+
+@pytest.mark.asyncio
 async def test_both_members_find_and_edit_the_merged_team_memories(
     storage: Path,
     assert_stores_released: Callable[[], None],
@@ -725,10 +765,7 @@ async def test_both_members_find_and_edit_the_merged_team_memories(
     backend = Mem0MemoryBackend(create_memory=create_memory_instance)
     standup = _recorded("general", "The team standup is at 9am")
 
-    with (
-        patch("mindroom.embeddings.factory.create_configured_embedder", return_value=_RecordedEmbedder()),
-        patch.object(legacy_team_memory, "OPENAI_EMBEDDING_DIMENSIONS", {}),
-    ):
+    with patch.object(legacy_team_memory, "OPENAI_EMBEDDING_DIMENSIONS", {}):
         await _migrate(storage)
         assert_stores_released()
         for member in ("general", "calculator"):

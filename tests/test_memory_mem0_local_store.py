@@ -23,8 +23,9 @@ from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.config.memory import MemoryConfig, _MemoryEmbedderConfig, _MemoryLLMConfig
 from mindroom.config.models import EmbedderConfig
-from mindroom.constants import resolve_runtime_paths
+from mindroom.constants import resolve_runtime_paths, tracking_dir
 from mindroom.custom_tools.memory import MemoryTools
+from mindroom.file_locks import file_lock_is_held
 from mindroom.memory.functions import (
     add_agent_memory,
     build_memory_prompt_parts,
@@ -34,6 +35,7 @@ from mindroom.memory.functions import (
     store_conversation_memory,
     update_agent_memory,
 )
+from mindroom.orchestrator import main
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
@@ -382,6 +384,13 @@ async def test_a_save_and_a_search_that_first_open_one_store_together_both_succe
         assert [memory for memory, _ in await _search(config)] == ["PR review"]
 
 
+async def _cancel_blocked(task: asyncio.Task[object], blocked: threading.Event) -> None:
+    assert await asyncio.to_thread(blocked.wait, 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(asyncio.shield(task), timeout=1)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("phase", ["construction", "search", "entity"])
 async def test_cancelled_mem0_recall_releases_the_response_before_chroma(config: Config, phase: str) -> None:
@@ -420,10 +429,7 @@ async def test_cancelled_mem0_recall_releases_the_response_before_chroma(config:
     ):
         recall = asyncio.create_task(build_memory_prompt_parts(_QUERY, "general", config, runtime_paths_for(config)))
         try:
-            assert await asyncio.to_thread(blocked.wait, 5)
-            recall.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(asyncio.shield(recall), timeout=1)
+            await _cancel_blocked(recall, blocked)
             stop_call.assert_not_called()
         finally:
             release.set()
@@ -462,10 +468,7 @@ async def test_cancelled_memory_add_does_not_wait_for_extraction_or_save_its_res
     ):
         adding = asyncio.create_task(tools.memory(action="add", content="Remember my notes."))
         try:
-            assert await asyncio.to_thread(extracting.wait, 5)
-            adding.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(asyncio.shield(adding), timeout=1)
+            await _cancel_blocked(adding, extracting)
         finally:
             release.set()
             await asyncio.gather(adding, return_exceptions=True)
@@ -476,8 +479,11 @@ async def test_cancelled_memory_add_does_not_wait_for_extraction_or_save_its_res
 
 
 @pytest.mark.asyncio
-async def test_cancelled_mem0_add_keeps_history_open_during_an_admitted_write(config: Config) -> None:
-    """Cancellation cannot revoke a SQLite write that reached its worker or close under it."""
+async def test_runtime_keeps_storage_until_a_cancelled_mem0_write_closes(config: Config) -> None:
+    """The reply unwinds promptly but shutdown cannot release storage during an admitted SQLite write."""
+    paths = runtime_paths_for(config)
+    lock_path = tracking_dir(paths) / "runtime.lock"
+    tearing_down = asyncio.Event()
     writing = threading.Event()
     release = threading.Event()
     closed = threading.Event()
@@ -495,21 +501,29 @@ async def test_cancelled_mem0_add_keeps_history_open_during_an_admitted_write(co
         if had_connection:
             closed.set()
 
+    async def run_runtime(*_args: object, **_kwargs: object) -> None:
+        adding = asyncio.create_task(add_agent_memory("A note.", "general", config, paths))
+        await _cancel_blocked(adding, writing)
+
+    async def close_tool_logs(_root: Path) -> None:
+        tearing_down.set()
+
     with (
         patch.object(SQLiteManager, "save_messages", save),
         patch.object(SQLiteManager, "close", close_history),
+        patch("mindroom.orchestrator._run_runtime", side_effect=run_runtime),
+        patch("mindroom.orchestrator.aclose_tool_call_logs", side_effect=close_tool_logs),
     ):
-        adding = asyncio.create_task(add_agent_memory("A note.", "general", config, runtime_paths_for(config)))
+        runtime = asyncio.create_task(main(log_level="INFO", runtime_paths=paths, api=False))
         try:
-            assert await asyncio.to_thread(writing.wait, 5)
-            adding.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(asyncio.shield(adding), timeout=1)
+            await asyncio.wait_for(tearing_down.wait(), timeout=5)
             assert not closed.is_set()
+            assert file_lock_is_held(lock_path)
         finally:
             release.set()
-            await asyncio.gather(adding, return_exceptions=True)
+            await runtime
             assert await asyncio.to_thread(closed.wait, 5)
+    assert not file_lock_is_held(lock_path)
 
 
 def _requester(requester_id: str) -> ToolExecutionIdentity:

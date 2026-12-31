@@ -6,13 +6,14 @@ import asyncio
 import hashlib
 import threading
 from contextlib import ExitStack, asynccontextmanager, contextmanager
-from contextvars import ContextVar
+from contextvars import Context, ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
 from mindroom.ai_policy import require_embedder_allowed, require_mem0_llm_allowed
+from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.credentials.sync import get_api_key_for_provider, get_ollama_host, get_openai_base_url
 from mindroom.embeddings.errors import EmbedderRequestError, embedder_request_error, openai_embedder_error
@@ -45,6 +46,7 @@ if TYPE_CHECKING:
 __all__ = [
     "MEM0_COLLECTION_PREFIX",
     "create_memory_instance",
+    "drain_retired_mem0_stores",
     "mem0_chroma_client",
     "mem0_chroma_path",
     "mem0_collection_name",
@@ -64,6 +66,7 @@ _CHROMA_DIRNAME = "chroma"
 # reader: Nothing found on disk", as a first memory search beside the first save into a store did. Chroma keys that
 # shared state by store path, so different stores still work in parallel.
 _STORE_LOCKS: dict[str, threading.Lock] = {}
+_RETIRED_CLOSES: dict[tuple[asyncio.AbstractEventLoop, Path], set[asyncio.Future[None]]] = {}
 
 
 @dataclass(frozen=True)
@@ -386,7 +389,7 @@ class _OwnedMem0Store:
         with self.lock:
             self.owned.close()
 
-    async def retire(self, *, cancelled: bool) -> None:
+    async def retire(self, storage_root: Path, *, cancelled: bool) -> None:
         # Retire before submitting close so even a queued worker cannot use the store after close wins the lock.
         self.retired.set()
         closing = asyncio.get_running_loop().run_in_executor(None, self.close)
@@ -398,13 +401,28 @@ class _OwnedMem0Store:
             raise
         finally:
             if cancelled:
-                closing.add_done_callback(_log_memory_close_failure)
+                _track_retired_close(storage_root, closing)
 
 
-def _log_memory_close_failure(closing: asyncio.Future[None]) -> None:
-    """Observe cleanup failures when the cancelled caller is no longer waiting for them."""
-    if not closing.cancelled() and (error := closing.exception()) is not None:
-        logger.error("Closing a cancelled Mem0 store failed", error_type=type(error).__name__)
+def _track_retired_close(storage_root: Path, closing: asyncio.Future[None]) -> None:
+    key = (closing.get_loop(), storage_root)
+    pending = _RETIRED_CLOSES.setdefault(key, set())
+    pending.add(closing)
+
+    def finished(future: asyncio.Future[None]) -> None:
+        pending.remove(future)
+        if not pending:
+            del _RETIRED_CLOSES[key]
+        if not future.cancelled() and (error := future.exception()) is not None:
+            logger.error("Closing a cancelled Mem0 store failed", error_type=type(error).__name__)
+
+    closing.add_done_callback(finished, context=Context())
+
+
+async def drain_retired_mem0_stores(storage_root: Path) -> None:
+    """Wait for abandoned database closes on this loop before releasing the runtime's storage root."""
+    if pending := _RETIRED_CLOSES.get((asyncio.get_running_loop(), storage_root)):
+        await wait_for_future_until_complete(asyncio.gather(*pending, return_exceptions=True))
 
 
 def _mem0_memory_type(store: _OwnedMem0Store) -> type[AsyncMemory]:
@@ -467,7 +485,7 @@ async def create_memory_instance(
         cancelled = True
         raise
     finally:
-        await store.retire(cancelled=cancelled)
+        await store.retire(runtime_paths.storage_root, cancelled=cancelled)
 
 
 def _configure_mem0_embedder(

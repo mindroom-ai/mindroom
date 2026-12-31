@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 from mindroom.memory._policy import caller_memory_backend
 from mindroom.memory.config import mem0_chroma_path
@@ -12,8 +13,9 @@ from tests.runtime_fixture_helpers import runtime_paths_for
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
-    from contextlib import AbstractAsyncContextManager
+    from contextlib import AbstractAsyncContextManager, AbstractContextManager
     from pathlib import Path
+    from unittest.mock import MagicMock
 
     from mindroom.config.main import Config
     from mindroom.memory.contracts import MemoryOperation
@@ -39,6 +41,11 @@ def memory_context(
         room_state_events_querier=None,
         scope=None,
     )
+
+
+def patch_mem0_store(memory: object) -> AbstractContextManager[MagicMock]:
+    """Use one fixed fake wherever the facade opens a Mem0 store."""
+    return patch("mindroom.memory._backend.create_memory_instance", return_value=nullcontext(memory))
 
 
 class MockTeamConfig:

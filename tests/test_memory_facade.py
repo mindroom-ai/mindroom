@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext, suppress
+from contextlib import suppress
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, patch
 
@@ -31,7 +31,7 @@ from mindroom.memory.functions import update_agent_memory as public_update_agent
 from mindroom.memory.prompting import format_memories_as_context
 from mindroom.prompts import MEMORY_CONTEXT_PROMPT_TEMPLATE
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_scope_root_path, agent_workspace_root_path
-from tests.memory_test_support import MockTeamConfig
+from tests.memory_test_support import MockTeamConfig, patch_mem0_store
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
 from tests.support.turn_mocks import make_visible_message
 
@@ -223,7 +223,7 @@ class TestMemoryFacade:
 
     @pytest.mark.asyncio
     async def test_memory_instance_creation(self, mock_memory: AsyncMock, storage_path: Path, config: Config) -> None:
-        with patch(_CREATE_MEM0, return_value=nullcontext(mock_memory)) as mock_create:
+        with patch_mem0_store(mock_memory) as mock_create:
             await add_agent_memory("Test content", "test_agent", config)
             assert mock_create.call_args[0][0] == agent_scope_root_path(storage_path / "agent_state", "test_agent")
 
@@ -232,7 +232,7 @@ class TestMemoryFacade:
 
     @pytest.mark.asyncio
     async def test_add_agent_memory(self, mock_memory: AsyncMock, config: Config) -> None:
-        with patch(_CREATE_MEM0, return_value=nullcontext(mock_memory)):
+        with patch_mem0_store(mock_memory):
             await add_agent_memory(
                 "Test memory content",
                 "test_agent",
@@ -284,7 +284,7 @@ class TestMemoryFacade:
 
         try:
             with (
-                patch(_CREATE_MEM0, return_value=nullcontext(SwallowingMemory())),
+                patch_mem0_store(SwallowingMemory()),
                 pytest.raises(EmbedderRequestError, match="embedder authentication failed"),
             ):
                 await add_agent_memory("Never stored", "test_agent", config)
@@ -302,7 +302,7 @@ class TestMemoryFacade:
         mock_memory.add.side_effect = Exception("Memory error")
 
         with (
-            patch(_CREATE_MEM0, return_value=nullcontext(mock_memory)),
+            patch_mem0_store(mock_memory),
             pytest.raises(Exception, match="Memory error"),
         ):
             await add_agent_memory("Test content", "test_agent", config)
@@ -314,7 +314,7 @@ class TestMemoryFacade:
         ]
         mock_memory.search.return_value = {"results": mock_results}
 
-        with patch(_CREATE_MEM0, return_value=nullcontext(mock_memory)):
+        with patch_mem0_store(mock_memory):
             results = await search_agent_memories("calculation", "calculator", config, limit=5)
 
             mock_memory.search.assert_called_once_with(
@@ -333,7 +333,7 @@ class TestMemoryFacade:
     ) -> None:
         mock_memory.search.return_value = [{"memory": "test"}]
 
-        with patch(_CREATE_MEM0, return_value=nullcontext(mock_memory)):
+        with patch_mem0_store(mock_memory):
             results = await search_agent_memories("query", "agent", config)
             assert results == []
 
@@ -346,7 +346,7 @@ class TestMemoryFacade:
         mock_memory.search.side_effect = _embedder_auth_error()
 
         try:
-            with patch(_CREATE_MEM0, return_value=nullcontext(mock_memory)):
+            with patch_mem0_store(mock_memory):
                 outcome = await public_search_agent_memories(
                     "query",
                     "agent",
@@ -416,7 +416,7 @@ class TestMemoryFacade:
 
         mock_memory.search.side_effect = search
         try:
-            with patch(_CREATE_MEM0, return_value=nullcontext(mock_memory)):
+            with patch_mem0_store(mock_memory):
                 outcome = await public_search_agent_memories(
                     "query",
                     "agent",
@@ -440,7 +440,7 @@ class TestMemoryFacade:
         mock_memory.search.return_value = {"results": []}
         capture_embedder_health_recorder().record("embedder authentication failed (HTTP 401)")
         try:
-            with patch(_CREATE_MEM0, return_value=nullcontext(mock_memory)):
+            with patch_mem0_store(mock_memory):
                 outcome = await public_search_agent_memories(
                     "query",
                     "agent",
@@ -463,7 +463,7 @@ class TestMemoryFacade:
         mock_memory.search.side_effect = RuntimeError("sqlite corrupt")
 
         with (
-            patch(_CREATE_MEM0, return_value=nullcontext(mock_memory)),
+            patch_mem0_store(mock_memory),
             pytest.raises(RuntimeError, match="sqlite corrupt"),
         ):
             await public_search_agent_memories(
@@ -481,7 +481,7 @@ class TestMemoryFacade:
     ) -> None:
         mock_memory.get.return_value = {"id": "mem-1", "memory": "Own memory", "user_id": "agent_test_agent"}
 
-        with patch(_CREATE_MEM0, return_value=nullcontext(mock_memory)):
+        with patch_mem0_store(mock_memory):
             result = await get_agent_memory("mem-1", "test_agent", config)
 
         assert result is not None
@@ -496,7 +496,7 @@ class TestMemoryFacade:
     ) -> None:
         mock_memory.get.return_value = {"id": "mem-1", "memory": "Other memory", "user_id": "agent_other_agent"}
 
-        with patch(_CREATE_MEM0, return_value=nullcontext(mock_memory)):
+        with patch_mem0_store(mock_memory):
             result = await get_agent_memory("mem-1", "test_agent", config)
 
         assert result is None
@@ -513,7 +513,7 @@ class TestMemoryFacade:
         _create_team_store(config)
         mock_memory.get.return_value = {"id": "mem-team", "memory": "Team memory", "user_id": "team_helper+test_agent"}
 
-        with patch(_CREATE_MEM0, return_value=nullcontext(mock_memory)) as mock_create:
+        with patch_mem0_store(mock_memory) as mock_create:
             result = await get_agent_memory("mem-team", "test_agent", config)
 
         assert result is not None
@@ -535,7 +535,7 @@ class TestMemoryFacade:
         _create_team_store(config)
         mock_memory.get.return_value = {"id": "mem-member", "memory": "Member memory", "user_id": "agent_helper"}
 
-        with patch(_CREATE_MEM0, return_value=nullcontext(mock_memory)):
+        with patch_mem0_store(mock_memory):
             result = await get_agent_memory("mem-member", "test_agent", config)
 
         assert result is None
@@ -550,7 +550,7 @@ class TestMemoryFacade:
         mock_memory.get.return_value = {"id": "mem-1", "memory": "Other memory", "user_id": "agent_other_agent"}
 
         with (
-            patch(_CREATE_MEM0, return_value=nullcontext(mock_memory)),
+            patch_mem0_store(mock_memory),
             pytest.raises(ValueError, match="No memory found with id=mem-1"),
         ):
             await update_agent_memory("mem-1", "Updated content", "test_agent", config)
@@ -566,7 +566,7 @@ class TestMemoryFacade:
         mock_memory.get.return_value = {"id": "mem-1", "memory": "Other memory", "user_id": "agent_other_agent"}
 
         with (
-            patch(_CREATE_MEM0, return_value=nullcontext(mock_memory)),
+            patch_mem0_store(mock_memory),
             pytest.raises(ValueError, match="No memory found with id=mem-1"),
         ):
             await delete_agent_memory("mem-1", "test_agent", config)
@@ -599,7 +599,7 @@ class TestMemoryFacade:
         agent_memories = [{"memory": "I previously calculated 2+2=4", "id": "1"}]
         mock_memory.search.return_value = {"results": agent_memories}
 
-        with patch(_CREATE_MEM0, return_value=nullcontext(mock_memory)):
+        with patch_mem0_store(mock_memory):
             prompt_parts = await build_memory_prompt_parts(
                 "What is 3+3?",
                 "calculator",
@@ -625,7 +625,7 @@ class TestMemoryFacade:
             ],
         }
 
-        with patch(_CREATE_MEM0, return_value=nullcontext(mock_memory)):
+        with patch_mem0_store(mock_memory):
             prompt_parts = await build_memory_prompt_parts("Tell me about the shed", "calculator", config)
 
         assert mock_memory.search.call_args.kwargs["top_k"] == 3
@@ -641,7 +641,7 @@ class TestMemoryFacade:
         ]
         mock_memory.search.return_value = {"results": mock_results}
 
-        with patch(_CREATE_MEM0, return_value=nullcontext(mock_memory)):
+        with patch_mem0_store(mock_memory):
             results = await search_agent_memories("memory", "calculator", config, limit=5)
 
         assert mock_memory.search.call_args.kwargs["top_k"] == 5
@@ -655,7 +655,7 @@ class TestMemoryFacade:
     ) -> None:
         mock_memory.search.return_value = {"results": []}
 
-        with patch(_CREATE_MEM0, return_value=nullcontext(mock_memory)):
+        with patch_mem0_store(mock_memory):
             prompt_parts = await build_memory_prompt_parts("Original prompt", "agent", config)
 
         assert prompt_parts == MemoryPromptParts()
@@ -670,7 +670,7 @@ class TestMemoryFacade:
         mock_memory.search.side_effect = _embedder_auth_error()
 
         try:
-            with patch(_CREATE_MEM0, return_value=nullcontext(mock_memory)):
+            with patch_mem0_store(mock_memory):
                 prompt_parts = await build_memory_prompt_parts("Original prompt", "agent", config)
         finally:
             capture_embedder_health_recorder().record(None)
@@ -697,7 +697,7 @@ class TestMemoryFacade:
 
     @pytest.mark.asyncio
     async def test_store_conversation_memory(self, mock_memory: AsyncMock, config: Config) -> None:
-        with patch(_CREATE_MEM0, return_value=nullcontext(mock_memory)):
+        with patch_mem0_store(mock_memory):
             await store_conversation_memory(
                 "What is 2+2?",
                 "calculator",
@@ -766,7 +766,7 @@ class TestMemoryFacade:
         mock_memory: AsyncMock,
         config: Config,
     ) -> None:
-        with patch(_CREATE_MEM0, return_value=nullcontext(mock_memory)):
+        with patch_mem0_store(mock_memory):
             await store_conversation_memory("", "agent", "session123", config)
 
         mock_memory.add.assert_not_called()
@@ -807,7 +807,7 @@ class TestMemoryFacade:
             make_visible_message(sender="@user:matrix.org", body="Yes please"),
         ]
 
-        with patch(_CREATE_MEM0, return_value=nullcontext(mock_memory)):
+        with patch_mem0_store(mock_memory):
             await store_conversation_memory(
                 "What is 2+2?",
                 "calculator",
@@ -833,7 +833,7 @@ class TestMemoryFacade:
     ) -> None:
         team_agents = ["calculator", "data_analyst", "finance"]
 
-        with patch(_CREATE_MEM0, return_value=nullcontext(mock_memory)) as mock_create:
+        with patch_mem0_store(mock_memory) as mock_create:
             await store_conversation_memory(
                 "Analyze our Q4 financial data",
                 team_agents,
@@ -867,7 +867,7 @@ class TestMemoryFacade:
         config.memory.backend = "file"
         config.agents["calculator"].memory_backend = "mem0"
 
-        with patch(_CREATE_MEM0, return_value=nullcontext(mock_memory)) as mock_create:
+        with patch_mem0_store(mock_memory) as mock_create:
             await store_conversation_memory("What is 2+2?", "calculator", "session123", config)
 
         mock_create.assert_called_once_with(
@@ -886,7 +886,7 @@ class TestMemoryFacade:
         config.memory.backend = "file"
         config.agents["calculator"].memory_backend = "mem0"
 
-        with patch(_CREATE_MEM0, return_value=nullcontext(mock_memory)) as mock_create:
+        with patch_mem0_store(mock_memory) as mock_create:
             await store_conversation_memory(
                 "Analyze our quarterly metrics",
                 ["calculator", "finance"],
@@ -955,7 +955,7 @@ class TestMemoryFacade:
 
         mock_memory.search = AsyncMock(side_effect=search_side_effect)
 
-        with patch(_CREATE_MEM0, return_value=nullcontext(mock_memory)):
+        with patch_mem0_store(mock_memory):
             results = await search_agent_memories("test query", "calculator", config, limit=5)
 
         assert len(results) == 2
@@ -978,7 +978,7 @@ class TestMemoryFacade:
         config.memory.backend = "mem0"
         config.agents["general"].memory_backend = "file"
 
-        with patch(_CREATE_MEM0, return_value=nullcontext(mock_memory)) as mock_create:
+        with patch_mem0_store(mock_memory) as mock_create:
             await add_agent_memory("Remember this", "general", config)
 
         mock_create.assert_not_called()
@@ -996,7 +996,7 @@ class TestMemoryFacade:
         config.memory.backend = "file"
         config.agents["general"].memory_backend = "mem0"
 
-        with patch(_CREATE_MEM0, return_value=nullcontext(mock_memory)) as mock_create:
+        with patch_mem0_store(mock_memory) as mock_create:
             await add_agent_memory("Remember this", "general", config)
 
         mock_create.assert_called_once_with(

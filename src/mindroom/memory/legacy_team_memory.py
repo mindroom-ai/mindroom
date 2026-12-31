@@ -42,6 +42,7 @@ from ._policy import TEAM_SCOPE_PREFIX, team_memory_root, team_scope
 from .config import (
     MEM0_COLLECTION_PREFIX,
     create_memory_instance,
+    drain_retired_mem0_stores,
     mem0_chroma_client,
     mem0_chroma_path,
     mem0_collection_name,
@@ -353,6 +354,10 @@ async def _trusted_embedding_size(runtime_paths: RuntimePaths, config: Config) -
                 "team memory",
                 "search",
             )
+    except asyncio.CancelledError:
+        # Only the databases must close before migration releases storage; the embedding worker uses neither.
+        await drain_retired_mem0_stores(runtime_paths.storage_root)
+        raise
     except Exception as error:
         logger.warning(
             "Left Mem0 team memory in member stores until the configured embedder answers",
