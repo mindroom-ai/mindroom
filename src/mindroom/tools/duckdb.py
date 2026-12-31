@@ -119,13 +119,16 @@ class _DuckDbTools(Toolkit):
 
     def duckdb_run_query(self, query: str) -> str:
         """Run a single DuckDB SQL query and return CSV-formatted output."""
-        formatted_sql = first_sql_statement(query)
-        if not formatted_sql:
-            return "Error: SQL query is empty"
         try:
+            formatted_sql = self._first_query(query)
+            if not formatted_sql:
+                return "Error: SQL query is empty"
             return self._execute_sql(formatted_sql)
         except Exception as exc:
             return str(exc)
+
+    def _first_query(self, query: str) -> str:
+        return first_sql_statement(query, lambda sql: self.connection.extract_statements(sql))
 
     def duckdb_inspect(
         self,
@@ -168,7 +171,7 @@ class _DuckDbTools(Toolkit):
             table_name = require_non_empty(table, "table")
             return self._execute_sql(f"SUMMARIZE {quote_sql_identifier(table_name)}")
         if action == "inspect_query":
-            stmt = first_sql_statement(require_non_empty(query, "query"))
+            stmt = self._first_query(require_non_empty(query, "query"))
             return self._execute_sql(f"EXPLAIN {stmt}")
         if action == "full_text_search":
             table_name = require_non_empty(table, "table")

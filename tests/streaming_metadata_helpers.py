@@ -29,7 +29,7 @@ from mindroom.tool_system.authoring import Toolkit
 from mindroom.turn_policy import ResponseAction
 from mindroom.turn_record import TurnRecord
 from tests.access_schema_support import with_current_room_member_access
-from tests.bot_helpers import make_test_agent_bot
+from tests.bot_helpers import _matrix_room, make_test_agent_bot
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import _target
@@ -288,6 +288,7 @@ async def setup_turn(
     bot = make_test_agent_bot(agent_user, config, runtime_paths_for(config), rooms=[ROOM])
     install_direct_response_admission(bot)
     bot.client = make_matrix_client_mock(user_id="@mindroom_general:localhost")
+    bot.client.rooms[ROOM] = _matrix_room(ROOM, agent_user.user_id, user_ids=(agent_user.user_id, REQUESTER))
     install_runtime_journal_support(bot)
     wrap_extracted_collaborators(bot)
     await bot._reply_runtime.start()

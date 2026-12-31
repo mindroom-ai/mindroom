@@ -92,6 +92,7 @@ from tests.approval_continuation_helpers import (
     carries_approval_receipt,
     request_call_ids,
 )
+from tests.bot_helpers import with_joined_tool_room
 from tests.delegation_helpers import turn_tool_context
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
@@ -124,6 +125,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.events import (
         StructuredStreamChunk,
     )
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from tests.test_named_workers import _FakeBackend
 
 
@@ -179,6 +181,11 @@ def _identity(session_id: str) -> ToolExecutionIdentity:
         session_id=session_id,
         transport_agent_name="general",
     )
+
+
+def _approval_tool_context(config: Config, paths: RuntimePaths, identity: ToolExecutionIdentity) -> ToolRuntimeContext:
+    """Build a scripted approval context for the responder and requester already joined to the room."""
+    return with_joined_tool_room(turn_tool_context(config, paths, identity))
 
 
 async def _paused_turn(
@@ -693,7 +700,7 @@ async def test_approved_run_continues_after_a_same_turn_continuation(  # noqa: C
         active_model_name="default",
     )
     assert context is not None
-    tool_context = replace(context, config=config, config_provider=None, runtime_paths=paths)
+    tool_context = with_joined_tool_room(replace(context, config=config, config_provider=None, runtime_paths=paths))
     run_ids: list[str] = []
 
     def stream_noting_attempts(
@@ -898,7 +905,7 @@ async def _settle_scripted(
     return await _approval_execution(tmp_path, config, paths).continue_run(
         _approved_add_continuation(paused, identity, "approval-test"),
         paused_answer=PausedAnswer(),
-        tool_context=turn_tool_context(config, paths, identity),
+        tool_context=_approval_tool_context(config, paths, identity),
         quiet=quiet,
         progress=None,
         system_enrichment_items=(),
@@ -991,7 +998,7 @@ async def test_approved_run_streams_progress_from_its_saved_presentation(
     result = await _approval_execution(tmp_path, config, paths).continue_run(
         replace(_approved_add_continuation(paused, identity, "approval-progress"), show_tool_calls=True),
         paused_answer=PausedAnswer(text=paused.response_text, tool_trace=paused.tool_trace),
-        tool_context=turn_tool_context(config, paths, identity),
+        tool_context=_approval_tool_context(config, paths, identity),
         quiet=False,
         progress=progress,
         system_enrichment_items=(),
@@ -1092,7 +1099,7 @@ async def test_an_approved_run_that_answers_without_text_shows_its_earlier_text_
     result = await execution.continue_run(
         continuation,
         paused_answer=PausedAnswer(text=paused.response_text, tool_trace=paused.tool_trace),
-        tool_context=turn_tool_context(config, paths, identity),
+        tool_context=_approval_tool_context(config, paths, identity),
         quiet=False,
         progress=None,
         system_enrichment_items=(),
@@ -1315,7 +1322,7 @@ async def _approve_add(
     return await _approval_execution(tmp_path / call_id, config, paths).continue_run(
         continuation,
         paused_answer=PausedAnswer(text=paused.response_text, tool_trace=paused.tool_trace),
-        tool_context=turn_tool_context(config, paths, identity),
+        tool_context=_approval_tool_context(config, paths, identity),
         quiet=False,
         progress=None,
         system_enrichment_items=system_enrichment_items,
@@ -1423,7 +1430,7 @@ async def test_an_approved_run_rebuilds_from_the_plugins_its_turn_captured(
     paused = await _paused_turn(config, paths, identity, "Add them.", show_tool_calls=False)
     continuation = _approved_add_continuation(paused, identity, "approval-captured")
     execution = _approval_execution(tmp_path, config, paths)
-    tool_context = turn_tool_context(config, paths, identity)
+    tool_context = _approval_tool_context(config, paths, identity)
     # A publication after the turn captured its plugins: the config's view is now another one.
     publish_test_plugins(config, paths)
     assert config_plugins(config, paths) is not tool_context.plugins
@@ -1705,7 +1712,7 @@ async def test_a_wake_across_a_model_switch_and_approval_is_folded_only_once(
     monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", summaries)
     recorder = TurnRecorder()
     wake = BACKGROUND_JOBS_FOLLOW_UP_PROMPT
-    with tool_runtime_context(turn_tool_context(config, paths, identity)):
+    with tool_runtime_context(_approval_tool_context(config, paths, identity)):
         paused = await _paused_turn(
             config,
             paths,
@@ -1877,7 +1884,7 @@ async def test_an_approved_reply_publishes_the_usage_of_the_attempt_its_turn_spe
     model = pipeline_provider(_CheckedModel([spent, _add("approved", 10, 1), *resumed]))
     install_model_providers(monkeypatch, {"default": model, "alternate": model})
     # The switch tool needs the active thread context to actually end the first run.
-    with tool_runtime_context(turn_tool_context(config, paths, identity)):
+    with tool_runtime_context(_approval_tool_context(config, paths, identity)):
         paused = await _paused_turn(config, paths, identity, "Add them.", show_tool_calls=False)
     storage = create_session_storage("general", config, paths, execution_identity=identity)
     if after == "continued-with-incomplete-pause":
@@ -2077,7 +2084,7 @@ async def test_a_run_that_paused_without_text_shows_no_paused_notice_in_its_paus
     result = await execution.continue_run(
         continuation,
         paused_answer=PausedAnswer(text=paused.response_text, tool_trace=paused.tool_trace),
-        tool_context=turn_tool_context(config, paths, identity),
+        tool_context=_approval_tool_context(config, paths, identity),
         quiet=False,
         progress=None,
         system_enrichment_items=(),
@@ -2141,7 +2148,7 @@ async def test_an_approved_run_settles_its_job_claims_once_it_ends(
     result = await execution.continue_run(
         continuation,
         paused_answer=PausedAnswer(),
-        tool_context=turn_tool_context(config, paths, identity),
+        tool_context=_approval_tool_context(config, paths, identity),
         quiet=False,
         progress=None,
         system_enrichment_items=(),
@@ -2177,7 +2184,7 @@ async def test_fresh_attempt_pause_publishes_its_progress_before_returning_the_p
     result = await _approval_execution(tmp_path, config, paths).continue_run(
         replace(_approved_add_continuation(paused, identity, "approval-test"), show_tool_calls=True),
         paused_answer=PausedAnswer(text=paused.response_text, tool_trace=paused.tool_trace),
-        tool_context=turn_tool_context(config, paths, identity),
+        tool_context=_approval_tool_context(config, paths, identity),
         quiet=False,
         progress=progress,
         system_enrichment_items=(),
@@ -2269,7 +2276,7 @@ async def test_a_call_made_before_an_approval_replays_whole_and_failed_when_the_
         await execution.continue_run(
             continuation,
             paused_answer=PausedAnswer(text=segment.text, tool_trace=segment.tool_trace),
-            tool_context=turn_tool_context(config, paths, identity),
+            tool_context=_approval_tool_context(config, paths, identity),
             quiet=False,
             progress=None,
             system_enrichment_items=(),
@@ -2431,7 +2438,7 @@ async def test_an_agent_continuation_whose_publication_fails_closes_its_run_stre
         await _approval_execution(tmp_path, config, paths).continue_run(
             _approved_add_continuation(paused, identity, "approval-publication"),
             paused_answer=PausedAnswer(text=paused.response_text, tool_trace=paused.tool_trace),
-            tool_context=turn_tool_context(config, paths, identity),
+            tool_context=_approval_tool_context(config, paths, identity),
             progress=progress,
             quiet=False,
             system_enrichment_items=(),

@@ -993,3 +993,36 @@ async def test_catalog_receiver_delivers_through_public_nio_transport(
         assert set(messages[USER]) == {"DESKTOP"}
         assert agent not in str(messages)
         assert messages[USER]["DESKTOP"]["algorithm"] == "m.olm.v1.curve25519-aes-sha2"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("thread_id", ["$root", None])
+async def test_catalog_filters_choices_without_filtering_inherited_models(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    thread_id: str | None,
+) -> None:
+    """A dropped shared override does not make the Chat response invalid, even at a reasoning level."""
+    callback, _, current, sent, _, _ = receiver_setup(tmp_path, monkeypatch)
+    config = current[0]
+    config.agents["helper"].allow_ai_tags = ["local"]
+    config.models["local"] = ModelConfig(provider="ollama", id="local-model", tags=["local"])
+    config.models["default"].reasoning = ReasoningConfig(levels=["low", "high"], default="low")
+    set_thread_model_override(
+        runtime_paths_for(config),
+        thread_id="$root",
+        model_name="default@high",
+        entity_names=("helper",),
+        config=config,
+    )
+    if thread_id is None:
+        event = request()
+        del event.source["content"]["thread_id"]
+    else:
+        event = request(thread_id=thread_id)
+    await callback(event)
+    content = sent.call_args.kwargs["content"]
+    assert [entry["key"] for entry in content["models"]] == ["local"]
+    assert content["selection"]["override"] is None
+    assert "reasoning" not in content["selection"]
+    assert content["selection"]["inherited"][0]["model"] == "default"

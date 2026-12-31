@@ -100,7 +100,7 @@ from tests.access_schema_support import with_current_room_member_access
 from tests.agent_tool_helpers import tool_policy
 from tests.approval_continuation_helpers import RECEIPT_CALLS, RECEIPT_TEXT
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.bot_helpers import _hook_plugin, make_test_agent_bot, unique_room_send_responses
+from tests.bot_helpers import _hook_plugin, _matrix_room, make_test_agent_bot, unique_room_send_responses
 from tests.delegation_helpers import ScriptedAgents
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
 from tests.fakes.summary_model import formatted_summary, summary_model
@@ -260,6 +260,11 @@ def _reply(
         ),
         requester_id=REQUESTER_ID,
         client=SimpleNamespace(user_id="@mindroom_assistant:localhost"),
+        room=_matrix_room(
+            ROOM_ID,
+            "@mindroom_assistant:localhost",
+            user_ids=("@mindroom_assistant:localhost", REQUESTER_ID),
+        ),
         config=config,
         runtime_paths=runtime_paths,
         relations=make_relation_lookup(),

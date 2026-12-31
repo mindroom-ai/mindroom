@@ -1706,6 +1706,8 @@ Container `env_file`/`--env-file` injection sets process variables and therefore
 | `MINDROOM_LOG_FORMAT` | `text` for readable logs or `json` for structured logs | `text` |
 | `NO_COLOR` | Any nonempty value disables console colors and styled tracebacks; installed background services set this to `1` | _(unset)_ |
 
+`mindroom config init` and first-run `mindroom run` generate a credential encryption key only when writing a new or replacement `.env`, the storage root is missing or empty, and no key is set.
+
 ### Matrix
 
 | Variable | Description | Default |
@@ -3246,7 +3248,11 @@ Users can change that per thread or per room, and the most specific choice wins:
 5. The entity's configured model.
 
 Thread and room overrides name models from the `models:` section and survive restarts.
-A Matrix client's model picker lists the configured models and changes the thread override like `!model`.
+A Matrix client's model picker changes the thread override like `!model`.
+The picker and `!model` only offer and accept models that every joined agent or team you may address can use under the [AI policy for chat](https://docs.mindroom.chat/ai-policy/).
+Selection checks joined agents individually and configured teams as teams.
+An ad hoc team formed for a reply, even from mentions in the opening message, can refuse a model that each member may use separately.
+Choose a model with a tag all participating members allow.
 The picker works in encrypted and unencrypted rooms when at least one agent you may address is joined; teams alone do not qualify.
 It shows each model's key, display name, provider, model ID, icon, and [reasoning levels](#reasoning-levels), never API keys, hosts, local paths, or `extra_kwargs`.
 Catalogs with more than 256 models or over 64 KiB are not offered to the picker; `!model` still works.
@@ -3264,8 +3270,9 @@ Show or switch the model that the agents and teams you may address, and routing,
 !model reset
 ```
 
-`!model` and `!model list` show each thread override with the entities it applies to, plus the available model names.
-The override applies from the next message in the thread, and only to the entities whose `access` admits the user who set it in this room; every other entity keeps its own thread override or room-level model.
+`!model` and `!model list` report overrides for agents, teams, and routing you may address, including eligible workers that are not joined to the room.
+Available model names still depend on the joined responders you may address.
+The override applies from the next message in the thread to the agents, teams, and routing that your access and the chat policy permit, including eligible workers that are not joined to the room.
 During a configured team's turn, the team's thread override also applies to its member agents, because the team's `access` reaches them.
 `!model reset` removes the override only for the entities you may address.
 Other threads and rooms are unaffected.
@@ -3282,6 +3289,8 @@ Show or switch the default model for every agent and team, and for routing, in t
 ```
 
 `!room_model` and `!room_model list` show the current override and available model names to authorized room members.
+A room override must be allowed for chat by every joined responder and every responder configured for the room, including those the room admin cannot address.
+A delegated child that is neither joined nor configured for the room can still inherit that override and may need an explicit model its own chat policy allows.
 Setting and resetting require a Matrix room admin; other users get `❌ Room admin only.`
 `!room_model opus` sets the room's `model` [room setting](https://docs.mindroom.chat/configuration/threads/#room-settings) without modifying `config.yaml`, so it survives restarts and room-alias changes.
 When no MindRoom account in the room may send state events, the command changes nothing and answers `I need moderator rights in this room to change the room model.`
@@ -3308,10 +3317,12 @@ agents:
       - thread_model
 ```
 
-- `thread_model(action="list")` returns every configured model name with its provider, model ID, and any `reasoning` block, and works outside a thread.
-- `thread_model(action="get")` returns an `overrides` map from each entity with an active thread override to its model, plus the available model names; an override naming a model since removed from `models` is ignored and reported under `stale_overrides`.
-- `thread_model(action="switch", model_name=..., when=...)` accepts a configured model name or `name@level` and rejects unknown names with the available list.
+- `thread_model(action="list")` returns each selectable model name with its provider, model ID, and any `reasoning` block, and works outside a thread.
+- `thread_model(action="get")` reports active overrides for the entities the requester may address, including unjoined workers, in `overrides`, and reports overrides for removed models in `stale_overrides`.
+  Available model names still depend on the joined responders the requester may address.
+- `thread_model(action="switch", model_name=..., when=...)` accepts a configured model name or `name@level` and rejects unknown or disallowed choices without changing the saved override.
   `when` is `next-turn` (default), which keeps the current response on its model, or `after-toolcall`, which continues the current response with the new model after the tool call.
+  An immediate switch is refused if the model the reply would actually use, including a budget fallback, is not allowed for chat.
   In a team reply resumed after a tool approval, `after-toolcall` acts like `next-turn`.
 - `thread_model(action="reset")` removes the thread override so room-level selection applies again.
 
@@ -3909,7 +3920,6 @@ A message addressing only other joined agents or people neither sends a wrap-up 
 Outside a thread in a `mentions` room, an unmentioned message gets neither notice nor ⏳ unless the person being answered uses it to Steer (see [Reply Mode](#reply-mode)).
 A person's edit of a text message still waiting in the coalescing queue decides it again, though a ⏳ already on it stays; an edited media caption, or a message not yet queued, is not decided again.
 A transcribed voice message for someone else sends no notice and gets no ⏳.
-A voice message without a transcript cannot directly Steer a reply.
 Set `defaults.mid_turn` or `agents.<name>.mid_turn` to let a judge decide whether messages sent as Auto and messages from other people can wait until the task finishes.
 Queue always bypasses the judge, whoever sends it.
 An omitted or `null` per-agent block inherits `defaults.mid_turn`, and per-agent fields override the corresponding default fields.
@@ -3979,8 +3989,10 @@ With `defer_reaction` set, each message that can wait gets that reaction once.
 ### Steer, Queue and Auto
 
 A client chooses what a message does when it arrives during a reply by adding `io.mindroom.mid_turn` to its content, with the value `steer`, `queue`, or `auto`.
+An explicit mode applies to attachments and voice messages too, even without a caption or transcript.
 If the mode is missing or unknown, a person's message defaults to Steer outside [contact rooms](https://docs.mindroom.chat/agent-contacts/).
 Messages in contact rooms and messages from agents or automations default to Auto.
+An upload with neither a caption nor a mention, or a voice message without a transcript, also defaults to Auto.
 When messages are combined into one turn, each uses its own explicit mode or default: any Steer makes the batch Steer, all Queue makes it Queue, and otherwise it is Auto.
 There is no config setting for this; the mode travels on each message.
 
@@ -3993,7 +4005,8 @@ The person being answered can steer without a mention, even when several agents 
 The current human requester of a scheduled task can steer its visible or silent run by sending a Steer message in the same conversation.
 A substantive edit through the `scheduler` tool can transfer steering to the human who requested the edit.
 In room mode, even a human reply sent in a thread joins the room conversation and cannot steer a scheduled run in its own thread.
-Other Steer messages are handled as Auto, including an upload without text or a mention, or a voice message without a transcript.
+Other Steer messages are handled as Auto.
+Each part before the last in a multi-part send uses Auto instead of Steer, because a later caption may name the recipient.
 If the model has not started producing output or doing work, Steer can stop the reply immediately; otherwise it lets the current tool batch finish.
 A reply cut short keeps its text and tool calls so far, with no wrap-up notice or summary.
 If you do not address anyone, the agent you stopped answers unless the room steward routes the message or the usual [reply rules](#reply-mode) give the thread to another agent or team.
@@ -16185,7 +16198,7 @@ Without an owner device, encrypted messages cannot be read, and the homeserver s
 `matrix_user_write(action, room_id=None, user_id=None, message=None, event_id=None, thread_id=None, emoji=None, attachment=None, name=None)` acts as the requester in any turn that runs for them, such as a chat with the agent, one of their scheduled tasks, a hook or trigger, or a team run, but not through the MCP gateway.
 In a shared room, everyone in that room sees what the agent posts from the requester's account.
 Whether a call asks the requester first is decided by the [approval rules](https://docs.mindroom.chat/tool-approval/), as for any tool, so with no rule that requires approval and `tool_approval.default: auto_approve`, an unattended turn such as a scheduled task writes as the requester too.
-A deployment that wants a card for every write sets:
+A deployment that wants a card for every write sets this rule, which the `mindroom config init` starter config already includes:
 
 ```yaml
 tool_approval:
@@ -16210,7 +16223,7 @@ A rule with `arguments` (or a `script` rule) can decide per call from the argume
 What it sends shows as the requester's to everyone, but MindRoom never takes it as the requester speaking: it starts no reply, runs no command, and approves or denies nothing, so the agent talks to other agents as itself.
 Without an owner device, the tool refuses to send, react, or edit in an encrypted room.
 
-Add `matrix_user` to an agent's tools, then [connect your Matrix account](https://docs.mindroom.chat/connections-portal/#matrix-account).
+Add `matrix_user` to an agent's tools (the `mindroom config init` starter agent already has it; new hosted instances do not), then [connect your Matrix account](https://docs.mindroom.chat/connections-portal/#matrix-account).
 A generated personal agent uses its active Encrypted rooms device first, if it has one; otherwise it uses your personal login, then the operator's application service only if you have no saved login.
 A saved login that no longer works must be reconnected in Connections; it does not fall back to the application service.
 
@@ -21016,7 +21029,7 @@ The issuer and browser verification links must use HTTPS or loopback HTTP.
 An issuer on a separate origin receives its own OAuth requests directly.
 If the public origin changes, reconnect logins routed through the internal homeserver; logins that go directly to their issuer keep working as long as `MATRIX_HOMESERVER` is unchanged and still usable.
 On an existing deployment, plan a migration before enabling the key: setting it makes existing plaintext credentials and the egress broker's plaintext CA key unreadable.
-If the homeserver returns HTTP 403 for registration (as `mindroom.chat` currently does), ask its administrator to allow MindRoom's loopback redirect `http://127.0.0.1/mindroom-device-login`.
+If the homeserver returns HTTP 403 for registration, ask its administrator to allow MindRoom's loopback redirect `http://127.0.0.1/mindroom-device-login`.
 
 ## Model Accounts
 
@@ -31430,6 +31443,7 @@ The session volume cannot be the main storage root, contain a worker-writable tr
 ### Backups
 
 Back up the whole storage directory, and keep `tracking/` on persistent storage.
+If `MINDROOM_CREDENTIALS_ENCRYPTION_KEY` is set, for example in the `.env` that `mindroom config init` writes, back it up too: saved credentials cannot be read without it.
 When `MINDROOM_SESSION_STORAGE_PATH` is set in a container, mount that path on persistent storage and back it up too.
 The [conversation storage v2 upgrade notes](https://docs.mindroom.chat/deployment/upgrades/#upgrading-to-conversation-storage-v2) cover the `<name>.db.pre-storage-v2` backups it leaves beside each conversation database and what a database restored from a backup taken before that upgrade needs when it converts again.
 The [one-owner upgrade notes](https://docs.mindroom.chat/deployment/upgrades/#upgrading-to-one-owner-per-conversation-database) cover the `<name>.db.pre-storage-v4` backups that upgrade leaves.
@@ -33016,7 +33030,7 @@ Create a starter `config.yaml` and `.env` with the personal Mind agent, starter 
 | `--provider` | Default model provider: `anthropic`, `azure`, `bedrock_claude`, `claude_code`, `codex`, `github_copilot`, `kimi`, `llama.cpp`, `ollama`, `openai`, `openrouter`, or `vertexai_claude`. Omitting it in an interactive terminal (without `--no-input` or `--print`) runs the provider auto-detection wizard for both `mindroom.chat` and `self-hosted`; piped `self-hosted` still prompts for the preset, while non-interactive `mindroom.chat` defaults to `openai`. |
 | `--print` | Print the generated `config.yaml` with syntax highlighting without writing `config.yaml`, `.env`, or starter workspace files. |
 | `--no-input` | Never prompt: keep an existing `config.yaml` unchanged, create anything missing, and use `openai` unless `--provider` is given. |
-| `--force` | Overwrite without asking: replaces `config.yaml`, `.env` (including API keys and pairing credentials), the Mind starter workspace files such as `MEMORY.md` and `USER.md`, and the `AGENTS.md` beside the config; back up anything you want to keep first. |
+| `--force` | Overwrite without asking: replaces `config.yaml`, `.env` (keeps its credential encryption key but replaces API keys and pairing credentials), the Mind starter workspace files such as `MEMORY.md` and `USER.md`, and the `AGENTS.md` beside the config; back up anything you want to keep first. |
 
 Generated configs include commented model alternatives for providers with common variants, such as other OpenAI model tiers.
 

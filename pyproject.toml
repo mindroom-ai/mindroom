@@ -166,7 +166,7 @@ crawl4ai = [
   "crawl4ai>=0.7.3",
 ]
 csv = [
-  "duckdb",
+  "duckdb>=2.0",
 ]
 custom_api = [
   "httpx>=0.27",
@@ -184,7 +184,7 @@ docker = [
   "docker",
 ]
 duckdb = [
-  "duckdb",
+  "duckdb>=2.0",
 ]
 duckduckgo = [
   "ddgs",

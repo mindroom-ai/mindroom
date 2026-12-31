@@ -117,6 +117,30 @@ def test_daytona_file_paths_and_shell_cwd_are_stateless() -> None:
 
 
 @pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        pytest.param(
+            'values  = {"true": true, "json": \'{"ok": false}\', "é\u2028": none}\t# false  \r\n'
+            'f"true {{false}} {false!r} {true_value} {null}"',
+            'values  = {"true": True, "json": \'{"ok": false}\', "é\u2028": None}\t# false  \r\n'
+            'f"true {{false}} {False!r} {true_value} {null}"',
+            id="quoted-text-and-expressions",
+        ),
+        pytest.param("value = true\nother = (none", "value = true\nother = (none", id="tokenizer-error"),
+    ],
+)
+def test_daytona_prepares_only_python_literal_names(code: str, expected: str) -> None:
+    """Normalize literal names without changing other text or partially rewriting incomplete input."""
+    client = Mock(spec=Daytona)
+    sandbox = _sandbox("existing")
+    client.get.return_value = sandbox
+    sandbox.process.code_run = Mock(return_value=SimpleNamespace(result="ok"))
+
+    assert _tool(client, sandbox_id="existing").daytona_run("code", code=code) == "ok"
+    sandbox.process.code_run.assert_called_once_with(expected)
+
+
+@pytest.mark.parametrize(
     ("function", "kwargs", "message"),
     [
         ("daytona_run", {"action": "code", "code": "print(1)", "cwd": "project"}, "'cwd' cannot be used"),
@@ -549,11 +573,11 @@ def test_daytona_rejects_reserved_labels(label: str) -> None:
         _TOOL_CLASS(api_key="test-key", sandbox_labels={label: "override"})
 
 
-def test_daytona_rejects_ambient_target_and_org_before_sdk_construction(
+def test_daytona_rejects_ambient_settings_before_sdk_construction(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Ambient DAYTONA_TARGET / DAYTONA_ORGANIZATION_ID fail closed before Daytona(config) constructs services."""
+    """Unscoped Daytona settings fail closed before Daytona(config) constructs services."""
     import daytona  # noqa: PLC0415
 
     constructed: list[object] = []
@@ -579,6 +603,13 @@ def test_daytona_rejects_ambient_target_and_org_before_sdk_construction(
         _TOOL_CLASS(api_key="dt-scoped")._get_client()
     assert constructed == []
     monkeypatch.delenv("DAYTONA_ORGANIZATION_ID")
+
+    monkeypatch.setenv("DAYTONA_JWT_TOKEN", "ambient-jwt")
+    for target in (None, "us"):
+        with pytest.raises(ValueError, match="DAYTONA_JWT_TOKEN"):
+            _TOOL_CLASS(api_key="dt-scoped", sandbox_target=target)._get_client()
+        assert constructed == []
+    monkeypatch.delenv("DAYTONA_JWT_TOKEN")
 
     # Dotenv files in CWD are also blocked before Daytona() runs.
     (tmp_path / ".env").write_text("DAYTONA_TARGET=dotenv-region\n", encoding="utf-8")

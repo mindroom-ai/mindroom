@@ -154,7 +154,7 @@ def test_saas_default_config_is_generated_from_config_init(tmp_path: Path) -> No
         "matrix_api",
         "code_mode",
     } <= {tool.name for tool in mind_tools if tool.defer}
-    excluded_tools = {"update_awareness", "script", "workflow", "mcp_matrix_mcp"}
+    excluded_tools = {"update_awareness", "script", "workflow", "matrix_user"}
     assert excluded_tools.isdisjoint(tool.name for tool in [*mind_tools, *config.defaults.tools])
     assert "update_awareness" not in yaml.dump(generated)
 

@@ -1207,6 +1207,31 @@ async def test_job_that_ended_while_mindroom_was_down_is_read_once_it_is_up(stac
 
 
 @pytest.mark.asyncio
+async def test_restart_reads_consumed_node_checkpoint_without_replaying_its_work(stack: WorkflowStack) -> None:
+    """The saved turn is available for budget reconstruction without putting it back into startup recovery."""
+    stack.child_script(calls(tool_call("append", "once", line="written"), metrics=usage(7, 2)), answer("done"))
+    assert await stack.result("@0", "agent", _PROMPT) == "done"
+    node, job = _node(stack), stack.node_job("@0")
+    await stack.until(lambda: stack.node_job("@0").consumed)
+
+    await stack.restart()
+    assert stack.jobs.retained_job(job.job_id) is None
+    runtime = stack.engine.agents()
+    assert runtime is not None
+    summary = stack.store.usage_summary(stack.run_id)
+    checkpoints = await runtime.budget_checkpoints(node, summary)
+    assert checkpoints is not None
+    (checkpoint,) = checkpoints
+    assert checkpoint.child.run_id == delegation_child(job).run_id
+    assert checkpoint.own_posted
+    assert not checkpoint.unreadable
+    assert await stack.recover() == [stack.run_id]
+    assert (await stack.submit("@0", "agent", _PROMPT)).cached
+    assert stack.counting_tool.lines == ["written"]
+    assert stack.jobs.retained_job(job.job_id) is None
+
+
+@pytest.mark.asyncio
 async def test_restart_before_first_tool_call_keeps_schema_instruction(stack: WorkflowStack) -> None:
     """A structured agent restarted before its first tool call still receives its schema instruction."""
     schema = {"type": "object", "properties": {"verdict": {"type": "string"}}, "required": ["verdict"]}

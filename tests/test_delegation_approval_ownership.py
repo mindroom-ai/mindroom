@@ -34,6 +34,7 @@ from mindroom.workers.runtime import idle_worker_cleanup_owner
 from tests.access_schema_support import with_responder_access
 from tests.approval_card_helpers import wait_for_pending_card
 from tests.auxiliary_shell_helpers import route_scratch, scratch_runtime_paths
+from tests.bot_helpers import with_joined_tool_room
 from tests.budget_helpers import priced_model
 from tests.delegation_helpers import ScriptedAgents, _delegate_runtime_context, _runtime_paths, subagent_id_from_result
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
@@ -102,6 +103,7 @@ async def _job_stack(
     monkeypatch: pytest.MonkeyPatch,
     *,
     owner: ToolExecutionIdentity | None = None,
+    joined_room: bool = False,
 ) -> AsyncIterator[_Jobs]:
     owner = owner or _identity()
     runtime = await tool_job_runtime(paths.storage_root)
@@ -124,7 +126,8 @@ async def _job_stack(
     )
     monkeypatch.setattr(approval_manager, "get_approval_store", lambda: manager)
     try:
-        with tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=owner)):
+        context = _delegate_runtime_context(config, paths, execution_identity=owner)
+        with tool_runtime_context(with_joined_tool_room(context) if joined_room else context):
             yield _Jobs(runtime, manager, posted, owner)
     finally:
         await manager.shutdown()

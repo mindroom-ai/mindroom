@@ -22,6 +22,7 @@ import pytest
 import structlog
 import typer
 import yaml
+from dotenv import dotenv_values
 from google.auth.exceptions import DefaultCredentialsError
 from google.oauth2.credentials import Credentials as GoogleCredentials
 from typer.testing import CliRunner
@@ -50,7 +51,7 @@ from mindroom.config.models import ModelConfig, RouterConfig
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import OWNER_MATRIX_USER_ID_ENV, OWNER_MATRIX_USER_ID_PLACEHOLDER, resolve_runtime_paths
 from mindroom.credentials.environment import get_secret_from_env
-from mindroom.credentials.manager import get_runtime_shared_credentials_manager
+from mindroom.credentials.manager import decode_credentials_encryption_key, get_runtime_shared_credentials_manager
 from mindroom.error_handling import AvatarGenerationError, AvatarSyncError
 from mindroom.event_journal.opening import EventJournalBindingError
 from mindroom.logging_config import configure_default_logging, uses_default_logging
@@ -74,6 +75,7 @@ from mindroom.providers.github_copilot.token import configured_copilot_token
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.providers.ollama.adapter import build_provider as build_ollama_provider
 from mindroom.providers.openai.codex_auth import shared_codex_home, write_codex_auth
+from mindroom.runtime_env_policy import CREDENTIALS_ENCRYPTION_KEY_ENV
 from mindroom.services.config import InstallResult, ServiceManager, ServiceStatus
 from mindroom.startup_errors import MatrixSessionPoisonedError, PermanentStartupError
 from mindroom.thread_export.models import ThreadExportRoom, ThreadExportStats, failure_for_room, failure_for_target
@@ -726,7 +728,7 @@ class TestConfigInit:
             {"name": "code_mode", "defer": True},
             {"name": "workflow", "defer": True},
             {"name": "report_publishing", "defer": True},
-            {"name": "mcp_matrix_mcp", "defer": True},
+            {"name": "matrix_user", "defer": True},
         ]
         # Mind's shell runs in MindRoom's process until a worker is set up, so the starter allows it there.
         assert config["defaults"]["worker_tools"] == []
@@ -734,7 +736,7 @@ class TestConfigInit:
         assert mind["delegate_to"] == ["mind"]
         assert mind["skill_learning"] == {"enabled": True}
         assert mind["automations"] == ["prompt_curation", "dreaming"]
-        assert config["mcp_servers"]["matrix_mcp"]["args"] == ["matrix-mcp", "serve"]
+        assert "mcp_servers" not in config
         assert config["tool_approval"]["rules"] == [
             {"match": "thread_resolution", "arguments": {"action": "resolve"}, "action": "require_approval"},
             {"match": "manage_config", "action": "require_approval"},
@@ -1676,6 +1678,75 @@ class TestConfigInit:
         assert backend_match.group(1)
         # VITE_API_KEY should NOT be in the template (the dashboard signs in through its login page)
         assert "VITE_API_KEY" not in content
+
+    @pytest.mark.parametrize("storage_state", ["missing", "empty", "used"])
+    @pytest.mark.parametrize("replace_existing", [False, True])
+    def test_init_generates_credentials_key_only_for_fresh_storage(
+        self,
+        tmp_path: Path,
+        storage_state: str,
+        replace_existing: bool,
+    ) -> None:
+        """A new or replaced .env must not enable encryption on an already used storage override."""
+        target = tmp_path / "config.yaml"
+        storage = tmp_path / "storage #2"
+        if storage_state != "missing":
+            storage.mkdir()
+        if storage_state == "used":
+            (storage / "existing-state").touch()
+        env_path = target.with_name(".env")
+        args = ["config", "init", "--path", str(target), "--provider", "openai", "--no-input"]
+        if replace_existing:
+            env_path.write_text(f"{CREDENTIALS_ENCRYPTION_KEY_ENV}=\n", encoding="utf-8")
+            args.append("--force")
+        result = runner.invoke(
+            app,
+            args,
+            env={CREDENTIALS_ENCRYPTION_KEY_ENV: None, "MINDROOM_STORAGE_PATH": str(storage)},
+        )
+        assert result.exit_code == 0, result.output
+        # A truncated path would point the new key at another, possibly used, directory.
+        assert dotenv_values(env_path)["MINDROOM_STORAGE_PATH"] == str(storage.resolve())
+        key = dotenv_values(env_path).get(CREDENTIALS_ENCRYPTION_KEY_ENV)
+        if storage_state == "used":
+            assert key is None
+        else:
+            assert key is not None
+            assert len(decode_credentials_encryption_key(key)) == 32
+
+    def test_init_force_keeps_referenced_credentials_key_and_login(self, tmp_path: Path) -> None:
+        """The resolved key survives replacement and is still available during provider detection."""
+        fixture_key = "aW52ZW50ZWQta2V5LWZvci1hLXRlc3QtMzItYnl0ZXM="
+        target = tmp_path / "config.yaml"
+        env_path = target.with_name(".env")
+        env_path.write_text(f"REF={fixture_key}\n{CREDENTIALS_ENCRYPTION_KEY_ENV}=${{REF}}\n", encoding="utf-8")
+        paths = resolve_runtime_paths(config_path=target, process_env={})
+        write_codex_auth(
+            shared_codex_home(paths.storage_root),
+            {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 4102444800})}},
+            credentials_manager=get_runtime_shared_credentials_manager(paths),
+        )
+        result = runner.invoke(
+            app,
+            ["config", "init", "--path", str(target), "--force", "--provider", "codex", "--no-input"],
+            env={CREDENTIALS_ENCRYPTION_KEY_ENV: None},
+        )
+        assert result.exit_code == 0, result.output
+        assert "Reconnect or disconnect shared Codex" not in normalize_console_output(result.output)
+        assert dotenv_values(env_path, interpolate=False).get(CREDENTIALS_ENCRYPTION_KEY_ENV) == fixture_key
+
+    @pytest.mark.parametrize("replace_existing", [False, True])
+    def test_init_does_not_write_process_credentials_key(self, tmp_path: Path, replace_existing: bool) -> None:
+        """An exported key needs neither copying nor a generated fallback, even on fresh storage."""
+        target = tmp_path / "config.yaml"
+        env_path = target.with_name(".env")
+        args = ["config", "init", "--path", str(target), "--provider", "openai", "--no-input"]
+        if replace_existing:
+            env_path.write_text("OPENAI_API_KEY=old-test-key\n", encoding="utf-8")
+            args.append("--force")
+        result = runner.invoke(app, args, env={CREDENTIALS_ENCRYPTION_KEY_ENV: "exported-test-key"})
+        assert result.exit_code == 0, result.output
+        assert CREDENTIALS_ENCRYPTION_KEY_ENV not in dotenv_values(env_path)
 
     def test_init_force_overwrites_existing_env(self, tmp_path: Path) -> None:
         """Config init --force should overwrite an existing .env file."""
@@ -3213,6 +3284,7 @@ class TestRunFirstRunSetup:
             "COPILOT_GITHUB_TOKEN",
             "COPILOT_GITHUB_TOKEN_FILE",
             "MINDROOM_API_KEY",
+            CREDENTIALS_ENCRYPTION_KEY_ENV,
             "MATRIX_HOMESERVER",
             "MATRIX_REGISTRATION_TOKEN",
             "MATRIX_REGISTRATION_SHARED_SECRET",
@@ -3279,6 +3351,9 @@ class TestRunFirstRunSetup:
         assert paired[0].env_value("MINDROOM_PROVISIONING_URL") == "https://mindroom.chat"
         assert len(started) == 1
         assert started[0].env_value("OPENAI_API_KEY") == typed_key
+        key = started[0].env_value(CREDENTIALS_ENCRYPTION_KEY_ENV)
+        assert key is not None
+        assert len(decode_credentials_encryption_key(key)) == 32
 
     @staticmethod
     def _service_manager(
