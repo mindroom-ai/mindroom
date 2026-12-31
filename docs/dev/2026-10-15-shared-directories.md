@@ -14,7 +14,8 @@ The worker boundary between agents must not weaken for anything else.
   Concurrent edits are not coordinated: the last write wins, as for two processes in one workspace, because locks would not bind `shell`.
 - Writers are recorded in a `writers` list beside `members`, and a pending invitation's access beside its other fields, so an older image treats every member as read-only; its next change to the ledger drops the write access.
 - Only the owner invites and changes access, so a writer cannot widen who reaches the directory.
-  An access change to a member needs no new acceptance: acceptance protects the invited agent from an unwanted directory, and more access to one it accepted puts only the owner's files at risk.
+  An access change to a member needs no new acceptance: acceptance protects the invited agent from an unwanted directory, which it already accepted.
+  Write access does give the member's worker a place to write its data back to the owner, which the security posture page states.
 - A shared directory belongs to an agent, not to a requester, matching how a non-private agent's workspace is already shared by all of its requesters.
 - Private agents can neither own nor join a directory, because their data is per requester while a member's worker may serve every requester.
 - An invitation from a requester with access to the invited agent applies at once, matching the rule that a mentioned entity acts for the requesting human.

@@ -300,10 +300,8 @@ def _with_member(
     agent_name: str,
     access: SharedDirectoryAccess | None = None,
 ) -> SharedDirectory:
-    """Return the directory with one agent a member, by default with the access it has or was invited with."""
-    if access is None:
-        invitation = directory.pending_for(agent_name)
-        access = directory.member_access(agent_name) or (invitation.access if invitation is not None else "read")
+    """Return the directory with one agent a member; without ``access`` a member keeps its own and others only read."""
+    access = access or directory.member_access(agent_name)
     without = _without(directory, agent_name)
     return replace(
         without,
@@ -322,7 +320,7 @@ def add_shared_directory_member(
 ) -> tuple[SharedDirectory, bool]:
     """Add one member or change its access, replacing any invitation waiting for it.
 
-    Without ``access``, a member or invited agent keeps the access recorded for it and any other agent only reads.
+    Without ``access``, a member keeps its access and a new one only reads, whatever a waiting invitation offered.
     Return the directory and whether it changed.
     """
     before, after = _update_directory(
@@ -395,13 +393,14 @@ def _answer_invitation(
     owner: str,
     name: str,
     agent_name: str,
-    answer: Callable[[SharedDirectory, str], SharedDirectory],
+    answer: Callable[[SharedDirectory, PendingInvitation], SharedDirectory],
 ) -> SharedDirectory:
     def update(directory: SharedDirectory) -> SharedDirectory:
-        if directory.pending_for(agent_name) is None:
+        invitation = directory.pending_for(agent_name)
+        if invitation is None:
             msg = f"{agent_name} has no pending invitation to {owner}'s shared directory '{name}'."
             raise SharedDirectoryError(msg)
-        return answer(directory, agent_name)
+        return answer(directory, invitation)
 
     return _update_directory(runtime_paths, owner=owner, name=name, update=update)[1]
 
@@ -414,7 +413,13 @@ def accept_shared_directory_invitation(
     agent_name: str,
 ) -> SharedDirectory:
     """Make an invited agent a member with the access it was offered; refuse when no invitation waits for it."""
-    return _answer_invitation(runtime_paths, owner=owner, name=name, agent_name=agent_name, answer=_with_member)
+    return _answer_invitation(
+        runtime_paths,
+        owner=owner,
+        name=name,
+        agent_name=agent_name,
+        answer=lambda directory, invitation: _with_member(directory, agent_name, invitation.access),
+    )
 
 
 def decline_shared_directory_invitation(
@@ -425,7 +430,13 @@ def decline_shared_directory_invitation(
     agent_name: str,
 ) -> SharedDirectory:
     """Drop the invitation waiting for one agent; refuse when there is none."""
-    return _answer_invitation(runtime_paths, owner=owner, name=name, agent_name=agent_name, answer=_without)
+    return _answer_invitation(
+        runtime_paths,
+        owner=owner,
+        name=name,
+        agent_name=agent_name,
+        answer=lambda directory, _invitation: _without(directory, agent_name),
+    )
 
 
 def pending_shared_directory_invitations(
@@ -477,6 +488,10 @@ def delete_shared_directory(runtime_paths: RuntimePaths, *, owner: str, name: st
             pass
         except OSError as exc:
             msg = f"The shared directory '{name}' could not be deleted: {exc.strerror or exc}"
+            raise SharedDirectoryError(msg) from exc
+        except ValueError as exc:
+            # Another agent's worker removed or replaced a subdirectory while it was being removed.
+            msg = f"The shared directory '{name}' could not be deleted: its files changed meanwhile; try again."
             raise SharedDirectoryError(msg) from exc
         del directories[f"{owner}/{name}"]
         _write_ledger(runtime_paths, directories)

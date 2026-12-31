@@ -594,6 +594,7 @@ The same works from `ben_assistant` to `ann_assistant`, and between `team_helper
 Only the agent that created a directory can invite, change access, remove, or delete, and deleting a directory removes every file in it.
 An invited agent only reads unless the invitation says `access="write"`, which lets it create, edit, and delete any file in the directory.
 Inviting a member again with `access="write"` or `access="read"` changes its access without another acceptance; without `access`, it keeps what it has.
+Tool approvals and `auto_approve` rules that match `action="invite"` also cover `access="write"`; to be asked about write access outside an active auto-approval window, put a [`tool_approval` rule](../tool-approval.md) with `match: shared_directories_write`, `arguments: {action: invite, access: write}`, and `action: require_approval` before them.
 When two agents edit the same file at once, the last write wins, so have them work on different files or take turns.
 Names use 1 to 64 lowercase letters, digits, `-`, or `_`, starting with a letter or digit.
 Private agents can neither create nor join shared directories.
@@ -602,7 +603,8 @@ Creating or deleting a directory, and adding or removing a member or changing it
 An invitation applies at once when the user who asks for it may use the invited agent outside the current room.
 Access through `access.users`, administrator rights, `access.members_of_rooms`, or the default grant to members of the agent's managed `rooms` counts, but `access.current_room_members` does not; see [Responder access](../authorization.md#responder-access).
 Otherwise the invitation is pending until a user who may use the invited agent, by the same rule, accepts it through that agent with `shared_directories_write(action="accept", owner=..., name=...)` or declines it with `shared_directories_write(action="decline", owner=..., name=...)`.
-A pending agent sees no path or file of the directory and its worker mounts nothing until the accept; inviting it again while pending changes only the access it is offered, when `access` names another one.
+A pending agent sees no path or file of the directory and its worker mounts nothing until the accept; when a user who may not use the agent invites it again, only the offered access changes, and only if `access` names another one.
+When a user who may use the agent invites it instead, it joins at once with the access that invitation names, or read-only without `access`, whatever the pending one offered.
 An agent holds at most 10 pending invitations; a further invitation fails until it accepts or declines one, or an owner cancels one.
 The owner's `shared_directories_write(action="remove", ...)` and `shared_directories_write(action="delete", ...)` also cancel a pending invitation.
 

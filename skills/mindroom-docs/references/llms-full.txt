@@ -13759,6 +13759,7 @@ The same works from `ben_assistant` to `ann_assistant`, and between `team_helper
 Only the agent that created a directory can invite, change access, remove, or delete, and deleting a directory removes every file in it.
 An invited agent only reads unless the invitation says `access="write"`, which lets it create, edit, and delete any file in the directory.
 Inviting a member again with `access="write"` or `access="read"` changes its access without another acceptance; without `access`, it keeps what it has.
+Tool approvals and `auto_approve` rules that match `action="invite"` also cover `access="write"`; to be asked about write access outside an active auto-approval window, put a [`tool_approval` rule](https://docs.mindroom.chat/tool-approval/) with `match: shared_directories_write`, `arguments: {action: invite, access: write}`, and `action: require_approval` before them.
 When two agents edit the same file at once, the last write wins, so have them work on different files or take turns.
 Names use 1 to 64 lowercase letters, digits, `-`, or `_`, starting with a letter or digit.
 Private agents can neither create nor join shared directories.
@@ -13767,7 +13768,8 @@ Creating or deleting a directory, and adding or removing a member or changing it
 An invitation applies at once when the user who asks for it may use the invited agent outside the current room.
 Access through `access.users`, administrator rights, `access.members_of_rooms`, or the default grant to members of the agent's managed `rooms` counts, but `access.current_room_members` does not; see [Responder access](https://docs.mindroom.chat/authorization/#responder-access).
 Otherwise the invitation is pending until a user who may use the invited agent, by the same rule, accepts it through that agent with `shared_directories_write(action="accept", owner=..., name=...)` or declines it with `shared_directories_write(action="decline", owner=..., name=...)`.
-A pending agent sees no path or file of the directory and its worker mounts nothing until the accept; inviting it again while pending changes only the access it is offered, when `access` names another one.
+A pending agent sees no path or file of the directory and its worker mounts nothing until the accept; when a user who may not use the agent invites it again, only the offered access changes, and only if `access` names another one.
+When a user who may use the agent invites it instead, it joins at once with the access that invitation names, or read-only without `access`, whatever the pending one offered.
 An agent holds at most 10 pending invitations; a further invitation fails until it accepts or declines one, or an owner cancels one.
 The owner's `shared_directories_write(action="remove", ...)` and `shared_directories_write(action="delete", ...)` also cancel a pending invitation.
 
@@ -22038,7 +22040,9 @@ Do not report or "fix" these; they are deliberate.
 - `config_manager`'s `manage_config(operation="inspect")` and `manage_agent(operation="validate")` calls never ask for approval, even under a matching rule or `tool_approval.default: require_approval`, because they only read configuration.
 - Inviting an agent to a shared directory makes it readable, and with `access="write"` writable, to every requester of that agent.
   An invitation from a user who may use that agent takes effect at once, because that user could already relay the files in chat; any other invitation waits until a user who may use the invited agent accepts it through that agent, and declining needs such a user too.
-- The owner can change a member's access without another acceptance, because the member's user already accepted the directory and only the owner's files gain a writer.
+- The owner can change a member's access without another acceptance, because the member's user already accepted the directory.
+  Write access also gives the member's worker a place to write its own data back to the owner, so whatever that worker can read, code or a prompt injection in it can hand to the owner's requesters.
+- With `worker_scope: user`, one agent with write access makes the directory read-write in every user's `user` worker that serves that agent, for all agents in that worker.
 - Every writer of a shared directory is trusted with what the other agents using it do there: a writer can replace or delete any file, plant a link that another agent's `shell` follows inside its own worker, or leave a script, Git config, or virtual environment that runs with the credentials of the agent that uses it.
   `filesystem` still refuses links that leave the directory, and a link resolves only within the worker that follows it, so the worker boundary holds.
 - A pending invitation names only the directory's owner, name, and offered access in the invited agent's prompt, never its path, files, or the inviting user, and an agent holds at most 10 pending invitations, so the line stays short; anyone who may use a shareable owner can add such an entry for any shareable agent.

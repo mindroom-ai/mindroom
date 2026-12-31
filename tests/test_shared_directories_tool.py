@@ -355,6 +355,26 @@ def test_pending_write_access_is_shown_before_it_is_accepted(tmp_path: Path) -> 
     assert [mount.read_only for mount in _bob_mounts(config)] == [False]
 
 
+@pytest.mark.parametrize(("access", "granted"), [(None, "read"), ("write", "write")])
+def test_waiting_write_offer_does_not_decide_a_later_direct_invite(
+    tmp_path: Path,
+    access: str | None,
+    granted: str,
+) -> None:
+    """Whoever may use bob adds it with the access that call names, so an unnamed one only reads despite the offer."""
+    config = _bobs_own_config(tmp_path)
+    _pending_report(config)
+    _write(_context(config), "invite", "report", agent_name="bob", access="write")
+    kept = _write(_context(config), "invite", "report", agent_name="bob")
+    assert [entry["access"] for entry in kept["pending"]] == ["write"]
+
+    joined = _write(_context(config, requester_id=_BOBS_USER), "invite", "report", agent_name="bob", access=access)
+
+    assert joined["status"] == "ok"
+    assert str(joined["message"]).startswith(f"bob now has {granted} access.")
+    assert [mount.read_only for mount in _bob_mounts(config)] == [granted == "read"]
+
+
 def test_owner_changes_the_access_of_a_member_its_user_cannot_use(tmp_path: Path) -> None:
     """Once bob joined, the owner's user widens or narrows its access without another acceptance."""
     config = _bobs_own_config(tmp_path)

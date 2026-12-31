@@ -638,7 +638,9 @@ Do not report or "fix" these; they are deliberate.
 - `config_manager`'s `manage_config(operation="inspect")` and `manage_agent(operation="validate")` calls never ask for approval, even under a matching rule or `tool_approval.default: require_approval`, because they only read configuration.
 - Inviting an agent to a shared directory makes it readable, and with `access="write"` writable, to every requester of that agent.
   An invitation from a user who may use that agent takes effect at once, because that user could already relay the files in chat; any other invitation waits until a user who may use the invited agent accepts it through that agent, and declining needs such a user too.
-- The owner can change a member's access without another acceptance, because the member's user already accepted the directory and only the owner's files gain a writer.
+- The owner can change a member's access without another acceptance, because the member's user already accepted the directory.
+  Write access also gives the member's worker a place to write its own data back to the owner, so whatever that worker can read, code or a prompt injection in it can hand to the owner's requesters.
+- With `worker_scope: user`, one agent with write access makes the directory read-write in every user's `user` worker that serves that agent, for all agents in that worker.
 - Every writer of a shared directory is trusted with what the other agents using it do there: a writer can replace or delete any file, plant a link that another agent's `shell` follows inside its own worker, or leave a script, Git config, or virtual environment that runs with the credentials of the agent that uses it.
   `filesystem` still refuses links that leave the directory, and a link resolves only within the worker that follows it, so the worker boundary holds.
 - A pending invitation names only the directory's owner, name, and offered access in the invited agent's prompt, never its path, files, or the inviting user, and an agent holds at most 10 pending invitations, so the line stays short; anyone who may use a shareable owner can add such an entry for any shareable agent.

@@ -376,6 +376,44 @@ def test_delete_keeps_the_record_when_another_writer_adds_a_file(
     assert list(share.iterdir()) == []
 
 
+@pytest.mark.parametrize("swapped", [False, True])
+def test_delete_keeps_the_record_when_another_writer_changes_a_subdirectory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    swapped: bool,
+) -> None:
+    """A subdirectory removed once opened, or swapped for a link before that, fails the delete without following it."""
+    runtime_paths = test_runtime_paths(tmp_path)
+    create_shared_directory(runtime_paths, owner="alice", name="report")
+    share = runtime_paths.storage_root / "shared_directories" / "alice" / "report"
+    (share / "sub").mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.md").write_text("x", encoding="utf-8")
+    real_open = os.open
+
+    def open_beside_another_writer(path: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        if path != "sub":
+            return real_open(path, flags, mode, dir_fd=dir_fd)
+        if swapped:
+            (share / "sub").rmdir()
+            (share / "sub").symlink_to(outside)
+            return real_open(path, flags, mode, dir_fd=dir_fd)
+        descriptor = real_open(path, flags, mode, dir_fd=dir_fd)
+        (share / "sub").rmdir()
+        return descriptor
+
+    with monkeypatch.context() as patch:
+        patch.setattr("mindroom.workers.worker_retirement.os.open", open_beside_another_writer)
+        with pytest.raises(SharedDirectoryError, match="its files changed meanwhile; try again"):
+            delete_shared_directory(runtime_paths, owner="alice", name="report")
+
+    assert [directory.name for directory in load_shared_directories(runtime_paths)] == ["report"]
+    delete_shared_directory(runtime_paths, owner="alice", name="report")
+    assert list(share.iterdir()) == []
+    assert (outside / "keep.md").exists()
+
+
 def test_pending_access_changes_only_when_named_and_applies_on_accept(tmp_path: Path) -> None:
     """Inviting again replaces a waiting invitation only for another access, and accepting gives what it offers."""
     runtime_paths = test_runtime_paths(tmp_path)
