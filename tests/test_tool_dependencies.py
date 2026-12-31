@@ -1098,13 +1098,13 @@ elif mode == 'mem0_reader':
         def close(self):
             pass
 
-        @classmethod
-        def from_config(cls, config):
+        @staticmethod
+        def from_config(config):
             # Mem0 imports Chroma and the provider SDKs here, so it runs inside the import scope.
             assert dependencies._ENVIRONMENT_LOCK_STATE.held
             for name in importlib.metadata.packages_distributions()['transient_embedding']:
                 assert importlib.metadata.version(name) == '1'
-            return cls()
+            return Memory()
 
     def import_async_memory(name):
         # Importing Mem0 also waits until no install runs.

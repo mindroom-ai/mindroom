@@ -36,6 +36,9 @@ if TYPE_CHECKING:
 
     from chromadb.api.client import Client
     from mem0 import AsyncMemory
+    from mem0.configs.base import MemoryConfig as Mem0MemoryConfig
+    from mem0.configs.embeddings.base import BaseEmbedderConfig
+    from mem0.configs.vector_stores.chroma import ChromaDbConfig
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -67,13 +70,24 @@ _CHROMA_DIRNAME = "chroma"
 # shared state by store path, so different stores still work in parallel.
 _STORE_LOCKS: dict[str, threading.Lock] = {}
 _RETIRED_CLOSES: dict[tuple[asyncio.AbstractEventLoop, Path], set[asyncio.Future[None]]] = {}
+_MEM0_PREBUILT = "mindroom-prebuilt"
 
 
-@dataclass(frozen=True)
 class _Mem0NoLLM:
     """An inert Mem0 LLM slot for operations that never extract facts."""
 
-    config: object
+
+@dataclass(frozen=True)
+class _Mem0LLMSlot:
+    instance: object
+
+
+def _mem0_prebuilt_llm(config: _Mem0LLMSlot) -> object:
+    return config.instance
+
+
+def _mem0_prebuilt_embedder(config: BaseEmbedderConfig) -> object:
+    return config.model_kwargs["instance"]
 
 
 @dataclass(frozen=True)
@@ -355,35 +369,10 @@ class _OwnedMem0Store:
         ensure_optional_deps(["chromadb"], "chromadb", runtime_paths)
         if config["embedder"]["provider"] == "huggingface":
             ensure_sentence_transformers_dependencies(runtime_paths)
-        with self.lock, optional_dependency_environment():
-            memory_type = _mem0_memory_type(self)
-            if not needs_llm:
-                from mem0.configs.llms.base import BaseLlmConfig  # noqa: PLC0415
-                from mem0.llms.configs import LlmConfig  # noqa: PLC0415
-                from mem0.utils.factory import LlmFactory  # noqa: PLC0415
-
-                # Mem0 constructs an LLM even for reads. Use an inert slot and bypass its provider-name validator.
-                provider = "mindroom-no-llm"
-                LlmFactory.provider_to_class.setdefault(provider, (f"{__name__}._Mem0NoLLM", BaseLlmConfig))
-                config["llm"] = LlmConfig.model_construct(provider=provider)
+        # Enter before the store lock so an in-flight install cannot delay a database close.
+        with optional_dependency_environment():
             self.check_open()
-            vector_config = config["vector_store"]["config"]
-            # Mem0 shares this client with its entity and telemetry stores; AsyncMemory.close() only closes history.
-            vector_config["client"] = self.owned.enter_context(mem0_chroma_client(Path(vector_config["path"])))
-            self.check_open()
-            try:
-                memory = memory_type.from_config(config)
-            except Exception as exc:
-                # Ollama's embedder asks for its model during construction, the only provider request here.
-                if config["embedder"]["provider"] != "ollama" or (failure := _ollama_failure(exc)) is None:
-                    raise
-                raise embedder_request_error(exc, failure) from exc
-            self.owned.callback(memory.close)
-            for name in ("search", "insert", "update", "delete", "get", "list", "col_info"):
-                setattr(memory.vector_store, name, self.guarded(getattr(memory.vector_store, name)))
-            for name in ("get_last_messages", "save_messages", "add_history", "batch_add_history", "get_history"):
-                setattr(memory.db, name, self.guarded(getattr(memory.db, name)))
-            return memory
+            return _mem0_memory_type(self, needs_llm=needs_llm).from_config(config)
 
     def close(self) -> None:
         with self.lock:
@@ -425,10 +414,53 @@ async def drain_retired_mem0_stores(storage_root: Path) -> None:
         await wait_for_future_until_complete(asyncio.gather(*pending, return_exceptions=True))
 
 
-def _mem0_memory_type(store: _OwnedMem0Store) -> type[AsyncMemory]:
+def _mem0_memory_type(store: _OwnedMem0Store, *, needs_llm: bool) -> type[AsyncMemory]:
     from mem0 import AsyncMemory  # noqa: PLC0415
 
     class LockedMemory(AsyncMemory):
+        def __init__(self, config: Mem0MemoryConfig) -> None:
+            from mem0.utils.factory import EmbedderFactory, LlmFactory  # noqa: PLC0415
+
+            # A provider may block listing or downloading a model. Build both before admitting any database work.
+            store.check_open()
+            try:
+                embedder = EmbedderFactory.create(
+                    config.embedder.provider,
+                    config.embedder.config,
+                    config.vector_store.config,
+                )
+            except Exception as exc:
+                if config.embedder.provider != "ollama" or (failure := _ollama_failure(exc)) is None:
+                    raise
+                raise embedder_request_error(exc, failure) from exc
+            store.check_open()
+            llm = LlmFactory.create(config.llm.provider, config.llm.config) if needs_llm else _Mem0NoLLM()
+
+            # Mem0's constructor calls both factories; give it the already built providers without revalidating names.
+            EmbedderFactory.provider_to_class.setdefault(_MEM0_PREBUILT, f"{__name__}._mem0_prebuilt_embedder")
+            LlmFactory.register_provider(_MEM0_PREBUILT, f"{__name__}._mem0_prebuilt_llm", _Mem0LLMSlot)
+            storage_config = config.model_copy()
+            storage_config.embedder = config.embedder.model_copy(
+                update={"provider": _MEM0_PREBUILT, "config": {"model_kwargs": {"instance": embedder}}},
+            )
+            storage_config.llm = config.llm.model_copy(
+                update={"provider": _MEM0_PREBUILT, "config": {"instance": llm}},
+            )
+            vector_config = cast("ChromaDbConfig", config.vector_store.config)
+            path = Path(cast("str", vector_config.path))
+            with store.lock:
+                store.check_open()
+                # Mem0 shares this client with its entity and telemetry stores; AsyncMemory.close() only closes history.
+                vector_config.client = store.owned.enter_context(mem0_chroma_client(path))
+                store.check_open()
+                super().__init__(storage_config)
+                store.owned.callback(self.close)
+                self.config = config
+                for name in ("search", "insert", "update", "delete", "get", "list", "col_info"):
+                    setattr(self.vector_store, name, store.guarded(getattr(self.vector_store, name)))
+                for name in ("get_last_messages", "save_messages", "add_history", "batch_add_history", "get_history"):
+                    setattr(self.db, name, store.guarded(getattr(self.db, name)))
+
         @property
         def entity_store(self) -> SimpleNamespace:
             # Mem0 resolves methods on the event loop before sending them to a worker.

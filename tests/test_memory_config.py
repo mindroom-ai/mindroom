@@ -27,6 +27,7 @@ from mem0.configs.embeddings.base import BaseEmbedderConfig
 from mem0.embeddings.openai import OpenAIEmbedding
 from mem0.llms.openai import OpenAILLM
 from mem0.utils.factory import LlmFactory
+from ollama import Client as OllamaClient
 from openai import APIConnectionError
 from openai.types import Embedding
 from pydantic import ValidationError
@@ -1471,7 +1472,7 @@ class TestMemoryConfig:
         memory = _fake_mem0_memory(embedding_model=mem0_embedder)
 
         with (
-            patch.object(AsyncMemory, "from_config", side_effect=refused),
+            patch.object(OllamaClient, "list", side_effect=refused),
             pytest.raises(EmbedderRequestError) as build,
         ):
             async with create_memory_instance(tmp_path / "memory", config, _runtime_paths(tmp_path)):

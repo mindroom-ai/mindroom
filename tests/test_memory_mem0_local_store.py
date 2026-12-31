@@ -18,6 +18,7 @@ from mem0.embeddings.base import EmbeddingBase
 from mem0.memory.storage import SQLiteManager
 from mem0.utils.factory import EmbedderFactory
 from mem0.vector_stores.chroma import ChromaDB
+from ollama import Client as OllamaClient
 
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
 from mindroom.config.main import Config
@@ -26,6 +27,7 @@ from mindroom.config.models import EmbedderConfig
 from mindroom.constants import resolve_runtime_paths, tracking_dir
 from mindroom.custom_tools.memory import MemoryTools
 from mindroom.file_locks import file_lock_is_held
+from mindroom.memory.config import _OwnedMem0Store, create_memory_instance, drain_retired_mem0_stores, mem0_chroma_path
 from mindroom.memory.functions import (
     add_agent_memory,
     build_memory_prompt_parts,
@@ -44,6 +46,9 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
     from pathlib import Path
 
+    from mem0 import AsyncMemory
+
+    from mindroom.constants import RuntimePaths
     from mindroom.embeddings.base import EmbeddingPurpose
 
 
@@ -389,6 +394,50 @@ async def _cancel_blocked(task: asyncio.Task[object], blocked: threading.Event) 
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(asyncio.shield(task), timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_mem0_provider_construction_does_not_hold_storage(config: Config) -> None:
+    """The DB drain can finish before Ollama answers, and the retired build never opens a database."""
+    config.memory.embedder = _MemoryEmbedderConfig(provider="ollama", config=EmbedderConfig(model="nomic-embed-text"))
+    paths = runtime_paths_for(config)
+    root = paths.storage_root / "memory"
+    listing = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    build = _OwnedMem0Store.build
+
+    def list_models(_client: OllamaClient) -> dict:
+        listing.set()
+        assert release.wait(5)
+        return {"models": [{"model": "nomic-embed-text:latest"}]}
+
+    def finish_build(store: _OwnedMem0Store, settings: dict, paths: RuntimePaths, *, needs_llm: bool) -> AsyncMemory:
+        try:
+            return build(store, settings, paths, needs_llm=needs_llm)
+        finally:
+            finished.set()
+
+    async def open_memory() -> None:
+        async with create_memory_instance(root, config, paths, needs_llm=False):
+            pytest.fail("The cancelled build yielded memory")
+
+    with patch.object(OllamaClient, "list", list_models), patch.object(_OwnedMem0Store, "build", finish_build):
+        opening = asyncio.create_task(open_memory())
+        try:
+            await _cancel_blocked(opening, listing)
+            draining = asyncio.create_task(drain_retired_mem0_stores(paths.storage_root))
+            _, pending = await asyncio.wait({draining}, timeout=1)
+            assert not pending, "The retired store drain is waiting for Ollama"
+            await draining
+        finally:
+            release.set()
+            await asyncio.gather(opening, return_exceptions=True)
+            assert await asyncio.to_thread(finished.wait, 5)
+            await drain_retired_mem0_stores(paths.storage_root)
+
+    assert not (mem0_chroma_path(root) / "chroma.sqlite3").exists()
+    assert not (root / "mem0" / "history.db").exists()
 
 
 @pytest.mark.asyncio
