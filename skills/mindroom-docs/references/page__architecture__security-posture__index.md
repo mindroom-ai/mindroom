@@ -217,7 +217,17 @@ A shared Google service account (`GOOGLE_SERVICE_ACCOUNT_FILE`) is never injecte
 On the shared static runner, including the hosted `static_runner` sidecar, a scoped call's broker token, valid for the token TTL, lives in a process shared with other users' calls, consistent with the static runner not being an isolation boundary; use dedicated `user` or `user_agent` workers on `private` agents when requesters must not be able to use each other's brokered credentials (see [Shared workspaces on non-private agents](https://docs.mindroom.chat/deployment/egress-broker/#shared-workspaces-on-non-private-agents)), because a dedicated `shared` or unscoped worker also runs every requester's commands in one sandbox.
 Only administrators and an agent's credential managers can change the keys, services, account connection, and account opt-in of a shared or unscoped agent.
 Besides the Agent Keys pages, the requester can set a key through an agent's secret request card in MindRoom Chat over direct HTTPS or device-pinned inline Matrix Olm, under the same rule and only for the scope and service the card names.
-An agent can also propose changing a personal user-authored API-key service's `display_name`, `description`, or `restrict_to_rules` on an explicit-confirmation approval card, without reading or replacing its key or rules.
+A human requester who can manage a personal or named shared Agent Keys store may approve a single rule edit on a user-authored API-key service; unscoped stores are not editable in chat.
+The room can read the exact changed destinations and authentication mechanisms on the card, but not key values, basic usernames, custom templates, or unrelated rules.
+Only the requester's explicit approval counts, and the edit is refused if their authority, the service, or the key file's identity changes while they decide.
+Numbered rule discovery requires the exact named lookup grant from a managed conversation; ordinary credential status does not require this grant.
+Named rule discovery and both edit checks require the bot’s applied policy and the editor and broker’s published policy to agree on the requester and store and authorize the operation.
+If no valid policy is published, discovery and edits are unavailable.
+The final save holds the bot's config update lock through the offloaded check and write, even if the tool is cancelled, and refuses rather than waiting if a reload holds it.
+Under that lock, the final check takes the store, API publication, and applicable roster locks in that order, reading bot policy only once the API policy is pinned.
+No lock is held while waiting for the requester.
+Use the Agent Keys page if the old or new rule overlaps another active rule, or if the edit may change the store's host or port restriction coverage where an operator rule can select a credential.
+Label and restriction edits remain personal-only, and no edit reads or replaces a key.
 The credential managers of one key scope, and of all unscoped agents, can change each other's keys and services (see [Egress Broker Design Decisions](https://docs.mindroom.chat/architecture/egress-broker-design/#secrets-and-identity)).
 Users can define egress services of their own, which apply only to their own scope, route only that scope's keys and accounts, never widen the administrator's policy, and cannot take a config service's name or set `oauth_on_shared_workers`, `admin_key`, `agents`, or `github_app`.
 A `github_app` service's tokens are minted in the primary from the App private key named by a stored credential, which the primary reads and workers never see; the tokens cover only the listed repositories, and GitHub enforces that scope.

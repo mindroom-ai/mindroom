@@ -19,7 +19,11 @@ from mindroom.approval.placement import pending_worker_options, requests_approva
 from mindroom.approval.response import plan_approval_calls, timed_grant_operation
 from mindroom.approval.tool_approval import BackgroundScriptToolOrigin, resolve_tool_approval_approver
 from mindroom.background_tasks import run_coroutine_until_complete
-from mindroom.event_journal.approval_calls import ApprovalCall, BackgroundApprovalDecision, tool_job_run_id
+from mindroom.event_journal.approval_calls import (
+    ApprovalCall,
+    BackgroundApprovalDecision,
+    tool_job_run_id,
+)
 from mindroom.event_journal.approval_cards import TIMEOUT_REASON
 from mindroom.llm.runs import ToolExecution
 from mindroom.reply_scope import current_reply_event_id
@@ -221,6 +225,7 @@ async def ask_tool_call_review(
     owner, paths = context.execution_identity, context.runtime_paths
     if not approval_manager.exact_approval_preview(arguments):
         return "error", "The approval card cannot show the full details of this call for review."
+    review_digest = approval_manager.exact_review_digest(arguments, approver)
     tool = ToolExecution(
         tool_call_id=call_id,
         tool_name=active.function.name,
@@ -248,6 +253,8 @@ async def ask_tool_call_review(
     await runtime.set_awaiting_approval(job_id, awaiting=False, pre_execution_approval=False)
     job_checkpoint(approval=True)
     if decision.status == "approved":
+        if not decision.answered_by_user or decision.arguments_digest != review_digest:
+            return "error", "This exact change needs the requester's explicit approval."
         check_current_execution_authority()
         return "approved", None
     if decision.reason == TIMEOUT_REASON or decision.answered_by_user:
@@ -335,6 +342,7 @@ async def _decide(
         ),
         response_event_id=response_event_id,
         explicit_confirmation=tool.approval_type == EXPLICIT_CONFIRMATION_APPROVAL_TYPE,
+        exact_review=expected_approver is not None,
         expected_worker_digest=call.arguments_digest
         if requires_exact_worker_approval(call.tool_name, call.toolkit_name)
         else None,

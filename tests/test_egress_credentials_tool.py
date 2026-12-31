@@ -7,64 +7,109 @@ import base64
 import errno
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, nullcontext
 from dataclasses import replace
 from datetime import timedelta
+from threading import Event
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock
 
 import nio
 import pytest
+import yaml
+from fastapi import FastAPI
 from structlog.testing import capture_logs
 
 from mindroom import secret_request_cards
 from mindroom import secret_requests as secret_requests_module
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.api import config_lifecycle
+from mindroom.api import main as api_main
 from mindroom.approval import manager as approval_manager
 from mindroom.approval.auto_approve_windows import start_auto_approve
 from mindroom.approval.response import plan_approval_calls, publish_generation
+from mindroom.bot import AgentBot
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.egress_broker import EgressService
+from mindroom.config.egress_presets import EGRESS_PRESETS
+from mindroom.config.load_attempt import load_config_attempt
 from mindroom.config.main import Config
+from mindroom.config.personal_agents import personal_agent_roster_path
 from mindroom.constants import resolve_runtime_paths
-from mindroom.credentials.manager import get_runtime_credentials_manager
+from mindroom.credentials import manager as credential_storage
+from mindroom.credentials.manager import get_runtime_credentials_manager, scoped_credentials_path
 from mindroom.custom_tools import egress_credentials as egress_credentials_module
 from mindroom.custom_tools.egress_credentials import EgressCredentialsTools
 from mindroom.egress_broker import user_services
-from mindroom.egress_broker.rules import EgressRules, Route, route_request
-from mindroom.egress_broker.secrets import egress_key_path, load_egress_document, save_secret
+from mindroom.egress_broker._relay import AuditEntry, Peer, Relay
+from mindroom.egress_broker.audit import AuditLog
+from mindroom.egress_broker.dial import DialPolicy
+from mindroom.egress_broker.messages import ScopeInfo
+from mindroom.egress_broker.rules import EgressRules, Route, inject_credentials, route_request
+from mindroom.egress_broker.secrets import (
+    delete_secret,
+    egress_key_path,
+    load_egress_document,
+    save_egress_document,
+    save_secret,
+)
+from mindroom.egress_broker.tokens import WorkerClaims
 from mindroom.egress_broker.user_services import (
     _USER_SERVICES_CREDENTIAL_SERVICE,
     effective_config,
     load_user_services,
     save_user_service,
 )
-from mindroom.event_journal.approval_calls import ApprovalDecision, tool_job_run_id
+from mindroom.event_journal.approval_calls import ApprovalDecision, approval_arguments_digest, tool_job_run_id
 from mindroom.event_journal.approval_cards import TIMEOUT_REASON
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.llm.runs import RunStatus
 from mindroom.matrix.authenticated_user import MatrixDeviceAddress
+from mindroom.matrix.state import MatrixState
+from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.oauth.credential_lifecycle import resolve_oauth_credential_context
 from mindroom.oauth.credential_store import _oauth_credential_database_path
 from mindroom.oauth.github import github_oauth_provider
 from mindroom.oauth.google import google_oauth_provider
+from mindroom.orchestration.config_lifecycle import load_published_config
+from mindroom.orchestrator import _MultiAgentOrchestrator
+from mindroom.personal_agents import delete_created_agent
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
+from mindroom.requester_identity import managed_entity_user_ids
 from mindroom.response_sources import ResponseSources
+from mindroom.runtime_protocols import OrchestratorRuntime
+from mindroom.script_runs.models import ScriptToolGrant
+from mindroom.script_runs.policy import resolve_current_script_tool
 from mindroom.secret_requests import SECRET_REQUEST_CONTENT_KEY, secret_request_registry
+from mindroom.tool_jobs.authorization import authority_snapshot
+from mindroom.tool_jobs.control import JobControl, job_control_context
+from mindroom.tool_jobs.execution_authority import (
+    JobCall,
+    authorized_tool_call,
+    check_current_execution_authority,
+    enclosing_grant,
+)
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_jobs.runtime import PRE_EXECUTION_APPROVAL_KEY, BackgroundOutcome, register_background_runtime
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.declarations import ToolCategory, ToolFileAccess, ToolManagedInitArg, ToolStatus
+from mindroom.tool_system.invocation import DETACHED_SESSION_ID, ToolCallContext, run_tool_call
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
+from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_execution_scope, tool_runtime_context
+from mindroom.tool_system.tool_hooks import owned_sync_tool_completion
+from tests.access_schema_support import OBSERVER_USER_ID, joined_members_response, member_event, refresh_memberships
+from tests.api.conftest import make_api_app, request_for, save_config, save_edited_config
 from tests.approval_card_helpers import wait_for_pending_card
 from tests.approval_continuation_helpers import approval_continuation
 from tests.egress_broker.conftest import account_store, allow_oauth_reuse, connect_account, worker_target
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
+from tests.matrix_state_helpers import save_matrix_state
 from tests.oauth_test_utils import corrupt_oauth_credential_payload
 from tests.reply_span_helpers import paused_for_approval
 from tests.runtime_fixture_helpers import (
@@ -90,14 +135,22 @@ from tests.tool_job_helpers import (
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
+    from concurrent.futures import Future
+    from contextlib import AbstractContextManager
     from pathlib import Path
+    from typing import Any
+
+    from fastapi import Request
 
     from mindroom.approval.manager import ApprovalManager
+    from mindroom.config.load_attempt import ConfigLoad
     from mindroom.constants import RuntimePaths
     from mindroom.credentials.manager import CredentialsManager
     from mindroom.event_journal.approval_cards import ApprovalCardView
     from mindroom.event_journal.models import MatrixDelivery
-    from mindroom.tool_system.worker_routing import WorkerScope
+    from mindroom.orchestration.config_updates import ConfigUpdatePlan
+    from mindroom.tool_jobs.execution_authority import JobTool
+    from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, WorkerScope
 
 # The responder access checks of a secret request run for real.
 pytestmark = pytest.mark.usefixtures("enforce_turn_authorization")
@@ -178,9 +231,13 @@ def _context(
     )
 
 
-def _list(tool: EgressCredentialsTools, context: ToolRuntimeContext | None) -> dict[str, object]:
+def _list(
+    tool: EgressCredentialsTools,
+    context: ToolRuntimeContext | None,
+    service: str | None = None,
+) -> dict[str, object]:
     with tool_runtime_context(context):
-        return json.loads(tool.list_egress_credentials())
+        return json.loads(tool.list_egress_credentials(rules_for=service))
 
 
 def _statuses(payload: dict[str, object]) -> dict[str, bool]:
@@ -235,15 +292,24 @@ def _tool(
     )
 
 
-def _save_mine(
+def _save_service(
     manager: CredentialsManager,
     name: str,
     body: dict[str, object],
-    services: dict[str, EgressService],
+    services: dict[str, EgressService] | None = None,
+    *,
+    target: ResolvedWorkerTarget | None = None,
 ) -> None:
-    """Save `body` as Alice's own service `name` on agent `code`, checked against the config's `services`."""
+    """Save a scoped API-key service, defaulting to Alice's private store on agent `code`."""
     service = EgressService.model_validate(body)
-    save_user_service(manager, worker_target(), name, service, config_services=services, oauth_providers=())
+    save_user_service(
+        manager,
+        target or worker_target(),
+        name,
+        service,
+        config_services=services or {},
+        oauth_providers=(),
+    )
 
 
 def _configure_github_client(manager: CredentialsManager) -> None:
@@ -305,7 +371,7 @@ def test_lists_the_scopes_own_services_next_to_config_services(tmp_path: Path) -
     runtime_paths = _runtime_paths(tmp_path)
     manager = get_runtime_credentials_manager(runtime_paths)
     context = _context(runtime_paths)
-    _save_mine(
+    _save_service(
         manager,
         "mine",
         {"display_name": "Mine", "rules": [{"host": "api.example.com", "auth": {"type": "bearer"}}]},
@@ -327,7 +393,7 @@ def test_a_restrict_only_limit_is_not_listed_as_a_missing_credential(tmp_path: P
     runtime_paths = _runtime_paths(tmp_path)
     manager = get_runtime_credentials_manager(runtime_paths)
     context = _context(runtime_paths)
-    _save_mine(
+    _save_service(
         manager,
         "github-limited",
         {"restrict_only": True, "rules": [{"host": "api.github.com", "path_prefix": "/repos/o/a"}]},
@@ -343,7 +409,7 @@ def test_user_services_are_listed_without_config_services(tmp_path: Path) -> Non
     """With no operator services, the scope's own services are still listed instead of the no-services note."""
     runtime_paths = _runtime_paths(tmp_path)
     manager = get_runtime_credentials_manager(runtime_paths)
-    _save_mine(manager, "mine", {"rules": [{"host": "api.example.com", "auth": {"type": "bearer"}}]}, {})
+    _save_service(manager, "mine", {"rules": [{"host": "api.example.com", "auth": {"type": "bearer"}}]}, {})
 
     payload = _list(_tool(runtime_paths), _context(runtime_paths, services={}))
 
@@ -357,7 +423,7 @@ def test_every_entry_says_who_defined_the_service(tmp_path: Path, monkeypatch: p
     manager = get_runtime_credentials_manager(runtime_paths)
     context = _context(runtime_paths)
     mine = {"rules": [{"host": "api.example.com", "auth": {"type": "bearer"}}]}
-    _save_mine(manager, "mine", mine, context.config.egress_broker.services)
+    _save_service(manager, "mine", mine, context.config.egress_broker.services)
     tool = _tool(runtime_paths)
 
     payload = _list(tool, context)
@@ -1340,7 +1406,7 @@ async def test_refuses_without_posting(
     manager = get_runtime_credentials_manager(context.runtime_paths)
     if case == "restrict-only":
         limit = {"restrict_only": True, "rules": [{"host": "api.github.com", "path_prefix": "/repos/o/a"}]}
-        _save_mine(manager, "github-limited", limit, context.config.egress_broker.services)
+        _save_service(manager, "github-limited", limit, context.config.egress_broker.services)
     if case == "separate-account":
         save_user_service(
             manager,
@@ -1486,7 +1552,7 @@ async def test_refuses_a_proposed_service_without_posting(
     """A proposal the Agent Keys page would refuse, or one that takes a name in use, posts no card and says why."""
     tool, context = _asking(tmp_path)
     manager = get_runtime_credentials_manager(context.runtime_paths)
-    _save_mine(manager, "mine", _SERVICES["openai"], context.config.egress_broker.services)
+    _save_service(manager, "mine", _SERVICES["openai"], context.config.egress_broker.services)
     if message.startswith("these hosts"):
         # The operator allows only hosts its own services cover.
         broker = context.config.egress_broker.model_copy(update={"unmatched_hosts": "deny"})
@@ -1566,9 +1632,15 @@ async def test_a_refusal_without_a_page_says_where_the_key_goes(tmp_path: Path) 
 
 async def _published_job_runtime(context: ToolRuntimeContext) -> ProcessRuntime:
     """Start the background job runtime of the context's storage root, which a call running in one of its jobs finds."""
-    runtime = await tool_job_runtime(context.runtime_paths.storage_root)
-    pin_background_tool_jobs(context.config, context.runtime_paths)
-    register_background_runtime(context.runtime_paths, runtime)
+    paths = context.runtime_paths
+    if isinstance(context.orchestrator, _MultiAgentOrchestrator):
+        instance = context.orchestrator._tool_job_runtime.publish_authorizer()
+        assert instance.authorize_execution is not None
+        runtime = await tool_job_runtime(paths.storage_root, authorize_execution=instance.authorize_execution)
+    else:
+        runtime = await tool_job_runtime(paths.storage_root)
+        pin_background_tool_jobs(context.config, paths)
+    register_background_runtime(paths, runtime)
     return runtime
 
 
@@ -1831,10 +1903,129 @@ _GITHUB_ACME: dict[str, object] = {
     "rules": [{"host": "api.github.com", "path_prefix": "/repos/mindroom-ai/", "auth": {"type": "bearer"}}],
 }
 _EDIT = {"restrict_to_rules": False}
+_UPDATE_AUTH = {
+    "rule": {"action": "update", "number": 1, "port": 8443, "auth": {"type": "header", "name": "X-Example"}},
+}
+_REMOVE_RULE = {"rule": {"action": "remove", "number": 2}}
+_PRIVATE_AUTH = {
+    "host": "api.github.com",
+    "path_prefix": "/unrelated",
+    "auth": {"type": "header", "name": "X-Private", "template": "invented-private-template {secret}"},
+}
+_ADD_PATH = {
+    "rule": {"action": "add", "host": "API.GITHUB.COM.", "path_prefix": "/v1/decisions", "auth": {"type": "bearer"}},
+}
 
 
-async def _edit_turn(tool: EgressCredentialsTools, service: str, patch: dict[str, object]) -> dict[str, object]:
-    authored = toolkit_job_tools(tool, authored_name="egress_credentials")
+def _file_config_payload(context: ToolRuntimeContext) -> dict[str, Any]:
+    return context.config.authored_model_dump() | {"models": {"default": {"provider": "ollama", "id": "test-model"}}}
+
+
+def _with_edit_policy(context: ToolRuntimeContext) -> ToolRuntimeContext:
+    """Give unit-only turns an explicit published-policy provider, independent of tool fallback behavior."""
+    orchestrator = Mock(spec=OrchestratorRuntime)
+    orchestrator.config = context.config
+    orchestrator.hold_agent_keys_edit_config = Mock(side_effect=nullcontext)
+    orchestrator.hold_published_config = Mock(side_effect=lambda _: nullcontext(context.config))
+    return replace(context, orchestrator=orchestrator)
+
+
+def _with_embedded_policy(
+    context: ToolRuntimeContext,
+    monkeypatch: pytest.MonkeyPatch,
+    payload: dict[str, Any] | None = None,
+) -> tuple[ToolRuntimeContext, FastAPI]:
+    """Start the bot and the real API on a policy which the API can later replace independently."""
+    paths = context.runtime_paths
+    app = make_api_app(paths)
+    monkeypatch.setattr(api_main, "app", app)
+    save_config(request_for(app), _file_config_payload(context) if payload is None else payload)
+    config, _ = config_lifecycle.read_app_committed_runtime_config(app)
+    runtime = _MultiAgentOrchestrator(runtime_paths=paths, config=config)
+    context = replace(
+        context,
+        config=config,
+        orchestrator=runtime,
+        agent_reply_memberships=runtime.agent_reply_memberships,
+    )
+    return context, app
+
+
+def _embedded_shared_service(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    service: dict[str, object] | None = None,
+) -> tuple[EgressCredentialsTools, ToolRuntimeContext, FastAPI, CredentialsManager, ResolvedWorkerTarget]:
+    """Publish an Alice-managed shared store with one authored service and no key yet."""
+    tool, context = _asking(
+        tmp_path,
+        services={},
+        worker_scope="shared",
+        agent_fields={"credential_managers": [_ALICE]},
+    )
+    context, app = _with_embedded_policy(context, monkeypatch)
+    manager = get_runtime_credentials_manager(context.runtime_paths)
+    target = worker_target(scope="shared")
+    _save_service(manager, "github-acme", _GITHUB_ACME if service is None else service, target=target)
+    return tool, context, app, manager, target
+
+
+def _configured_egress_tools(context: ToolRuntimeContext, target: ResolvedWorkerTarget) -> dict[str, JobTool]:
+    """Build the functions and retained authority from the applied registry, as agent assembly does."""
+    config, paths = context.current_config, context.runtime_paths
+    tools = config_plugins(config, paths).tools
+    entry = next(
+        item for item in resolve_agent_tools(config, "code", tools).candidates() if item.name == "egress_credentials"
+    )
+    toolkit = get_tool_by_name(
+        entry.name,
+        paths,
+        tools=tools,
+        worker_target=target,
+        runtime_config=config,
+        tool_config_overrides=entry.tool_config_overrides,
+    )
+    return toolkit_job_tools(toolkit, authored_name=entry.name, snapshot=authority_snapshot(config, "code"))
+
+
+def _bound_egress_call(
+    context: ToolRuntimeContext,
+    tool: JobTool,
+    **arguments: object,
+) -> AbstractContextManager[None]:
+    owner = context.execution_identity
+    return authorized_tool_call(
+        owner,
+        JobCall(
+            tool=tool,
+            arguments=arguments,
+            context=ToolCallContext(run_id="run", session_id=context.session_id, user_id=owner.requester_id),
+            team=False,
+        ),
+    )
+
+
+def _list_as_granted(
+    tool: EgressCredentialsTools,
+    context: ToolRuntimeContext,
+    target: ResolvedWorkerTarget,
+    service: str,
+) -> dict[str, object]:
+    listing = _configured_egress_tools(context, target)["list_egress_credentials"]
+    with _bound_egress_call(context, listing, rules_for=service):
+        return _list(tool, context, service)
+
+
+async def _edit_turn(
+    tool: EgressCredentialsTools,
+    service: str,
+    patch: dict[str, object],
+    *,
+    authored: dict[str, JobTool] | None = None,
+) -> dict[str, object]:
+    if authored is None:
+        authored = toolkit_job_tools(tool, authored_name="egress_credentials")
     model = ScriptedModel(
         [calls(tool_call("edit_egress_service", "edit-1", service=service, edit_service=patch)), answer("done")],
     )
@@ -1930,6 +2121,46 @@ async def _settle_edit(approvals: ApprovalManager, card: ApprovalCardView, decis
     assert resolved.recorded_status == ("denied" if decision == "denied" else "approved")
 
 
+async def _assert_disjoint_rule_routing(
+    context: ToolRuntimeContext,
+    target: ResolvedWorkerTarget,
+    tmp_path: Path,
+    *,
+    restricted: bool,
+) -> None:
+    """Exercise the actual HTTP relay's route/refusal without opening a socket or reading a saved key."""
+    operator = context.current_config.egress_broker
+    manager = get_runtime_credentials_manager(context.runtime_paths)
+    rules = EgressRules(operator=operator, effective=effective_config(operator, manager, target))
+    claims = WorkerClaims.from_worker_target(target)
+    assert claims is not None
+    entry = AuditEntry(claims, "request", "GET", "api.github.com", "/v1/decisions")
+    with closing(AuditLog(tmp_path / "routing.sqlite")) as audit:
+        relay = Relay(
+            audit=audit,
+            rules_provider=lambda _: rules,
+            manage_url=None,
+            scope_info=lambda _: ScopeInfo(shared=True, managers=(_ALICE,), personal_page=False),
+            dial_policy=DialPolicy(),
+            max_body_bytes=1000,
+        )
+        writer = Mock(spec=asyncio.StreamWriter)
+        peer = Peer.serving(asyncio.StreamReader(), writer)
+        peer.reader.feed_data(b"GET /v1/decisions HTTP/1.1\r\nHost: api.github.com\r\n\r\n")
+        await peer.next_event()
+        routed = await relay.route(peer, entry, 443, [])
+    if restricted:
+        assert routed is None
+        response = b"".join(call.args[0] for call in writer.write.call_args_list)
+        assert response.startswith(b"HTTP/1.1 403 ")
+        assert json.loads(response.split(b"\r\n\r\n", 1)[1])["error"] == "path_not_allowed"
+        assert entry.service == "operator"
+    else:
+        assert routed is not None
+        assert routed[1].match is not None
+        assert routed[1].match.service == "github-acme"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "decision",
@@ -1946,17 +2177,76 @@ async def _settle_edit(approvals: ApprovalManager, card: ApprovalCardView, decis
         "policy-only",
         "labels",
         "restrict",
+        "shared-add",
+        "personal-update",
+        "personal-remove",
+        "stale-key",
+        "stale-preset",
+        "preset-add",
+        "revoked-manager",
+        "committed-revocation",
+        "watcher-revocation",
+        "comment-reload",
+        "unrelated-policy",
+        "exclude-edit",
+        "include-list-only",
+        "restricted-add",
+        "policy-changed",
     ],
 )
-async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: C901, PLR0912, PLR0915 - full review-to-routing flow
+async def test_service_edit_requires_an_exact_job_approval(  # noqa: C901, PLR0912, PLR0915 - full review-to-routing flow
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     decision: str,
 ) -> None:
     """The generic card reviews the exact edits; approval saves them without touching the key."""
-    tool, context = _asking(tmp_path, services={}, MINDROOM_PUBLIC_URL="https://mindroom.example", **_PAGE_SERVED)
+    grant_removed = decision in {"exclude-edit", "include-list-only"}
+    published_add = decision in {"comment-reload", "unrelated-policy"}
+    published = grant_removed or published_add or decision in {"committed-revocation", "watcher-revocation"}
+    shared = published or decision in {"shared-add", "restricted-add", "revoked-manager"}
+    operator = {"rules": [{**_GITHUB_ACME["rules"][0], "path_prefix": "/approved"}]}
+    if decision == "restricted-add":
+        operator["restrict_to_rules"] = True
+    scope = "shared" if shared else ("user" if decision == "personal-update" else "user_agent")
+    tool, context = _asking(
+        tmp_path,
+        services={"operator": operator} if decision in {"shared-add", "restricted-add"} else {},
+        worker_scope=scope,
+        agent_fields=({"credential_managers": [_ALICE]} if shared else {"private": {"per": scope}}),
+        MINDROOM_PUBLIC_URL="https://mindroom.example",
+        **_PAGE_SERVED,
+    )
+    app = None
+    paths = context.runtime_paths
+    if published:
+        context, app = _with_embedded_policy(context, monkeypatch)
+        old_config = context.config
+        if decision == "comment-reload":
+            runtime_owner = context.orchestrator
+            assert isinstance(runtime_owner, _MultiAgentOrchestrator)
+            bot = AgentBot(
+                AgentMatrixUser("code", "@mindroom_code:example.org", "Code", None),
+                rooms=[],
+                orchestrator=runtime_owner,
+            )
+            bot.client = context.client
+            bot_context = bot.tool_runtime_support.build_context(context.target, user_id=_ALICE)
+            assert bot_context is not None
+            assert bot_context.orchestrator is runtime_owner
+            # The real reload path publishes the comment to the API but does not replace the bot config.
+            paths.config_path.write_text(
+                "# Comment only\n" + paths.config_path.read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            assert await runtime_owner.config_reload._update_config() is False
+            current, _ = config_lifecycle.read_app_committed_runtime_config(app)
+            assert bot_context.current_config is old_config
+            assert current.source_fingerprint != old_config.source_fingerprint
+            context = bot_context
+    else:
+        context = _with_edit_policy(context)
     manager = get_runtime_credentials_manager(context.runtime_paths)
-    target = worker_target()
+    target = worker_target(scope=scope)
     started = {**_GITHUB_ACME}
     patch: dict[str, object] = _EDIT
     expected_review = {
@@ -1976,31 +2266,65 @@ async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: C9
             restrict_to_rules="false → true",
             effect="On matching hosts and ports, requests not covered by any of your personal rules will be blocked.",
         )
-    _save_mine(manager, "github-acme", started, {})
-    should_save = decision in {"approved", "labels", "restrict"}
+    if shared or decision in {"stale-key", "stale-preset", "preset-add", "policy-changed"}:
+        patch = _ADD_PATH
+    added_host = "reports.ops.example.test" if decision in {"stale-preset", "preset-add"} else "api.github.com"
+    if decision in {"stale-preset", "preset-add"}:
+        started.pop("rules")
+        patch = {"rule": {**_ADD_PATH["rule"], "host": added_host}}
+    if decision == "personal-update":
+        patch = _UPDATE_AUTH
+        started["rules"] = [*started["rules"], _PRIVATE_AUTH]
+    if decision == "personal-remove":
+        patch = _REMOVE_RULE
+        started["rules"] = [*started["rules"], _ADD_PATH["rule"] | {"host": "api.github.com"}]
+        del started["rules"][1]["action"]
+    if decision in {"shared-add", "restricted-add"}:
+        started["restrict_to_rules"] = False
+    _save_service(manager, "github-acme", started, target=target)
+    if decision in {"shared-add", "restricted-add"}:
+        # It is a different user service that imposes the restriction, not the one being edited.
+        sibling = {"rules": [{**started["rules"][0], "path_prefix": "/sibling"}], "restrict_to_rules": True}
+        _save_service(manager, "sibling", sibling, target=target)
+    should_save = published_add or decision in {
+        "approved",
+        "labels",
+        "restrict",
+        "shared-add",
+        "restricted-add",
+        "personal-update",
+        "personal-remove",
+        "preset-add",
+    }
 
-    def stored_entry() -> dict[str, object]:
+    def stored_entry(name: str = "github-acme") -> dict[str, object]:
         document = load_egress_document(manager, target, _USER_SERVICES_CREDENTIAL_SERVICE)
         assert document is not None
-        return document["services"]["github-acme"]
+        return document["services"][name]
 
     before = stored_entry()
+    sibling_before = stored_entry("sibling") if decision in {"shared-add", "restricted-add"} else None
     save_secret(manager, target, "github-acme", _SECRET)
     key_path = egress_key_path(manager, target, "github-acme")
     assert key_path is not None
     key_bytes, mtime = key_path.read_bytes(), key_path.stat().st_mtime_ns
 
-    def route(path: str) -> Route:
+    def route(path: str, port: int = 443, host: str = "api.github.com") -> Route:
         operator = context.current_config.egress_broker
         broker = effective_config(operator, manager, target)
-        return route_request(EgressRules(operator=operator, effective=broker), "api.github.com", 443, path)
+        return route_request(EgressRules(operator=operator, effective=broker), host, port, path)
 
     initial_route = route("/rate_limit")
-    assert initial_route.refusal == (None if decision == "restrict" else "path_not_allowed")
-    assert initial_route.restricted_by_operator is False
-    runtime = await tool_job_runtime(tmp_path)
-    pin_background_tool_jobs(context.config, context.runtime_paths)
-    register_background_runtime(context.runtime_paths, runtime)
+    assert initial_route.refusal == (
+        None if decision in {"restrict", "stale-preset", "preset-add"} else "path_not_allowed"
+    )
+    assert initial_route.restricted_by_operator is (decision == "restricted-add")
+    if decision in {"shared-add", "restricted-add"}:
+        not_yet_allowed = route("/v1/decisions")
+        assert not_yet_allowed.refusal == "path_not_allowed"
+        assert not_yet_allowed.restricted_by == ("operator" if decision == "restricted-add" else "sibling")
+    runtime = await _published_job_runtime(context)
+    authored = _configured_egress_tools(context, target) if published else None
     cards = runtime.journal.principal("router@shared")
     initial: asyncio.Future[MatrixDelivery] = asyncio.get_running_loop().create_future()
 
@@ -2040,9 +2364,15 @@ async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: C9
                 reply = asyncio.create_task(
                     _edit_through_operator_policy(tool, context, runtime, approvals)
                     if decision == "policy-only"
-                    else _edit_turn(tool, "github-acme", patch),
+                    else _edit_turn(tool, "github-acme", patch, authored=authored),
                 )
-                content = (await asyncio.wait_for(initial, JOB_TEST_TIMEOUT)).payload
+                ready, _ = await asyncio.wait(
+                    {initial, reply},
+                    timeout=JOB_TEST_TIMEOUT,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                assert initial in ready, reply.result() if reply in ready else "No approval card posted"
+                content = initial.result().payload
                 card = await wait_for_pending_card(cards.approvals, room_id=_ROOM, card_event_id="$edit")
                 [job] = await runtime.list_jobs(owner=owner, depth=0)
                 assert (card.owner_kind, job.status) == ("job", "awaiting_approval")
@@ -2057,13 +2387,94 @@ async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: C9
                     approver_user_id=_ALICE,
                 )
                 assert not sweep
-                assert content["arguments"] == expected_review
+                if "rule" in patch:
+                    review = content["arguments"]
+                    assert set(review) == {"target", "rule", "effect"}
+                    assert ("Shared" if shared else "Personal") in review["target"]
+                    assert 'service "github-acme" on agent "code"' in review["target"]
+                    assert added_host in review["rule"]
+                    assert "saved key is unchanged" in review["effect"]
+                    if decision != "personal-remove":
+                        assert "only if administrator policy allows" in review["effect"]
+                    assert "which paths this store allows" in review["effect"]
+                    if decision == "personal-update":
+                        assert review["rule"] == (
+                            'Update rule 1: "api.github.com", any port, path prefix "/repos/mindroom-ai/"; '
+                            'bearer in header "Authorization" → "api.github.com", port 8443, '
+                            'path prefix "/repos/mindroom-ai/"; header "X-Example" (key as-is)'
+                        )
+                    elif decision == "personal-remove":
+                        assert "Remove rule 2" in review["rule"]
+                        assert "will no longer permit sending it" in review["effect"]
+                    else:
+                        assert f"Add rule {len(EgressService.model_validate(started).rules) + 1}" in review["rule"]
+                        assert "/v1/decisions" in review["rule"]
+                        if decision in {"stale-preset", "preset-add"}:
+                            assert "replaces the inherited github rules" in review["effect"]
+                    assert "invented-private-template" not in json.dumps(content)
+                    assert "sibling" not in json.dumps(review)
+                    assert _SECRET not in json.dumps(content)
+                else:
+                    assert content["arguments"] == expected_review
                 assert stored_entry() == before
                 if decision == "save-error":
                     monkeypatch.setattr(user_services, "save_egress_document", failed_write)
+                if decision == "revoked-manager":
+                    context.config.agents["code"].credential_managers = [_BOB]
+                if decision == "committed-revocation":
+                    assert app is not None
+                    save_edited_config(
+                        request_for(app),
+                        lambda payload: payload["agents"]["code"].pop("credential_managers"),
+                    )
+                if decision == "watcher-revocation":
+                    payload = _file_config_payload(context)
+                    payload["agents"]["code"].pop("credential_managers")
+                    paths.config_path.write_text(yaml.safe_dump(payload), encoding="utf-8")
+                    # Unpublished direct edits do not replace live policy.
+                    assert "rules" in _list_as_granted(tool, context, target, "github-acme")
+                    assert load_published_config(paths, api_enabled=True).loaded
+                if decision in {"committed-revocation", "watcher-revocation"}:
+                    assert app is not None
+                    current, _ = config_lifecycle.read_app_committed_runtime_config(app)
+                    assert not current.agents["code"].credential_managers
+                    assert context.current_config.agents["code"].credential_managers == [_ALICE]
+                    assert "rules" not in _list_as_granted(tool, context, target, "github-acme")
+                if grant_removed:
+                    assert app is not None
+                    assert authored is not None
+                    filters = (
+                        {"exclude_tools": ["edit_egress_service"]}
+                        if decision == "exclude-edit"
+                        else {"include_tools": ["list_egress_credentials", "request_secret"]}
+                    )
+                    save_edited_config(
+                        request_for(app),
+                        lambda payload: payload["agents"]["code"].update(
+                            tools=["shell", {"egress_credentials": filters}],
+                        ),
+                    )
+                    current, _ = config_lifecycle.read_app_committed_runtime_config(app)
+                    reloaded = replace(context, config=current, config_provider=None)
+                    assert "edit_egress_service" not in _configured_egress_tools(reloaded, target)
+                    assert "edit_egress_service" in authored
+                    assert _entry(_list(tool, context), "github-acme")["configured"] is True
+                if decision == "unrelated-policy":
+                    assert app is not None
+                    save_edited_config(
+                        request_for(app),
+                        lambda payload: payload["agents"]["code"].update(instructions=["unrelated"]),
+                    )
+                if decision == "policy-changed":
+                    context.config.egress_broker.unmatched_hosts = "deny"
+                if decision == "stale-key":
+                    save_secret(manager, target, "github-acme", "invented-rotated-key")
+                    key_bytes, mtime = key_path.read_bytes(), key_path.stat().st_mtime_ns
+                if decision == "stale-preset":
+                    monkeypatch.setitem(EGRESS_PRESETS["github"], "display_name", "Changed preset")
                 if decision == "stale":
                     before = {**before, "description": "Changed on Agent Keys"}
-                    _save_mine(manager, "github-acme", before, {})
+                    _save_service(manager, "github-acme", before)
                 if decision == "scope-changed":
                     context.config.agents["code"] = AgentConfig(
                         display_name="Code",
@@ -2090,8 +2501,17 @@ async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: C9
                         assert result == {"status": "declined", "message": reason}
                     else:
                         assert result["status"] == ("saved" if should_save else "error")
-                    if decision == "stale":
+                    recorded = await cards.approvals.detached_decision(card.call)
+                    assert recorded is not None
+                    assert recorded.arguments_digest == approval_arguments_digest(
+                        {"review": content["arguments"], "approver": _ALICE},
+                    )
+                    if decision in {"stale", "stale-key", "stale-preset"}:
                         assert "changed" in str(result["message"])
+                    if decision in {"revoked-manager", "committed-revocation", "watcher-revocation"}:
+                        assert "credential managers" in str(result["message"])
+                    if decision == "policy-changed":
+                        assert "administrator" in str(result["message"])
                     if decision == "scope-changed":
                         assert "personal" in str(result["message"])
                     if decision == "save-error":
@@ -2102,9 +2522,47 @@ async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: C9
     finally:
         await runtime.shutdown()
         await approvals.shutdown()
+        if published:
+            assert isinstance(context.orchestrator, _MultiAgentOrchestrator)
+            context.orchestrator._tool_job_runtime.release_instance()
 
-    assert stored_entry() == ({**before, **patch} if should_save else before)
+    if published_add or decision in {"shared-add", "restricted-add", "preset-add"}:
+        prior_rules = EgressService.model_validate(before).rules
+        assert stored_entry() == {
+            **before,
+            "rules": [
+                *[rule.model_dump(exclude_unset=True) for rule in prior_rules],
+                {"host": added_host, "path_prefix": "/v1/decisions", "auth": {"type": "bearer"}},
+            ],
+        }
+        if decision in {"shared-add", "restricted-add"}:
+            await _assert_disjoint_rule_routing(context, target, tmp_path, restricted=decision == "restricted-add")
+        else:
+            match = route("/v1/decisions", host=added_host).match
+            assert match is not None
+            assert match.service == "github-acme"
+            assert match.auth.type == "bearer"
+    elif decision == "personal-update":
+        updated, unrelated = before["rules"]
+        assert stored_entry() == {
+            **before,
+            "rules": [{**updated, "port": 8443, "auth": {"type": "header", "name": "X-Example"}}, unrelated],
+        }
+        path = "/repos/mindroom-ai/app"
+        assert route(path).match is None
+        match = route(path, port=8443).match
+        assert match is not None
+        assert match.service == "github-acme"
+        headers, _ = inject_credentials([], path.encode(), match.auth, _SECRET)
+        assert headers == [(b"x-example", _SECRET.encode())]
+    elif decision == "personal-remove":
+        assert stored_entry() == {**before, "rules": before["rules"][:1]}
+        assert route("/v1/decisions").refusal == "path_not_allowed"
+    else:
+        assert stored_entry() == ({**before, **patch} if should_save else before)
     assert (key_path.read_bytes(), key_path.stat().st_mtime_ns) == (key_bytes, mtime)
+    if sibling_before is not None:
+        assert stored_entry("sibling") == sibling_before
     if decision == "restrict":
         personal_refusal = route("/rate_limit")
         assert personal_refusal.refusal == "path_not_allowed"
@@ -2130,6 +2588,36 @@ async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: C9
         ("disabled", _EDIT, "API-key"),
         ("own", {"enabled": False}, "only"),
         ("own", {"rules": []}, "only"),
+        ("own", {**_ADD_PATH, **_EDIT}, "mixed"),
+        ("own", {"rule": []}, "object"),
+        ("own", {"rule": {"action": "replace", "number": 1}}, "one rule action"),
+        ("own", {"rule": {"action": "remove", "number": True}}, "integer"),
+        ("own", {"rule": {"action": "remove", "number": 1}}, "last rule"),
+        (
+            "own",
+            {
+                "rule": {
+                    "action": "add",
+                    "host": "API.GITHUB.COM.",
+                    "path_prefix": "/repos/mindroom-ai/",
+                    "auth": {"type": "query", "name": "key"},
+                },
+            },
+            "overlaps",
+        ),
+        ("own", {"rule": {"action": "update", "number": 1, "host": "API.GITHUB.COM."}}, "no changes"),
+        ("own", {"rule": {"action": "update", "number": 1, "auth": {"type": "header"}}}, "invalid"),
+        ("own", {"rule": {"action": "update", "number": 1, "host": "api.github.com@other.test"}}, "review"),
+        ("own", {"rule": {"action": "update", "number": 1, "path_prefix": "/switch\u202ehere"}}, "review"),
+        (
+            "own",
+            {"rule": {"action": "update", "number": 1, "path_prefix": "/ghp_abcdefghijklmnopqrstuvwxyz0123456789"}},
+            "review",
+        ),
+        ("private-auth", {"rule": {"action": "update", "number": 2, "auth": {"type": "bearer"}}}, "review"),
+        ("shared", _ADD_PATH, "credential managers"),
+        ("agent-request", _ADD_PATH, "Only a person"),
+        ("unscoped", _ADD_PATH, "named shared"),
         ("own", {"preset": "openai"}, "only"),
         ("own", {"restrict_to_rules": "false"}, "boolean"),
         ("own", {"restrict_to_rules": True}, "no changes"),
@@ -2147,6 +2635,7 @@ async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: C9
         ("unknown", _EDIT, "Unknown"),
         ("foreign", _EDIT, "Unknown"),
         ("inline", _EDIT, "managed conversation job"),
+        ("unavailable", _EDIT, "unavailable"),
     ],
 )
 async def test_refused_service_edits_never_ask_or_write(
@@ -2169,14 +2658,24 @@ async def test_refused_service_edits_never_ask_or_write(
         tmp_path,
         {"github-acme": {**_GITHUB_ACME, **configured}} if configured is not None else {},
         worker_scope="shared" if case == "shared" else "user_agent",
+        agent_fields={"private": None, "worker_scope": None} if case == "unscoped" else None,
     )
+    if case != "unavailable":
+        context = _with_edit_policy(context)
     manager = get_runtime_credentials_manager(context.runtime_paths)
     target = worker_target()
+    if case == "unscoped":
+        tool = _tool(context.runtime_paths, worker_scope=None)
+    if case == "agent-request":
+        [agent_id] = sorted(managed_entity_user_ids("code", context.config, context.runtime_paths))
+        context = replace(context, requester_id=agent_id)
+    if case == "private-auth":
+        _save_service(manager, "github-acme", {**_GITHUB_ACME, "rules": [*_GITHUB_ACME["rules"], _PRIVATE_AUTH]})
     if case == "disabled":
-        _save_mine(manager, "github-acme", {**_GITHUB_ACME, "enabled": False}, {})
+        _save_service(manager, "github-acme", {**_GITHUB_ACME, "enabled": False})
         assert "github-acme" not in _statuses(_list(tool, context))
-    if case in {"own", "inline", "shadowed"}:
-        _save_mine(manager, "github-acme", _GITHUB_ACME, {})
+    if case in {"own", "inline", "shadowed", "unavailable"}:
+        _save_service(manager, "github-acme", _GITHUB_ACME)
     if case == "foreign":
         save_user_service(
             manager,
@@ -2196,12 +2695,9 @@ async def test_refused_service_edits_never_ask_or_write(
             oauth_providers={"github"},
         )
     if case == "restrict_only":
-        _save_mine(manager, "github-acme", {"preset": "github", "restrict_only": True}, {})
+        _save_service(manager, "github-acme", {"preset": "github", "restrict_only": True})
     before = load_user_services(manager, target)
-    runtime = await tool_job_runtime(tmp_path)
-    if case != "inline":
-        pin_background_tool_jobs(context.config, context.runtime_paths)
-        register_background_runtime(context.runtime_paths, runtime)
+    runtime = await (tool_job_runtime(tmp_path) if case == "inline" else _published_job_runtime(context))
     approvals = AsyncMock()
     monkeypatch.setattr(approval_manager, "get_approval_store", lambda: approvals)
     try:
@@ -2214,4 +2710,825 @@ async def test_refused_service_edits_never_ask_or_write(
     assert message in str(result["message"])
     assert "Agent Keys page" in str(result["message"])
     approvals.request_background_approval.assert_not_called()
+    assert "invented-private-template" not in json.dumps(result)
+    assert "ghp_abcdefghijklmnopqrstuvwxyz0123456789" not in json.dumps(result)
     assert load_user_services(manager, target) == before
+
+
+@pytest.mark.asyncio
+async def test_rule_discovery_is_on_demand_and_for_the_current_store_manager(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A named lookup shows ordered summaries only while the requester can manage that store."""
+    basic = {"host": "api.github.com", "port": 8443, "auth": {"type": "basic", "username": "invented-private-name"}}
+    service = {**_GITHUB_ACME, "rules": [basic, _PRIVATE_AUTH]}
+    tool, context, _, manager, target = _embedded_shared_service(tmp_path, monkeypatch, service=service)
+    save_secret(manager, target, "github-acme", _SECRET)
+    with tool_runtime_context(context):
+        assert tool.list_egress_credentials() == tool.list_egress_credentials(rules_for=None)
+    assert "rules" not in _entry(_list(tool, context), "github-acme")
+    listing = _configured_egress_tools(context, target)["list_egress_credentials"]
+    model = ScriptedModel([calls(tool_call(listing.function.name, "list-1", rules_for="github-acme")), answer("done")])
+    runtime = await _published_job_runtime(context)
+    try:
+        async with execution_resources():
+            with tool_runtime_context(context):
+                record = await run_job_turn(job_actor(listing, name="code"), model)
+        [result] = record.tools or []
+    finally:
+        await runtime.shutdown()
+        assert isinstance(context.orchestrator, _MultiAgentOrchestrator)
+        context.orchestrator._tool_job_runtime.release_instance()
+    assert json.loads(str(result.result)) == {
+        "service": "github-acme",
+        "rules": [
+            {"number": 1, "host": "api.github.com", "port": 8443, "path_prefix": "/", "auth_type": "basic"},
+            {
+                "number": 2,
+                "host": "api.github.com",
+                "path_prefix": "/unrelated",
+                "auth_type": "template",
+                "auth_name": "X-Private",
+            },
+        ],
+    }
+    context.config.agents["code"].credential_managers = [_BOB]
+    denied = _list_as_granted(tool, context, target, "github-acme")
+    assert denied["status"] == "error"
+    assert "rules" not in denied
+    [agent_id] = sorted(managed_entity_user_ids("code", context.config, context.runtime_paths))
+    assert "rules" not in _list_as_granted(tool, replace(context, requester_id=agent_id), target, "github-acme")
+
+
+@pytest.mark.asyncio
+async def test_personal_rule_edit_rechecks_live_membership_for_the_canonical_requester(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The bridge sender may edit Alice's store while admitted, but not after Stop or losing membership."""
+    alias = "@bridge-alice:example.org"
+    _, context = _asking(tmp_path, services={})
+    paths = context.runtime_paths
+    payload = _file_config_payload(context)
+    payload["authorization"] = {"aliases": {_ALICE: [alias]}}
+    payload["agents"]["code"]["access"] = {"members_of_rooms": ["project"]}
+    payload["rooms"] = {"project": {"display_name": "Project"}}
+    context, _ = _with_embedded_policy(replace(context, requester_id=alias), monkeypatch, payload)
+    config = context.config
+    memberships = context.agent_reply_memberships
+    assert memberships is not None
+    state = MatrixState.load(runtime_paths=paths)
+    state.add_room("project", _ROOM, "#project:example.org", "Project")
+    save_matrix_state(state, paths)
+    observer = make_matrix_client_mock(user_id=OBSERVER_USER_ID)
+    observer.joined_rooms.return_value = nio.JoinedRoomsResponse(rooms=[_ROOM])
+    observer.joined_members.return_value = joined_members_response(_ROOM, alias)
+    await refresh_memberships(memberships, config, paths, observer)
+
+    manager = get_runtime_credentials_manager(paths)
+    target = worker_target()
+    bound = worker_target(alias)
+    tool = EgressCredentialsTools(runtime_paths=paths, worker_target=bound)
+    _save_service(manager, "github-acme", _GITHUB_ACME)
+    assert "rules" in _list_as_granted(tool, context, bound, "github-acme")
+    prepare = egress_credentials_module._prepare_edit
+    empty_key = prepare(context, bound, "github-acme", _ADD_PATH)
+    assert "No key is saved; this edit adds none." in empty_key.review
+    save_secret(manager, target, "github-acme", _SECRET)
+    key_path = egress_key_path(manager, target, "github-acme")
+    assert key_path is not None
+    real_open = type(key_path).open
+
+    def no_key_open(path: Path, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401 - pass through the file interface
+        assert path != key_path, "A rule edit opened the key file"
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(type(key_path), "open", no_key_open)
+    baseline = prepare(context, bound, "github-acme", _ADD_PATH)
+    assert baseline.approver == _ALICE
+    assert baseline.slot == key_path
+    with job_control_context(JobControl(reply_stopped=True)), pytest.raises(asyncio.CancelledError):
+        prepare(context, bound, "github-acme", _ADD_PATH, baseline=baseline)
+    memberships.apply_member_event(
+        config,
+        _ROOM,
+        member_event(alias, "leave", previous="join"),
+        control_user_id=OBSERVER_USER_ID,
+    )
+    assert "rules" not in _list_as_granted(tool, context, bound, "github-acme")
+    with pytest.raises(ValueError, match="requester may not use"):
+        prepare(context, bound, "github-acme", _ADD_PATH, baseline=baseline)
+    assert len(load_user_services(manager, target)["github-acme"].rules) == 1
+
+
+@pytest.mark.asyncio
+async def test_published_alias_must_agree_with_the_bot_before_discovery_or_review(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A newly published alias cannot confer management authority until the bot recognizes it too."""
+    tool, context = _asking(
+        tmp_path,
+        services={},
+        worker_scope="shared",
+        agent_fields={"credential_managers": [_ALICE]},
+    )
+    alias = "@bridge-alice:example.org"
+    payload = _file_config_payload(context)
+    payload["agents"]["code"]["access"]["users"].append(alias)
+    context, app = _with_embedded_policy(replace(context, requester_id=alias), monkeypatch, payload)
+    target = worker_target(alias, scope="shared")
+    _save_service(get_runtime_credentials_manager(context.runtime_paths), "github-acme", _GITHUB_ACME, target=target)
+    save_edited_config(request_for(app), lambda data: data.update(authorization={"aliases": {_ALICE: [alias]}}))
+    runtime = await _published_job_runtime(context)
+    approvals = AsyncMock()
+    monkeypatch.setattr(approval_manager, "get_approval_store", lambda: approvals)
+    try:
+        async with execution_resources():
+            with tool_runtime_context(context):
+                authored = _configured_egress_tools(context, target)
+                edit = await _edit_turn(tool, "github-acme", _ADD_PATH, authored=authored)
+        assert edit["status"] == "error"
+        assert "requester changed" in str(edit["message"])
+        approvals.request_background_approval.assert_not_called()
+        assert _entry(_list(tool, context), "github-acme")["source"] == "user"
+        with _bound_egress_call(context, authored["list_egress_credentials"], rules_for="github-acme"):
+            assert "rules" not in _list(tool, context, "github-acme")
+    finally:
+        await runtime.shutdown()
+        assert isinstance(context.orchestrator, _MultiAgentOrchestrator)
+        context.orchestrator._tool_job_runtime.release_instance()
+
+
+@pytest.mark.asyncio
+async def test_script_style_rule_discovery_refuses_without_an_exact_grant_after_publication(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The script resolver still sees bot policy but its ordinary non-job dispatch cannot disclose numbered rules."""
+    tool, context, app, _, target = _embedded_shared_service(tmp_path, monkeypatch)
+    assert "rules" in _list_as_granted(tool, context, target, "github-acme")
+    save_edited_config(
+        request_for(app),
+        lambda data: data["agents"]["code"].update(
+            tools=["shell", {"egress_credentials": {"exclude_tools": ["list_egress_credentials"]}}],
+        ),
+    )
+    denied = _list_as_granted(tool, context, target, "github-acme")
+    assert denied["status"] == "error"
+    assert "rules" not in denied
+    grant = ScriptToolGrant("egress_credentials", "list_egress_credentials")
+    published, _ = config_lifecycle.read_app_committed_runtime_config(app)
+    assert resolve_current_script_tool(replace(context, config=published, config_provider=None), grant) is None
+    script_tool = resolve_current_script_tool(context, grant)
+    assert script_tool is not None
+    call = ToolCallContext(run_id="script", session_id=DETACHED_SESSION_ID, user_id=_ALICE)
+    with tool_execution_scope(context):
+        ordinary = await run_tool_call(script_tool.function, {}, call, middleware=())
+        named = await run_tool_call(script_tool.function, {"rules_for": "github-acme"}, call, middleware=())
+    assert ordinary.succeeded
+    assert _entry(json.loads(str(ordinary.value)), "github-acme")["source"] == "user"
+    assert named.succeeded
+    result = json.loads(str(named.value))
+    assert result["status"] == "error"
+    assert "rules" not in result
+
+
+@pytest.mark.parametrize("binding", ["wrong-function", "wrong-service", "old-argument", "enclosing"])
+def test_rule_discovery_requires_the_entering_named_list_grant(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    binding: str,
+) -> None:
+    """Neither an unrelated retained call nor an inherited grant authorizes this lookup."""
+    tool, context, _, _, target = _embedded_shared_service(tmp_path, monkeypatch)
+    authored = _configured_egress_tools(context, target)
+    function = "request_secret" if binding == "wrong-function" else "list_egress_credentials"
+    service = "other" if binding == "wrong-service" else "github-acme"
+    if function == "request_secret":
+        args = {"service": service, "reason": "invented"}
+    else:
+        args = {"service" if binding == "old-argument" else "rules_for": service}
+    with (
+        _bound_egress_call(context, authored[function], **args),
+        enclosing_grant() if binding == "enclosing" else nullcontext(),
+    ):
+        result = _list(tool, context, "github-acme")
+    assert result["status"] == "error"
+    assert "rules" not in result
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["deleted-generated", "failed-load", "unavailable", "unloaded", "other-runtime", "no-api"],
+)
+def test_rule_discovery_requires_valid_published_policy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """An old bot cannot disclose rules or prepare a card without the live policy and roster."""
+    tool, context = _asking(
+        tmp_path,
+        services={},
+        worker_scope="shared",
+        agent_fields={"credential_managers": [_ALICE]},
+    )
+    paths = context.runtime_paths
+    payload = _file_config_payload(context)
+    if change == "deleted-generated":
+        payload["agents"]["creator"] = {**payload["agents"].pop("code"), "created_agents_per_owner": 1}
+        roster = personal_agent_roster_path(paths)
+        roster.parent.mkdir(parents=True, exist_ok=True)
+        roster.write_text(
+            json.dumps({"created": [{"agent_name": "code", "creator": "creator", "owner": _ALICE, "edits": {}}]}),
+            encoding="utf-8",
+        )
+    context, app = _with_embedded_policy(context, monkeypatch, payload)
+    old_config = context.config
+    manager = get_runtime_credentials_manager(paths)
+    target = worker_target(scope="shared")
+    _save_service(manager, "github-acme", _GITHUB_ACME, target=target)
+    assert "rules" in _list_as_granted(tool, context, target, "github-acme")
+    if change == "deleted-generated":
+        assert old_config.generated_agent_owners("code") == (_ALICE,)
+        delete_created_agent(old_config, paths, agent_name="code", requester_id=_ALICE)
+    elif change == "failed-load":
+        paths.config_path.write_text("invented-private-config-detail: [", encoding="utf-8")
+        assert load_published_config(paths, api_enabled=True).error is not None
+    elif change == "unavailable":
+        monkeypatch.setattr(api_main, "app", FastAPI())
+    elif change == "unloaded":
+        monkeypatch.setattr(api_main, "app", make_api_app(paths))
+    elif change == "other-runtime":
+        config_lifecycle.publish_runtime_paths(
+            config_lifecycle.require_api_state(app),
+            _runtime_paths(tmp_path / "other"),
+        )
+        save_config(request_for(app), payload)
+    else:
+        assert isinstance(context.orchestrator, _MultiAgentOrchestrator)
+        context.orchestrator.api_enabled = False
+    assert context.current_config.agents["code"].credential_managers == [_ALICE]
+    result = _list_as_granted(tool, context, target, "github-acme")
+    assert result["status"] == "error"
+    assert "rules" not in result
+    with pytest.raises(ValueError, match=r"unavailable|generated agent") as refused:
+        egress_credentials_module._prepare_edit(context, target, "github-acme", _ADD_PATH)
+    assert "invented-private-config-detail" not in str(refused.value)
+
+
+@pytest.mark.parametrize("mutation", ["config", "watcher", "rotate", "delete"])
+def test_approved_rule_write_excludes_concurrent_policy_commit_or_key_write(  # noqa: C901, PLR0915 - one edit and multiple writer paths
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mutation: str,
+) -> None:
+    """A competing writer cannot land in the final approval-check-to-save window."""
+    _, context, app, manager, target = _embedded_shared_service(tmp_path, monkeypatch)
+    paths = context.runtime_paths
+    save_secret(manager, target, "github-acme", _SECRET)
+    key_path = egress_key_path(manager, target, "github-acme")
+    assert key_path is not None
+    prior_key = key_path.stat()
+    prepare = egress_credentials_module._prepare_edit
+    baseline = prepare(context, target, "github-acme", _ADD_PATH)
+    if mutation == "config":
+        with pytest.raises(ValueError, match="tool grant"):
+            prepare(context, target, "github-acme", _ADD_PATH, baseline=baseline)
+    checked, finish_edit, attempting, wrote = Event(), Event(), Event(), Event()
+
+    def delayed_save(
+        manager: CredentialsManager,
+        target: ResolvedWorkerTarget | None,
+        name: str,
+        document: dict[str, Any],
+    ) -> None:
+        checked.set()
+        assert finish_edit.wait(10)
+        assert not wrote.is_set()
+        assert key_path.stat() == prior_key
+        save_egress_document(manager, target, name, document)
+
+    if mutation == "config":
+        bind = config_lifecycle.bind_current_request_snapshot
+
+        def mark_bind(request: Request) -> config_lifecycle.ApiSnapshot:
+            attempting.set()
+            return bind(request)
+
+        monkeypatch.setattr(config_lifecycle, "bind_current_request_snapshot", mark_bind)
+    if mutation == "watcher":
+
+        def mark_load(paths: RuntimePaths) -> ConfigLoad:
+            attempt = load_config_attempt(paths)
+            attempting.set()  # The watcher reads disk before taking the publication lock.
+            return attempt
+
+        monkeypatch.setattr(config_lifecycle, "load_config_attempt", mark_load)
+
+    def competing_write() -> None:
+        if mutation in {"rotate", "delete"}:
+            attempting.set()
+        if mutation == "config":
+            save_edited_config(request_for(app), lambda data: data["agents"]["code"].pop("credential_managers"))
+        elif mutation == "watcher":
+            payload = _file_config_payload(context)
+            payload["agents"]["code"].pop("credential_managers")
+            paths.config_path.write_text(yaml.safe_dump(payload), encoding="utf-8")
+            assert load_published_config(paths, api_enabled=True).loaded
+        elif mutation == "rotate":
+            save_secret(manager, target, "github-acme", "invented-rotated-key")
+        else:
+            delete_secret(manager, target, "github-acme")
+        wrote.set()
+
+    monkeypatch.setattr(user_services, "save_egress_document", delayed_save)
+    tool = _configured_egress_tools(context, target)["edit_egress_service"]
+
+    def approved_edit() -> None:
+        with _bound_egress_call(context, tool, service="github-acme", edit_service=_ADD_PATH):
+            prepare(context, target, "github-acme", _ADD_PATH, baseline=baseline)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        edit = pool.submit(approved_edit)
+        try:
+            assert checked.wait(5)
+            writer = pool.submit(competing_write)
+            assert attempting.wait(5)
+            assert not wrote.wait(0.3)
+        finally:
+            finish_edit.set()
+        edit.result(timeout=5)
+        writer.result(timeout=5)
+    assert wrote.is_set()
+    assert len(load_user_services(manager, target)["github-acme"].rules) == 2
+    if mutation in {"config", "watcher"}:
+        current, _ = config_lifecycle.read_app_committed_runtime_config(app)
+        assert not current.agents["code"].credential_managers
+        assert key_path.stat() == prior_key
+    elif mutation == "rotate":
+        assert key_path.stat() != prior_key
+    else:
+        assert not key_path.exists()
+
+
+_BEARER_REPORTS = {"host": "reports.ops.example.test", "path_prefix": "/reports", "auth": {"type": "bearer"}}
+_QUERY_REPORTS = {"host": "reports.ops.example.test", "auth": {"type": "query", "name": "invented-private-param"}}
+
+
+@pytest.mark.parametrize(
+    ("action", "fields", "other_service", "other_selector", "refused"),
+    [
+        ("add", {"path_prefix": "/reports"}, "same", {}, True),  # same selector, different auth
+        ("remove", {}, "same", {}, True),  # uncovers query fallback
+        ("update", {"path_prefix": "/archive"}, "same", {}, True),  # moving away uncovers fallback
+        ("update", {"path_prefix": "/"}, "same", {}, True),  # moving onto identical selector
+        ("update", {"path_prefix": "/archive/daily"}, "same", {"path_prefix": "/archive"}, True),
+        ("add", {"path_prefix": "/reports/monthly"}, "user", {}, True),
+        ("remove", {}, "operator", {"host": "*.ops.example.test", "port": 443}, True),
+        ("add", {"path_prefix": "/reports-old"}, "operator", {"path_prefix": "/reports"}, False),
+        ("remove", {}, "user", {"host": "*.ops.example.test", "port": 8443}, False),
+        ("remove", {}, "user", {"host": "*.example.test"}, False),  # exactly one wildcard label
+        ("remove", {}, "disabled", {}, False),
+    ],
+)
+def test_rule_review_refuses_overlapping_broker_selectors_without_details(
+    tmp_path: Path,
+    action: str,
+    fields: dict[str, object],
+    other_service: str,
+    other_selector: dict[str, object],
+    refused: bool,
+) -> None:
+    """A one-rule card must not conceal a competing way the broker could send a credential."""
+    competing = {**_QUERY_REPORTS, **other_selector}
+    # An add starts without the bearer rule, except in the duplicate-selector case.
+    first = {**_BEARER_REPORTS, "port": 443}
+    patch: dict[str, object] = {"action": action, **fields}
+    if action == "add":
+        patch |= {"host": first["host"], "port": first["port"], "auth": {"type": "header", "name": "X-Key"}}
+    else:
+        patch["number"] = 1
+    quiet = {**_BEARER_REPORTS, "host": "other.example.test"}
+    rules = [quiet] if action == "add" and other_service != "same" else [first, quiet]
+    if other_service == "same":
+        rules.append(competing)
+    other: dict[str, object] = {"rules": [competing]}
+    if other_service == "disabled":
+        other["enabled"] = False
+    _, context = _asking(tmp_path, services={"other": other} if other_service == "operator" else {})
+    manager = get_runtime_credentials_manager(context.runtime_paths)
+    target = worker_target()
+    _save_service(manager, "reports", {"rules": rules}, context.config.egress_broker.services)
+    if other_service in {"user", "disabled"}:
+        _save_service(manager, "other", other)
+    save_secret(manager, target, "reports", _SECRET)
+    before = load_user_services(manager, target)
+    prepare = egress_credentials_module._prepare_edit
+    context = _with_edit_policy(context)
+    if refused:
+        with pytest.raises(ValueError, match="overlaps") as result:
+            prepare(context, target, "reports", {"rule": patch})
+        assert "invented-private-param" not in str(result.value)
+    else:
+        assert action.title() in prepare(context, target, "reports", {"rule": patch}).review
+    assert load_user_services(manager, target) == before
+
+
+@pytest.mark.parametrize("failed_read", [1, 2], ids=["initial-read", "save-guard"])
+def test_reviewed_edit_read_failure_preserves_document_and_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failed_read: int,
+) -> None:
+    """Neither the initial read nor the physical save guard can fail open."""
+    _, context = _asking(tmp_path, services={})
+    context = _with_edit_policy(context)
+    manager = get_runtime_credentials_manager(context.runtime_paths)
+    target = worker_target()
+    siblings = {"disabled": {**_GITHUB_ACME, "enabled": False}, "invalid": {"rules": "invalid"}}
+    service = _USER_SERVICES_CREDENTIAL_SERVICE
+    save_egress_document(manager, target, service, {"services": {"github-acme": _GITHUB_ACME, **siblings}})
+    save_secret(manager, target, "github-acme", _SECRET)
+    key = egress_key_path(manager, target, "github-acme")
+    assert key is not None
+    key_bytes, key_stat = key.read_bytes(), key.stat()
+    path = scoped_credentials_path(service, credentials_manager=manager, worker_target=target)
+    document_bytes, document_mtime = path.read_bytes(), path.stat().st_mtime_ns
+    prepare = egress_credentials_module._prepare_edit
+    baseline = prepare(context, target, "github-acme", _ADD_PATH)
+    tool = _configured_egress_tools(context, target)["edit_egress_service"]
+    read_payload = credential_storage._read_credentials_payload
+    reads = 0
+
+    def fail_once(file: Path) -> bytes | None:
+        nonlocal reads
+        if file == path:
+            reads += 1
+            if reads == failed_read:
+                raise OSError(errno.EIO, "invented transient read failure")
+        return read_payload(file)
+
+    with (
+        monkeypatch.context() as patch,
+        _bound_egress_call(context, tool, service="github-acme", edit_service=_ADD_PATH),
+    ):
+        patch.setattr(credential_storage, "_read_credentials_payload", fail_once)
+        error, message = (
+            (ValueError, "Unknown service") if failed_read == 1 else (OSError, "invented transient read failure")
+        )
+        with pytest.raises(error, match=message):
+            prepare(context, target, "github-acme", _ADD_PATH, baseline=baseline)
+    assert reads == failed_read
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == (document_bytes, document_mtime)
+    assert key.stat() == key_stat
+    assert key.read_bytes() == key_bytes
+
+
+def test_rule_review_checks_siblings_even_with_cached_empty_store(tmp_path: Path) -> None:
+    """A stale empty merge is not evidence that the authored rule has no sibling overlap."""
+    _, context = _asking(tmp_path, services={})
+    context = _with_edit_policy(context)
+    manager = get_runtime_credentials_manager(context.runtime_paths)
+    target = worker_target()
+    assert not effective_config(context.config.egress_broker, manager, target).services
+    rule = {"host": "api.github.com", "path_prefix": "/v1/decisions", "auth": {"type": "bearer"}}
+    entries = {"github-acme": _GITHUB_ACME, "other": {"rules": [rule]}}
+    save_egress_document(manager, target, _USER_SERVICES_CREDENTIAL_SERVICE, {"services": entries})
+    with pytest.raises(ValueError, match="overlaps"):
+        egress_credentials_module._prepare_edit(context, target, "github-acme", _ADD_PATH)
+
+
+_PUBLIC_RULE = {"host": "api.example.test", "port": 443, "path_prefix": "/public", "auth": {"type": "bearer"}}
+_OTHER_HOST_RULE = {**_PUBLIC_RULE, "host": "other.example.test"}
+
+
+@pytest.mark.parametrize(
+    ("case", "before_blocked", "after_blocked", "refused"),
+    [
+        ("remove", True, False, True),
+        ("move-port", True, False, True),
+        ("add", False, True, True),
+        ("move-host", False, True, True),
+        ("same-host-add", True, True, False),
+        ("sibling-covers", True, True, False),
+        ("path-auth-only", True, True, False),
+        ("non-restricting", False, False, False),
+    ],
+)
+def test_rule_review_checks_store_restriction_coverage(
+    tmp_path: Path,
+    case: str,
+    before_blocked: bool,
+    after_blocked: bool,
+    refused: bool,
+) -> None:
+    """Even a disjoint path can gain or lose a different credential when host coverage changes."""
+    operator = {"rules": [{**_PUBLIC_RULE, "host": "*.example.test", "path_prefix": "/private"}]}
+    _, context = _asking(tmp_path, services={"invented-hidden-operator": operator})
+    context = _with_edit_policy(context)
+    manager = get_runtime_credentials_manager(context.runtime_paths)
+    broker = context.config.egress_broker
+    target = worker_target()
+    rules = [_OTHER_HOST_RULE, _PUBLIC_RULE] if case not in {"add", "move-host"} else [_OTHER_HOST_RULE]
+    if case == "move-host":
+        rules.append({**_PUBLIC_RULE, "host": "third.example.test"})
+    start = {"rules": rules, "restrict_to_rules": case != "non-restricting"}
+    _save_service(manager, "reports", start, broker.services)
+    if case == "sibling-covers":
+        sibling = {**_PUBLIC_RULE, "path_prefix": "/sibling"}
+        _save_service(manager, "sibling", {"rules": [sibling], "restrict_to_rules": True}, broker.services)
+    if case in {"add", "same-host-add"}:
+        added = _PUBLIC_RULE if case == "add" else {**_PUBLIC_RULE, "path_prefix": "/extra"}
+        operation = {"action": "add", **added}
+        changed = [*rules, added]
+    elif case in {"move-host", "move-port", "path-auth-only"}:
+        fields = {
+            "move-host": {"host": "api.example.test"},
+            "move-port": {"port": 8443},
+            "path-auth-only": {"path_prefix": "/updated", "auth": {"type": "header", "name": "X-Invented"}},
+        }[case]
+        operation = {"action": "update", "number": 2, **fields}
+        changed = [rules[0], {**rules[1], **fields}]
+    else:
+        operation = {"action": "remove", "number": 2}
+        changed = rules[:1]
+
+    effective = effective_config(broker, manager, target)
+    candidate = EgressService.model_validate({**start, "rules": changed})
+    edited = effective.model_copy(update={"services": {**effective.services, "reports": candidate}})
+    for config, blocked in [(effective, before_blocked), (edited, after_blocked)]:
+        route = route_request(EgressRules(broker, config), "api.example.test", 443, "/private", agent_name="code")
+        if blocked:
+            assert route.refusal == "path_not_allowed"
+            assert not route.restricted_by_operator
+        else:
+            assert route.refusal is None
+            assert route.match is not None
+            assert route.match.service == "invented-hidden-operator"
+
+    prepare = egress_credentials_module._prepare_edit
+    if refused:
+        with pytest.raises(ValueError, match="restriction coverage") as result:
+            prepare(context, target, "reports", {"rule": operation})
+        assert "invented-hidden-operator" not in str(result.value)
+        assert "/private" not in str(result.value)
+    else:
+        assert (
+            prepare(context, target, "reports", {"rule": operation}).candidate_effective == candidate.model_dump_json()
+        )
+    assert effective_config(broker, manager, target).services["reports"] == effective.services["reports"]
+
+
+async def _run_retained_edit(
+    context: ToolRuntimeContext,
+    target: ResolvedWorkerTarget,
+    *,
+    executor: ThreadPoolExecutor | None = None,
+    service: str = "github-acme",
+    patch: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """Enter the exact configured call using its registered live execution authorizer."""
+    runtime = context.orchestrator
+    assert isinstance(runtime, _MultiAgentOrchestrator)
+    retained = _configured_egress_tools(context, target)["edit_egress_service"]
+    tool = retained.toolkit
+    assert isinstance(tool, EgressCredentialsTools)
+    patch = _ADD_PATH if patch is None else patch
+    runtime._tool_job_runtime.publish_authorizer()
+    try:
+        with (
+            tool_runtime_context(context),
+            _bound_egress_call(
+                context,
+                retained,
+                service=service,
+                edit_service=patch,
+            ),
+        ):
+            check_current_execution_authority(require_live=True)
+            async with owned_sync_tool_completion(executor):
+                return json.loads(await tool.edit_egress_service(service, patch))
+    finally:
+        runtime._tool_job_runtime.release_instance()
+
+
+@pytest.mark.asyncio
+async def test_approved_edits_serialize_after_review(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A peer's approved write waits instead of being mistaken for a reload."""
+    _, context, _, manager, target = _embedded_shared_service(tmp_path, monkeypatch)
+    _save_service(manager, "other", {"rules": [_OTHER_HOST_RULE]}, target=target)
+    other_patch = {"rule": {**_ADD_PATH["rule"], "host": _OTHER_HOST_RULE["host"]}}
+    waiting = asyncio.Queue[asyncio.Event]()
+    saving, second_approved = asyncio.Event(), asyncio.Event()
+    finish = Event()
+    loop = asyncio.get_running_loop()
+
+    async def approve(*_args: object, **_kwargs: object) -> tuple[str, None]:
+        release = asyncio.Event()
+        waiting.put_nowait(release)
+        await release.wait()
+        if saving.is_set():
+            second_approved.set()
+        return "approved", None
+
+    def save(
+        manager: CredentialsManager,
+        target: ResolvedWorkerTarget | None,
+        name: str,
+        document: dict[str, Any],
+    ) -> None:
+        loop.call_soon_threadsafe(saving.set)
+        assert finish.wait(10)
+        save_egress_document(manager, target, name, document)
+
+    monkeypatch.setattr(egress_credentials_module, "ask_tool_call_review", approve)
+    monkeypatch.setattr(user_services, "save_egress_document", save)
+    async with asyncio.timeout(JOB_TEST_TIMEOUT), asyncio.TaskGroup() as tasks:
+        try:
+            first = tasks.create_task(_run_retained_edit(context, target))
+            allow_first = await waiting.get()
+            second = tasks.create_task(_run_retained_edit(context, target, service="other", patch=other_patch))
+            allow_second = await waiting.get()
+            allow_first.set()
+            await saving.wait()
+            allow_second.set()
+            await second_approved.wait()
+        finally:
+            finish.set()
+    assert first.result() == {"status": "saved", "service": "github-acme"}
+    assert second.result() == {"status": "saved", "service": "other"}
+    services = load_user_services(manager, target)
+    assert len(services["github-acme"].rules) == len(services["other"].rules) == 2
+
+
+@pytest.mark.asyncio
+async def test_approved_edit_refuses_admitted_bot_reload_after_dashboard_restore(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An admitted A-to-B bot transition still owns publication after the dashboard restores A."""
+    _, context, app, manager, target = _embedded_shared_service(tmp_path, monkeypatch)
+    runtime = context.orchestrator
+    assert isinstance(runtime, _MultiAgentOrchestrator)
+    save_secret(manager, target, "github-acme", _SECRET)
+    key_path = egress_key_path(manager, target, "github-acme")
+    assert key_path is not None
+    prior_key = (key_path.read_bytes(), key_path.stat().st_mtime_ns)
+    review_ready, approve = asyncio.Event(), asyncio.Event()
+    admitted, publish = asyncio.Event(), asyncio.Event()
+
+    async def review(*_args: object, **_kwargs: object) -> tuple[str, None]:
+        review_ready.set()
+        await approve.wait()
+        return "approved", None
+
+    async def apply(_old: Config, plan: ConfigUpdatePlan) -> bool:
+        assert not plan.new_config.agents["code"].credential_managers
+        admitted.set()
+        await publish.wait()
+        runtime._publish_config(plan, None)
+        return False
+
+    monkeypatch.setattr(egress_credentials_module, "ask_tool_call_review", review)
+    monkeypatch.setattr(runtime.config_reload, "apply_update_plan", apply)
+    monkeypatch.setattr(runtime.config_reload, "after_reload", AsyncMock())
+    payload = _file_config_payload(context)
+    reply = asyncio.create_task(_run_retained_edit(context, target))
+    reload = None
+    try:
+        await asyncio.wait_for(review_ready.wait(), JOB_TEST_TIMEOUT)
+        save_edited_config(request_for(app), lambda data: data["agents"]["code"].pop("credential_managers"))
+        reload = asyncio.create_task(runtime.config_reload._update_config())
+        await asyncio.wait_for(admitted.wait(), JOB_TEST_TIMEOUT)
+        save_config(request_for(app), payload)
+        dashboard, _ = config_lifecycle.read_app_committed_runtime_config(app)
+        assert (
+            dashboard.agents["code"].credential_managers
+            == runtime.config.agents["code"].credential_managers
+            == [_ALICE]
+        )
+        approve.set()
+        result = await asyncio.wait_for(reply, JOB_TEST_TIMEOUT)
+        assert result["status"] == "error"
+        assert "Use the Agent Keys page instead" in str(result["message"])
+        assert runtime.config is context.config
+    finally:
+        publish.set()
+        approve.set()
+        if reload is not None:
+            await asyncio.wait_for(reload, JOB_TEST_TIMEOUT)
+        await asyncio.gather(reply, return_exceptions=True)
+    assert not runtime.config.agents["code"].credential_managers
+    assert len(load_user_services(manager, target)["github-acme"].rules) == 1
+    assert (key_path.read_bytes(), key_path.stat().st_mtime_ns) == prior_key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_approved_edit_holds_bot_publication_until_leaf_completion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cancel: bool,
+) -> None:
+    """Bot publication cannot land after the final checks, even if the tool task is cancelled."""
+    _, context, _, manager, target = _embedded_shared_service(tmp_path, monkeypatch)
+    runtime = context.orchestrator
+    assert isinstance(runtime, _MultiAgentOrchestrator)
+    leaf_started, attempted, publishing = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    finish = Event()
+    loop = asyncio.get_running_loop()
+    old = runtime.config
+    new = old.model_copy(deep=True)
+    new.agents["code"].credential_managers = []
+
+    def save(
+        manager: CredentialsManager,
+        target: ResolvedWorkerTarget | None,
+        name: str,
+        document: dict[str, Any],
+    ) -> None:
+        loop.call_soon_threadsafe(leaf_started.set)
+        assert finish.wait(10)
+        assert runtime.config is old
+        save_egress_document(manager, target, name, document)
+
+    async def apply(_old: Config, plan: ConfigUpdatePlan) -> bool:
+        publishing.set()
+        runtime._publish_config(plan, None)
+        return False
+
+    async def reload() -> bool:
+        attempted.set()
+        return await runtime.config_reload._apply_config_update_steps(
+            fully_applied_config=old,
+            requested_config=new,
+            repair_config=None,
+            requested_plan=None,
+        )
+
+    monkeypatch.setattr(egress_credentials_module, "ask_tool_call_review", AsyncMock(return_value=("approved", None)))
+    monkeypatch.setattr(user_services, "save_egress_document", save)
+    monkeypatch.setattr(runtime.config_reload, "apply_update_plan", apply)
+    reply = asyncio.create_task(_run_retained_edit(context, target))
+    update = None
+    try:
+        await asyncio.wait_for(leaf_started.wait(), JOB_TEST_TIMEOUT)
+        if cancel:
+            reply.cancel()
+        update = asyncio.create_task(reload())
+        await asyncio.wait_for(attempted.wait(), JOB_TEST_TIMEOUT)
+        assert not publishing.is_set()
+        assert runtime.config is old
+        assert not reply.done()
+    finally:
+        finish.set()
+        [outcome] = await asyncio.wait_for(asyncio.gather(reply, return_exceptions=True), JOB_TEST_TIMEOUT)
+        if update is not None:
+            await asyncio.wait_for(update, JOB_TEST_TIMEOUT)
+    if cancel:
+        assert isinstance(outcome, asyncio.CancelledError)
+    else:
+        assert outcome == {"status": "saved", "service": "github-acme"}
+    assert publishing.is_set()
+    assert runtime.config is new
+    assert len(load_user_services(manager, target)["github-acme"].rules) == 2
+
+
+@pytest.mark.asyncio
+async def test_cancelled_approved_edit_does_not_start_a_queued_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Draining a cancelled tool must not let its queued synchronous leaf start."""
+    _, context, _, manager, target = _embedded_shared_service(tmp_path, monkeypatch)
+    release = Event()
+    queued = asyncio.Event()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        submit = pool.submit
+
+        def submit_write(fn: Callable[..., object], *args: object, **kwargs: object) -> Future[object]:
+            future = submit(fn, *args, **kwargs)
+            queued.set()
+            return future
+
+        async def approve(*_args: object, **_kwargs: object) -> tuple[str, None]:
+            submit(release.wait, 10)
+            monkeypatch.setattr(pool, "submit", submit_write)
+            return "approved", None
+
+        monkeypatch.setattr(egress_credentials_module, "ask_tool_call_review", approve)
+        reply = asyncio.create_task(_run_retained_edit(context, target, executor=pool))
+        try:
+            await asyncio.wait_for(queued.wait(), JOB_TEST_TIMEOUT)
+            reply.cancel()
+            # The tool should unwind while the sole worker is still occupied.
+            with pytest.raises(asyncio.CancelledError):
+                async with asyncio.timeout(JOB_TEST_TIMEOUT):
+                    await asyncio.shield(reply)
+        finally:
+            release.set()
+            await asyncio.gather(reply, return_exceptions=True)
+    assert len(load_user_services(manager, target)["github-acme"].rules) == 1

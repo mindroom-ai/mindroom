@@ -24,7 +24,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig
 from mindroom.custom_tools.job import JobTools
-from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
+from mindroom.event_journal.approval_calls import BackgroundApprovalDecision, approval_arguments_digest
 from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.hooks.context import HookBindings, ToolBeforeCallContext, ToolResultTransformContext
@@ -964,13 +964,14 @@ async def test_exact_call_reattachment_rejects_changed_arguments(tmp_path: Path)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("legacy", [False, True], ids=["current", "legacy"])
+@pytest.mark.parametrize("case", ["current", "legacy", "system", "other-review", "other-approver"])
 async def test_managed_review_reattaches_without_store_reads(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    legacy: bool,
+    case: str,
 ) -> None:
-    """In-job review accepts both ID formats; replaying the same call keeps its outcome and never asks again."""
+    """Reattach without asking again; only the exact human decision can approve either ID format."""
+    legacy = case == "legacy"
     context, runtime = await _managed_context(tmp_path)
     load = AsyncMock(side_effect=AssertionError("Hot reattach and new admission must not read by ID"))
     monkeypatch.setattr(type(runtime._store), "load_by_id", load)
@@ -978,7 +979,17 @@ async def test_managed_review_reattaches_without_store_reads(
 
     async def approve(job_id: str, *_args: object, **_kwargs: object) -> BackgroundApprovalDecision:
         decisions.append(job_id)
-        return BackgroundApprovalDecision("approved", None)
+        return BackgroundApprovalDecision(
+            "approved",
+            None,
+            answered_by_user=case != "system",
+            arguments_digest=approval_arguments_digest(
+                {
+                    "review": {"change": "other" if case == "other-review" else "edit"},
+                    "approver": "@bob:test" if case == "other-approver" else "@alice:test",
+                },
+            ),
+        )
 
     monkeypatch.setattr(approvals, "_decide", approve)
 
@@ -1002,7 +1013,12 @@ async def test_managed_review_reattaches_without_store_reads(
                         patch.setattr(execution, "JOB_ID_LENGTH", 64)  # Admit with the pre-upgrade ID.
                     first = await call_job_tool(actor, "review")
                 again = await call_job_tool(actor, "review")
-        assert first.content == again.content == "approved"
+        expected = (
+            "This exact change needs the requester's explicit approval."
+            if case in {"system", "other-review", "other-approver"}
+            else "approved"
+        )
+        assert first.content == again.content == expected
         assert [job.job_id for job in runtime.retained_jobs()] == [job_id]
         assert decisions == [job_id]
         load.assert_not_awaited()

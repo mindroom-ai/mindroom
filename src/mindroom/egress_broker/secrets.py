@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
@@ -42,6 +43,7 @@ __all__ = [
     "delete_egress_document",
     "delete_secret",
     "egress_key_path",
+    "egress_store_write_lock",
     "is_personal_target",
     "load_egress_document",
     "load_github_app_credentials",
@@ -51,6 +53,10 @@ __all__ = [
     "service_status",
     "validate_secret",
 ]
+
+# Serialize service-document and key mutations in this process. Reentrant so a service write can also save or
+# remove its key, and a caller can verify reviewed state and write while holding one lock.
+egress_store_write_lock = threading.RLock()
 
 _MAX_SECRET_SIZE = 16 * 1024  # 16 KiB
 # An administrator key's slot in the global store. Service names start with `[a-z0-9]`, so no scope's own key, which
@@ -201,7 +207,8 @@ def save_secret(
         "secret": secret,
         "_updated_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
     }
-    save_egress_document(manager, *_key_location(target, name, admin_key=admin_key), credentials)
+    with egress_store_write_lock:
+        save_egress_document(manager, *_key_location(target, name, admin_key=admin_key), credentials)
 
 
 def egress_key_path(manager: CredentialsManager, target: ResolvedWorkerTarget | None, name: str) -> Path | None:
@@ -229,7 +236,8 @@ def delete_secret(
         admin_key: Delete the service's administrator key instead, which is the same for every target
 
     """
-    delete_egress_document(manager, *_key_location(target, name, admin_key=admin_key))
+    with egress_store_write_lock:
+        delete_egress_document(manager, *_key_location(target, name, admin_key=admin_key))
 
 
 @dataclass(frozen=True)
