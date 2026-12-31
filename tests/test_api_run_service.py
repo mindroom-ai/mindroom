@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from shlex import quote
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -688,7 +689,7 @@ async def test_waiting_owner_retires_on_refused_expiry(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
-@pytest.mark.parametrize("removed", ["access", "tool", "function", "function-with-prior"])
+@pytest.mark.parametrize("removed", ["access", "agent", "tool", "function", "function-with-prior"])
 async def test_refusal_after_pause_retains_cost(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, removed: str) -> None:
     """Not executing the approved call does not discard the cost of reaching the pause."""
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
@@ -708,6 +709,10 @@ async def test_refusal_after_pause_retains_cost(tmp_path: Path, monkeypatch: pyt
             if removed == "access":
                 config.agents["general"].access = ResponderAccessConfig(users=["@other:example.org"])
                 error = "Requester is no longer authorized for the agent"
+            elif removed == "agent":
+                config = config.model_copy(deep=True)
+                del config.agents["general"]
+                error = "Agent is no longer offered on /v1"
             elif removed == "tool":
                 config.agents["general"].tools = []
                 error = f"Saved approval toolkit {PROBE_TOOL!r} is no longer permitted"
@@ -719,6 +724,7 @@ async def test_refusal_after_pause_retains_cost(tmp_path: Path, monkeypatch: pyt
             ended = await wait_ended(journal.api_runs, row)
             assert ended.state == "failed"
             assert error in (ended.error or "")
+            assert len(model.requests) == 1 + len(prior)
             assert ended.cost_usd == pytest.approx(0.00028 if prior else 0.00014)
 
 
@@ -950,7 +956,7 @@ async def test_tool_can_ask_for_its_own_confirmation(tmp_path: Path, monkeypatch
 
 @pytest.mark.asyncio
 async def test_failed_cost_read_preserves_turn_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """An unreadable session does not replace the failure that actually ended the turn."""
+    """Failed pause preparation uses the retained evidence even if the session is now unreadable."""
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
     model = ScriptedModel([calls(tool_call("read_file", "a", path="note"))])
     install_model_providers(monkeypatch, {"default": model})
@@ -959,20 +965,18 @@ async def test_failed_cost_read_preserves_turn_error(tmp_path: Path, monkeypatch
         msg = "Original approval failure"
         raise RuntimeError(msg)
 
-    async def fail_read(*_args: object, **_kwargs: object) -> None:
-        msg = "Unreadable session"
-        raise OSError(msg)
-
     async with api_run_runtime(tmp_path, paths, config=gated_run_config()) as (_, _, service):
         with registered_probe_tools():
             await service.start()
             row, _ = await service.submit(PERSON, PERSON, None, "general", "Read the note")
             (call,) = await wait_approvals(service.store, row)
             monkeypatch.setattr(run_service, "resume_approved_turn", fail_ask)
-            monkeypatch.setattr(detached_run, "with_agent_store", fail_read)
+            read = AsyncMock(side_effect=OSError("Unreadable session"))
+            monkeypatch.setattr(detached_run, "with_agent_store", read)
             assert await service.decide(row, call["approval_id"], "approved", None) == "accepted"
             ended = await wait_ended(service.store, row)
             assert (ended.state, ended.error, ended.cost_usd) == ("failed", "Original approval failure", None)
+            read.assert_not_awaited()
 
 
 @pytest.mark.asyncio

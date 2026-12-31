@@ -9,10 +9,12 @@ from contextlib import aclosing
 from dataclasses import replace
 from datetime import datetime
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 
+from mindroom import detached_run
 from mindroom.api.app_state import app_state
 from mindroom.api.openai_compat import api_execution_identity
 from mindroom.api.response_activity import router as activity_router
@@ -179,7 +181,24 @@ def _resolved_run_config(config: Config, person: str, mode: str) -> Config:
         reloaded.models["default"].pricing = run_config().models["default"].pricing
     elif mode == "policy-refused":
         reloaded.ai_policy = AIPolicyConfig(default=[])
+    elif mode == "agent-removed":
+        del reloaded.agents["general"]
     return reloaded
+
+
+def _assert_pending_room_end(ended: ApiRun, mode: str, requests: int) -> None:
+    retry = mode.startswith("retry-")
+    refused = retry or mode.endswith("-refused") or mode == "agent-removed"
+    assert (ended.state, ended.output) == (("failed", None) if refused else ("completed", "Allowed"))
+    assert requests == (0 if mode in {"access-refused", "agent-removed", "policy-refused"} else 1)
+    if mode == "agent-removed":
+        assert ended.error == "Agent is no longer offered on /v1"
+    if retry or mode == "policy-refused":
+        assert "models.default is blocked for chat" in (ended.error or "")
+    if mode in {"tariff-removed", "malformed", "retry-unmetered", "retry-unreadable"}:
+        assert ended.cost_usd is None
+    else:
+        assert ended.cost_usd == pytest.approx(0.00014 if refused and not retry else 0.00040)
 
 
 @pytest.mark.asyncio
@@ -191,8 +210,10 @@ def _resolved_run_config(config: Config, person: str, mode: str) -> Config:
         "tariff-added",
         "tariff-removed",
         "access-refused",
+        "agent-removed",
         "policy-refused",
         "retry-refused",
+        "retry-unreadable",
         "retry-unmetered",
         "malformed",
     ],
@@ -232,7 +253,7 @@ async def test_pending_room_access_retries_only_the_already_admitted_run(
         revoked = config.model_copy(deep=True, update={"ai_policy": AIPolicyConfig(default=[])})
         publish_api_config(app, revoked)
 
-    retry = mode in {"retry-refused", "retry-unmetered"}
+    retry = mode.startswith("retry-")
     empty = (
         [TurnCompleted(message=Message(role="assistant"), stop_reason="end")]
         if mode == "retry-unmetered"
@@ -261,22 +282,22 @@ async def test_pending_room_access_retries_only_the_already_admitted_run(
             assert response.status_code == 503
             assert asked_again.is_set()
         assert not model.requests
-        publish_api_config(app, _resolved_run_config(config, person, mode))
+        read = AsyncMock(
+            wraps=detached_run.with_agent_store,
+            side_effect=OSError("Unreadable session") if mode == "retry-unreadable" else None,
+        )
+        monkeypatch.setattr(detached_run, "with_agent_store", read)
+        reloaded = _resolved_run_config(config, person, mode)
+        publish_api_config(app, reloaded)
         refresh.set()
         ended = await wait_ended(store.api_runs, row)
-        refused = retry or mode.endswith("-refused")
-        assert (ended.state, ended.output) == (("failed", None) if refused else ("completed", "Allowed"))
-        assert len(model.requests) == (0 if mode in {"access-refused", "policy-refused"} else 1)
-        if retry or mode == "policy-refused":
-            assert "models.default is blocked for chat" in (ended.error or "")
-        expected = (
-            None
-            if mode in {"tariff-removed", "malformed", "retry-unmetered"}
-            else pytest.approx(
-                0.00014 if refused and not retry else 0.00040,
-            )
-        )
-        assert ended.cost_usd == expected
+        _assert_pending_room_end(ended, mode, len(model.requests))
+        if retry:
+            read.assert_awaited_once()
+            assert read.await_args is not None
+            assert read.await_args.args[1] is reloaded
+        else:
+            read.assert_not_awaited()
 
 
 @pytest.mark.asyncio
