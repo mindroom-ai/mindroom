@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Literal
 
 from mindroom.config.egress_broker import EgressService, validate_egress_service_name
 from mindroom.config.egress_presets import EGRESS_PRESETS
+from mindroom.credentials.manager import CredentialsUnreadableError, credential_layers
 from mindroom.egress_broker.rules import config_covers_rule
 from mindroom.egress_broker.secrets import (
     delete_egress_document,
@@ -60,6 +61,8 @@ __all__ = [
     "InactiveUserService",
     "ServiceSource",
     "UserServiceConflictError",
+    "UserServiceEditor",
+    "UserServicesUnavailableError",
     "add_user_service",
     "consistent_read",
     "delete_user_service",
@@ -71,7 +74,7 @@ __all__ = [
     "save_user_service",
     "service_source",
     "services_for_agent",
-    "stored_user_service_names",
+    "user_service_editor",
     "user_service_hosts_error",
 ]
 
@@ -116,6 +119,13 @@ class UserServiceConflictError(Exception):
 
     def __init__(self, name: str) -> None:
         super().__init__(f"service name '{name}' is already used by a service your administrator configured")
+
+
+class UserServicesUnavailableError(ValueError):
+    """The editor could not read the scope's services; safe to show to the user."""
+
+    def __init__(self) -> None:
+        super().__init__("Agent Keys services are unavailable; try again")
 
 
 def load_user_services(manager: CredentialsManager, target: ResolvedWorkerTarget | None) -> dict[str, EgressService]:
@@ -163,11 +173,6 @@ def load_authored_user_service(
     if name not in entries:
         return None
     return entries[name], _validated(name, entries[name])
-
-
-def stored_user_service_names(manager: CredentialsManager, target: ResolvedWorkerTarget | None) -> set[str]:
-    """Return the name of every entry the scope stores, inactive ones included."""
-    return set(_stored_services(manager, target))
 
 
 def inactive_user_services(
@@ -221,28 +226,99 @@ def save_user_service(
     holds the ids of the registry's providers (`ConfigPlugins.oauth_providers`). `only_new` refuses a name the scope
     already stores, an inactive entry's included, instead of replacing it, and `write=False` only checks.
 
-    Raises UserServiceConflictError when `config_services` has the name, and ValueError for an invalid name, a
+    Raises UserServicesUnavailableError for an unreadable or malformed stored document,
+    UserServiceConflictError when `config_services` has the name, and ValueError for an invalid name, a
     service that sets `oauth_on_shared_workers`, `admin_key`, `agents`, or `github_app`, an OAuth provider (a preset's
     included) that the registry does not know, that a shared or unscoped agent would use, or whose token a rule would
     send off its provider's preset hosts, a placeholder user services may not set, a service with more than 50 rules or
     over 16 KiB, a 51st service in the scope, or a scope document over 256 KiB.
     """
-    validate_egress_service_name(name)
-    if name in config_services:
-        raise UserServiceConflictError(name)
-    _check_user_service(service)
-    _check_service_credentials(service, target, oauth_providers)
-    with egress_store_write_lock:
-        stored = _stored_services(manager, target)
-        new = name not in stored
+    with user_service_editor(manager, target, name, config_services=config_services, write=write) as editor:
+        editor.stage(service, oauth_providers, only_new=only_new)
+
+
+@dataclass
+class UserServiceEditor:
+    """One service in the scope's checked snapshot; only the owning context can publish a staged edit."""
+
+    _entries: dict[str, object]
+    _target: ResolvedWorkerTarget | None
+    _name: str
+    _pending: tuple[dict[str, object], bool] | None = None
+
+    @property
+    def exists(self) -> bool:
+        """Whether the name is stored, even as an invalid or disabled entry."""
+        return self._name in self._entries
+
+    def current(self, *, authored: bool = False) -> EgressService | None:
+        """Read the effective entry, or require a valid authored entry for toggling its enabled flag."""
+        if not self.exists:
+            return None
+        entry = self._entries[self._name]
+        if authored:
+            return _validated(self._name, entry)
+        return _validate_services({self._name: entry}, self._target).get(self._name)
+
+    def stage(self, service: EgressService, oauth_providers: Collection[str], *, only_new: bool = False) -> None:
+        """Validate the edit and final document size before the caller does any account cleanup."""
+        validate_egress_service_name(self._name)
+        _check_user_service(service)
+        _check_service_credentials(service, self._target, oauth_providers)
+        new = not self.exists
         if only_new and not new:
-            msg = f"service name '{name}' is already used by a service of your own"
+            msg = f"service name '{self._name}' is already used by a service of your own"
             raise ValueError(msg)
-        if new and len(stored) >= _MAX_USER_SERVICES:
+        if new and len(self._entries) >= _MAX_USER_SERVICES:
             msg = f"a scope can have at most {_MAX_USER_SERVICES} services of its own; delete one before adding another"
             raise ValueError(msg)
-        reset_key = new or service.restrict_only or service.oauth_separate_account
-        _save_user_service_entry(manager, target, stored, name, service, write=write, reset_key=reset_key)
+        document = _updated_service_document(self._entries, self._name, service)
+        self._pending = document, new or service.restrict_only or service.oauth_separate_account
+
+
+@contextlib.contextmanager
+def user_service_editor(
+    manager: CredentialsManager,
+    target: ResolvedWorkerTarget | None,
+    name: str,
+    *,
+    config_services: Mapping[str, EgressService],
+    write: bool = True,
+) -> Iterator[UserServiceEditor]:
+    """Read the writable scope once and publish a staged edit only on successful exit."""
+    if name in config_services:
+        raise UserServiceConflictError(name)
+    with egress_store_write_lock:
+        store, document = _read_service_document(manager, target)
+        editor = UserServiceEditor(_service_entries(document, strict=True), target, name)
+        yield editor
+        if not write or editor._pending is None:
+            return
+        document, reset_key = editor._pending
+        try:
+            if reset_key:
+                delete_secret(manager, target, name)
+            # The strict read of this same store is the guard: other service writers wait on this process-local
+            # lock, and the editor's cleanup touches only key and account storage. No reread is needed.
+            store.save_credentials(_USER_SERVICES_CREDENTIAL_SERVICE, document, replace_unreadable=True)
+        finally:
+            _cache.invalidate()
+
+
+def _service_store(manager: CredentialsManager, target: ResolvedWorkerTarget | None) -> CredentialsManager:
+    layers = credential_layers(_USER_SERVICES_CREDENTIAL_SERVICE, credentials_manager=manager, worker_target=target)
+    return layers.writable_store()
+
+
+def _read_service_document(
+    manager: CredentialsManager,
+    target: ResolvedWorkerTarget | None,
+) -> tuple[CredentialsManager, dict[str, object] | None]:
+    try:
+        store = _service_store(manager, target)
+        return store, store.load_credentials(_USER_SERVICES_CREDENTIAL_SERVICE, fail_on_unreadable=True)
+    except (OSError, CredentialsUnreadableError) as exc:
+        raise UserServicesUnavailableError from exc
 
 
 def edit_user_service[Snapshot](
@@ -267,34 +343,22 @@ def edit_user_service[Snapshot](
         candidate, snapshot = prepare(authored, old, _merge_services(config, _validate_services(stored, target)))
         _check_user_service(candidate)
         _check_service_credentials(candidate, target, ())
-        _save_user_service_entry(manager, target, stored, name, candidate, write=write)
+        document = _updated_service_document(stored, name, candidate)
+        if write:
+            try:
+                save_egress_document(manager, target, _USER_SERVICES_CREDENTIAL_SERVICE, document)
+            finally:
+                # Dropped even when the write fails: it may have replaced the document before failing.
+                _cache.invalidate()
         return snapshot
 
 
-def _save_user_service_entry(
-    manager: CredentialsManager,
-    target: ResolvedWorkerTarget | None,
-    stored: dict[str, object],
-    name: str,
-    service: EgressService,
-    *,
-    write: bool,
-    reset_key: bool = False,
-) -> None:
-    stored[name] = service.authored_model_dump()
-    document = {"services": stored}
+def _updated_service_document(stored: Mapping[str, object], name: str, service: EgressService) -> dict[str, object]:
+    document = {"services": {**stored, name: service.authored_model_dump()}}
     if _json_size(document) > _MAX_DOCUMENT_BYTES:
         msg = f"a scope's own services can take at most {_MAX_DOCUMENT_BYTES // 1024} KiB together"
         raise ValueError(msg)
-    if not write:
-        return
-    try:
-        if reset_key:
-            delete_secret(manager, target, name)
-        save_egress_document(manager, target, _USER_SERVICES_CREDENTIAL_SERVICE, document)
-    finally:
-        # Dropped even when the write fails: it may have replaced the document before failing.
-        _cache.invalidate()
+    return document
 
 
 def delete_user_service(
@@ -341,11 +405,17 @@ def add_user_service(
 ) -> bool:
     """Add `service` as the scope's new key-only service `name`, then run `then` before any other user-service write.
 
-    `then` stores its key and says whether to keep it; when it returns False or raises, the service and any key are
-    taken back, which removes only this entry, since no other write could land meanwhile. Raises as
-    `save_user_service(only_new=True)` does before adding anything.
+    `then` verifies the published definition and stores its key. If it refuses or raises, restore the saved document
+    (not a declared fallback) and remove any key. The process-local lock excludes other service writers throughout.
     """
+    if name in config_services:
+        raise UserServiceConflictError(name)
     with egress_store_write_lock:
+        try:
+            store = _service_store(manager, target)
+            before = store.read_saved_credentials(_USER_SERVICES_CREDENTIAL_SERVICE)
+        except (OSError, CredentialsUnreadableError) as exc:
+            raise UserServicesUnavailableError from exc
         save_user_service(
             manager,
             target,
@@ -360,7 +430,15 @@ def add_user_service(
             kept = then()
         finally:
             if not kept:
-                delete_user_service(manager, target, name, config_services=config_services)
+                try:
+                    # Restore the checked snapshot even if reading the provisional document failed.
+                    if before is None:
+                        store.delete_credentials(_USER_SERVICES_CREDENTIAL_SERVICE)
+                    else:
+                        store.save_credentials(_USER_SERVICES_CREDENTIAL_SERVICE, before, replace_unreadable=True)
+                    delete_secret(manager, target, name)
+                finally:
+                    _cache.invalidate()
     return kept
 
 
@@ -378,12 +456,18 @@ def effective_config(
     config: EgressBrokerConfig,
     manager: CredentialsManager,
     target: ResolvedWorkerTarget | None,
+    *,
+    strict: bool = False,
 ) -> EgressBrokerConfig:
     """Return the config one scope's requests match against: `config` plus the scope's own services after it.
 
     Returns `config` itself for a scope without services of its own. The result is cached per scope until the next
-    save or delete in this process, or until another config object is passed.
+    save or delete in this process, or until another config object is passed. A strict read verifies the current
+    store instead of using or filling the cache and distinguishes a read failure from an absent service.
     """
+    if strict:
+        _, document = _read_service_document(manager, target)
+        return _merge_services(config, _validate_services(_service_entries(document, strict=True), target))
     key = _scope_key(manager, target)
     generation, cached = _cache.lookup(key, config)
     if cached is not None:
@@ -544,11 +628,16 @@ def _json_size(value: object) -> int:
 
 def _stored_services(manager: CredentialsManager, target: ResolvedWorkerTarget | None) -> dict[str, object]:
     """Return the scope's stored entries as authored, unvalidated; a malformed document reads as none."""
-    document = load_egress_document(manager, target, _USER_SERVICES_CREDENTIAL_SERVICE)
+    return _service_entries(load_egress_document(manager, target, _USER_SERVICES_CREDENTIAL_SERVICE))
+
+
+def _service_entries(document: Mapping[str, object] | None, *, strict: bool = False) -> dict[str, object]:
     if document is None:
         return {}
     services = document.get("services")
     if not isinstance(services, dict):
+        if strict:
+            raise UserServicesUnavailableError
         logger.warning("egress_broker_user_services_malformed")
         return {}
     return dict(services)
