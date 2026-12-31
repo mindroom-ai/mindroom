@@ -95,6 +95,15 @@ class UserServicesUnavailableError(ValueError):
         super().__init__("Agent Keys services are unavailable; try again")
 
 
+def _egress_store(
+    manager: CredentialsManager,
+    target: ResolvedWorkerTarget | None,
+    credential_service: str,
+) -> CredentialsManager:
+    """Resolve the writable store for strict service document operations."""
+    return credential_layers(credential_service, credentials_manager=manager, worker_target=target).writable_store()
+
+
 def load_egress_document(
     manager: CredentialsManager,
     target: ResolvedWorkerTarget | None,
@@ -109,8 +118,10 @@ def load_egress_document(
     """
     if strict:
         try:
-            layers = credential_layers(credential_service, credentials_manager=manager, worker_target=target)
-            return layers.writable_store().load_credentials(credential_service, fail_on_unreadable=True)
+            return _egress_store(manager, target, credential_service).load_credentials(
+                credential_service,
+                fail_on_unreadable=True,
+            )
         except (OSError, CredentialsUnreadableError) as exc:
             raise UserServicesUnavailableError from exc
     return load_scoped_credentials(credential_service, credentials_manager=manager, worker_target=target)
@@ -125,12 +136,13 @@ def save_egress_document(
     before_write: Callable[[], None] | None = None,
 ) -> None:
     """Save one egress credential document, optionally gating editor side effects on a readable store."""
+    if before_write is None:
+        save_scoped_credentials(credential_service, document, credentials_manager=manager, worker_target=target)
+        return
     try:
-        save_scoped_credentials(
+        _egress_store(manager, target, credential_service).save_credentials(
             credential_service,
             document,
-            credentials_manager=manager,
-            worker_target=target,
             before_write=before_write,
         )
     except CredentialsUnreadableError as exc:

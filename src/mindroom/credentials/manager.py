@@ -1316,7 +1316,6 @@ def save_scoped_credentials(
     credentials_manager: CredentialsManager,
     worker_target: ResolvedWorkerTarget | None,
     primary_built_tool: bool = False,
-    before_write: Callable[[], None] | None = None,
 ) -> None:
     """Save to the store the service's credentials live in for this target."""
     normalized_service = validate_service_name(service)
@@ -1325,7 +1324,7 @@ def save_scoped_credentials(
         credentials_manager=credentials_manager,
         worker_target=worker_target,
         primary_built_tool=primary_built_tool,
-    ).writable_store().save_credentials(normalized_service, credentials, before_write=before_write)
+    ).writable_store().save_credentials(normalized_service, credentials)
 
 
 def delete_scoped_credentials(
