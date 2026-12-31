@@ -16,6 +16,7 @@ from mindroom.agent_loop.output_limit import OutputLimitPolicy
 from mindroom.agent_loop.run import resume_agent, run_agent
 from mindroom.agent_loop.spec import AgentSpec
 from mindroom.ai_policy import AIPolicyError
+from mindroom.attachments import video as video_reader
 from mindroom.attachments.storage import register_local_attachment
 from mindroom.config.main import Config
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
@@ -188,7 +189,7 @@ async def test_sample_post_cannot_bypass_route_admission(
                 await ready.wait()
             return await mock.handle_async_request(request)
 
-    monkeypatch.setattr("mindroom.providers.openai.client_video._read_video", read)
+    monkeypatch.setattr("mindroom.attachments.video._read_video", read)
     async with httpx2.AsyncClient(transport=QueuedTransport(), follow_redirects=True) as pool:
         monkeypatch.setattr(model_http_client, "_loop_client", lambda: pool)
         provider = registry.build_model_provider(config, test_runtime_paths(tmp_path))
@@ -263,7 +264,7 @@ async def test_mixed_video_batch_is_deferred_before_normal_handoff(  # noqa: PLR
             )
         return _reply([_answer("Found the key")], 3)
 
-    monkeypatch.setattr("mindroom.providers.openai.client_video._read_video", read)
+    monkeypatch.setattr("mindroom.attachments.video._read_video", read)
     adapter = video_adapter(tmp_path, respond, "gpt-6.3-astra", store=True)
     prompt = Message(role="user", content="Earlier question")
     stored = Message(
@@ -528,7 +529,7 @@ async def test_mixed_batch_waits_for_reissued_approval_then_can_reread(
             return _reply([video_metadata_call(ref, "vmc_second", "call_second")], post)
         return _reply([_answer("Ready")], post)
 
-    monkeypatch.setattr("mindroom.providers.openai.client_video._read_video", read)
+    monkeypatch.setattr("mindroom.attachments.video._read_video", read)
     adapter = video_adapter(tmp_path, respond, "video-approval")
     model = pipeline_provider(adapter, log_dir=tmp_path / "logs")
     spec = AgentSpec(id="code", name="Code", model=model, system_messages=(), toolkits=(gated(lookup),))
@@ -597,7 +598,7 @@ async def test_wrong_reference_invalidates_the_whole_video_batch(
             1,
         )
 
-    monkeypatch.setattr("mindroom.providers.openai.client_video._read_video", unexpected_read)
+    monkeypatch.setattr("mindroom.attachments.video._read_video", unexpected_read)
     model = video_adapter(tmp_path, respond, "invalid-video")
     request = ModelRequest(messages=[Message(role="user", videos=[Video(content=b"original")])])
     observed = []
@@ -649,7 +650,7 @@ async def test_completed_video_exchange_keeps_known_tokens_with_incomplete_cost(
             return sse_response([{"type": "response.completed", "response": terminal}], named=True)
         return _reply([_answer("Finished")], posts, report_usage=posts != missing_post)
 
-    monkeypatch.setattr("mindroom.providers.openai.client_video._read_video", read)
+    monkeypatch.setattr("mindroom.attachments.video._read_video", read)
     model = pipeline_provider(video_adapter(tmp_path, respond, "metered-video"))
     request = ModelRequest(
         messages=[Message(role="user", videos=[Video(content=b"original")])],
@@ -707,7 +708,7 @@ async def test_cancellation_settles_prior_video_usage_and_stops_the_read(
             report_usage=initial_usage or posts > 1,
         )
 
-    monkeypatch.setattr("mindroom.providers.openai.client_video._read_video", blocked)
+    monkeypatch.setattr("mindroom.attachments.video._read_video", blocked)
     model = pipeline_provider(video_adapter(tmp_path, respond, "cancel-video"))
 
     async def consume() -> None:
@@ -779,7 +780,7 @@ async def test_video_budget_survives_an_ordinary_function_handoff(
         executed.append("lookup")
         return "found-value"
 
-    async def read(data: bytes, *_args: object, limit: int) -> str:
+    async def read(data: bytes, *_args: object, limit: int, **_kwargs: object) -> str:
         reads.append(data)
         limits.append(limit)
         return "Unavailable test metadata"
@@ -796,7 +797,7 @@ async def test_video_budget_survives_an_ordinary_function_handoff(
         return _reply([video_metadata_call(ref, f"vmc_{post}_{i}", f"call_{post}_{i}") for i in range(count)], post)
 
     monkeypatch.setattr(client_video, "_MAX_EXCHANGE_BYTES", 64 * 1024)
-    monkeypatch.setattr(client_video, "_read_video", read)
+    monkeypatch.setattr(video_reader, "_read_video", read)
     model = pipeline_provider(video_adapter(tmp_path, respond, "video-budget"))
     agent = AgentSpec(id="code", name="Code", model=model, system_messages=(), toolkits=(toolkit(lookup),))
     with pytest.raises(ProviderError, match="did not finish within the client video budget"):
@@ -881,7 +882,7 @@ async def test_video_audio_budget_counts_ordinary_prefix_and_private_replay(
             return _reply([call], post)
         return _reply([_answer("Done")], post)
 
-    monkeypatch.setattr(client_video, "_read_video", read)
+    monkeypatch.setattr(video_reader, "_read_video", read)
     adapter = video_adapter(tmp_path, respond, "video-audio-budget")
     prompt = Message(role="user", audio=[Audio(content=b"b" * 32)], videos=[Video(content=b"original")])
     reply = await complete(adapter, ModelRequest(messages=[prompt]))
@@ -930,7 +931,7 @@ async def test_exhausted_video_is_not_offered_after_an_ordinary_handoff(
         return _reply([_answer("Done")], posts)
 
     monkeypatch.setattr("mindroom.providers.openai.client_video._MAX_CALLS", 8)
-    monkeypatch.setattr("mindroom.providers.openai.client_video._read_video", read)
+    monkeypatch.setattr("mindroom.attachments.video._read_video", read)
     model = pipeline_provider(video_adapter(tmp_path, respond, "video-exhausted"))
     agent = AgentSpec(id="code", name="Code", model=model, system_messages=(), toolkits=(toolkit(lookup),))
     _, record = await _inspect(agent)
@@ -965,7 +966,7 @@ async def test_followup_error_cannot_echo_samples_or_restart_committed_work(
     source = tmp_path / "source-locator.mp4"
     source.write_bytes(b"original")
     logs = tmp_path / "logs"
-    monkeypatch.setattr("mindroom.providers.openai.client_video._read_video", read)
+    monkeypatch.setattr("mindroom.attachments.video._read_video", read)
     model = pipeline_provider(video_adapter(tmp_path, respond, "video-echo"), log_dir=logs)
     agent = AgentSpec(id="code", name="Code", model=model, system_messages=(), toolkits=())
     with pytest.raises(ProviderError, match="The client video request failed") as caught:
@@ -1030,7 +1031,7 @@ async def test_video_terminal_output_does_not_echo_samples(
             named=True,
         )
 
-    monkeypatch.setattr("mindroom.providers.openai.client_video._read_video", read)
+    monkeypatch.setattr("mindroom.attachments.video._read_video", read)
     adapter = video_adapter(tmp_path, respond, "video-stop")
     request = ModelRequest(messages=[Message(role="user", videos=[Video(content=b"original")])], tools=(_LOOKUP,))
     if stop is None:

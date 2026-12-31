@@ -72,11 +72,11 @@ from mindroom.providers.wire_options import merge_headers
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from mindroom.attachments.video import VideoSource
     from mindroom.llm.errors import ProviderError
     from mindroom.llm.media import Video
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import MediaKind, ModelRequest, NativeCompactionReplay, StreamEvent, ToolSpec
-    from mindroom.providers.openai.client_video import VideoSource
     from mindroom.providers.openai.settings import ResponsesSettings
 
 __all__ = [

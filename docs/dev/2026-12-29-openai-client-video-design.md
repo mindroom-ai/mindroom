@@ -50,6 +50,7 @@ Resume or restart can start a fresh budget but must recheck source authority and
 No native exchange, sample, raw error echo or dependent reasoning becomes durable history, a request log, a later turn, or another provider's projection.
 Native video references and decoder results do not include source locators, but ordinary tools can still expose and use paths under their existing authorization.
 Both metadata and decoding use an isolated, resource-bounded PyAV child without credentials, external media resolution or model-supplied executable arguments.
+Retained-source checks and decoder launch live in `mindroom.attachments.video` beside its isolated child, while `mindroom.providers.openai.client_video` owns the wire protocol and passes in the upstream audio URL limit.
 Source and output frames are limited to 16 million pixels, so common full-HD and 4K clips can be read at native size without redundant crop and resize copies.
 A read may request up to 512 frame samples with no separate frame-rate ceiling.
 The child still has a 768 MiB address-space cap, a 15-second CPU limit with a 16-second hard stop, and a 24-second parent wall-clock deadline for pipe I/O.

@@ -119,6 +119,7 @@ if TYPE_CHECKING:
 
     from openai import AsyncOpenAI
 
+    from mindroom.attachments.video import VideoSource
     from mindroom.credentials.manager import CredentialsManager
     from mindroom.llm.provider import (
         Capabilities,
@@ -129,7 +130,6 @@ if TYPE_CHECKING:
         TokenCounter,
     )
     from mindroom.llm.usage import TokenCounts
-    from mindroom.providers.openai.client_video import VideoSource
     from mindroom.providers.openai.responses_wire import ResponsesEvent, ResponsesReplay
     from mindroom.providers.openai.settings import ResponsesSettings
     from mindroom.token_counting.requests import RequestParts

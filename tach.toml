@@ -5892,6 +5892,15 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.attachments._video_decoder"
+depends_on = []
+
+[[modules]]
+path = "mindroom.attachments.video"
+depends_on = ["mindroom.background_tasks", "mindroom.constants"]
+visibility = ["mindroom.providers.openai"]
+
+[[modules]]
 path = "mindroom.attachments.media"
 depends_on = [
     "mindroom.llm",
@@ -12685,6 +12694,7 @@ depends_on = ["mindroom.logging_config", "mindroom.redaction"]
 path = "mindroom.providers.openai"
 depends_on = [
     "mindroom.prompts",
+    "mindroom.attachments.video",
     "mindroom.background_tasks",
     "mindroom.config.models",
     "mindroom.providers.model_families",
