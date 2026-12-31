@@ -261,6 +261,45 @@ def _named(*labels: str) -> str:
     return f"{_PROMPT}\n\n{_FALLBACK_MARKER}\nNot sent: {', '.join(labels)}.\n{INLINE_MEDIA_FALLBACK_PROMPT}"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("family", "body_key", "file_field"),
+    [("openai_chat", "messages", ".file"), ("openai_responses", "input", "")],
+)
+async def test_file_mime_retry_keeps_a_same_named_file_of_a_different_mime(
+    tmp_path: Path,
+    family: str,
+    body_key: str,
+    file_field: str,
+) -> None:
+    """An older file's rejection removes files sent as its MIME, not files that merely share its name."""
+    mime = "application/x-invented"
+    old = File(id="att_old", filename="map.png", mime_type=mime, content=b"old invented file")
+    png = replace(old, id="att_png", mime_type="image/png", content=b"PNG file")
+    peer = replace(old, id="att_peer", filename="peer.bin", content=b"another invented file")
+    jpeg = replace(_PHOTO, mime_type="image/jpeg", content=b"JPEG photo")
+    earlier = Message(role="user", content="Read this.", files=[old])
+    answer = Message(role="assistant", content="Read.")
+    current = Message(role="user", content=_PROMPT, files=[png, peer], images=[jpeg])
+    param = f"{body_key}[0].content[1]{file_field}.file_data"
+    rejection = _rejected({"message": f"Unsupported file MIME type '{mime}'.", "param": param})
+
+    first, retry = await _sent_after(family, tmp_path, rejection, earlier, answer, current)
+
+    first_parts = user_parts(first)
+    first_files = [first[body_key][0]["content"][1], *first_parts[2:]]
+    for part, file in zip(first_files, (old, png, peer), strict=True):
+        fields = part["file"] if file_field else part
+        assert fields["filename"] == file.filename
+        assert fields["file_data"].startswith(f"data:{file.mime_type};base64,")
+    assert sends(first, b"JPEG photo")
+    assert user_parts(retry)[1:] == first_parts[1:3]
+    assert prompt_text(retry) == _named("peer.bin (att_peer)")
+    assert retry[body_key][0]["content"] == (
+        f"Read this.\n\n{_FALLBACK_MARKER}\nNot sent: map.png (att_old).\n{INLINE_MEDIA_FALLBACK_PROMPT}"
+    )
+
+
 # --- OpenAI Chat Completions --------------------------------------------------------------------------------------
 
 
@@ -2577,8 +2616,11 @@ _READER_BODY = {
 def test_an_openai_rejection_names_the_files_its_part_stands_for(error: dict[str, Any], named: set[str]) -> None:
     """A part at a URL names its file, a data URL every file of its type, and an unreadable part every file."""
     rejection = _sdk_rejection({"type": "invalid_request_error", "code": None, **error})
+    inline_file_ids = {id(_READER_BODY["input"][0]["content"][3]): _OTHER_PDF.id}
 
-    assert openai_rejected_media(rejection, _READER_BODY, _READER_MESSAGES, chat=False) == named
+    ids = openai_rejected_media(rejection, _READER_BODY, _READER_MESSAGES, chat=False, inline_file_ids=inline_file_ids)
+
+    assert ids == named
 
 
 def test_a_path_names_the_deepest_typed_part_it_leads_through() -> None:
@@ -2673,7 +2715,14 @@ def test_reading_any_openai_rejection_names_only_sent_attachments(
     """Any ``param``, message, code, and body read without raising and name only the request's attachments."""
     error = _sdk_rejection({"message": message, "param": param, "code": code, "type": "invalid_request_error"})
 
-    named = openai_rejected_media(error, body if isinstance(body, dict) else {}, _FUZZ_MESSAGES, chat=chat)
+    inline_file_ids = {id(_FUZZ_BODY["messages"][0]["content"][2]["file"]): _REPORT.id}
+    named = openai_rejected_media(
+        error,
+        body if isinstance(body, dict) else {},
+        _FUZZ_MESSAGES,
+        chat=chat,
+        inline_file_ids=inline_file_ids,
+    )
 
     assert named <= _FUZZ_IDS
 

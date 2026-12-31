@@ -484,7 +484,7 @@ class ResponsesAdapter:
             encrypted_owner=encrypted_owner,
             digest=digest,
         )
-        if route is not None and (self.wire.reset_scope is not None or self.wire.route == "codex"):
+        if route is not None:
             replay = replace(replay, inline_file_ids={})
         return self._request_kwargs(request, replay, auth=auth), replay
 
@@ -520,6 +520,7 @@ class ResponsesAdapter:
             kwargs,
             replay.history[replay.sent_from :],
             chat=False,
+            inline_file_ids=replay.inline_file_ids or {},
             provider=self.identity.provider,
             endpoint=self.identity.endpoint,
             typed_content=not self.settings.has_body_overrides(("input",)),
