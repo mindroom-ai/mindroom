@@ -660,6 +660,7 @@ class ResponsesTurnParts:
     provider_data: dict[str, Any] = field(default_factory=dict)
     meta: MessageMeta = EMPTY_META
     usage: MessageMetrics | None = None
+    usage_incomplete: bool = False
     request_tokens: tuple[TokenCounts, ...] | None = None
     status: str | None = None
     incomplete_reason: str | None = None

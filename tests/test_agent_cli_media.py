@@ -207,7 +207,7 @@ async def test_real_bash_carries_media_and_scoped_attachment_references(tmp_path
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["path", "fork", "wrong-bytes", "ungranted", "unvetted", "missing"])
+@pytest.mark.parametrize("case", ["path", "fork", "handoff", "wrong-bytes", "ungranted", "unvetted", "missing"])
 async def test_bash_video_receipt_only_reuses_the_current_scoped_original(tmp_path, case) -> None:
     """A real CLI call keeps an authorized video handle, but an ID or receipt alone proves nothing."""
     workspace = tmp_path / "workspace"
@@ -217,13 +217,13 @@ async def test_bash_video_receipt_only_reuses_the_current_scoped_original(tmp_pa
     (workspace / "clip.mp4").write_bytes(original)
     tools = AttachmentTools(tool_output_workspace_root=workspace)
     parent = ("!parent:test", "$parent")
-    room, thread = ("!room:test", "$thread") if case == "ungranted" else parent
+    room, thread = ("!room:test", "$handed-off") if case in {"handoff", "ungranted"} else parent
     grants = []
 
     async def produce() -> ToolValue:
         if case == "path":
             return await tools.view_file("clip.mp4")
-        if case == "fork":
+        if case in {"fork", "handoff"}:
             viewed = await tools.attachment("get", attachment_id="att_original", view=True)
             assert isinstance(viewed, ToolValue)
             return viewed
@@ -253,6 +253,7 @@ async def test_bash_video_receipt_only_reuses_the_current_scoped_original(tmp_pa
         produce,
         context_updates={
             "attachment_ids": () if case in {"path", "ungranted"} else ("att_original",),
+            "_trusted_attachment_ids": ("att_original",) if case in {"handoff", "ungranted", "unvetted"} else (),
             "runtime_attachment_ids": grants,
             "fork_parent_scopes": frozenset() if case == "unvetted" else frozenset({parent}),
         },
@@ -262,9 +263,9 @@ async def test_bash_video_receipt_only_reuses_the_current_scoped_original(tmp_pa
         [video] = [video for message in messages for video in message.videos or ()]
         assert (video.content, video.filepath) == (original, None)
         [reference] = receipt["attachments"]
-        if case in {"path", "fork"}:
+        if case in {"path", "fork", "handoff"}:
             assert reference == {"kind": "video", "mime_type": "video/mp4", "attachment_id": video.id}
-            assert (video.id == "att_original") == (case == "fork")
+            assert (video.id == "att_original") == (case != "path")
             assert grants == ([video.id] if case == "path" else [])
             [retained] = resolve_scoped_attachments(storage, [video.id])
             assert retained.local_path.read_bytes() == original

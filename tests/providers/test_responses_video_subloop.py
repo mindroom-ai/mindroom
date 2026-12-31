@@ -55,14 +55,20 @@ if TYPE_CHECKING:
     from tests.providers.golden_support import SentRequest
 
 
-def _reply(output: list[dict[str, Any]], index: int, *, reasoning_delta: str = "") -> httpx.Response:
+def _reply(
+    output: list[dict[str, Any]],
+    index: int,
+    *,
+    reasoning_delta: str = "",
+    report_usage: bool = True,
+) -> httpx.Response:
     events = responses_events(
         {
             "id": f"resp_{index}",
             "object": "response",
             "status": "completed",
             "output": output,
-            "usage": {"input_tokens": index * 10, "output_tokens": index},
+            "usage": {"input_tokens": index * 10, "output_tokens": index} if report_usage else None,
         },
     )
     if reasoning_delta:
@@ -526,6 +532,48 @@ async def test_wrong_reference_invalidates_the_whole_video_batch(
         await consume()
     assert not any(isinstance(event, ToolCallReady | TurnCompleted) for event in observed)
     assert "unsupported-locator" not in str(caught.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing_post", [None, 1, 2], ids=["complete", "first-missing", "last-missing"])
+async def test_completed_video_exchange_keeps_known_tokens_with_incomplete_cost(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    missing_post: int | None,
+) -> None:
+    """A cumulative report prices the reported POSTs without implying all POSTs reported."""
+    billed: list[ProviderCall] = []
+    posts = 0
+
+    async def read(*_args: object, **_kwargs: object) -> dict[str, float]:
+        return {"duration_seconds": 1.0}
+
+    def respond(request: SentRequest) -> httpx.Response:
+        nonlocal posts
+        posts += 1
+        if posts == 1:
+            (ref,) = offered_video_ids(json.loads(request.content))
+            output = [video_metadata_call(ref, "vmc_meter", "call_meter")]
+        else:
+            output = [_answer("Finished")]
+        return _reply(output, posts, report_usage=posts != missing_post)
+
+    monkeypatch.setattr("mindroom.providers.openai.client_video._read_video", read)
+    model = pipeline_provider(video_adapter(tmp_path, respond, "metered-video"))
+    request = ModelRequest(
+        messages=[Message(role="user", videos=[Video(content=b"original")])],
+        provider_call_sink=ProviderCallSink(record=billed.append),
+    )
+    events = [event async for event in model.stream(request)]
+    assert posts == 2
+    [turn] = [event for event in events if isinstance(event, TurnCompleted)]
+    [attempt] = billed
+    assert attempt.outcome == "completed"
+    assert attempt.tokens == turn.message.metrics.tokens
+    known = [index * 10 for index in (1, 2) if index != missing_post]
+    assert attempt.tokens.input_tokens == sum(known)
+    assert [tokens.input_tokens for tokens in attempt.request_tokens or ()] == known
+    assert attempt.cost_unknown is (missing_post is not None)
 
 
 @pytest.mark.asyncio

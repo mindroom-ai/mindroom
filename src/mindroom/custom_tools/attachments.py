@@ -224,18 +224,19 @@ def _read_attachment_bytes(
             os.fdopen(descriptor, "rb", closefd=False) as attachment_file,
         ):
             size_bytes = os.fstat(descriptor).st_size
+            if video_view and size_bytes <= byte_limit:
+                # A mislabeled image uses the image source cap, not the video snapshot budget.
+                head = attachment_file.read(IMAGE_HEADER_BYTES)
+                attachment_file.seek(0)
+                if resolve_image_mime_type(head, attachment.mime_type).detected_mime_type is None:
+                    return read_video_snapshot(attachment_file, size_bytes)
+                byte_limit = min(byte_limit, MAX_IMAGE_SOURCE_BYTES)
             if size_bytes > byte_limit:
                 return AttachmentReadError(
                     "too_large",
                     f"Attachment {attachment.attachment_id} exceeds {limit_label} size limit "
                     f"({size_bytes} bytes > {byte_limit} bytes).",
                 )
-            if video_view:
-                # A mislabeled image still uses the existing image viewer, not the video snapshot budget.
-                head = attachment_file.read(IMAGE_HEADER_BYTES)
-                attachment_file.seek(0)
-                if resolve_image_mime_type(head, attachment.mime_type).detected_mime_type is None:
-                    return read_video_snapshot(attachment_file, size_bytes)
             payload = attachment_file.read(byte_limit + 1)
     except VideoSnapshotError as exc:
         return AttachmentReadError("too_large", str(exc))

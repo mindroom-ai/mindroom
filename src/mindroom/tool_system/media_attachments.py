@@ -85,7 +85,7 @@ def _scoped_video_record(
     record = load_attachment(context.storage_path, attachment_id, retained_only=True)
     if record is None or record.kind != "video":
         return None
-    if resumed and record.room_id == context.room_id and attachment_id in context._trusted_attachment_ids:
+    if record.room_id == context.room_id and attachment_id in context._trusted_attachment_ids:
         return record
     allowed, _ = filter_attachments_for_context(
         [record],

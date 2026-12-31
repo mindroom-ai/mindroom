@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Literal
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import httpx
 import nio
@@ -25,10 +25,11 @@ from mindroom.attachments.media import attachment_records_to_media
 from mindroom.attachments.storage import format_attachments_prompt, load_attachment, register_local_attachment
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.constants import SKIP_MENTIONS_KEY, resolve_runtime_paths
+from mindroom.constants import RETAINED_MEDIA_MAX_BYTES, SKIP_MENTIONS_KEY, resolve_runtime_paths
 from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
-from mindroom.llm.media import Video, named_mime_type
+from mindroom.llm.image_encoding import MAX_IMAGE_SOURCE_BYTES
+from mindroom.llm.media import IMAGE_HEADER_BYTES, Video, named_mime_type
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, complete
 from mindroom.matrix.client_delivery import MatrixDeliveryFailure, MatrixDeliveryFailureKind
@@ -2372,6 +2373,55 @@ async def test_inline_image_strictly_separates_attachment_id_and_path(tmp_path: 
         assert by_att_filename["status"] == "ok"
         assert by_att_filename["markdown"] == "![Chart](mxc://hs/att-file)"
         upload.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("size", "reads"),
+    [
+        (MAX_IMAGE_SOURCE_BYTES, [call(IMAGE_HEADER_BYTES), call(MAX_IMAGE_SOURCE_BYTES + 1)]),
+        (MAX_IMAGE_SOURCE_BYTES + 1, [call(IMAGE_HEADER_BYTES)]),
+        (RETAINED_MEDIA_MAX_BYTES + 1, []),
+    ],
+    ids=["bounded-image-body", "reject-after-header", "reject-before-header"],
+)
+async def test_video_attachment_view_caps_mislabeled_image_before_body_read(
+    tmp_path: Path,
+    size: int,
+    reads: list[object],
+) -> None:
+    """A video-labeled PNG uses the image cap, without allocating a body to check its size."""
+    png = image_bytes()
+    source = tmp_path / "clip.mp4"
+    source.write_bytes(png)
+    scope = _tool_context(tmp_path, attachment_ids=("att_mislabeled",))
+    assert (
+        register_local_attachment(
+            tmp_path,
+            source,
+            kind="video",
+            attachment_id="att_mislabeled",
+            mime_type="video/mp4",
+            room_id=scope.room_id,
+            thread_id=scope.resolved_thread_id,
+        )
+        is not None
+    )
+    reader = MagicMock()
+    reader.__enter__.return_value = reader
+    reader.read.side_effect = lambda count: png[:count]
+    with patch("mindroom.custom_tools.attachments.os", wraps=os) as reader_os, tool_runtime_context(scope):
+        reader_os.fstat.return_value = SimpleNamespace(st_size=size)
+        reader_os.fdopen.return_value = reader
+        result = await AttachmentTools().attachment("get", attachment_id="att_mislabeled", view=True)
+    assert reader.read.call_args_list == reads
+    if size > MAX_IMAGE_SOURCE_BYTES:
+        assert isinstance(result, str)
+        assert "exceeds media viewing size limit" in json.loads(result)["message"]
+    else:
+        assert isinstance(result, ToolValue)
+        assert len(result.images) == 1
+        assert not result.videos
 
 
 @pytest.mark.asyncio
