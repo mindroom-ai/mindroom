@@ -123,7 +123,7 @@ class ResponsesWire:
 
 
 def request_store(wire: ResponsesWire, request: ModelRequest) -> bool | None:
-    """Return the request's storage setting; native compaction replays self-contained history, never stored."""
+    """Return the pre-plan storage policy; an admitted client-video exchange also disables storage."""
     return False if request.native_compaction is not None or request.live_vision is not None else wire.store
 
 
@@ -143,11 +143,13 @@ class ResponsesReplay:
     sent_from: int
     previous_response_id: str | None
     native_route: str | None
+    store: bool | None
     # Messages before this index in ``history`` rebuild from canonical text and calls without encrypted state.
     encrypted_from: int = 0
     encrypted_owner: str | None = None
     # Maps the in-memory wire parts to canonical File IDs without embedding those IDs in the request body.
     inline_file_ids: dict[int, str] | None = field(default=None, compare=False, repr=False)
+    # None uses the compatible wire; an empty map omits client video without encoding originals.
     videos: dict[str, VideoSource] | None = field(default=None, compare=False, repr=False)
     media_fallback_prompt: str = INLINE_MEDIA_FALLBACK_PROMPT
 
@@ -262,6 +264,7 @@ def request_replay(
     cache_route_key: str | None = None,
     encrypted_owner: str | None = None,
     digest: ConversationDigest | None = None,
+    omit_client_video: bool = False,
 ) -> ResponsesReplay:
     """Plan explicit replay or check the stored prefix, extending the dispatch digest if needed.
 
@@ -280,19 +283,22 @@ def request_replay(
     sources = None
     if wire.client_video:
         eligible = (
-            not (request._reject_client_video_calls or request.overrides.warm_cache_only or request.compact_on_demand)
+            not omit_client_video
+            and not (
+                request._reject_client_video_calls or request.overrides.warm_cache_only or request.compact_on_demand
+            )
             and not (request._video_budget is not None and request._video_budget.exhausted)
             and not request.tool_free_text
             and request.tool_choice in (None, "auto")
         )
         sources = video_sources(history) if eligible else {}
-    latest = None if sources else _latest_response(history)
+    store = False if sources else request_store(wire, request)
+    latest = None if store is False else _latest_response(history)
     continues = (
         latest is not None
         and latest[0] >= encrypted_from
         and _matches_encrypted_owner(latest[1], encrypted_owner)
         and not request.portable_replay
-        and request_store(wire, request) is not False
         and _continuable(history, latest[0], cache_route_key, digest)
     )
     chained = latest if continues else None
@@ -301,6 +307,7 @@ def request_replay(
         sent_from=0 if chained is None else chained[0] + 1,
         previous_response_id=None if chained is None else chained[2],
         native_route=projected.route,
+        store=store,
         encrypted_from=encrypted_from,
         encrypted_owner=encrypted_owner,
         videos=sources,
@@ -534,10 +541,10 @@ def _base_params(settings: ResponsesSettings, request: ModelRequest) -> dict[str
     return {key: value for key, value in params.items() if value is not None}
 
 
-def _add_continuation(params: dict[str, Any], store: bool | None, replay: ResponsesReplay) -> None:
+def _add_continuation(params: dict[str, Any], replay: ResponsesReplay) -> None:
     """Continue the last stored response, or replay with encrypted reasoning when nothing is stored."""
-    params["store"] = store is not False
-    if store is False:
+    params["store"] = replay.store is not False
+    if replay.store is False:
         _with_encrypted_reasoning(params)
     elif replay.previous_response_id is not None:
         params["previous_response_id"] = replay.previous_response_id
@@ -580,13 +587,12 @@ def responses_request_kwargs(
     Fields the SDK names are its keywords and the rest travel in ``extra_body`` (``sdk_call_kwargs``).
     """
     replay = replay or request_replay(wire, request)
-    store = False if replay.videos else request_store(wire, request)
     params = _base_params(settings, request)
     if tools := _tool_dicts(request.tools):
         params["tools"] = tools
     if request.tool_choice is not None:
         params["tool_choice"] = request.tool_choice
-    _add_continuation(params, store, replay)
+    _add_continuation(params, replay)
     # ``store`` in request_params already became the route's storage setting.
     params.update({key: value for key, value in (settings.request_params or {}).items() if key != "store"})
     _add_replay_policy(params, request)

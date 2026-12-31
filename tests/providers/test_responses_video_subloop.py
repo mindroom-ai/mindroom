@@ -657,6 +657,53 @@ async def test_video_budget_survives_an_ordinary_function_handoff(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("store", [True, False])
+async def test_client_video_is_omitted_before_dispatch_when_the_normal_prefix_will_not_fit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    store: bool,
+) -> None:
+    """The ordinary prefix can exceed the private cap without losing images, tools, or future video support."""
+    monkeypatch.setattr(client_video, "_MAX_EXCHANGE_BYTES", 4096)
+    posts: list[dict[str, Any]] = []
+    dispatches: list[dict[str, Any]] = []
+
+    async def on_send(body: dict[str, Any]) -> None:
+        dispatches.append(body)
+
+    def respond(request: SentRequest) -> httpx.Response:
+        assert len(dispatches) == len(posts) + 1
+        posts.append(json.loads(request.content))
+        return _reply([_answer("Done")], len(posts))
+
+    adapter = video_adapter(tmp_path, respond, "video-prefix-budget", store=store)
+    provider = pipeline_provider(adapter)
+    video = Video(id="att_clip", content=b"original")
+    images = [Image(content=value * 2048, mime_type="image/png") for value in (b"a", b"b")]
+    prompt = Message(role="user", content="Inspect", images=images, videos=[video])
+    result = await complete(provider, ModelRequest(messages=[prompt], tools=(_LOOKUP,), on_send=on_send))
+
+    [first] = posts
+    assert dispatches == [first]
+    assert result.content == "Done"
+    assert first["store"] is store
+    assert ("mindroom_conversation_sha256" in (result.message.provider_data or {})) is store
+    assert [tool["name"] for tool in first["tools"]] == [_LOOKUP.name]
+    assert not offered_video_ids(first)
+    text, *siblings = first["input"][0]["content"]
+    assert text["text"].startswith("Inspect\n\n")
+    assert "Not sent: video (att_clip)." in text["text"]
+    assert [part["image_url"] for part in siblings] == [
+        "data:image/png;base64," + base64.b64encode(image.content).decode() for image in images if image.content
+    ]
+
+    await complete(provider, ModelRequest(messages=[Message(role="user", videos=[video])], on_send=on_send))
+    assert len(posts) == len(dispatches) == 2
+    assert offered_video_ids(posts[1]) == ["vid_0_0"]
+    assert posts[1]["store"] is False
+
+
+@pytest.mark.asyncio
 async def test_video_audio_budget_counts_ordinary_prefix_and_private_replay(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

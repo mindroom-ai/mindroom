@@ -618,6 +618,49 @@ async def test_client_video_tool_rejection_retries_only_video_and_learns_the_exa
 
 
 @pytest.mark.asyncio
+async def test_live_screen_and_client_video_keep_the_narrow_audio_rejection(tmp_path: Path) -> None:
+    """Private screen diagnostics must not reach callers or turn an audio rejection into a blanket omission."""
+    rejection = _rejected(
+        {"message": "Audio input is not supported: private screen diagnostic", "code": "private-code"},
+    )
+    wire = Wire(rejection, rejection, FAMILIES["openai_responses"].reply())
+    adapter = video_adapter(tmp_path, wire.respond, "gpt-6.3-astra-screen-audio")
+    jpeg = Image(content=b"\xff\xd8\xffscreen-local\xff\xd9", mime_type="image/jpeg")
+    message = Message(
+        role="user",
+        content=_PROMPT,
+        images=[_PHOTO],
+        audio=[_CLIP],
+        videos=[Video(content=b"original")],
+    )
+    request = ModelRequest(messages=[message], live_vision=LiveVision("turn", lambda: jpeg))
+
+    with pytest.raises(ProviderError, match=r"^The client video request failed\.$") as caught:
+        await complete(adapter, request)
+    error = caught.value
+    assert error.provider_code is error.__context__ is error.__cause__ is None
+    assert error.media_rejection is not None
+    assert error.media_rejection.named_kinds == {"audio"}
+    assert "private" not in repr(vars(error))
+
+    retry_request = replace(request, live_vision=LiveVision("turn", lambda: jpeg))
+    answer = await complete(pipeline_provider(adapter), retry_request)
+
+    assert (answer.content, len(wire.requests)) == ("ok", 3)
+    first, retry = wire.body(1), wire.body(2)
+    assert jpeg.content is not None
+    screen_url = "data:image/jpeg;base64," + base64.b64encode(jpeg.content).decode()
+    assert screen_url in json.dumps(first)
+    assert screen_url not in json.dumps(retry)
+    assert "input_audio" in json.dumps(first)
+    assert "input_audio" not in json.dumps(retry)
+    assert sends(retry, b"PNG photo")
+    assert offered_video_ids(first) == offered_video_ids(retry) == ["vid_0_0"]
+    assert retry["tools"] == first["tools"]
+    assert "private screen diagnostic" not in json.dumps(retry)
+
+
+@pytest.mark.asyncio
 async def test_rejected_unretained_video_view_keeps_the_image_and_its_receipt(tmp_path: Path) -> None:
     """An exact video rejection must not invalidate a successful image view in the same request."""
     fixture = load_golden(FIXTURE_ROOT / "openai_chat" / "image_input.json")["input"]["messages"][-1]["images"][0]
@@ -660,8 +703,9 @@ async def test_rejected_unretained_video_view_keeps_the_image_and_its_receipt(tm
         "input_video_reference",
     ]
     assert user_parts(retry)[1:] == user_parts(first)[1:3]
-    statuses = [json.loads(item["output"])["view_status"] for item in retry["input"][4:7]]
-    assert statuses == ["ready", "unsupported", "ready"]
+    receipts = [json.loads(item["output"]) for item in retry["input"][4:7]]
+    assert [receipt["view_status"] for receipt in receipts] == ["ready", "unsupported", "ready"]
+    assert "retained attachment" not in receipts[1]["message"]
 
 
 @pytest.mark.asyncio

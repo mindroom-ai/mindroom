@@ -12033,7 +12033,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.tool_system.media_attachments"
-depends_on = ["mindroom.llm", "mindroom.path_confinement", "mindroom.tool_system.runtime_context", "mindroom.attachments.storage", "mindroom.tool_system.context_scope"]
+depends_on = ["mindroom.llm", "mindroom.tool_system.runtime_context", "mindroom.attachments.storage", "mindroom.tool_system.context_scope"]
 
 [[modules]]
 path = "mindroom.tool_system.media_transport"

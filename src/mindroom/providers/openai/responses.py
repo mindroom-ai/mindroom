@@ -544,17 +544,27 @@ class ResponsesAdapter:
         encrypted_owner: str | None,
         auth: CodexClientAuth | None = None,
         digest: ConversationDigest | None = None,
+        spend: VideoExchangeBudget | None = None,
     ) -> tuple[dict[str, Any], ResponsesReplay]:
-        replay = request_replay(
-            self.wire,
-            request,
-            cache_route_key=route,
-            encrypted_owner=encrypted_owner,
-            digest=digest,
-        )
-        if route is not None and (self.wire.reset_scope is not None or self.wire.route == "codex"):
-            replay = replace(replay, inline_file_ids={})
-        return self._request_kwargs(request, replay, auth=auth), replay
+        def prepare(*, omit_client_video: bool = False) -> tuple[dict[str, Any], ResponsesReplay]:
+            replay = request_replay(
+                self.wire,
+                request,
+                cache_route_key=route,
+                encrypted_owner=encrypted_owner,
+                digest=digest,
+                omit_client_video=omit_client_video,
+            )
+            if route is not None and (self.wire.reset_scope is not None or self.wire.route == "codex"):
+                replay = replace(replay, inline_file_ids={})
+            return self._request_kwargs(request, replay, auth=auth), replay
+
+        kwargs, replay = prepare()
+        if spend is None or not replay.videos or spend.accept(kwargs["input"]):
+            return kwargs, replay
+        # Replan the ordinary continuation without retaining a second copy of the large prefix.
+        del kwargs
+        return prepare(omit_client_video=True)
 
     def _attribute_rejected_media(
         self,
@@ -734,6 +744,8 @@ class ResponsesAdapter:
         request: ModelRequest,
         sources: dict[str, VideoSource] | None,
         timer: TurnTimer,
+        *,
+        spend: VideoExchangeBudget,
         transport: _VideoHttpClient | None,
         accumulate: Callable[[], ResponsesStream],
         send: Callable[[dict[str, Any], ResponsesStream], AsyncIterator[StreamEvent]],
@@ -744,12 +756,6 @@ class ResponsesAdapter:
         usage = None
         request_tokens: list[TokenCounts] = []
         provider = self.identity.provider
-        spend = VideoExchangeBudget()
-        if sources and not spend.accept(kwargs["input"]):
-            raise client_video_protocol_error(
-                provider,
-                "The client video request already exceeds the inline media limits.",
-            )
         while True:
             accumulator = accumulate()
             body = {**kwargs, "input": [*kwargs["input"], *exchange]} if exchange else kwargs
@@ -872,6 +878,7 @@ class ResponsesAdapter:
             if self.wire.route == "codex" or request.stamp_inline_retry_route:
                 cache_routing = dispatched
             digest = None if request_store(self.wire, request) is False else ConversationDigest()
+            spend = VideoExchangeBudget()
             kwargs, replay = await asyncio.to_thread(
                 self._request_args,
                 request,
@@ -879,6 +886,7 @@ class ResponsesAdapter:
                 encrypted_owner=encrypted_owner,
                 auth=auth,
                 digest=digest,
+                spend=spend,
             )
             if self.wire.reset_scope is not None:
                 reject_native_tools(
@@ -890,15 +898,16 @@ class ResponsesAdapter:
                 kwargs["extra_headers"] = merge_headers(kwargs.get("extra_headers"), injected)
             if managed and (extra := without_codex_auth_headers(kwargs.pop("extra_headers", None))):
                 kwargs["extra_headers"] = extra
-            store = False if replay.videos else request_store(self.wire, request)
             # Stored replay cannot project away a checkpoint, so its checked prefix is also the stamp's prefix.
             stamped = (
-                "" if store is False or digest is None else await asyncio.to_thread(digest.through, request.messages)
+                ""
+                if replay.store is False or digest is None
+                else await asyncio.to_thread(digest.through, request.messages)
             )
             accumulate = partial(
                 ResponsesStream,
                 provider=self.identity.provider,
-                store=store,
+                store=replay.store,
                 portable_replay=request.portable_replay,
                 native_compaction=request.native_compaction,
                 compact_on_demand=request.compact_on_demand,
@@ -927,7 +936,7 @@ class ResponsesAdapter:
                         http_client,
                         current,
                         self.identity.provider,
-                        client_video=video_client is not None,
+                        client_video_messages=replay.sent_messages if replay.videos else None,
                     )
                     http_client = live_client
                 # with_options rereads OPENAI_CUSTOM_HEADERS, including a foreign Codex account ID.
@@ -942,7 +951,16 @@ class ResponsesAdapter:
                 allowance_scope=allowance_scope,
                 allowance_generation=generation,
             )
-            events = self._stream_posts(kwargs, request, replay.videos, timer, video_client, accumulate, send)
+            events = self._stream_posts(
+                kwargs,
+                request,
+                replay.videos,
+                timer,
+                spend=spend,
+                transport=video_client,
+                accumulate=accumulate,
+                send=send,
+            )
             async with closing_async_stream(events):
                 async for event in events:
                     if not isinstance(event, ResponsesTurnParts):
@@ -1034,7 +1052,12 @@ class ResponsesAdapter:
         if private_failure is None:
             raise ProviderError(msg, provider=self.identity.provider)
         if private_failure.code != CLIENT_VIDEO_PROTOCOL_ERROR:
-            if video_client is not None and not video_client.private_input and replay is not None:
+            if (
+                private_failure.media_rejection is None
+                and video_client is not None
+                and not video_client.private_input
+                and replay is not None
+            ):
                 remember_media_rejection(private_failure, replay.sent_messages)
             private_failure.args = (msg,)
         private_failure.provider_code = None

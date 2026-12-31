@@ -17,12 +17,14 @@ from mindroom.providers.errors import classify_provider_error, retry_after_secon
 from mindroom.providers.model_families import parse_openai_gpt_version
 from mindroom.providers.names import ROUTE_PROVIDERS
 from mindroom.providers.openai.errors import body_retry_after, is_client_video_tool_rejection
+from mindroom.providers.pipeline.media import remember_media_rejection
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import AsyncIterator, Callable, Sequence
 
     from mindroom.llm.errors import ProviderError
     from mindroom.llm.media import Image
+    from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelIdentity
     from mindroom.providers.openai.settings import ResponsesSettings
 
@@ -100,7 +102,12 @@ def _with_screen(request: httpx2.Request, jpeg: bytes) -> bytes | None:
     return json.dumps(body, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
 
 
-async def _screen_rejection(response: httpx2.Response, provider: str, *, client_video: bool) -> ProviderError:
+async def _screen_rejection(
+    response: httpx2.Response,
+    provider: str,
+    *,
+    client_video_messages: Sequence[Message] | None,
+) -> ProviderError:
     """Classify privately: even a provider's code, message or request ID can echo the upload."""
     fields: dict[str, Any] = {}
     with suppress(ValueError, RecursionError, httpx2.RequestError):
@@ -127,17 +134,15 @@ async def _screen_rejection(response: httpx2.Response, provider: str, *, client_
         error_type=kind if isinstance(kind, str) else None,
         retry_after_seconds=delay if delay is not None and isfinite(delay) else None,
     )
-    if (
-        client_video
-        and isinstance(failure, InvalidRequest)
-        and is_client_video_tool_rejection(
+    if client_video_messages is not None:
+        if isinstance(failure, InvalidRequest) and is_client_video_tool_rejection(
             response.status_code,
             param=fields.get("param"),
             code=code,
             message=message,
-        )
-    ):
-        failure.code = CLIENT_VIDEO_UNSUPPORTED
+        ):
+            failure.code = CLIENT_VIDEO_UNSUPPORTED
+        remember_media_rejection(failure, client_video_messages)
     failure.args = ("Screen request failed",)
     failure.provider_code = None
     return failure
@@ -152,13 +157,13 @@ class LiveImageClient(httpx2.AsyncClient):
         current: Callable[[], Image | None],
         provider: str,
         *,
-        client_video: bool = False,
+        client_video_messages: Sequence[Message] | None = None,
     ) -> None:
         super().__init__(transport=httpx2.AsyncBaseTransport(), trust_env=False)
         self._inner = inner
         self._current: Callable[[], Image | None] | None = current
         self._provider = provider
-        self._client_video = client_video
+        self._client_video_messages = client_video_messages
         self.attempted = False
         self.sent = False
 
@@ -212,7 +217,11 @@ class LiveImageClient(httpx2.AsyncClient):
             # Keep the SDK's 401 exception for managed login recovery, without its diagnostics.
             try:
                 if response.is_error and response.status_code != 401:
-                    raise await _screen_rejection(response, self._provider, client_video=self._client_video)
+                    raise await _screen_rejection(
+                        response,
+                        self._provider,
+                        client_video_messages=self._client_video_messages,
+                    )
             finally:
                 await response.aclose()
             return httpx2.Response(

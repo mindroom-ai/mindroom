@@ -16,7 +16,6 @@ from mindroom.attachments.storage import (
     retained_attachment_matches,
 )
 from mindroom.llm.media import VIEWED_VIDEO_ID_PREFIX, Video, ready_view_receipt
-from mindroom.path_confinement import open_regular_file_within_root
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.runtime_context import append_tool_runtime_attachment_id, current_execution_identity
 
@@ -110,13 +109,10 @@ def reusable_inline_video_attachment(
         not isinstance(video.content, bytes)
         or (record := _scoped_video_record(context, video.id)) is None
         or record.content_sha256 != sha256(video.content).hexdigest()
+        or not retained_attachment_matches(record)
     ):
         return None
-    try:
-        with open_regular_file_within_root(record.local_path.parent, record.local_path.name):
-            return record.attachment_id
-    except (OSError, ValueError):
-        return None
+    return record.attachment_id
 
 
 async def reauthorize_resumed_videos(

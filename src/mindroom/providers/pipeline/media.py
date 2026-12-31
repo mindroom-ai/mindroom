@@ -192,8 +192,9 @@ def _mark_view_unsupported(
     if kind not in removed and not (kind == "video" and isinstance(view_id, str) and view_id in ids):
         return content
     receipt["view_status"] = "unsupported"
-    receipt["message"] = (
-        f"The active model rejected the viewed {kind} input; the retained attachment is still available."
+    message = f"The active model rejected the viewed {kind} input"
+    receipt["message"] = message + (
+        "; the retained attachment is still available." if receipt.get("attachment_id") else "."
     )
     return json.dumps(receipt, sort_keys=True)
 
