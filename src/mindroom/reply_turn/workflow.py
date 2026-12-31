@@ -183,8 +183,10 @@ async def stream_workflow_reply(
             event_id=request.reply_to_event_id,
             structured=request.current_prompt_is_structured,
             member_display_names=request.member_display_names,
-            handoff_requester=context.requester_id if turn_origin.sender_authored_handoff else None,
-            sent_by_you=(turn_origin.sender_authored_handoff and turn_origin.speaker_id == context.client.user_id),
+            handoff_requester=context.requester_id if turn_origin.handoff_author_id is not None else None,
+            sent_by_you=(
+                turn_origin.handoff_author_id is not None and turn_origin.handoff_author_id == context.client.user_id
+            ),
         ),
         user_message_is_structured=True,
         run_metadata=metadata,

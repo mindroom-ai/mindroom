@@ -220,7 +220,10 @@ async def _prepare_rerun(  # noqa: C901, PLR0911 - one status per refusal
             attachment_ids=(),
             mentioned_agents=(),
             agent_name=agent,
-            origin=IngressFacts(sender, "rerun", requester, restrictions=presentation.turn_restrictions).origin,
+            origin=replace(
+                IngressFacts(sender, "rerun", requester, restrictions=presentation.turn_restrictions).origin,
+                handoff_author_id=presentation.handoff_author_id,
+            ),
         ),
         # A synthetic source belongs only to this reply. Neither the original sources nor the reaction journal
         # callback (possibly on another bot) may be claimed, edited, or settled by it.

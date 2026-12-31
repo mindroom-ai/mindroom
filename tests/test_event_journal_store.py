@@ -7351,14 +7351,14 @@ class TestApprovalContinuations:
         continuation = self.continuation()
         origin = replace(
             continuation.origin,
-            transport_sender_id="@mindroom_research:localhost",
-            sender_authored_handoff=True,
+            handoff_author_id="@mindroom_research:localhost",
         )
         await paused_for_approval(alice, replace(continuation, origin=origin))
 
         restored = await alice.approvals.approval_continuation("approval-1")
         assert restored is not None
         assert restored.origin.speaker_id == "@mindroom_research:localhost"
+        assert restored.origin.transport_sender_id == continuation.origin.transport_sender_id
         assert restored.origin.requester_id == continuation.origin.requester_id
 
     async def test_continuation_preserves_human_authorship_without_inventing_it_for_old_pauses(

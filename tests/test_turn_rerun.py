@@ -14,7 +14,8 @@ from mindroom.approval.card_actions import shutdown_approval_runtime
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.agent import AgentConfig
 from mindroom.config.models import ModelConfig
-from mindroom.constants import TURN_RESTRICTIONS_KEY
+from mindroom.constants import ORIGINAL_SENDER_KEY, SOURCE_KIND_KEY, TURN_RESTRICTIONS_KEY
+from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.history.conversation_text import is_draft_run
@@ -23,6 +24,7 @@ from mindroom.hooks.types import EVENT_REACTION_RECEIVED, EVENT_TURN_RESOLVE_PLA
 from mindroom.matrix.journal_ingress import _inbound_event
 from mindroom.matrix.projected_events import projected_event
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.matrix_content_keys import SENDER_AUTHORED_HANDOFF_KEY
 from mindroom.reply_lifecycle import ReplyState, SpanOutcome
 from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY
 from mindroom.skill_learning.transcript import build_session_digest
@@ -42,6 +44,7 @@ from tests.support.turn_inputs import drain_coalescing
 from tests.test_reply_endings_characterization import (  # noqa: F401
     _ECHO_TOOL,
     _blocks,
+    _dispatch_room_message,
     _require_echo_approval,
     _turn,
     echo_tool,
@@ -226,6 +229,72 @@ async def test_rerun_creates_a_new_reply_and_durable_deduplication_survives_task
     await _emit(turn.bot, rerun_reply.event_id, event_id="$another-reaction")
     assert [result.status for result in requests[-2:]] == ["unsupported_target", "unsupported_target"]
     assert len(turn.models["other"].requests) == 1
+
+
+@pytest.mark.parametrize("replay", [False, True], ids=["live", "journal"])
+async def test_rerun_keeps_the_original_handoff_author(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    replay: bool,
+) -> None:
+    """A human reacting to an agent-authored handoff requests the rerun without becoming its author."""
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        seed_source=False,
+        scripts={"default": [answer("Original."), answer("Rerun.")]},
+    )
+    bot = turn.bot
+    persist_entity_accounts(bot.config, bot.runtime_paths)
+    author = "@mindroom_writer:localhost"
+    requester = "@user:localhost"
+    body = "Check the library hours."
+    dispatcher = bot._journal_dispatcher
+    dispatcher.release_turn_replay()
+    await _dispatch_room_message(
+        turn,
+        "$handoff",
+        10,
+        {
+            "msgtype": "m.text",
+            "body": body,
+            "m.relates_to": {"rel_type": "m.thread", "event_id": "$root"},
+            "m.mentions": {"user_ids": [bot.matrix_id.full_id]},
+            ORIGINAL_SENDER_KEY: requester,
+            SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+            SENDER_AUTHORED_HANDOFF_KEY: True,
+        },
+        sender=author,
+    )
+    await drain_coalescing(bot)
+    principal = bot.journal_principal()
+    original = await principal.replies.for_sources(("$handoff",))
+    assert original is not None
+    assert original.event_id is not None
+    assert not await principal.is_pending("$handoff")
+
+    @hook(EVENT_REACTION_RECEIVED)
+    async def attempt(ctx: ReactionReceivedContext) -> None:
+        assert (await ctx.request_rerun()).accepted
+
+    _publish_hooks(bot, [attempt])
+    if replay:
+        with patch.object(bot._response_runner, "handoff_runtime_source", new_callable=AsyncMock):
+            await _emit(bot, original.event_id)
+        assert await principal.is_pending("rerun:$reaction")
+        await dispatcher.drain_once()
+    else:
+        await _emit(bot, original.event_id)
+    await turn.runner.inbox.wait_for_source_owned_inbox_responses()
+
+    first, second = turn.models["default"].requests
+    for request in (first, second):
+        current = request.messages[-1].get_content_string()
+        assert body in current
+        assert f'from="{author}"' in current
+        assert f'requester="{requester}"' in current
+    assert "Rerun." in turn.homeserver.bodies
 
 
 async def test_draft_reply_rerun_stays_out_of_skill_reviews(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

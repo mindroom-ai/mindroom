@@ -203,7 +203,7 @@ class IngressFacts:
             automation_origin=self.automation_origin,
             restrictions=self.restrictions,
             silent=self.silent,
-            sender_authored_handoff=self.sender_authored_handoff,
+            handoff_author_id=self.physical_sender if self.sender_authored_handoff else None,
         )
         if (
             not self._mixed_authorship
