@@ -2297,12 +2297,13 @@ async def test_service_edit_requires_an_exact_job_approval(  # noqa: C901, PLR09
         "preset-add",
     }
 
-    def stored_entry() -> dict[str, object]:
+    def stored_entry(name: str = "github-acme") -> dict[str, object]:
         document = load_egress_document(manager, target, _USER_SERVICES_CREDENTIAL_SERVICE)
         assert document is not None
-        return document["services"]["github-acme"]
+        return document["services"][name]
 
     before = stored_entry()
+    sibling_before = stored_entry("sibling") if decision in {"shared-add", "restricted-add"} else None
     save_secret(manager, target, "github-acme", _SECRET)
     key_path = egress_key_path(manager, target, "github-acme")
     assert key_path is not None
@@ -2560,6 +2561,8 @@ async def test_service_edit_requires_an_exact_job_approval(  # noqa: C901, PLR09
     else:
         assert stored_entry() == ({**before, **patch} if should_save else before)
     assert (key_path.read_bytes(), key_path.stat().st_mtime_ns) == (key_bytes, mtime)
+    if sibling_before is not None:
+        assert stored_entry("sibling") == sibling_before
     if decision == "restrict":
         personal_refusal = route("/rate_limit")
         assert personal_refusal.refusal == "path_not_allowed"
@@ -2996,14 +2999,12 @@ def test_approved_rule_write_excludes_concurrent_policy_commit_or_key_write(  # 
         target: ResolvedWorkerTarget | None,
         name: str,
         document: dict[str, Any],
-        *,
-        already_read: bool = False,
     ) -> None:
         checked.set()
         assert finish_edit.wait(10)
         assert not wrote.is_set()
         assert key_path.stat() == prior_key
-        save_egress_document(manager, target, name, document, already_read=already_read)
+        save_egress_document(manager, target, name, document)
 
     if mutation == "config":
         bind = config_lifecycle.bind_current_request_snapshot
@@ -3131,13 +3132,13 @@ def test_rule_review_refuses_overlapping_broker_selectors_without_details(
     assert load_user_services(manager, target) == before
 
 
-@pytest.mark.parametrize("failed_read", [1, 2], ids=["first-read", "upsert-reread"])
-def test_reviewed_edit_reads_existing_document_once(
+@pytest.mark.parametrize("failed_read", [1, 2], ids=["initial-read", "save-guard"])
+def test_reviewed_edit_read_failure_preserves_document_and_key(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     failed_read: int,
 ) -> None:
-    """A failed read must not turn a reviewed edit into a key-deleting creation."""
+    """Neither the initial read nor the physical save guard can fail open."""
     _, context = _asking(tmp_path, services={})
     context = _with_edit_policy(context)
     manager = get_runtime_credentials_manager(context.runtime_paths)
@@ -3170,22 +3171,15 @@ def test_reviewed_edit_reads_existing_document_once(
         _bound_egress_call(context, tool, service="github-acme", edit_service=_ADD_PATH),
     ):
         patch.setattr(credential_storage, "_read_credentials_payload", fail_once)
-        if failed_read == 1:
-            with pytest.raises(ValueError, match="Unknown service"):
-                prepare(context, target, "github-acme", _ADD_PATH, baseline=baseline)
-        else:
+        error, message = (
+            (ValueError, "Unknown service") if failed_read == 1 else (OSError, "invented transient read failure")
+        )
+        with pytest.raises(error, match=message):
             prepare(context, target, "github-acme", _ADD_PATH, baseline=baseline)
-    if failed_read == 1:
-        assert (path.read_bytes(), path.stat().st_mtime_ns) == (document_bytes, document_mtime)
-    else:
-        stored = load_egress_document(manager, target, service)
-        assert stored is not None
-        entries = stored["services"]
-        assert len(entries.pop("github-acme")["rules"]) == 2
-        assert (key.exists(), entries) == (True, siblings)
+    assert reads == failed_read
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == (document_bytes, document_mtime)
     assert key.stat() == key_stat
     assert key.read_bytes() == key_bytes
-    assert reads == 1
 
 
 def test_rule_review_checks_siblings_even_with_cached_empty_store(tmp_path: Path) -> None:
@@ -3398,13 +3392,11 @@ async def test_approved_edit_holds_bot_publication_until_leaf_completion(
         target: ResolvedWorkerTarget | None,
         name: str,
         document: dict[str, Any],
-        *,
-        already_read: bool = False,
     ) -> None:
         loop.call_soon_threadsafe(leaf_started.set)
         assert finish.wait(10)
         assert runtime.config is old
-        save_egress_document(manager, target, name, document, already_read=already_read)
+        save_egress_document(manager, target, name, document)
 
     async def apply(_old: Config, plan: ConfigUpdatePlan) -> bool:
         publishing.set()

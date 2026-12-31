@@ -8,7 +8,6 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.credentials.manager import (
-    credential_layers,
     delete_scoped_credentials,
     load_scoped_credentials,
     save_scoped_credentials,
@@ -109,15 +108,9 @@ def save_egress_document(
     target: ResolvedWorkerTarget | None,
     credential_service: str,
     document: dict[str, Any],
-    *,
-    already_read: bool = False,
 ) -> None:
-    """Atomically save to the same store; skip its read guard only after a successful read under the write lock."""
-    if already_read:
-        layers = credential_layers(credential_service, credentials_manager=manager, worker_target=target)
-        layers.writable_store().save_credentials(credential_service, document, replace_unreadable=True)
-    else:
-        save_scoped_credentials(credential_service, document, credentials_manager=manager, worker_target=target)
+    """Save one egress credential document to the store `load_egress_document` reads for the same target."""
+    save_scoped_credentials(credential_service, document, credentials_manager=manager, worker_target=target)
 
 
 def delete_egress_document(

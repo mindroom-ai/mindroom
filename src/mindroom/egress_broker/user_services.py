@@ -241,16 +241,8 @@ def save_user_service(
         if new and len(stored) >= _MAX_USER_SERVICES:
             msg = f"a scope can have at most {_MAX_USER_SERVICES} services of its own; delete one before adding another"
             raise ValueError(msg)
-        document = _updated_document(stored, name, service)
-        if not write:
-            return
-        try:
-            if new or service.restrict_only or service.oauth_separate_account:
-                delete_secret(manager, target, name)
-            save_egress_document(manager, target, _USER_SERVICES_CREDENTIAL_SERVICE, document)
-        finally:
-            # Dropped even when the write fails: it may have replaced the document before failing.
-            _cache.invalidate()
+        reset_key = new or service.restrict_only or service.oauth_separate_account
+        _save_user_service_entry(manager, target, stored, name, service, write=write, reset_key=reset_key)
 
 
 def edit_user_service[Snapshot](
@@ -275,22 +267,34 @@ def edit_user_service[Snapshot](
         candidate, snapshot = prepare(authored, old, _merge_services(config, _validate_services(stored, target)))
         _check_user_service(candidate)
         _check_service_credentials(candidate, target, ())
-        document = _updated_document(stored, name, candidate)
-        if write:
-            try:
-                save_egress_document(manager, target, _USER_SERVICES_CREDENTIAL_SERVICE, document, already_read=True)
-            finally:
-                _cache.invalidate()
+        _save_user_service_entry(manager, target, stored, name, candidate, write=write)
         return snapshot
 
 
-def _updated_document(stored: dict[str, object], name: str, service: EgressService) -> dict[str, dict[str, object]]:
+def _save_user_service_entry(
+    manager: CredentialsManager,
+    target: ResolvedWorkerTarget | None,
+    stored: dict[str, object],
+    name: str,
+    service: EgressService,
+    *,
+    write: bool,
+    reset_key: bool = False,
+) -> None:
     stored[name] = service.authored_model_dump()
     document = {"services": stored}
     if _json_size(document) > _MAX_DOCUMENT_BYTES:
         msg = f"a scope's own services can take at most {_MAX_DOCUMENT_BYTES // 1024} KiB together"
         raise ValueError(msg)
-    return document
+    if not write:
+        return
+    try:
+        if reset_key:
+            delete_secret(manager, target, name)
+        save_egress_document(manager, target, _USER_SERVICES_CREDENTIAL_SERVICE, document)
+    finally:
+        # Dropped even when the write fails: it may have replaced the document before failing.
+        _cache.invalidate()
 
 
 def delete_user_service(
