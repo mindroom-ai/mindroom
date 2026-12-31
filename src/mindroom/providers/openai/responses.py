@@ -950,9 +950,10 @@ class ResponsesAdapter:
                         else parts.meta,
                         usage=parts.usage,
                         stop_reason=stop,
+                        # Private video exchanges expose only the normalized stop, not server-supplied diagnostics.
                         raw_stop_reason=(
                             ("refusal" if stop == "refusal" else parts.incomplete_reason or parts.status)
-                            if stop in ABNORMAL_STOP_REASONS
+                            if not replay.videos and stop in ABNORMAL_STOP_REASONS
                             else None
                         ),
                         request_tokens=parts.request_tokens,

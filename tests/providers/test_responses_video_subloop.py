@@ -721,6 +721,52 @@ async def test_followup_error_cannot_echo_samples_or_restart_committed_work(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("terminal", "stop"),
+    [("reason", "incomplete"), ("status", "incomplete"), ("known", "output_limit")],
+)
+async def test_video_terminal_stop_does_not_echo_samples(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    terminal: str,
+    stop: str,
+) -> None:
+    """A private post only publishes the normalized stop, never wire diagnostics or reasoning."""
+    sample = "data:image/jpeg;base64,c2FtcGxlLW9ubHk="
+
+    async def read(*_args: object, **_kwargs: object) -> dict[str, Any]:
+        return {"frames": [{"timestamp_seconds": 0.0, "image_url": sample}]}
+
+    def respond(request: SentRequest) -> httpx.Response:
+        if b"video_read_call_output" not in request.content:
+            (ref,) = offered_video_ids(json.loads(request.content))
+            return _reply([_frame_call(ref)], 1)
+        assert sample.encode() in request.content
+        response = {
+            "status": sample if terminal == "status" else "incomplete",
+            "incomplete_details": {"reason": {"reason": sample, "known": "max_output_tokens"}.get(terminal)},
+            "output": [],
+        }
+        return sse_response(
+            [
+                {"type": "response.reasoning_summary_text.delta", "delta": sample},
+                {"type": "response.incomplete", "response": response},
+            ],
+            named=True,
+        )
+
+    monkeypatch.setattr("mindroom.providers.openai.client_video._read_video", read)
+    adapter = video_adapter(tmp_path, respond, "video-stop")
+    request = ModelRequest(messages=[Message(role="user", videos=[Video(content=b"original")])])
+    events = [event async for event in adapter.stream(request)]
+    [turn] = [event for event in events if isinstance(event, TurnCompleted)]
+    assert turn.stop_reason == stop
+    assert turn.raw_stop_reason is None
+    assert turn.message.reasoning_content is None
+    assert sample not in repr(events)
+
+
+@pytest.mark.asyncio
 async def test_summary_fork_cannot_read_the_live_requests_video(tmp_path: Path) -> None:
     """The summary can preserve the tool prefix but cannot acquire the live adapter's authority."""
 
