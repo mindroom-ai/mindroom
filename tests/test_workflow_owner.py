@@ -1109,11 +1109,11 @@ async def test_live_control_rechecks_membership_on_postgres_retry(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("workflow_database", ["sqlite", "postgres"], indirect=True)
-@pytest.mark.parametrize("shutdown", [False, True], ids=["reload", "shutdown"])
+@pytest.mark.parametrize("phase", ["reload", "shutdown", "closed"])
 async def test_inaccessible_live_controls_keep_receipts(
     reload_stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
-    shutdown: bool,
+    phase: str,
 ) -> None:
     """Only a committed receipt may be returned to an owner without fresh live-control access."""
     stack = reload_stack
@@ -1127,7 +1127,9 @@ async def test_inaccessible_live_controls_keep_receipts(
         await stack.call("workflow_write", **control, call_id="original-" + control["action"])
         for control in (amend, steer)
     ]
-    if shutdown:
+    if phase == "closed":
+        await stack.engine.close()
+    elif phase == "shutdown":
         stack.engine.begin_shutdown()
     else:
         config = _code_mode_only(config, stack.context.agent_name)
@@ -1138,9 +1140,8 @@ async def test_inaccessible_live_controls_keep_receipts(
     monkeypatch.setattr(stack.scripts, "resolve_source", unexpected_source)
     for control, receipt in zip((amend, steer), committed, strict=True):
         assert await stack.call("workflow_write", **control, call_id="original-" + control["action"]) == receipt
-        if not shutdown:
-            with pytest.raises(CallFailed, match="access is unavailable"):
-                await stack.call("workflow_write", **control, call_id="fresh-" + control["action"])
+        with pytest.raises(CallFailed, match=r"access is unavailable|no longer accepting live controls"):
+            await stack.call("workflow_write", **control, call_id="fresh-" + control["action"])
     messages = peers.all_messages(stack.store, stack.run_id)
     assert [mail["text"] for mail in messages] == ["once"]
     assert len(stack.store.amendments(stack.run_id)) == 1
