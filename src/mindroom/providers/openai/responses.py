@@ -22,6 +22,7 @@ from mindroom.llm.errors import (
     AuthenticationFailed,
     CodexIncludedUsageExhausted,
     InvalidRequest,
+    ModelSafeguardRefusal,
     ProviderError,
     RateLimited,
     incomplete_stream_error,
@@ -766,16 +767,21 @@ class ResponsesAdapter:
                 transport.private_input = bool(exchange)
             metered = False
             events = send(body, accumulator)
-            async with closing_async_stream(events):
-                async for event in events:
-                    if sources and isinstance(event, UsageReported):
-                        metered = event.usage.reported
-                        request_tokens.append(event.usage.tokens)
-                        usage = add_usage(usage, replace(event.usage, context_unavailable=True))
-                        assert usage is not None
-                        yield replace(event, usage=usage, request_tokens=tuple(request_tokens))
-                    else:
-                        yield event
+            try:
+                async with closing_async_stream(events):
+                    async for event in events:
+                        if sources and isinstance(event, UsageReported):
+                            metered = event.usage.reported
+                            request_tokens.append(event.usage.tokens)
+                            usage = add_usage(usage, replace(event.usage, context_unavailable=True))
+                            assert usage is not None
+                            yield replace(event, usage=usage, request_tokens=tuple(request_tokens))
+                        else:
+                            yield event
+            except ModelSafeguardRefusal as refusal:
+                if sources and usage is not None:
+                    refusal.usage = usage
+                raise
             if not accumulator.ended:
                 if sources:
                     raise incomplete_stream_error(provider=provider)

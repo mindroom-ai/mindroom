@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-from typing import TYPE_CHECKING, Any, override
+from typing import TYPE_CHECKING, Any, Literal, override
 
 import httpx
 import httpx2
@@ -615,16 +615,21 @@ async def test_wrong_reference_invalidates_the_whole_video_batch(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("missing_post", "refused"),
-    [(None, False), (1, False), (2, False), (1, True)],
-    ids=["complete", "first-missing", "last-missing", "metered-refusal-after-missing"],
+    ("missing_post", "refusal"),
+    [
+        pytest.param(None, None, id="complete"),
+        pytest.param(1, None, id="first-missing"),
+        pytest.param(2, None, id="last-missing"),
+        pytest.param(1, "completed", id="metered-refusal-after-missing"),
+        pytest.param(None, "failed", id="failed-refusal-after-metered"),
+        pytest.param(1, "failed", id="failed-refusal-after-missing"),
+    ],
 )
 async def test_completed_video_exchange_keeps_known_tokens_with_incomplete_cost(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     missing_post: int | None,
-    *,
-    refused: bool,
+    refusal: Literal["completed", "failed"] | None,
 ) -> None:
     """A cumulative report prices the reported POSTs without implying all POSTs reported."""
     billed: list[ProviderCall] = []
@@ -639,15 +644,18 @@ async def test_completed_video_exchange_keeps_known_tokens_with_incomplete_cost(
         if posts == 1:
             (ref,) = offered_video_ids(json.loads(request.content))
             return _reply([video_metadata_call(ref, "vmc_meter", "call_meter")], posts, report_usage=missing_post != 1)
-        if refused:
+        if refusal:
             terminal = {
                 "id": "resp_2",
                 "object": "response",
-                "status": "completed",
-                "output": [dict(_answer(""), content=[{"type": "refusal", "refusal": "Cannot help."}])],
+                "status": refusal,
                 "usage": {"input_tokens": 20, "output_tokens": 2},
             }
-            return sse_response([{"type": "response.completed", "response": terminal}], named=True)
+            if refusal == "failed":
+                terminal["error"] = {"code": "cyber_policy", "message": "Cannot help."}
+            else:
+                terminal["output"] = [dict(_answer(""), content=[{"type": "refusal", "refusal": "Cannot help."}])]
+            return sse_response([{"type": f"response.{refusal}", "response": terminal}], named=True)
         return _reply([_answer("Finished")], posts, report_usage=posts != missing_post)
 
     monkeypatch.setattr("mindroom.attachments.video._read_video", read)
@@ -656,7 +664,7 @@ async def test_completed_video_exchange_keeps_known_tokens_with_incomplete_cost(
         messages=[Message(role="user", videos=[Video(content=b"original")])],
         provider_call_sink=ProviderCallSink(record=billed.append),
     )
-    if refused:
+    if refusal:
         with pytest.raises(ModelSafeguardRefusal) as error:
             await complete(model, request)
         usage = error.value.usage
@@ -666,10 +674,12 @@ async def test_completed_video_exchange_keeps_known_tokens_with_incomplete_cost(
         usage = turn.message.metrics
     assert posts == 2
     [attempt] = billed
-    assert attempt.outcome == ("failed" if refused else "completed")
-    assert attempt.tokens == usage.tokens
+    assert attempt.outcome == ("failed" if refusal else "completed")
     known = [index * 10 for index in (1, 2) if index != missing_post]
     assert attempt.tokens.input_tokens == sum(known)
+    assert usage.tokens == attempt.tokens
+    if refusal:
+        assert usage.context_unavailable
     assert [tokens.input_tokens for tokens in attempt.request_tokens or ()] == known
     assert attempt.cost_unknown is (missing_post is not None)
 
