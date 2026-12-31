@@ -16,7 +16,7 @@ rows, flagged so it never replays.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from time import time
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -177,6 +177,17 @@ def _messages_match(expected: AnyRunRecord, stored: Sequence[Message]) -> bool:
     kept = [
         message for message in expected.messages if not message.from_history and (paused or message.role != "system")
     ]
+    if expected.status is RunStatus.completed:
+        # The proof compares what the summary read, including video metadata but not completed video bytes.
+        kept = [
+            replace(
+                message,
+                videos=[replace(video, content=b"") if video.content else video for video in message.videos],
+            )
+            if message.videos
+            else message
+            for message in kept
+        ]
     if kept == list(stored):
         return True
     return len(kept) == len(stored) and all(

@@ -187,7 +187,10 @@ class Video:
 
     def to_dict(self, *, include_content: bool = True) -> dict[str, Any]:
         """Return the stored dict shape; ``content`` is base64 text and None values are dropped."""
-        return _stored_dict(self, content=_base64_or_none(self.content, include_content=include_content))
+        content = (
+            base64.b64encode(self.content).decode("utf-8") if include_content and self.content is not None else None
+        )
+        return _stored_dict(self, content=content)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Video:

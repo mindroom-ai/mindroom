@@ -413,14 +413,15 @@ class ConversationStore:
             ).fetchone()
         return row is not None
 
-    def load_session(self, session_id: str) -> ConversationSession | None:
+    def load_session(self, session_id: str, *, exact_video: bool = False) -> ConversationSession | None:
         """Load one session with the runs a reply reasons over, or None when it is missing.
 
         The session's kind and owner are the database's owner. The runs are every top-level run its scope's latest
         summary row does not cover, every paused, cancelled, or errored one wherever it sits, and the member runs of
-        those, in ``seq`` order, each in its replay view.
+        those, in ``seq`` order, each in its replay view. Completed videos carry metadata only unless the
+        caller explicitly needs exact snapshots, as when copying a fork. Paused and interrupted runs stay exact.
         """
-        loaded = self._load_log(session_id)
+        loaded = self._load_log(session_id, exact_video=exact_video)
         if loaded is None:
             return None
         session_state, metadata, created_at, updated_at = loaded.row
@@ -438,29 +439,29 @@ class ConversationStore:
             updated_at=updated_at,
         )
 
-    def _load_log(self, session_id: str) -> _Load | None:
+    def _load_log(self, session_id: str, *, exact_video: bool = False) -> _Load | None:
         if self.postgres is not None and self.postgres.pipeline_supported():
             assert self.store_key is not None
             with self.postgres.read_connection(self.names, self.store_key) as connection:
                 with connection.commit_pipeline():
                     connection.raw.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", prepare=False)
-                    header, entries = _select_pg_log(connection, self.names, session_id)
+                    header, entries = _select_pg_log(connection, self.names, session_id, exact_video=exact_video)
                 return _decode_pg_log(header, entries)
         with self.transaction(write=False) as connection:
             if isinstance(connection, PostgresSession):
-                return self.read_log(connection, session_id)
-            rows = _select_sqlite_log(connection, self.names, session_id)
+                return self.read_log(connection, session_id, exact_video=exact_video)
+            rows = _select_sqlite_log(connection, self.names, session_id, exact_video=exact_video)
         # A rollback-journal reader blocks commits until its transaction ends, not just until its queries finish.
         return _decode_log(rows)
 
-    def read_log(self, connection: Connection, session_id: str) -> _Load | None:
+    def read_log(self, connection: Connection, session_id: str, *, exact_video: bool = False) -> _Load | None:
         """Read what a load of session ``session_id`` returns, in the caller's transaction."""
         names = self.names
         if isinstance(connection, PostgresSession):
             with connection.raw.pipeline() if PostgresBackend.pipeline_supported() else nullcontext():
-                header, entries = _select_pg_log(connection, names, session_id)
+                header, entries = _select_pg_log(connection, names, session_id, exact_video=exact_video)
             return _decode_pg_log(header, entries)
-        return _decode_log(_select_sqlite_log(connection, names, session_id))
+        return _decode_log(_select_sqlite_log(connection, names, session_id, exact_video=exact_video))
 
     def write_transaction[T](
         self,
@@ -1088,7 +1089,13 @@ def _load_condition(connection: Connection, names: TableNames) -> str:
     )
 
 
-def _select_sqlite_log(connection: sqlite3.Connection, names: TableNames, session_id: str) -> _LogRows | None:
+def _select_sqlite_log(
+    connection: sqlite3.Connection,
+    names: TableNames,
+    session_id: str,
+    *,
+    exact_video: bool,
+) -> _LogRows | None:
     row = connection.execute(
         "SELECT session_state, metadata, created_at, COALESCE(updated_at, created_at) "  # noqa: S608
         f"FROM {relation(connection, names.sessions)} WHERE session_id = ?",
@@ -1098,7 +1105,13 @@ def _select_sqlite_log(connection: sqlite3.Connection, names: TableNames, sessio
         return None
     owner = database_owner(connection, names)
     condition = _load_condition(connection, names)
-    entries = _select_sqlite_runs(connection, names, f"{condition} ORDER BY run.seq", (session_id, session_id))
+    entries = _select_sqlite_runs(
+        connection,
+        names,
+        f"{condition} ORDER BY run.seq",
+        (session_id, session_id),
+        exact_video=exact_video,
+    )
     latest = connection.execute(
         f"SELECT summary, created_at, id FROM {relation(connection, names.log_summaries)} "  # noqa: S608
         "WHERE session_id = ? AND scope_key = ? ORDER BY id DESC LIMIT 1",
@@ -1111,6 +1124,8 @@ def _select_pg_log(
     connection: PostgresSession,
     names: TableNames,
     session_id: str,
+    *,
+    exact_video: bool,
 ) -> tuple[_PgRows, _PgRows]:
     header = connection.execute(
         "SELECT s.session_state, s.metadata, s.created_at, COALESCE(s.updated_at, s.created_at), "  # noqa: S608
@@ -1122,7 +1137,13 @@ def _select_pg_log(
         (session_id,),
     )
     condition = _load_condition(connection, names)
-    entries = _select_pg_runs(connection, names, f"{condition} ORDER BY run.seq", (session_id, session_id))
+    entries = _select_pg_runs(
+        connection,
+        names,
+        f"{condition} ORDER BY run.seq",
+        (session_id, session_id),
+        exact_video=exact_video,
+    )
     return header, entries
 
 
@@ -1363,7 +1384,13 @@ def logged_runs(connection: Connection, names: TableNames, session_id: str) -> l
 
     A run that finishes after the turns it waited for takes the next ``seq``, so it sorts after them.
     """
-    return _read_run_entries(connection, names, "run.session_id = ? AND run.parent_run_id IS NULL", (session_id,))
+    return _read_run_entries(
+        connection,
+        names,
+        "run.session_id = ? AND run.parent_run_id IS NULL",
+        (session_id,),
+        exact_video=False,
+    )
 
 
 def runs_without(runs: Iterable[AnyRunRecord], run_ids: Iterable[str]) -> list[AnyRunRecord]:
@@ -2273,8 +2300,9 @@ def _read_run_entries(
     parameters: tuple[object, ...],
     *,
     members_in_result: bool = False,
+    exact_video: bool = True,
 ) -> list[LoggedRun]:
-    entries = _decoded_runs(connection, names, f"{condition} ORDER BY run.seq", parameters)
+    entries = _decoded_runs(connection, names, f"{condition} ORDER BY run.seq", parameters, exact_video=exact_video)
     teams = [
         run.run_id
         for entry in entries
@@ -2305,17 +2333,40 @@ def _with_members(entries: list[LoggedRun], extra: list[LoggedRun]) -> list[Logg
     return entries
 
 
+def _message_data_sql(connection: Connection, *, exact_video: bool) -> str:
+    """Project completed inline videos to empty bytes in SQL, keeping their original metadata and the stored row."""
+    if exact_video:
+        return "msg.data"
+    if isinstance(connection, PostgresSession):
+        has_videos = "strpos(msg.data, '\"videos\":') > 0 AND jsonb_typeof(msg.data::jsonb -> 'videos') = 'array'"
+        projected = (
+            "jsonb_set(msg.data::jsonb, '{videos}', COALESCE((SELECT jsonb_agg("
+            "jsonb_set(item, '{content}', '\"\"', false) ORDER BY position) "
+            "FROM jsonb_array_elements(msg.data::jsonb -> 'videos') WITH ORDINALITY AS v(item, position)), '[]'))::text"
+        )
+    else:
+        has_videos = "instr(msg.data, '\"videos\":') > 0 AND json_type(msg.data, '$.videos') = 'array'"
+        projected = (
+            "json_set(msg.data, '$.videos', (SELECT json_group_array(json(json_replace(value, '$.content', ''))) "
+            "FROM json_each(msg.data, '$.videos')))"
+        )
+    return f"CASE WHEN run.status = '{RunStatus.completed.value}' AND {has_videos} THEN {projected} ELSE msg.data END"
+
+
 def _select_pg_runs(
     connection: PostgresSession,
     names: TableNames,
     condition: str,
     parameters: tuple[object, ...],
+    *,
+    exact_video: bool = True,
 ) -> _PgRows:
     """Fetch each record and its ordered replay rows in one query without a message/tool cross product."""
     messages, tools = connection.table(names.log_messages), connection.table(names.log_tools)
     return connection.execute(
         f"SELECT seq, run_id, session_id, parent_run_id, {', '.join(_RECORD_COLUMNS)}, "  # noqa: S608
-        f"ARRAY(SELECT msg.data FROM {messages} AS msg WHERE msg.store_id = run.store_id "
+        f"ARRAY(SELECT {_message_data_sql(connection, exact_video=exact_video)} FROM {messages} AS msg "
+        "WHERE msg.store_id = run.store_id "
         "AND msg.run_id = run.run_id AND msg.folded_by IS NULL ORDER BY msg.ord), "
         f"ARRAY(SELECT tool.data FROM {tools} AS tool WHERE tool.store_id = run.store_id "
         "AND tool.run_id = run.run_id ORDER BY tool.ord) "
@@ -2350,12 +2401,14 @@ def _decoded_runs(
     names: TableNames,
     condition: str,
     parameters: tuple[object, ...],
+    *,
+    exact_video: bool = True,
 ) -> list[Decoded[LoggedRun]]:
     """Decode runs in their replay view; each call parses its own copy of the JSON."""
     rows = (
-        _select_pg_runs(connection, names, condition, parameters)
+        _select_pg_runs(connection, names, condition, parameters, exact_video=exact_video)
         if isinstance(connection, PostgresSession)
-        else _select_sqlite_runs(connection, names, condition, parameters)
+        else _select_sqlite_runs(connection, names, condition, parameters, exact_video=exact_video)
     )
     return _decode_runs(rows)
 
@@ -2365,6 +2418,8 @@ def _select_sqlite_runs(
     names: TableNames,
     condition: str,
     parameters: tuple[object, ...],
+    *,
+    exact_video: bool,
 ) -> Iterator[tuple[Any, ...]]:
     rows = deque(
         connection.execute(
@@ -2374,8 +2429,8 @@ def _select_sqlite_runs(
         ),
     )
     run_ids = [row[1] for row in rows]
-    messages = _collect_rows_by_run(connection, names.log_messages, run_ids, "folded_by IS NULL")
-    tools = _collect_rows_by_run(connection, names.log_tools, run_ids)
+    messages = _collect_rows_by_run(_select_message_rows(connection, names, run_ids, exact_video=exact_video))
+    tools = _collect_rows_by_run(_select_rows_by_run(connection, names.log_tools, run_ids))
 
     def consume() -> Iterator[tuple[Any, ...]]:
         # All SQL has completed; drop each run's raw payloads as decoding advances.
@@ -2387,14 +2442,9 @@ def _select_sqlite_runs(
     return consume()
 
 
-def _collect_rows_by_run(
-    connection: Connection,
-    table: str,
-    run_ids: list[str],
-    condition: str = "TRUE",
-) -> dict[str, list[str]]:
+def _collect_rows_by_run(selected: Iterable[tuple[Any, ...]]) -> dict[str, list[str]]:
     rows: defaultdict[str, list[str]] = defaultdict(list)
-    for run_id, data in _select_rows_by_run(connection, table, run_ids, condition):
+    for run_id, data in selected:
         rows[run_id].append(data)
     return rows
 
@@ -2403,7 +2453,7 @@ def _select_rows_by_run(
     connection: Connection,
     table: str,
     run_ids: Sequence[str],
-    condition: str,
+    condition: str = "TRUE",
 ) -> Iterable[tuple[Any, ...]]:
     """Select raw JSON rows grouped by run and ordered by ``ord``."""
     predicate = matching(connection, "run_id")
@@ -2414,16 +2464,36 @@ def _select_rows_by_run(
     )
 
 
+def _select_message_rows(
+    connection: Connection,
+    names: TableNames,
+    run_ids: Sequence[str],
+    *,
+    exact_video: bool,
+) -> Iterable[tuple[Any, ...]]:
+    if exact_video:
+        return _select_rows_by_run(connection, names.log_messages, run_ids, "folded_by IS NULL")
+    predicate = matching(connection, "msg.run_id")
+    # Keep the message index as SQLite's outer scan so it supplies replay order without a sort.
+    return connection.execute(
+        f"SELECT msg.run_id, {_message_data_sql(connection, exact_video=False)} "  # noqa: S608
+        f"FROM {relation(connection, names.log_messages)} AS msg "
+        f"CROSS JOIN {relation(connection, names.log_runs)} AS run "
+        f"WHERE run.run_id = msg.run_id AND msg.folded_by IS NULL AND {predicate} ORDER BY msg.run_id, msg.ord",
+        (array(connection, run_ids),),
+    )
+
+
 def read_run_messages(
     connection: Connection,
     names: TableNames,
     run_ids: Sequence[str],
 ) -> dict[str, list[Message]]:
-    """Decode the unfolded stored messages of ``run_ids`` in ``ord`` order using the store's message codec."""
+    """Read unfolded messages in order in their history view, for comparison against a summary's inputs."""
     if not run_ids:
         return {}
     messages: dict[str, list[Message]] = {}
-    for run_id, data in _select_rows_by_run(connection, names.log_messages, run_ids, "folded_by IS NULL"):
+    for run_id, data in _select_message_rows(connection, names, run_ids, exact_video=False):
         messages.setdefault(run_id, []).append(Message.from_dict(json.loads(data)))
     return messages
 
