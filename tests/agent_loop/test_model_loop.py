@@ -65,6 +65,7 @@ from mindroom.llm.provider import (
     ModelRequest,
     ReasoningDelta,
     ReasoningReset,
+    SteerableCommit,
     StreamProgress,
     TextDelta,
     ToolCallReady,
@@ -274,7 +275,7 @@ async def test_provider_stream_is_pulled_and_closed_on_one_task(ending: str) -> 
                     if ending == "steer":
                         # A video decode still permits Steer while the provider is suspended and needs aclose.
                         ready.set()
-                    yield StreamProgress(commits=ending == "steer", steerable=ending == "steer")
+                    yield SteerableCommit() if ending == "steer" else StreamProgress()
                     pulls.append(asyncio.current_task())
                     yield TextDelta("Done.")
                     pulls.append(asyncio.current_task())

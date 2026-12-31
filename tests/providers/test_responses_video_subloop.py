@@ -27,6 +27,7 @@ from mindroom.llm.provider import (
     DeferredTools,
     ModelRequest,
     ProviderCallSink,
+    SteerableCommit,
     StreamProgress,
     TextDelta,
     ToolCallReady,
@@ -578,7 +579,7 @@ async def test_cancellation_settles_prior_video_usage_and_stops_the_read(
     assert closed.is_set()
     assert posts == 1
     [commit] = commits
-    assert commit.steerable
+    assert isinstance(commit, SteerableCommit)
     assert not commit.produced_work
     [partial] = reports
     assert not partial.final

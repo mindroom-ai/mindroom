@@ -29,6 +29,7 @@ from mindroom.llm.errors import (
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.provider import (
     NativeCompactionReplay,
+    SteerableCommit,
     StreamProgress,
     TextDelta,
     ToolCallReady,
@@ -776,7 +777,7 @@ class ResponsesAdapter:
             if not calls:
                 break
             # Local work forbids replay without turning completed provider work into unmetered output.
-            yield StreamProgress(commits=True, produced_work=not metered, steerable=True)
+            yield SteerableCommit(produced_work=not metered)
             if budget is None:
                 budget = VideoReadBudget()
             paired = asyncio.create_task(answer_video_batch(calls, budget, provider))

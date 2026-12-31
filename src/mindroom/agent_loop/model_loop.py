@@ -57,6 +57,7 @@ from mindroom.llm.provider import (
     ProviderCallSink,
     ReasoningDelta,
     ReasoningReset,
+    SteerableCommit,
     StreamProgress,
     StreamTracker,
     TextDelta,
@@ -1261,8 +1262,7 @@ async def _request_events(  # noqa: C901, PLR0912
                     raise item
                 if isinstance(item, _StoppedBeforeOutput):
                     break
-                steerable = isinstance(item, StreamProgress) and item.steerable
-                commit_barrier = commits_attempt(item) and not steerable
+                commit_barrier = commits_attempt(item) and not isinstance(item, SteerableCommit)
                 if waiter is not None and (isinstance(item, TurnCompleted) or commit_barrier):
                     await _cancel_stream_tasks(waiter)
                     waiter = None
