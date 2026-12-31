@@ -23,7 +23,13 @@ from fastapi import APIRouter, FastAPI, HTTPException, Request
 from pydantic import ValidationError
 from starlette.responses import Response, StreamingResponse
 
-from mindroom.agent_cli.json_io import MAX_ENVELOPE_BYTES, canonical_json, read_json
+from mindroom.agent_cli.json_io import (
+    MAX_ENVELOPE_BYTES,
+    STREAM_SHUTDOWN_LINE,
+    STREAM_SHUTDOWN_QUERY,
+    canonical_json,
+    read_json,
+)
 from mindroom.agent_cli.protocol import parse_operation
 from mindroom.agent_cli.session import (
     CliAuthenticationError,
@@ -162,11 +168,22 @@ async def stream_call(request: Request, call_id: str) -> Response:
     """Stream one owned call's command output to its only reader as it arrives, then the call's receipt.
 
     One JSON object per line. The reader sets the pace: MindRoom holds a few frames, and the command waits to
-    write more. A reader that leaves cancels the call.
+    write more. A reader that leaves cancels the call, unless shutdown hands it back to the owner.
     """
     owner = _owner(request)
+
+    def authorized() -> bool:
+        try:
+            return _owner(request) is owner
+        except HTTPException:
+            return False
+
     try:
-        frames = owner.stream_call(str(UUID(call_id)), window=request.headers.get(AGENT_CLI_WINDOW_HEADER))
+        frames = owner.stream_call(
+            str(UUID(call_id)),
+            window=request.headers.get(AGENT_CLI_WINDOW_HEADER),
+            authorize_drain=authorized if request.query_params.get(STREAM_SHUTDOWN_QUERY) == "1" else None,
+        )
     except CliCallConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
     except (CliAuthenticationError, ValueError):
@@ -175,12 +192,13 @@ async def stream_call(request: Request, call_id: str) -> Response:
     async def lines() -> AsyncIterator[bytes]:
         async with aclosing(frames):
             async for frame in frames:
-                try:
-                    _owner(request)
-                except HTTPException:
-                    # A grant that expired or was revoked while the stream waited reads nothing more.
+                if frame is None:
+                    # The owner rechecked authority before selecting this non-worker control.
+                    yield STREAM_SHUTDOWN_LINE
+                elif not authorized():
                     return
-                yield canonical_json(frame).encode() + b"\n"
+                else:
+                    yield canonical_json(frame).encode() + b"\n"
 
     # Proxies must pass each line on as it comes instead of collecting the response.
     headers = {"X-Accel-Buffering": "no", "Cache-Control": "no-store"}

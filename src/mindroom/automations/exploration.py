@@ -98,7 +98,7 @@ def _collect_leads(
             # An updated conversation's earlier turns were listed by an earlier run.
             if run.status != RunStatus.completed or seq <= start:
                 continue
-            for execution in run.tools or []:
+            for execution in run.editable_tools():
                 if not is_evidence(execution):
                     continue
                 key = (execution.tool_name, tool_arguments(execution)[:_MAX_ARGUMENT_CHARS])

@@ -15,7 +15,7 @@ nodeSelector: {}
 tolerations: []
 affinity: {}
 
-# Both images run as an unprivileged user with a read-only root filesystem.
+# Containers run as an unprivileged user with a read-only root filesystem.
 podSecurityContext:
   runAsNonRoot: true
   runAsUser: 65534
@@ -73,16 +73,19 @@ livekit:
 
 auth:
   image:
-    repository: ghcr.io/mindroom-ai/lk-jwt-service
-    # Pin a sha-<commit> tag or digest for reproducible production deployments.
-    tag: latest
+    repository: ghcr.io/element-hq/lk-jwt-service
+    tag: "0.11.0"
     digest: ""
-    pullPolicy: Always
+    pullPolicy: IfNotPresent
   # Public LiveKit WebSocket URL returned to clients with each token, for example wss://matrix.example.com/livekit/sfu. Required.
   livekitUrl: ""
-  # Matrix server names whose users may create calls, for example [example.com]. Required.
-  # Users from other homeservers can only join calls that already exist.
-  fullAccessHomeservers: []
+  # Local Matrix server name, for example example.com. Required.
+  hsServerName: ""
+  appserviceRegistration:
+    # A Secret in the release namespace holding the issuer's Matrix application-service registration. Required.
+    existingSecret: ""
+    key: registration.yaml
+  # ClusterIP Service port for the issuer or, in local-only mode, the gate.
   port: 8080
   # LIVEKIT_LOG_LEVEL: debug, info, warn, or error. The service writes every log line to stderr and logs each health
   # probe at info, so warn keeps probes out of logs that collectors read as errors.
@@ -95,6 +98,17 @@ auth:
       memory: 256Mi
   # Raw Kubernetes EnvVar entries appended to the authorization service container, for example LIVEKIT_CS_API_URL_OVERRIDES.
   extraEnv: []
+  localOnly:
+    # Reject users from other homeservers instead of allowing them to listen to existing calls.
+    enabled: false
+    # Full image reference for a compatible livekit-local-issuer gate; required when enabled.
+    image: ""
+    resources:
+      requests:
+        cpu: 10m
+        memory: 16Mi
+      limits:
+        memory: 64Mi
 
 networkPolicy:
   enabled: false

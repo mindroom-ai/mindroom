@@ -194,7 +194,7 @@ async def _stamp_goal_start(
             and tool.stop_after_call
             and tool.approval_type == EXPLICIT_CONFIRMATION_APPROVAL_TYPE
             and call.binds_arguments(tool.tool_args)
-            for tool in record.tools or ()
+            for tool in record.editable_tools()
         )
     ):
         if (span := current_span()) is not None:
@@ -653,7 +653,7 @@ class AgentApprovalExecution:
         presentation = CollectedStreamPresentation(
             show_tool_calls=ctx.show_tool_calls,
             response_text=paused_answer.text,
-            tool_trace=with_stored_calls(paused_answer.tool_trace, persisted.tools or ()),
+            tool_trace=with_stored_calls(paused_answer.tool_trace, persisted.editable_tools()),
             track_hidden_tools=True,
             preview_limits=config.defaults.tool_trace_preview.to_limits(),
         )

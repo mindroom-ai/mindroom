@@ -8,14 +8,24 @@ import linecache
 import signal
 import subprocess
 import sys
+import threading
 from email.message import Message
 from io import BytesIO, StringIO, TextIOWrapper
+from unittest.mock import create_autospec
 from urllib.error import HTTPError
 
 import pytest
 
 from mindroom.agent_cli.client import AgentCliClient, AgentCliUnavailableError
-from mindroom.agent_cli.main import _parse_arguments, _read_call_arguments, main
+from mindroom.agent_cli.main import (
+    _OUTPUT_UNREACHABLE_SECONDS,
+    _STDIN_CHUNK_BYTES,
+    _forward_stdin,
+    _parse_arguments,
+    _read_call_arguments,
+    _WorkerSignals,
+    main,
+)
 from mindroom.script_runs.launch_contract import RUN_ID_ENV, digest_arguments
 from mindroom.script_runs.transport import ScriptGatewayTransport
 from mindroom.shell.output import format_shell_completion
@@ -767,6 +777,92 @@ class _Clock:
         return self.now
 
 
+@pytest.mark.parametrize(
+    ("mode", "body", "expected_code"),
+    [
+        ("lost-owner", b'"shutdown-drain"\n', 255),
+        ("signals-parked", b'"shutdown-drain"\n', 255),
+        ("signals-unwinding", b'"shutdown-drain"\n', 255),
+        ("signal-before-marker", b'"shutdown-drain"\n', 143),
+        ("worker-object", b'{"t":"shutdown-drain"}\n{"t":"exit","code":7}\n', 7),
+        ("reported-exit", b'{"t":"exit","code":7}\n"shutdown-drain"\n', 7),
+    ],
+)
+def test_workers_run_waits_only_for_listener_drain(mode, body, expected_code, capsys, monkeypatch) -> None:
+    """Close the stream before parking, with no new requests or early exit on graceful signals."""
+
+    class DrainResponse(FakeHTTPResponse):
+        def readline(self, size: int | None = -1, /) -> bytes:
+            if mode == "signal-before-marker":
+                signal.raise_signal(signal.SIGTERM)
+            return super().readline(size)
+
+        def close(self) -> None:
+            if self.closed:
+                return
+            super().close()
+            if mode == "signals-unwinding":
+                signal.raise_signal(signal.SIGTERM)
+                signal.raise_signal(signal.SIGTERM)
+
+    response = DrainResponse(body)
+    requests: list[str] = []
+    waits: list[float] = []
+
+    def exchange(_client, _connection, route: str, data: bytes | None, *, timeout: float) -> FakeHTTPResponse:
+        del timeout
+        requests.append(route)
+        return FakeHTTPResponse(b'{"status":"running"}') if data is not None else response
+
+    def wait(seconds: float) -> None:
+        assert response.closed
+        waits.append(seconds)
+        if mode == "signals-parked":
+            signal.raise_signal(signal.SIGTERM)
+            signal.raise_signal(signal.SIGTERM)
+
+    monkeypatch.setenv("MINDROOM_AGENT_CLI_URL", "http://primary:8765")
+    monkeypatch.setenv("MINDROOM_AGENT_CLI_TOKEN", "test-grant")
+    monkeypatch.setattr(AgentCliClient, "_exchange", exchange)
+    monkeypatch.setattr("mindroom.agent_cli.main.time.sleep", wait)
+    monkeypatch.setattr("mindroom.agent_cli.main._discard_stdout", lambda: None)
+
+    assert main(["workers", "run", "w", "--timeout", "1", "--", "true"]) == expected_code
+    expected_routes = ["operations", "stream?shutdown_drain=1"]
+    if mode == "signal-before-marker":
+        expected_routes.append("cancel")
+    assert [route.rsplit("/", 1)[-1] for route in requests] == expected_routes
+    assert waits == ([_OUTPUT_UNREACHABLE_SECONDS] if expected_code == 255 else [])
+    assert ("released the command's output stream during shutdown" in capsys.readouterr().err) == bool(waits)
+
+
+@pytest.mark.parametrize("refused", [False, True], ids=["late-open", "late-refusal"])
+def test_worker_stdin_stops_at_drain_during_a_post(refused, tmp_path, monkeypatch) -> None:
+    """A POST still in flight at handoff must not cause another local read or cancel."""
+    signals = _WorkerSignals()
+    client = create_autospec(AgentCliClient, instance=True)
+    refusals: list[str] = []
+
+    def finish_post(*_args: object, **_kwargs: object) -> dict[str, object]:
+        signals.drain()
+        if refused:
+            msg = "stdin refused"
+            raise ValueError(msg)
+        return {"open": True}
+
+    client.stdin.side_effect = finish_post
+    first, remaining = b"a" * _STDIN_CHUNK_BYTES, b"leave this unread"
+    source = tmp_path / "stdin"
+    source.write_bytes(first + remaining)
+    with source.open("rb", buffering=0) as stdin:
+        monkeypatch.setattr(sys, "stdin", stdin)
+        _forward_stdin(client, "call", threading.Event(), refusals, signals)
+        assert stdin.read() == remaining
+    client.stdin.assert_called_once_with("call", 0, first, eof=False)
+    client.cancel.assert_not_called()
+    assert not refusals
+
+
 def _unreachable_worker_client(
     monkeypatch,
     *,
@@ -798,7 +894,7 @@ def _unreachable_worker_client(
             if fail_submission:
                 raise TimeoutError
             return FakeHTTPResponse(b'{"status":"running"}')
-        assert route == f"/api/agent-cli/calls/{submissions[0]['call_id']}/stream"
+        assert route == f"/api/agent-cli/calls/{submissions[0]['call_id']}/stream?shutdown_drain=1"
         reads.append(clock.now)
         if failed_reads is None or len(reads) <= failed_reads:
             clock.sleep(min(failed_read_seconds, timeout))

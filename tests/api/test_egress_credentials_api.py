@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import errno
 import json
 import re
 from copy import deepcopy
@@ -31,9 +33,10 @@ from mindroom.config.egress_presets import EGRESS_PRESETS
 from mindroom.config.main import Config
 from mindroom.config.personal_agents import PersonalAgentRoster, PersonalAgentRosterEntry, personal_agent_roster_path
 from mindroom.config.runtime import validate_config_with_runtime
-from mindroom.credentials.manager import CredentialsManager, get_runtime_credentials_manager
+from mindroom.credentials import manager as credential_storage
+from mindroom.credentials.manager import CredentialsManager, get_runtime_credentials_manager, scoped_credentials_path
 from mindroom.credentials.policy import RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY
-from mindroom.egress_broker import oauth_source, secrets
+from mindroom.egress_broker import oauth_source, secrets, user_services
 from mindroom.egress_broker.agent_scope import egress_agent_scope
 from mindroom.egress_broker.audit import AuditLog, AuditRecord
 from mindroom.egress_broker.oauth_source import resolve_oauth_token, shared_worker_oauth
@@ -2615,11 +2618,13 @@ def test_an_own_account_left_by_a_shadowed_delete_never_comes_back(oauth_egress_
     _assert_mine_starts_clean(portal)
 
 
+@pytest.mark.parametrize("failure", ["read", "size"])
 def test_an_own_account_left_by_a_failed_delete_never_comes_back(
     oauth_egress_portal: dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
+    failure: str,
 ) -> None:
-    """A delete whose reset failed after the service was gone leaves the account; ticking the box again starts clean."""
+    """Only a save that passes the read and validation checks removes an orphaned account."""
     portal = oauth_egress_portal
     _put_own_account_service(portal)
     _connect_and_allow(portal, "alice", "personal", "mine", "google_drive")
@@ -2629,8 +2634,25 @@ def test_an_own_account_left_by_a_failed_delete_never_comes_back(
             _delete_service(portal, "alice", "personal", "mine")
     assert _put_service(portal, "alice", "personal", "mine", {"preset": "google_drive"}).status_code == 204
 
+    with monkeypatch.context() as failing:
+        if failure == "read":
+            _block_service_document_reads(portal, failing)
+        else:
+            failing.setattr(user_services, "_MAX_DOCUMENT_BYTES", 1)
+        failed = _put_service(
+            portal,
+            "alice",
+            "personal",
+            "mine",
+            {"preset": "google_drive", "oauth_separate_account": True},
+        )
+    if failure == "read":
+        _assert_editor_storage_unavailable(failed)
+    else:
+        assert failed.status_code == 422, failed.text
+    own = oauth_source.separate_account_provider(portal["providers"]["google_drive"], "mine")
+    assert _stored_connection(portal, "@alice:example.org", "personal", own)[0] is True
     _put_own_account_service(portal)
-
     _assert_mine_starts_clean(portal)
 
 
@@ -3447,6 +3469,31 @@ def test_user_services_are_loaded_off_the_event_loop(
     assert not any(on_loop)
 
 
+@pytest.mark.parametrize("create_only", [True, False], ids=["add", "edit"])
+def test_unscoped_editor_preserves_seeded_services_and_keys(
+    unscoped_portal: dict[str, Any],
+    *,
+    create_only: bool,
+) -> None:
+    """A declared service is already present even when the scope has no saved document."""
+    portal = unscoped_portal
+    entries = {"notes": _NOTES, "sibling": {"preset": "openai"}}
+    seed = {"service": "egress__services", "credentials": {"services": {"value": entries}}}
+    _restart_with_env(portal, MINDROOM_CREDENTIAL_SEEDS_JSON=json.dumps(seed))
+    manager = get_runtime_credentials_manager(portal["paths"])
+    secrets.save_secret(manager, None, "notes", "invented-seed-key")
+    body = {**_NOTES, "description": "Edited notes"}
+    headers = {**portal["headers"]["bob"], **({"If-None-Match": "*"} if create_only else {})}
+
+    saved = portal["client"].put(_service_url("unscoped_dev", "notes"), json=body, headers=headers)
+
+    assert secrets.load_secret(manager, None, "notes") == "invented-seed-key"
+    assert manager.read_saved_credentials("egress__services") == (
+        None if create_only else {"services": {**entries, "notes": body}}
+    )
+    assert saved.status_code == (412 if create_only else 204), saved.text
+
+
 def test_adding_a_service_never_replaces_one_of_the_same_name(egress_portal: dict[str, Any]) -> None:
     """An Add (`If-None-Match: *`) is refused for a name the scope has, which keeps its rules and key; an edit replaces."""
     portal = egress_portal
@@ -3489,6 +3536,98 @@ def test_an_add_of_any_stored_name_is_a_412_before_anything_changes(
     assert (
         secrets.load_secret(get_runtime_credentials_manager(portal["paths"]), _scope_target(portal), "notes") == "kept"
     )
+
+
+def _service_document_path(portal: dict[str, Any]) -> Path:
+    return scoped_credentials_path(
+        "egress__services",
+        credentials_manager=get_runtime_credentials_manager(portal["paths"]),
+        worker_target=_scope_target(portal),
+    )
+
+
+def _block_service_document_reads(
+    portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    allow_snapshot: bool = False,
+) -> None:
+    document = _service_document_path(portal)
+    read = credential_storage._read_credentials_payload
+
+    def unavailable(path: Path) -> bytes | None:
+        nonlocal allow_snapshot
+        if path == document:
+            if not allow_snapshot:
+                msg = "internal-store-detail"
+                raise OSError(errno.EIO, msg, path)
+            allow_snapshot = False
+        return read(path)
+
+    monkeypatch.setattr(credential_storage, "_read_credentials_payload", unavailable)
+
+
+def _assert_editor_storage_unavailable(response: httpx.Response) -> None:
+    assert response.status_code == 503, response.text
+    assert "internal-store-detail" not in response.text
+    assert response.headers["cache-control"] == "private, no-store"
+    assert response.headers["referrer-policy"] == "no-referrer"
+
+
+@pytest.mark.parametrize("action", ["add", "edit", "toggle", "restrict", "restrict-encrypted"])
+def test_service_editor_recovers_with_one_readable_snapshot(
+    egress_portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+) -> None:
+    """A first-read EIO leaves everything intact; retry needs only one usable snapshot and resets keys before publish."""
+    portal = egress_portal
+    if action == "restrict-encrypted":
+        invented_key = base64.urlsafe_b64encode(b"x" * 32).decode("ascii")
+        _restart_with_env(portal, MINDROOM_CREDENTIALS_ENCRYPTION_KEY=invented_key)
+    entries = {"sibling": {"preset": "openai"}}
+    if action != "add":
+        entries["notes"] = _NOTES
+    _store_raw_entries(portal, entries)
+    manager, target = get_runtime_credentials_manager(portal["paths"]), _scope_target(portal)
+    secrets.save_secret(manager, target, "notes", "invented-notes-key")
+    headers, url = portal["headers"]["alice"], _service_url("personal", "notes")
+    body = updated = {**_NOTES, "description": "Updated notes"}
+    reset_key = action == "add" or action.startswith("restrict")
+    if action == "add":
+        headers = {**headers, "If-None-Match": "*"}
+    elif action == "toggle":
+        url += "/enabled"
+        body, updated = {"enabled": False}, {**_NOTES, "enabled": False}
+    elif action.startswith("restrict"):
+        body = updated = {"restrict_only": True, "rules": [{"host": "api.notes.example.com"}]}
+    document = _service_document_path(portal)
+    key = secrets.egress_key_path(manager, target, "notes")
+    client = TestClient(main.app, base_url="https://portal.example.org", raise_server_exceptions=False)
+
+    with monkeypatch.context() as failing:
+        _block_service_document_reads(portal, failing)
+        failed = client.put(url, json=body, headers=headers)
+    _assert_editor_storage_unavailable(failed)
+    assert secrets.load_egress_document(manager, target, "egress__services") == {"services": entries}
+    assert secrets.load_secret(manager, target, "notes") == "invented-notes-key"
+
+    publish = credential_storage._atomic_write_private_file
+
+    def publish_snapshot(path: Path, payload: bytes) -> None:
+        if path == document:
+            assert key.is_file() is not reset_key, "key cleanup must precede publication"
+        publish(path, payload)
+
+    with monkeypatch.context() as recovering:
+        _block_service_document_reads(portal, recovering, allow_snapshot=True)
+        recovering.setattr(credential_storage, "_atomic_write_private_file", publish_snapshot)
+        retried = client.put(url, json=body, headers=headers)
+    assert retried.status_code == 204, retried.text
+    assert secrets.load_egress_document(manager, target, "egress__services") == {
+        "services": {**entries, "notes": updated},
+    }
+    assert secrets.load_secret(manager, target, "notes") == (None if reset_key else "invented-notes-key")
 
 
 # --- Inactive entries ---

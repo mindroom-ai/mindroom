@@ -23,6 +23,8 @@ from mindroom.agent_cli.json_io import (
     MAX_ENVELOPE_BYTES,
     MAX_LONG_POLL_SECONDS,
     MAX_RAW_RESULT_BYTES,
+    STREAM_SHUTDOWN_LINE,
+    STREAM_SHUTDOWN_QUERY,
     canonical_json,
     read_json,
 )
@@ -191,10 +193,15 @@ class AgentCliClient:
             headers[AGENT_CLI_WINDOW_HEADER] = self._window
         return headers
 
-    def stream(self, call_id: str) -> Iterator[dict[str, object]]:
-        """Yield a streamed call's frames as they arrive: one JSON object per line, the last one its receipt."""
-        with self._response(f"/api/agent-cli/calls/{UUID(call_id)}/stream", pooled=False) as response:
+    def stream(self, call_id: str) -> Iterator[dict[str, object] | None]:
+        """Yield frames through the receipt, or None for a listener handoff before closing the response."""
+        route = f"/api/agent-cli/calls/{UUID(call_id)}/stream?{STREAM_SHUTDOWN_QUERY}=1"
+        with self._response(route, pooled=False) as response:
             while line := response.readline(MAX_ENVELOPE_BYTES + 2):
+                if line == STREAM_SHUTDOWN_LINE:
+                    # The relay must commit to drain while the HTTP response is still open.
+                    yield None
+                    return
                 yield _envelope(line.rstrip(b"\n"))
 
     def _request(

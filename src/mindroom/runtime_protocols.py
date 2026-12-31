@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Mapping
+    from contextlib import AbstractAsyncContextManager, AbstractContextManager
 
     import nio
 
@@ -32,7 +33,9 @@ if TYPE_CHECKING:
     from mindroom.response_admission import ResponseAdmissionGate
     from mindroom.scheduling.runtime import ScheduledTaskRuntime
     from mindroom.skill_learning.runner import SkillReviewRunner
+    from mindroom.tool_jobs.execution_authority import JobCall
     from mindroom.tool_system.plugins import PluginReloadResult
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.workflow_runs.engine import WorkflowEngine
 
 __all__ = [
@@ -65,6 +68,18 @@ class OrchestratorRuntime(SupportsRunningState, Protocol):
     def effective_policy_config(self) -> Config: ...  # noqa: D102
 
     def applied_config(self) -> Config: ...  # noqa: D102
+
+    def hold_published_config(self, runtime_paths: RuntimePaths) -> AbstractContextManager[Config]:
+        """Hold the embedded API's published config for a synchronous Agent Keys operation."""
+        ...
+
+    def hold_agent_keys_edit_config(self) -> AbstractAsyncContextManager[None]:
+        """Serialize approved Agent Keys writes, refusing rather than waiting behind a config update."""
+        ...
+
+    def authorize_retained_tool_call(self, config: Config, owner: ToolExecutionIdentity, call: JobCall) -> None:
+        """Recheck the call's exact grant against the supplied policy without reading another config."""
+        ...
 
     @property
     def runtime_paths(self) -> RuntimePaths: ...  # noqa: D102

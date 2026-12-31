@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+from contextlib import contextmanager
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Annotated, Any
 
@@ -33,7 +34,6 @@ from mindroom.api.egress_status import (
     ADMIN_KEY_REFUSAL,
     AgentKeysScope,
     AuditLogsResponse,
-    EgressRuleSummary,
     EgressSourceStatus,
     GitHubAppRepositories,
     OAuthReuseRequest,
@@ -52,7 +52,6 @@ from mindroom.api.egress_status import (
     require_access_offered,
     require_egress_broker_enabled,
     resolve_agent_keys_scope,
-    rule_summaries,
     service_oauth_provider,
 )
 from mindroom.config.egress_broker import EgressService
@@ -63,6 +62,7 @@ from mindroom.egress_broker.agent_scope import EgressAgentScope, egress_agent_sc
 from mindroom.egress_broker.key_access import egress_key_access
 from mindroom.egress_broker.oauth_reuse import set_oauth_reuse
 from mindroom.egress_broker.oauth_source import broker_credential_context
+from mindroom.egress_broker.rule_summaries import EgressRuleSummary, rule_summaries
 from mindroom.egress_broker.secrets import delete_secret, save_secret
 from mindroom.egress_broker.service import active_audit_log
 from mindroom.egress_broker.user_services import (
@@ -70,14 +70,12 @@ from mindroom.egress_broker.user_services import (
     InactiveUserService,
     ServiceSource,
     UserServiceConflictError,
-    consistent_read,
+    UserServicesUnavailableError,
     delete_user_service,
     inactive_user_services,
-    load_authored_user_service,
     load_user_services,
-    save_user_service,
     service_source,
-    stored_user_service_names,
+    user_service_editor,
     user_service_hosts_error,
 )
 from mindroom.oauth.credential_lifecycle import reset_oauth_credentials_blocking, resolve_oauth_credential_context
@@ -85,12 +83,13 @@ from mindroom.requester_identity import resolve_human_requester_alias
 from mindroom.tool_system.plugins import config_plugins
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Collection
+    from collections.abc import Awaitable, Callable, Collection, Iterator
 
     from mindroom.config.agent import AgentConfig
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.egress_broker.secrets import OAuthAccess, OAuthStatus
+    from mindroom.egress_broker.user_services import UserServiceEditor
     from mindroom.oauth.providers import OAuthProvider
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
@@ -613,16 +612,15 @@ def _check_service_policy(agent: AgentKeysScope, service: EgressService) -> Coll
     return providers.keys()
 
 
-def _save_service(agent: AgentKeysScope, name: str, service: EgressService, providers: Collection[str]) -> None:
+@contextmanager
+def _service_edit(agent: AgentKeysScope, name: str) -> Iterator[UserServiceEditor]:
+    """Translate editor storage and validation errors without exposing read failures."""
+    config_services = agent.config.egress_broker.services
     try:
-        save_user_service(
-            agent.manager,
-            agent.target,
-            name,
-            service,
-            config_services=agent.config.egress_broker.services,
-            oauth_providers=providers,
-        )
+        with user_service_editor(agent.manager, agent.target, name, config_services=config_services) as editor:
+            yield editor
+    except UserServicesUnavailableError as exc:
+        raise HTTPException(503, str(exc), headers=CONNECTIONS_HEADERS) from exc
     except ValueError as exc:
         raise _unprocessable(str(exc)) from exc
 
@@ -664,6 +662,7 @@ def put_user_service(
     one on a shared or unscoped agent, or one whose rules leave its provider's preset hosts, a service's own account of a
     requester-scoped provider (GitHub, built-in Atlassian), or rules on hosts that `unmatched_hosts: deny` keeps closed.
     An Add of a name the scope already has is a 412, so it never takes over that service's key.
+    Returns 503 if the stored services cannot be read.
     """
     _require_egress_mutation(request)
     agent = _resolve_service_editor(request, requester_id, agent_name)
@@ -672,20 +671,18 @@ def put_user_service(
     service = _parse_user_service(body)
     providers = _check_service_policy(agent, service)
     # No other service write lands between an Add's check of the name, the account cleanup, and the save.
-    with consistent_read():
-        if if_none_match == "*" and name in stored_user_service_names(agent.manager, agent.target):
+    with _service_edit(agent, name) as editor:
+        if if_none_match == "*" and editor.exists:
             raise HTTPException(412, "You already have a service with this name", headers=CONNECTIONS_HEADERS)
-        stored = load_user_services(agent.manager, agent.target).get(name)
+        stored = editor.current()
         if stored is not None and not stored.enabled:
             raise HTTPException(409, "Enable this service before editing it", headers=CONNECTIONS_HEADERS)
-        same_own_account = (
+        editor.stage(service, providers)
+        if service.oauth_separate_account and not (
             stored is not None and stored.oauth_separate_account and stored.oauth_provider == service.oauth_provider
-        )
-        if service.oauth_separate_account and not same_own_account:
-            # A delete that could not remove an own account, such as one while a config service shadowed the name,
-            # left it behind; it goes before the service can use it.
+        ):
+            # An account left by an earlier delete must go before the new service can use it.
             _remove_account(request, agent, name, service, by=requester_id)
-        _save_service(agent, name, service, providers)
     if (
         stored is not None
         and stored.oauth_separate_account
@@ -710,25 +707,25 @@ def put_user_service_enabled(
 
     Returns 409 for a config service name and 422 for an invalid body or stored service, a size limit, or an
     attempt to enable a service that no longer meets the host or credential policy.
+    Returns 503 if the stored services cannot be read.
     """
     _require_egress_mutation(request)
     agent = _resolve_service_editor(request, requester_id, agent_name)
     if name in agent.config.egress_broker.services:
         raise HTTPException(409, str(UserServiceConflictError(name)), headers=CONNECTIONS_HEADERS)
-    with consistent_read():
+    with _service_edit(agent, name) as editor:
         try:
-            stored = load_authored_user_service(agent.manager, agent.target, name)
+            service = editor.current(authored=True)
         except ValueError as exc:
             msg = "The stored service is invalid"
             raise _unprocessable(msg) from exc
-        if stored is None:
+        if service is None:
             raise HTTPException(404, "Service is not a service of your own", headers=CONNECTIONS_HEADERS)
-        _, service = stored
         if service.enabled == body.enabled:
             return
         updated = service.model_copy(update={"enabled": body.enabled})
         providers = _check_service_policy(agent, updated) if body.enabled else ()
-        _save_service(agent, name, updated, providers)
+        editor.stage(updated, providers)
 
 
 @router.delete("/agents/{agent_name}/services/{name}", status_code=204)

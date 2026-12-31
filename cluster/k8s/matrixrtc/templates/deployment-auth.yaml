@@ -1,3 +1,9 @@
+{{- $auth := .Values.auth -}}
+{{- $localOnly := $auth.localOnly.enabled -}}
+{{- $issuerPort := include "mindroom-matrixrtc.issuerLoopbackPort" . -}}
+{{- $issuerHealthcheck := list "/lk-jwt-service-healthcheck" | toJson -}}
+{{- $registrationDir := "/etc/matrixrtc/appservice" -}}
+{{- $registrationFile := "registration.yaml" -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -7,6 +13,10 @@ metadata:
     app.kubernetes.io/component: auth
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
+    # Clear the previous Deployment's defaulted RollingUpdate settings on upgrade.
+    rollingUpdate: null
   selector:
     matchLabels:
       {{- include "mindroom-matrixrtc.selectorLabels" (dict "root" $ "component" "auth") | nindent 6 }}
@@ -23,13 +33,18 @@ spec:
       {{- end }}
     spec:
       {{- include "mindroom-matrixrtc.podSpecCommon" . | nindent 6 }}
+      terminationGracePeriodSeconds: {{ ternary 15 30 $localOnly }}
+      {{- if $localOnly }}
+      initContainers:
+      {{- else }}
       containers:
+      {{- end }}
         - name: auth
-          image: {{ include "mindroom-matrixrtc.image" (dict "root" $ "image" .Values.auth.image) | quote }}
-          imagePullPolicy: {{ .Values.auth.image.pullPolicy }}
+          image: {{ include "mindroom-matrixrtc.image" (dict "root" $ "image" $auth.image) | quote }}
+          imagePullPolicy: {{ $auth.image.pullPolicy }}
           env:
             - name: LIVEKIT_URL
-              value: {{ .Values.auth.livekitUrl | quote }}
+              value: {{ $auth.livekitUrl | quote }}
             - name: LIVEKIT_KEY
               valueFrom:
                 secretKeyRef:
@@ -40,33 +55,79 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.keys.existingSecret | quote }}
                   key: {{ .Values.keys.apiSecretKey | quote }}
-            - name: LIVEKIT_FULL_ACCESS_HOMESERVERS
-              value: {{ join "," .Values.auth.fullAccessHomeservers | quote }}
+            - name: LIVEKIT_HS_SERVER_NAME
+              value: {{ $auth.hsServerName | quote }}
+            - name: LIVEKIT_AS_REGISTRATION_FILE
+              value: {{ printf "%s/%s" $registrationDir $registrationFile | quote }}
+            - name: LIVEKIT_CAN_UPDATE_OWN_METADATA
+              value: "true"
             - name: LIVEKIT_JWT_BIND
-              value: {{ printf ":%v" .Values.auth.port | quote }}
+              value: {{ ternary (printf "127.0.0.1:%s" $issuerPort) (printf ":%v" $auth.port) $localOnly | quote }}
             - name: LIVEKIT_LOG_LEVEL
-              value: {{ .Values.auth.logLevel | quote }}
-            {{- with .Values.auth.extraEnv }}
+              value: {{ $auth.logLevel | quote }}
+            {{- with $auth.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
-          ports:
-            - name: http
-              containerPort: {{ .Values.auth.port }}
-              protocol: TCP
-          readinessProbe:
-            httpGet:
-              path: /healthz
-              port: http
-            periodSeconds: 10
+          {{- if $localOnly }}
+          restartPolicy: Always
+          startupProbe:
+            exec:
+              command: {{ $issuerHealthcheck }}
+            periodSeconds: 2
+            failureThreshold: 30
+          {{- else }}
+          {{- include "mindroom-matrixrtc.authHTTP" . | nindent 10 }}
+          {{- end }}
           livenessProbe:
+            {{- if $localOnly }}
+            exec:
+              command: {{ $issuerHealthcheck }}
+            {{- else }}
             httpGet:
               path: /healthz
               port: http
+            {{- end }}
             initialDelaySeconds: 20
             periodSeconds: 30
           resources:
-            {{- toYaml .Values.auth.resources | nindent 12 }}
+            {{- toYaml $auth.resources | nindent 12 }}
           {{- with .Values.securityContext }}
           securityContext:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+          volumeMounts:
+            - name: appservice-registration
+              mountPath: {{ $registrationDir }}
+              readOnly: true
+      {{- if $localOnly }}
+      containers:
+        - name: local-only
+          image: {{ $auth.localOnly.image | quote }}
+          args:
+            - --server-name
+            - {{ $auth.hsServerName | quote }}
+            - --port
+            - {{ $auth.port | quote }}
+            - --issuer-port
+            - {{ $issuerPort | quote }}
+          {{- include "mindroom-matrixrtc.authHTTP" . | nindent 10 }}
+          # Readiness checks the issuer through the gate; liveness must not restart the gate when the issuer is down.
+          livenessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: 20
+            periodSeconds: 30
+          resources:
+            {{- toYaml $auth.localOnly.resources | nindent 12 }}
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      {{- end }}
+      volumes:
+        - name: appservice-registration
+          secret:
+            secretName: {{ $auth.appserviceRegistration.existingSecret | quote }}
+            items:
+              - key: {{ $auth.appserviceRegistration.key | quote }}
+                path: {{ $registrationFile }}

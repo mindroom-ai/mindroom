@@ -37,7 +37,7 @@ from mindroom.agent_loop.tools import (
     skip_later_stages,
     tool_result_message,
 )
-from mindroom.background_tasks import wait_for_future_until_complete
+from mindroom.background_tasks import run_coroutine_until_complete, wait_for_future_until_complete
 from mindroom.llm.errors import (
     ContextWindowExceeded,
     ModelOutputLimitError,
@@ -68,7 +68,14 @@ from mindroom.llm.provider import (
     commits_attempt,
 )
 from mindroom.llm.request_identity import RequestDigestMemo, request_prefixes
-from mindroom.llm.runs import RUN_LOOP_STOP_DETAIL, RUN_LOOP_STOP_REASON, RunRecord, RunRequirement, joined_texts
+from mindroom.llm.runs import (
+    RUN_LOOP_STOP_DETAIL,
+    RUN_LOOP_STOP_REASON,
+    RunRecord,
+    RunRequirement,
+    SettledTool,
+    joined_texts,
+)
 from mindroom.logging_config import get_logger
 from mindroom.native_compaction import native_replay
 from mindroom.tool_system.context_bound_streams import closing_async_stream
@@ -622,16 +629,30 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
         results_unsent = record.model_calls == calls_at_last_answer
         if results_unsent and continuation is not None and continuation.notice is not None:
             messages[:] = [message for message in messages if message is not continuation.notice]
-        if hooks.on_loop_end is not None:
-            hooks.on_loop_end(
-                messages,
-                record,
-                run,
-                paused=completed and progress.paused,
-                interrupted=not completed or stop_reason == "interrupted",
-                results_unsent=results_unsent,
-            )
+        try:
+            if any(isinstance(tool, SettledTool) for tool in record.tools or ()):
+                await run_coroutine_until_complete(_restore_tool_executions(record))
+        except asyncio.CancelledError:
+            # Restoration drains before propagating Stop, but the run will no longer be saved as paused.
+            completed = False
+            raise
+        finally:
+            if hooks.on_loop_end is not None:
+                hooks.on_loop_end(
+                    messages,
+                    record,
+                    run,
+                    paused=completed and progress.paused,
+                    interrupted=not completed or stop_reason == "interrupted",
+                    results_unsent=results_unsent,
+                )
     yield LoopEnded(paused=progress.paused, stop_reason=stop_reason)
+
+
+async def _restore_tool_executions(record: AnyRunRecord) -> None:
+    tools = record.tools
+    assert tools is not None
+    tools[:] = await asyncio.to_thread(record.editable_tools)
 
 
 async def _accept_response(

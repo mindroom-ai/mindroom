@@ -485,10 +485,10 @@ class ToolJobRuntimeCoordinator:
                 _refuse_execution(owner, tool, constructed_toolkit=None, reason="detached_authority_unavailable")
             # The API can publish a save before the coordinator applies it. Neither snapshot may override a denial.
             if live is not config:
-                self._authorize_execution_for_config(live, owner, tool, arguments)
-        self._authorize_execution_for_config(config, owner, tool, arguments)
+                self.authorize_execution_for_config(live, owner, tool, arguments)
+        self.authorize_execution_for_config(config, owner, tool, arguments)
 
-    def _authorize_execution_for_config(
+    def authorize_execution_for_config(
         self,
         config: Config,
         owner: ToolExecutionIdentity,

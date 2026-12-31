@@ -150,11 +150,11 @@ def test_workers_run_handles_a_truncated_chunked_stream_without_resubmitting(
     output = capsys.readouterr()
     if status == 200:
         assert exit_code == 0
-        assert polled == [f"/api/agent-cli/calls/{call_id}/stream"] * 2
+        assert polled == [f"/api/agent-cli/calls/{call_id}/stream?shutdown_drain=1"] * 2
         assert (output.out, output.err) == ("shard ok\n", "")
     else:
         assert exit_code == 255
-        assert polled == [f"/api/agent-cli/calls/{call_id}/stream"]
+        assert polled == [f"/api/agent-cli/calls/{call_id}/stream?shutdown_drain=1"]
         assert "Agent CLI request was rejected" in output.err
 
 

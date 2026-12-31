@@ -73,7 +73,7 @@ from mindroom.llm.messages import (
 )
 from mindroom.llm.provider import TextDelta, ToolCallReady, TurnCompleted, UsageReported
 from mindroom.llm.request_identity import request_prefixes
-from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
+from mindroom.llm.runs import RunRecord, RunStatus, SettledTool, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import MessageMetrics, ProviderCall, RunMetrics
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption, restore_owner_run
 from mindroom.providers.anthropic.wire import format_claude_messages
@@ -91,6 +91,7 @@ from mindroom.run_metadata_keys import (
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage import store as store_module
 from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.session_storage.postgres_backend import PostgresBackend, StoreKey
 from mindroom.session_storage.store import ConversationStore, persist_to
 from mindroom.session_storage.summary_rows import Fold, StoredPrefixProof, append_summary
 from mindroom.tool_system.events import ToolTraceEntry
@@ -100,7 +101,7 @@ from mindroom.usage.storage import run_usage_snapshot
 from tests.access_schema_support import with_responder_access
 from tests.agent_loop.helpers import add, collect, context, gated, run_loop, spec, toolkit
 from tests.delegation_helpers import ScriptedAgents, _runtime_paths, inline_delegation_config, respond
-from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, raw_tool_call, tool_call, usage
 from tests.history_helpers import compact_runs
 from tests.identity_helpers import entity_ids
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
@@ -113,6 +114,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_loop.model_loop import LoopState, TextContinuation
+    from mindroom.agent_loop.tools import PlannedCall
     from mindroom.hooks.context import ToolBeforeBatchContext
     from mindroom.llm.provider import ModelRequest
     from mindroom.llm.runs import AnyRunRecord
@@ -664,6 +666,238 @@ async def test_parallel_results_keep_separate_checkpoints_during_a_write(
     assert results == [[None, None, None], [payload, None, None], [payload, payload, None]]
     assert [image.content for image in media] == [b"picture"]
     assert digest.call_args_list.count(call(payload)) == 1
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_converts_an_early_settled_execution_only_once(  # noqa: PLR0915 - conversion and ownership checks at the same barriers
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Later dispatch barriers still save the run, without encoding the first result again."""
+    config = _config(tmp_path)
+    store = _store(config)
+    session = new_scope_session(session_id=_SESSION, scope=_SCOPE)
+    checkpoints = []
+    dispatched = []
+    loop_thread = threading.get_ident()
+    args = {"names": ["first", "réçu"]}
+    payload = "réçu " * 4096
+    receipts = {"first": payload, "second": payload.encode().decode()}  # Equal output from distinct strings.
+
+    async def read(request: dict[str, list[str]]) -> str:
+        """Return the requested receipt."""
+        name = request["names"][0]
+        return receipts.get(name, name)
+
+    async def saved(run: AnyRunRecord) -> None:
+        stored = await asyncio.to_thread(_store(config).get_run, run.run_id)
+        assert stored is not None
+        checkpoints.append([tool.result for tool in stored.tools or ()])
+
+    conversions = 0
+    metadata_digests = 0
+    payload_digests = 0
+    to_dict = ToolExecution.to_dict
+    digest = store_module._digest
+
+    def count_conversion(tool: ToolExecution) -> dict[str, Any]:
+        nonlocal conversions
+        if tool.tool_call_id == "first" and tool.result == payload:
+            assert threading.get_ident() != loop_thread
+            conversions += 1
+        return to_dict(tool)
+
+    def count_digest(text: str) -> bytes:
+        nonlocal metadata_digests, payload_digests
+        assert threading.get_ident() != loop_thread
+        payload_digests += text == payload
+        if '"tool_call_id": "first"' in text and '"result": null' in text:
+            metadata_digests += 1
+        return digest(text)
+
+    monkeypatch.setattr(ToolExecution, "to_dict", count_conversion)
+    monkeypatch.setattr(store_module, "_digest", count_digest)
+    checkpoint = checkpoint_hooks(RunStorage(store, session, _SCOPE), on_saved=saved)
+    assert checkpoint is not None
+
+    async def dispatch(state: LoopState, planned: Sequence[PlannedCall]) -> None:
+        [call] = planned
+        if not dispatched:
+            call.execution.worker_approval_options = {"names": ["original"]}
+        elif call.execution.tool_call_id == "second":
+            [first] = dispatched
+            first.tool_args["request"]["names"].append("old dispatcher")
+            first.worker_approval_options["names"].append("old dispatcher")
+            session.runs[0].tools[0].tool_args["request"]["names"].append("old mirror")
+        dispatched.append(call.execution)
+        await checkpoint.before_dispatch(state, planned)
+
+    model = ScriptedModel(
+        [
+            calls(tool_call("read", "first", request=args)),
+            calls(tool_call("read", "second", request={"names": ["second"]})),
+            calls(tool_call("read", "last", request={"names": ["last"]})),
+            answer("Done"),
+        ],
+    )
+    _, record = await run_loop(
+        spec(model, toolkit(read)),
+        [Message(role="user", content="Start")],
+        hooks=LoopHooks(
+            before_request=(checkpoint.before_request,),
+            before_dispatch=dispatch,
+            after_partial_dispatch=checkpoint.after_partial_dispatch,
+        ),
+    )
+
+    assert checkpoints == [
+        [None],
+        [payload],
+        [payload, None],
+        [payload, payload],
+        [payload, payload, None],
+        [payload, payload, "last"],
+    ]
+    reopened = _store(config).get_run(record.run_id)
+    assert reopened is not None
+    assert reopened.tools == record.tools
+    assert (conversions, metadata_digests, payload_digests) == (1, 1, 1)
+    first = record.tools[0]
+    assert isinstance(first, ToolExecution)
+    assert first.tool_args == {"request": args}
+    assert first.worker_approval_options == {"names": ["original"]}
+    first.tool_args["request"]["names"].append("returned record")
+    assert session.runs[0].tools[0].tool_args == {"request": args}
+
+
+@pytest.mark.asyncio
+async def test_postgres_checkpoint_encodes_the_large_tool_row_once_before_the_terminal_save(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise both saves' PostgreSQL tool encoder without connecting to a database."""
+    payload = "réçu " * 4096
+    store = ConversationStore(
+        tmp_path / "unused.sqlite3",
+        postgres=Mock(spec=PostgresBackend),
+        store_key=StoreKey("test", "test", "shared_agent", "agent", "code"),
+    )
+    session = new_scope_session(session_id=_SESSION, scope=_SCOPE)
+
+    async def saved(run: AnyRunRecord) -> None:
+        for tool in run.tools or ():
+            if isinstance(tool, SettledTool):
+                assert tool.checkpoint_row is None
+
+    checkpoint = checkpoint_hooks(RunStorage(store, session, _SCOPE), on_saved=saved)
+    assert checkpoint is not None
+    dumps = json.dumps
+    full_encodes = 0
+    loop_thread = threading.get_ident()
+    known = None
+    saves = []
+
+    def count_tool_row(data: object, **kwargs: object) -> str:
+        nonlocal full_encodes
+        if isinstance(data, dict) and data.get("tool_call_id") == "receipt" and data.get("result") == payload:
+            assert threading.get_ident() != loop_thread
+            full_encodes += 1
+        return dumps(data, **kwargs)
+
+    def save(
+        _store: ConversationStore,
+        _session: ConversationSession,
+        data: dict[str, Any],
+        *_: object,
+        **__: object,
+    ) -> SaveOutcome:
+        nonlocal known
+        rows, changed, _trim = store_module._encode_tools(data["tools"], known)
+        known = store_module._saved_rows(1, {}, rows, rev=1)
+        results = [json.loads(text).get("result") for _, text, _ in changed]
+        assert all(result in (None, payload) for result in results)
+        saves.append((data["status"], full_encodes, [result is not None for result in results]))
+        return "written"
+
+    async def read() -> str:
+        """Return a large result."""
+        return payload
+
+    monkeypatch.setattr(json, "dumps", count_tool_row)
+    monkeypatch.setattr(ConversationStore, "_save", save)
+    model = ScriptedModel([calls(tool_call("read", "receipt")), answer("Done")])
+    _, finished = await collect(
+        run_agent(
+            spec(model, toolkit(read)),
+            [Message(role="user", content="Start")],
+            ctx=context(session_id=_SESSION),
+            hooks=LoopHooks(
+                before_request=(checkpoint.before_request,),
+                before_dispatch=checkpoint.before_dispatch,
+                after_partial_dispatch=checkpoint.after_partial_dispatch,
+            ),
+            persist=persist_to(store, session),
+            request_template=EMPTY_REQUEST,
+        ),
+    )
+
+    assert saves == [("CANCELLED", 0, [False]), ("CANCELLED", 1, [True]), ("COMPLETED", 2, [])]
+    [tool] = finished.tools or ()
+    assert isinstance(tool, ToolExecution)
+    assert tool.result == payload
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("arguments", "live", "durable"),
+    [
+        (
+            "{'request': {'values': ('first', 'second')}}",
+            {"values": ("first", "second")},
+            {"values": ["first", "second"]},
+        ),
+        ("{'request': {1: 'first'}}", {1: "first"}, {"1": "first"}),
+    ],
+    ids=["tuple", "integer-key"],
+)
+async def test_checkpoint_preserves_dispatched_python_arguments_in_the_finished_record(
+    tmp_path: Path,
+    arguments: str,
+    live: dict[Any, Any],
+    durable: dict[Any, Any],
+) -> None:
+    """The live record keeps what the tool saw, without changing the existing stored JSON format."""
+    config = _config(tmp_path)
+    session = new_scope_session(session_id=_SESSION, scope=_SCOPE)
+    checkpoint = checkpoint_hooks(RunStorage(_store(config), session, _SCOPE))
+    assert checkpoint is not None
+    dispatched = []
+
+    async def read(request: dict[Any, Any]) -> str:
+        """Record the values the dispatcher used."""
+        dispatched.append(request)
+        return "read"
+
+    model = ScriptedModel([calls(raw_tool_call("read", "literal", arguments)), answer("Done")])
+    _, record = await run_loop(
+        spec(model, toolkit(read)),
+        [Message(role="user", content="Start")],
+        hooks=LoopHooks(
+            before_request=(checkpoint.before_request,),
+            before_dispatch=checkpoint.before_dispatch,
+            after_partial_dispatch=checkpoint.after_partial_dispatch,
+        ),
+    )
+
+    reopened = _store(config).get_run(record.run_id)
+    assert reopened is not None
+    [saved] = reopened.editable_tools()
+    assert saved.result == "read"
+    assert saved.tool_args == {"request": durable}
+    assert dispatched == [live]
+    [finished] = record.tools or ()
+    assert isinstance(finished, ToolExecution)
+    assert finished.tool_args == {"request": dispatched[0]}
 
 
 @pytest.mark.asyncio

@@ -272,7 +272,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
         finally:
             await resources.aclose()
     completed_trace, interrupted_trace = split_interrupted_tool_trace(
-        persisted.tools,
+        persisted.editable_tools(),
         preview_limits=presentation.preview_limits,
     )
     known_ids = {entry.tool_call_id for entry in (*completed_trace, *interrupted_trace)}

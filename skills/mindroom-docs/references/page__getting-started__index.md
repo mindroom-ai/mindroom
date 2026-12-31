@@ -1,11 +1,12 @@
 # Getting Started
 
-This page installs MindRoom and gets a first agent answering in chat.
+This page installs MindRoom and gets a first agent answering in chat or over HTTP.
 Pick one setup:
 
 | Setup | Use when |
 | --- | --- |
 | [Your computer + MindRoom Chat](#recommended-your-computer-mindroom-chat) (recommended) | You want the simplest start: MindRoom runs on your computer, and Matrix and the chat app are hosted at `mindroom.chat` |
+| [Local HTTP API](https://docs.mindroom.chat/cli/#api-without-matrix) | You want to run MindRoom without a Matrix account; see [OpenAI-compatible authentication and example requests](https://docs.mindroom.chat/openai-api/#setup) |
 | [macOS app](https://docs.mindroom.chat/installation/macos-app/) | You want a native app that runs your agents on an Apple silicon Mac, including one-click local models |
 | [Full stack Docker Compose](#full-stack-docker-compose) | You want everything on your own machine: dashboard, Matrix homeserver, and chat app |
 | [Agent-managed NixOS container](#advanced-agent-managed-nixos-container) | You want an agent to manage its own persistent machine while the host controls what it can see |

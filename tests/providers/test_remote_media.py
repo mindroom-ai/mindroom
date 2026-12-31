@@ -195,14 +195,24 @@ async def test_gemini_receives_downloaded_images_and_audio_and_fetches_files_and
 
 
 @pytest.mark.asyncio
-async def test_ollama_receives_downloaded_images(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Ollama takes images only as bytes, so an image a tool returned as a URL is downloaded."""
-    _media_server(monkeypatch, {"https://media.test/generated": httpx.Response(200, content=_PNG)})
+@pytest.mark.parametrize("cdn_url", [None, "https://cdn.test/generated.png"], ids=["direct", "cdn-redirect"])
+async def test_ollama_receives_downloaded_images(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cdn_url: str | None,
+) -> None:
+    """Ollama gets the image bytes whether the URL serves them directly or redirects to a CDN."""
+    url = "https://media.test/generated"
+    responses = {cdn_url or url: httpx.Response(200, content=_PNG)}
+    if cdn_url is not None:
+        responses[url] = httpx.Response(302, headers={"location": cdn_url})
+    downloaded = _media_server(monkeypatch, responses)
     wire = Wire(FAMILIES["ollama"].reply())
-    message = Message(role="user", content="Look", images=[Image(url="https://media.test/generated")])
+    message = Message(role="user", content="Look", images=[Image(url=url)])
 
     await complete(_provider("ollama", tmp_path, wire), ModelRequest(messages=[message]))
 
+    assert [str(request.url) for request in downloaded] == ([url, cdn_url] if cdn_url else [url])
     assert wire.body()["messages"][-1]["images"] == [_b64(_PNG)]
 
 

@@ -8,6 +8,7 @@ import base64
 import hashlib
 import json
 import os
+import shlex
 import signal
 import socket
 import sys
@@ -33,13 +34,18 @@ from mindroom.agent_cli.shell_contract import (
     AGENT_CLI_URL_ENV,
     AGENT_CLI_WINDOW_ENV,
     AGENT_CLI_WINDOW_HEADER,
+    AgentCliShellEnv,
+    current_agent_cli_shell_env,
 )
 from mindroom.api import sandbox_runner
 from mindroom.api.agent_cli import bind_agent_cli_registry, router
+from mindroom.api.listener import LISTENER_SHUTDOWN_GRACE_SECONDS
+from mindroom.cancellation import request_task_cancel
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.script_runs.launch_contract import RUN_ID_ENV
 from mindroom.shell import streaming
+from mindroom.shell.registry import ProcessRegistry
 from mindroom.shell.streaming import stream_command as streaming_stream_command
 from mindroom.tool_system import sandbox_proxy, worker_proxy_client
 from mindroom.tool_system.runtime_context import CallOutputStream
@@ -59,6 +65,7 @@ if TYPE_CHECKING:
     from mindroom.agent_cli.turn import LiveTurnTools
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.placement import SandboxProxyConfig
+    from mindroom.tool_system.tool_function import ToolOutcome
 
 pytestmark = pytest.mark.asyncio
 
@@ -132,10 +139,22 @@ class _Stack:
         }
 
 
-async def _serve(app) -> tuple[uvicorn.Server, asyncio.Task[None], str]:
+@dataclass
+class _RunningStack(_Stack):
+    """The shared CLI fixture with its primary listener and Bash owner available to stop."""
+
+    primary: uvicorn.Server
+    primary_serving: asyncio.Task[None]
+    bash: asyncio.Task[ToolOutcome]
+    release_bash: asyncio.Event
+
+
+async def _serve(app, *, shutdown_grace: int | None = None) -> tuple[uvicorn.Server, asyncio.Task[None], str]:
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
-    server = uvicorn.Server(uvicorn.Config(app, log_level="error"))
+    server = uvicorn.Server(
+        uvicorn.Config(app, log_level="error", timeout_graceful_shutdown=shutdown_grace),
+    )
     serving = asyncio.create_task(server.serve(sockets=[listener]))
     async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
         while not server.started:
@@ -146,7 +165,13 @@ async def _serve(app) -> tuple[uvicorn.Server, asyncio.Task[None], str]:
 
 
 @asynccontextmanager
-async def _stack(tmp_path: Path, mode: str = "forkserver") -> AsyncIterator[_Stack]:
+async def _stack(  # noqa: PLR0915 - The lifetimes of the fixture's runner, primary, and Bash are ordered here.
+    tmp_path: Path,
+    mode: str = "forkserver",
+    *,
+    outer_command: str | None = None,
+    background: bool = False,
+) -> AsyncIterator[_RunningStack]:
     """Serve a runner in ``mode`` and a primary whose reply has one Bash call open, which admits its CLI calls."""
     reset_primary_worker_manager()
     runner, runner_serving, runner_url = await serve_runner(tmp_path, mode)
@@ -157,10 +182,26 @@ async def _stack(tmp_path: Path, mode: str = "forkserver") -> AsyncIterator[_Sta
     )
     assert function is not None
     entered, release = asyncio.Event(), asyncio.Event()
+    processes = ProcessRegistry()
 
     async def run_shell_command(args: str) -> str:
         assert args == "outer"
         entered.set()
+        if outer_command is not None:
+            shell_env = current_agent_cli_shell_env()
+            assert shell_env is not None
+            result = await processes.run_or_background(
+                namespace="outer",
+                argv=["bash", "-c", outer_command],
+                env=os.environ | shell_env.env(),
+                cwd=None,
+                timeout=0 if background else None,
+            )
+            if background:
+                assert result.handle is not None
+                # Let the already-backgrounded command open its nested call before returning its handle.
+                await release.wait()
+            return result.message
         await release.wait()
         return "outer done"
 
@@ -180,7 +221,8 @@ async def _stack(tmp_path: Path, mode: str = "forkserver") -> AsyncIterator[_Sta
     app = FastAPI()
     app.include_router(router)
     bind_agent_cli_registry(app, registry)
-    primary, primary_serving, url = await _serve(app)
+    primary, primary_serving, url = await _serve(app, shutdown_grace=LISTENER_SHUTDOWN_GRACE_SECONDS)
+    owner.shell_env = AgentCliShellEnv(url, token)
     try:
         async with response_cli_lifetime():
             await capture_bash_batch(owner, (_WINDOW, {"command": "outer"}))
@@ -190,7 +232,17 @@ async def _stack(tmp_path: Path, mode: str = "forkserver") -> AsyncIterator[_Sta
             try:
                 async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
                     await entered.wait()
-                yield _Stack(url, token, owner, next(iter(owner._windows)), registry)
+                yield _RunningStack(
+                    url,
+                    token,
+                    owner,
+                    next(iter(owner._windows)),
+                    registry,
+                    primary,
+                    primary_serving,
+                    bash,
+                    release,
+                )
             except BaseException:
                 # Cancel Bash and its admitted calls instead of waiting for them to drain.
                 bash.cancel()
@@ -199,8 +251,10 @@ async def _stack(tmp_path: Path, mode: str = "forkserver") -> AsyncIterator[_Sta
                 raise
             else:
                 release.set()
-                await bash
+                if not bash.cancelled():
+                    await bash
     finally:
+        await processes.close()
         await owner.close()
         primary.should_exit = runner.should_exit = True
         await asyncio.gather(primary_serving, runner_serving)
@@ -313,6 +367,57 @@ async def test_cli_worker_catalog_miss_distinguishes_route_from_filter(
         await owner.close()
         primary.should_exit = True
         await serving
+
+
+@pytest.mark.parametrize("background", [False, True], ids=["attached-bash", "auto-backgrounded-bash"])
+async def test_listener_drain_leaves_bash_and_its_worker_to_their_owners(tmp_path: Path, background: bool) -> None:
+    """Restart releases the real CLI's HTTP request without making its Bash continuation runnable."""
+    outer, cli, worker, continued = (tmp_path / name for name in ("bash", "cli", "worker", "continued"))
+    parked = tmp_path / "parked"
+    # Observe the CLI entering its bounded wait, so owner teardown cannot overtake receipt of the drain.
+    cli_code = (
+        "import sys; from pathlib import Path; from mindroom.agent_cli.main import main, _OUTPUT_UNREACHABLE_SECONDS; "
+        f"sys.addaudithook(lambda event, args: Path({str(parked)!r}).touch() "
+        "if event == 'time.sleep' and args == (_OUTPUT_UNREACHABLE_SECONDS,) else None); "
+        "raise SystemExit(main(sys.argv[1:]))"
+    )
+    command = shlex.join(
+        [sys.executable, "-c", cli_code, "workers", "run", "w", "--", f"echo $$ > {worker}; exec sleep 300"],
+    )
+    script = f"echo $$ > {outer}; trap ':' TERM; (echo $BASHPID > {cli}; exec {command}) || :; touch {continued}"
+    async with _stack(tmp_path, outer_command=script, background=background) as stack:
+        bash_pid, cli_pid, worker_pid = await _pid(outer), await _pid(cli), await _pid(worker)
+        (call,) = stack.owner._calls.values()
+        assert call.stream is not None
+        await _until(lambda: call.read, what="the CLI never attached")
+        if background:
+            stack.release_bash.set()
+
+        stack.registry.begin_shutdown()
+        stack.primary.should_exit = True
+        await asyncio.wait_for(asyncio.shield(stack.primary_serving), SETTLE_TIMEOUT_SECONDS)
+        await _until(parked.exists, what="the CLI never parked after the drain")
+        # Forced listener cancellation takes the normal reader-drop path and requests call cancellation instead.
+        assert call.stream.closed
+        assert not call.cancel_requested
+        assert call.receipt.status == "running"
+        assert all(_alive(pid) for pid in (bash_pid, cli_pid, worker_pid))
+        assert not continued.exists()
+        assert not stack.bash.done()
+
+        if background:
+            # A real nested completion in the pre-stop window must not publish the shell's background result.
+            os.kill(worker_pid, signal.SIGTERM)
+            await _until(lambda: stack.window not in stack.owner._windows, what="the nested call did not settle")
+            assert not stack.bash.done()
+        request_task_cancel(stack.bash, process_shutdown=True)
+        with pytest.raises(asyncio.CancelledError):
+            await stack.bash
+        batch = stack.owner.checkpoint._batch
+        assert batch is not None
+        assert not batch.executions
+    assert not any(_alive(pid) for pid in (bash_pid, cli_pid, worker_pid))
+    assert not continued.exists()
 
 
 @_RUNNER_MODES
@@ -460,18 +565,29 @@ async def test_frames_carry_at_most_32_kib_and_the_exit_follows_the_last_output(
     assert len(frames[-1]["outcome"]) < 200
 
 
-@_RUNNER_MODES
-async def test_a_reader_that_hangs_up_stops_the_command_and_frees_its_slot(tmp_path: Path, mode: str) -> None:
+@pytest.mark.parametrize(("mode", "legacy"), [("forkserver", True), ("subprocess", False)])
+async def test_a_reader_that_hangs_up_stops_the_command_and_frees_its_slot(
+    tmp_path: Path,
+    mode: str,
+    legacy: bool,
+) -> None:
     """A stream whose reader leaves cancels its call: the command's whole process group dies and the call ends."""
     leader, child = tmp_path / "leader", tmp_path / "child"
     async with _stack(tmp_path, mode) as stack, httpx.AsyncClient(base_url=stack.url, timeout=60) as http:
         operation = stack.submit(f"echo $$ > {leader}; sleep 300 & echo $! > {child}; echo up; wait", stream=True)
         assert (await http.post("/api/agent-cli/operations", headers=stack.headers, json=operation)).status_code == 200
         route = f"/api/agent-cli/calls/{operation['call_id']}"
-        async with http.stream("GET", f"{route}/stream", headers=stack.headers) as response:
-            async for frame in _frames(response):
+        query = "" if legacy else "?shutdown_drain=1"
+        async with http.stream("GET", f"{route}/stream{query}", headers=stack.headers) as response:
+            frames = _frames(response)
+            async for frame in frames:
                 if frame.get("t") == "out":
                     break
+            if legacy:
+                stack.registry.begin_shutdown()
+                async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+                    while (await anext(frames)).get("t") != "keepalive":
+                        pass
             pids = [await _pid(leader), await _pid(child)]
             assert all(map(_alive, pids))
             assert _running_calls(stack.owner) == 1
@@ -762,18 +878,23 @@ async def test_a_command_that_never_reads_stdin_holds_one_pending_chunk(
 
 
 @pytest.mark.parametrize("ending", ["expired", "revoked"])
+@pytest.mark.parametrize("shutdown", [False, True], ids=["ordinary-output", "drain"])
 async def test_a_stream_whose_grant_ended_sends_nothing_more(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     ending: str,
+    shutdown: bool,
 ) -> None:
     """A grant that expires or is revoked while its stream is open ends the stream, which stops the command."""
-    leader = tmp_path / "leader"
+    leader, release = tmp_path / "leader", tmp_path / "release"
     async with _stack(tmp_path) as stack, httpx.AsyncClient(base_url=stack.url, timeout=60) as http:
-        operation = stack.submit(f"echo $$ > {leader}; echo one; sleep 1; echo two; sleep 300", stream=True)
+        operation = stack.submit(
+            f"echo $$ > {leader}; echo one; while [ ! -e {release} ]; do sleep 0.02; done; echo two; sleep 300",
+            stream=True,
+        )
         assert (await http.post("/api/agent-cli/operations", headers=stack.headers, json=operation)).status_code == 200
         route = f"/api/agent-cli/calls/{operation['call_id']}"
-        async with http.stream("GET", f"{route}/stream", headers=stack.headers) as response:
+        async with http.stream("GET", f"{route}/stream?shutdown_drain=1", headers=stack.headers) as response:
             frames = _frames(response)
             async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
                 while (await anext(frames)).get("t") != "out":
@@ -784,6 +905,10 @@ async def test_a_stream_whose_grant_ended_sends_nothing_more(
                 else:
                     now_ns = time.time_ns
                     monkeypatch.setattr(time, "time_ns", lambda: now_ns() + 10**15)
+                if shutdown:
+                    stack.registry.begin_shutdown()
+                else:
+                    release.touch()
                 rest = [frame async for frame in frames]
             assert [frame for frame in rest if frame.get("t") not in ("keepalive", "progress")] == []
         await _until(lambda: not _alive(pid), what="the command outlived its stream")
@@ -907,12 +1032,13 @@ async def test_a_cancel_after_the_command_ended_on_its_own_does_not_say_it_stopp
         route = f"/api/agent-cli/calls/{operation['call_id']}"
         pid = await _pid(child)
         try:
-            async with http.stream("GET", f"{route}/stream", headers=stack.headers) as response:
+            async with http.stream("GET", f"{route}/stream?shutdown_drain=1", headers=stack.headers) as response:
                 frames = _frames(response)
                 async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
                     while (frame := await anext(frames)).get("t") != "exit":
                         pass
                     assert frame == {"t": "exit", "code": 0, "timed_out": False}
+                    stack.registry.begin_shutdown()
                     cancelled = (await http.post(f"{route}/cancel", headers=stack.headers)).json()
                 assert (cancelled["status"], cancelled["cancel_outcome"]) == ("cancelled", None)
                 assert _alive(pid)

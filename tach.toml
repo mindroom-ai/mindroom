@@ -319,6 +319,8 @@ expose = [
     "MAX_ENVELOPE_BYTES",
     "MAX_LONG_POLL_SECONDS",
     "MAX_RAW_RESULT_BYTES",
+    "STREAM_SHUTDOWN_LINE",
+    "STREAM_SHUTDOWN_QUERY",
     "canonical_json",
     "read_json",
 ]
@@ -1118,7 +1120,7 @@ expose = [
     "build_terminal_note_ai_run_metadata_content",
     "model_payload",
     "prompt_input_tokens",
-    "reply_cost_usd",
+    "published_run_cost_usd",
     "streaming_ai_run_content",
 ]
 
@@ -2320,6 +2322,7 @@ visibility = [
     "mindroom.desktop.pairing_receiver",
     "mindroom.egress_broker",
     "mindroom.egress_broker.secrets",
+    "mindroom.egress_broker.user_services",
     "mindroom.github_client",
     "mindroom.knowledge.git_source",
     "mindroom.knowledge.refresh_policy",
@@ -3183,6 +3186,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.api.egress_broker"
 depends_on = [
+    "mindroom.egress_broker.rule_summaries",
     "mindroom.api.config_lifecycle",
     "mindroom.api.credentials_target",
     "mindroom.api.dashboard_credential_scope",
@@ -3197,6 +3201,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.api.egress_status"
 depends_on = [
+    "mindroom.egress_broker.rule_summaries",
     "mindroom.api.config_lifecycle",
     "mindroom.api.connection_agents",
     "mindroom.api.oauth",
@@ -3391,7 +3396,6 @@ path = "mindroom.api.openai_compat"
 depends_on = [
     "mindroom.knowledge.enrichment",
     "mindroom.ai",
-    "mindroom.ai_run_metadata",
     "mindroom.api.config_lifecycle",
     "mindroom.api.open_access",
     "mindroom.api.openai_request_parsing",
@@ -3422,6 +3426,7 @@ depends_on = [
     "mindroom.requester_identity",
     "mindroom.api.app_state",
     "mindroom.tool_system.context_scope",
+    "mindroom.usage.turn",
 ]
 
 [[modules]]
@@ -3480,6 +3485,7 @@ depends_on = [
     "mindroom.tool_system.runtime_context",
     "mindroom.usage.settlement",
     "mindroom.delegation.state",
+    "mindroom.usage.turn",
 ]
 
 [[modules]]
@@ -3653,6 +3659,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.api.egress_credentials"
 depends_on = [
+    "mindroom.egress_broker.rule_summaries",
     "mindroom.api.config_lifecycle",
     "mindroom.api.connection_agents",
     "mindroom.api.connections_api_session",
@@ -7239,6 +7246,7 @@ depends_on = [
     "mindroom.cancellation",
     "mindroom.tool_jobs.instances",
     "mindroom.usage.turn_storage",
+    "mindroom.usage.turn",
 ]
 
 [[modules]]
@@ -11332,9 +11340,24 @@ visibility = [
 ]
 
 [[modules]]
+path = "mindroom.egress_broker.rule_edits"
+depends_on = ["mindroom.config.egress_broker", "mindroom.egress_broker.rules"]
+visibility = ["mindroom.custom_tools.egress_credentials"]
+
+[[modules]]
+path = "mindroom.egress_broker.rule_summaries"
+depends_on = []
+visibility = [
+    "mindroom.api.egress_broker",
+    "mindroom.api.egress_credentials",
+    "mindroom.api.egress_status",
+    "mindroom.custom_tools.egress_credentials",
+]
+
+[[modules]]
 path = "mindroom.egress_broker.rules"
 depends_on = ["mindroom.config.egress_broker", "mindroom.egress_broker.secrets"]
-visibility = ["mindroom.egress_broker", "mindroom.egress_broker.user_services"]
+visibility = ["mindroom.egress_broker", "mindroom.egress_broker.rule_edits", "mindroom.egress_broker.user_services"]
 
 [[modules]]
 path = "mindroom.egress_broker.secrets"
@@ -11355,6 +11378,7 @@ path = "mindroom.egress_broker.user_services"
 depends_on = [
     "mindroom.config.egress_broker",
     "mindroom.config.egress_presets",
+    "mindroom.credentials.manager",
     "mindroom.egress_broker.rules",
     "mindroom.egress_broker.secrets",
     "mindroom.logging_config",
@@ -11384,6 +11408,7 @@ expose = [
     "InactiveUserService",
     "ServiceSource",
     "UserServiceConflictError",
+    "UserServicesUnavailableError",
     "add_user_service",
     "consistent_read",
     "delete_user_service",
@@ -11393,14 +11418,23 @@ expose = [
     "save_user_service",
     "service_source",
     "services_for_agent",
-    "stored_user_service_names",
     "user_service_hosts_error",
 ]
 
 [[interfaces]]
 from = ["mindroom.egress_broker.user_services"]
+expose = ["UserServiceEditor", "user_service_editor"]
+visibility = ["mindroom.api.egress_credentials"]
+
+[[interfaces]]
+from = ["mindroom.egress_broker.user_services"]
 expose = ["load_authored_user_service"]
-visibility = ["mindroom.api.egress_credentials", "mindroom.custom_tools.egress_credentials"]
+visibility = ["mindroom.custom_tools.egress_credentials"]
+
+[[interfaces]]
+from = ["mindroom.egress_broker.user_services"]
+expose = ["edit_user_service"]
+visibility = ["mindroom.custom_tools.egress_credentials"]
 
 [[modules]]
 path = "mindroom.egress_broker.ca"
@@ -11449,6 +11483,12 @@ depends_on = []
 [[modules]]
 path = "mindroom.custom_tools.egress_credentials"
 depends_on = [
+    "mindroom.background_tasks",
+    "mindroom.file_locks",
+    "mindroom.config.personal_agents",
+    "mindroom.egress_broker.rule_edits",
+    "mindroom.egress_broker.rule_summaries",
+    "mindroom.redaction",
     "mindroom.approval.tool_approval",
     "mindroom.config.egress_broker",
     "mindroom.config.main",
@@ -11464,6 +11504,7 @@ depends_on = [
     "mindroom.secret_requests",
     "mindroom.tool_jobs.approvals",
     "mindroom.tool_jobs.control",
+    "mindroom.tool_jobs.execution_authority",
     "mindroom.tool_system.sync_entrypoint",
     "mindroom.tool_system.context_scope",
 ]
@@ -11669,6 +11710,7 @@ visibility = [
 path = "mindroom.goal_mode"
 depends_on = [
     "mindroom.goal_rules",
+    "mindroom.llm",
     "mindroom.run_metadata_keys",
     "mindroom.tool_system.owner_tools",
     "mindroom.tool_system.tool_function",
@@ -14123,7 +14165,7 @@ visibility = ["mindroom.tool_system.tool_hooks", "mindroom.tool_system.toolkit_c
 [[interfaces]]
 expose = ["current_sync_tool_completion"]
 from = ["mindroom.tool_system.sync_entrypoint"]
-visibility = ["mindroom.tool_system.tool_hooks"]
+visibility = ["mindroom.custom_tools.egress_credentials", "mindroom.tool_system.tool_hooks"]
 
 [[interfaces]]
 expose = ["build_tool_hook_middleware", "dispatch_external_tool_hooks", "owned_sync_tool_completion", "run_async_entrypoint_blocking_call"]
@@ -17119,6 +17161,7 @@ depends_on = [
     "mindroom.tool_system.context_scope",
 ]
 visibility = [
+    "mindroom.custom_tools.egress_credentials",
     "mindroom.tool_jobs.execution",
     "mindroom.tool_jobs.consumption",
     "mindroom.tool_system.tool_hooks",
@@ -22655,7 +22698,6 @@ depends_on = ["mindroom.logging_config"]
 [[modules]]
 path = "mindroom.final_delivery"
 depends_on = [
-    "mindroom.ai_run_metadata",
     "mindroom.approval.failure",
     "mindroom.cancellation",
     "mindroom.run_metadata_keys",
