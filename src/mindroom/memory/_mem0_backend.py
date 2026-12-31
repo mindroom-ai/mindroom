@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
@@ -10,7 +9,6 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from mindroom.ai_policy import AIPolicyError
-from mindroom.background_tasks import create_background_task, run_coroutine_until_complete
 from mindroom.embeddings.errors import EmbedderRequestError, classified_embedder_error
 from mindroom.embeddings.health_state import (
     EmbedderHealthRecorder,
@@ -93,9 +91,8 @@ async def _strict_mem0_add(
     metadata: dict[str, object],
 ) -> None:
     """Add through Mem0 and raise the add's first embedding failure, which Mem0 may have caught."""
-    # Drain Mem0 calls before closing the store; cancellation alone does not stop its worker threads.
     with recorded_embedder_failures() as failures:
-        await run_coroutine_until_complete(memory.add(messages, user_id=user_id, metadata=metadata))
+        await memory.add(messages, user_id=user_id, metadata=metadata)
     if failures:
         raise failures[0]
 
@@ -129,8 +126,11 @@ async def _search_mem0_store(
     """Build one store and add each of its scopes' hits to ``results``; the store, and a local model it loaded, go after."""
     async with create_memory(store.root, ctx.config, runtime_paths=ctx.runtime_paths, needs_llm=False) as memory:
         for user_id in store.user_ids:
-            payload = await run_coroutine_until_complete(
-                memory.search(query, filters={"user_id": user_id}, top_k=limit, threshold=_MEM0_SEARCH_THRESHOLD),
+            payload = await memory.search(
+                query,
+                filters={"user_id": user_id},
+                top_k=limit,
+                threshold=_MEM0_SEARCH_THRESHOLD,
             )
             results.extend(_mem0_results(payload))
 
@@ -194,7 +194,7 @@ class Mem0MemoryBackend:
                 runtime_paths=ctx.runtime_paths,
                 needs_llm=False,
             ) as memory:
-                result = await run_coroutine_until_complete(memory.get(memory_id))
+                result = await memory.get(memory_id)
                 if isinstance(result, dict) and result.get("user_id") in store.user_ids:
                     yield memory, cast("MemoryResult", result)
                     return
@@ -256,17 +256,8 @@ class Mem0MemoryBackend:
         results: list[MemoryResult] = []
         degraded_reason: str | None = None
         for store in _visible_stores(ctx):
-            store_task = create_background_task(
-                _search_mem0_store(store, query, ctx, self.create_memory, limit, results),
-                name="mem0_store_search",
-                log_exceptions=False,
-            )
             try:
-                await asyncio.shield(store_task)
-            except asyncio.CancelledError:
-                # Stop at the current scope, but let the store task drain its worker and close without the reply.
-                store_task.cancel()
-                raise
+                await _search_mem0_store(store, query, ctx, self.create_memory, limit, results)
             except AIPolicyError as exc:
                 degraded_reason = str(exc)
                 break
@@ -296,9 +287,7 @@ class Mem0MemoryBackend:
             runtime_paths=ctx.runtime_paths,
             needs_llm=False,
         ) as memory:
-            payload = await run_coroutine_until_complete(
-                memory.get_all(filters={"user_id": scope.user_id}, top_k=limit),
-            )
+            payload = await memory.get_all(filters={"user_id": scope.user_id}, top_k=limit)
             return _mem0_results(payload)
 
     async def get(self, ctx: MemoryCallContext, memory_id: str) -> MemoryResult | None:
@@ -314,7 +303,7 @@ class Mem0MemoryBackend:
             async with self._find(ctx, memory_id) as found:
                 if found is None:
                     raise MemoryNotFoundError(memory_id)
-                await run_coroutine_until_complete(found[0].update(memory_id, content))
+                await found[0].update(memory_id, content)
 
         await _run_mem0_embedder_mutation(update_memory, health_recorder)
         logger.info("Memory updated", memory_id=memory_id)
@@ -324,7 +313,7 @@ class Mem0MemoryBackend:
         async with self._find(ctx, memory_id) as found:
             if found is None:
                 raise MemoryNotFoundError(memory_id)
-            await run_coroutine_until_complete(found[0].delete(memory_id))
+            await found[0].delete(memory_id)
         logger.info("Memory deleted", memory_id=memory_id)
 
     async def store_conversation(self, ctx: MemoryCallContext, messages: list[dict[str, str]]) -> None:

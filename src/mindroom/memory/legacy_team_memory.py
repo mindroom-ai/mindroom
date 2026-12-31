@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import os
 import stat
@@ -347,7 +348,7 @@ async def _trusted_embedding_size(runtime_paths: RuntimePaths, config: Config) -
         return configured
     try:
         async with create_memory_instance(team_root, config, runtime_paths, needs_llm=False) as memory:
-            embedding = await run_blocking_until_complete(
+            embedding = await asyncio.to_thread(
                 cast("Any", memory).embedding_model.embed,
                 "team memory",
                 "search",

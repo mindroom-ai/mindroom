@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import threading
 from contextlib import ExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
 from mindroom.ai_policy import require_embedder_allowed, require_mem0_llm_allowed
-from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.credentials.sync import get_api_key_for_provider, get_ollama_host, get_openai_base_url
 from mindroom.embeddings.errors import EmbedderRequestError, embedder_request_error, openai_embedder_error
@@ -158,27 +159,6 @@ class _Mem0Embedder:
             raise
         except Exception as exc:
             raise _recorded(self.classify(exc)) from exc
-
-
-def _hold_store_lock(vector_store: Any, lock: threading.Lock) -> None:  # noqa: ANN401 - Mem0's Chroma vector store
-    """Make each call Mem0 sends its vector store, from a worker thread, hold the store's lock.
-
-    The entity store Mem0 builds on first use keeps unlocked calls; Mem0 catches their failures.
-    """
-
-    def locked(call: Callable[..., _T]) -> Callable[..., _T]:
-        def locked_call(*args: object, **kwargs: object) -> _T:
-            with lock:
-                return call(*args, **kwargs)
-
-        return locked_call
-
-    vector_store.search = locked(vector_store.search)
-    vector_store.insert = locked(vector_store.insert)
-    vector_store.update = locked(vector_store.update)
-    vector_store.delete = locked(vector_store.delete)
-    vector_store.get = locked(vector_store.get)
-    vector_store.list = locked(vector_store.list)
 
 
 def mem0_collection_name(config: Config) -> str:
@@ -346,6 +326,107 @@ def _get_memory_config(
     }
 
 
+@dataclass
+class _OwnedMem0Store:
+    """One instance's databases, guarded against off-loop work surviving its cancelled await."""
+
+    lock: threading.Lock
+    owned: ExitStack = field(default_factory=ExitStack)
+    retired: threading.Event = field(default_factory=threading.Event)
+
+    def check_open(self) -> None:
+        if self.retired.is_set():
+            raise asyncio.CancelledError
+
+    def guarded(self, call: Callable[..., _T]) -> Callable[..., _T]:
+        def use_store(*args: object, **kwargs: object) -> _T:
+            with self.lock:
+                self.check_open()
+                return call(*args, **kwargs)
+
+        return use_store
+
+    def build(self, config: dict, runtime_paths: RuntimePaths, *, needs_llm: bool) -> AsyncMemory:
+        """Install and import optional dependencies and open the databases off the event loop."""
+        ensure_optional_deps(["mem0ai"], "mem0", runtime_paths)
+        ensure_optional_deps(["chromadb"], "chromadb", runtime_paths)
+        if config["embedder"]["provider"] == "huggingface":
+            ensure_sentence_transformers_dependencies(runtime_paths)
+        with self.lock, optional_dependency_environment():
+            memory_type = _mem0_memory_type(self)
+            if not needs_llm:
+                from mem0.configs.llms.base import BaseLlmConfig  # noqa: PLC0415
+                from mem0.llms.configs import LlmConfig  # noqa: PLC0415
+                from mem0.utils.factory import LlmFactory  # noqa: PLC0415
+
+                # Mem0 constructs an LLM even for reads. Use an inert slot and bypass its provider-name validator.
+                provider = "mindroom-no-llm"
+                LlmFactory.provider_to_class.setdefault(provider, (f"{__name__}._Mem0NoLLM", BaseLlmConfig))
+                config["llm"] = LlmConfig.model_construct(provider=provider)
+            self.check_open()
+            vector_config = config["vector_store"]["config"]
+            # Mem0 shares this client with its entity and telemetry stores; AsyncMemory.close() only closes history.
+            vector_config["client"] = self.owned.enter_context(mem0_chroma_client(Path(vector_config["path"])))
+            self.check_open()
+            try:
+                memory = memory_type.from_config(config)
+            except Exception as exc:
+                # Ollama's embedder asks for its model during construction, the only provider request here.
+                if config["embedder"]["provider"] != "ollama" or (failure := _ollama_failure(exc)) is None:
+                    raise
+                raise embedder_request_error(exc, failure) from exc
+            self.owned.callback(memory.close)
+            for name in ("search", "insert", "update", "delete", "get", "list", "col_info"):
+                setattr(memory.vector_store, name, self.guarded(getattr(memory.vector_store, name)))
+            for name in ("get_last_messages", "save_messages", "add_history", "batch_add_history", "get_history"):
+                setattr(memory.db, name, self.guarded(getattr(memory.db, name)))
+            return memory
+
+    def close(self) -> None:
+        with self.lock:
+            self.owned.close()
+
+    async def retire(self, *, cancelled: bool) -> None:
+        # Retire before submitting close so even a queued worker cannot use the store after close wins the lock.
+        self.retired.set()
+        closing = asyncio.get_running_loop().run_in_executor(None, self.close)
+        try:
+            if not cancelled:
+                await asyncio.shield(closing)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        finally:
+            if cancelled:
+                closing.add_done_callback(_log_memory_close_failure)
+
+
+def _log_memory_close_failure(closing: asyncio.Future[None]) -> None:
+    """Observe cleanup failures when the cancelled caller is no longer waiting for them."""
+    if not closing.cancelled() and (error := closing.exception()) is not None:
+        logger.error("Closing a cancelled Mem0 store failed", error_type=type(error).__name__)
+
+
+def _mem0_memory_type(store: _OwnedMem0Store) -> type[AsyncMemory]:
+    from mem0 import AsyncMemory  # noqa: PLC0415
+
+    class LockedMemory(AsyncMemory):
+        @property
+        def entity_store(self) -> SimpleNamespace:
+            # Mem0 resolves methods on the event loop before sending them to a worker.
+            # Defer the vendor's lazy collection creation to the guarded worker call as well.
+            def operation(name: str) -> Callable[..., object]:
+                def call(*args: object, **kwargs: object) -> object:
+                    return getattr(super(LockedMemory, self).entity_store, name)(*args, **kwargs)
+
+                return store.guarded(call)
+
+            methods = ("search", "search_batch", "list", "insert", "update", "delete")
+            return SimpleNamespace(**{name: operation(name) for name in methods})
+
+    return LockedMemory
+
+
 @asynccontextmanager
 async def create_memory_instance(
     store_root: Path,
@@ -371,61 +452,22 @@ async def create_memory_instance(
         require_mem0_llm_allowed(config)
     health_recorder = capture_embedder_health_recorder(config)
     config_dict = _get_memory_config(store_root, config, runtime_paths, needs_llm=needs_llm)
-    vector_config = config_dict["vector_store"]["config"]
-    store_path = vector_config["path"]
-    store_lock = _STORE_LOCKS.setdefault(store_path, threading.Lock())
-    owned = ExitStack()
-
-    def build_memory() -> AsyncMemory:
-        # Mem0 and its Chroma store install on first use, and Mem0's huggingface embedder, which both local providers
-        # load, imports sentence-transformers. Building the memory imports Chroma and the provider SDKs, so it waits
-        # until no install runs. All of it runs in a worker thread, so the event loop keeps serving other tasks.
-        ensure_optional_deps(["mem0ai"], "mem0", runtime_paths)
-        ensure_optional_deps(["chromadb"], "chromadb", runtime_paths)
-        if config_dict["embedder"]["provider"] == "huggingface":
-            ensure_sentence_transformers_dependencies(runtime_paths)
-        with store_lock, optional_dependency_environment():
-            from mem0 import AsyncMemory  # noqa: PLC0415
-
-            if not needs_llm:
-                from mem0.configs.llms.base import BaseLlmConfig  # noqa: PLC0415
-                from mem0.llms.configs import LlmConfig  # noqa: PLC0415
-                from mem0.utils.factory import LlmFactory  # noqa: PLC0415
-
-                # Mem0 constructs an LLM even for reads.
-                # Register an inert slot and bypass the built-in provider-name validator.
-                provider = "mindroom-no-llm"
-                LlmFactory.provider_to_class.setdefault(provider, (f"{__name__}._Mem0NoLLM", BaseLlmConfig))
-                config_dict["llm"] = LlmConfig.model_construct(provider=provider)
-            # Mem0 shares this client with its entity and telemetry stores; AsyncMemory.close() only closes history.
-            vector_config["client"] = owned.enter_context(mem0_chroma_client(Path(store_path)))
-            try:
-                memory = AsyncMemory.from_config(config_dict)
-            except Exception as exc:
-                # Mem0's Ollama embedder asks the server for its model while the memory is built, the only request
-                # building it sends, so an Ollama failure here is the embedder's.
-                if config_dict["embedder"]["provider"] != "ollama" or (failure := _ollama_failure(exc)) is None:
-                    raise
-                raise embedder_request_error(exc, failure) from exc
-            owned.callback(memory.close)
-            return memory
-
-    def close_memory() -> None:
-        with store_lock:
-            owned.close()
-
+    store_path = config_dict["vector_store"]["config"]["path"]
+    store = _OwnedMem0Store(_STORE_LOCKS.setdefault(store_path, threading.Lock()))
+    cancelled = False
     try:
         with timed_block("system_prompt_assembly.memory_search.mem0.async_memory_from_config"):
-            memory = await run_blocking_until_complete(build_memory)
+            memory = await asyncio.to_thread(store.build, config_dict, runtime_paths, needs_llm=needs_llm)
             if needs_llm:
                 _configure_mem0_llm(memory, config)
             _configure_mem0_embedder(memory, config, runtime_paths, health_recorder)
-            _hold_store_lock(memory.vector_store, store_lock)
             logger.info("created_memory_instance", path=store_path)
         yield memory
+    except asyncio.CancelledError:
+        cancelled = True
+        raise
     finally:
-        # The cancelled build has drained, so it cannot register a client after this close.
-        await run_blocking_until_complete(close_memory)
+        await store.retire(cancelled=cancelled)
 
 
 def _configure_mem0_embedder(

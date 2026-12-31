@@ -1093,6 +1093,7 @@ elif mode == 'mem0_reader':
         llm = SimpleNamespace(config=SimpleNamespace(model='gemma4'), client=SimpleNamespace(chat=lambda **_: None))
         embedding_model = SimpleNamespace()
         vector_store = MagicMock()
+        db = MagicMock()
 
         def close(self):
             pass

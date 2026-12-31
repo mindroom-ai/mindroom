@@ -15,7 +15,9 @@ from anthropic import AuthenticationError
 from anthropic.types import Message as AnthropicMessage
 from chromadb.api.rust import RustBindingsAPI
 from mem0.embeddings.base import EmbeddingBase
+from mem0.memory.storage import SQLiteManager
 from mem0.utils.factory import EmbedderFactory
+from mem0.vector_stores.chroma import ChromaDB
 
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
 from mindroom.config.main import Config
@@ -381,7 +383,7 @@ async def test_a_save_and_a_search_that_first_open_one_store_together_both_succe
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("phase", ["construction", "search"])
+@pytest.mark.parametrize("phase", ["construction", "search", "entity"])
 async def test_cancelled_mem0_recall_releases_the_response_before_chroma(config: Config, phase: str) -> None:
     """A cancelled response can unwind while its Mem0 worker still owns the last Chroma client."""
     blocked = threading.Event()
@@ -389,7 +391,7 @@ async def test_cancelled_mem0_recall_releases_the_response_before_chroma(config:
     stopped = threading.Event()
     start = RustBindingsAPI.start
     stop = RustBindingsAPI.stop
-    embed = _TableEmbedder.embed
+    search = ChromaDB.search
 
     def wait_for_release() -> None:
         blocked.set()
@@ -404,15 +406,17 @@ async def test_cancelled_mem0_recall_releases_the_response_before_chroma(config:
         stop(api)
         stopped.set()
 
-    def embed_query(embedder: _TableEmbedder, texts: Sequence[str], *, purpose: EmbeddingPurpose) -> list[list[float]]:
-        if phase == "search" and list(texts) == [_QUERY]:
+    def search_store(store: ChromaDB, *args: object, **kwargs: object) -> object:
+        kind = "entity" if store.collection_name.endswith("_entities") else "search"
+        if phase == kind:
             wait_for_release()
-        return embed(embedder, texts, purpose=purpose)
+        return search(store, *args, **kwargs)
 
     with (
         patch.object(RustBindingsAPI, "start", start_store),
         patch.object(RustBindingsAPI, "stop", autospec=True, side_effect=stop_store) as stop_call,
-        patch.object(_TableEmbedder, "embed", embed_query),
+        patch.object(ChromaDB, "search", search_store),
+        patch("mem0.memory.main.extract_entities", return_value=[("thing", "PR review")]),
     ):
         recall = asyncio.create_task(build_memory_prompt_parts(_QUERY, "general", config, runtime_paths_for(config)))
         try:
@@ -428,6 +432,84 @@ async def test_cancelled_mem0_recall_releases_the_response_before_chroma(config:
         stop_call.assert_called_once()
 
     assert await _search(config) == []
+
+
+@pytest.mark.asyncio
+async def test_cancelled_memory_add_does_not_wait_for_extraction_or_save_its_result(
+    config: Config,
+    claude_reply: list[AnthropicMessage | Exception],
+) -> None:
+    """A stopped memory tool leaves its running SDK request alone, but does not persist the returned facts."""
+    claude_reply[0] = _claude_reply(facts=["PR review"], thinking_first=False)
+    extracting = threading.Event()
+    release = threading.Event()
+    returned = threading.Event()
+    create = _FakeAnthropicClient.create
+
+    def extract(client: _FakeAnthropicClient, **request: object) -> AnthropicMessage:
+        extracting.set()
+        try:
+            assert release.wait(5)
+            return create(client, **request)
+        finally:
+            returned.set()
+
+    tools = MemoryTools("general", config, runtime_paths_for(config))
+    with (
+        patch.object(_FakeAnthropicClient, "create", extract),
+        patch.object(ChromaDB, "insert", autospec=True, side_effect=ChromaDB.insert) as insert,
+        patch.object(SQLiteManager, "save_messages", autospec=True, side_effect=SQLiteManager.save_messages) as save,
+    ):
+        adding = asyncio.create_task(tools.memory(action="add", content="Remember my notes."))
+        try:
+            assert await asyncio.to_thread(extracting.wait, 5)
+            adding.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(adding), timeout=1)
+        finally:
+            release.set()
+            await asyncio.gather(adding, return_exceptions=True)
+            assert await asyncio.to_thread(returned.wait, 5)
+        insert.assert_not_called()
+        save.assert_not_called()
+    assert await _search(config) == []
+
+
+@pytest.mark.asyncio
+async def test_cancelled_mem0_add_keeps_history_open_during_an_admitted_write(config: Config) -> None:
+    """Cancellation cannot revoke a SQLite write that reached its worker or close under it."""
+    writing = threading.Event()
+    release = threading.Event()
+    closed = threading.Event()
+    save_messages = SQLiteManager.save_messages
+    close = SQLiteManager.close
+
+    def save(manager: SQLiteManager, *args: object, **kwargs: object) -> None:
+        writing.set()
+        assert release.wait(5)
+        save_messages(manager, *args, **kwargs)
+
+    def close_history(manager: SQLiteManager) -> None:
+        had_connection = manager.connection is not None
+        close(manager)
+        if had_connection:
+            closed.set()
+
+    with (
+        patch.object(SQLiteManager, "save_messages", save),
+        patch.object(SQLiteManager, "close", close_history),
+    ):
+        adding = asyncio.create_task(add_agent_memory("A note.", "general", config, runtime_paths_for(config)))
+        try:
+            assert await asyncio.to_thread(writing.wait, 5)
+            adding.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(adding), timeout=1)
+            assert not closed.is_set()
+        finally:
+            release.set()
+            await asyncio.gather(adding, return_exceptions=True)
+            assert await asyncio.to_thread(closed.wait, 5)
 
 
 def _requester(requester_id: str) -> ToolExecutionIdentity:

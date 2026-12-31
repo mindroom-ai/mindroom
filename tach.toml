@@ -7921,7 +7921,6 @@ visibility = [
 [[modules]]
 path = "mindroom.memory.config"
 depends_on = [
-    "mindroom.background_tasks",
     "mindroom.embeddings.health_state",
     "mindroom.ai_policy",
     "mindroom.credentials.environment",
@@ -7998,7 +7997,6 @@ visibility = ["mindroom.memory.file_backend"]
 [[modules]]
 path = "mindroom.memory._mem0_backend"
 depends_on = [
-    "mindroom.background_tasks",
     "mindroom.ai_policy",
     "mindroom.embeddings.health_state",
     "mindroom.embeddings.errors",
