@@ -21587,6 +21587,7 @@ Besides the Agent Keys pages, the requester can set a key through an agent's sec
 A human requester who can manage a personal or named shared Agent Keys store may approve a single rule edit on a user-authored API-key service; unscoped stores are not editable in chat.
 The room can read the exact changed destinations and authentication mechanisms on the card, but not key values, basic usernames, custom templates, or unrelated rules.
 Only the requester's explicit approval counts, and the edit is refused if their authority, the service, or the key file's identity changes while they decide.
+Numbered rule discovery requires the exact named lookup grant from a managed conversation; ordinary credential status does not require this grant.
 Named rule discovery and both edit checks require the bot’s applied policy and the editor and broker’s published policy to agree on the requester and store and authorize the operation.
 If no valid policy is published, discovery and edits are unavailable.
 The final save holds the bot's config update lock through the offloaded check and write, even if the tool is cancelled, and refuses rather than waiting if a reload holds it.
@@ -30563,7 +30564,8 @@ agents:
 ### Asking in chat
 
 Ask your agent to use `edit_egress_service` to add, update, or remove one rule of a user-authored API-key service you manage in a personal or named shared store without re-entering the key.
-For a service you manage, `list_egress_credentials(service=...)` shows its numbered rules.
+In a managed conversation, `list_egress_credentials(service=...)` shows the numbered rules for a service you manage only when the bot and published policy both grant that lookup.
+Calls without a managed conversation grant can still list ordinary credential status but cannot look up numbered rules.
 For example, ask it to add `/v1/decisions` on a host already used by the service when the existing rules cover other paths.
 The approval card shows where and how the rule permits the broker to send the key, subject to administrator policy.
 The requester must approve each change, even inside an auto-approve window.

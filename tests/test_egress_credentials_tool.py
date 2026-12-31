@@ -80,20 +80,27 @@ from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.requester_identity import managed_entity_user_ids
 from mindroom.response_sources import ResponseSources
 from mindroom.runtime_protocols import OrchestratorRuntime
+from mindroom.script_runs.models import ScriptToolGrant
+from mindroom.script_runs.policy import resolve_current_script_tool
 from mindroom.secret_requests import SECRET_REQUEST_CONTENT_KEY, secret_request_registry
 from mindroom.tool_jobs.authorization import authority_snapshot
 from mindroom.tool_jobs.control import JobControl, job_control_context
-from mindroom.tool_jobs.execution_authority import JobCall, authorized_tool_call, check_current_execution_authority
+from mindroom.tool_jobs.execution_authority import (
+    JobCall,
+    authorized_tool_call,
+    check_current_execution_authority,
+    enclosing_grant,
+)
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_jobs.runtime import PRE_EXECUTION_APPROVAL_KEY, BackgroundOutcome, register_background_runtime
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.declarations import ToolCategory, ToolFileAccess, ToolManagedInitArg, ToolStatus
-from mindroom.tool_system.invocation import ToolCallContext
+from mindroom.tool_system.invocation import DETACHED_SESSION_ID, ToolCallContext, run_tool_call
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
+from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_execution_scope, tool_runtime_context
 from mindroom.tool_system.tool_hooks import owned_sync_tool_completion
 from tests.access_schema_support import OBSERVER_USER_ID, joined_members_response, member_event, refresh_memberships
 from tests.api.conftest import make_api_app, request_for, save_config, save_edited_config
@@ -1978,6 +1985,17 @@ def _bound_egress_call(
     )
 
 
+def _list_as_granted(
+    tool: EgressCredentialsTools,
+    context: ToolRuntimeContext,
+    target: ResolvedWorkerTarget,
+    service: str,
+) -> dict[str, object]:
+    listing = _configured_egress_tools(context, target)["list_egress_credentials"]
+    with _bound_egress_call(context, listing, service=service):
+        return _list(tool, context, service)
+
+
 async def _edit_turn(
     tool: EgressCredentialsTools,
     service: str,
@@ -2401,14 +2419,14 @@ async def test_service_edit_requires_an_exact_job_approval(  # noqa: C901, PLR09
                     payload["agents"]["code"].pop("credential_managers")
                     paths.config_path.write_text(yaml.safe_dump(payload), encoding="utf-8")
                     # Unpublished direct edits do not replace live policy.
-                    assert "rules" in _list(tool, context, "github-acme")
+                    assert "rules" in _list_as_granted(tool, context, target, "github-acme")
                     assert load_published_config(paths, api_enabled=True).loaded
                 if decision in {"committed-revocation", "watcher-revocation"}:
                     assert app is not None
                     current, _ = config_lifecycle.read_app_committed_runtime_config(app)
                     assert not current.agents["code"].credential_managers
                     assert context.current_config.agents["code"].credential_managers == [_ALICE]
-                    assert "rules" not in _list(tool, context, "github-acme")
+                    assert "rules" not in _list_as_granted(tool, context, target, "github-acme")
                 if grant_removed:
                     assert app is not None
                     assert authored is not None
@@ -2682,7 +2700,11 @@ async def test_refused_service_edits_never_ask_or_write(
     assert load_user_services(manager, target) == before
 
 
-def test_rule_discovery_is_on_demand_and_for_the_current_store_manager(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_rule_discovery_is_on_demand_and_for_the_current_store_manager(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A named lookup shows ordered summaries only while the requester can manage that store."""
     tool, context = _asking(
         tmp_path,
@@ -2690,7 +2712,7 @@ def test_rule_discovery_is_on_demand_and_for_the_current_store_manager(tmp_path:
         worker_scope="shared",
         agent_fields={"credential_managers": [_ALICE]},
     )
-    context = _with_edit_policy(context)
+    context, _ = _with_embedded_policy(context, monkeypatch)
     manager = get_runtime_credentials_manager(context.runtime_paths)
     target = worker_target(scope="shared")
     basic = {"host": "api.github.com", "port": 8443, "auth": {"type": "basic", "username": "invented-private-name"}}
@@ -2698,7 +2720,19 @@ def test_rule_discovery_is_on_demand_and_for_the_current_store_manager(tmp_path:
     save_user_service(manager, target, "github-acme", service, config_services={}, oauth_providers=())
     save_secret(manager, target, "github-acme", _SECRET)
     assert "rules" not in _entry(_list(tool, context), "github-acme")
-    assert _list(tool, context, "github-acme") == {
+    listing = _configured_egress_tools(context, target)["list_egress_credentials"]
+    model = ScriptedModel([calls(tool_call(listing.function.name, "list-1", service="github-acme")), answer("done")])
+    runtime = await _published_job_runtime(context)
+    try:
+        async with execution_resources():
+            with tool_runtime_context(context):
+                record = await run_job_turn(job_actor(listing, name="code"), model)
+        [result] = record.tools or []
+    finally:
+        await runtime.shutdown()
+        assert isinstance(context.orchestrator, _MultiAgentOrchestrator)
+        context.orchestrator._tool_job_runtime.release_instance()
+    assert json.loads(str(result.result)) == {
         "service": "github-acme",
         "rules": [
             {"number": 1, "host": "api.github.com", "port": 8443, "path_prefix": "/", "auth_type": "basic"},
@@ -2712,11 +2746,11 @@ def test_rule_discovery_is_on_demand_and_for_the_current_store_manager(tmp_path:
         ],
     }
     context.config.agents["code"].credential_managers = [_BOB]
-    denied = _list(tool, context, "github-acme")
+    denied = _list_as_granted(tool, context, target, "github-acme")
     assert denied["status"] == "error"
     assert "rules" not in denied
     [agent_id] = sorted(managed_entity_user_ids("code", context.config, context.runtime_paths))
-    assert "rules" not in _list(tool, replace(context, requester_id=agent_id), "github-acme")
+    assert "rules" not in _list_as_granted(tool, replace(context, requester_id=agent_id), target, "github-acme")
 
 
 @pytest.mark.asyncio
@@ -2749,7 +2783,7 @@ async def test_personal_rule_edit_rechecks_live_membership_for_the_canonical_req
     bound = worker_target(alias)
     tool = EgressCredentialsTools(runtime_paths=paths, worker_target=bound)
     _save_service(manager, "github-acme", _GITHUB_ACME)
-    assert "rules" in _list(tool, context, "github-acme")
+    assert "rules" in _list_as_granted(tool, context, bound, "github-acme")
     prepare = egress_credentials_module._prepare_edit
     empty_key = prepare(context, bound, "github-acme", _ADD_PATH)
     assert "No key is saved; this edit adds none." in empty_key.review
@@ -2774,7 +2808,7 @@ async def test_personal_rule_edit_rechecks_live_membership_for_the_canonical_req
         member_event(alias, "leave", previous="join"),
         control_user_id=OBSERVER_USER_ID,
     )
-    assert "rules" not in _list(tool, context, "github-acme")
+    assert "rules" not in _list_as_granted(tool, context, bound, "github-acme")
     with pytest.raises(ValueError, match="requester may not use"):
         prepare(context, bound, "github-acme", _ADD_PATH, baseline=baseline)
     assert len(load_user_services(manager, target)["github-acme"].rules) == 1
@@ -2819,6 +2853,68 @@ async def test_published_alias_must_agree_with_the_bot_before_discovery_or_revie
         context.orchestrator._tool_job_runtime.release_instance()
 
 
+@pytest.mark.asyncio
+async def test_script_style_rule_discovery_refuses_without_an_exact_grant_after_publication(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The script resolver still sees bot policy but its ordinary non-job dispatch cannot disclose numbered rules."""
+    _, context = _asking(tmp_path, services={}, worker_scope="shared", agent_fields={"credential_managers": [_ALICE]})
+    context, app = _with_embedded_policy(context, monkeypatch)
+    target = worker_target(scope="shared")
+    _save_service(get_runtime_credentials_manager(context.runtime_paths), "github-acme", _GITHUB_ACME, target=target)
+    save_edited_config(
+        request_for(app),
+        lambda data: data["agents"]["code"].update(
+            tools=["shell", {"egress_credentials": {"exclude_tools": ["list_egress_credentials"]}}],
+        ),
+    )
+    grant = ScriptToolGrant("egress_credentials", "list_egress_credentials")
+    published, _ = config_lifecycle.read_app_committed_runtime_config(app)
+    assert resolve_current_script_tool(replace(context, config=published, config_provider=None), grant) is None
+    script_tool = resolve_current_script_tool(context, grant)
+    assert script_tool is not None
+    call = ToolCallContext(run_id="script", session_id=DETACHED_SESSION_ID, user_id=_ALICE)
+    with tool_execution_scope(context):
+        ordinary = await run_tool_call(script_tool.function, {}, call, middleware=())
+        named = await run_tool_call(script_tool.function, {"service": "github-acme"}, call, middleware=())
+    assert ordinary.succeeded
+    assert _entry(json.loads(str(ordinary.value)), "github-acme")["source"] == "user"
+    assert named.succeeded
+    result = json.loads(str(named.value))
+    assert result["status"] == "error"
+    assert "rules" not in result
+
+
+@pytest.mark.parametrize("binding", ["wrong-function", "wrong-service", "enclosing"])
+def test_rule_discovery_requires_the_entering_named_list_grant(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    binding: str,
+) -> None:
+    """Neither an unrelated retained call nor an inherited grant authorizes this lookup."""
+    tool, context = _asking(
+        tmp_path,
+        services={},
+        worker_scope="shared",
+        agent_fields={"credential_managers": [_ALICE]},
+    )
+    context, _ = _with_embedded_policy(context, monkeypatch)
+    target = worker_target(scope="shared")
+    _save_service(get_runtime_credentials_manager(context.runtime_paths), "github-acme", _GITHUB_ACME, target=target)
+    authored = _configured_egress_tools(context, target)
+    function = "request_secret" if binding == "wrong-function" else "list_egress_credentials"
+    service = "other" if binding == "wrong-service" else "github-acme"
+    args = {"service": service, "reason": "invented"} if function == "request_secret" else {"service": service}
+    with (
+        _bound_egress_call(context, authored[function], **args),
+        enclosing_grant() if binding == "enclosing" else nullcontext(),
+    ):
+        result = _list(tool, context, "github-acme")
+    assert result["status"] == "error"
+    assert "rules" not in result
+
+
 @pytest.mark.parametrize(
     "change",
     ["deleted-generated", "failed-load", "unavailable", "unloaded", "other-runtime", "no-api", "list-grant-removed"],
@@ -2850,22 +2946,19 @@ def test_rule_discovery_requires_valid_published_policy(
     manager = get_runtime_credentials_manager(paths)
     target = worker_target(scope="shared")
     _save_service(manager, "github-acme", _GITHUB_ACME, target=target)
-    assert "rules" in _list(tool, context, "github-acme")
+    assert "rules" in _list_as_granted(tool, context, target, "github-acme")
     if change == "deleted-generated":
         assert old_config.generated_agent_owners("code") == (_ALICE,)
         delete_created_agent(old_config, paths, agent_name="code", requester_id=_ALICE)
     elif change == "list-grant-removed":
-        authored = _configured_egress_tools(context, target)
-        with _bound_egress_call(context, authored["list_egress_credentials"], service="github-acme"):
-            assert "rules" in _list(tool, context, "github-acme")
-            save_edited_config(
-                request_for(app),
-                lambda data: data["agents"]["code"].update(
-                    tools=["shell", {"egress_credentials": {"exclude_tools": ["list_egress_credentials"]}}],
-                ),
-            )
-            assert _entry(_list(tool, context), "github-acme")["source"] == "user"
-            assert "rules" not in _list(tool, context, "github-acme")
+        save_edited_config(
+            request_for(app),
+            lambda data: data["agents"]["code"].update(
+                tools=["shell", {"egress_credentials": {"exclude_tools": ["list_egress_credentials"]}}],
+            ),
+        )
+        assert _entry(_list(tool, context), "github-acme")["source"] == "user"
+        assert "rules" not in _list_as_granted(tool, context, target, "github-acme")
         return
     elif change == "failed-load":
         paths.config_path.write_text("invented-private-config-detail: [", encoding="utf-8")
@@ -2884,7 +2977,7 @@ def test_rule_discovery_requires_valid_published_policy(
         assert isinstance(context.orchestrator, _MultiAgentOrchestrator)
         context.orchestrator.api_enabled = False
     assert context.current_config.agents["code"].credential_managers == [_ALICE]
-    result = _list(tool, context, "github-acme")
+    result = _list_as_granted(tool, context, target, "github-acme")
     assert result["status"] == "error"
     assert "rules" not in result
     with pytest.raises(ValueError, match=r"unavailable|generated agent") as refused:

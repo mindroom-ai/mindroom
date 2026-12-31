@@ -737,7 +737,8 @@ agents:
 ### Asking in chat
 
 Ask your agent to use `edit_egress_service` to add, update, or remove one rule of a user-authored API-key service you manage in a personal or named shared store without re-entering the key.
-For a service you manage, `list_egress_credentials(service=...)` shows its numbered rules.
+In a managed conversation, `list_egress_credentials(service=...)` shows the numbered rules for a service you manage only when the bot and published policy both grant that lookup.
+Calls without a managed conversation grant can still list ordinary credential status but cannot look up numbered rules.
 For example, ask it to add `/v1/decisions` on a host already used by the service when the existing rules cover other paths.
 The approval card shows where and how the rule permits the broker to send the key, subject to administrator policy.
 The requester must approve each change, even inside an auto-approve window.

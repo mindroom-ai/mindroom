@@ -21,6 +21,7 @@ No new card protocol or approval endpoint is needed.
 
 Recheck the human, management authority, store, authored definition, resolved rules, reviewed candidate and current editor policy at apply time.
 Require both the editor and broker’s published policy and the bot’s applied policy to authorize the operation, so neither a pending grant nor a pending revocation can bypass the other.
+Require an exact entering list grant from a managed conversation before disclosing numbered rule summaries; leave ordinary credential status available without that grant.
 Check the retained function’s configured grant, not whole-config equality, so unrelated changes and comment-only reloads do not block a valid edit.
 Direct YAML edits change that authority at publication, not when file bytes change.
 Acquire the bot's existing config update lock without waiting after approval, then keep it through the offloaded final check and write even if the tool is cancelled.

@@ -220,6 +220,7 @@ Besides the Agent Keys pages, the requester can set a key through an agent's sec
 A human requester who can manage a personal or named shared Agent Keys store may approve a single rule edit on a user-authored API-key service; unscoped stores are not editable in chat.
 The room can read the exact changed destinations and authentication mechanisms on the card, but not key values, basic usernames, custom templates, or unrelated rules.
 Only the requester's explicit approval counts, and the edit is refused if their authority, the service, or the key file's identity changes while they decide.
+Numbered rule discovery requires the exact named lookup grant from a managed conversation; ordinary credential status does not require this grant.
 Named rule discovery and both edit checks require the bot’s applied policy and the editor and broker’s published policy to agree on the requester and store and authorize the operation.
 If no valid policy is published, discovery and edits are unavailable.
 The final save holds the bot's config update lock through the offloaded check and write, even if the tool is cancelled, and refuses rather than waiting if a reload holds it.

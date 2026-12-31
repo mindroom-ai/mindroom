@@ -458,6 +458,15 @@ def _prepare_edit(
 
 
 def _list_rules(context: ToolRuntimeContext, bound: ResolvedWorkerTarget, name: str) -> str:
+    grant = current_execution_grant()
+    if (
+        grant is None
+        or not isinstance(grant[1].tool.toolkit, EgressCredentialsTools)
+        or grant[1].tool.function.name != "list_egress_credentials"
+        or grant[1].arguments.get("service") != name
+    ):
+        msg = "Named rule discovery requires a live grant for this lookup."
+        raise ValueError(msg)
     with _current_edit_scope(context, bound, rule_edit=True) as (config, _, target):
         if not EGRESS_SERVICE_NAME_PATTERN.fullmatch(name) or name in config.egress_broker.services:
             msg = "No editable API-key service is available for this requester."
