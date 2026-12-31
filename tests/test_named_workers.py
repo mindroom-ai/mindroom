@@ -23,6 +23,7 @@ from urllib3.exceptions import ReadTimeoutError
 from mindroom import agents
 from mindroom.agent_cli.minimal_agent import minimal_turn
 from mindroom.agent_cli.minimal_mode_preflight import minimal_mode_problems
+from mindroom.agent_cli.turn import LiveTurnTools
 from mindroom.agent_loop.model_loop import LoopHooks
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.approval import manager as approval_manager
@@ -57,7 +58,7 @@ from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.runtime_context import CallOutputStream, tool_runtime_context
 from mindroom.tool_system.tool_environment import ToolEnvironment
 from mindroom.tool_system.tool_function import ToolGate, ToolOutcome
 from mindroom.tool_system.toolkits import adapt_toolkit, toolkit_function
@@ -107,7 +108,7 @@ from tests.turn_model_helpers import turn_model
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Iterator
 
-    from mindroom.agent_cli.turn import LiveTurnTools
+    from mindroom.agent_cli.turn import _Call
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.models import MatrixDelivery
     from mindroom.event_journal.store import EventJournalStore
@@ -3713,6 +3714,77 @@ async def test_cli_worker_input_refusal_keeps_first_start_header(  # noqa: PLR09
             code, stdout, stderr = await stack.run("--output", "missing", "--", "bash", "-c", "exit 7")
             assert (code, stdout) == (7, b""), stderr
 
+        await owner.run_native_shell(run_cli)
+
+
+@pytest.mark.asyncio
+async def test_cli_drain_preserves_an_exit_waiting_for_output_delivery(
+    runtime_paths: RuntimePaths,
+    backend: _FakeBackend,
+    file_transfer_runner: tuple[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A runner exit beats a drain even when neither the file nor the loop's exit notification has arrived."""
+    from tests.test_agent_tool_calls import _catalog  # noqa: PLC0415
+    from tests.test_workers_run_stream import _until  # noqa: PLC0415
+
+    config = _native_file_transfer_config(scratch=False)
+    shell, _ = _worker_shell(runtime_paths, config)
+    catalog = await _catalog(tmp_path, [replace(adapt_toolkit(shell, key="shell"), name="shell")])
+    context = _tool_context(runtime_paths, config=config)
+    catalog.authority = context
+    workspace = context.agent_workspace_root(create=True)
+    endpoint, token = file_transfer_runner
+    ensure = backend.ensure_worker
+    monkeypatch.setattr(
+        backend,
+        "ensure_worker",
+        lambda *args, **kwargs: replace(ensure(*args, **kwargs), endpoint=endpoint, auth_token=token),
+    )
+    monkeypatch.setattr(sandbox_proxy_module, "lease_worker_manager", lambda *_: _static_worker_manager_lease(backend))
+
+    noticed, waiting = asyncio.Event(), asyncio.Event()
+    deliver = threading.Event()
+    note_exit, wait_for_frame = CallOutputStream.note_exit, LiveTurnTools._wait_for_stream_frame
+
+    def pause_delivery(stream: CallOutputStream) -> None:
+        # Let the real note_exit schedule its callback, but hold the async wake and pause the transfer.
+        if not deliver.is_set():
+            monkeypatch.setattr(stream.ended, "set", noticed.set)
+        note_exit(stream)
+        assert deliver.wait(SETTLE_TIMEOUT_SECONDS), "the test did not release the transfer"
+
+    async def run_cli() -> None:
+        stack = cli_stack()
+
+        async def wait_after_shutdown(call: _Call, stream: CallOutputStream) -> dict[str, object] | None:
+            if stack.owner._shutting_down:
+                waiting.set()
+            return await wait_for_frame(call, stream)
+
+        monkeypatch.setattr(LiveTurnTools, "_wait_for_stream_frame", staticmethod(wait_after_shutdown))
+        async with asyncio.TaskGroup() as group:
+            command = group.create_task(stack.run("--output", "result", "--", "bash", "-c", "printf data > result"))
+            try:
+                async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+                    await noticed.wait()
+                    (call,) = owner._calls.values()
+                    stream = call.stream
+                    assert stream is not None
+                    assert not stream.ended.is_set()
+                    assert not (workspace / "result").exists()
+                    stack.registry.begin_shutdown()
+                    await _until(lambda: waiting.is_set() or stream.closed, what="no drain decision")
+                    assert not stream.closed, "the listener drained an already-exited command"
+            finally:
+                deliver.set()
+            assert await command == (0, b"", b"mindroom-agent: started worker w\n")
+        assert (workspace / "result").read_bytes() == b"data"
+        assert call.receipt.status == "completed"
+
+    monkeypatch.setattr(CallOutputStream, "note_exit", pause_delivery)
+    async with _named_worker_cli(catalog, workspace) as (owner, cli_stack):
         await owner.run_native_shell(run_cli)
 
 

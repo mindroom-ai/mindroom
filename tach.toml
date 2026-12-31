@@ -319,6 +319,8 @@ expose = [
     "MAX_ENVELOPE_BYTES",
     "MAX_LONG_POLL_SECONDS",
     "MAX_RAW_RESULT_BYTES",
+    "STREAM_SHUTDOWN_LINE",
+    "STREAM_SHUTDOWN_QUERY",
     "canonical_json",
     "read_json",
 ]
