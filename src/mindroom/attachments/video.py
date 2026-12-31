@@ -212,7 +212,7 @@ async def _read_video(  # noqa: PLR0911
     audio_url_limit: int,
 ) -> _VideoResult:
     """Read metadata (``read=None``) or extract only the requested media from already authorized bytes."""
-    if sys.platform != "linux":
+    if sys.platform not in {"linux", "darwin"}:
         return _UNAVAILABLE
     if not source or len(source) > RETAINED_MEDIA_MAX_BYTES:
         return _CANNOT_DECODE

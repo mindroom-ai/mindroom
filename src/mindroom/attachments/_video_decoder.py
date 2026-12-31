@@ -1,4 +1,4 @@
-"""Standalone Linux child; imports trusted code, then loses OS access before reading any media."""
+"""Standalone decoder child; imports trusted code, then loses OS access before reading any media."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import errno
 import io
 import json
 import math
+import mmap
 import os
 import resource
 import sys
@@ -28,6 +29,7 @@ _ALLOWED_SYSCALLS = (  # noqa: SIM905 - keep the complete allowlist reviewable t
 _CONTAINERS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,ogg"
 # Keep in sync with RETAINED_MEDIA_MAX_BYTES; the isolated script has no package imports.
 _MAX_INPUT = 64 * 1024**2
+_MEMORY_BUDGET = 768 * 1024**2
 _MAX_DECODED_PIXELS = 16_000_000
 _MAX_FRAMES = 512
 _AUDIO_RATE = 24000
@@ -41,10 +43,20 @@ class _ReadError(ValueError):
 
 
 def _isolate() -> None:
-    """Apply limits and install a default-deny seccomp policy without privileges or a shell."""
+    """Apply limits and a default-deny OS policy before reading from stdin."""
+    # Cap Darwin's potentially unlimited NOFILE: the parent already closes all inherited descriptors above stderr.
+    upper_fd = 4096 if sys.platform == "darwin" else resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+    os.closerange(3, upper_fd)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    resource.setrlimit(resource.RLIMIT_AS, (768 * 1024**2, 768 * 1024**2))
     resource.setrlimit(resource.RLIMIT_CPU, (15, 16))
+    if sys.platform == "darwin":
+        _isolate_darwin()
+    else:
+        _isolate_linux()
+
+
+def _isolate_linux() -> None:
+    resource.setrlimit(resource.RLIMIT_AS, (_MEMORY_BUDGET, _MEMORY_BUDGET))
     # Don't expose decoder bytes to another same-UID process inspecting /proc or collecting a core dump.
     if ctypes.CDLL(None).prctl(4, 0, 0, 0, 0):  # PR_SET_DUMPABLE
         raise OSError
@@ -67,6 +79,35 @@ def _isolate() -> None:
             raise OSError
     finally:
         seccomp.seccomp_release(policy)
+
+
+def _isolate_darwin() -> None:
+    system = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    system.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+    system.proc_pidinfo.restype = ctypes.c_int
+    task_info = (ctypes.c_uint64 * 12)()  # 96-byte proc_taskinfo starts with pti_virtual_size.
+    size = ctypes.sizeof(task_info)
+    if system.proc_pidinfo(os.getpid(), 4, 0, task_info, size) != size:  # PROC_PIDTASKINFO
+        raise OSError
+    # Allocations served from already reserved malloc ranges do not count toward the new-mapping budget.
+    limit = task_info[0] + _MEMORY_BUDGET
+    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    # Older macOS versions may accept RLIMIT_AS without enforcing it.
+    try:
+        mmap.mmap(-1, _MEMORY_BUDGET + 1).close()
+    except OSError as exc:
+        if exc.errno != errno.ENOMEM:
+            raise
+    else:
+        raise OSError
+    system.ptrace.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+    system.ptrace.restype = ctypes.c_int
+    if system.ptrace(31, 0, None, 0):  # PT_DENY_ATTACH
+        raise OSError
+    system.sandbox_init.argtypes = [ctypes.c_char_p, ctypes.c_uint64, ctypes.POINTER(ctypes.c_char_p)]
+    system.sandbox_init.restype = ctypes.c_int
+    if system.sandbox_init(b"(version 1)(deny default)", 0, ctypes.byref(ctypes.c_char_p())):
+        raise OSError
 
 
 def _stamp(frame: av.VideoFrame | av.AudioFrame, origin: Fraction) -> Fraction:
@@ -290,9 +331,8 @@ def _main() -> int:
         import av.subtitles.stream  # noqa: PLC0415 - PyAV discovers this module during demuxing
         from PIL import JpegImagePlugin  # noqa: F401, PLC0415 - load the encoder before denying filesystem access
 
-        os.closerange(3, resource.getrlimit(resource.RLIMIT_NOFILE)[0])
         _isolate()
-    except (ImportError, OSError):
+    except Exception:
         return 69
     try:
         request = json.loads(sys.stdin.buffer.readline(4096))

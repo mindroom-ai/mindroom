@@ -283,7 +283,7 @@ With the default workspace names that is not exploitable in the hosted layout, b
 A background job's saved result keeps the bytes a tool returned with a media file instead of reopening its path, and reads a media file the tool returned only by path as a regular file, opened non-blocking without following a final link.
 A worker's video view supplies bounded bytes, never a path or attachment grant to the primary.
 A direct OpenAI Responses client read selects only a reference already offered in that request and never resolves a model-supplied attachment ID, path or URL.
-The Linux decoder processes only those bytes in a short-lived child with no credentials, filesystem or network access, subject to CPU, memory, elapsed time and output caps.
+On Linux and macOS the decoder processes only those bytes in a short-lived child with no credentials, filesystem or network access, subject to CPU, address-space, elapsed time and output caps.
 Sampled media stays inside one logical model request and is not written to run history or debug logs.
 A resumed approval can request new reads only from sources still authorized for that conversation.
 

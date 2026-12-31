@@ -53,5 +53,7 @@ Both metadata and decoding use an isolated, resource-bounded PyAV child without 
 Retained-source checks and decoder launch live in `mindroom.attachments.video` beside its isolated child, while `mindroom.providers.openai.client_video` owns the wire protocol and passes in the upstream audio URL limit.
 Source and output frames are limited to 16 million pixels, so common full-HD and 4K clips can be read at native size without redundant crop and resize copies.
 A read may request up to 512 frame samples with no separate frame-rate ceiling.
-The child still has a 768 MiB address-space cap, a 15-second CPU limit with a 16-second hard stop, and a 24-second parent wall-clock deadline for pipe I/O.
+The child has a 15-second CPU limit with a 16-second hard stop and a 24-second parent wall-clock deadline for pipe I/O.
+Linux caps the child's address space at 768 MiB, while macOS caps growth at 768 MiB above the child's initial virtual size and refuses to decode if the OS does not enforce it.
+On macOS, allocations served from already reserved malloc ranges do not count toward the growth limit.
 These resource limits can end a read before its nominal sample or byte allowance; oversized results return a bounded diagnostic, not a partial media result.
