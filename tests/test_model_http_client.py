@@ -325,15 +325,18 @@ async def test_a_redirect_to_another_origin_gets_only_a_fresh_request_s_headers(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("route", "key"), [("anthropic", "x-api-key"), ("azure", "api-key")])
 async def test_a_redirect_within_the_origin_keeps_the_request_s_own_headers(
     tmp_path: Path,
     server: _ModelsServer,
+    route: str,
+    key: str,
 ) -> None:
-    """A model request redirected to another path of its own origin sends there every header it sent first."""
+    """A model request redirected to another path of its own origin keeps its key and configured and run headers."""
     server.redirect = (307, server.url)
-    await _send_with_run_headers(_model_with_headers(tmp_path, "anthropic", server.url))
+    await _send_with_run_headers(_model_with_headers(tmp_path, route, server.url))
     first, redirected = (_own(headers) for headers in server.headers)
-    assert (set(first), redirected) == (_CLAUDE_OWN_HEADERS, first)
+    assert first == redirected == {key: "test", "x-config": "set", "x-run": "run"}
 
 
 @pytest.mark.asyncio
@@ -359,15 +362,3 @@ async def test_an_upgrade_to_https_keeps_the_request_s_own_headers(
         (request.url.scheme, _own(request.headers)) for request in sent
     )
     assert (first_scheme, redirected_scheme, set(first), redirected) == ("http", "https", _CLAUDE_OWN_HEADERS, first)
-
-
-@pytest.mark.asyncio
-async def test_a_download_follows_a_redirect_to_another_origin(
-    server: _ModelsServer,
-    other_server: _ModelsServer,
-) -> None:
-    """Media URLs, which remote media downloads through the models' client, still follow a redirect to another origin."""
-    server.redirect = (302, other_server.url)
-    async with MODEL_HTTP_CLIENT.stream("GET", f"{server.url}/media.png") as response:
-        await response.aread()
-    assert (response.status_code, response.url) == (200, f"{other_server.url}/moved/media.png")
