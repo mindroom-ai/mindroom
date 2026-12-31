@@ -145,7 +145,8 @@ async def test_video_duration_and_frames_use_the_container_clock_when_audio_star
 
 @_linux_decoder
 @pytest.mark.asyncio
-async def test_video_webm_without_duration_reads_through_the_last_frame() -> None:
+@pytest.mark.parametrize("default_duration", [True, False])
+async def test_video_webm_without_duration_reads_through_the_last_frame(*, default_duration: bool) -> None:
     """A browser-style WebM has packet timing even when its headers have no duration."""
 
     class UnseekableOutput(io.BytesIO):
@@ -157,25 +158,34 @@ async def test_video_webm_without_duration_reads_through_the_last_frame() -> Non
         video = container.add_stream("libvpx-vp9", rate=10)
         video.width, video.height = 64, 32
         image = Image.new("RGB", (64, 32), "red")
-        for index in range(60):
+        for index in range(30):
             frame = av.VideoFrame.from_image(image)
             frame.pts = 30 + index
             container.mux(video.encode(frame))
         container.mux(video.encode(None))
     source = output.getvalue()
+    if not default_duration:
+        # Replace the 100 ms Matroska DefaultDuration element with an equal-sized Void.
+        element = bytes.fromhex("23 e3 83 84 05 f5 e1 00")
+        assert source.count(element) == 1
+        source = source.replace(element, b"\xec\x86" + bytes(6))
     with av.open(io.BytesIO(source)) as container:
+        stream = container.streams.video[0]
         assert container.start_time == 3_000_000
-        assert container.duration is container.streams.video[0].duration is None
+        assert container.duration is stream.duration is None
+        assert (stream.average_rate or stream.guessed_rate) == 10
+        packets = [(packet.pts, packet.duration) for packet in container.demux(stream) if packet.pts is not None]
+        assert packets == [(pts, 100 if default_duration else 0) for pts in range(3000, 6000, 100)]
 
     metadata = await _read_video(source, None)
-    assert metadata == {"duration_seconds": 6, "width": 64, "height": 32, "source_fps": 10, "has_audio": False}
+    assert metadata == {"duration_seconds": 3, "width": 64, "height": 32, "source_fps": 10, "has_audio": False}
     result = await _read_video(
         source,
-        _read(start_seconds=5.9, end_seconds=6.1, modalities=["frames"], frames={"fps": 2}),
+        _read(start_seconds=2.9, end_seconds=3.1, modalities=["frames"], frames={"fps": 2}),
     )
     assert isinstance(result, dict), result
     (frame,) = dict(result)["frames"]
-    assert frame["timestamp_seconds"] == 5.9
+    assert frame["timestamp_seconds"] == 2.9
     assert _frame(frame["image_url"]).getpixel((0, 0))[0] > 240
 
 
