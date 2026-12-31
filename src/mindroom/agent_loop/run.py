@@ -33,7 +33,6 @@ from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.context_scope import turn_disallows_tools
-from mindroom.tool_system.media_attachments import reauthorize_resumed_videos
 from mindroom.tool_system.tool_function import close_toolkits, connect_toolkits
 
 if TYPE_CHECKING:
@@ -402,8 +401,6 @@ async def drive_run[R: AnyRunRecord](  # noqa: C901, PLR0912
         hooks = _restore_model_call_budget(spec, record, hooks)
         for call in (r.tool_execution.call for r in resumed or () if r.confirmation is False):
             yield ToolCompleted(call)
-        if resumed is not None:
-            messages[:] = await reauthorize_resumed_videos(messages)
         tools, nested_host = await _prepare_run_tools(spec, ctx, record, hooks, closes, run_closes, started=started)
         if entry is not None:
             await entry()

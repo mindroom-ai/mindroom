@@ -67,6 +67,7 @@ from mindroom.tool_system.context_scope import (
     get_detached_requester_context,
     get_tool_runtime_context,
 )
+from mindroom.tool_system.media_attachments import reauthorize_resumed_videos
 from mindroom.tool_system.output_files import (
     ToolOutputFilePolicy,
     ToolOutputFileRequest,
@@ -292,7 +293,10 @@ async def _execute_child(
             prompt=await original_prompt(child),
             refresh_scheduler=refresh_scheduler,
             paused=PausedRun(
-                record=persisted,
+                record=replace(
+                    persisted,
+                    messages=await reauthorize_resumed_videos(persisted.messages, context=child_context),
+                ),
                 model=resolve_turn_model(
                     config,
                     runtime_paths,

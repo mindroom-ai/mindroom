@@ -481,9 +481,8 @@ class AgentApprovalExecution:
                 if handler is not None:
                     tool_context = replace(tool_context, cli_approval_handler=handler)
                 with tool_runtime_context(tool_context):
+                    persisted = replace(persisted, messages=await reauthorize_resumed_videos(persisted.messages))
                     if cli_call is not None:
-                        # CLI recovery builds a fresh attempt rather than entering the native resume loop.
-                        persisted = replace(persisted, messages=await reauthorize_resumed_videos(persisted.messages))
                         prepared = await self._prepare_cli_turn(
                             ctx,
                             continuation,

@@ -7391,6 +7391,7 @@ depends_on = [
     "mindroom.teams.spec",
     "mindroom.tool_system.context_bound_streams",
     "mindroom.tool_system.events",
+    "mindroom.tool_system.media_attachments",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.worker_routing",
     "mindroom.config.resolution",
@@ -12678,7 +12679,6 @@ depends_on = [
     "mindroom.llm",
     "mindroom.tool_system.context_bound_streams",
     "mindroom.tool_system.invocation",
-    "mindroom.tool_system.media_attachments",
     "mindroom.tool_system.tool_function",
     "mindroom.failure_text",
     "mindroom.background_tasks",
@@ -15040,6 +15040,7 @@ visibility = [
 [[modules]]
 path = "mindroom.delegation.execution"
 depends_on = [
+    "mindroom.tool_system.media_attachments",
     "mindroom.history.summarizer",
     "mindroom.delegation.audit",
     "mindroom.delegation.steering",
