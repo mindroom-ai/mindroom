@@ -37,6 +37,7 @@ from mindroom.approval import tool_owners as approval_tools
 from mindroom.approval.placement import approval_card_arguments
 from mindroom.approval.receipt_readers import add_approval_receipt_reader, approval_receipt_context
 from mindroom.approval.response import identify_approval_tools, plan_approval_calls
+from mindroom.attachments.storage import register_bytes_attachment
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.models import CompactionConfig, ModelConfig, ModelPricing, ModelPricingTier
@@ -53,7 +54,7 @@ from mindroom.hooks.types import EnrichmentItem
 from mindroom.knowledge.read_protocol import SearchHit
 from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
 from mindroom.llm.events import ToolCallOrigin
-from mindroom.llm.media import Audio, Image
+from mindroom.llm.media import Audio, Image, Video
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message, is_continuation_notice, render_transient_context, system_text
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, ToolExecution
@@ -2002,6 +2003,96 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
     assert saved.metadata["mindroom_replay_state"] == "interrupted"
     assert all(not message.tool_calls for message in saved.messages)
     assert "turn stopped before completion" in saved.messages[-1].get_content_string()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api")
+@pytest.mark.parametrize("granted", [False, True], ids=["grant-lost", "grant-retained"])
+async def test_denied_cli_approval_rechecks_saved_video_before_reporting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    granted: bool,
+) -> None:
+    """The fresh recovery request keeps the receipt but only replays video still granted to the turn."""
+    runtime = _helper_runtime(tmp_path, cli_registry=TurnToolRegistry(), tools=["shell"])
+    persist_entity_accounts(runtime.config, runtime.runtime_paths)
+    storage_path = runtime.runtime_paths.storage_root
+    data = b"retained original"
+    record = register_bytes_attachment(
+        storage_path,
+        data,
+        kind="video",
+        mime_type="video/mp4",
+        attachment_id="att_clip",
+        filename="clip.mp4",
+        room_id=runtime.room_id,
+        thread_id=runtime.resolved_thread_id,
+        sender=runtime.requester_id,
+    )
+    assert record is not None
+    runtime = replace(runtime, storage_path=storage_path, attachment_ids=(record.attachment_id,) if granted else ())
+    video = Video(content=data, id=record.attachment_id, format="mp4")
+    store = create_session_storage("helper", runtime.config, runtime.runtime_paths, runtime.execution_identity)
+    _saved(
+        store,
+        runtime.session_id,
+        RunRecord(
+            run_id="saved-run",
+            session_id=runtime.session_id,
+            agent_id="helper",
+            status=RunStatus.cancelled,
+            messages=[Message(role="user", content="Review the clip", videos=[video])],
+        ),
+    )
+    call = ToolExecution(tool_call_id="call", tool_name="run_shell_command", tool_args={}, requires_confirmation=True)
+    continuation = approval_continuation(
+        run_id="saved-run",
+        session_id=runtime.session_id,
+        entity_name="helper",
+        room_id=runtime.room_id,
+        thread_id=runtime.resolved_thread_id,
+        requester_id=runtime.requester_id,
+        state="claimed",
+        calls=(
+            ApprovalCall(
+                "call",
+                call.tool_name,
+                "helper",
+                0,
+                decision=ApprovalDecision.DENIED,
+                reason="Not this time",
+                toolkit_name="shell",
+                human_approval_required=True,
+            ),
+        ),
+        cli_call=CliApprovalCall(
+            toolkit="shell",
+            function=call.tool_name,
+            arguments={},
+            call_id="call",
+            parent_bash_call_id="bash",
+            requirements=(RunRequirement(call),),
+            delegation_depth=0,
+        ).to_dict(),
+    )
+    execution = _approval_execution(tmp_path, runtime, monkeypatch, None)
+    provider = ScriptedProvider(steps=["Reported the denial."])
+    provider.install(monkeypatch)
+    with approval_receipt_context(continuation.calls, run_id=continuation.run_id):
+        result = await execution.continue_run(
+            continuation,
+            paused_answer=PausedAnswer(),
+            tool_context=runtime,
+            quiet=False,
+            progress=None,
+            system_enrichment_items=(),
+        )
+    assert isinstance(result, CompletedApprovalRun)
+    [request] = provider.requests
+    [receipt] = receipts(request)
+    assert "`run_shell_command` (tool call id `call`): approval was denied" in receipt
+    assert [item for message in request.messages for item in message.videos or ()] == ([video] if granted else [])
 
 
 @pytest.mark.asyncio
