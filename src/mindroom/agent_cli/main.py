@@ -471,7 +471,7 @@ def _forward_stdin(
     is refused for good is noted in ``refused``, which ends the relay, and the command that would wait is cancelled.
     """
     seq = 0
-    while True:
+    while not (done.is_set() or signals.draining):
         try:
             piped = sys.stdin is not None and not sys.stdin.isatty()
             data = os.read(sys.stdin.fileno(), _STDIN_CHUNK_BYTES) if piped else b""

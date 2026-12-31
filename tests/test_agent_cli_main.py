@@ -8,14 +8,24 @@ import linecache
 import signal
 import subprocess
 import sys
+import threading
 from email.message import Message
 from io import BytesIO, StringIO, TextIOWrapper
+from unittest.mock import create_autospec
 from urllib.error import HTTPError
 
 import pytest
 
 from mindroom.agent_cli.client import AgentCliClient, AgentCliUnavailableError
-from mindroom.agent_cli.main import _OUTPUT_UNREACHABLE_SECONDS, _parse_arguments, _read_call_arguments, main
+from mindroom.agent_cli.main import (
+    _OUTPUT_UNREACHABLE_SECONDS,
+    _STDIN_CHUNK_BYTES,
+    _forward_stdin,
+    _parse_arguments,
+    _read_call_arguments,
+    _WorkerSignals,
+    main,
+)
 from mindroom.script_runs.launch_contract import RUN_ID_ENV, digest_arguments
 from mindroom.script_runs.transport import ScriptGatewayTransport
 from mindroom.shell.output import format_shell_completion
@@ -824,6 +834,33 @@ def test_workers_run_waits_only_for_listener_drain(mode, body, expected_code, ca
     assert [route.rsplit("/", 1)[-1] for route in requests] == expected_routes
     assert waits == ([_OUTPUT_UNREACHABLE_SECONDS] if expected_code == 255 else [])
     assert ("released the command's output stream during shutdown" in capsys.readouterr().err) == bool(waits)
+
+
+@pytest.mark.parametrize("refused", [False, True], ids=["late-open", "late-refusal"])
+def test_worker_stdin_stops_at_drain_during_a_post(refused, tmp_path, monkeypatch) -> None:
+    """A POST still in flight at handoff must not cause another local read or cancel."""
+    signals = _WorkerSignals()
+    client = create_autospec(AgentCliClient, instance=True)
+    refusals: list[str] = []
+
+    def finish_post(*_args: object, **_kwargs: object) -> dict[str, object]:
+        signals.drain()
+        if refused:
+            msg = "stdin refused"
+            raise ValueError(msg)
+        return {"open": True}
+
+    client.stdin.side_effect = finish_post
+    first, remaining = b"a" * _STDIN_CHUNK_BYTES, b"leave this unread"
+    source = tmp_path / "stdin"
+    source.write_bytes(first + remaining)
+    with source.open("rb", buffering=0) as stdin:
+        monkeypatch.setattr(sys, "stdin", stdin)
+        _forward_stdin(client, "call", threading.Event(), refusals, signals)
+        assert stdin.read() == remaining
+    client.stdin.assert_called_once_with("call", 0, first, eof=False)
+    client.cancel.assert_not_called()
+    assert not refusals
 
 
 def _unreachable_worker_client(
