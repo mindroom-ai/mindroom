@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import errno
 import json
 import stat
 import threading
@@ -33,7 +34,12 @@ from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.egress_broker import EgressService
 from mindroom.config.main import Config
-from mindroom.credentials.manager import get_runtime_credentials_manager, load_scoped_credentials
+from mindroom.credentials import manager as credential_storage
+from mindroom.credentials.manager import (
+    get_runtime_credentials_manager,
+    load_scoped_credentials,
+    scoped_credentials_path,
+)
 from mindroom.custom_tools.egress_credentials import EgressCredentialsTools
 from mindroom.egress_broker.secrets import load_secret, save_secret
 from mindroom.egress_broker.user_services import load_user_services, save_user_service
@@ -692,6 +698,40 @@ async def test_a_proposed_service_that_is_not_the_one_the_card_showed_takes_no_k
     assert (response.status_code, request.outcome.result()) == (404, "expired")
     assert _own_services(room, request) == {}
     assert load_secret(get_runtime_credentials_manager(room.paths), request.target.worker_target, "acme") is None
+
+
+@pytest.mark.asyncio
+async def test_a_proposed_service_answer_can_retry_an_unavailable_store(
+    room: _Room,
+    ask: Callable[..., PendingSecretRequest],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A read error is retryable on the same card and leaves nothing partially added."""
+    request = ask(new_service=ACME)
+    manager = get_runtime_credentials_manager(room.paths)
+    target = request.target.worker_target
+    document = scoped_credentials_path("egress__services", credentials_manager=manager, worker_target=target)
+    read = credential_storage._read_credentials_payload
+
+    def unreadable(path: Path) -> bytes | None:
+        if path == document:
+            msg = "internal-store-detail"
+            raise OSError(errno.EIO, msg, path)
+        return read(path)
+
+    with monkeypatch.context() as failing:
+        failing.setattr(credential_storage, "_read_credentials_payload", unreadable)
+        failed = await _answer(room, ALICE, request.request_id, {"secret": SECRET})
+
+    assert failed.status_code == 503, failed.text
+    assert "internal-store-detail" not in failed.text
+    assert not request.outcome.done()
+    assert _own_services(room, request) == {}
+    assert load_secret(manager, target, "acme") is None
+    assert (await _answer(room, ALICE, request.request_id, {"secret": SECRET})).status_code == 204
+    assert request.outcome.result() == "saved"
+    assert set(_own_services(room, request)) == {"acme"}
+    assert load_secret(manager, target, "acme") == SECRET
 
 
 @pytest.mark.asyncio

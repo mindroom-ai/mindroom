@@ -695,39 +695,27 @@ class CredentialsManager:
         replace_unreadable: bool = False,
         before_write: Callable[[], None] | None = None,
     ) -> None:
-        if not replace_unreadable:
-            try:
-                self._guard_credentials_overwrite(normalized_service, credentials_path)
-            except _UNREADABLE_CREDENTIALS_ERRORS as exc:
-                if before_write is None:
-                    raise
-                msg = f"Stored credentials for {normalized_service} could not be loaded"
-                raise CredentialsUnreadableError(msg) from exc
+        try:
+            stored_payload = None if replace_unreadable else _read_credentials_payload(credentials_path)
+            if stored_payload is not None:
+                if (
+                    self._encryption_key is not None
+                    and self._load_credentials_file(normalized_service, credentials_path) is None
+                ):
+                    msg = f"Stored credentials for {normalized_service} could not be loaded; refusing to overwrite"
+                    raise ValueError(msg)
+                if self._encryption_key is None and stored_payload.startswith(_ENCRYPTED_CREDENTIALS_MAGIC):
+                    msg = f"Stored credentials for {normalized_service} are encrypted; refusing to overwrite without a key"
+                    raise ValueError(msg)
+        except _UNREADABLE_CREDENTIALS_ERRORS as exc:
+            if before_write is None:
+                raise
+            msg = f"Stored credentials for {normalized_service} could not be loaded"
+            raise CredentialsUnreadableError(msg) from exc
         payload = self.encode_credentials(normalized_service, credentials)
         if before_write is not None:
             before_write()
         _atomic_write_private_file(credentials_path, payload)
-
-    def _guard_credentials_overwrite(self, service: str, path: Path) -> None:
-        """Refuse to overwrite unreadable encrypted credentials, decoding the bytes the guard just read."""
-        stored_payload = _read_credentials_payload(path)
-        if stored_payload is None:
-            return
-        if self._encryption_key is not None:
-            try:
-                self.decode_credentials(service, stored_payload)
-            except _UNREADABLE_CREDENTIALS_ERRORS as exc:
-                logger.warning(
-                    "Failed to load encrypted credentials",
-                    service=service,
-                    path=str(path),
-                    error_type=type(exc).__name__,
-                )
-                msg = f"Stored credentials for {service} could not be loaded; refusing to overwrite"
-                raise ValueError(msg) from exc
-        elif stored_payload.startswith(_ENCRYPTED_CREDENTIALS_MAGIC):
-            msg = f"Stored credentials for {service} are encrypted; refusing to overwrite without a key"
-            raise ValueError(msg)
 
     def delete_credentials(self, service: str) -> None:
         """Delete credentials for a service.
@@ -1328,6 +1316,7 @@ def save_scoped_credentials(
     credentials_manager: CredentialsManager,
     worker_target: ResolvedWorkerTarget | None,
     primary_built_tool: bool = False,
+    before_write: Callable[[], None] | None = None,
 ) -> None:
     """Save to the store the service's credentials live in for this target."""
     normalized_service = validate_service_name(service)
@@ -1336,7 +1325,7 @@ def save_scoped_credentials(
         credentials_manager=credentials_manager,
         worker_target=worker_target,
         primary_built_tool=primary_built_tool,
-    ).writable_store().save_credentials(normalized_service, credentials)
+    ).writable_store().save_credentials(normalized_service, credentials, before_write=before_write)
 
 
 def delete_scoped_credentials(

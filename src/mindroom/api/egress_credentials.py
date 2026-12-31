@@ -622,22 +622,27 @@ def _service_edit() -> Iterator[None]:
             yield
     except UserServicesUnavailableError as exc:
         raise HTTPException(503, str(exc), headers=CONNECTIONS_HEADERS) from exc
-
-
-def _save_service(agent: AgentKeysScope, name: str, service: EgressService, providers: Collection[str]) -> None:
-    try:
-        save_user_service(
-            agent.manager,
-            agent.target,
-            name,
-            service,
-            config_services=agent.config.egress_broker.services,
-            oauth_providers=providers,
-        )
-    except UserServicesUnavailableError:
-        raise
     except ValueError as exc:
         raise _unprocessable(str(exc)) from exc
+
+
+def _save_service(
+    agent: AgentKeysScope,
+    name: str,
+    service: EgressService,
+    providers: Collection[str],
+    *,
+    before_write: Callable[[], None] | None = None,
+) -> None:
+    save_user_service(
+        agent.manager,
+        agent.target,
+        name,
+        service,
+        config_services=agent.config.egress_broker.services,
+        oauth_providers=providers,
+        before_write=before_write,
+    )
 
 
 @router.get("/agents/{agent_name}/services/{name}")
@@ -692,14 +697,13 @@ def put_user_service(
         stored = load_user_services(agent.manager, agent.target, strict=True).get(name)
         if stored is not None and not stored.enabled:
             raise HTTPException(409, "Enable this service before editing it", headers=CONNECTIONS_HEADERS)
-        same_own_account = (
+        cleanup = None
+        if service.oauth_separate_account and not (
             stored is not None and stored.oauth_separate_account and stored.oauth_provider == service.oauth_provider
-        )
-        if service.oauth_separate_account and not same_own_account:
-            # A delete that could not remove an own account, such as one while a config service shadowed the name,
-            # left it behind; it goes before the service can use it.
-            _remove_account(request, agent, name, service, by=requester_id)
-        _save_service(agent, name, service, providers)
+        ):
+            # Clean up an account left by an earlier delete only after the overwrite guard has passed.
+            cleanup = functools.partial(_remove_account, request, agent, name, service, by=requester_id)
+        _save_service(agent, name, service, providers, before_write=cleanup)
     if (
         stored is not None
         and stored.oauth_separate_account

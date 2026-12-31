@@ -2632,8 +2632,19 @@ def test_an_own_account_left_by_a_failed_delete_never_comes_back(
             _delete_service(portal, "alice", "personal", "mine")
     assert _put_service(portal, "alice", "personal", "mine", {"preset": "google_drive"}).status_code == 204
 
-    _put_own_account_service(portal)
+    _fail_one_service_document_read(portal, monkeypatch, 3)
+    failed = _put_service(
+        portal,
+        "alice",
+        "personal",
+        "mine",
+        {"preset": "google_drive", "oauth_separate_account": True},
+    )
 
+    _assert_editor_storage_unavailable(failed)
+    own = oauth_source.separate_account_provider(portal["providers"]["google_drive"], "mine")
+    assert _stored_connection(portal, "@alice:example.org", "personal", own)[0] is True
+    _put_own_account_service(portal)
     _assert_mine_starts_clean(portal)
 
 
@@ -3448,6 +3459,31 @@ def test_user_services_are_loaded_off_the_event_loop(
     assert client.put(_service_url("personal", "second"), json=_NOTES, headers=headers).status_code == 204
     assert on_loop
     assert not any(on_loop)
+
+
+@pytest.mark.parametrize("create_only", [True, False], ids=["add", "edit"])
+def test_unscoped_editor_preserves_seeded_services_and_keys(
+    unscoped_portal: dict[str, Any],
+    *,
+    create_only: bool,
+) -> None:
+    """A declared service is already present even when the scope has no saved document."""
+    portal = unscoped_portal
+    entries = {"notes": _NOTES, "sibling": {"preset": "openai"}}
+    seed = {"service": "egress__services", "credentials": {"services": {"value": entries}}}
+    _restart_with_env(portal, MINDROOM_CREDENTIAL_SEEDS_JSON=json.dumps(seed))
+    manager = get_runtime_credentials_manager(portal["paths"])
+    secrets.save_secret(manager, None, "notes", "invented-seed-key")
+    body = {**_NOTES, "description": "Edited notes"}
+    headers = {**portal["headers"]["bob"], **({"If-None-Match": "*"} if create_only else {})}
+
+    saved = portal["client"].put(_service_url("unscoped_dev", "notes"), json=body, headers=headers)
+
+    assert secrets.load_secret(manager, None, "notes") == "invented-seed-key"
+    assert manager.read_saved_credentials("egress__services") == (
+        None if create_only else {"services": {**entries, "notes": body}}
+    )
+    assert saved.status_code == (412 if create_only else 204), saved.text
 
 
 def test_adding_a_service_never_replaces_one_of_the_same_name(egress_portal: dict[str, Any]) -> None:

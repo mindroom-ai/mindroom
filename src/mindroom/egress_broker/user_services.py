@@ -215,6 +215,7 @@ def save_user_service(
     oauth_providers: Collection[str],
     only_new: bool = False,
     write: bool = True,
+    before_write: Callable[[], None] | None = None,
 ) -> None:
     """Add or replace one of the scope's services, stored as authored so a preset stays a preset.
 
@@ -223,6 +224,7 @@ def save_user_service(
     `oauth_separate_account`, which never use one, so unticking the box later brings back no key. `oauth_providers`
     holds the ids of the registry's providers (`ConfigPlugins.oauth_providers`). `only_new` refuses a name the scope
     already stores, an inactive entry's included, instead of replacing it, and `write=False` only checks.
+    `before_write` runs after the stored document is checked and before the key reset or publish.
 
     Raises UserServicesUnavailableError for an unreadable or malformed stored document.
     Raises UserServiceConflictError when `config_services` has the name, and ValueError for an invalid name, a
@@ -253,7 +255,9 @@ def save_user_service(
         if not write:
             return
 
-        def reset_key() -> None:
+        def prepare_write() -> None:
+            if before_write is not None:
+                before_write()
             if new or service.restrict_only or service.oauth_separate_account:
                 delete_secret(manager, target, name)
 
@@ -263,7 +267,7 @@ def save_user_service(
                 target,
                 _USER_SERVICES_CREDENTIAL_SERVICE,
                 {"services": stored},
-                before_write=reset_key,
+                before_write=prepare_write,
             )
         finally:
             # Dropped even when the write fails: it may have replaced the document before failing.
@@ -523,7 +527,7 @@ def _stored_services(
     strict: bool = False,
 ) -> dict[str, object]:
     """Return the authored entries; only tolerant reads treat an unavailable document as absent."""
-    document = load_egress_document(manager, target, _USER_SERVICES_CREDENTIAL_SERVICE, saved_only=strict)
+    document = load_egress_document(manager, target, _USER_SERVICES_CREDENTIAL_SERVICE, strict=strict)
     if document is None:
         return {}
     services = document.get("services")
