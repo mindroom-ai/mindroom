@@ -25,7 +25,7 @@ _ALLOWED_SYSCALLS = (  # noqa: SIM905 - keep the complete allowlist reviewable t
     "read readv write writev close fstat lseek brk mmap mprotect munmap mremap madvise clock_gettime getrandom "
     "getpid gettid sched_getaffinity futex rt_sigaction rt_sigprocmask rt_sigreturn sigaltstack exit exit_group"
 ).split()
-_CONTAINERS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,ogg"
+_CONTAINERS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,ogg"
 _MAX_INPUT = 20 * 1024 * 1024
 _MAX_DECODED_PIXELS = 16_000_000
 _MAX_FRAMES = 96
@@ -99,8 +99,8 @@ def _open(source: bytes) -> av.container.InputContainer:
     )
 
 
-def _webm_duration(source: bytes, origin: Fraction, frame_duration: Fraction) -> float:
-    # Live WebM may have no duration headers. Restart demuxing to include packets consumed by the first decode.
+def _matroska_duration(source: bytes, origin: Fraction, frame_duration: Fraction) -> float:
+    # Restart demuxing to include packets consumed by the first decode.
     end = Fraction(0)
     with _open(source) as container:
         for packet in container.demux(*container.streams.video[:1], *container.streams.audio[:1]):
@@ -243,9 +243,10 @@ def _decode(source: bytes, request: dict[str, Any]) -> dict[str, Any]:
             duration = float(offset + stream.duration * stream.time_base)
         rate = stream.average_rate or stream.guessed_rate or Fraction(0)
         has_audio = bool(container.streams.audio)
-        live_webm = duration <= 0 and rate > 0 and container.format.name == "matroska,webm"
-    if live_webm:
-        duration = _webm_duration(source, origin, 1 / rate)
+        # Matroska/WebM headers may omit duration or count the positive origin toward it.
+        scan_duration = (duration <= 0 or origin > 0) and rate > 0 and container.format.name == "matroska,webm"
+    if scan_duration:
+        duration = _matroska_duration(source, origin, 1 / rate)
     if duration <= 0 or rate <= 0:
         raise ValueError
     read = request["read"]

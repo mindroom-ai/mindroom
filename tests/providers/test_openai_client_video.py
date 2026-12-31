@@ -145,16 +145,18 @@ async def test_video_duration_and_frames_use_the_container_clock_when_audio_star
 
 @_linux_decoder
 @pytest.mark.asyncio
-@pytest.mark.parametrize("default_duration", [True, False])
-async def test_video_webm_without_duration_reads_through_the_last_frame(*, default_duration: bool) -> None:
-    """A browser-style WebM has packet timing even when its headers have no duration."""
+@pytest.mark.parametrize("mode", ["finalized", "live", "live-no-default-duration"])
+async def test_video_webm_reads_through_the_last_frame(mode: str) -> None:
+    """Packet timing gives the relative extent whether WebM headers omit duration or include the start offset."""
 
     class UnseekableOutput(io.BytesIO):
         def seekable(self) -> bool:
             return False
 
-    output = UnseekableOutput()
-    with av.open(output, "w", format="webm", options={"live": "1"}) as container:
+    finalized = mode == "finalized"
+    default_duration = mode != "live-no-default-duration"
+    output = io.BytesIO() if finalized else UnseekableOutput()
+    with av.open(output, "w", format="webm", options={} if finalized else {"live": "1"}) as container:
         video = container.add_stream("libvpx-vp9", rate=10)
         video.width, video.height = 64, 32
         image = Image.new("RGB", (64, 32), "red")
@@ -172,7 +174,8 @@ async def test_video_webm_without_duration_reads_through_the_last_frame(*, defau
     with av.open(io.BytesIO(source)) as container:
         stream = container.streams.video[0]
         assert container.start_time == 3_000_000
-        assert container.duration is stream.duration is None
+        assert container.duration == (6_000_000 if finalized else None)
+        assert stream.duration is None
         assert (stream.average_rate or stream.guessed_rate) == 10
         packets = [(packet.pts, packet.duration) for packet in container.demux(stream) if packet.pts is not None]
         assert packets == [(pts, 100 if default_duration else 0) for pts in range(3000, 6000, 100)]
@@ -187,6 +190,22 @@ async def test_video_webm_without_duration_reads_through_the_last_frame(*, defau
     (frame,) = dict(result)["frames"]
     assert frame["timestamp_seconds"] == 2.9
     assert _frame(frame["image_url"]).getpixel((0, 0))[0] > 240
+
+
+@_linux_decoder
+@pytest.mark.asyncio
+async def test_video_matroska_duration_excludes_the_start_offset() -> None:
+    """A finalized Matroska clip starts at three seconds but is only six seconds long."""
+    result = await _read_video(clip_bytes(start=3, seconds=6, container_format="matroska"), None)
+    assert result == {"duration_seconds": 6, "width": 64, "height": 32, "source_fps": 4, "has_audio": False}
+
+
+@_linux_decoder
+@pytest.mark.asyncio
+async def test_video_decoder_rejects_mpeg_transport_stream() -> None:
+    """MPEG-TS is not admitted by the bounded Responses decoder."""
+    source = clip_bytes(seconds=6, container_format="mpegts")
+    assert await _read_video(source, None) == "The video could not be decoded safely."
 
 
 @_linux_decoder
