@@ -12042,7 +12042,7 @@ depends_on = ["mindroom.llm", "mindroom.tool_system.tool_function", "mindroom.in
 [[modules]]
 path = "mindroom.tool_system.video_snapshots"
 depends_on = []
-visibility = ["mindroom.agent_loop", "mindroom.custom_tools.attachments", "mindroom.media_delivery"]
+visibility = ["mindroom.agent_cli.cli_approval_recovery", "mindroom.agent_loop", "mindroom.custom_tools.attachments", "mindroom.media_delivery"]
 
 [[modules]]
 path = "mindroom.media_delivery"
@@ -17286,6 +17286,7 @@ depends_on = [
     "mindroom.tool_system.agent_tool_calls",
     "mindroom.tool_system.context_bound_streams",
     "mindroom.tool_system.tool_environment",
+    "mindroom.tool_system.video_snapshots",
     "mindroom.tool_system.events",
     "mindroom.tool_system.tool_access",
     "mindroom.agent_cli.minimal_agent",

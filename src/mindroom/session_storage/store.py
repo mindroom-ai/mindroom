@@ -1367,9 +1367,6 @@ def _is_plain_json(value: object) -> bool:
 def _without_inline_video_views(message: Message) -> Message:
     if not message.videos:
         return message
-    follow_up = is_media_follow_up(message)
-    if not follow_up and message.role != "tool":
-        return message
     videos = [
         video
         for video in message.videos
@@ -1379,7 +1376,7 @@ def _without_inline_video_views(message: Message) -> Message:
         return message
     content = message.content
     if (
-        follow_up
+        is_media_follow_up(message)
         and isinstance(content, str)
         and content.startswith(MEDIA_FOLLOW_UP_TEXT)
         and not (videos or message.images or message.audio or message.files)

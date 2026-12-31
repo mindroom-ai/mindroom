@@ -1055,7 +1055,9 @@ async def test_completed_tool_video_views_leave_replay_when_the_checkpoint_settl
     mixed_media.images = [Image(content=b"image")]
     mixed_media.audio = [Audio(content=b"audio")]
     mixed_media.files = [File(content=b"document")]
-    prompt = Message(role="user", content="Compare the clips", videos=[replace(view, content=b"user clip")])
+    # Genuine user input has no tool marker, even when it shares the viewed attachment's ID.
+    user_video = Video(id=view.id, content=b"user clip", mime_type="video/mp4")
+    prompt = Message(role="user", content="Compare the clips", videos=[user_video, view])
     run = _run("video", status=status, messages=[prompt, local_result, local_media, retained_result, mixed_media])
     assert store.save_run(session, run, record_usage=False) == "written"
     [checkpoint] = store.list_runs(session.session_id)
@@ -1072,7 +1074,7 @@ async def test_completed_tool_video_views_leave_replay_when_the_checkpoint_settl
     await persist_to(store, session)(replace(checkpoint, status=RunStatus.completed))
 
     expected = [
-        prompt,
+        replace(prompt, videos=[user_video]),
         local_result,
         replace(local_media, videos=None, content=PRUNED_MEDIA_FOLLOW_UP_TEXT),
         retained_result,

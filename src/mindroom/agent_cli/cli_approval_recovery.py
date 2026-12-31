@@ -44,6 +44,7 @@ from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation
 from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.tool_environment import worker_env_scope
+from mindroom.tool_system.video_snapshots import VideoSnapshotBudget
 from mindroom.turn_continuation import continuation_decision_from_tools
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_restrictions import NO_TOOLS_DENIAL_MESSAGE, restamp_derived_turn_restrictions
@@ -211,6 +212,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
             presentation.complete_tool(denied, origin=call_origin())
         else:
             binding = await prepare()
+            resources.enter_context(VideoSnapshotBudget(messages).bind())
             if recovery_owner is not None:
                 events = recovery_owner.execute_shell(
                     binding,

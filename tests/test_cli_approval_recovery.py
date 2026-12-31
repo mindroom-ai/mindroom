@@ -8,8 +8,10 @@ import asyncio
 import json
 import re
 import time
+from contextlib import suppress
 from dataclasses import replace
 from datetime import datetime
+from io import BytesIO
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Literal
 from unittest.mock import AsyncMock, Mock
@@ -60,6 +62,7 @@ from mindroom.llm.messages import Message, is_continuation_notice, render_transi
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, ToolExecution
 from mindroom.llm.usage import ProviderCall, RunMetrics
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.media_delivery import video_result
 from mindroom.message_target import MessageTarget
 from mindroom.owner_run_options import (
     OwnerRun,
@@ -89,6 +92,7 @@ from mindroom.session_storage.summary_rows import append_summary
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.resources import execution_resources
+from mindroom.tool_system import video_snapshots
 from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.cli_events import emit_cli_suspension
@@ -1522,6 +1526,7 @@ async def _checkpointed_batch(
     sibling_image: Image,
     *,
     goal: Literal["active", "completed"] | None = None,
+    input_video: Video | None = None,
 ) -> tuple[RunRecord, ConversationSession]:
     """Checkpoint the waiting Bash with a finished Bash sibling and optionally a native goal receipt."""
     owner = None
@@ -1576,6 +1581,7 @@ async def _checkpointed_batch(
         role="user",
         content="recover actual request",
         images=[Image(url="https://example.test/request.png")],
+        videos=[input_video] if input_video is not None else None,
     )
     date = Message(role="user", content=_SAVED_SESSION_DATE_WITH_ENRICHMENT, is_turn_context=True)
     state = checkpoint_loop_state([prompt, date, assistant], catalog.run, record)
@@ -1722,13 +1728,24 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
     sibling_image = Image(url="https://example.test/completed-sibling.png")
     image = Image(content=b"saved-image", mime_type="image/png")
     audio = Audio(content=b"saved-audio", mime_type="audio/wav")
+    input_bytes, view_bytes = b"saved video", b"nested video view"
+    input_video = Video(content=input_bytes, mime_type="video/mp4") if nested == "media" else None
+    excess_clip = BytesIO(b"x")
+    monkeypatch.setattr(video_snapshots, "_MAX_VIDEO_SNAPSHOT_BYTES", len(input_bytes) + len(view_bytes))
 
     def media(value: str) -> ToolValue:
         effects.append(value)
+        videos = ()
+        if input_video is not None:
+            view = video_snapshots.read_video_snapshot(BytesIO(view_bytes), len(view_bytes))
+            with suppress(video_snapshots.VideoSnapshotError):
+                video_snapshots.read_video_snapshot(excess_clip, 1)
+            videos = video_result(view, filename="nested.mp4", metadata={"path": "nested.mp4"}).videos
         return ToolValue(
             content="media result",
             images=(Image(content=image.content, mime_type=image.mime_type),),
             audios=(Audio(content=audio.content, mime_type=audio.mime_type),),
+            videos=videos,
         )
 
     media_toolkit = adapt_toolkit(Toolkit(name="media", tools=[media]))
@@ -1751,7 +1768,7 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
         runtime.runtime_paths,
         runtime.execution_identity,
     )
-    persisted, session = await _checkpointed_batch(runtime, store, sibling_image, goal=goal)
+    persisted, session = await _checkpointed_batch(runtime, store, sibling_image, goal=goal, input_video=input_video)
     owner = restore_owner_run(persisted)
     # Only a top-level reply owns a goal; the other cases keep testing delegated CLI recovery.
     delegation_depth = 0 if owner is not None else 2
@@ -1865,6 +1882,9 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
             assert follow_up.ctx.media.images[-1].content == image.content
             assert follow_up.ctx.media.audio[0].content == b"saved-audio"
             assert runtime.runtime_attachment_ids
+        if input_video is not None:
+            assert excess_clip.tell() == 0, "Recovered nested video view read past the run's snapshot budget"
+            assert [video.content for video in follow_up.ctx.media.videos] == [input_bytes, view_bytes]
 
     async def authorize(binding, **_kwargs):
         assert binding.catalog.runtime_context.requester_id == runtime.requester_id
