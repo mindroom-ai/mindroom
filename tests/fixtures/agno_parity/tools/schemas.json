@@ -5560,11 +5560,11 @@
     "functions": [
       {
         "name": "list_egress_credentials",
-        "description": "List Agent Keys egress services available to this agent, credential status, and `manage_url`.\nCall after `credential_not_configured` or before asking for credentials. Each service reports `configured`,\n`active_source` (`key`|`oauth`|`github_app`), `source` (`config`|`user`), `oauth_reuse` (whether Agent Keys may\nreuse the service's connected account), `oauth_access` (`read`|`read_write`|null),\n`can_connect_account`/`provider` (when unconfigured), `github_app_repositories` (the only repositories a\n`github_app` service covers; takes no key), and `separate_account` (user account-only; selected via\n`X-Agent-Keys-Service` header). Never ask the user to paste a key in chat—call `request_secret` for missing API\nkeys (`manage_url` is the fallback). Personal API-key user services also report `restrict_to_rules`.\nPass a service ID for its numbered rules before proposing a rule edit (managers only).",
+        "description": "List Agent Keys services, credential status and manage_url. Call with no arguments for status. Only for rule edits: managers can pass rules_for=<service ID> to read numbered rules instead.\nAfter credential_not_configured, check status first. Never ask for a key in chat; use request_secret for missing API keys, manage_url as fallback.\nsource: config|user. active_source: key|oauth|github_app. oauth_reuse and oauth_access describe account permissions. If unconfigured see can_connect_account/provider. github_app_repositories limits GitHub Apps (no key). separate_account requires X-Agent-Keys-Service. Personal API-key services report restrict_to_rules.",
         "parameters": {
           "type": "object",
           "properties": {
-            "service": {
+            "rules_for": {
               "type": "string"
             }
           },
@@ -5616,7 +5616,7 @@
       },
       {
         "name": "edit_egress_service",
-        "description": "Ask the requester to review an Agent Keys API-key service edit without changing its key.\nUse the service ID from `list_egress_credentials`. For a rule use `edit_service={\"rule\": {...}}`:\n`action` is `add` (host, auth, optional path_prefix/port), `update` (number and changed fields, replacing\nauth if given), or `remove` (number only). Get 1-based numbers via `list_egress_credentials(service=...)`.\nAuth uses `type`: `bearer`, `header` or `query` (the latter two need `name`). No mixing edits on one card.\nFor personal services also edit `display_name` and/or `description`, or `restrict_to_rules` alone.",
+        "description": "Propose one edit to a user-defined Agent Keys API-key service for human approval. Keep its key.\nUse list_egress_credentials(rules_for=...) for 1-based rule numbers. Pass edit_service in one of these forms:\n{\"rule\":{\"action\":\"add\",\"host\":\"api.example.test\",\"path_prefix\":\"/v1\",\"auth\":{\"type\":\"bearer\"}}}\n{\"rule\":{\"action\":\"update\",\"number\":2,\"auth\":{\"type\":\"header\",\"name\":\"X-Key\"}}}\n{\"rule\":{\"action\":\"remove\",\"number\":2}}\nUpdate only changed fields (host, port, path_prefix, auth). Header and query auth require name.\nPersonal only: {\"display_name\":\"...\",\"description\":\"...\"} (either or both), or {\"restrict_to_rules\":true}.",
         "parameters": {
           "type": "object",
           "properties": {

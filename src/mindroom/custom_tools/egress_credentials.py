@@ -461,7 +461,7 @@ def _list_rules(context: ToolRuntimeContext, bound: ResolvedWorkerTarget, name: 
         grant is None
         or not isinstance(grant[1].tool.toolkit, EgressCredentialsTools)
         or grant[1].tool.function.name != "list_egress_credentials"
-        or grant[1].arguments.get("service") != name
+        or grant[1].arguments.get("rules_for") != name
     ):
         msg = "Named rule discovery requires a live grant for this lookup."
         raise ValueError(msg)
@@ -512,18 +512,11 @@ class EgressCredentialsTools(Toolkit):
             return replace(function, direct_only=True, reviews_in_job=True)
         return function
 
-    def list_egress_credentials(self, service: str | None = None) -> str:
-        """List Agent Keys egress services available to this agent, credential status, and `manage_url`.
-
-        Call after `credential_not_configured` or before asking for credentials. Each service reports `configured`,
-        `active_source` (`key`|`oauth`|`github_app`), `source` (`config`|`user`), `oauth_reuse` (whether Agent Keys may
-        reuse the service's connected account), `oauth_access` (`read`|`read_write`|null),
-        `can_connect_account`/`provider` (when unconfigured), `github_app_repositories` (the only repositories a
-        `github_app` service covers; takes no key), and `separate_account` (user account-only; selected via
-        `X-Agent-Keys-Service` header). Never ask the user to paste a key in chat—call `request_secret` for missing API
-        keys (`manage_url` is the fallback). Personal API-key user services also report `restrict_to_rules`.
-        Pass a service ID for its numbered rules before proposing a rule edit (managers only).
-        """
+    def list_egress_credentials(self, rules_for: str | None = None) -> str:
+        """List Agent Keys services, credential status and manage_url. Call with no arguments for status. Only for rule edits: managers can pass rules_for=<service ID> to read numbered rules instead.
+        After credential_not_configured, check status first. Never ask for a key in chat; use request_secret for missing API keys, manage_url as fallback.
+        source: config|user. active_source: key|oauth|github_app. oauth_reuse and oauth_access describe account permissions. If unconfigured see can_connect_account/provider. github_app_repositories limits GitHub Apps (no key). separate_account requires X-Agent-Keys-Service. Personal API-key services report restrict_to_rules.
+        """  # noqa: D205 - preserve the evaluated description verbatim
         settable = self._settable()
         link = manage_url(self._runtime_paths) if settable else None
         if self._worker_target is None:
@@ -531,8 +524,8 @@ class EgressCredentialsTools(Toolkit):
         context = get_tool_runtime_context()
         if context is None:
             return self._payload([], link, _NO_CONFIG_NOTE)
-        if service is not None:
-            return self._named_rules(context, self._worker_target, service)
+        if rules_for is not None:
+            return self._named_rules(context, self._worker_target, rules_for)
         config = context.current_config
         agent_name = self._worker_target.routing_agent_name
         manager = get_runtime_credentials_manager(self._runtime_paths)
@@ -560,14 +553,14 @@ class EgressCredentialsTools(Toolkit):
             return self._request_error("No editable rules are available here. Use the Agent Keys page instead.")
 
     async def edit_egress_service(self, service: str, edit_service: dict[str, object]) -> str:
-        """Ask the requester to review an Agent Keys API-key service edit without changing its key.
-
-        Use the service ID from `list_egress_credentials`. For a rule use `edit_service={"rule": {...}}`:
-        `action` is `add` (host, auth, optional path_prefix/port), `update` (number and changed fields, replacing
-        auth if given), or `remove` (number only). Get 1-based numbers via `list_egress_credentials(service=...)`.
-        Auth uses `type`: `bearer`, `header` or `query` (the latter two need `name`). No mixing edits on one card.
-        For personal services also edit `display_name` and/or `description`, or `restrict_to_rules` alone.
-        """
+        """Propose one edit to a user-defined Agent Keys API-key service for human approval. Keep its key.
+        Use list_egress_credentials(rules_for=...) for 1-based rule numbers. Pass edit_service in one of these forms:
+        {"rule":{"action":"add","host":"api.example.test","path_prefix":"/v1","auth":{"type":"bearer"}}}
+        {"rule":{"action":"update","number":2,"auth":{"type":"header","name":"X-Key"}}}
+        {"rule":{"action":"remove","number":2}}
+        Update only changed fields (host, port, path_prefix, auth). Header and query auth require name.
+        Personal only: {"display_name":"...","description":"..."} (either or both), or {"restrict_to_rules":true}.
+        """  # noqa: D205 - preserve the evaluated description verbatim
 
         def error(reason: str) -> str:
             return self._request_error(f"{reason} Use the Agent Keys page instead (see `link` if available).")

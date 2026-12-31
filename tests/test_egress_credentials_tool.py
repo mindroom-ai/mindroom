@@ -237,7 +237,7 @@ def _list(
     service: str | None = None,
 ) -> dict[str, object]:
     with tool_runtime_context(context):
-        return json.loads(tool.list_egress_credentials(service=service))
+        return json.loads(tool.list_egress_credentials(rules_for=service))
 
 
 def _statuses(payload: dict[str, object]) -> dict[str, bool]:
@@ -2013,7 +2013,7 @@ def _list_as_granted(
     service: str,
 ) -> dict[str, object]:
     listing = _configured_egress_tools(context, target)["list_egress_credentials"]
-    with _bound_egress_call(context, listing, service=service):
+    with _bound_egress_call(context, listing, rules_for=service):
         return _list(tool, context, service)
 
 
@@ -2725,9 +2725,11 @@ async def test_rule_discovery_is_on_demand_and_for_the_current_store_manager(
     service = {**_GITHUB_ACME, "rules": [basic, _PRIVATE_AUTH]}
     tool, context, _, manager, target = _embedded_shared_service(tmp_path, monkeypatch, service=service)
     save_secret(manager, target, "github-acme", _SECRET)
+    with tool_runtime_context(context):
+        assert tool.list_egress_credentials() == tool.list_egress_credentials(rules_for=None)
     assert "rules" not in _entry(_list(tool, context), "github-acme")
     listing = _configured_egress_tools(context, target)["list_egress_credentials"]
-    model = ScriptedModel([calls(tool_call(listing.function.name, "list-1", service="github-acme")), answer("done")])
+    model = ScriptedModel([calls(tool_call(listing.function.name, "list-1", rules_for="github-acme")), answer("done")])
     runtime = await _published_job_runtime(context)
     try:
         async with execution_resources():
@@ -2851,7 +2853,7 @@ async def test_published_alias_must_agree_with_the_bot_before_discovery_or_revie
         assert "requester changed" in str(edit["message"])
         approvals.request_background_approval.assert_not_called()
         assert _entry(_list(tool, context), "github-acme")["source"] == "user"
-        with _bound_egress_call(context, authored["list_egress_credentials"], service="github-acme"):
+        with _bound_egress_call(context, authored["list_egress_credentials"], rules_for="github-acme"):
             assert "rules" not in _list(tool, context, "github-acme")
     finally:
         await runtime.shutdown()
@@ -2884,7 +2886,7 @@ async def test_script_style_rule_discovery_refuses_without_an_exact_grant_after_
     call = ToolCallContext(run_id="script", session_id=DETACHED_SESSION_ID, user_id=_ALICE)
     with tool_execution_scope(context):
         ordinary = await run_tool_call(script_tool.function, {}, call, middleware=())
-        named = await run_tool_call(script_tool.function, {"service": "github-acme"}, call, middleware=())
+        named = await run_tool_call(script_tool.function, {"rules_for": "github-acme"}, call, middleware=())
     assert ordinary.succeeded
     assert _entry(json.loads(str(ordinary.value)), "github-acme")["source"] == "user"
     assert named.succeeded
@@ -2893,7 +2895,7 @@ async def test_script_style_rule_discovery_refuses_without_an_exact_grant_after_
     assert "rules" not in result
 
 
-@pytest.mark.parametrize("binding", ["wrong-function", "wrong-service", "enclosing"])
+@pytest.mark.parametrize("binding", ["wrong-function", "wrong-service", "old-argument", "enclosing"])
 def test_rule_discovery_requires_the_entering_named_list_grant(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2904,7 +2906,10 @@ def test_rule_discovery_requires_the_entering_named_list_grant(
     authored = _configured_egress_tools(context, target)
     function = "request_secret" if binding == "wrong-function" else "list_egress_credentials"
     service = "other" if binding == "wrong-service" else "github-acme"
-    args = {"service": service, "reason": "invented"} if function == "request_secret" else {"service": service}
+    if function == "request_secret":
+        args = {"service": service, "reason": "invented"}
+    else:
+        args = {"service" if binding == "old-argument" else "rules_for": service}
     with (
         _bound_egress_call(context, authored[function], **args),
         enclosing_grant() if binding == "enclosing" else nullcontext(),
