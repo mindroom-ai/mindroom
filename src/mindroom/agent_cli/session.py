@@ -40,7 +40,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol, cast
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Iterator
+    from collections.abc import AsyncGenerator, Callable, Iterator
 
     from mindroom.agent_cli.protocol import AgentCliOperation
     from mindroom.response_turn import ResponseTurnContext
@@ -247,7 +247,7 @@ class CliOperationOwner(Protocol):
         ...
 
     def begin_shutdown(self) -> None:
-        """End receipt polls without revoking the grant."""
+        """End receipt polls and negotiated streams without revoking the grant."""
         ...
 
     def revoke(self) -> None:
@@ -277,8 +277,14 @@ class CliOperationOwner(Protocol):
         """Idempotently cancel one exact-owner call without requiring a free capacity slot."""
         ...
 
-    def stream_call(self, call_id: str, *, window: str | None) -> AsyncGenerator[dict[str, object]]:
-        """Return the frames of one exact-owner streamed call for its only reader, ending with its receipt."""
+    def stream_call(
+        self,
+        call_id: str,
+        *,
+        window: str | None,
+        authorize_drain: Callable[[], bool] | None = None,
+    ) -> AsyncGenerator[dict[str, object] | None]:
+        """Return frames through the receipt, or yield None for an authenticated, negotiated handoff."""
         ...
 
     async def write_stdin(self, call_id: str, seq: int, data: str, *, eof: bool, window: str | None) -> bool:
@@ -329,7 +335,7 @@ class TurnToolRegistry:
         raise CliAuthenticationError(msg)
 
     def begin_shutdown(self) -> None:
-        """End receipt polls while leaving grants valid for settling work."""
+        """Release waiting transport requests while leaving grants valid for settling work."""
         if self._shutting_down:
             return
         self._shutting_down = True

@@ -21,7 +21,12 @@ from uuid import UUID, uuid4
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterator
 
-from mindroom.agent_cli.client import AgentCliClient, AgentCliRefusedError, AgentCliUnavailableError
+from mindroom.agent_cli.client import (
+    AgentCliClient,
+    AgentCliRefusedError,
+    AgentCliStreamDrainedError,
+    AgentCliUnavailableError,
+)
 from mindroom.agent_cli.json_io import MAX_ENVELOPE_BYTES, MAX_LONG_POLL_SECONDS, canonical_json, read_json
 from mindroom.agent_cli.ptc_runner import run_python
 from mindroom.script_runs.launch_contract import RUN_ID_ENV
@@ -34,7 +39,7 @@ _WORKER_COMMAND_TIMEOUT_SECONDS = 3600
 _EXIT_TIMED_OUT = 124
 _EXIT_NOT_RUN = 125
 _EXIT_UNKNOWN = 255
-# How long `workers run` keeps trying to reach its command's output before it gives up on a command that may run.
+# Bound the wait for unreachable output or a lost shell owner, without claiming that the command has stopped.
 _OUTPUT_UNREACHABLE_SECONDS = 60
 # What a command whose reader left exits with when SIGPIPE ends it, which is how `workers run` exits then.
 _EXIT_STDOUT_CLOSED = 128 + signal.SIGPIPE
@@ -461,6 +466,8 @@ def _forward_stdin(client: AgentCliClient, call_id: str, done: threading.Event, 
             try:
                 taking_more = bool(client.stdin(call_id, seq, data, eof=not data).get("open"))
             except ValueError as exc:
+                if done.is_set():
+                    return
                 refused.append(str(exc))
                 with suppress(AgentCliUnavailableError, ValueError):
                     client.cancel(call_id, timeout=_CANCEL_TIMEOUT_SECONDS)
@@ -516,6 +523,10 @@ def _relay(
     with closing(_frames(client, call_id)) as frames:
         try:
             return _relay_frames(frames, forwarding, refused, worker, ended, stderr)
+        except AgentCliStreamDrainedError:
+            if ended:
+                return {}
+            raise
         except _StdoutClosedError:
             with suppress(AgentCliUnavailableError, ValueError):
                 client.cancel(call_id, timeout=_CANCEL_TIMEOUT_SECONDS)
@@ -646,7 +657,7 @@ def _workers(args: argparse.Namespace) -> int:
     return 0
 
 
-def _run_in_worker(args: argparse.Namespace) -> int:
+def _run_in_worker(args: argparse.Namespace) -> int:  # noqa: C901 - One signal scope for submit, relay, and teardown.
     """Run one command in a named worker with its output streamed as it arrives, and return its exit code.
 
     The command is a call of the agent's own shell tool that names the worker, so it runs under the same rules as
@@ -689,15 +700,19 @@ def _run_in_worker(args: argparse.Namespace) -> int:
                     client = submitting
                     signals.release()
                     result = _relay(client, call_id, args.name, ended, stderr)
+                except AgentCliStreamDrainedError as exc:
+                    error = exc
+                    # The relay has closed and stopped forwarding stdin. Do not let Bash continue while the
+                    # listener is down but our shell owner has not yet stopped the process group.
+                    time.sleep(_OUTPUT_UNREACHABLE_SECONDS)
                 except (_StdoutClosedError, AgentCliUnavailableError, ValueError) as exc:
                     error = exc
                 # A signal held through a refused submit is raised now; after that nothing is left to cancel.
                 signals.release()
                 signals.held = True
             except _WorkerSignal as exc:
-                signum, error, result = exc.signum, None, None
-                if client is not None:
-                    result = {}
+                signum, result = exc.signum, None if client is None else {}
+                if client is not None and not isinstance(error, AgentCliStreamDrainedError):
                     with suppress(AgentCliUnavailableError, ValueError):
                         result = client.cancel(call_id, timeout=_CANCEL_TIMEOUT_SECONDS)
     finally:

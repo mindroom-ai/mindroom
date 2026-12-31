@@ -1221,6 +1221,7 @@ def _call_proxy_sync(  # noqa: C901, PLR0912, PLR0915 - one worker lease owns ex
                     and not frame.get("timed_out")
                 ):
                     pending_exit = frame
+                    stream.note_exit()
                     return
                 if frame.get("t") == "started":
                     # The frame that says the command runs also says whether its worker is a new start, as the

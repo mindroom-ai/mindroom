@@ -15,7 +15,7 @@ from urllib.error import HTTPError
 import pytest
 
 from mindroom.agent_cli.client import AgentCliClient, AgentCliUnavailableError
-from mindroom.agent_cli.main import _parse_arguments, _read_call_arguments, main
+from mindroom.agent_cli.main import _OUTPUT_UNREACHABLE_SECONDS, _parse_arguments, _read_call_arguments, main
 from mindroom.script_runs.launch_contract import RUN_ID_ENV, digest_arguments
 from mindroom.script_runs.transport import ScriptGatewayTransport
 from mindroom.shell.output import format_shell_completion
@@ -767,6 +767,46 @@ class _Clock:
         return self.now
 
 
+@pytest.mark.parametrize("mode", ["lost-owner", "owner-stop", "worker-object", "reported-exit"])
+def test_workers_run_waits_only_for_listener_drain(mode, capsys, monkeypatch) -> None:
+    """Close the stream before parking in released signal handlers, with no new HTTP requests."""
+    body = b'"shutdown-drain"\n'
+    if mode == "worker-object":
+        body = b'{"t":"shutdown-drain"}\n{"t":"exit","code":7}\n'
+    elif mode == "reported-exit":
+        body = b'{"t":"exit","code":7}\n' + body
+    response = FakeHTTPResponse(body)
+    requests: list[str] = []
+    waits: list[float] = []
+
+    def exchange(_client, _connection, route: str, data: bytes | None, *, timeout: float) -> FakeHTTPResponse:
+        del timeout
+        requests.append(route)
+        return FakeHTTPResponse(b'{"status":"running"}') if data is not None else response
+
+    def wait(seconds: float) -> None:
+        assert response.closed
+        waits.append(seconds)
+        if mode == "owner-stop":
+            signal.raise_signal(signal.SIGTERM)
+
+    monkeypatch.setenv("MINDROOM_AGENT_CLI_URL", "http://primary:8765")
+    monkeypatch.setenv("MINDROOM_AGENT_CLI_TOKEN", "test-grant")
+    monkeypatch.setattr(AgentCliClient, "_exchange", exchange)
+    monkeypatch.setattr("mindroom.agent_cli.main.time.sleep", wait)
+
+    code = main(["workers", "run", "w", "--timeout", "1", "--", "true"])
+    assert len(requests) == 2
+    assert requests[1].endswith("/stream?shutdown_drain=1")
+    if mode in {"worker-object", "reported-exit"}:
+        assert code == 7
+        assert not waits
+    else:
+        assert code == (128 + signal.SIGTERM if mode == "owner-stop" else 255)
+        assert waits == [_OUTPUT_UNREACHABLE_SECONDS]
+        assert "the command may still be running" in capsys.readouterr().err
+
+
 def _unreachable_worker_client(
     monkeypatch,
     *,
@@ -798,7 +838,7 @@ def _unreachable_worker_client(
             if fail_submission:
                 raise TimeoutError
             return FakeHTTPResponse(b'{"status":"running"}')
-        assert route == f"/api/agent-cli/calls/{submissions[0]['call_id']}/stream"
+        assert route == f"/api/agent-cli/calls/{submissions[0]['call_id']}/stream?shutdown_drain=1"
         reads.append(clock.now)
         if failed_reads is None or len(reads) <= failed_reads:
             clock.sleep(min(failed_read_seconds, timeout))

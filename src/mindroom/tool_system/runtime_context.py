@@ -736,7 +736,7 @@ class CallOutputStream:
         """Queue one frame from the worker call's thread; the frames of a call nobody reads any more are dropped."""
         if frame.get("t") == "exit":
             self.stopped = bool(frame.get("cancelled"))
-            self._loop.call_soon_threadsafe(self.ended.set)
+            self.note_exit()
             if self.stopped:
                 return
         queued = asyncio.run_coroutine_threadsafe(self.frames.put(frame), self._loop)
@@ -747,6 +747,10 @@ class CallOutputStream:
                     queued.result(timeout=1.0)
             if queued.done():
                 queued.result()
+
+    def note_exit(self) -> None:
+        """Record the runner's exit even when delivery of its frame must wait for output files."""
+        self._loop.call_soon_threadsafe(self.ended.set)
 
     def close(self) -> None:
         """Drop the frames nobody reads any more, which also wakes the worker call's thread that waits to add one."""

@@ -168,10 +168,11 @@ class _Call:
         event.set()
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _OpenWindow:
     parent_bash_call_id: str
     context: Context
+    stream_handed_off: bool = False
 
 
 def _page(items: list[dict[str, object]], cursor: str | None, limit: int) -> dict[str, object]:
@@ -301,7 +302,7 @@ class LiveTurnTools(TurnToolBridge):
         )
 
     def begin_shutdown(self) -> None:
-        """Wake receipt polls without revoking authority or ending admitted calls."""
+        """Wake receipt and stream waiters without revoking authority or ending admitted calls."""
         if self._shutting_down:
             return
         self._shutting_down = True
@@ -588,12 +589,18 @@ class LiveTurnTools(TurnToolBridge):
         assert call.stream is not None
         return call, call.stream
 
-    def stream_call(self, call_id: str, *, window: str | None) -> AsyncGenerator[dict[str, object]]:
-        """Return the frames of one streamed call for its only reader; a reader that leaves cancels the call.
+    def stream_call(
+        self,
+        call_id: str,
+        *,
+        window: str | None,
+        authorize_drain: Callable[[], bool] | None = None,
+    ) -> AsyncGenerator[dict[str, object] | None]:
+        """Claim a streamed call's one reader, whose departure normally cancels the call.
 
         Each frame has a ``t``: the call's ``progress``, then its command's ``started``, ``out`` and ``err`` bytes
         and ``exit`` as the worker sent them, and ``keepalive`` while it is quiet. The last line, without ``t``, is
-        the call's settled receipt.
+        the call's settled receipt, unless a negotiated shutdown hands the active call back to its owner.
         """
         call, stream = self._streamed_call(call_id, window)
         if stream.attached:
@@ -602,11 +609,17 @@ class LiveTurnTools(TurnToolBridge):
         # Claimed before the response starts, so no second reader is told it may read. A reader that then never
         # starts to read keeps the claim, and the call is cancelled as one nobody came to read.
         stream.attached = True
-        return self._relay(call, stream)
+        return self._relay(call, stream, authorize_drain)
 
-    async def _relay(self, call: _Call, stream: CallOutputStream) -> AsyncGenerator[dict[str, object]]:
+    async def _relay(
+        self,
+        call: _Call,
+        stream: CallOutputStream,
+        authorize_drain: Callable[[], bool] | None,
+    ) -> AsyncGenerator[dict[str, object] | None]:
         call.read = True
         revision = 0
+        handed_off = False
         try:
             while not self._revoked:
                 receipt = call.receipt
@@ -618,24 +631,38 @@ class LiveTurnTools(TurnToolBridge):
                 elif receipt.status in _TERMINAL_STATUSES:
                     yield receipt.model_dump(mode="json")
                     return
-                else:
-                    # After a cancel dropped the frames, only the call's end is left to wait for.
-                    frame = None if stream.closed else asyncio.ensure_future(stream.frames.get())
-                    waits = {asyncio.ensure_future(call.changed.wait()), *([frame] if frame else [])}
-                    done, pending = await asyncio.wait(
-                        waits,
-                        timeout=_STREAM_KEEPALIVE_SECONDS,
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    for waiting in pending:
-                        waiting.cancel()
-                    if frame in done and frame.exception() is None:
-                        yield frame.result()
-                    elif not done:
-                        yield {"t": "keepalive"}
+                elif (
+                    authorize_drain is not None and self._shutting_down and not (stream.closed or stream.ended.is_set())
+                ):
+                    window = self._windows.get(call.window_secret)
+                    if window is not None and authorize_drain():
+                        # Fence the Bash result before sending; a failed send still takes reader-drop cancellation.
+                        window.stream_handed_off = True
+                        yield None
+                        handed_off = True
+                    return
+                elif (frame := await self._wait_for_stream_frame(call, stream)) is not None:
+                    yield frame
         finally:
             stream.close()
-            self._request_cancel(call)
+            if not handed_off:
+                self._request_cancel(call)
+
+    @staticmethod
+    async def _wait_for_stream_frame(call: _Call, stream: CallOutputStream) -> dict[str, object] | None:
+        """Wait for output or a receipt change, joining both waiters on every way out of the stream."""
+        # After a cancel dropped the frames, only the call's end is left to wait for.
+        frame = None if stream.closed else asyncio.create_task(stream.frames.get())
+        waits = {asyncio.create_task(call.changed.wait()), *([frame] if frame is not None else [])}
+        try:
+            done, _ = await asyncio.wait(waits, timeout=_STREAM_KEEPALIVE_SECONDS, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for waiting in waits:
+                waiting.cancel()
+            await asyncio.gather(*waits, return_exceptions=True)
+        if frame is not None and frame in done and frame.exception() is None:
+            return frame.result()
+        return None if done else {"t": "keepalive"}
 
     async def write_stdin(self, call_id: str, seq: int, data: str, *, eof: bool, window: str | None) -> bool:
         """Write one numbered chunk to the stdin of a streamed call's command; False once it takes no more."""
@@ -672,7 +699,7 @@ class LiveTurnTools(TurnToolBridge):
         window = f"mrwin_{secrets.token_urlsafe(24)}"
         async with self._admission:
             self._check_live()
-            self._windows[window] = _OpenWindow(parent_bash_call_id, copy_context())
+            entry = self._windows[window] = _OpenWindow(parent_bash_call_id, copy_context())
         try:
             yield window
         except asyncio.CancelledError:
@@ -684,6 +711,10 @@ class LiveTurnTools(TurnToolBridge):
                 asyncio.create_task(self._drain_window(window), name="agent-cli-window-drain"),
                 on_cancel=partial(self._cancel_window, window),
             )
+        if entry.stream_handed_off:
+            # An auto-backgrounded shell can return before its processes stop. Do not let settling its nested
+            # calls publish that result during listener drain; wait for actual cancellation by the shell's owner.
+            await asyncio.Future[None]()
 
     def _close_window(self, window: str) -> None:
         """Refuse later operations and drop the window's retained result data immediately."""

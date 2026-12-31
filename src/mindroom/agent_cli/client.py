@@ -5,6 +5,7 @@ from __future__ import annotations
 __all__ = [
     "AgentCliClient",
     "AgentCliRefusedError",
+    "AgentCliStreamDrainedError",
     "AgentCliUnavailableError",
 ]
 
@@ -23,6 +24,8 @@ from mindroom.agent_cli.json_io import (
     MAX_ENVELOPE_BYTES,
     MAX_LONG_POLL_SECONDS,
     MAX_RAW_RESULT_BYTES,
+    STREAM_SHUTDOWN_LINE,
+    STREAM_SHUTDOWN_QUERY,
     canonical_json,
     read_json,
 )
@@ -47,6 +50,10 @@ class AgentCliUnavailableError(RuntimeError):
 
 class AgentCliRefusedError(AgentCliUnavailableError):
     """The server answered a request with a 4xx it gave no reason for, so it did not act on it."""
+
+
+class AgentCliStreamDrainedError(Exception):
+    """The listener released the stream before the shell owner stops its process group."""
 
 
 def _read_bounded(response: HTTPResponse, max_bytes: int) -> bytes:
@@ -192,9 +199,13 @@ class AgentCliClient:
         return headers
 
     def stream(self, call_id: str) -> Iterator[dict[str, object]]:
-        """Yield a streamed call's frames as they arrive: one JSON object per line, the last one its receipt."""
-        with self._response(f"/api/agent-cli/calls/{UUID(call_id)}/stream", pooled=False) as response:
+        """Yield frames through the receipt, or raise if the listener hands teardown back to the owner."""
+        route = f"/api/agent-cli/calls/{UUID(call_id)}/stream?{STREAM_SHUTDOWN_QUERY}=1"
+        with self._response(route, pooled=False) as response:
             while line := response.readline(MAX_ENVELOPE_BYTES + 2):
+                if line == STREAM_SHUTDOWN_LINE:
+                    msg = "MindRoom released the command's output stream during shutdown"
+                    raise AgentCliStreamDrainedError(msg)
                 yield _envelope(line.rstrip(b"\n"))
 
     def _request(
