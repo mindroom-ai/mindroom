@@ -698,8 +698,27 @@ async def test_waiting_owner_retires_on_refused_expiry(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
-@pytest.mark.parametrize("removed", ["access", "agent", "agent-and-tariff", "tool", "function", "function-with-prior"])
-async def test_refusal_after_pause_retains_cost(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, removed: str) -> None:
+@pytest.mark.parametrize(
+    ("removed", "tariff_removed"),
+    [
+        pytest.param("access", False, id="access"),
+        pytest.param("agent", False, id="agent"),
+        pytest.param("tool", False, id="tool"),
+        pytest.param("function", False, id="function"),
+        pytest.param("function-with-prior", False, id="function-with-prior"),
+        pytest.param("access", True, id="access-and-tariff"),
+        pytest.param("agent", True, id="agent-and-tariff"),
+        pytest.param("tool", True, id="tool-and-tariff"),
+        pytest.param("function", True, id="function-and-tariff"),
+        pytest.param("function-with-prior", True, id="function-with-prior-and-tariff"),
+    ],
+)
+async def test_refusal_after_pause_retains_cost(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    removed: str,
+    tariff_removed: bool,
+) -> None:
     """Not executing the approved call does not discard the cost of reaching the pause."""
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
     config = gated_run_config()
@@ -709,23 +728,20 @@ async def test_refusal_after_pause_retains_cost(tmp_path: Path, monkeypatch: pyt
         [*prior, calls(tool_call("read_file", "a", path="note"), metrics=usage(100, 20))],
         identity=IDENTITY,
     )
-    install_model_providers(
-        monkeypatch,
-        {"default": pipeline_provider(model) if prior or removed == "agent-and-tariff" else model},
-    )
+    install_model_providers(monkeypatch, {"default": pipeline_provider(model)})
     async with api_run_runtime(tmp_path, paths, config=config) as (app, journal, service):
         with registered_probe_tools():
             await service.start()
             row, _ = await service.submit(PERSON, PERSON, None, "general", "Read the note")
             (approval,) = await wait_approvals(journal.api_runs, row)
+            config = config.model_copy(deep=True)
+            if tariff_removed:
+                config.models["default"].pricing = None
             if removed == "access":
                 config.agents["general"].access = ResponderAccessConfig(users=["@other:example.org"])
                 error = "Requester is no longer authorized for the agent"
-            elif removed in {"agent", "agent-and-tariff"}:
-                config = config.model_copy(deep=True)
+            elif removed == "agent":
                 del config.agents["general"]
-                if removed == "agent-and-tariff":
-                    config.models["default"].pricing = None
                 error = "Agent is no longer offered on /v1"
             elif removed == "tool":
                 config.agents["general"].tools = []

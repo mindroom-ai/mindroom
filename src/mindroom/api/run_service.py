@@ -209,6 +209,7 @@ class _Resumed(NamedTuple):
     metadata: dict
     model_calls: int = 0
     record: RunRecord | None = None
+    capture_config: Config | None = None
 
     @property
     def paused(self) -> RunRecord | None:
@@ -465,13 +466,7 @@ class RunService:
                 state.openai_responses.add(live.activity)
                 access = await _wait_for_agent_access(self.app, row.agent, row.requester_id, paths)
                 if isinstance(access, str):
-                    # No new dispatch: keep a complete quote from before the wait, if available.
-                    cost = _record_cost(attempt.record, config)
-                    return _Ending(
-                        "failed",
-                        access,
-                        cost if cost is not None else _record_cost(attempt.record, config_provider()),
-                    )
+                    return _Ending("failed", access, self._retained_cost(attempt))
                 config, authority = access
                 with (
                     detached_requester_context(authority),
@@ -507,7 +502,7 @@ class RunService:
                         state.openai_responses.discard(live.activity)
                         _, pending = await _recover(row, config, paths)
                         assert pending.status is RunStatus.paused
-                        attempt = attempt._replace(record=pending)
+                        attempt = attempt._replace(record=pending, capture_config=config)
                         reread = False
                         await live.flush(pending.handover_after(paused.content if paused else None))
                         await ask_for_approvals(live, suspension.paused, config, paths)
@@ -517,20 +512,32 @@ class RunService:
             await live.flush(record.content if record else None)
         except Exception as error:
             logger.exception("API run failed", run_id=row.id)
-            record = attempt.record if isinstance(attempt, _Resumed) else None
             if reread:
                 record = await _saved_usage(row, config, paths)
-            cost = _record_cost(record, config_provider() or config)
+                cost = _record_cost(record, config_provider() or config)
+            else:
+                cost = self._retained_cost(attempt)
             return _Ending("failed", redact_sensitive_text(failure_text(error)), cost)
         return await self._ending(row, attempt, result, config)
+
+    def _retained_cost(self, attempt: _Resumed | _Ending | None, live: SubagentCost | None = None) -> float | None:
+        """A refusal before dispatch keeps a complete quote at the retained evidence's original rates."""
+        if not isinstance(attempt, _Resumed) or attempt.record is None:
+            return None
+        cost = _record_cost(attempt.record, attempt.capture_config, live)
+        if cost is not None:
+            return cost
+        current = current_config(self.app, self.paths)
+        return _record_cost(attempt.record, current, live) if current is not attempt.capture_config else None
 
     async def _ending(self, row: ApiRun, attempt: _Resumed, result: TurnResult, config: Config) -> _Ending:
         paused, failed, completed = attempt.paused, result.failed, result.completed
         started = max(attempt.model_calls, paused.model_calls_before_resume if paused else 0)
-        dispatched = result.model_calls > started
-        if failed and (failed.build_run_metadata is None or (paused and not dispatched)):
-            # A retry can settle before its preparation fails; paused preflight quotes omit the pause itself.
-            record = await _saved_usage(row, config, self.paths) if dispatched else attempt.record
+        if failed and result.model_calls <= started:
+            cost = self._retained_cost(attempt, result.subagent_cost)
+        elif failed and failed.build_run_metadata is None:
+            # A retry can settle before preparing the next request fails.
+            record = await _saved_usage(row, config, self.paths)
             pricing = current_config(self.app, self.paths) or config
             cost = _record_cost(record, pricing, result.subagent_cost)
         else:
@@ -598,7 +605,7 @@ class RunService:
         if row.idle_restarts > 5:
             return _Ending("failed", "Stopped after 5 restarts in which no call finished", _record_cost(record, config))
         if paused:
-            return _Resumed(prompt, metadata, record=paused)
+            return _Resumed(prompt, metadata, record=paused, capture_config=config)
         identity = api_execution_identity(row.agent, row.requester_id, row.session_id, self.paths)
         prompt, carry = await detached_run.continuation(
             recovered,
@@ -609,4 +616,4 @@ class RunService:
             self.paths,
         )
         metadata.update(carry)
-        return _Resumed(prompt, metadata, recovered.attempt.model_calls, record)
+        return _Resumed(prompt, metadata, recovered.attempt.model_calls, record, config)
