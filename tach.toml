@@ -2317,6 +2317,7 @@ visibility = [
     "mindroom.desktop.pairing_receiver",
     "mindroom.egress_broker",
     "mindroom.egress_broker.secrets",
+    "mindroom.egress_broker.user_services",
     "mindroom.github_client",
     "mindroom.knowledge.git_source",
     "mindroom.knowledge.refresh_policy",
@@ -11349,6 +11350,7 @@ path = "mindroom.egress_broker.user_services"
 depends_on = [
     "mindroom.config.egress_broker",
     "mindroom.config.egress_presets",
+    "mindroom.credentials.manager",
     "mindroom.egress_broker.rules",
     "mindroom.egress_broker.secrets",
     "mindroom.logging_config",

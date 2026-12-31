@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Literal
 
 from mindroom.config.egress_broker import EgressService, validate_egress_service_name
 from mindroom.config.egress_presets import EGRESS_PRESETS
+from mindroom.credentials.manager import CredentialsUnreadableError, credential_layers
 from mindroom.egress_broker.rules import config_covers_rule
 from mindroom.egress_broker.secrets import (
     delete_egress_document,
@@ -116,16 +117,22 @@ class UserServiceConflictError(Exception):
         super().__init__(f"service name '{name}' is already used by a service your administrator configured")
 
 
-def load_user_services(manager: CredentialsManager, target: ResolvedWorkerTarget | None) -> dict[str, EgressService]:
+def load_user_services(
+    manager: CredentialsManager,
+    target: ResolvedWorkerTarget | None,
+    *,
+    strict: bool = False,
+) -> dict[str, EgressService]:
     """Return the scope's own services; `target=None` is the global store that unscoped agents read.
 
     An entry that no longer validates is skipped with a warning naming it, so one bad entry spares the rest.
     A placeholder that user services may not set is dropped with a warning naming the service and the variable.
     An entry's `oauth_provider` is dropped outside a personal scope, and when a rule names a host its provider's
     presets do not (`_oauth_hosts_error`), so no OAuth token is resolved or reported for it.
+    An unreadable or malformed document raises `CredentialsUnreadableError` when `strict` is set.
     """
     services: dict[str, EgressService] = {}
-    for name, authored in _stored_services(manager, target).items():
+    for name, authored in _stored_services(manager, target, strict=strict).items():
         try:
             service = _validated(name, authored)
         except ValueError as exc:
@@ -152,16 +159,16 @@ def load_authored_user_service(
     target: ResolvedWorkerTarget,
     name: str,
 ) -> tuple[object, EgressService] | None:
-    """Read one exact stored entry and its validated model, without dropping any authored settings."""
-    entries = _stored_services(manager, target)
+    """Read one exact entry for the editor, refusing an unavailable document and retaining authored settings."""
+    entries = _stored_services(manager, target, strict=True)
     if name not in entries:
         return None
     return entries[name], _validated(name, entries[name])
 
 
 def stored_user_service_names(manager: CredentialsManager, target: ResolvedWorkerTarget | None) -> set[str]:
-    """Return the name of every entry the scope stores, inactive ones included."""
-    return set(_stored_services(manager, target))
+    """Return every stored name, inactive ones included, refusing an unavailable document."""
+    return set(_stored_services(manager, target, strict=True))
 
 
 def inactive_user_services(
@@ -215,6 +222,7 @@ def save_user_service(
     holds the ids of the registry's providers (`ConfigPlugins.oauth_providers`). `only_new` refuses a name the scope
     already stores, an inactive entry's included, instead of replacing it, and `write=False` only checks.
 
+    Raises CredentialsUnreadableError for an unreadable or malformed stored document.
     Raises UserServiceConflictError when `config_services` has the name, and ValueError for an invalid name, a
     service that sets `oauth_on_shared_workers`, `admin_key`, `agents`, or `github_app`, an OAuth provider (a preset's
     included) that the registry does not know, that a shared or unscoped agent would use, or whose token a rule would
@@ -228,7 +236,7 @@ def save_user_service(
     if service.enabled:
         _check_service_credentials(service, target, oauth_providers)
     with _write_lock:
-        stored = _stored_services(manager, target)
+        stored = _stored_services(manager, target, strict=True)
         new = name not in stored
         if only_new and not new:
             msg = f"service name '{name}' is already used by a service of your own"
@@ -497,13 +505,34 @@ def _json_size(value: object) -> int:
     return len(json.dumps(value, separators=(",", ":")).encode())
 
 
-def _stored_services(manager: CredentialsManager, target: ResolvedWorkerTarget | None) -> dict[str, object]:
-    """Return the scope's stored entries as authored, unvalidated; a malformed document reads as none."""
-    document = load_egress_document(manager, target, _USER_SERVICES_CREDENTIAL_SERVICE)
+def _stored_services(
+    manager: CredentialsManager,
+    target: ResolvedWorkerTarget | None,
+    *,
+    strict: bool = False,
+) -> dict[str, object]:
+    """Return the authored entries; only tolerant reads treat an unavailable document as absent."""
+    if strict:
+        try:
+            store = credential_layers(
+                _USER_SERVICES_CREDENTIAL_SERVICE,
+                credentials_manager=manager,
+                worker_target=target,
+            ).writable_store()
+            # A saved {} is malformed, not absent as the merged layers would report it.
+            document = store.read_saved_credentials(_USER_SERVICES_CREDENTIAL_SERVICE)
+        except OSError as exc:
+            msg = "The stored user services could not be read"
+            raise CredentialsUnreadableError(msg) from exc
+    else:
+        document = load_egress_document(manager, target, _USER_SERVICES_CREDENTIAL_SERVICE)
     if document is None:
         return {}
     services = document.get("services")
     if not isinstance(services, dict):
+        if strict:
+            msg = "The stored user services document is malformed"
+            raise CredentialsUnreadableError(msg)
         logger.warning("egress_broker_user_services_malformed")
         return {}
     return dict(services)

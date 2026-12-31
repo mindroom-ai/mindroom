@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import re
 from copy import deepcopy
@@ -31,7 +32,8 @@ from mindroom.config.egress_presets import EGRESS_PRESETS
 from mindroom.config.main import Config
 from mindroom.config.personal_agents import PersonalAgentRoster, PersonalAgentRosterEntry, personal_agent_roster_path
 from mindroom.config.runtime import validate_config_with_runtime
-from mindroom.credentials.manager import CredentialsManager, get_runtime_credentials_manager
+from mindroom.credentials import manager as credential_storage
+from mindroom.credentials.manager import CredentialsManager, get_runtime_credentials_manager, scoped_credentials_path
 from mindroom.credentials.policy import RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY
 from mindroom.egress_broker import oauth_source, secrets
 from mindroom.egress_broker.agent_scope import egress_agent_scope
@@ -3489,6 +3491,105 @@ def test_an_add_of_any_stored_name_is_a_412_before_anything_changes(
     assert (
         secrets.load_secret(get_runtime_credentials_manager(portal["paths"]), _scope_target(portal), "notes") == "kept"
     )
+
+
+def _fail_one_service_document_read(portal: dict[str, Any], monkeypatch: pytest.MonkeyPatch, attempt: int) -> None:
+    path = scoped_credentials_path(
+        "egress__services",
+        credentials_manager=get_runtime_credentials_manager(portal["paths"]),
+        worker_target=_scope_target(portal),
+    )
+    read = credential_storage._read_credentials_payload
+    reads = 0
+
+    def read_payload(candidate: Path) -> bytes | None:
+        nonlocal reads
+        if candidate == path:
+            reads += 1
+            if reads == attempt:
+                msg = "internal-store-detail"
+                raise OSError(errno.EIO, msg, candidate)
+        return read(candidate)
+
+    monkeypatch.setattr(credential_storage, "_read_credentials_payload", read_payload)
+
+
+def _assert_editor_storage_unavailable(response: httpx.Response) -> None:
+    assert response.status_code == 503, response.text
+    assert "internal-store-detail" not in response.text
+    assert response.headers["cache-control"] == "private, no-store"
+    assert response.headers["referrer-policy"] == "no-referrer"
+
+
+@pytest.mark.parametrize("action", ["edit", "toggle", "add", "edit-disabled", "toggle-early"])
+def test_service_editor_preserves_the_store_when_a_read_fails(
+    egress_portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+) -> None:
+    """A failed read neither changes the definition or key nor turns a refusal into a save."""
+    portal = egress_portal
+    selected = {**_NOTES, **({"enabled": False} if action == "edit-disabled" else {})}
+    sibling = {"rules": [{"host": "api.sibling.example", "auth": {"type": "bearer"}}]}
+    before = {"services": {"notes": selected, "sibling": sibling}}
+    _store_raw_entries(portal, before["services"])
+    manager, target = get_runtime_credentials_manager(portal["paths"]), _scope_target(portal)
+    secrets.save_secret(manager, target, "notes", "invented-notes-key")
+    client, headers = portal["client"], portal["headers"]["alice"]
+    url = _service_url("personal", "notes")
+    if action.startswith("toggle"):
+        url += "/enabled"
+        body = {"enabled": False}
+        updated = {**selected, "enabled": False}
+    else:
+        body = updated = {**_NOTES, "description": "Updated notes"}
+    if action == "add":
+        headers = {**headers, "If-None-Match": "*"}
+
+    # Edits and toggles must still fail closed after the editor has read the old definition successfully.
+    _fail_one_service_document_read(portal, monkeypatch, 2 if action in {"edit", "toggle"} else 1)
+    failed = client.put(url, json=body, headers=headers)
+
+    assert (
+        secrets.load_secret(manager, target, "notes"),
+        secrets.load_egress_document(manager, target, "egress__services"),
+    ) == (
+        "invented-notes-key",
+        before,
+    )
+    _assert_editor_storage_unavailable(failed)
+
+    retried = client.put(url, json=body, headers=headers)
+
+    refused = {"add": 412, "edit-disabled": 409}.get(action)
+    assert retried.status_code == (refused or 204), retried.text
+    assert secrets.load_secret(manager, target, "notes") == "invented-notes-key"
+    expected = before if refused else {"services": {"notes": updated, "sibling": sibling}}
+    assert secrets.load_egress_document(manager, target, "egress__services") == expected
+
+
+def test_service_editor_does_not_remove_its_account_when_the_first_read_fails(
+    oauth_egress_portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unreadable definition does not make the editor mistake the live account for an orphan."""
+    portal = oauth_egress_portal
+    alice = "@alice:example.org"
+    own = oauth_source.separate_account_provider(portal["providers"]["google_drive"], "mine")
+    _put_own_account_service(portal)
+    _connect_and_allow(portal, "alice", "personal", "mine", "google_drive")
+    connection = _stored_connection(portal, alice, "personal", own)
+    assert connection[0] is True
+
+    _fail_one_service_document_read(portal, monkeypatch, 1)
+    body = {"preset": "google_drive", "oauth_separate_account": True, "description": "Updated drive"}
+    failed = _put_service(portal, "alice", "personal", "mine", body)
+
+    assert _stored_connection(portal, alice, "personal", own) == connection
+    assert _egress_row(portal, "alice", "personal", "mine")["oauth"]["reuse_enabled"] is True
+    _assert_editor_storage_unavailable(failed)
+    assert _put_service(portal, "alice", "personal", "mine", body).status_code == 204
+    assert _stored_connection(portal, alice, "personal", own) == connection
 
 
 # --- Inactive entries ---

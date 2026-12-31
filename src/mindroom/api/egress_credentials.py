@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+from contextlib import contextmanager
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Annotated, Any
 
@@ -58,7 +59,7 @@ from mindroom.api.egress_status import (
 from mindroom.config.egress_broker import EgressService
 from mindroom.config.egress_presets import EGRESS_PRESETS
 from mindroom.config.main import validation_issue_message
-from mindroom.credentials.manager import get_runtime_credentials_manager
+from mindroom.credentials.manager import CredentialsUnreadableError, get_runtime_credentials_manager
 from mindroom.egress_broker.agent_scope import EgressAgentScope, egress_agent_scope
 from mindroom.egress_broker.key_access import egress_key_access
 from mindroom.egress_broker.oauth_reuse import set_oauth_reuse
@@ -85,7 +86,7 @@ from mindroom.requester_identity import resolve_human_requester_alias
 from mindroom.tool_system.plugins import config_plugins
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Collection
+    from collections.abc import Awaitable, Callable, Collection, Iterator
 
     from mindroom.config.agent import AgentConfig
     from mindroom.config.main import Config
@@ -613,6 +614,16 @@ def _check_service_policy(agent: AgentKeysScope, service: EgressService) -> Coll
     return providers.keys()
 
 
+@contextmanager
+def _service_edit() -> Iterator[None]:
+    """Keep editor checks and saves under the same lock and mask storage read failures."""
+    try:
+        with consistent_read():
+            yield
+    except CredentialsUnreadableError as exc:
+        raise HTTPException(503, "Agent Keys services are unavailable; try again", headers=CONNECTIONS_HEADERS) from exc
+
+
 def _save_service(agent: AgentKeysScope, name: str, service: EgressService, providers: Collection[str]) -> None:
     try:
         save_user_service(
@@ -664,6 +675,7 @@ def put_user_service(
     one on a shared or unscoped agent, or one whose rules leave its provider's preset hosts, a service's own account of a
     requester-scoped provider (GitHub, built-in Atlassian), or rules on hosts that `unmatched_hosts: deny` keeps closed.
     An Add of a name the scope already has is a 412, so it never takes over that service's key.
+    Returns 503 if the stored services cannot be read.
     """
     _require_egress_mutation(request)
     agent = _resolve_service_editor(request, requester_id, agent_name)
@@ -672,10 +684,10 @@ def put_user_service(
     service = _parse_user_service(body)
     providers = _check_service_policy(agent, service)
     # No other service write lands between an Add's check of the name, the account cleanup, and the save.
-    with consistent_read():
+    with _service_edit():
         if if_none_match == "*" and name in stored_user_service_names(agent.manager, agent.target):
             raise HTTPException(412, "You already have a service with this name", headers=CONNECTIONS_HEADERS)
-        stored = load_user_services(agent.manager, agent.target).get(name)
+        stored = load_user_services(agent.manager, agent.target, strict=True).get(name)
         if stored is not None and not stored.enabled:
             raise HTTPException(409, "Enable this service before editing it", headers=CONNECTIONS_HEADERS)
         same_own_account = (
@@ -710,12 +722,13 @@ def put_user_service_enabled(
 
     Returns 409 for a config service name and 422 for an invalid body or stored service, a size limit, or an
     attempt to enable a service that no longer meets the host or credential policy.
+    Returns 503 if the stored services cannot be read.
     """
     _require_egress_mutation(request)
     agent = _resolve_service_editor(request, requester_id, agent_name)
     if name in agent.config.egress_broker.services:
         raise HTTPException(409, str(UserServiceConflictError(name)), headers=CONNECTIONS_HEADERS)
-    with consistent_read():
+    with _service_edit():
         try:
             stored = load_authored_user_service(agent.manager, agent.target, name)
         except ValueError as exc:
