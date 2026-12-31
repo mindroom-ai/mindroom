@@ -9,7 +9,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom.config.egress_broker import EgressBrokerConfig, EgressService
-from mindroom.credentials.manager import CredentialsManager, CredentialsUnreadableError
+from mindroom.credentials.manager import CredentialsManager
 from mindroom.egress_broker import user_services
 from mindroom.egress_broker.rules import EgressRules, _host_has_rules, route_request
 from mindroom.egress_broker.secrets import load_secret, save_secret
@@ -23,6 +23,7 @@ from mindroom.egress_broker.user_services import (
     delete_user_service,
     effective_config,
     inactive_user_services,
+    load_authored_user_service,
     load_user_services,
     save_user_service,
 )
@@ -367,8 +368,10 @@ def test_save_refuses_a_malformed_services_document(manager: CredentialsManager,
     store.save_credentials(_USER_SERVICES_CREDENTIAL_SERVICE, document)
     save_secret(manager, target, "notes", "invented-notes-key")
 
-    with pytest.raises(CredentialsUnreadableError):
+    with pytest.raises(ValueError, match="Agent Keys services are unavailable"):
         _save(manager, target, "notes", _service())
+
+    assert load_authored_user_service(manager, target, "notes") is None
 
     assert store.read_saved_credentials(_USER_SERVICES_CREDENTIAL_SERVICE) == document
     assert load_secret(manager, target, "notes") == "invented-notes-key"

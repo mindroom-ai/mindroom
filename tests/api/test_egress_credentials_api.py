@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import errno
 import json
 import re
@@ -3566,6 +3567,45 @@ def test_service_editor_preserves_the_store_when_a_read_fails(
     assert secrets.load_secret(manager, target, "notes") == "invented-notes-key"
     expected = before if refused else {"services": {"notes": updated, "sibling": sibling}}
     assert secrets.load_egress_document(manager, target, "egress__services") == expected
+
+
+@pytest.mark.parametrize(("restrict_only", "encrypted"), [(False, False), (True, False), (True, True)])
+def test_service_editor_checks_the_overwrite_before_resetting_the_key(
+    egress_portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    restrict_only: bool,
+    encrypted: bool,
+) -> None:
+    """A final overwrite-guard read failure leaves both the selected key and the old document in place."""
+    portal = egress_portal
+    if encrypted:
+        invented_key = base64.urlsafe_b64encode(b"x" * 32).decode("ascii")
+        _restart_with_env(portal, MINDROOM_CREDENTIALS_ENCRYPTION_KEY=invented_key)
+    entries = {"notes": _NOTES, "sibling": {"rules": [{"host": "api.sibling.example"}]}}
+    _store_raw_entries(portal, entries)
+    manager, target = get_runtime_credentials_manager(portal["paths"]), _scope_target(portal)
+    secrets.save_secret(manager, target, "notes", "invented-notes-key")
+    url = _service_url("personal", "notes")
+    body = {**_NOTES, "description": "Updated notes"}
+    if restrict_only:
+        body = {"description": "Notes limit", "restrict_only": True, "rules": [{"host": "api.notes.example.com"}]}
+
+    _fail_one_service_document_read(portal, monkeypatch, 3)
+    client = TestClient(main.app, base_url="https://portal.example.org", raise_server_exceptions=False)
+    failed = client.put(url, json=body, headers=portal["headers"]["alice"])
+
+    assert secrets.load_egress_document(manager, target, "egress__services") == {"services": entries}
+    assert secrets.load_secret(manager, target, "notes") == "invented-notes-key"
+    _assert_editor_storage_unavailable(failed)
+
+    retried = _put_service(portal, "alice", "personal", "notes", body)
+
+    assert retried.status_code == 204, retried.text
+    assert secrets.load_egress_document(manager, target, "egress__services") == {
+        "services": {**entries, "notes": body},
+    }
+    assert secrets.load_secret(manager, target, "notes") == (None if restrict_only else "invented-notes-key")
 
 
 def test_service_editor_does_not_remove_its_account_when_the_first_read_fails(

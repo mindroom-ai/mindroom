@@ -59,12 +59,12 @@ from mindroom.api.egress_status import (
 from mindroom.config.egress_broker import EgressService
 from mindroom.config.egress_presets import EGRESS_PRESETS
 from mindroom.config.main import validation_issue_message
-from mindroom.credentials.manager import CredentialsUnreadableError, get_runtime_credentials_manager
+from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.egress_broker.agent_scope import EgressAgentScope, egress_agent_scope
 from mindroom.egress_broker.key_access import egress_key_access
 from mindroom.egress_broker.oauth_reuse import set_oauth_reuse
 from mindroom.egress_broker.oauth_source import broker_credential_context
-from mindroom.egress_broker.secrets import delete_secret, save_secret
+from mindroom.egress_broker.secrets import UserServicesUnavailableError, delete_secret, save_secret
 from mindroom.egress_broker.service import active_audit_log
 from mindroom.egress_broker.user_services import (
     MAX_SERVICE_BYTES,
@@ -620,8 +620,8 @@ def _service_edit() -> Iterator[None]:
     try:
         with consistent_read():
             yield
-    except CredentialsUnreadableError as exc:
-        raise HTTPException(503, "Agent Keys services are unavailable; try again", headers=CONNECTIONS_HEADERS) from exc
+    except UserServicesUnavailableError as exc:
+        raise HTTPException(503, str(exc), headers=CONNECTIONS_HEADERS) from exc
 
 
 def _save_service(agent: AgentKeysScope, name: str, service: EgressService, providers: Collection[str]) -> None:
@@ -634,6 +634,8 @@ def _save_service(agent: AgentKeysScope, name: str, service: EgressService, prov
             config_services=agent.config.egress_broker.services,
             oauth_providers=providers,
         )
+    except UserServicesUnavailableError:
+        raise
     except ValueError as exc:
         raise _unprocessable(str(exc)) from exc
 
@@ -730,7 +732,9 @@ def put_user_service_enabled(
         raise HTTPException(409, str(UserServiceConflictError(name)), headers=CONNECTIONS_HEADERS)
     with _service_edit():
         try:
-            stored = load_authored_user_service(agent.manager, agent.target, name)
+            stored = load_authored_user_service(agent.manager, agent.target, name, strict=True)
+        except UserServicesUnavailableError:
+            raise
         except ValueError as exc:
             msg = "The stored service is invalid"
             raise _unprocessable(msg) from exc

@@ -7,6 +7,8 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.credentials.manager import (
+    CredentialsUnreadableError,
+    credential_layers,
     delete_scoped_credentials,
     load_scoped_credentials,
     save_scoped_credentials,
@@ -39,6 +41,7 @@ __all__ = [
     "SecretResult",
     "SecretServiceChanged",
     "SecretUnavailable",
+    "UserServicesUnavailableError",
     "delete_egress_document",
     "delete_secret",
     "egress_key_path",
@@ -85,15 +88,44 @@ def _key_location(
     return target, egress_credential_service(name)
 
 
+class UserServicesUnavailableError(ValueError):
+    """The editor could not read the scope's services; safe to show to the user."""
+
+    def __init__(self) -> None:
+        super().__init__("Agent Keys services are unavailable; try again")
+
+
+def _writable_egress_store(
+    manager: CredentialsManager,
+    target: ResolvedWorkerTarget | None,
+    credential_service: str,
+) -> CredentialsManager:
+    return credential_layers(
+        credential_service,
+        credentials_manager=manager,
+        worker_target=target,
+    ).writable_store()
+
+
 def load_egress_document(
     manager: CredentialsManager,
     target: ResolvedWorkerTarget | None,
     credential_service: str,
+    *,
+    saved_only: bool = False,
 ) -> dict[str, Any] | None:
     """Load one egress credential document from the primary-only store of a worker target or the global store.
 
     `target=None` is the global (unscoped) store. Egress documents never come from a shared layer or a worker store.
+    `saved_only` refuses an unreadable stored document and distinguishes a saved empty object from absence.
     """
+    if saved_only:
+        try:
+            return _writable_egress_store(manager, target, credential_service).read_saved_credentials(
+                credential_service,
+            )
+        except (OSError, CredentialsUnreadableError) as exc:
+            raise UserServicesUnavailableError from exc
     return load_scoped_credentials(credential_service, credentials_manager=manager, worker_target=target)
 
 
@@ -102,9 +134,21 @@ def save_egress_document(
     target: ResolvedWorkerTarget | None,
     credential_service: str,
     document: dict[str, Any],
+    *,
+    before_write: Callable[[], None] | None = None,
 ) -> None:
-    """Save one egress credential document to the store `load_egress_document` reads for the same target."""
-    save_scoped_credentials(credential_service, document, credentials_manager=manager, worker_target=target)
+    """Save one egress credential document, optionally gating editor side effects on a readable store."""
+    if before_write is None:
+        save_scoped_credentials(credential_service, document, credentials_manager=manager, worker_target=target)
+        return
+    try:
+        store = _writable_egress_store(manager, target, credential_service)
+    except OSError as exc:
+        raise UserServicesUnavailableError from exc
+    try:
+        store.save_credentials(credential_service, document, before_write=before_write)
+    except CredentialsUnreadableError as exc:
+        raise UserServicesUnavailableError from exc
 
 
 def delete_egress_document(
