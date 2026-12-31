@@ -2545,6 +2545,7 @@ models:
 Keep `api: chat_completions`, and replace `deepseek-v4.1-flash` with an ID from the [model list](https://aiapi.network/models/text) to use another model.
 Set an agent's `model: aiapi`, or select it for a thread with `!model aiapi`.
 Save `AI_API_KEY` in the environment or `.env`, or omit `extra_kwargs.api_key` and save the key in this model's **API Key** field in the dashboard's **Models** editor, so AI API and direct OpenAI models use separate keys.
+Always set one of these two; without a key for this model, MindRoom sends your shared OpenAI key to AI API.
 
 ## Codex Models with ChatGPT Login
 
