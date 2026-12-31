@@ -29,7 +29,7 @@ from mindroom.run_metadata_keys import (
     MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
 )
 from mindroom.session_storage.codec import source_event_ids
-from mindroom.session_storage.store import settle_tool, write_with_session_state
+from mindroom.session_storage.store import write_with_session_state
 from mindroom.session_storage.summary_rows import folded_tool_call_ids, has_folded_wake
 from mindroom.usage.storage import carry_request_usage
 from mindroom.usage.turn import merge_usage, turn_metrics_by_run, with_prior_usage
@@ -131,7 +131,7 @@ def checkpoint_hooks(
             await on_saved(run)
 
     async def before_request(state: LoopState) -> RequestDecision:
-        await _settle_executions(state.record, postgres=store.is_postgres)
+        await _settle_executions(state.record, store)
         if (
             state.request_index > 0
             or state.record.tools
@@ -147,7 +147,7 @@ def checkpoint_hooks(
     return CheckpointHooks(before_request, before_dispatch, checkpoint)
 
 
-async def _settle_executions(record: AnyRunRecord, *, postgres: bool) -> None:
+async def _settle_executions(record: AnyRunRecord, store: ConversationStore) -> None:
     """Seal the finished versions at the request barrier, after dispatch and unsent-result edits."""
     if not (tools := record.tools):
         return
@@ -165,7 +165,7 @@ async def _settle_executions(record: AnyRunRecord, *, postgres: bool) -> None:
         sealed = []
         for i, tool in finished:
             try:
-                if (settled := settle_tool(tool, postgres=postgres)) is not None:
+                if (settled := store.settle_tool(tool)) is not None:
                     sealed.append((i, settled))
             except Exception:
                 logger.warning("run_checkpoint_tool_seal_failed", tool_call_id=tool.tool_call_id, exc_info=True)

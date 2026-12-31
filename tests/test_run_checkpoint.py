@@ -681,10 +681,12 @@ async def test_checkpoint_converts_an_early_settled_execution_only_once(  # noqa
     loop_thread = threading.get_ident()
     args = {"names": ["first", "réçu"]}
     payload = "réçu " * 4096
+    receipts = {"first": payload, "second": payload.encode().decode()}  # Equal output from distinct strings.
 
     async def read(request: dict[str, list[str]]) -> str:
         """Return the requested receipt."""
-        return payload if request == args else request["names"][0]
+        name = request["names"][0]
+        return receipts.get(name, name)
 
     async def saved(run: AnyRunRecord) -> None:
         stored = await asyncio.to_thread(_store(config).get_run, run.run_id)
@@ -692,7 +694,8 @@ async def test_checkpoint_converts_an_early_settled_execution_only_once(  # noqa
         checkpoints.append([tool.result for tool in stored.tools or ()])
 
     conversions = 0
-    digests = 0
+    metadata_digests = 0
+    payload_digests = 0
     to_dict = ToolExecution.to_dict
     digest = store_module._digest
 
@@ -704,9 +707,11 @@ async def test_checkpoint_converts_an_early_settled_execution_only_once(  # noqa
         return to_dict(tool)
 
     def count_digest(text: str) -> bytes:
-        nonlocal digests
+        nonlocal metadata_digests, payload_digests
+        assert threading.get_ident() != loop_thread
+        payload_digests += text == payload
         if '"tool_call_id": "first"' in text and '"result": null' in text:
-            digests += 1
+            metadata_digests += 1
         return digest(text)
 
     monkeypatch.setattr(ToolExecution, "to_dict", count_conversion)
@@ -748,14 +753,14 @@ async def test_checkpoint_converts_an_early_settled_execution_only_once(  # noqa
         [None],
         [payload],
         [payload, None],
-        [payload, "second"],
-        [payload, "second", None],
-        [payload, "second", "last"],
+        [payload, payload],
+        [payload, payload, None],
+        [payload, payload, "last"],
     ]
     reopened = _store(config).get_run(record.run_id)
     assert reopened is not None
     assert reopened.tools == record.tools
-    assert (conversions, digests) == (1, 1)
+    assert (conversions, metadata_digests, payload_digests) == (1, 1, 1)
     first = record.tools[0]
     assert isinstance(first, ToolExecution)
     assert first.tool_args == {"request": args}

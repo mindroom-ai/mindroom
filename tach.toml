@@ -1572,7 +1572,6 @@ expose = [
     "save_compaction_usage",
     "save_native_after_checkpoint",
     "set_visible_messages",
-    "settle_tool",
     "store_fold",
     "upsert_run",
     "watch_session_row",

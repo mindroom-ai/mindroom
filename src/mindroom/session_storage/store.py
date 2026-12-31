@@ -234,6 +234,32 @@ class ConversationStore:
         object.__setattr__(store, "_payload_digests", _PayloadDigests())
         return store
 
+    def settle_tool(self, tool: ToolExecution) -> SettledTool | None:
+        """Encode a finished version off-loop, or keep it live if decoding would change its arguments or options."""
+        if not (_is_plain_json(tool.tool_args) and _is_plain_json(tool.worker_approval_options)):
+            return None
+        data = tool.to_dict()
+        prepared = _split_row(data, "result", payload_digests=self._payload_digests)
+        if prepared is not None and not self.is_postgres:
+            row, digest, _ = prepared
+        else:
+            text = json.dumps(data)
+            digest = _digest(text)
+            row = prepared[0] if prepared is not None else text
+        return SettledTool(
+            row=row,
+            digest=digest,
+            external_result=prepared is not None,
+            tool_call_id=tool.tool_call_id,
+            result=tool.result,
+            is_error=tool.is_error,
+            stop_after_call=tool.stop_after_call,
+            owner_run_option=tool.owner_run_option,
+            counts_as_tool_failure=tool.counts_as_tool_failure,
+            human_approved=tool.human_approved,
+            approved_worker_digest=tool.approved_worker_digest,
+        )
+
     @classmethod
     def open_postgres(cls, path: Path, settings: ResolvedStoreDatabase, key: StoreKey) -> ConversationStore:
         """Open a PostgreSQL handle with an explicit lifetime and a local path for ephemeral state."""
@@ -1209,28 +1235,30 @@ _PAYLOAD_DIGEST_BUDGET = 16 * 1024**2
 
 
 class _PayloadDigests:
-    """Exact large strings and their digests, accessed under SQLite's save lock.
+    """Exact large strings and their digests, shared by one turn's sealing and SQLite saves.
 
     No entries depend on a previous row or transaction outcome, and none are stored in global row hints.
     """
 
-    __slots__ = ("_digests", "_remaining")
+    __slots__ = ("_digests", "_lock", "_remaining")
 
     def __init__(self) -> None:
         self._digests: dict[str, bytes] = {}
+        self._lock = threading.Lock()
         self._remaining = _PAYLOAD_DIGEST_BUDGET
 
     def digest(self, text: str) -> bytes:
         if len(text) > _PAYLOAD_DIGEST_BUDGET:
             return _digest(text)
-        if (digest := self._digests.get(text)) is not None:
+        with self._lock:
+            if (digest := self._digests.get(text)) is not None:
+                return digest
+            digest = _digest(text)
+            cost = getsizeof(text) + 256  # Include the digest and conservative dictionary overhead.
+            if cost <= self._remaining:
+                self._digests[text] = digest
+                self._remaining -= cost
             return digest
-        digest = _digest(text)
-        cost = getsizeof(text) + 256  # Include the digest and conservative dictionary overhead.
-        if cost <= self._remaining:
-            self._digests[text] = digest
-            self._remaining -= cost
-        return digest
 
 
 type _RowValue = str | dict[str, Any]
@@ -1244,39 +1272,40 @@ def _encode_row(
     payload_digests: _PayloadDigests | None = None,
 ) -> _EncodedRow:
     """Return SQL JSON, or a private decoded row when a split SQLite hint matches."""
-    if split_key is not None and type(data) is dict:
-        payload = data.get(split_key)
-        if (
-            type(payload) is str
-            and len(payload) >= 4096
-            and all(type(key) is str for key in data)
-            and (prepared := _split_row(data, split_key, payload, payload_digests)) is not None
-        ):
-            metadata, digest = prepared
-            decoded = json.loads(metadata)
-            unchanged = known == digest
-            # A changed row must be encoded from the same snapshot as its hint. Fall back if normalization
-            # changed the bytes (e.g. two nested keys encoded to the same JSON key).
-            if unchanged or json.dumps(decoded) == metadata:
-                decoded[split_key] = payload
-                return (decoded if unchanged else json.dumps(decoded)), digest
+    if (prepared := _split_row(data, split_key, known=known, payload_digests=payload_digests)) is not None:
+        _, digest, decoded = prepared
+        return (decoded if known == digest else json.dumps(decoded)), digest
     text = json.dumps(data)
     return text, _digest(text)
 
 
 def _split_row(
     data: Mapping[str, Any],
-    key: str,
-    payload: str,
+    key: str | None,
+    *,
+    known: bytes | None = None,
     payload_digests: _PayloadDigests | None = None,
-) -> tuple[str, bytes] | None:
+) -> tuple[str, bytes, dict[str, Any]] | None:
+    """Prepare a splittable row without serializing its large payload."""
+    if key is None or type(data) is not dict:
+        return None
+    payload = data.get(key)
+    if type(payload) is not str or len(payload) < 4096 or any(type(name) is not str for name in data):
+        return None
     try:
         payload_digest = _digest(payload) if payload_digests is None else payload_digests.digest(payload)
     except UnicodeEncodeError:
         return None  # JSON accepts unpaired surrogates and can combine pairs on decoding.
     # Keep the payload's key in place. Split digests have a different width from full row digests.
     metadata = json.dumps({**data, key: None})
-    return metadata, _digest(metadata) + payload_digest
+    digest = _digest(metadata) + payload_digest
+    decoded = json.loads(metadata)
+    # A changed row must be encoded from the same snapshot as its hint. Fall back if normalization
+    # changed the bytes (e.g. two nested keys encoded to the same JSON key).
+    if known != digest and json.dumps(decoded) != metadata:
+        return None
+    decoded[key] = payload
+    return metadata, digest, decoded
 
 
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
@@ -1294,36 +1323,6 @@ def _is_plain_json(value: object) -> bool:
     if type(value) is float:
         return math.isfinite(value)
     return value is None or type(value) in (bool, int)
-
-
-def settle_tool(tool: ToolExecution, *, postgres: bool) -> SettledTool | None:
-    """Encode a finished version off-loop, or keep it live if decoding would change its arguments or options."""
-    if not (_is_plain_json(tool.tool_args) and _is_plain_json(tool.worker_approval_options)):
-        return None
-    data = tool.to_dict()
-    payload = data.get("result")
-    prepared = _split_row(data, "result", payload) if type(payload) is str and len(payload) >= 4096 else None
-    external = prepared is not None and json.dumps(json.loads(prepared[0])) == prepared[0]
-    if external and not postgres:
-        assert prepared is not None
-        row, digest = prepared
-    else:
-        text = json.dumps(data)
-        digest = _digest(text)
-        row = prepared[0] if external and prepared is not None else text
-    return SettledTool(
-        row=row,
-        digest=digest,
-        external_result=external,
-        tool_call_id=tool.tool_call_id,
-        result=tool.result,
-        is_error=tool.is_error,
-        stop_after_call=tool.stop_after_call,
-        owner_run_option=tool.owner_run_option,
-        counts_as_tool_failure=tool.counts_as_tool_failure,
-        human_approved=tool.human_approved,
-        approved_worker_digest=tool.approved_worker_digest,
-    )
 
 
 def _stored_dict(run: AnyRunRecord) -> dict[str, Any]:
@@ -2650,7 +2649,6 @@ __all__ = [
     "save_compaction_usage",
     "save_native_after_checkpoint",
     "set_visible_messages",
-    "settle_tool",
     "store_fold",
     "upsert_run",
     "watch_session_row",
