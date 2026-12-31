@@ -78,7 +78,7 @@ def signin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enforce_turn_authori
     binds = AsyncMock(return_value=False)
     monkeypatch.setattr(connections_session, "homeserver_binds_openid_audience", binds)
     monkeypatch.setattr(
-        "mindroom.server_fetch_url.socket.getaddrinfo",
+        "mindroom.outbound_http.server_fetch.socket.getaddrinfo",
         lambda *_args, **_kwargs: [(0, 0, 0, "", ("93.184.216.34", 0))],
     )
     provider = _fake_provider(provider_id="google_drive", credential_service="google_drive_oauth")

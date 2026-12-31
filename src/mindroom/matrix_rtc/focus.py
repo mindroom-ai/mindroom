@@ -14,7 +14,7 @@ from dataclasses import dataclass
 import httpx
 
 from mindroom.logging_config import get_logger
-from mindroom.server_fetch_url import ServerFetchAsyncHTTPTransport
+from mindroom.outbound_http.server_fetch import ServerFetchAsyncHTTPTransport
 
 __all__ = ["OpenIDToken", "SfuGrant", "discover_livekit_service_url", "request_sfu_grant"]
 

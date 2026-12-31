@@ -137,7 +137,7 @@ from mindroom.matrix_identifiers import (
     server_emoji_alias_localpart,
 )
 from mindroom.mcp.config import MCPServerConfig, normalize_mcp_server_id
-from mindroom.prompt_templates import render_prompt_template, validate_prompt_template_fields
+from mindroom.prompt_rendering.templates import render_prompt_template, validate_prompt_template_fields
 from mindroom.prompts import PROMPT_DEFAULT_NAMES, PROMPT_DEFAULTS
 from mindroom.providers.identity import configured_model_prices, model_identity
 from mindroom.providers.names import provider_route

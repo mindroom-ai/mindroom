@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.event_sources import EventSourceRegistry
+    from mindroom.reactive_triggers.event_sources import EventSourceRegistry
     from mindroom.reactive_triggers.models import ThreadTagSourceSpec
 
 __all__ = [

@@ -42,7 +42,6 @@ from mindroom.constants import (
 from mindroom.credentials.manager import CredentialsUnreadableError
 from mindroom.custom_tools.triggers import TriggersTools
 from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND
-from mindroom.event_sources import EventSourceRegistry
 from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
 from mindroom.journal_dispatch import _scheduled_trigger_as_message
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
@@ -52,6 +51,7 @@ from mindroom.matrix_content_keys import SILENT_SCHEDULE_CLEARTEXT_KEY, SILENT_S
 from mindroom.message_target import MessageTarget
 from mindroom.reactive_triggers import github_pr
 from mindroom.reactive_triggers.dispatch import check_reactive_source_access
+from mindroom.reactive_triggers.event_sources import EventSourceRegistry
 from mindroom.reactive_triggers.external_sources import fan_out_external_event, verify_and_normalize_github_webhook
 from mindroom.reactive_triggers.github_pr import GitHubPRPoller
 from mindroom.reactive_triggers.models import (

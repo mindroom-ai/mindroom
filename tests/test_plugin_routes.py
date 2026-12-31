@@ -25,13 +25,13 @@ from mindroom.api.client_api import create_client_api_app
 from mindroom.api.client_sessions import ClientSessionStore, client_session_store
 from mindroom.api.listener import serve_listener
 from mindroom.api.plugin_routes import FramedWebsocketDenials, mount_plugin_routes
+from mindroom.cli.plugin_check import check_plugin
 from mindroom.config.main import Config
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.http_validation import validation_error_response
 from mindroom.matrix.http_protocol import now_ms
 from mindroom.matrix.http_receiver import MatrixHttpTarget
-from mindroom.plugin_check import check_plugin
 from mindroom.plugin_testing import load_plugin
 from mindroom.tool_system import plugins as plugins_module
 from mindroom.tool_system.plugin_imports import PLUGIN_API_VERSION, PluginValidationError

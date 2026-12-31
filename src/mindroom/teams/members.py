@@ -26,9 +26,9 @@ from mindroom.hooks.enrichment import render_enrichment_block
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
 from mindroom.llm.messages import render_transient_context
 from mindroom.loop_hooks import HookTurn, agent_loop_hooks
-from mindroom.prompt_templates import openai_compat_identity, render_prompt_template
+from mindroom.prompt_rendering.session_context import render_session_context
+from mindroom.prompt_rendering.templates import openai_compat_identity, render_prompt_template
 from mindroom.providers import registry as provider_registry
-from mindroom.system_prompt import render_session_context
 from mindroom.teams.formation import (
     not_materializable_team_agents_message,
     resolve_live_shared_agent_names,

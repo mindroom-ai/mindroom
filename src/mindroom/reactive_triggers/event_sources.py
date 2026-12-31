@@ -53,7 +53,7 @@ __all__ = [
     "safe_describe_event_source",
 ]
 
-logger = get_logger(__name__)
+logger = get_logger("mindroom.event_sources")
 
 _RESERVED_BUILTIN_SOURCE_IDS: frozenset[str] = frozenset({"slack"})
 

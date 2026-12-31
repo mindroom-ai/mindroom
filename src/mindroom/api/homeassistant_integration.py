@@ -22,7 +22,7 @@ from mindroom.api.credentials_target import (
 )
 from mindroom.homeassistant_requests import send_homeassistant_request
 from mindroom.homeassistant_url_validation import homeassistant_url_error_detail, validate_homeassistant_instance_url
-from mindroom.server_fetch_url import ServerFetchAsyncHTTPTransport, ServerFetchUrlError
+from mindroom.outbound_http.server_fetch import ServerFetchAsyncHTTPTransport, ServerFetchUrlError
 
 __all__ = [
     "HomeAssistantAuthUrl",

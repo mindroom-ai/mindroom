@@ -89,7 +89,6 @@ from mindroom.history.types import HistoryScope
 from mindroom.hooks.context import HookBindings
 from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.hooks.registry import HookRegistryState
-from mindroom.http_pool import runtime_http_pool
 from mindroom.legacy_state_root_records import migrate_state_root_records
 from mindroom.llm.events import ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.message_meta import MessageMeta
@@ -105,6 +104,7 @@ from mindroom.orchestration.agent_state_migration import (
     migrate_agent_state,
     needs_agent_state_migration,
 )
+from mindroom.outbound_http.pool import runtime_http_pool
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption
 from mindroom.private_storage.legacy_private_storage import migrate_private_storage
 from mindroom.providers.live_sessions import temporary_storage_live_sessions

@@ -14,8 +14,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from mindroom.cli.debug_report_collection import _session_databases
 from mindroom.constants import resolve_runtime_paths
-from mindroom.debug_report import _session_databases
 from mindroom.session_storage.legacy_agno3_conversion import _BACKUP_SUFFIX, migrate_conversation_storage
 from mindroom.session_storage.legacy_conversion_backup import (
     ConversionSpaceError,

@@ -18,7 +18,7 @@ import httpx2
 from mindroom.llm.errors import InvalidRequest
 from mindroom.llm.media import Audio, File, Image, Video, canonical_mime_type, named_by_resource, url_file_name
 from mindroom.logging_config import get_logger
-from mindroom.public_fetch import PublicFetchError, fetch_public_url_with_tls_context
+from mindroom.outbound_http.public_fetch import PublicFetchError, fetch_public_url_with_tls_context
 from mindroom.redaction import redact_url_credentials
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 

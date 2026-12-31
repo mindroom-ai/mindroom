@@ -79,8 +79,9 @@ from mindroom.logging_config import get_logger
 from mindroom.mcp.registry import cached_mcp_function_names
 from mindroom.mcp.toolkit import MindRoomMCPToolkit
 from mindroom.path_confinement import read_regular_file_within_root
-from mindroom.preload_cap import cap_preload_text
-from mindroom.prompt_templates import openai_compat_identity, render_prompt_template
+from mindroom.prompt_rendering.preload import cap_preload_text
+from mindroom.prompt_rendering.session_context import render_session_context
+from mindroom.prompt_rendering.templates import openai_compat_identity, render_prompt_template
 from mindroom.providers import registry as provider_registry
 from mindroom.runtime_resolution import (
     ResolvedAgentRuntime,
@@ -90,7 +91,6 @@ from mindroom.runtime_resolution import (
 )
 from mindroom.scheduling.scheduled_tool_calls import SCHEDULED_CALL_READERS, bind_live_tools, unschedulable_reason
 from mindroom.shared_directories.paths import describe_agent_pending_invitations, describe_agent_shared_directories
-from mindroom.system_prompt import render_session_context
 from mindroom.timing import timed, timed_block
 from mindroom.tool_jobs.authorization import authority_snapshot
 from mindroom.tool_jobs.control import job_owns_execution

@@ -34,7 +34,7 @@ from mindroom.egress_broker.secrets import (
     SecretUnavailable,
 )
 from mindroom.logging_config import get_logger
-from mindroom.tls_trust import verifying_ssl_context
+from mindroom.outbound_http.tls_trust import verifying_ssl_context
 
 if TYPE_CHECKING:
     import ssl

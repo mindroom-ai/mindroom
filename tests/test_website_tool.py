@@ -26,7 +26,7 @@ from mindroom.custom_tools.website import (
     _safe_url_for_log,
     _url_matches_crawl_host,
 )
-from mindroom.public_fetch import PublicFetchError
+from mindroom.outbound_http.public_fetch import PublicFetchError
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.settings import ToolConfigOverrideError, validate_authored_tool_entry_overrides

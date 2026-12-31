@@ -12,10 +12,10 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
-from mindroom.event_sources import EventSourceDeliveryReceipt, EventSourceReceiptReadError
 from mindroom.file_locks import advisory_file_lock
 from mindroom.logging_config import get_logger
 from mindroom.matrix.state import resolve_room_id
+from mindroom.reactive_triggers.event_sources import EventSourceDeliveryReceipt, EventSourceReceiptReadError
 from mindroom.reactive_triggers.models import (
     DisabledReason,
     ExternalEventSourceSpec,
@@ -46,7 +46,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
-    from mindroom.event_sources import EventSourceDeliveryState
+    from mindroom.reactive_triggers.event_sources import EventSourceDeliveryState
 
 __all__ = [
     "FIRING_RETENTION_SECONDS",

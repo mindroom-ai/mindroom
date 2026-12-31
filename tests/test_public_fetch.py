@@ -11,8 +11,13 @@ import httpcore
 import httpx
 import pytest
 
-from mindroom import public_fetch
-from mindroom.public_fetch import PublicFetchError, PublicFetchResult, fetch_public_url, fetch_public_url_sync
+from mindroom.outbound_http import public_fetch
+from mindroom.outbound_http.public_fetch import (
+    PublicFetchError,
+    PublicFetchResult,
+    fetch_public_url,
+    fetch_public_url_sync,
+)
 from tests.public_fetch_helpers import PUBLIC_ADDRESS, public_dns, serve
 
 _PROXY_HOST = "10.0.0.10"

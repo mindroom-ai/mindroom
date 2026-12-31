@@ -67,7 +67,7 @@ from mindroom.desktop.local_browser_runtime import (
     start_local_playwright,
 )
 from mindroom.desktop.native_config import NativeBrowserConfig
-from mindroom.server_fetch_url import ServerFetchUrlError
+from mindroom.outbound_http.server_fetch import ServerFetchUrlError
 from scripts.testing.pytest_probe import ignore_harness_spawns
 from tests.support.playwright_browser import (
     SharedChromium,

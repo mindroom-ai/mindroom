@@ -207,7 +207,7 @@ def test_stock_avatar_default_starts_after_collection(tmp_path: Path) -> None:
 
             import httpx
             import pytest
-            from mindroom import managed_avatars
+            from mindroom.matrix import managed_avatars
 
             real_download = managed_avatars._download_stock_avatar
             assert real_download.__module__ == managed_avatars.__name__
@@ -228,7 +228,7 @@ def test_stock_avatar_default_starts_after_collection(tmp_path: Path) -> None:
     _run_python(
         dedent(_CHILD_PYTEST)
         + dedent("""
-            from mindroom import managed_avatars
+            from mindroom.matrix import managed_avatars
             assert managed_avatars._download_stock_avatar.__module__ == managed_avatars.__name__
             assert managed_avatars.__loader__ is managed_avatars.__spec__.loader
             assert not isinstance(managed_avatars.__loader__, conftest._PostExecLoader)
@@ -262,7 +262,8 @@ _CHECK_LAZY_DEFAULTS = """
         link_root.joinpath("test-link").symlink_to(Path(__file__))
         Path(__file__).with_name("link_root.txt").write_text(str(link_root), encoding="utf-8")
 
-        from mindroom import authorization, managed_avatars, streaming
+        from mindroom import authorization, streaming
+        from mindroom.matrix import managed_avatars
         from mindroom.agent_cli import shell_access
         from mindroom.approval import inbound
         from mindroom.config.agent import AgentConfig

@@ -37,8 +37,8 @@ from mindroom.matrix.history_visibility import is_valid_history_state
 from mindroom.matrix.http_protocol import HTTP_INGRESS_TYPES
 from mindroom.matrix.server_features import homeserver_supports_strict_filtered_state
 from mindroom.matrix_filtered_state import AUTHORIZATION_STATE_TYPES
+from mindroom.outbound_http.tls_trust import verifying_ssl_context
 from mindroom.startup_errors import PermanentStartupError
-from mindroom.tls_trust import verifying_ssl_context
 
 if TYPE_CHECKING:
     from collections.abc import (

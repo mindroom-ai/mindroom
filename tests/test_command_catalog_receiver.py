@@ -13,10 +13,10 @@ import pytest
 from nio.crypto import OlmDevice
 from structlog.testing import capture_logs
 
-from mindroom.command_catalog_receiver import _parse, register_command_catalog_receiver
 from mindroom.command_registry import BUILTIN_COMMAND_REGISTRY
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.plugin import PluginEntryConfig
+from mindroom.orchestration.catalogs.command_receiver import _parse, register_command_catalog_receiver
 from mindroom.tool_system.plugins import config_plugins, prepare_plugins, publish_plugins
 from tests.test_commands_plugins import _write_command_plugin
 from tests.test_model_catalog_receiver import known_devices
@@ -302,7 +302,7 @@ async def test_completed_requests_share_a_rate_window_and_tracked_users_expire(
     now = [20.0]
     clock = SimpleNamespace(monotonic=lambda: now[0])
     monkeypatch.setattr("mindroom.matrix.olm_to_device.time", clock)
-    monkeypatch.setattr("mindroom.command_catalog_receiver._MAX_RATE_USERS", 1)
+    monkeypatch.setattr("mindroom.orchestration.catalogs.command_receiver._MAX_RATE_USERS", 1)
     harness = _setup(tmp_path)
     other = "@other:localhost"
     harness.client.olm = known_devices({USER: ["A", "B"], other: ["A"]})
@@ -329,7 +329,7 @@ async def test_deadline_cancels_work_and_suppresses_duplicate(
     phase: str,
 ) -> None:
     """A hung homeserver does not hold a slot or receive work again for the expired request."""
-    monkeypatch.setattr("mindroom.command_catalog_receiver._DEADLINE_SECONDS", 0.15)
+    monkeypatch.setattr("mindroom.orchestration.catalogs.command_receiver._DEADLINE_SECONDS", 0.15)
     harness = _setup(tmp_path)
 
     async def stall(*_args: object, **_kwargs: object) -> None:

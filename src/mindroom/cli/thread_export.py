@@ -8,7 +8,7 @@ import httpx
 from pydantic import TypeAdapter
 
 from mindroom.cli.api import resolve_api_target
-from mindroom.http_error_detail import error_detail_from_response
+from mindroom.outbound_http.error_detail import error_detail_from_response
 from mindroom.thread_export.models import ThreadExportStats
 
 if TYPE_CHECKING:

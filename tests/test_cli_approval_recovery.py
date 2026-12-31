@@ -564,7 +564,7 @@ async def test_recovered_model_switch_call_retains_response_lifecycle(
     }[prompt_state]
     clock = Mock()
     clock.now.side_effect = lambda tz: datetime(2026, 3, 20, 12, tzinfo=tz)
-    monkeypatch.setattr("mindroom.system_prompt.datetime", clock)
+    monkeypatch.setattr("mindroom.prompt_rendering.session_context.datetime", clock)
     _saved(
         store,
         runtime.session_id,
@@ -1674,7 +1674,7 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
     """
     clock = Mock()
     clock.now.side_effect = lambda tz: datetime(2026, 3, 20, 12, tzinfo=tz)
-    monkeypatch.setattr("mindroom.system_prompt.datetime", clock)
+    monkeypatch.setattr("mindroom.prompt_rendering.session_context.datetime", clock)
     registry = TurnToolRegistry()
     runtime = _helper_runtime(tmp_path, cli_registry=registry, tools=["openclaw_compat"] if preset else ["shell"])
     runtime = replace(runtime, storage_path=tmp_path / "attachments")
@@ -2595,7 +2595,7 @@ async def test_scheduled_zero_history_stays_local_through_saved_approval_and_mod
     )
     clock = Mock()
     clock.now.side_effect = lambda tz: datetime(2026, 3, 20, 23, 59, tzinfo=tz)
-    monkeypatch.setattr("mindroom.system_prompt.datetime", clock)
+    monkeypatch.setattr("mindroom.prompt_rendering.session_context.datetime", clock)
     with tool_runtime_context(runtime), pytest.raises(ResponsePausedForApproval) as raised:
         await ai.ai_response(
             replace(

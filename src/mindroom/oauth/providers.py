@@ -33,7 +33,7 @@ from mindroom.credentials.policy import (
 from mindroom.credentials.service_names import validate_service_name
 from mindroom.logging_config import get_logger
 from mindroom.origins import configured_public_url, local_api_origin
-from mindroom.server_fetch_url import ServerFetchUrlError
+from mindroom.outbound_http.server_fetch import ServerFetchUrlError
 from mindroom.tool_system.tool_function import OAUTH_CONNECTION_REQUIRED_KEY
 
 if TYPE_CHECKING:
@@ -625,7 +625,7 @@ def _token_client_transport(endpoints: OAuthRuntimeEndpoints) -> dict[str, Any]:
     """Return the guarded httpx2 transport option for a discovered token endpoint."""
     if endpoints.token_fetch_allow_private_networks is None:
         return {}
-    from mindroom.server_fetch_httpx2 import ServerFetchAsyncHTTPX2Transport  # noqa: PLC0415
+    from mindroom.outbound_http.httpx2_transport import ServerFetchAsyncHTTPX2Transport  # noqa: PLC0415
 
     return {
         "transport": ServerFetchAsyncHTTPX2Transport(

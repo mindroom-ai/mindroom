@@ -36,11 +36,6 @@ from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.dispatch_source import is_automation_source_kind
 from mindroom.entity_resolution import configured_routable_entity_names_for_room, names_room
 from mindroom.entity_rooms import get_rooms_for_entity
-from mindroom.event_sources import (
-    EventSourceContext,
-    delivery_pause_reason,
-    safe_describe_event_source,
-)
 from mindroom.external_triggers.policy import is_external_trigger_administrator, is_source_subscriber_allowed
 from mindroom.external_triggers.store import (
     MAX_HEARTBEAT_INTERVAL_SECONDS,
@@ -57,6 +52,11 @@ from mindroom.matrix.state import resolve_room_id
 from mindroom.oauth.providers import OAuthConnectionRequired, oauth_connection_required_payload
 from mindroom.reactive_triggers import github_pr as ghpr
 from mindroom.reactive_triggers.authoring import has_script_source, is_script_check_write
+from mindroom.reactive_triggers.event_sources import (
+    EventSourceContext,
+    delivery_pause_reason,
+    safe_describe_event_source,
+)
 from mindroom.reactive_triggers.external_sources import (
     check_external_event_source_access,
     validate_subscription_against_source,
@@ -139,9 +139,9 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.config.triggers import ExternalEventSourceConfig, TriggersConfig
     from mindroom.constants import RuntimePaths
-    from mindroom.event_sources import EventSource, EventSourceDescriptor, EventSourceRegistry
     from mindroom.matrix.conversation_reads import ConversationReader
     from mindroom.matrix.room_reconciliation import RoomStateSnapshot
+    from mindroom.reactive_triggers.event_sources import EventSource, EventSourceDescriptor, EventSourceRegistry
     from mindroom.reactive_triggers.management import TriggerRecord
     from mindroom.script_runs.manager import ScriptRunManager
     from mindroom.tool_system.runtime_context import ToolRuntimeContext

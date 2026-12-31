@@ -9,9 +9,9 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 import httpx
 
 from mindroom.bounded_bytes import ByteLimitExceededError, collect_bounded_bytes
-from mindroom.public_fetch import CONNECT_TIMEOUT_SECONDS, run_fetch_sync
+from mindroom.outbound_http.public_fetch import CONNECT_TIMEOUT_SECONDS, run_fetch_sync
+from mindroom.outbound_http.server_fetch import ServerFetchAsyncHTTPTransport, validate_server_fetch_url
 from mindroom.redaction import redact_sensitive_data
-from mindroom.server_fetch_url import ServerFetchAsyncHTTPTransport, validate_server_fetch_url
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.declarations import (
     ConfigField,

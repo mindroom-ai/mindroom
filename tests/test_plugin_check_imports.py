@@ -9,7 +9,7 @@ import pytest
 from typer.testing import CliRunner
 
 from mindroom.cli.main import app
-from mindroom.plugin_check import imports_outside_plugin_api
+from mindroom.cli.plugin_check import imports_outside_plugin_api
 from tests.test_plugin_check import _write_plugin
 
 if TYPE_CHECKING:
