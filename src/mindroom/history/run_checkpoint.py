@@ -20,7 +20,7 @@ from mindroom.agent_loop.tools import media_follow_up, tool_result_message
 from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.history.run_visibility import is_model_history_visible_run, run_in_scope
 from mindroom.llm.messages import Message
-from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution, joined_texts
+from mindroom.llm.runs import RunRecord, RunStatus, SettledTool, TeamRunRecord, ToolExecution, joined_texts
 from mindroom.logging_config import get_logger
 from mindroom.owner_run_options import restore_owner_run
 from mindroom.run_metadata_keys import (
@@ -29,7 +29,7 @@ from mindroom.run_metadata_keys import (
     MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
 )
 from mindroom.session_storage.codec import source_event_ids
-from mindroom.session_storage.store import write_with_session_state
+from mindroom.session_storage.store import settle_tool, write_with_session_state
 from mindroom.session_storage.summary_rows import folded_tool_call_ids, has_folded_wake
 from mindroom.usage.storage import carry_request_usage
 from mindroom.usage.turn import merge_usage, turn_metrics_by_run, with_prior_usage
@@ -116,7 +116,9 @@ def checkpoint_hooks(
         run = replace(
             record,
             messages=[*state.history_messages, *results],
-            tools=[replace(tool) for tool in record.tools] if record.tools is not None else None,
+            tools=[replace(tool) if isinstance(tool, ToolExecution) else tool for tool in record.tools]
+            if record.tools is not None
+            else None,
         )
         if isinstance(run, TeamRunRecord):
             run.member_responses = list(run.member_responses)
@@ -129,6 +131,7 @@ def checkpoint_hooks(
             await on_saved(run)
 
     async def before_request(state: LoopState) -> RequestDecision:
+        await _settle_executions(state.record, postgres=store.is_postgres)
         if (
             state.request_index > 0
             or state.record.tools
@@ -142,6 +145,33 @@ def checkpoint_hooks(
         await checkpoint(state)
 
     return CheckpointHooks(before_request, before_dispatch, checkpoint)
+
+
+async def _settle_executions(record: AnyRunRecord, *, postgres: bool) -> None:
+    """Seal the finished versions at the request barrier, after dispatch and unsent-result edits."""
+    if not (tools := record.tools):
+        return
+    finished = [
+        (i, tool)
+        for i, tool in enumerate(tools)
+        if isinstance(tool, ToolExecution)
+        and not tool.is_paused
+        and (tool.result is not None or tool.is_error is not None or tool.confirmed is False)
+    ]
+    if not finished:
+        return
+
+    def seal() -> list[tuple[int, SettledTool]]:
+        sealed = []
+        for i, tool in finished:
+            try:
+                sealed.append((i, settle_tool(tool, postgres=postgres)))
+            except Exception:
+                logger.warning("run_checkpoint_tool_seal_failed", tool_call_id=tool.tool_call_id, exc_info=True)
+        return sealed
+
+    for i, settled in await asyncio.to_thread(seal):
+        tools[i] = settled
 
 
 def is_recovered_run(run: AnyRunRecord) -> bool:
@@ -208,7 +238,7 @@ def _recover_run_tail(
     while end < len(messages) and messages[end].role == "tool":
         end += 1
     answered = {message.tool_call_id for message in messages[start:] if message.role == "tool"}
-    tools = list(run.tools or ())
+    tools = run.editable_tools()
     # A provider may reuse a call id within one run; the last batch's executions are the last recorded.
     places = {tool.tool_call_id: place for place, tool in enumerate(tools)}
     results = [replace(message) for message in messages[start:end]]

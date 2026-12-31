@@ -113,6 +113,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_loop.model_loop import LoopState, TextContinuation
+    from mindroom.agent_loop.tools import PlannedCall
     from mindroom.hooks.context import ToolBeforeBatchContext
     from mindroom.llm.provider import ModelRequest
     from mindroom.llm.runs import AnyRunRecord
@@ -664,6 +665,103 @@ async def test_parallel_results_keep_separate_checkpoints_during_a_write(
     assert results == [[None, None, None], [payload, None, None], [payload, payload, None]]
     assert [image.content for image in media] == [b"picture"]
     assert digest.call_args_list.count(call(payload)) == 1
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_converts_an_early_settled_execution_only_once(  # noqa: PLR0915 - conversion and ownership checks at the same barriers
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Later dispatch barriers still save the run, without encoding the first result again."""
+    config = _config(tmp_path)
+    store = _store(config)
+    session = new_scope_session(session_id=_SESSION, scope=_SCOPE)
+    checkpoints = []
+    dispatched = []
+    loop_thread = threading.get_ident()
+    args = {"names": ["first", "réçu"]}
+    payload = "réçu " * 4096
+
+    async def read(request: dict[str, list[str]]) -> str:
+        """Return the requested receipt."""
+        return payload if request == args else request["names"][0]
+
+    async def saved(run: AnyRunRecord) -> None:
+        stored = await asyncio.to_thread(_store(config).get_run, run.run_id)
+        assert stored is not None
+        checkpoints.append([tool.result for tool in stored.tools or ()])
+
+    conversions = 0
+    digests = 0
+    to_dict = ToolExecution.to_dict
+    digest = store_module._digest
+
+    def count_conversion(tool: ToolExecution) -> dict[str, Any]:
+        nonlocal conversions
+        if tool.tool_call_id == "first" and tool.result == payload:
+            assert threading.get_ident() != loop_thread
+            conversions += 1
+        return to_dict(tool)
+
+    def count_digest(text: str) -> bytes:
+        nonlocal digests
+        if '"tool_call_id": "first"' in text and '"result": null' in text:
+            digests += 1
+        return digest(text)
+
+    monkeypatch.setattr(ToolExecution, "to_dict", count_conversion)
+    monkeypatch.setattr(store_module, "_digest", count_digest)
+    checkpoint = checkpoint_hooks(RunStorage(store, session, _SCOPE), on_saved=saved)
+    assert checkpoint is not None
+
+    async def dispatch(state: LoopState, planned: Sequence[PlannedCall]) -> None:
+        [call] = planned
+        if not dispatched:
+            call.execution.worker_approval_options = {"names": ["original"]}
+        elif call.execution.tool_call_id == "second":
+            [first] = dispatched
+            first.tool_args["request"]["names"].append("old dispatcher")
+            first.worker_approval_options["names"].append("old dispatcher")
+            session.runs[0].tools[0].tool_args["request"]["names"].append("old mirror")
+        dispatched.append(call.execution)
+        await checkpoint.before_dispatch(state, planned)
+
+    model = ScriptedModel(
+        [
+            calls(tool_call("read", "first", request=args)),
+            calls(tool_call("read", "second", request={"names": ["second"]})),
+            calls(tool_call("read", "last", request={"names": ["last"]})),
+            answer("Done"),
+        ],
+    )
+    _, record = await run_loop(
+        spec(model, toolkit(read)),
+        [Message(role="user", content="Start")],
+        hooks=LoopHooks(
+            before_request=(checkpoint.before_request,),
+            before_dispatch=dispatch,
+            after_partial_dispatch=checkpoint.after_partial_dispatch,
+        ),
+    )
+
+    assert checkpoints == [
+        [None],
+        [payload],
+        [payload, None],
+        [payload, "second"],
+        [payload, "second", None],
+        [payload, "second", "last"],
+    ]
+    reopened = _store(config).get_run(record.run_id)
+    assert reopened is not None
+    assert reopened.tools == record.tools
+    assert (conversions, digests) == (1, 1)
+    first = record.tools[0]
+    assert isinstance(first, ToolExecution)
+    assert first.tool_args == {"request": args}
+    assert first.worker_approval_options == {"names": ["original"]}
+    first.tool_args["request"]["names"].append("returned record")
+    assert session.runs[0].tools[0].tool_args == {"request": args}
 
 
 @pytest.mark.asyncio

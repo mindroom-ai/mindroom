@@ -36,7 +36,7 @@ from mindroom.delegation.cost import receipts_metadata, received_delegation_ids,
 from mindroom.history.types import HistoryScope, ScopeSummary, history_scope_state_from_metadata, owner_scope
 from mindroom.llm.message_meta import ModelProvenance
 from mindroom.llm.messages import Message
-from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution, decode_provider_calls
+from mindroom.llm.runs import RunRecord, RunStatus, SettledTool, TeamRunRecord, ToolExecution, decode_provider_calls
 from mindroom.llm.usage import Decoded, HelperUsage, RequestUsage, RunMetrics
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY
 from mindroom.path_confinement import OS_NOISE_ENTRY_NAMES, read_regular_file_within_root
@@ -1245,29 +1245,77 @@ def _encode_row(
     """Return SQL JSON, or a private decoded row when a split SQLite hint matches."""
     if split_key is not None and type(data) is dict:
         payload = data.get(split_key)
-        if type(payload) is str and len(payload) >= 4096 and all(type(key) is str for key in data):
-            try:
-                payload_digest = _digest(payload) if payload_digests is None else payload_digests.digest(payload)
-            except UnicodeEncodeError:
-                pass  # JSON accepts unpaired surrogates and can combine pairs on decoding.
-            else:
-                # Keep the payload's key in place. The two digests have a different width from a full row's digest.
-                metadata = json.dumps({**data, split_key: None})
-                digest = _digest(metadata) + payload_digest
-                decoded = json.loads(metadata)
-                unchanged = known == digest
-                # A changed row must be encoded from the same snapshot as its hint. Fall back if normalization
-                # changed the bytes (e.g. two nested keys encoded to the same JSON key).
-                if unchanged or json.dumps(decoded) == metadata:
-                    decoded[split_key] = payload
-                    return (decoded if unchanged else json.dumps(decoded)), digest
+        if (
+            type(payload) is str
+            and len(payload) >= 4096
+            and all(type(key) is str for key in data)
+            and (prepared := _split_row(data, split_key, payload, payload_digests)) is not None
+        ):
+            metadata, digest = prepared
+            decoded = json.loads(metadata)
+            unchanged = known == digest
+            # A changed row must be encoded from the same snapshot as its hint. Fall back if normalization
+            # changed the bytes (e.g. two nested keys encoded to the same JSON key).
+            if unchanged or json.dumps(decoded) == metadata:
+                decoded[split_key] = payload
+                return (decoded if unchanged else json.dumps(decoded)), digest
     text = json.dumps(data)
     return text, _digest(text)
 
 
+def _split_row(
+    data: Mapping[str, Any],
+    key: str,
+    payload: str,
+    payload_digests: _PayloadDigests | None = None,
+) -> tuple[str, bytes] | None:
+    try:
+        payload_digest = _digest(payload) if payload_digests is None else payload_digests.digest(payload)
+    except UnicodeEncodeError:
+        return None  # JSON accepts unpaired surrogates and can combine pairs on decoding.
+    # Keep the payload's key in place. Split digests have a different width from full row digests.
+    metadata = json.dumps({**data, key: None})
+    return metadata, _digest(metadata) + payload_digest
+
+
+def settle_tool(tool: ToolExecution, *, postgres: bool) -> SettledTool:
+    """Encode a finished version off-loop, without retaining a second copy of a large result."""
+    data = tool.to_dict()
+    payload = data.get("result")
+    prepared = _split_row(data, "result", payload) if type(payload) is str and len(payload) >= 4096 else None
+    external = prepared is not None and json.dumps(json.loads(prepared[0])) == prepared[0]
+    if external and not postgres:
+        assert prepared is not None
+        row, digest = prepared
+    else:
+        text = json.dumps(data)
+        digest = _digest(text)
+        row = prepared[0] if external and prepared is not None else text
+    return SettledTool(
+        row=row,
+        digest=digest,
+        external_result=external,
+        tool_call_id=tool.tool_call_id,
+        result=tool.result,
+        is_error=tool.is_error,
+        stop_after_call=tool.stop_after_call,
+        owner_run_option=tool.owner_run_option,
+        counts_as_tool_failure=tool.counts_as_tool_failure,
+        human_approved=tool.human_approved,
+        approved_worker_digest=tool.approved_worker_digest,
+    )
+
+
 def _stored_dict(run: AnyRunRecord) -> dict[str, Any]:
     """Return ``run.to_dict()`` without the history copies its messages carry, which no save stores."""
-    return replace(run, messages=[message for message in run.messages if not message.from_history]).to_dict()
+    data = replace(
+        run,
+        messages=[message for message in run.messages if not message.from_history],
+        tools=None,
+    ).to_dict()
+    if run.tools is not None:
+        data["tools"] = [tool if isinstance(tool, SettledTool) else tool.to_dict() for tool in run.tools]
+    return data
 
 
 class _StoredRow(NamedTuple):
@@ -1978,7 +2026,7 @@ def upsert_run(
 
 
 def _encode_tools(
-    raw_tools: Sequence[Mapping[str, Any]],
+    raw_tools: Sequence[Mapping[str, Any] | SettledTool],
     known: _Rows | None,
     *,
     split: bool = False,
@@ -1990,6 +2038,12 @@ def _encode_tools(
     changed = []
     for i, tool in enumerate(raw_tools):
         prior = stored[i] if i < len(stored) else None
+        if isinstance(tool, SettledTool):
+            value = tool.to_dict() if tool.external_result else tool.row
+            tools.append((value, tool.digest))
+            if prior != tool.digest:
+                changed.append((i, value if isinstance(value, str) else json.dumps(value), tool.digest))
+            continue
         value, digest = _encode_row(tool, key, prior, payload_digests)
         tools.append((value, digest))
         if prior != digest:
@@ -2002,7 +2056,7 @@ def _write_tools(
     connection: Connection,
     names: TableNames,
     run_id: str,
-    raw_tools: Sequence[Mapping[str, Any]],
+    raw_tools: Sequence[Mapping[str, Any] | SettledTool],
     changed: list[tuple[int, str, bytes]],
     *,
     trim: bool,
@@ -2024,7 +2078,10 @@ def _write_tools(
                 connection.store_id,
                 run_id,
                 *map(list, zip(*changed, strict=True)),
-                [raw_tools[i].get("tool_call_id") for i, *_ in changed],
+                [
+                    tool.tool_call_id if isinstance(tool, SettledTool) else tool.get("tool_call_id")
+                    for tool in (raw_tools[i] for i, *_ in changed)
+                ],
             ),
         )
     if trim:
@@ -2573,6 +2630,7 @@ __all__ = [
     "save_compaction_usage",
     "save_native_after_checkpoint",
     "set_visible_messages",
+    "settle_tool",
     "store_fold",
     "upsert_run",
     "watch_session_row",

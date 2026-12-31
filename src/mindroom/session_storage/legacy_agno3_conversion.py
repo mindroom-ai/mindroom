@@ -817,7 +817,7 @@ def _write_run(
     seq: int,
 ) -> None:
     # The repair reads the calls and their ids, so it runs on messages whose calls are objects with text or None ids.
-    _use_object_calls_and_text_tool_ids(run.record.messages, run.record.tools or ())
+    _use_object_calls_and_text_tool_ids(run.record.messages, run.record.editable_tools())
     run.record.messages = repair_legacy_tool_calls(run.record.messages)
     data = run.record.to_dict()
     kind = run_kind(run.record)

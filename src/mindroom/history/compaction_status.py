@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 from mindroom.history.types import MID_TURN_COMPACTION_QUEUED_TEXT, HistoryScope
 from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.llm.messages import COMPACTION_STATUS_KEY, is_compaction_status_message, stable_serialize
-from mindroom.llm.runs import TeamRunRecord
+from mindroom.llm.runs import SettledTool, TeamRunRecord
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Sequence
@@ -66,8 +66,12 @@ def _rewrite_results(
 
 
 def _sync_tool_executions(record: AnyRunRecord, changed: dict[str, Message]) -> None:
-    for execution in reversed(record.tools or []):
+    tools = record.tools or []
+    for i in reversed(range(len(tools))):
+        execution = tools[i]
         if (updated := changed.pop(execution.tool_call_id, None)) is not None:
+            if isinstance(execution, SettledTool):
+                execution = tools[i] = execution.editable()
             execution.result = stable_serialize(updated.content)
             execution.is_error = updated.tool_call_error
         if not changed:
