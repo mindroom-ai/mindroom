@@ -4,7 +4,9 @@ import asyncio
 import base64
 import io
 import os
+import socket
 import stat
+import subprocess
 import sys
 import wave
 from functools import partial
@@ -17,12 +19,12 @@ from PIL import Image
 from pydantic import ValidationError
 
 from mindroom.attachments import _video_decoder
-from mindroom.attachments.video import VideoRead, _run, _trusted_nix_seccomp_dir
+from mindroom.attachments.video import _DECODER, _NIX_LIB_DIR, VideoRead, _result, _run, _trusted_nix_seccomp_dir
 from mindroom.attachments.video import _read_video as _decode
 from mindroom.constants import RETAINED_MEDIA_MAX_BYTES
 from tests.support.video import clip_bytes
 
-_linux_decoder = pytest.mark.skipif(sys.platform != "linux", reason="The decoder requires the Linux process sandbox")
+_isolated_decoder = pytest.mark.skipif(sys.platform not in {"linux", "darwin"}, reason="No video sandbox on this OS")
 _NIX_SECCOMP = "/nix/store/00000000000000000000000000000000-libseccomp-2.6.1-lib/lib"
 
 
@@ -114,18 +116,84 @@ def test_video_decoder_nix_store_provenance(monkeypatch: pytest.MonkeyPatch, sta
 
 
 @pytest.mark.asyncio
-async def test_non_linux_video_decoder_returns_unavailable_without_launching(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Only the Linux sandbox may launch the decoder, even for a readable source."""
-    monkeypatch.setattr("mindroom.attachments.video.sys", SimpleNamespace(platform="darwin"))
+async def test_unsupported_video_decoder_returns_unavailable_without_launching(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unsupported OS cannot launch the decoder, even for a readable source."""
+    monkeypatch.setattr("mindroom.attachments.video.sys", SimpleNamespace(platform="win32"))
 
     async def launch(*_args: object) -> None:
-        pytest.fail("The non-Linux diagnostic must not start a decoder")
+        pytest.fail("The unsupported-platform diagnostic must not start a decoder")
 
     monkeypatch.setattr("mindroom.attachments.video._run", launch)
     assert await _read_video(clip_bytes(), None) == "The isolated video decoder is unavailable."
 
 
-@_linux_decoder
+@pytest.fixture
+def decoder_env() -> dict[str, str]:
+    """Use the same low-thread launch environment as the production child."""
+    env = {"OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"}
+    if _trusted_nix_seccomp_dir(_NIX_LIB_DIR):
+        env["LD_LIBRARY_PATH"] = _NIX_LIB_DIR
+    return env
+
+
+@_isolated_decoder
+def test_video_decoder_isolates_before_reading_stdin(tmp_path: Path, decoder_env: dict[str, str]) -> None:
+    """Probe the real child at its first stdin read, with targets that exist and allow access beforehand."""
+    target = tmp_path / "accessible"
+    target.write_text("readable and writable")
+    script = """
+import errno, mmap, os, runpy, socket, sys, unittest
+from types import SimpleNamespace
+
+def check_isolation(_size):
+    raises = unittest.TestCase().assertRaises
+    raises(PermissionError, os.open, sys.argv[2], os.O_RDONLY)
+    raises(PermissionError, os.open, sys.argv[2], os.O_WRONLY)
+    with raises(PermissionError), socket.socket() as client:
+        client.settimeout(2)
+        client.connect(('127.0.0.1', int(sys.argv[3])))
+    raises(PermissionError, os.posix_spawn, sys.executable, [sys.executable, '-IB', '-c', 'pass'], {})
+    with raises(OSError) as error:
+        mmap.mmap(-1, decoder['_MEMORY_BUDGET'] + 1).close()
+    assert error.exception.errno == errno.ENOMEM, error.exception
+    raise SystemExit(42)
+
+decoder = runpy.run_path(sys.argv[1])
+sys.stdin = SimpleNamespace(buffer=SimpleNamespace(readline=check_isolation))
+sys.exit(decoder['_main']())
+"""
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        command = [sys.executable, "-IB", "-c", script, str(_DECODER), str(target), str(server.getsockname()[1])]
+        child = subprocess.run(command, capture_output=True, check=False, timeout=10, env=decoder_env)
+    assert child.returncode == 42, child.stderr
+
+
+@_isolated_decoder
+def test_failed_video_isolation_is_unavailable_without_reading_media(
+    tmp_path: Path,
+    decoder_env: dict[str, str],
+) -> None:
+    """A real OS setup refusal leaves the shared input file offset unchanged."""
+    command = [sys.executable, "-IB", str(_DECODER)]
+    if sys.platform == "darwin":
+        command[:0] = ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)"]
+    else:
+        script = """
+import resource, runpy, sys
+resource.setrlimit(resource.RLIMIT_CPU, (15, 15))
+runpy.run_path(sys.argv[1], run_name='__main__')
+"""
+        command[2:2] = ["-c", script]
+    source = tmp_path / "request"
+    source.write_bytes(b'{"read":null,"limit":4096}\n' + clip_bytes())
+    with source.open("rb") as stdin:
+        child = subprocess.run(command, stdin=stdin, capture_output=True, check=False, timeout=10, env=decoder_env)
+        assert stdin.tell() == 0
+    assert child.returncode == 69, child.stderr
+    assert _result(child.returncode, child.stdout, metadata=True) == "The isolated video decoder is unavailable."
+
+
+@_isolated_decoder
 @pytest.mark.asyncio
 async def test_video_metadata_reports_display_rotation_and_audio() -> None:
     """Metadata uses displayed dimensions, not coded dimensions."""
@@ -140,7 +208,7 @@ async def test_video_metadata_reports_display_rotation_and_audio() -> None:
     }
 
 
-@_linux_decoder
+@_isolated_decoder
 @pytest.mark.asyncio
 async def test_video_duration_and_frames_use_the_container_clock_when_audio_starts_first() -> None:
     """Five seconds of audio and two seconds of delayed video share the same container clock."""
@@ -155,7 +223,7 @@ async def test_video_duration_and_frames_use_the_container_clock_when_audio_star
     assert [frame["timestamp_seconds"] for frame in dict(result)["frames"]] == [3.5, 4.0, 4.5]
 
 
-@_linux_decoder
+@_isolated_decoder
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["finalized", "live", "live-no-default-duration"])
 async def test_video_webm_reads_through_the_last_frame(mode: str) -> None:
@@ -204,7 +272,7 @@ async def test_video_webm_reads_through_the_last_frame(mode: str) -> None:
     assert _frame(frame["image_url"]).getpixel((0, 0))[0] > 240
 
 
-@_linux_decoder
+@_isolated_decoder
 @pytest.mark.asyncio
 async def test_video_matroska_duration_excludes_the_start_offset() -> None:
     """A finalized Matroska clip starts at three seconds but is only six seconds long."""
@@ -212,7 +280,7 @@ async def test_video_matroska_duration_excludes_the_start_offset() -> None:
     assert result == {"duration_seconds": 6, "width": 64, "height": 32, "source_fps": 4, "has_audio": False}
 
 
-@_linux_decoder
+@_isolated_decoder
 @pytest.mark.asyncio
 async def test_video_decoder_rejects_mpeg_transport_stream() -> None:
     """MPEG-TS is not admitted by the bounded Responses decoder."""
@@ -220,7 +288,7 @@ async def test_video_decoder_rejects_mpeg_transport_stream() -> None:
     assert await _read_video(source, None) == "The video could not be decoded safely."
 
 
-@_linux_decoder
+@_isolated_decoder
 @pytest.mark.asyncio
 async def test_video_frames_are_cropped_then_scaled_at_requested_source_times() -> None:
     """The source's nonzero container clock is not exposed as the timestamp, and the end is exclusive."""
@@ -246,7 +314,7 @@ async def test_video_frames_are_cropped_then_scaled_at_requested_source_times() 
     assert green.getpixel((0, 0))[1] > 240
 
 
-@_linux_decoder
+@_isolated_decoder
 @pytest.mark.asyncio
 @pytest.mark.parametrize("size", [(1920, 1080), (3840, 2160)])
 async def test_video_reads_large_sources_at_native_resolution(size: tuple[int, int]) -> None:
@@ -273,7 +341,7 @@ async def test_video_reads_large_sources_at_native_resolution(size: tuple[int, i
         )
 
 
-@_linux_decoder
+@_isolated_decoder
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fps", [256, 512, 513])
 async def test_video_frame_count_is_bounded_at_high_fps(fps: int) -> None:
@@ -291,7 +359,7 @@ async def test_video_frame_count_is_bounded_at_high_fps(fps: int) -> None:
         assert len(result["frames"]) == 256
 
 
-@_linux_decoder
+@_isolated_decoder
 @pytest.mark.asyncio
 async def test_video_frame_tolerance_cannot_sample_at_the_exclusive_end() -> None:
     """An instant at the end is excluded even if a decoded frame lands just before it."""
@@ -305,7 +373,7 @@ async def test_video_frame_tolerance_cannot_sample_at_the_exclusive_end() -> Non
     assert frames[-1]["timestamp_seconds"] == 47.5
 
 
-@_linux_decoder
+@_isolated_decoder
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("modalities", "audio"),
@@ -333,7 +401,7 @@ async def test_video_audio_only_combined_and_silent(modalities: list[str], audio
             assert wav.readframes(10) != bytes(20)
 
 
-@_linux_decoder
+@_isolated_decoder
 @pytest.mark.asyncio
 @pytest.mark.parametrize("bad_source", [b"broken", b"#EXTM3U\n#EXTINF:1\nfile:///private/not-a-video.mp4\n"])
 async def test_video_decoder_rejects_unknown_container_without_host_details(bad_source: bytes) -> None:
@@ -342,7 +410,7 @@ async def test_video_decoder_rejects_unknown_container_without_host_details(bad_
     assert result == "The video could not be decoded safely."
 
 
-@_linux_decoder
+@_isolated_decoder
 @pytest.mark.asyncio
 async def test_video_decoder_never_returns_partial_over_budget_output(monkeypatch: pytest.MonkeyPatch) -> None:
     """The decoder stops before carrying even one image over the caller's remaining budget."""
@@ -365,7 +433,7 @@ async def test_video_decoder_never_returns_partial_over_budget_output(monkeypatc
     assert child_results == [(0, b'"limits"')]
 
 
-@_linux_decoder
+@_isolated_decoder
 @pytest.mark.asyncio
 async def test_cancelled_read_stops_the_process(monkeypatch: pytest.MonkeyPatch) -> None:
     """Cancellation kills and reaps the child instead of leaving a native decode running."""

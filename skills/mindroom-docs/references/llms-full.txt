@@ -7292,9 +7292,9 @@ If your video uses another container, such as MPEG transport stream, convert it 
 A single read can request up to 512 frame samples, including native 1080p or 4K frames, subject to pixel, processing, and request-size limits.
 If a read is too large, the model can try a shorter interval, fewer or smaller frames, or audio alone.
 Codex Responses does not use this client tool.
-The local decoder requires Linux and `libseccomp.so.2`, which the MindRoom container images include.
+The local decoder is available on Linux with `libseccomp.so.2` (included in the MindRoom container images) and on macOS with no extra installation.
 On NixOS, use the repository's `shell.nix` or `run-nix.sh` to make `libseccomp` available to the decoder.
-On a host without decoder isolation, reads return a diagnostic and the original stays available to save or reopen.
+On other platforms or when decoder isolation is unavailable, reads return a diagnostic and the original stays available to save or reopen.
 When MindRoom recognizes an OpenAI rejection that says the client video tool is unsupported, it retries without video while preserving other media and ordinary tools.
 Chat Completions endpoints such as OpenRouter, llama.cpp, Z.ai, and Kimi can be tried with video, but official OpenAI, Azure OpenAI, and DeepSeek Chat omit it.
 Official Groq and Cerebras Chat accept images, but not inline audio, files, or video; Cerebras receives images as inline data rather than remote URLs.
@@ -21699,7 +21699,7 @@ With the default workspace names that is not exploitable in the hosted layout, b
 A background job's saved result keeps the bytes a tool returned with a media file instead of reopening its path, and reads a media file the tool returned only by path as a regular file, opened non-blocking without following a final link.
 A worker's video view supplies bounded bytes, never a path or attachment grant to the primary.
 A direct OpenAI Responses client read selects only a reference already offered in that request and never resolves a model-supplied attachment ID, path or URL.
-The Linux decoder processes only those bytes in a short-lived child with no credentials, filesystem or network access, subject to CPU, memory, elapsed time and output caps.
+On Linux and macOS the decoder processes only those bytes in a short-lived child with no credentials, filesystem or network access, subject to CPU, address-space, elapsed time and output caps.
 Sampled media stays inside one logical model request and is not written to run history or debug logs.
 A resumed approval can request new reads only from sources still authorized for that conversation.
 

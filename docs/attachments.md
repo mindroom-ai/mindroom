@@ -35,9 +35,9 @@ If your video uses another container, such as MPEG transport stream, convert it 
 A single read can request up to 512 frame samples, including native 1080p or 4K frames, subject to pixel, processing, and request-size limits.
 If a read is too large, the model can try a shorter interval, fewer or smaller frames, or audio alone.
 Codex Responses does not use this client tool.
-The local decoder requires Linux and `libseccomp.so.2`, which the MindRoom container images include.
+The local decoder is available on Linux with `libseccomp.so.2` (included in the MindRoom container images) and on macOS with no extra installation.
 On NixOS, use the repository's `shell.nix` or `run-nix.sh` to make `libseccomp` available to the decoder.
-On a host without decoder isolation, reads return a diagnostic and the original stays available to save or reopen.
+On other platforms or when decoder isolation is unavailable, reads return a diagnostic and the original stays available to save or reopen.
 When MindRoom recognizes an OpenAI rejection that says the client video tool is unsupported, it retries without video while preserving other media and ordinary tools.
 Chat Completions endpoints such as OpenRouter, llama.cpp, Z.ai, and Kimi can be tried with video, but official OpenAI, Azure OpenAI, and DeepSeek Chat omit it.
 Official Groq and Cerebras Chat accept images, but not inline audio, files, or video; Cerebras receives images as inline data rather than remote URLs.
