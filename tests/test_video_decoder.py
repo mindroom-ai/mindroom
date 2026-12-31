@@ -156,7 +156,7 @@ def check_isolation(_size):
     with raises(OSError) as error:
         mmap.mmap(-1, decoder['_MEMORY_BUDGET'] + 1).close()
     assert error.exception.errno == errno.ENOMEM, error.exception
-    raise SystemExit(0)
+    raise SystemExit(42)
 
 decoder = runpy.run_path(sys.argv[1])
 sys.stdin = SimpleNamespace(buffer=SimpleNamespace(readline=check_isolation))
@@ -164,7 +164,8 @@ sys.exit(decoder['_main']())
 """
     with socket.create_server(("127.0.0.1", 0)) as server:
         command = [sys.executable, "-IB", "-c", script, str(_DECODER), str(target), str(server.getsockname()[1])]
-        subprocess.run(command, check=True, timeout=10, env=decoder_env)
+        child = subprocess.run(command, capture_output=True, check=False, timeout=10, env=decoder_env)
+    assert child.returncode == 42, child.stderr
 
 
 @_isolated_decoder
