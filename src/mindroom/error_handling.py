@@ -26,7 +26,7 @@ from mindroom.llm.errors import (
     ProviderUnavailable,
     RateLimited,
 )
-from mindroom.logging_config import get_logger
+from mindroom.logging_config import get_logger, text_shape
 from mindroom.origins import configured_public_url
 from mindroom.providers.login_notices import connections_model_accounts_url
 from mindroom.providers.names import display_provider_name
@@ -493,7 +493,7 @@ def log_reply_error(
     model_label: str | None = None,
     provider: str | None = None,
 ) -> _ReplyErrorInfo:
-    """Log ``error`` as ``agent_error`` (``warning`` for safeguard refusals) and return its ``_ReplyErrorInfo``."""
+    """Log the reply failure without its message and return the error info shown to the requester."""
     if isinstance(error, AIPolicyError):
         return describe_reply_error(error)  # The gate already logged the block.
     provider_error = error if isinstance(error, ProviderError) else None
@@ -503,10 +503,10 @@ def log_reply_error(
         "agent_error",
         agent=agent_name or "agent",
         error_type=type(error).__name__,
-        error=repr(error),
         error_code=provider_error.code if provider_error else None,
         status_code=provider_error.status_code if provider_error else None,
         provider=provider_error.provider if provider_error else None,
+        error_shape=text_shape(str(error)),
     )
 
     return describe_reply_error(

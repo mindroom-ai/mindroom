@@ -362,6 +362,22 @@ class _RunRecordCommon:
         """Return what the run waits on: a requirement for each of its paused tool entries, in call order."""
         return [RunRequirement(tool) for tool in self.tools or () if tool.is_paused]
 
+    def terminal_answer(self, *, folded_answer: str | None = None) -> str | None:
+        """Project the final own assistant message, never skipping a tool call or cut-off to find older text."""
+        if self.status is not RunStatus.completed or self.error is not None or self.loop_stop_reason is not None:
+            return None
+        latest = next((message for message in reversed(self.messages) if is_own_model_message(message)), None)
+        if latest is None:
+            return folded_answer
+        if not latest.tool_calls and latest.meta.cut_off_text is None and (text := latest.authored_text()).strip():
+            return text
+        # A peer continuation can deliberately end with a successful stop-after-call tool.
+        if folded_answer is not None and any(
+            tool.stop_after_call and tool.is_error is False for tool in self.tools or ()
+        ):
+            return folded_answer
+        return None
+
     @property
     def handover_content(self) -> str | None:
         """Return what the run shows whoever reads it after it ends: why it failed or was stopped, else its content.
@@ -546,22 +562,6 @@ class RunRecord(_RunRecordCommon):
         """Return the diagnostic the runtime appended to the transcript, if recorded."""
         detail = (self.metadata or {}).get(RUN_LOOP_STOP_DETAIL)
         return detail if isinstance(detail, str) else None
-
-    def terminal_answer(self, *, folded_answer: str | None = None) -> str | None:
-        """Project the final own assistant message, never skipping a tool call or cut-off to find older text."""
-        if self.status is not RunStatus.completed or self.error is not None or self.loop_stop_reason is not None:
-            return None
-        latest = next((message for message in reversed(self.messages) if is_own_model_message(message)), None)
-        if latest is None:
-            return folded_answer
-        if not latest.tool_calls and latest.meta.cut_off_text is None and (text := latest.authored_text()).strip():
-            return text
-        # A peer continuation can deliberately end with a successful stop-after-call tool.
-        if folded_answer is not None and any(
-            tool.stop_after_call and tool.is_error is False for tool in self.tools or ()
-        ):
-            return folded_answer
-        return None
 
     def unfinished_handoff(self, cause: str | None = None) -> str:
         """Describe an unsuccessful handoff, distinguishing any visible partial text from the cause."""

@@ -12,6 +12,8 @@ import queue
 import re
 import sys
 import traceback
+from collections.abc import Mapping
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
@@ -22,11 +24,12 @@ import structlog
 from mindroom.redaction import REDACTED, REPORT_VIEW_LINK_SEGMENT, redact_log_event, redact_sensitive_text
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
     from contextlib import AbstractContextManager
     from types import TracebackType
     from typing import TextIO
 
+    import httpx
     from structlog.typing import ExceptionRenderer, ExcInfo, Processor
 
     from mindroom.constants import RuntimePaths
@@ -36,10 +39,14 @@ __all__ = [
     "configure_default_logging",
     "current_log_file",
     "exception_frames",
+    "exception_log_fields",
+    "exception_log_label",
     "get_logger",
+    "omit_httpx_request_path",
     "setup_logging",
     "setup_subprocess_logging",
     "subprocess_logging_env",
+    "text_shape",
     "use_library_logging",
     "uses_default_logging",
 ]
@@ -140,6 +147,96 @@ def _scrub_request_record(record: logging.LogRecord) -> bool:
             start, end = request.span("target")
             record.msg = message[:start] + _scrub_request_target(request["target"]) + message[end:]
             record.args = ()
+    return True
+
+
+_PRIVATE_HTTPX_URL: contextvars.ContextVar[httpx.URL | None] = contextvars.ContextVar("private_httpx_url", default=None)
+
+
+@contextmanager
+def omit_httpx_request_path(url: httpx.URL) -> Iterator[None]:
+    """Mark this request's URL object as carrying a private path until the request finishes."""
+    token = _PRIVATE_HTTPX_URL.set(url)
+    try:
+        yield
+    finally:
+        _PRIVATE_HTTPX_URL.reset(token)
+
+
+def _scrub_httpx_request_record(record: logging.LogRecord) -> bool:
+    """Copy typed URL arguments without queries or source-marked private paths."""
+    if not isinstance(record.args, tuple) or not record.args:
+        return True
+    if record.name == "httpx":
+        from httpx import URL  # noqa: PLC0415 - keep clients out of logging startup
+    else:
+        from httpx2 import URL  # noqa: PLC0415 - keep clients out of logging startup
+
+    private_url = _PRIVATE_HTTPX_URL.get()
+    record.args = tuple(
+        (arg.copy_with(raw_path=b"/") if arg is private_url else arg.copy_with(query=None))
+        if isinstance(arg, URL)
+        else arg
+        for arg in record.args
+    )
+    return True
+
+
+def _scrub_httpcore_trace(record: logging.LogRecord) -> bool:
+    """Keep the lifecycle event, not the repr-valued fields that _trace already embedded in its DEBUG message."""
+    if record.levelno == logging.DEBUG and not record.args and isinstance(record.msg, str):
+        event, _, fields = record.msg.partition(" ")
+        name, _, stage = event.partition(".")
+        key, equals, _ = fields.partition("=")
+        if name.isidentifier() and stage in {"started", "complete", "failed"} and equals and key.isidentifier():
+            record.msg = event
+    return True
+
+
+def _keep_anthropic_diagnostic(record: logging.LogRecord) -> bool:
+    """Omit the DEBUG dump of FinalRequestOptions, not scalar transport or retry arguments."""
+    options = record.args
+    return not (
+        record.levelno == logging.DEBUG and isinstance(options, Mapping) and "method" in options and "url" in options
+    )
+
+
+def _scrub_oxylabs_http_error(record: logging.LogRecord) -> bool:
+    """The realtime SDK logs both the exception message and raw response body inside its HTTPError handler."""
+    error = sys.exception()
+    if record.levelno != logging.ERROR or error is None or sys.modules.get("requests") is None:
+        return True
+    from requests import HTTPError  # noqa: PLC0415 - Oxylabs already uses requests here
+
+    if isinstance(error, HTTPError):
+        status = error.response.status_code if error.response is not None else None
+        record.args = (type(error).__name__, status, text_shape(record.getMessage()))
+        record.msg = "Oxylabs request failed: %s status=%s text_shape=%s"
+        record.exc_info = None
+    return True
+
+
+def _scrub_sdk_request_record(record: logging.LogRecord) -> bool:
+    """Remove query-bearing targets and exception messages before the SDK's log arguments are formatted."""
+    if not isinstance(record.args, tuple):
+        return True
+
+    def safe_argument(arg: object) -> object:
+        if isinstance(arg, BaseException):
+            label = _arxiv_error_label(arg) if record.name == "arxiv" else None
+            return label or type(arg).__name__
+        if isinstance(arg, str):
+            # urllib3 can log relative redirect targets as well as absolute URLs and origin-form paths.
+            path, delimiter, _ = arg.partition("?")
+            if (
+                delimiter
+                and "#" not in path
+                and (arg.startswith(("/", "http://", "https://", "?")) or not any(char.isspace() for char in arg))
+            ):
+                return path
+        return arg
+
+    record.args = tuple(safe_argument(arg) for arg in record.args)
     return True
 
 
@@ -591,12 +688,64 @@ def _configure_logging(*, level: str, log_file: Path | None) -> str:
     return renderer_name
 
 
+def text_shape(text: str) -> dict[str, int | bool]:
+    """Describe text without retaining it: empty text has zero lines; each LF adds a line, even at the end."""
+    return {
+        "chars": len(text),
+        "lines": text.count("\n") + 1 if text else 0,
+        "triple_backticks": text.count("```"),
+        "ascii": text.isascii(),
+    }
+
+
 def exception_frames(error: BaseException) -> list[str]:
     """Return an exception's stack locations without its message, source lines, or locals."""
     return [
         f"{Path(frame.filename).name}:{frame.lineno} ({frame.name})"
         for frame in traceback.extract_tb(error.__traceback__)
     ]
+
+
+def exception_log_fields(error: BaseException) -> dict[str, object]:
+    """Describe an exception for ordinary logs without retaining its text or traceback object."""
+    try:
+        shape = text_shape(str(error))
+    except Exception:
+        shape = None  # A broken exception formatter must not interrupt failure handling.
+    return {
+        "error_type": type(error).__name__,
+        "error_shape": shape,
+        "error_frames": exception_frames(error),
+    }
+
+
+def _arxiv_error_label(error: BaseException) -> str | None:
+    if sys.modules.get("arxiv") is None:
+        return None
+    from arxiv import ArxivError, HTTPError  # noqa: PLC0415 - keep the optional SDK out of logging startup
+
+    if isinstance(error, HTTPError):
+        return f"{type(error).__name__} (HTTP {error.status})"
+    if isinstance(error, ArxivError):
+        return type(error).__name__
+    return None
+
+
+def exception_log_label(error: BaseException) -> str | None:
+    """Return a log label for known exceptions whose messages can include request queries."""
+    label = _arxiv_error_label(error)
+    if label is not None or sys.modules.get("requests") is None:
+        return label
+    from requests import PreparedRequest  # noqa: PLC0415 - keep the optional SDK out of logging startup
+    from requests.exceptions import RequestException  # noqa: PLC0415
+
+    if isinstance(error, RequestException):
+        request = error.request
+        if isinstance(request, PreparedRequest) and request.url and request.url.partition("#")[0].partition("?")[2]:
+            status = error.response.status_code if error.response is not None else None
+            error_type = type(error).__name__
+            return f"{error_type} (HTTP {status})" if isinstance(status, int) else error_type
+    return None
 
 
 class _Logger:
@@ -643,3 +792,12 @@ if not structlog.is_configured():
 logging.getLogger("uvicorn.access").addFilter(_scrub_request_record)
 logging.getLogger("uvicorn.error").addFilter(_scrub_request_record)
 logging.getLogger("nio.crypto.log").addFilter(_scrub_olm_validation_record)
+logging.getLogger("anthropic._base_client").addFilter(_keep_anthropic_diagnostic)
+logging.getLogger("oxylabs.internal.api").addFilter(_scrub_oxylabs_http_error)
+for _httpx_logger in ("httpx", "httpx2"):
+    logging.getLogger(_httpx_logger).addFilter(_scrub_httpx_request_record)
+for _httpcore in ("httpcore", "httpcore2"):
+    for _protocol in ("http11", "http2"):
+        logging.getLogger(f"{_httpcore}.{_protocol}").addFilter(_scrub_httpcore_trace)
+for _sdk_logger in ("urllib3.connectionpool", "urllib3.poolmanager", "urllib3.util.retry", "arxiv", "ddgs.ddgs"):
+    logging.getLogger(_sdk_logger).addFilter(_scrub_sdk_request_record)

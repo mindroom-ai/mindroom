@@ -22,7 +22,7 @@ from mindroom.live_frames.publisher import LivePublisher
 from mindroom.live_frames.transport import homeserver_relays_live_frames
 from mindroom.llm.events import ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.provider import ReasoningDelta, ReasoningReset, TextDelta
-from mindroom.logging_config import get_logger
+from mindroom.logging_config import exception_log_fields, get_logger
 from mindroom.matrix.client_delivery import build_edit_event_content, edit_message_result
 from mindroom.matrix.large_messages import should_send_oversized_nonterminal_streaming_edit
 from mindroom.matrix.mentions import format_message_with_mentions, visible_markdown
@@ -2187,7 +2187,7 @@ async def send_streaming_response(  # noqa: C901, PLR0912, PLR0915
             raise
         except Exception as exc:
             error = exc.error if isinstance(exc, _NonTerminalDeliveryError) else exc
-            logger.exception("Streaming response failed", error=str(error))
+            logger.error("Streaming response failed", **exception_log_fields(error))  # noqa: TRY400
             _log_progress_task_errors(task_errors, event_id=streaming.event_id, room_id=target.room_id, reported=error)
             # The stream writes no ending of its own: the reply's span exit notes the failure.
             await streaming.record_live_presentation()

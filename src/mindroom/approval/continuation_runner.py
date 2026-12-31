@@ -98,6 +98,7 @@ from mindroom.hooks.types import (
 from mindroom.interactive import InteractiveMetadata
 from mindroom.llm.request_context import bind_logging_config
 from mindroom.llm.runs import RunRecord, TeamRunRecord, denial_note_for
+from mindroom.logging_config import exception_log_fields
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.presence import should_use_streaming
 from mindroom.matrix.provenance import TurnOutput
@@ -1799,16 +1800,21 @@ class ApprovalContinuationRunner:
             if isinstance(step, Finish):
                 await self._run_step(claimed, step, target=target)
                 return step
-        except Exception:
-            self.deps.logger.exception(
+        except Exception as error:
+            self.deps.logger.error(  # noqa: TRY400
                 "approval_final_recovery_failed_before_failure_fence",
                 approval_id=claimed.approval_id,
+                **exception_log_fields(error),
             )
             step = next_step(self._observed_facts(claimed), trigger)
         if not isinstance(step, Settle):
             await self._run_step(claimed, step, target=target)
             return step
-        self.deps.logger.exception("approval_continuation_failed", approval_id=claimed.approval_id)
+        self.deps.logger.error(
+            "approval_continuation_failed",
+            approval_id=claimed.approval_id,
+            failure_kind=step.failure.kind.value,
+        )
         # The fence names the claim the resume observed before its settlement reads anything more.
         failing = await self._request_failure(claimed, step.failure)
         if failing is not None:

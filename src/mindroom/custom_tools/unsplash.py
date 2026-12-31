@@ -8,7 +8,7 @@ from typing import Any, Literal
 
 import httpx
 
-from mindroom.logging_config import get_logger
+from mindroom.logging_config import get_logger, text_shape
 from mindroom.tool_system.authoring import Toolkit
 
 __all__ = ["UnsplashTools"]
@@ -152,7 +152,16 @@ class UnsplashTools(Toolkit):
             else:
                 output = self._download(photo_id=photo_id)
         except Exception as exc:
-            logger.exception("Unsplash request failed", action=action)
+            if action in ("search", "random"):
+                logger.error(  # noqa: TRY400 - HTTP status errors can include the query URL
+                    "Unsplash request failed",
+                    action=action,
+                    error_type=type(exc).__name__,
+                    status_code=exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None,
+                    query_shape=text_shape(query or ""),
+                )
+            else:
+                logger.exception("Unsplash request failed", action=action)
             return f"Error executing Unsplash {action}: {exc}"
         return output
 

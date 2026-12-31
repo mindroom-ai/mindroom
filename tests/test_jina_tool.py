@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import httpx
+import pytest
+from structlog.testing import capture_logs
 
 from mindroom.tools.jina import jina_tools
-
-if TYPE_CHECKING:
-    import pytest
 
 
 def _fake_response(url: str, payload: dict[str, Any]) -> httpx.Response:
@@ -72,3 +71,26 @@ def test_jina_passes_explicit_timeout_when_configured(monkeypatch: pytest.Monkey
     assert get_calls[0]["kwargs"]["headers"]["X-Timeout"] == "15"
     assert post_calls[0]["kwargs"]["timeout"] == 15
     assert post_calls[0]["kwargs"]["headers"]["X-Timeout"] == "15"
+
+
+def test_jina_rate_limit_logs_status_without_the_request_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed Jina search logs safe diagnostics and returns the original HTTP error to the caller."""
+    query = "invented search 雪"
+    response = httpx.Response(429, text=query)
+
+    with httpx.Client(transport=httpx.MockTransport(lambda _: response)) as client, capture_logs() as logs:
+        monkeypatch.setattr(httpx, "post", client.post)
+        result = jina_tools()(enable_search_query=True).jina_search_query(query)
+
+    with pytest.raises(httpx.HTTPStatusError) as failure:
+        response.raise_for_status()
+    assert result == f"Error performing search: {failure.value}"
+    assert logs == [
+        {
+            "event": "jina_search_query_failed",
+            "log_level": "error",
+            "error_type": "HTTPStatusError",
+            "status_code": 429,
+            "query_shape": {"chars": len(query), "lines": 1, "triple_backticks": 0, "ascii": False},
+        },
+    ]

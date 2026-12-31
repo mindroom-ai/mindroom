@@ -16,7 +16,7 @@ from mindroom.interactive_models import (
     reaction_key_appearance,
     valid_recommended_key,
 )
-from mindroom.logging_config import get_logger
+from mindroom.logging_config import get_logger, text_shape
 from mindroom.matrix.client_delivery import send_room_event_result
 from mindroom.matrix.message_builder import build_reaction_content
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
@@ -198,15 +198,6 @@ _DEFAULT_QUESTION = "Please choose an option:"
 _INSTRUCTION_TEXT = "React with an emoji or type the number to respond."
 
 
-def _preview_text(text: str) -> str:
-    """Return a compact preview for warning logs."""
-    max_length = 160
-    compact = " ".join(text.split())
-    if len(compact) <= max_length:
-        return compact
-    return f"{compact[: max_length - 3].rstrip()}..."
-
-
 def _normalize_interactive_marker(text: str) -> str:
     """Normalize an interactive fence marker for exact comparisons."""
     return " ".join(text.strip().lower().split())
@@ -296,8 +287,11 @@ def _coerce_interactive_payload(raw_json: str) -> tuple[str, list[dict[str, str]
     except json.JSONDecodeError as exc:
         logger.warning(
             "Interactive JSON parse failed",
-            error=str(exc),
-            preview=_preview_text(raw_json),
+            error_type=type(exc).__name__,
+            line=exc.lineno,
+            column=exc.colno,
+            position=exc.pos,
+            json_shape=text_shape(raw_json),
         )
         return None
 
@@ -305,7 +299,7 @@ def _coerce_interactive_payload(raw_json: str) -> tuple[str, list[dict[str, str]
         logger.warning(
             "Interactive JSON payload must be an object",
             payload_type=type(interactive_data).__name__,
-            preview=_preview_text(raw_json),
+            json_shape=text_shape(raw_json),
         )
         return None
 
@@ -315,7 +309,7 @@ def _coerce_interactive_payload(raw_json: str) -> tuple[str, list[dict[str, str]
         logger.warning(
             "Interactive JSON options must be a list",
             options_type=type(raw_options).__name__,
-            preview=_preview_text(raw_json),
+            json_shape=text_shape(raw_json),
         )
         return None
 
@@ -428,7 +422,7 @@ def _remove_inline_unparsed_interactive_fences(text: str, *, warn_unparsed: bool
     if warn_unparsed:
         logger.warning(
             "Interactive block not parsed",
-            preview=_preview_text(text),
+            response_shape=text_shape(text),
         )
     return cleaned_text.strip()
 
@@ -521,7 +515,7 @@ def parse_and_format_interactive(
         if warn_unparsed and _should_warn_unparsed_interactive(response_text):
             logger.warning(
                 "Interactive block not parsed",
-                preview=_preview_text(response_text),
+                response_shape=text_shape(response_text),
             )
         return _InteractiveResponse(response_text)
 

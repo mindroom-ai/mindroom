@@ -56,7 +56,7 @@ from mindroom.hooks.types import (
 )
 from mindroom.llm.request_context import current_llm_request_log_context
 from mindroom.llm.runs import denial_note_for
-from mindroom.logging_config import get_logger
+from mindroom.logging_config import exception_log_label, get_logger
 from mindroom.oauth.providers import OAuthConnectionRequired, oauth_connection_required_payload
 from mindroom.redaction import REDACTED, redact_issued_tokens
 from mindroom.secret_requests import secret_holder, temporary_secrets
@@ -782,8 +782,8 @@ def _record_failure(
         "tool_call_failed",
         tool_name=tool_name,
         agent_name=resolved_context.agent_name,
-        error_type=type(error).__name__ if summary else failure_record.error_type,
-        error_message=failure_record.error_message,
+        error_type=type(error).__name__,
+        error_message=summary or exception_log_label(error) or type(error).__name__,
         duration_ms=failure_record.duration_ms,
         correlation_id=resolved_context.correlation_id,
         channel=resolved_context.channel,

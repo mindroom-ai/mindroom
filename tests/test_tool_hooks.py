@@ -2827,7 +2827,7 @@ async def test_live_agent_opt_out_keeps_tool_diagnostics_and_unmodified_results(
     assert finished == ["payload result", refusal, error]
     [warning] = [record for record in logs if record["event"] == "tool_call_failed"]
     assert warning["error_type"] == "ValueError"
-    assert ("payload" in str(warning)) == (mode == "inherited")
+    assert "payload" not in str(warning)
     assert not warning.get("exc_info")
 
     flush_tool_call_logs()

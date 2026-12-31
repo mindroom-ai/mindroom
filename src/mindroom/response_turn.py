@@ -48,7 +48,7 @@ from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.llm.messages import wake_prompt_event
 from mindroom.llm.request_context import bind_llm_request_log_context
 from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, RUN_LOOP_STOP_REASON, RunRequirement, RunStatus, ToolExecution
-from mindroom.logging_config import get_logger
+from mindroom.logging_config import exception_log_fields, get_logger
 from mindroom.media_inputs import MediaInputs
 from mindroom.owner_run_options import owner_run_metadata
 from mindroom.run_metadata_keys import (
@@ -1460,5 +1460,5 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
             return
         failure = HandledAttempt(FailedReply(adapter.unexpected_error_text(e), e))
         reply = await _settle_failure(ctx, adapter, sinks, run, continuation, failure, runtime_paths=runtime_paths)
-        logger.exception("Response turn failed", entity=ctx.entity_label)
+        logger.error("Response turn failed", entity=ctx.entity_label, **exception_log_fields(e))  # noqa: TRY400
         yield reply
