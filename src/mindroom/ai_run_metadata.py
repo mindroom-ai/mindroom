@@ -48,7 +48,7 @@ __all__ = [
     "model_payload",
     "prepared_context_tokens_from_metadata",
     "prompt_input_tokens",
-    "reply_cost_usd",
+    "published_run_cost_usd",
     "streaming_ai_run_content",
 ]
 
@@ -215,18 +215,12 @@ def prepared_context_tokens_from_metadata(run_metadata: Mapping[str, Any] | None
     return tokens if isinstance(tokens, int) and not isinstance(tokens, bool) else None
 
 
-def reply_cost_usd(content: Mapping[str, Any] | None, *, completed: bool) -> float | None:
-    """Return the USD cost a reply's AI run metadata reports, or None when the cost is unknown.
-
-    A completed reply publishes its run metadata, which leaves the cost out only when no priced model was used, so its
-    cost is zero then. Another ending, such as a stopped or failed run, can leave usage that no metadata reports.
-    """
+def published_run_cost_usd(content: Mapping[str, Any] | None) -> float | None:
+    """Return the USD amount published in AI run metadata, which may be a partial subtotal."""
     ai_run_metadata = (content or {}).get(AI_RUN_METADATA_KEY)
     cost = ai_run_metadata.get("cost") if isinstance(ai_run_metadata, dict) else None
     usd = cost.get("usd") if isinstance(cost, dict) else None
-    if isinstance(usd, str):
-        return float(usd)
-    return 0.0 if completed else None
+    return float(usd) if isinstance(usd, str) else None
 
 
 def _reply_context_tokens_from_messages(

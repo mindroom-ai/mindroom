@@ -204,11 +204,11 @@ async def read_child_evidence(
         if run is None or not include_predecessor_calls:
             return current
         if tool_evidence is not None:
-            tool_evidence[run_id] = run.tools or []
+            tool_evidence[run_id] = run.editable_tools()
             for prior in predecessor_run_ids(run.metadata) - tool_evidence.keys():
                 earlier = storage.get_run(prior)
                 if earlier is not None and earlier.session_id == session_id:
-                    tool_evidence[prior] = earlier.tools or []
+                    tool_evidence[prior] = earlier.editable_tools()
         calls = read_child_predecessor_calls(storage, run, retry_as=retry_as)
         run.prior_provider_calls = calls
         return Decoded(run, current.complete and calls.complete)
@@ -231,7 +231,7 @@ async def paused_for_approval(child: DelegationChild, config: Config, paths: Run
 
 def confirmation_call_ids(run: RunRecord | None) -> frozenset[str]:
     """Identify calls in the checkpoint that were still waiting for confirmation."""
-    tools = (run.tools or ()) if run is not None else ()
+    tools = run.editable_tools() if run is not None else ()
     return frozenset(tool.tool_call_id for tool in tools if tool.requires_confirmation)
 
 
@@ -336,7 +336,7 @@ async def interrupt_child(  # noqa: C901 - persist the exact run before settling
             response.error = reason
             if budget_stop is not None:
                 record_child_budget_stop(response, "stop", budget_stop, workflow_scope=workflow_budget_stop)
-            for tool in response.tools or ():
+            for tool in response.editable_tools():
                 if (
                     tool.tool_call_id in undispatched_call_ids
                     and tool.requires_confirmation

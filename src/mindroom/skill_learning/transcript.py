@@ -85,7 +85,7 @@ def unreviewed_runs(
 
 def run_called_skill_manage(run: RunRecord) -> bool:
     """Return whether the turn called skill_manage directly or via tool search."""
-    return any(tool.tool_name == "skill_manage" for tool in run.tools or ()) or any(
+    return any(tool.tool_name == "skill_manage" for tool in run.editable_tools()) or any(
         (call.get("function") or {}).get("name") == "skill_manage"
         for message in own_model_messages(run)
         for call in message.tool_calls or ()
@@ -227,10 +227,11 @@ def turn_p3_evidence(
 
 
 def _repeated_tool(failed: RunRecord, following: RunRecord) -> bool:
+    later = following.editable_tools()
     return any(
         (first.tool_name, first.tool_args) == (second.tool_name, second.tool_args)
-        for first in failed.tools or ()
-        for second in following.tools or ()
+        for first in failed.editable_tools()
+        for second in later
     )
 
 

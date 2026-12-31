@@ -34,6 +34,7 @@ from mindroom.egress_broker.secrets import (
     UserServicesUnavailableError,
     delete_egress_document,
     delete_secret,
+    egress_store_write_lock,
     is_personal_target,
     load_egress_document,
     save_egress_document,
@@ -63,6 +64,7 @@ __all__ = [
     "add_user_service",
     "consistent_read",
     "delete_user_service",
+    "edit_user_service",
     "effective_config",
     "inactive_user_services",
     "load_authored_user_service",
@@ -131,8 +133,12 @@ def load_user_services(
     presets do not (`_oauth_hosts_error`), so no OAuth token is resolved or reported for it.
     An unreadable or malformed document raises `UserServicesUnavailableError` when `strict` is set.
     """
+    return _validate_services(_stored_services(manager, target, strict=strict), target)
+
+
+def _validate_services(stored: Mapping[str, object], target: ResolvedWorkerTarget | None) -> dict[str, EgressService]:
     services: dict[str, EgressService] = {}
-    for name, authored in _stored_services(manager, target, strict=strict).items():
+    for name, authored in stored.items():
         try:
             service = _validated(name, authored)
         except ValueError as exc:
@@ -237,9 +243,8 @@ def save_user_service(
     if name in config_services:
         raise UserServiceConflictError(name)
     _check_user_service(service)
-    if service.enabled:
-        _check_service_credentials(service, target, oauth_providers)
-    with _write_lock:
+    _check_service_credentials(service, target, oauth_providers)
+    with egress_store_write_lock:
         stored = _stored_services(manager, target, strict=True)
         new = name not in stored
         if only_new and not new:
@@ -248,12 +253,6 @@ def save_user_service(
         if new and len(stored) >= _MAX_USER_SERVICES:
             msg = f"a scope can have at most {_MAX_USER_SERVICES} services of its own; delete one before adding another"
             raise ValueError(msg)
-        stored[name] = service.authored_model_dump()
-        if _json_size({"services": stored}) > _MAX_DOCUMENT_BYTES:
-            msg = f"a scope's own services can take at most {_MAX_DOCUMENT_BYTES // 1024} KiB together"
-            raise ValueError(msg)
-        if not write:
-            return
 
         def prepare_write() -> None:
             if before_write is not None:
@@ -261,17 +260,66 @@ def save_user_service(
             if new or service.restrict_only or service.oauth_separate_account:
                 delete_secret(manager, target, name)
 
-        try:
+        _save_user_service_entry(manager, target, stored, name, service, write=write, before_write=prepare_write)
+
+
+def edit_user_service[Snapshot](
+    config: EgressBrokerConfig,
+    manager: CredentialsManager,
+    target: ResolvedWorkerTarget,
+    name: str,
+    *,
+    prepare: Callable[[object, EgressService, EgressBrokerConfig], tuple[EgressService, Snapshot]],
+    write: bool,
+) -> Snapshot:
+    """Prepare or replace an existing service from one fresh document read, without touching its key."""
+    if name in config.services:
+        raise UserServiceConflictError(name)
+    with egress_store_write_lock:
+        stored = _stored_services(manager, target)
+        if name not in stored:
+            msg = "Unknown service or not an editable API-key service."
+            raise ValueError(msg)
+        authored = stored[name]
+        old = _validated(name, authored)
+        candidate, snapshot = prepare(authored, old, _merge_services(config, _validate_services(stored, target)))
+        _check_user_service(candidate)
+        _check_service_credentials(candidate, target, ())
+        _save_user_service_entry(manager, target, stored, name, candidate, write=write)
+        return snapshot
+
+
+def _save_user_service_entry(
+    manager: CredentialsManager,
+    target: ResolvedWorkerTarget | None,
+    stored: dict[str, object],
+    name: str,
+    service: EgressService,
+    *,
+    write: bool,
+    before_write: Callable[[], None] | None = None,
+) -> None:
+    stored[name] = service.authored_model_dump()
+    document = {"services": stored}
+    if _json_size(document) > _MAX_DOCUMENT_BYTES:
+        msg = f"a scope's own services can take at most {_MAX_DOCUMENT_BYTES // 1024} KiB together"
+        raise ValueError(msg)
+    if not write:
+        return
+    try:
+        if before_write is None:
+            save_egress_document(manager, target, _USER_SERVICES_CREDENTIAL_SERVICE, document)
+        else:
             save_egress_document(
                 manager,
                 target,
                 _USER_SERVICES_CREDENTIAL_SERVICE,
-                {"services": stored},
-                before_write=prepare_write,
+                document,
+                before_write=before_write,
             )
-        finally:
-            # Dropped even when the write fails: it may have replaced the document before failing.
-            _cache.invalidate()
+    finally:
+        # Dropped even when the write fails: it may have replaced the document before failing.
+        _cache.invalidate()
 
 
 def delete_user_service(
@@ -287,7 +335,7 @@ def delete_user_service(
     the document with it. The key stays when `config_services` has the name: that config service shadows the entry
     and uses the key in this scope.
     """
-    with _write_lock:
+    with egress_store_write_lock:
         stored = _stored_services(manager, target)
         if name not in stored:
             return False
@@ -322,7 +370,7 @@ def add_user_service(
     taken back, which removes only this entry, since no other write could land meanwhile. Raises as
     `save_user_service(only_new=True)` does before adding anything.
     """
-    with _write_lock:
+    with egress_store_write_lock:
         save_user_service(
             manager,
             target,
@@ -343,14 +391,11 @@ def add_user_service(
 
 @contextlib.contextmanager
 def consistent_read() -> Iterator[None]:
-    """Hold off this process's user-service writes while the caller reads a scope's services and keys.
+    """Hold off this process's user-service and API-key writes while the caller reads or updates a scope.
 
-    `save_user_service` and `delete_user_service` write under the same lock, so no service changes while it is held:
-    a key read inside belongs to the definition read inside. Saving a key with `secrets.save_secret` does not take
-    it, since that key is for the service as it is then. Deleting a key only removes a credential and config
-    reloads are trusted, so neither takes it either. This blocks, so callers on an event loop run it in a thread.
+    Config commits are separate. This blocks, so callers on an event loop run it in a thread.
     """
-    with _write_lock:
+    with egress_store_write_lock:
         yield
 
 
@@ -368,14 +413,14 @@ def effective_config(
     generation, cached = _cache.lookup(key, config)
     if cached is not None:
         return cached
-    own = {
-        name: service
-        for name, service in load_user_services(manager, target).items()
-        if service.enabled and name not in config.services
-    }
-    merged = config.model_copy(update={"services": {**config.services, **own}}) if own else config
+    merged = _merge_services(config, load_user_services(manager, target))
     _cache.store(key, generation, config, merged)
     return merged
+
+
+def _merge_services(config: EgressBrokerConfig, services: Mapping[str, EgressService]) -> EgressBrokerConfig:
+    own = {name: service for name, service in services.items() if service.enabled and name not in config.services}
+    return config.model_copy(update={"services": {**config.services, **own}}) if own else config
 
 
 def services_for_agent(services: Mapping[str, EgressService], agent_name: str | None) -> dict[str, EgressService]:
@@ -440,6 +485,8 @@ def _check_service_credentials(
     oauth_providers: Collection[str],
 ) -> None:
     """Require current credential policy for every activation, but never prevent switching a service off."""
+    if not service.enabled:
+        return
     for variable, value in service.placeholder_env.items():
         if error := _placeholder_error(variable, value):
             raise ValueError(error)
@@ -629,7 +676,3 @@ class _EffectiveConfigCache:
 
 
 _cache = _EffectiveConfigCache()
-# Serializes read-modify-write of the services documents in this process, so concurrent saves lose nothing;
-# `consistent_read` holds it too, so the broker checks a routed service and reads its key in one state. Reentrant, so
-# `add_user_service` holds it across its own save, key, and take-back.
-_write_lock = threading.RLock()

@@ -14,6 +14,7 @@ from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE
 from mindroom.api import run_approvals, run_service
 from mindroom.api.app_state import app_state
 from mindroom.api.run_service import RunService
+from mindroom.budgets.monitor import BudgetMonitor, budget_model
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
@@ -165,11 +166,15 @@ async def test_service_shutdown_leaves_run_and_restart_carries_cost(
     config = run_config()
     if not priced:
         config.models["default"].pricing = None
-    async with api_run_runtime(tmp_path, paths, config=config) as (app, store, original):
+    config.budgets = BudgetsConfig(fallback_model="default")
+    monitor = BudgetMonitor(paths, lambda: config)
+    set_month_spend(monitor, {})
+    app = openai_compat_app(paths, budget_monitor=monitor)
+    async with api_run_runtime(tmp_path, paths, app=app, config=config) as (app, store, original):
         resumed = RunService(app, paths, store.api_runs)
         with registered_probe_tools():
             await original.start()
-            row, _ = await original.submit("caller", None, None, "general", "Read the note")
+            row, _ = await original.submit(PERSON, PERSON, None, "general", "Read the note")
             await asyncio.wait_for(held.wait(), 8)
             await original.close()
             stopped = await store.api_runs.get(row.id, row.caller)
@@ -181,6 +186,8 @@ async def test_service_shutdown_leaves_run_and_restart_carries_cost(
             ended = await wait_ended(store.api_runs, row)
             assert ended.state == "completed", ended.error
             assert ended.restarts == 1
+            assert monitor._wake.is_set()
+            assert monitor._spend_usd(PERSON) == 0.0
             assert ended.output == "I will read it.\n\nAll done."
             assert ended.cost_usd == (pytest.approx(0.0004) if priced else None)
             events = await store.api_runs.events(row.id, 0)
@@ -324,8 +331,11 @@ async def test_a_refused_final_write_settles_the_run_as_failed(tmp_path: Path, m
     """A terminal row rejected by the journal does not leave a taskless running row."""
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
     install_model_providers(monkeypatch, {"default": ScriptedModel([answer("Done")])})
-    app = openai_compat_app(paths)
-    publish_api_config(app, run_config())
+    config = run_config()
+    config.budgets = BudgetsConfig(fallback_model="default")
+    monitor = BudgetMonitor(paths, lambda: config)
+    app = openai_compat_app(paths, budget_monitor=monitor)
+    publish_api_config(app, config)
     store = EventJournalStore.open_sqlite(tmp_path / "journal.sqlite3")
     service = RunService(app, paths, store.api_runs)
     end = ApiRunStore.end
@@ -347,7 +357,7 @@ async def test_a_refused_final_write_settles_the_run_as_failed(tmp_path: Path, m
     monkeypatch.setattr(ApiRunStore, "end", refuse_completion)
     try:
         await service.start()
-        row, _ = await service.submit("caller", None, "key", "general", "Work")
+        row, _ = await service.submit(PERSON, PERSON, "key", "general", "Work")
         live = service.live(row.id)
         assert live is not None
         await asyncio.wait_for(live.task, 10)
@@ -355,6 +365,7 @@ async def test_a_refused_final_write_settles_the_run_as_failed(tmp_path: Path, m
         assert ended is not None
         assert ended.state == "failed"
         assert ended.error == "Could not save the run result"
+        assert monitor._wake.is_set()
     finally:
         await service.close()
         await store.close()
@@ -862,6 +873,41 @@ async def test_paused_run_obeys_new_budget(tmp_path: Path, monkeypatch: pytest.M
             assert ended.output == "Done", ended.error
             assert (len(primary.requests), len(fallback.requests)) == (1, 1)
             assert ended.cost_usd == pytest.approx(0.00086)
+
+
+@pytest.mark.asyncio
+async def test_run_finishing_after_approval_recounts_both_legs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Spend counted during the pause is replaced, not added to the final turn cost."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
+    config = gated_run_config()
+    config.models["fallback"] = ModelConfig(provider="ollama", id="fallback")
+    config.budgets = BudgetsConfig(monthly_limit_usd=0.75, fallback_model="fallback")
+    model = ScriptedModel(
+        [
+            calls(tool_call("read_file", "a", path="note"), metrics=usage(375_000, 0)),
+            answer("Done", usage(125_000, 0)),
+        ],
+        identity=IDENTITY,
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    monitor = BudgetMonitor(paths, lambda: config)
+    app = openai_compat_app(paths, budget_monitor=monitor)
+    async with api_run_runtime(tmp_path, paths, app=app, config=config) as (_, _, service):
+        with registered_probe_tools():
+            await service.start()
+            row, _ = await service.submit(PERSON, PERSON, None, "general", "Read the note")
+            (call,) = await wait_approvals(service.store, row)
+            await monitor._scan(requested=False)
+            assert monitor._spend_usd(PERSON) == pytest.approx(0.375)
+            assert await service.decide(row, call["approval_id"], "approved", None) == "accepted"
+            ended = await wait_ended(service.store, row)
+            assert ended.state == "completed", ended.error
+            assert ended.cost_usd == pytest.approx(0.50)
+            assert monitor._spend_usd(PERSON) == pytest.approx(0.375)
+            assert budget_model(config, paths, monitor, PERSON, "default") == "default"
+            assert monitor._wake.is_set()
+            await monitor._scan(requested=True)
+            assert monitor._spend_usd(PERSON) == pytest.approx(0.50)
 
 
 class _ConfirmingTool(Toolkit):

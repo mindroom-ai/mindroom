@@ -332,6 +332,7 @@ _._validate_bounded_json  # Pydantic model validator (src/mindroom/agent_cli/pro
 
 _._execute_query  # AgentQL page query methods call this override (src/mindroom/tools/agentql.py)
 _.membership_ts  # _SharedWith dataclass equality field (src/mindroom/matrix_rtc/frame_keys.py)
+_.candidate_effective  # _EditSnapshot dataclass equality field (src/mindroom/custom_tools/egress_credentials.py)
 _.validate_type_requirements  # Pydantic model validator (src/mindroom/config/egress_broker.py)
 _.validate_path_prefix  # Pydantic field validator (src/mindroom/config/egress_broker.py)
 _.validate_placeholder_env  # Pydantic field validator (src/mindroom/config/egress_broker.py)

@@ -26,7 +26,6 @@ from pydantic import BaseModel, Field, StrictStr, TypeAdapter
 from starlette.background import BackgroundTask
 
 from mindroom.ai import AIStreamChunk, ai_response, stream_agent_response
-from mindroom.ai_run_metadata import reply_cost_usd
 from mindroom.api import config_lifecycle
 from mindroom.api.app_state import app_state
 from mindroom.api.open_access import open_access_rejection
@@ -86,6 +85,7 @@ from mindroom.tool_system.runtime_context import (
 )
 from mindroom.tool_system.worker_routing import build_tool_execution_identity
 from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
+from mindroom.usage.turn import own_turn_budget_cost_usd
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Iterator, Sequence
@@ -99,6 +99,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
+    from mindroom.response_turn import CompletedAttempt
     from mindroom.teams.runtime import TeamRunEvent
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -559,6 +560,7 @@ async def chat_completions(
     authorization: Annotated[str | None, Header()] = None,
 ) -> JSONResponse | StreamingResponse:
     """Create a chat completion (non-streaming or streaming)."""
+    cost = _CompletionCost()
     runtime_paths = config_lifecycle.bind_current_request_snapshot(request).runtime_paths
     caller = authenticate_request(request, authorization, runtime_paths)
     if isinstance(caller, JSONResponse):
@@ -589,6 +591,7 @@ async def chat_completions(
             authority,
             activity,
             session_namespace=caller.session_namespace,
+            cost=cost,
         )
     if isinstance(response, StreamingResponse):
         body_iterator = response.body_iterator
@@ -610,6 +613,7 @@ async def _chat_completions(
     activity: ActiveResponseIdentity,
     *,
     session_namespace: str,
+    cost: _CompletionCost,
 ) -> JSONResponse | StreamingResponse:
     """Execute a completion inside its authenticated requester boundary."""
     # Resolve auto-routing if model is "auto"
@@ -647,7 +651,6 @@ async def _chat_completions(
     )
     execution_identity = api_execution_identity(agent_name, requester_id, session_id, runtime_paths)
     runtime = app_state(request.app).runtime
-    cost = _CompletionCost()
     completion_lock = _openai_completion_lock(
         runtime_paths=runtime_paths,
         agent_name=agent_name,
@@ -776,7 +779,8 @@ async def _non_stream_completion(
     """Handle non-streaming chat completion: the streamed turn, collected into one answer."""
     agent_name, session_id = turn.entity_label, turn.session_id
     result = await ai_response(replace(turn, show_tool_calls=False), runtime_paths, config)
-    cost.usd = reply_cost_usd(result.run_metadata, completed=result.completed is not None)
+    if result.completed is not None:
+        cost.usd = own_turn_budget_cost_usd(result.completed.record, config)
     failed = result.failed
 
     # A failed turn completes no attempt, also when it failed after part of its answer, which its text then holds. One
@@ -829,7 +833,7 @@ async def _stream_completion(  # noqa: C901, PLR0915
 ) -> StreamingResponse | JSONResponse:
     """Handle streaming chat completion via SSE."""
     agent_name, session_id = turn.entity_label, turn.session_id
-    run_metadata: dict[str, Any] = {}
+    completed: list[CompletedAttempt] = []
     stream = cast(
         "AsyncGenerator[AIStreamChunk]",
         context_bound_async_stream(
@@ -838,7 +842,7 @@ async def _stream_completion(  # noqa: C901, PLR0915
                 turn,
                 runtime_paths,
                 config,
-                sinks=TurnSinks(run_metadata_collector=run_metadata),
+                sinks=TurnSinks(on_completed=completed.append),
             ),
         ),
     )
@@ -913,7 +917,9 @@ async def _stream_completion(  # noqa: C901, PLR0915
             stream_completed = failure_body is None
         finally:
             await stream.aclose()
-            cost.usd = reply_cost_usd(run_metadata, completed=stream_completed)
+            cost.usd = (
+                own_turn_budget_cost_usd(completed[-1].record, config) if stream_completed and completed else None
+            )
 
     response = OpenAIStreamingResponse(
         event_generator(),
@@ -945,9 +951,8 @@ async def _non_stream_team_completion(
     except Exception as exc:
         logger.error("Team execution failed", team=team_name, **exception_log_fields(exc))  # noqa: TRY400
         return error_response(500, "Team execution failed", error_type="server_error")
-    finally:
-        cost.usd = detached_team_cost_usd(records.record, config)
     record = records.terminal(team_name)
+    cost.usd = detached_team_cost_usd(record, config)
     # The leader's answer, the text a streamed team completion sends; members' text reaches the client through it. A
     # failed team run raises above after it hands over its record, so this one's text is never a failure's.
     response_text = record.handover_content or ""
@@ -1039,7 +1044,7 @@ async def _stream_team_completion(  # noqa: C901
             stream_completed = not failed
         finally:
             await stream.aclose()
-            cost.usd = detached_team_cost_usd(records.record, config)
+            cost.usd = detached_team_cost_usd(records.record, config) if stream_completed else None
 
     response = OpenAIStreamingResponse(
         _event_generator(),

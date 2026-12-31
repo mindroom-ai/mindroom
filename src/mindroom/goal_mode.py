@@ -8,6 +8,7 @@ from types import MethodType
 from typing import TYPE_CHECKING, Any
 
 from mindroom.goal_rules import MAX_OBJECTIVE, Outcome, goal_start_error, recorded_goal_status
+from mindroom.llm.runs import SettledTool
 from mindroom.run_metadata_keys import OWNER_RUN_METADATA_KEY
 from mindroom.tool_system.owner_tools import OwnerToolOffer
 from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction, ToolGate, ToolOutcome
@@ -56,7 +57,8 @@ def observed_goal_owner(record: AnyRunRecord) -> Mapping[str, Any] | None:
     if owner.get("fulfilled") is not True:
         for tool in reversed(record.tools or ()):
             if tool.owner_run_option == "goal" and tool.is_error is False:
-                status = recorded_goal_status((tool.tool_args or {}).get("status"))
+                execution = tool.editable() if isinstance(tool, SettledTool) else tool
+                status = recorded_goal_status((execution.tool_args or {}).get("status"))
                 return {**owner, "fulfilled": True, "goal_status": status}
     return owner
 

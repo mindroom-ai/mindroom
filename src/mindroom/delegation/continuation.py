@@ -469,7 +469,7 @@ def checkpoint_tool_trace(run: RunRecord, config: Config) -> list[ToolTraceEntry
     """Read bounded tool previews even when history limits leave a cut-short run's calls out."""
     preview_limits = config.defaults.tool_trace_preview.to_limits()
     entries = []
-    for tool in run.tools or ():
+    for tool in run.editable_tools():
         entry = format_tool_completed_event(tool.call, preview_limits=preview_limits)
         kind = "tool_call_started" if tool.result == INTERRUPTED_CALL_RESULT else entry.type
         entries.append(replace(entry, call=None, type=kind))

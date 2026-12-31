@@ -63,6 +63,23 @@ Container image reference; call with (dict "root" $ "image" .Values.<component>.
 {{- printf "%s-auth" (include "mindroom-matrixrtc.fullname" .) -}}
 {{- end -}}
 
+{{- define "mindroom-matrixrtc.issuerLoopbackPort" -}}
+8081
+{{- end -}}
+
+{{/* The auth Service targets the container that serves HTTP and reports readiness. */}}
+{{- define "mindroom-matrixrtc.authHTTP" -}}
+ports:
+  - name: http
+    containerPort: {{ .Values.auth.port }}
+    protocol: TCP
+readinessProbe:
+  httpGet:
+    path: /healthz
+    port: http
+  periodSeconds: 10
+{{- end -}}
+
 {{/*
 Rendered LiveKit config.yaml.
 API keys stay out of the ConfigMap; LiveKit reads them from the LIVEKIT_KEYS environment variable.

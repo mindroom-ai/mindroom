@@ -34,7 +34,6 @@ from mindroom.api.egress_status import (
     ADMIN_KEY_REFUSAL,
     AgentKeysScope,
     AuditLogsResponse,
-    EgressRuleSummary,
     EgressSourceStatus,
     GitHubAppRepositories,
     OAuthReuseRequest,
@@ -53,7 +52,6 @@ from mindroom.api.egress_status import (
     require_access_offered,
     require_egress_broker_enabled,
     resolve_agent_keys_scope,
-    rule_summaries,
     service_oauth_provider,
 )
 from mindroom.config.egress_broker import EgressService
@@ -64,6 +62,7 @@ from mindroom.egress_broker.agent_scope import EgressAgentScope, egress_agent_sc
 from mindroom.egress_broker.key_access import egress_key_access
 from mindroom.egress_broker.oauth_reuse import set_oauth_reuse
 from mindroom.egress_broker.oauth_source import broker_credential_context
+from mindroom.egress_broker.rule_summaries import EgressRuleSummary, rule_summaries
 from mindroom.egress_broker.secrets import UserServicesUnavailableError, delete_secret, save_secret
 from mindroom.egress_broker.service import active_audit_log
 from mindroom.egress_broker.user_services import (

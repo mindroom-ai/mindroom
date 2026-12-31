@@ -493,12 +493,13 @@ See [Memory System](https://docs.mindroom.chat/memory/).
 
 # Getting Started
 
-This page installs MindRoom and gets a first agent answering in chat.
+This page installs MindRoom and gets a first agent answering in chat or over HTTP.
 Pick one setup:
 
 | Setup | Use when |
 | --- | --- |
 | [Your computer + MindRoom Chat](#recommended-your-computer-mindroom-chat) (recommended) | You want the simplest start: MindRoom runs on your computer, and Matrix and the chat app are hosted at `mindroom.chat` |
+| [Local HTTP API](https://docs.mindroom.chat/cli/#api-without-matrix) | You want to run MindRoom without a Matrix account; see [OpenAI-compatible authentication and example requests](https://docs.mindroom.chat/openai-api/#setup) |
 | [macOS app](https://docs.mindroom.chat/installation/macos-app/) | You want a native app that runs your agents on an Apple silicon Mac, including one-click local models |
 | [Full stack Docker Compose](#full-stack-docker-compose) | You want everything on your own machine: dashboard, Matrix homeserver, and chat app |
 | [Agent-managed NixOS container](#advanced-agent-managed-nixos-container) | You want an agent to manage its own persistent machine while the host controls what it can see |
@@ -8649,11 +8650,13 @@ Live cost displays can mark such spend as partial if the combined prompt tokens 
 Reasoning and thinking tokens are charged at the output price.
 Audio tokens count at the model's text prices.
 Internal work with no requester (`system:internal`) and usage without a date or requester are not charged.
-A completed agent or team reply's cost counts as soon as the reply finishes, in chat and on the [OpenAI-compatible API](https://docs.mindroom.chat/openai-api/).
-Composer edits (`composer_edit`) also count toward the requester's cap immediately when the provider reports usage, including on model refusals.
-A reply that is stopped, fails, or finishes after a tool approval counts once spend is recounted from recorded usage, which such a reply starts soon after it ends.
+A completed agent or team reply with a known cost usually counts as soon as it finishes, on the [OpenAI-compatible API](https://docs.mindroom.chat/openai-api/) and in chat even when an answer is withheld.
+A reply that stops, fails, resumes after approval or restart, overlaps a recount, or has incomplete cost details counts once spend is recounted from recorded usage soon after it ends.
+A composer edit (`composer_edit`) with complete cost details counts immediately, even on a model refusal, unless it overlaps a recount.
+Composer edits that overlap a recount or have incomplete cost details count once spend is recounted from recorded usage.
+If a requested recount fails or encounters a busy database, MindRoom retries it after a delay rather than waiting for the next scheduled recount.
 Other usage, such as delegated agents, voice calls, and other helper work, counts at the next recount: at startup, about every six hours, when the month starts, when budgets are turned on, and after a config change that adds or removes agents or teams, makes an agent private or shared, or changes model prices, bot accounts, the internal user, or bridge aliases.
-A reply that already started finishes on its model, so the reply that reaches the cap still uses its model and the user's next reply uses the fallback.
+A reply that already started finishes on its model; once the spend reaches the cap, subsequent replies use the fallback.
 
 ## Over-Budget Replies
 
@@ -21610,7 +21613,17 @@ A shared Google service account (`GOOGLE_SERVICE_ACCOUNT_FILE`) is never injecte
 On the shared static runner, including the hosted `static_runner` sidecar, a scoped call's broker token, valid for the token TTL, lives in a process shared with other users' calls, consistent with the static runner not being an isolation boundary; use dedicated `user` or `user_agent` workers on `private` agents when requesters must not be able to use each other's brokered credentials (see [Shared workspaces on non-private agents](https://docs.mindroom.chat/deployment/egress-broker/#shared-workspaces-on-non-private-agents)), because a dedicated `shared` or unscoped worker also runs every requester's commands in one sandbox.
 Only administrators and an agent's credential managers can change the keys, services, account connection, and account opt-in of a shared or unscoped agent.
 Besides the Agent Keys pages, the requester can set a key through an agent's secret request card in MindRoom Chat over direct HTTPS or device-pinned inline Matrix Olm, under the same rule and only for the scope and service the card names.
-An agent can also propose changing a personal user-authored API-key service's `display_name`, `description`, or `restrict_to_rules` on an explicit-confirmation approval card, without reading or replacing its key or rules.
+A human requester who can manage a personal or named shared Agent Keys store may approve a single rule edit on a user-authored API-key service; unscoped stores are not editable in chat.
+The room can read the exact changed destinations and authentication mechanisms on the card, but not key values, basic usernames, custom templates, or unrelated rules.
+Only the requester's explicit approval counts, and the edit is refused if their authority, the service, or the key file's identity changes while they decide.
+Numbered rule discovery requires the exact named lookup grant from a managed conversation; ordinary credential status does not require this grant.
+Named rule discovery and both edit checks require the bot’s applied policy and the editor and broker’s published policy to agree on the requester and store and authorize the operation.
+If no valid policy is published, discovery and edits are unavailable.
+The final save holds the bot's config update lock through the offloaded check and write, even if the tool is cancelled, and refuses rather than waiting if a reload holds it.
+Under that lock, the final check takes the store, API publication, and applicable roster locks in that order, reading bot policy only once the API policy is pinned.
+No lock is held while waiting for the requester.
+Use the Agent Keys page if the old or new rule overlaps another active rule, or if the edit may change the store's host or port restriction coverage where an operator rule can select a credential.
+Label and restriction edits remain personal-only, and no edit reads or replaces a key.
 The credential managers of one key scope, and of all unscoped agents, can change each other's keys and services (see [Egress Broker Design Decisions](https://docs.mindroom.chat/architecture/egress-broker-design/#secrets-and-identity)).
 Users can define egress services of their own, which apply only to their own scope, route only that scope's keys and accounts, never widen the administrator's policy, and cannot take a config service's name or set `oauth_on_shared_workers`, `admin_key`, `agents`, or `github_app`.
 A `github_app` service's tokens are minted in the primary from the App private key named by a stored credential, which the primary reads and workers never see; the tokens cover only the listed repositories, and GitHub enforces that scope.
@@ -27091,25 +27104,28 @@ For runs that continue after the client disconnects or the server restarts, use 
 
 ### 1. Choose authentication
 
-Add one of these to `.env`:
+For a fresh API-only setup, [start MindRoom on loopback](https://docs.mindroom.chat/cli/#api-without-matrix) to generate `~/.mindroom-api/.env`, then stop it with Ctrl+C.
+For other direct installs, use the `.env` beside your `config.yaml` (`~/.mindroom/.env` on a default fresh install).
+For a container, pass the setting in the [container environment](https://docs.mindroom.chat/deployment/docker/#environment-variables).
+Set one of the following, keeping any existing settings in `.env`:
 
 ```bash
 # Require API keys (recommended)
 OPENAI_COMPAT_API_KEYS=sk-my-secret-key-1,sk-my-secret-key-2
 
-# Or allow unauthenticated access (local development only)
+# Or allow unauthenticated access
 OPENAI_COMPAT_ALLOW_UNAUTHENTICATED=true
 ```
 
 With neither set, every `/v1` request returns 401.
+Use unauthenticated access only for development with a loopback listener.
 Unauthenticated access answers only requests addressed to allowed host names and refuses cross-site browser requests; see [Unauthenticated dashboard host names](https://docs.mindroom.chat/authorization/#unauthenticated-dashboard-host-names).
-A client that reaches an unauthenticated `/v1` by another host name, such as LibreChat in Docker using `http://host.docker.internal:8765/v1`, needs that name in `MINDROOM_DASHBOARD_ALLOWED_HOSTS`; with `OPENAI_COMPAT_API_KEYS` set, any host name works.
 
 ### 2. Start MindRoom
 
-```bash
-uv run mindroom run
-```
+For the API-only quickstart, run the [same loopback command](https://docs.mindroom.chat/cli/#api-without-matrix) again; otherwise, use the startup instructions for [your deployment](https://docs.mindroom.chat/deployment/).
+Restart a direct install if MindRoom was already running when you edited `.env`.
+If you changed the environment passed to a running container, recreate the container to apply it.
 
 The API is served by the bundled dashboard/API server at `http://localhost:8765/v1/`; change the port with `--api-port`, and note that `--no-api` turns the API off.
 
@@ -27123,41 +27139,52 @@ The API is served by the bundled dashboard/API server at `http://localhost:8765/
 # List available models
 curl -H "Authorization: Bearer sk-my-secret-key-1" \
   http://localhost:8765/v1/models
+```
 
+Use an `id` returned by `/v1/models` as the `model` in your requests; the starter agent's ID is `mind`.
+
+```bash
 # Chat (non-streaming)
 curl -H "Authorization: Bearer sk-my-secret-key-1" \
   -H "Content-Type: application/json" \
-  -d '{"model":"general","messages":[{"role":"user","content":"Hello"}]}' \
+  -d '{"model":"mind","messages":[{"role":"user","content":"Hello"}]}' \
   http://localhost:8765/v1/chat/completions
 
 # Chat (streaming)
 curl -N -H "Authorization: Bearer sk-my-secret-key-1" \
   -H "Content-Type: application/json" \
-  -d '{"model":"general","messages":[{"role":"user","content":"Hello"}],"stream":true}' \
+  -d '{"model":"mind","messages":[{"role":"user","content":"Hello"}],"stream":true}' \
   http://localhost:8765/v1/chat/completions
 ```
 
 ## Client Configuration
 
-Any OpenAI-compatible client works: set the base URL to `http://localhost:8765/v1` and the API key to one of `OPENAI_COMPAT_API_KEYS`.
+The examples use `http://localhost:8765/v1` for a client on the same host as MindRoom's loopback listener.
+For a client on a separate network, such as a Docker container on a bridge network, require API keys and use a MindRoom address reachable from that client.
+Changing the URL or supplying a key does not make a loopback-only listener reachable from another network.
+
+The built-in listener serves plain HTTP; a bearer key authenticates requests but does not encrypt them.
+Across networks, use HTTPS, for example through a reverse proxy that terminates TLS.
+When using API keys, set the client's key to one of your `OPENAI_COMPAT_API_KEYS`.
 MindRoom implements `GET /v1/models` and `POST /v1/chat/completions`.
 
 ### LibreChat
 
+Set `MINDROOM_OPENAI_API_KEY` in LibreChat's environment to one of your `OPENAI_COMPAT_API_KEYS`.
 Add to `librechat.yaml`:
 
 ```yaml
 endpoints:
   custom:
     - name: "MindRoom"
-      apiKey: "${MINDROOM_API_KEY}"
+      apiKey: "${MINDROOM_OPENAI_API_KEY}"
       baseURL: "http://localhost:8765/v1"
       models:
-        default: ["general"]
+        default: ["mind"]
         fetch: true
       modelDisplayLabel: "MindRoom"
       titleConvo: true
-      titleModel: "general"
+      titleModel: "mind"
       dropParams: ["stop", "frequency_penalty", "presence_penalty", "top_p"]
       headers:
         X-Session-Id: "{{LIBRECHAT_BODY_CONVERSATIONID}}"
@@ -27289,12 +27316,13 @@ A final `finish_reason: stop` and `[DONE]` mark the end of the stream, not proof
 # Run API
 
 Use the Run API to start one agent without a Matrix room and follow its work from a separate connection.
-Start `mindroom run --no-matrix` if you do not have a Matrix server, and use the same [bearer keys and requester mappings](https://docs.mindroom.chat/openai-api/) as for chat completions.
+If you do not have a Matrix server, follow [API without Matrix](https://docs.mindroom.chat/cli/#api-without-matrix).
+Use the same [bearer keys and requester mappings](https://docs.mindroom.chat/openai-api/) as for chat completions.
 Choose an agent offered by `/v1/models`; teams and `auto` are not supported.
 
 | Request | What it does |
 | --- | --- |
-| `POST /v1/runs` with `{"agent":"general","input":"Review this change"}` | Starts the run and returns it with `202 Accepted`. |
+| `POST /v1/runs` with `{"agent":"mind","input":"Review this change"}` | Starts the run and returns it with `202 Accepted`. |
 | `GET /v1/runs/{id}` | Returns the state, pending `approvals`, answer or error, known cost in USD, restart count, and last event number. |
 | `GET /v1/runs/{id}/events` | Replays stored events and follows new ones until the run ends. |
 | `POST /v1/runs/{id}/cancel` | Stops further work on the run; repeating it is safe and does not change an ended run. |
@@ -30539,7 +30567,7 @@ agents:
       - egress_credentials
 ```
 
-`list_egress_credentials` takes no arguments and returns JSON:
+`list_egress_credentials` without arguments returns the service list as JSON:
 
 ```json
 {
@@ -30580,13 +30608,24 @@ agents:
 
 ### Asking in chat
 
-For a personal user-authored API-key service, an agent can call `edit_egress_service(service, edit_service={...})` to propose changing `display_name`, `description`, or `restrict_to_rules`.
-Edits to `display_name` and `description` can share one approval card, but changing `restrict_to_rules` requires its own card.
-The approval card shows exactly what changes; the tool saves only after the requester approves and the service is still unchanged.
-It never reads or replaces the key or changes its destinations.
+Ask your agent to use `edit_egress_service` to add, update, or remove one rule of a user-authored API-key service you manage in a personal or named shared store without re-entering the key.
+In a managed conversation, `list_egress_credentials(rules_for=...)` shows the numbered rules for a service you manage only when the bot and published policy both grant that lookup.
+Calls without a managed conversation grant can still list ordinary credential status but cannot look up numbered rules.
+For example, ask it to add `/v1/decisions` on a host already used by the service when the existing rules cover other paths.
+The approval card shows where and how the rule permits the broker to send the key, subject to administrator policy.
+The requester must approve each change, even inside an auto-approve window.
+For a personal service, the agent can also propose changing its display name and description together, or its path restriction on a separate card.
+The edit never reads or replaces the key.
 The tool returns `saved` when it applies the edit, `declined` when the requester denies it or the card times out, and `error` for other refusals or failures.
-Turning off `restrict_to_rules` can let other traffic to the same hosts pass; operator restrictions still apply.
-Use the Agent Keys page for other edits or when the chat call cannot run as a managed conversation job.
+Changing a rule can change which paths the store allows on matching hosts and ports, even when another service in that store sets the restriction.
+Turning off `restrict_to_rules` can let other traffic to the same hosts pass.
+Administrator restrictions still apply, so an approved rule on a different path of a restricted host may not let any request through.
+Use the Agent Keys page for changes that cannot be shown safely in chat, such as a rule with a basic username or custom authentication template.
+Use the page also if the rule's old or new destination overlaps another active rule, since a single-rule card cannot show which rule would take precedence for every matching request.
+Use the page also when the edit may change which hosts or ports the store restricts where an operator rule can select a credential, even if the paths are disjoint.
+If the key or service changed while the card was open, make a fresh request.
+If a config update is already in progress when you approve, the edit is not saved; use the page or make a fresh request after the update.
+If configuration is unavailable, retry after the administrator restores valid configuration.
 
 For a missing key, the agent calls `request_secret` with a `service` (a name from `list_egress_credentials`) and a `reason`, and waits for the answer.
 It can also give the `url` of the page where the user gets or creates the key and a `placeholder` for the empty field.
@@ -32959,9 +32998,23 @@ If MindRoom cannot write a required key there, make `.env` writable, supply a ke
 
 ### API without Matrix
 
-Run `mindroom run --no-matrix` to serve [the OpenAI-compatible API](https://docs.mindroom.chat/configuration/#dashboard-and-api) without pairing, bot accounts, or rooms.
-Give this mode a `--storage-path` of its own: it refuses a storage that holds Matrix accounts, and `mindroom run` with its default password accounts cannot start on a storage this mode used.
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/) for `uvx`, or omit `uvx` if `mindroom` is already on your PATH.
+Use a fresh `~/.mindroom-api/` directory so the API-only setup does not share config or storage with MindRoom Chat.
+Let MindRoom create `.env` on first run so it can generate the storage encryption key.
+On Unix, run `umask 077` in that terminal before launching to keep the new directory owner-only.
+If `MINDROOM_STORAGE_PATH` is exported, unset it before launch or pass `--storage-path` with a separate directory, since the export overrides the default storage path.
+For interactive setup, run the command in a terminal and choose a model provider.
+
+```bash
+uvx mindroom run --no-matrix --api-host 127.0.0.1 --config ~/.mindroom-api/config.yaml
+```
+
+Its default storage is `mindroom_data/` beside `config.yaml` and the private `.env` in `~/.mindroom-api/`.
+After the first interactive startup, stop MindRoom with Ctrl+C, [configure API authentication](https://docs.mindroom.chat/openai-api/#1-choose-authentication) in the generated `.env`, then run the same command again.
+For unattended runs, keep the options above, pass [`--provider`](https://docs.mindroom.chat/getting-started/#set-up-from-a-script-or-service), and supply `OPENAI_COMPAT_API_KEYS` and any required provider variables in the process environment on every launch without editing `.env`.
 This mode requires the API and cannot be installed with `--service`.
+See [Verify the API](https://docs.mindroom.chat/openai-api/#3-verify) to send a request.
+To switch to MindRoom Chat, stop the API, unset `MINDROOM_CONFIG_PATH` and `MINDROOM_STORAGE_PATH`, then follow the [MindRoom Chat setup](https://docs.mindroom.chat/getting-started/#recommended-your-computer-mindroom-chat) from a directory outside `~/.mindroom-api/` that has no `config.yaml`.
 
 ### Debug logging
 

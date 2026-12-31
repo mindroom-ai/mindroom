@@ -7,7 +7,7 @@ from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.budgets.pricing import model_prices
-from mindroom.llm.runs import PROVIDER_CALLS_INCOMPLETE, TeamRunRecord
+from mindroom.llm.runs import PROVIDER_CALLS_INCOMPLETE, RunStatus, TeamRunRecord
 from mindroom.llm.usage import Decoded, RunMetrics, team_run_usage
 from mindroom.providers.identity import model_identity
 from mindroom.run_metadata_keys import (
@@ -34,6 +34,7 @@ __all__ = [
     "dispatch_order",
     "merge_by_key",
     "merge_usage",
+    "own_turn_budget_cost_usd",
     "predecessor_run_ids",
     "prior_usage_by_run",
     "project_turn_usage",
@@ -164,6 +165,14 @@ def project_turn_usage(
     )
     elapsed = live_elapsed_seconds if live_elapsed_seconds is not None else (metrics.duration if metrics else None)
     return TurnUsage(metrics, elapsed, cost, unknown, tuple(sorted(calls, key=dispatch_order)))
+
+
+def own_turn_budget_cost_usd(record: AnyRunRecord | None, config: Config) -> float | None:
+    """Return exact spend for a completed turn's own usage, excluding delegated work, or None for a recount."""
+    if record is None or record.status is not RunStatus.completed:
+        return None
+    usage = project_turn_usage(record, config, scope="turn", unpriced_as_zero=True)
+    return None if usage.cost_unknown else (usage.cost_usd or 0.0)
 
 
 def dispatch_order(call: ProviderCall) -> tuple[float, str]:

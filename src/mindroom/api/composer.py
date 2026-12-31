@@ -230,10 +230,11 @@ class _Editor:
                 model_id=usage.model,
                 prices=model_prices(config),
                 requests=usage.requests,
+                unpriced_as_zero=True,
             )
             monitor.response_finished(
                 self.requester_id,
-                0.0 if cost is None and calls and not unknown else cost,
+                None if unknown else (0.0 if cost is None and calls else cost),
                 started_at,
             )
 

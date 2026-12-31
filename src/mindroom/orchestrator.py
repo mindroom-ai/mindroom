@@ -148,7 +148,12 @@ from .orchestration.agent_state_migration import agent_state_prerequisites_error
 from .orchestration.api_only import apply_api_only_config, require_offline_storage
 from .orchestration.call_transcripts_runtime import CallTranscriptsRuntimeCoordinator
 from .orchestration.computer_runtime import ComputerRuntimeCoordinator
-from .orchestration.config_lifecycle import ConfigReloadLifecycle, load_published_config, load_startup_config
+from .orchestration.config_lifecycle import (
+    ConfigReloadLifecycle,
+    hold_published_config,
+    load_published_config,
+    load_startup_config,
+)
 from .orchestration.config_updates import (
     catalog_change_restarts,
     catalog_refresh_restarts,
@@ -198,7 +203,7 @@ from .thread_export.workspace_sync import WorkspaceThreadExportDeps, WorkspaceTh
 if TYPE_CHECKING:
     import socket
     from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
-    from contextlib import AbstractAsyncContextManager
+    from contextlib import AbstractAsyncContextManager, AbstractContextManager
     from pathlib import Path
     from types import FrameType
 
@@ -211,6 +216,8 @@ if TYPE_CHECKING:
     from mindroom.event_journal.views import ApprovalDeliveryView
     from mindroom.matrix.users import AgentMatrixUser
     from mindroom.storage_format import VolumeFormatStatus
+    from mindroom.tool_jobs.execution_authority import JobCall
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
     from .config.main import Config
     from .constants import RuntimePaths
@@ -402,6 +409,7 @@ class _MultiAgentOrchestrator:
     _incoming_reload_config: Config | None = field(default=None, init=False, repr=False)
     _mcp_manager: MCPServerManager | None = field(default=None, init=False)
     _config_update_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
+    _agent_keys_edit_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
     turn_recovery: TurnJournalRecovery = field(init=False, repr=False)
     response_admission_gate: ResponseAdmissionGate = field(default_factory=ResponseAdmissionGate, init=False)
     _mcp_catalog_change_task_owner: object = field(default_factory=object, init=False, repr=False)
@@ -1212,6 +1220,33 @@ class _MultiAgentOrchestrator:
     def effective_policy_config(self) -> Config:
         """Return the incoming config during reload teardown, otherwise the published config."""
         return self._incoming_reload_config or self.config
+
+    def hold_published_config(self, runtime_paths: RuntimePaths) -> AbstractContextManager[Config]:
+        """Hold the editor and broker's published config for a synchronous Agent Keys operation."""
+        if runtime_paths != self.runtime_paths:
+            msg = "The published configuration is unavailable for this runtime."
+            raise ValueError(msg)
+        return hold_published_config(runtime_paths, api_enabled=self.api_enabled)
+
+    @asynccontextmanager
+    async def hold_agent_keys_edit_config(self) -> AsyncIterator[None]:
+        """Serialize approved Agent Keys writes without waiting behind a config update."""
+        async with self._agent_keys_edit_lock:
+            # Reload may be draining this job, so refuse rather than waiting behind it.
+            try:
+                async with asyncio.timeout(0):
+                    await self._config_update_lock.acquire()
+            except TimeoutError:
+                msg = "Runtime configuration is being updated; the edit was not saved."
+                raise ValueError(msg) from None
+            try:
+                yield
+            finally:
+                self._config_update_lock.release()
+
+    def authorize_retained_tool_call(self, config: Config, owner: ToolExecutionIdentity, call: JobCall) -> None:
+        """Recheck the call's exact grant against the supplied policy without reading another config."""
+        self._tool_job_runtime.authorize_execution_for_config(config, owner, call.tool, call.arguments)
 
     def _publish_config(self, plan: ConfigUpdatePlan, staged: _StagedPlugins | None) -> None:
         """Make the new config, its plugins, and its hook registry live in one step, with what running bots derive."""
