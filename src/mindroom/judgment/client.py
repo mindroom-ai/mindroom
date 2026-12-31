@@ -14,7 +14,6 @@ from uuid import uuid4
 
 import httpx
 
-from mindroom.http_pool import runtime_http_pool, stateless_http_client
 from mindroom.json_utils import DuplicateJSONKeyError, object_with_unique_keys
 from mindroom.judgment._provider_calls import current_provider_call_sink
 from mindroom.judgment.answers import (
@@ -28,6 +27,7 @@ from mindroom.judgment.execution import SHARED_CAPACITY, JudgmentCapacity, run_j
 from mindroom.judgment.state import MAX_BATCH_REQUEST_BYTES
 from mindroom.llm.errors import is_transient_status
 from mindroom.llm.usage import ProviderCall, TokenCounts
+from mindroom.outbound_http.pool import runtime_http_pool, stateless_http_client
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator

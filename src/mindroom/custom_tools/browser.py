@@ -64,13 +64,13 @@ from mindroom.file_access import AuthorizedFile, resolve_agent_file
 from mindroom.logging_config import get_logger
 from mindroom.matrix.device_identity import PinnedMatrixDevice
 from mindroom.media_delivery import image_result
+from mindroom.outbound_http.server_fetch import is_loopback_url_target, validate_server_fetch_url
 from mindroom.path_confinement import (
     open_directory_within_root,
     read_regular_file_within_root,
     resolve_path_within_root,
 )
 from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
-from mindroom.server_fetch_url import is_loopback_url_target, validate_server_fetch_url
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.media_attachments import finalize_tool_media

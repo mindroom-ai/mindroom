@@ -10,16 +10,6 @@ import httpx
 
 from mindroom.config.slack import has_personal_slack
 from mindroom.credentials.manager import get_runtime_credentials_manager
-from mindroom.event_sources import (
-    EventSource,
-    EventSourceAccessDenial,
-    EventSourceContext,
-    EventSourceDescriptor,
-    EventSourceInactiveError,
-    ExternalBindingValue,
-    ExternalMatchValue,
-    ValidatedSubscription,
-)
 from mindroom.logging_config import get_logger
 from mindroom.oauth.credential_lifecycle import (
     OAuthCredentialContext,
@@ -30,6 +20,16 @@ from mindroom.oauth.credential_lifecycle import (
 )
 from mindroom.oauth.credential_store import OAuthCredentialUnreadableError
 from mindroom.oauth.service import OAUTH_ACCESS_REJECTED_REASON, OAUTH_RESET_REQUIRED_REASON, oauth_connection_required
+from mindroom.reactive_triggers.event_sources import (
+    EventSource,
+    EventSourceAccessDenial,
+    EventSourceContext,
+    EventSourceDescriptor,
+    EventSourceInactiveError,
+    ExternalBindingValue,
+    ExternalMatchValue,
+    ValidatedSubscription,
+)
 from mindroom.reactive_triggers.models import ExternalEventSourceSpec, ReactiveTriggerRecord, TriggerEvent
 from mindroom.requester_identity import equivalent_requester_ids, is_access_checked_requester_id
 from mindroom.slack.api import SlackApiError, parse_conversation_target, slack_call

@@ -30,11 +30,11 @@ from mindroom.credentials.manager import (
     sync_shared_credentials_to_worker,
 )
 from mindroom.logging_config import get_logger
+from mindroom.outbound_http.tls_trust import httpx_ssl_context
 from mindroom.path_confinement import open_directory_within_root
 from mindroom.redaction import redact_sensitive_text
 from mindroom.runtime_env_policy import KUBERNETES_POD_LIMIT_ENV_NAMES, SANDBOX_RUNTIME_ENV_BY_KEY
 from mindroom.storage_format import inspect_primary_storage_format
-from mindroom.tls_trust import httpx_ssl_context
 from mindroom.tool_system.dependencies import ensure_optional_deps, optional_dependency_environment
 from mindroom.tool_system.worker_routing import (
     WORKER_SHARED_CREDENTIALS_DIRNAME,

@@ -8,8 +8,8 @@ from typing import TYPE_CHECKING
 import httpx
 import pytest
 
+from mindroom.outbound_http.server_fetch import ServerFetchUrlError
 from mindroom.redaction import REDACTED
-from mindroom.server_fetch_url import ServerFetchUrlError
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tools import custom_api as custom_api_module
 from mindroom.tools.custom_api import custom_api_tools

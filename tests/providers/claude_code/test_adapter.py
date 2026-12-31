@@ -29,7 +29,6 @@ from structlog.testing import capture_logs
 from mindroom.agent_loop.tools import media_follow_up
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.budgets.pricing import PricedModel
-from mindroom.claude_sdk_process import ClaudeProcess
 from mindroom.config.models import ModelPricing, ModelPricingTier
 from mindroom.llm.errors import (
     QUOTA_EXHAUSTED,
@@ -65,6 +64,7 @@ from mindroom.providers.claude_code import session as session_module
 from mindroom.providers.claude_code.prompt import rebuild_input
 from mindroom.providers.claude_code.session import SESSIONS
 from mindroom.providers.claude_code.settings import ClaudeCodeTarget
+from mindroom.providers.claude_sdk_process import ClaudeProcess
 from mindroom.providers.names import ROUTE_PROVIDERS
 from mindroom.usage.settlement import price_run_usage
 from tests.fakes.scripted_model import tool_call

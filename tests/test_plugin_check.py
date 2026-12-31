@@ -11,7 +11,7 @@ import pytest
 from typer.testing import CliRunner
 
 from mindroom.cli.main import app
-from mindroom.plugin_check import check_plugin
+from mindroom.cli.plugin_check import check_plugin
 from mindroom.tool_system import plugin_imports
 from mindroom.tool_system import plugins as plugins_module
 from mindroom.tool_system.registry import builtin_tool_registry

@@ -14,7 +14,7 @@ import httpx
 from bs4 import BeautifulSoup, Tag
 
 from mindroom.logging_config import get_logger
-from mindroom.public_fetch import PublicFetchError, PublicFetchResult, fetch_public_url_sync
+from mindroom.outbound_http.public_fetch import PublicFetchError, PublicFetchResult, fetch_public_url_sync
 from mindroom.tool_system.authoring import Toolkit, tool
 
 __all__ = ["WebsiteTools"]

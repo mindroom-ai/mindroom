@@ -55,21 +55,6 @@ from mindroom.constants import (
 )
 from mindroom.custom_tools.triggers import _READ_ALLOWED_PARAMS, _WRITE_ALLOWED_PARAMS, TriggersTools
 from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND, hook_source_from_content
-from mindroom.event_sources import (
-    EventSource,
-    EventSourceAccessDenial,
-    EventSourceContext,
-    EventSourceDeliveryReceipt,
-    EventSourceDeliveryReceipts,
-    EventSourceDescriptor,
-    EventSourceEmitter,
-    EventSourceInactiveError,
-    EventSourceNoticeError,
-    EventSourceNoticeReceipt,
-    EventSourceReceiptReadError,
-    EventSourceRegistry,
-    ValidatedSubscription,
-)
 from mindroom.integrations import _SLACK_INTEGRATION
 from mindroom.matrix import client_delivery
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
@@ -86,6 +71,21 @@ from mindroom.reactive_triggers.dispatch import (
     _build_dispatch_content,
     check_reactive_source_access,
     dispatch_reactive_trigger,
+)
+from mindroom.reactive_triggers.event_sources import (
+    EventSource,
+    EventSourceAccessDenial,
+    EventSourceContext,
+    EventSourceDeliveryReceipt,
+    EventSourceDeliveryReceipts,
+    EventSourceDescriptor,
+    EventSourceEmitter,
+    EventSourceInactiveError,
+    EventSourceNoticeError,
+    EventSourceNoticeReceipt,
+    EventSourceReceiptReadError,
+    EventSourceRegistry,
+    ValidatedSubscription,
 )
 from mindroom.reactive_triggers.external_sources import check_external_event_source_access, fan_out_external_event
 from mindroom.reactive_triggers.matching import EVENT_SOURCE_NOTICE_KEY, matches_external_event

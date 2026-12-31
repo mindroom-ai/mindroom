@@ -15,6 +15,7 @@ from mindroom.agents import ensure_default_agent_workspaces
 from mindroom.automations.registry import AutomationDefinition
 from mindroom.automations.runner import _Chain, _check
 from mindroom.cli.main import app
+from mindroom.cli.plugin_check import check_plugin
 from mindroom.config.automations import PluginAutomation
 from mindroom.config.main import Config, ConfigRuntimeValidationError
 from mindroom.config.resolution import agent_automations
@@ -26,7 +27,6 @@ from mindroom.headless import HeadlessConfigError, run_turn
 from mindroom.headless import validate_config as validate_headless_config
 from mindroom.knowledge.file_memory_knowledge import resolve_agent_file_memory_knowledge
 from mindroom.memory.auto_flush import _FlushPlan
-from mindroom.plugin_check import check_plugin
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.placement import tool_placement

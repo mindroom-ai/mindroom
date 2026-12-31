@@ -21,11 +21,11 @@ from fastapi.testclient import TestClient
 from structlog.testing import capture_logs
 
 from mindroom import plugin_lifecycle
+from mindroom.cli.plugin_check import check_plugin
 from mindroom.config.main import Config
 from mindroom.hooks.types import EVENT_MESSAGE_RECEIVED
 from mindroom.orchestration.config_updates import ConfigUpdatePlan, plugin_change_paths
 from mindroom.orchestrator import _MultiAgentOrchestrator
-from mindroom.plugin_check import check_plugin
 from mindroom.plugin_lifecycle import PluginLifespans
 from mindroom.tool_system.plugin_imports import PluginValidationError
 from mindroom.tool_system.plugins import (

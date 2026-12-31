@@ -13,7 +13,7 @@ from openai import AsyncOpenAI
 from openai.types.realtime import RealtimeErrorEvent, ResponseAudioDeltaEvent, ResponseDoneEvent
 from websockets.exceptions import InvalidStatus, WebSocketException
 
-from mindroom.tls_trust import verifying_ssl_context
+from mindroom.outbound_http.tls_trust import verifying_ssl_context
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator

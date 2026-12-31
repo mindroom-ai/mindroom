@@ -33,7 +33,7 @@ from mindroom.browser.destination_proxy import (
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.custom_tools.browser import BrowserTools
 from mindroom.custom_tools.browser_mcp import BrowserMCPTools
-from mindroom.server_fetch_url import validated_connect_addresses
+from mindroom.outbound_http.server_fetch import validated_connect_addresses
 from mindroom.worker_computer import mcp_provider
 from mindroom.worker_computer.browser_bundle import COMPUTER_BROWSER_MCP_CONFIG
 from tests.browser_egress_helpers import SQUID_DEFAULT_CONNECT_PORTS, SquidLikeUpstream, socks5_connect

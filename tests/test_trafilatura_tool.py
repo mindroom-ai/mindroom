@@ -17,7 +17,7 @@ from trafilatura import spider
 from trafilatura.downloads import USER_AGENT
 
 import mindroom.tools.trafilatura as trafilatura_module
-from mindroom import public_fetch
+from mindroom.outbound_http import public_fetch
 from mindroom.tools.trafilatura import trafilatura_tools
 from mindroom.trafilatura_call_limit import CALL_SECONDS
 from tests.public_fetch_helpers import TrickleBody, public_dns, serve, serve_routes
@@ -170,7 +170,7 @@ def test_trafilatura_refuses_a_hostname_that_resolves_to_loopback(
     def loopback_getaddrinfo(_host: str | bytes, dns_port: int, *_args: object, **_kwargs: object) -> list[object]:
         return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", dns_port))]
 
-    monkeypatch.setattr("mindroom.server_fetch_url.socket.getaddrinfo", loopback_getaddrinfo)
+    monkeypatch.setattr("mindroom.outbound_http.server_fetch.socket.getaddrinfo", loopback_getaddrinfo)
 
     result = trafilatura_tools()().trafilatura_extract("text", url=f"http://rebind.test:{port}/api/config/raw")
 

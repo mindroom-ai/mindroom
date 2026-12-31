@@ -191,7 +191,7 @@ _.postgres_sessions  # TypedDict key accessed by setdefault (src/mindroom/knowle
 _.handle_endtag  # unused method (src/mindroom/matrix/message_builder.py)
 _._normalize_set_at  # unused method (src/mindroom/thread_tags.py)
 _._normalize_data  # unused method (src/mindroom/thread_tags.py)
-installed_at  # serialized lock provenance field (src/mindroom/plugin_install.py)
+installed_at  # serialized lock provenance field (src/mindroom/cli/plugin_install.py)
 _.validate_chunking  # unused method (src/mindroom/config/agent.py, src/mindroom/config/knowledge.py)
 _.validate_poll_interval_is_local  # Pydantic model validator (src/mindroom/config/knowledge.py)
 _.validate_private_context_files  # unused method (src/mindroom/config/agent.py)
@@ -313,7 +313,7 @@ _.exchange_refresh_token  # MCP SDK OAuth provider callback (src/mindroom/mcp_ga
 _.revoke_token  # MCP SDK OAuth provider callback (src/mindroom/mcp_gateway/oauth.py)
 
 
-icon_url  # ModelCatalogEntry optional Matrix wire field, accessed through JSON dictionary keys (src/mindroom/model_catalog.py)
+icon_url  # ModelCatalogEntry optional Matrix wire field, accessed through JSON dictionary keys (src/mindroom/orchestration/catalogs/models.py)
 
 _.controller_session_id  # serialized TypedDict field (src/mindroom/worker_computer/protocol.py)
 
@@ -386,8 +386,8 @@ _.workflow_node_name  # Public HeadlessRun lineage field (src/mindroom/headless.
 _.get_versioned  # Public workflow SDK state method called by workflow scripts (src/mindroom/workflow.py)
 _._validate_levels  # Pydantic model validator (src/mindroom/config/models.py)
 _._reject_bare_yaml_off  # Pydantic field validator (src/mindroom/config/models.py)
-_.reasoning_levels  # ModelCatalogEntry key the model picker reads (src/mindroom/model_catalog.py)
-_.reasoning_default  # ModelCatalogEntry key the model picker reads (src/mindroom/model_catalog.py)
+_.reasoning_levels  # ModelCatalogEntry key the model picker reads (src/mindroom/orchestration/catalogs/models.py)
+_.reasoning_default  # ModelCatalogEntry key the model picker reads (src/mindroom/orchestration/catalogs/models.py)
 _._validate_logins  # Pydantic field validator (src/mindroom/config/tailnet_ssh.py)
 _._validate_authorized_keys  # Pydantic field validator (src/mindroom/config/tailnet_ssh.py)
 _.cancel_outcome  # Agent CLI protocol receipt field serialized on the wire (src/mindroom/agent_cli/protocol.py)
@@ -424,9 +424,9 @@ _.rest_client  # Daytona ApiClient REST pool rebuilt for per-instance verify_ssl
 _._toolbox_api_client  # Daytona SDK toolbox client rebuilt for per-instance verify_ssl=False (src/mindroom/tools/daytona.py)
 _._cast_to  # OpenAI SDK reads this on stream iteration (src/mindroom/providers/openai/adapter_common.py)
 _.register_event_source  # PluginLifecycle method called by plugins (src/mindroom/plugin_lifecycle.py)
-_.deliver_notice  # EventSourceEmitter method called by plugins (src/mindroom/event_sources.py)
-_.notice_receipt  # EventSourceEmitter method called by plugins (src/mindroom/event_sources.py)
-_.firing_status  # Delivery receipt field read by EventSource plugins (src/mindroom/event_sources.py)
+_.deliver_notice  # EventSourceEmitter method called by plugins (src/mindroom/reactive_triggers/event_sources.py)
+_.notice_receipt  # EventSourceEmitter method called by plugins (src/mindroom/reactive_triggers/event_sources.py)
+_.firing_status  # Delivery receipt field read by EventSource plugins (src/mindroom/reactive_triggers/event_sources.py)
 _.revised_prompt  # Media dataclass field serialized via fields(self) (src/mindroom/llm/media.py)
 _.alt_text  # Image dataclass field serialized via fields(self) (src/mindroom/llm/media.py)
 _._poll_script_checks_once  # Single-batch poll method exercised by tests (src/mindroom/reactive_triggers/service.py)

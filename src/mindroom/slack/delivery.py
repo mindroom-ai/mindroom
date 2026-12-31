@@ -48,7 +48,7 @@ if TYPE_CHECKING:
     from mindroom.config.slack import SlackAnsweringAgent
     from mindroom.constants import RuntimePaths
     from mindroom.credentials.manager import CredentialsManager
-    from mindroom.event_sources import EventSourceEmitter
+    from mindroom.reactive_triggers.event_sources import EventSourceEmitter
     from mindroom.reactive_triggers.service import ReactiveTriggerService
     from mindroom.slack.app import SlackAppCredentials
     from mindroom.slack.event_source import SlackEventSource

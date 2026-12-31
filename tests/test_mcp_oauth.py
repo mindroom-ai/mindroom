@@ -76,7 +76,7 @@ def _clear_discovery_cache() -> None:
 def _allow_example_test_dns(monkeypatch: pytest.MonkeyPatch) -> None:
     """Resolve fake public OAuth hostnames through the shared server-fetch validator."""
     monkeypatch.setattr(
-        "mindroom.server_fetch_url.socket.getaddrinfo",
+        "mindroom.outbound_http.server_fetch.socket.getaddrinfo",
         lambda *_args, **_kwargs: [(0, 0, 0, "", ("93.184.216.34", 0))],
     )
 
@@ -553,7 +553,7 @@ async def test_mcp_oauth_discovery_rejects_hostname_resolving_to_private_address
     """Discovery must not allow DNS names that resolve to private-network targets."""
     runtime_paths = _runtime_paths(tmp_path)
     monkeypatch.setattr(
-        "mindroom.server_fetch_url.socket.getaddrinfo",
+        "mindroom.outbound_http.server_fetch.socket.getaddrinfo",
         lambda *_args, **_kwargs: [(0, 0, 0, "", ("10.0.0.5", 0))],
     )
     to_thread_calls = 0

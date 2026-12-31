@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 
 from mindroom.browser.fetch_guard import run_browser_dns_lookup
 from mindroom.logging_config import get_logger
-from mindroom.server_fetch_url import validated_connect_addresses
+from mindroom.outbound_http.server_fetch import validated_connect_addresses
 
 if TYPE_CHECKING:
     from asyncio import StreamReader, StreamWriter

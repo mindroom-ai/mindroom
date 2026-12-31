@@ -14,6 +14,7 @@ from mindroom import __version__
 from mindroom.config.models import valid_codex_connection
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.logging_config import get_logger
+from mindroom.outbound_http.tls_trust import verifying_ssl_context
 from mindroom.providers.login_notices import reset_disconnected_notice
 from mindroom.providers.openai.codex_auth import (
     CODEX_AUTH_ISSUER,
@@ -34,7 +35,6 @@ from mindroom.providers.openai.codex_auth import (
 from mindroom.providers.openai.codex_usage import retire_allowance_checks
 from mindroom.providers.pipeline.fallback import clear_cooldowns_for_scope
 from mindroom.runtime_shutdown import close_at_process_shutdown
-from mindroom.tls_trust import verifying_ssl_context
 
 if TYPE_CHECKING:
     from collections.abc import Callable

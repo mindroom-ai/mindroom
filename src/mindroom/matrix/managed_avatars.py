@@ -38,7 +38,7 @@ __all__ = [
     "root_space_avatar_path",
 ]
 
-logger = get_logger(__name__)
+logger = get_logger("mindroom.managed_avatars")
 
 # Pinning one commit of the assets repository keeps every stock image immutable and reproducible.
 _STOCK_AVATAR_COMMIT = "f685f674404ebb9709d707f49298450211a7d603"

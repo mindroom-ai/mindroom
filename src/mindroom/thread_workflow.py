@@ -13,13 +13,13 @@ from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.constants import ACTING_REQUESTER_KEY
 from mindroom.credentials.manager import get_runtime_credentials_manager
-from mindroom.event_sources import EventSourceContext, delivery_pause_reason
 from mindroom.external_triggers.store import ExternalTriggerStoreError, list_active_external_triggers_readonly
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_visible_messages import bundled_replacement_candidates
 from mindroom.matrix.event_types import BACKGROUND_JOBS_EVENT_TYPE
 from mindroom.matrix.room_reconciliation import room_state_snapshot_from_events
 from mindroom.matrix.state import resolve_room_id
+from mindroom.reactive_triggers.event_sources import EventSourceContext, delivery_pause_reason
 from mindroom.reactive_triggers.management import can_view_reactive_trigger
 from mindroom.reactive_triggers.models import ReactiveTriggerRecord
 from mindroom.reactive_triggers.store import ReactiveTriggerStoreError, list_active_reactive_triggers_readonly
@@ -42,7 +42,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.event_sources import EventSourceRegistry
+    from mindroom.reactive_triggers.event_sources import EventSourceRegistry
     from mindroom.reactive_triggers.management import TriggerRecord
     from mindroom.thread_tags import ThreadTagRecord
 
