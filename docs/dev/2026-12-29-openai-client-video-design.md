@@ -33,8 +33,8 @@ Ordinary video views also share a 128 MiB inline snapshot budget per model loop,
 Local viewers reserve bytes on the authorized open file before reading, and worker views count against the same budget before retention without changing their transfer cap.
 The byte budget includes snapshots already in the run at approval resume and leaves headroom for the base64 and JSON copies made during persistence.
 An over-budget view returns a short diagnostic without altering snapshots the run already admitted.
-Ordinary history queries omit completed inline video bytes before collecting message rows, keeping view receipts and the video metadata used in summaries.
-Exact run, approval and fork reads still recover the original snapshots from storage.
+Completed replay keeps tool receipts and reusable attachment handles, but excludes inline tool video views before serialization so reading the run log does not accumulate copies of them.
+Recovery checkpoints keep exact bytes for approval and source-identity checks; retained attachments and folded archival rows have their own storage costs.
 Image, document, code-mode and worker transfer limits are unchanged.
 The live run shares a numeric limit of 64 metadata or sample calls across ordinary handoffs, with at most 16 local calls per mixed batch and one final chance to finish after an exhaustion notice.
 The private exchange has a separate 96 MiB accounted input budget and at most 64 MiB per decoder result.

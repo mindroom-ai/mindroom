@@ -249,7 +249,7 @@ def _read_fork_history(
         raise SessionForkError(_HISTORY_UNAVAILABLE)
     identity = child_execution_identity(child)
     store = probe_child_storage(config, paths, replace(identity, session_id=session_id))
-    session = None if store is None else store.load_session(session_id, exact_video=True)
+    session = None if store is None else store.load_session(session_id)
     if store is None or session is None or session.owner_id != child.child_agent_name:
         raise SessionForkError(_HISTORY_UNAVAILABLE)
     if session.summary is not None and not local:

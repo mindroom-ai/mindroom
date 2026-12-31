@@ -28,6 +28,8 @@ if TYPE_CHECKING:
 VIEWED_IMAGE_ID_PREFIX = "mindroom_viewed_"
 # A local video view without a retained handle is not a generated video that can be replayed on Matrix resume.
 VIEWED_VIDEO_ID_PREFIX = "mindroom_video_view_"
+# Storage hint set by the primary tool-video viewer, not a source grant or an attachment identity.
+INLINE_TOOL_VIDEO_VIEW_KEY = "mindroom.inline_tool_video_view"
 # How many header bytes identify an image format, and the formats by their header: (offset, signature, format).
 IMAGE_HEADER_BYTES = 12
 _IMAGE_SIGNATURES = (
@@ -187,10 +189,7 @@ class Video:
 
     def to_dict(self, *, include_content: bool = True) -> dict[str, Any]:
         """Return the stored dict shape; ``content`` is base64 text and None values are dropped."""
-        content = (
-            base64.b64encode(self.content).decode("utf-8") if include_content and self.content is not None else None
-        )
-        return _stored_dict(self, content=content)
+        return _stored_dict(self, content=_base64_or_none(self.content, include_content=include_content))
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Video:

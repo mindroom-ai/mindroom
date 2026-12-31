@@ -21,6 +21,7 @@ from mindroom.llm.image_encoding import (
 )
 from mindroom.llm.media import (
     IMAGE_HEADER_BYTES,
+    INLINE_TOOL_VIDEO_VIEW_KEY,
     VIEWED_IMAGE_ID_PREFIX,
     VIEWED_VIDEO_ID_PREFIX,
     Image,
@@ -149,6 +150,7 @@ def video_result(
         content=data,
         mime_type=mime,
         format=PurePath(filename).suffix.lstrip(".").lower() or None,
+        metadata={INLINE_TOOL_VIDEO_VIEW_KEY: True},
     )
     if attachment_id is None:
         receipt["view_id"] = video.id

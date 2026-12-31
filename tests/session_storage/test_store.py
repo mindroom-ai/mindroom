@@ -6,7 +6,6 @@ Each test's ``store`` is the database ``code`` opened as production opens one, s
 from __future__ import annotations
 
 import asyncio
-import base64
 import copy
 import json
 import sqlite3
@@ -25,7 +24,6 @@ from weakref import ref
 import pytest
 
 from mindroom.history.types import HistoryScope
-from mindroom.llm.media import Video
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import TOKEN_FIELDS, HelperUsage, MessageMetrics, RequestUsage, RunMetrics, TokenCounts
@@ -48,16 +46,14 @@ from mindroom.session_storage.store import (
     store_fold,
     watch_session_row,
 )
-from mindroom.session_storage.summary_rows import append_summary, read_prefix_proof
 from mindroom.session_storage.types import ConversationSession, session_state_snapshot
 from tests.support.sessions import delete_runs, seed_session_row, seed_session_state, stored_session_state
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable
     from pathlib import Path
 
     from mindroom.llm.runs import AnyRunRecord
-    from mindroom.llm.usage import Decoded
     from mindroom.session_storage.store import SaveOutcome
     from mindroom.session_storage.types import SessionKind
 
@@ -592,60 +588,6 @@ def test_a_run_reads_its_messages_in_saved_order(store: ConversationStore) -> No
     for read in (_loaded(store).runs[0], store.get_run("r1"), store.list_runs("s1")[0]):
         assert read is not None
         assert [message.id for message in read.messages] == ["b", "c", "a"]
-
-
-def test_session_history_does_not_collect_finalized_video_bytes(
-    store: ConversationStore,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Bulk history reads keep lightweight video metadata, but exact reads can recover the original snapshots."""
-    body = b"clip-snapshot" * 8_000
-    video = Video(id="att_clip", content=body, mime_type="video/mp4", metadata={"label": "clip"})
-    url_video = Video(id="remote", url="https://example.org/clip.mp4")
-    for index in range(4):
-        messages = [
-            Message(role="tool", content='{"view_status":"ready","attachment_id":"att_clip"}'),
-            Message(role="user", content="viewed", videos=[video, url_video]),
-        ]
-        _save(store, _run(f"done-{index}", messages=messages))
-    paused_video = replace(video, id="att_paused", content=b"paused-original")
-    paused_messages = [Message(role="user", content="before approval", videos=[paused_video])]
-    _save(store, _run("paused", RunStatus.paused, messages=paused_messages, tools=[_waiting("approved")]))
-
-    decode = store_module._decode_runs
-    encoded = base64.b64encode(body).decode("ascii")
-
-    def check_rows(rows: Iterable[tuple[Any, ...]]) -> list[Decoded[store_module.LoggedRun]]:
-        collected = list(rows)
-        assert all(encoded not in raw for row in collected for raw in row[-2])
-        return decode(collected)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(store_module, "_decode_runs", check_rows)
-        session = _loaded(store)
-    for record in session.runs[:-1]:
-        assert record.messages[0].content == '{"view_status":"ready","attachment_id":"att_clip"}'
-        assert record.messages[1].videos == [replace(video, content=b""), url_video]
-    assert session.runs[-1].messages[0].videos == [paused_video]
-    paused = store.get_run("paused")
-    assert paused is not None
-    assert paused.messages[0].videos == [paused_video]
-    exact = store.get_run_checkpoint("done-0").value
-    assert exact is not None
-    assert exact.messages[1].videos == [video, url_video]
-    fork_session = store.load_session(session.session_id, exact_video=True)
-    assert fork_session is not None
-    assert fork_session.runs[0].messages[1].videos == [video, url_video]
-
-    # Both a loaded prefix and an exact same-process tail can be used in a summary proof.
-    proof = read_prefix_proof(
-        store,
-        session=session,
-        runs=[*session.runs[:3], fork_session.runs[3]],
-        previous_summary=None,
-    )
-    assert proof is not None
-    assert append_summary(store, session_id=session.session_id, scope_key="agent:code", proof=proof, summary="Clips")
 
 
 def test_messages_replayed_from_history_are_never_stored(store: ConversationStore) -> None:

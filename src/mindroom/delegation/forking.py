@@ -195,7 +195,7 @@ def _read_subagent_fork_history(
         (source.caller_agent_name, source.child_agent_name),
     )
     store = probe_child_storage(delegation_storage_config(config, bindings), paths, identity)
-    session = None if store is None else store.load_session(source.session_id, exact_video=True)
+    session = None if store is None else store.load_session(source.session_id)
     if session is None or session.kind != "agent" or session.owner_id != source.child_agent_name:
         msg = "Cannot fork subagent: its session history is unavailable."
         raise SessionForkError(msg)

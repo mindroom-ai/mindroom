@@ -137,6 +137,8 @@ Video views retain up to 64 MiB of original bytes and require a provider that ca
 A worker can return up to 10 MiB per media item.
 Video views share a 128 MiB limit for inline snapshots retained by a run, including across tool batches and approval pauses.
 If a view would exceed that limit, try a smaller clip or open it in a new turn.
+Completed turns keep the tool receipt and any retained attachment ID, not the inline copy of a viewed video; to inspect it again, reopen the attachment or file.
+Retained attachments still use disk space, and a turn waiting for approval can also store a separate copy of the video to resume from.
 Workspace paths resolve inside the agent's worker when it has one, otherwise inside its workspace, or in a [headless run](headless.md#files) with a `workdir`, inside that directory.
 Turns without a Matrix room, in [headless runs](headless.md) and through the [OpenAI-compatible API](openai-api.md), offer `view_file` alone of the `attachments` functions.
 It accepts PNG, JPEG, GIF, and WebP images up to 20 MiB and 40 million pixels.

@@ -2438,7 +2438,7 @@ async def test_video_views_share_a_snapshot_limit_across_batches_and_save(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Parallel calls cannot overfill an ordinary run, and its admitted snapshots survive the terminal save."""
+    """Parallel calls cannot overfill a live run, and its receipts survive without the completed video snapshots."""
     monkeypatch.setattr(video_snapshots, "_MAX_VIDEO_SNAPSHOT_BYTES", 64)
     scope = _tool_context(tmp_path, attachment_ids=("att_clip",))
     clip = tmp_path / "clip.mp4"
@@ -2502,9 +2502,10 @@ async def test_video_views_share_a_snapshot_limit_across_batches_and_save(
 
     stored = store.get_run(record.run_id)
     assert stored is not None
-    first, second = [video.content for message in stored.messages for video in message.videos or ()]
+    first, second = [video.content for message in record.messages for video in message.videos or ()]
     assert first == b"v" * 32
     assert second in {b"v" * 32, b"x" * 32}
+    assert not any(message.videos for message in stored.messages)
     assert [image.content for message in stored.messages for image in message.images or ()] == [image_bytes()]
     receipts = [json.loads(message.content or "{}") for message in stored.messages if message.role == "tool"]
     refused = [
