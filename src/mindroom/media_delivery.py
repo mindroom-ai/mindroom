@@ -136,9 +136,10 @@ def video_result(
             f"Video is empty or exceeds the {MAX_IMAGE_SOURCE_BYTES}-byte source limit.",
             metadata=metadata,
         )
-    mime = mime_type or named_mime_type(filename) or ""
-    if not mime.startswith("video/"):
-        mime = "video/unknown"
+    mime = mime_type
+    if attachment_id is None:
+        candidate = mime or named_mime_type(filename) or ""
+        mime = candidate if candidate.startswith("video/") else "video/unknown"
     receipt = {**metadata, "view_status": "ready", "view_kind": "video", "mime_type": mime, "size_bytes": len(data)}
     video = Video(
         id=attachment_id or f"{VIEWED_VIDEO_ID_PREFIX}{uuid4().hex}",

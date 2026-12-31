@@ -1,5 +1,6 @@
 """Model-visible image views follow the agent's file access and existing attachment authority."""
 
+import base64
 import io
 import json
 import stat
@@ -17,9 +18,12 @@ from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.llm.media import Video
 from mindroom.llm.messages import Message
+from mindroom.llm.provider import ModelRequest, complete
 from mindroom.tool_system import media_attachments
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolValue
+from tests.providers.family_support import FAMILIES, user_parts
+from tests.providers.golden_support import Wire
 from tests.support.delivery import patch_send_file_outcome
 from tests.support.video import clip_bytes
 from tests.test_attachments_tool import _tool_context
@@ -122,6 +126,40 @@ async def test_view_file_requires_a_path(tmp_path: Path, path: str) -> None:
         result = await AttachmentTools().view_file(path=path)
     assert not result.images
     assert json.loads(result.content)["view_status"] == "error"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mime_type", [None, "application/octet-stream"])
+async def test_generic_video_attachment_uses_compatible_wire_default(tmp_path: Path, mime_type: str | None) -> None:
+    """An attachment with no usable MIME or filename suffix lets the compatible wire choose its default."""
+    path = tmp_path / "clip"
+    path.write_bytes(data := clip_bytes())
+    context = _tool_context(tmp_path)
+    record = register_local_attachment(
+        tmp_path,
+        path,
+        kind="video",
+        mime_type=mime_type,
+        room_id=context.room_id,
+        thread_id=context.resolved_thread_id,
+    )
+    assert record is not None
+    with tool_runtime_context(replace(context, attachment_ids=(record.attachment_id,))):
+        result = await AttachmentTools().attachment("get", attachment_id=record.attachment_id, view=True)
+    assert isinstance(result, ToolValue)
+    follow_up = media_follow_up([Message(role="tool", content=result.content, videos=list(result.videos))])
+    assert follow_up is not None
+    family = FAMILIES["openai_chat"]
+    spec = replace(family, config={**family.config, "extra_kwargs": {"base_url": "https://compatible.test/v1"}})
+    wire = Wire(spec.reply())
+    await complete(spec.adapter(tmp_path, wire), ModelRequest(messages=[follow_up]))
+
+    [part] = [part for part in user_parts(wire.body()) if part["type"] == "video_url"]
+    prefix, payload = part["video_url"]["url"].split(",", 1)
+    assert prefix == "data:video/mp4;base64"
+    assert base64.b64decode(payload) == data
+    [video] = result.videos
+    assert video.mime_type == mime_type
 
 
 @pytest.mark.asyncio
