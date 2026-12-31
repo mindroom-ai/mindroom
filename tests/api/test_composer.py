@@ -672,10 +672,15 @@ async def test_refusal_pricing_uses_proven_request_boundaries(api: _Api, dispatc
     response = await api.request("POST")
     assert (response.status_code, response.json()) == (502, {"detail": "Could not rewrite the draft."})
     expected = pytest.approx({"redispatched": 0.18, "native-singleton": 0.60}.get(dispatch, 0.12))
+    if dispatch in {"redispatched", "unwrapped"}:
+        assert not monitor.status().users
+        assert monitor._wake.is_set()
+    else:
+        [user] = monitor.status().users
+        assert (user.user_id, user.spend_usd) == (_ALICE, expected)
+    await monitor._scan(requested=True)
     [user] = monitor.status().users
     assert (user.user_id, user.spend_usd) == (_ALICE, expected)
-    await monitor._scan(requested=True)
-    assert monitor.status().users == (user,)
     [usage] = api.usage_rows()
     row = json.loads(usage)
     assert not row.get("requests")
@@ -689,6 +694,61 @@ async def test_refusal_pricing_uses_proven_request_boundaries(api: _Api, dispatc
         assert [item["input_tokens"] for item in calls[-1]["request_tokens"]] == (
             [120_000] if native else [60_000, 60_000]
         )
+
+
+@pytest.mark.parametrize("incomplete", [False, True], ids=["exact", "incomplete"])
+async def test_unpriced_fallback_keeps_the_priced_refusals_budget_cost(api: _Api, *, incomplete: bool) -> None:
+    """Count a complete refusal immediately, but recount a partial subtotal even after a free rewrite succeeds."""
+    primary = api.provider
+    primary.steps = [""]
+    primary.identity = replace(primary.identity, provider="GitHub Copilot")
+    tokens = TokenCounts(input_tokens=60_000).with_totals()
+    primary.metrics = MessageMetrics(tokens=tokens + tokens)
+    primary.billed_requests = (tokens, tokens)
+    primary.stop_reason = "content_filter"
+    primary.prior_attempt = tokens if incomplete else None
+    backup = ScriptedModel(
+        [answer("Done.", MessageMetrics(tokens=TokenCounts(input_tokens=10).with_totals()))],
+        identity=replace(primary.identity, id="backup", provider="Synthetic"),
+    )
+    config = api.publish(
+        models={
+            "default": {
+                "provider": "github_copilot",
+                "id": primary.identity.id,
+                "fallbacks": ["backup"],
+                "pricing": {
+                    "input": 1,
+                    "output": 1,
+                    "tiers": [{"above_input_tokens": 100_000, "input": 5, "output": 5}],
+                },
+            },
+            "backup": _PRIMARY | {"id": backup.identity.id},
+            "free": _PRIMARY,
+        },
+        budgets={"monthly_limit_usd": 0.10, "fallback_model": "free"},
+    )
+    api.build.return_value = WrappedProvider(
+        pipeline_provider(primary),
+        partial(
+            fallback_stream,
+            model_name="default",
+            chain=(ChainModel("backup", None, lambda: pipeline_provider(backup), "composer-free-backup"),),
+            cooldown_key="composer-priced-refusal",
+        ),
+    )
+    monitor = BudgetMonitor(runtime_paths=api.paths, config_provider=lambda: config)
+    bind_test_embedded_runtime(main.app, budget_monitor=monitor)
+    await monitor._scan(requested=True)
+
+    response = await api.request("POST")
+    assert response.status_code == 200, response.json()
+    assert response.json()["model"] == "backup"
+    assert monitor._spend_usd(_ALICE) == pytest.approx(0.0 if incomplete else 0.12)
+    assert monitor._wake.is_set() is incomplete
+    assert (await api.request("GET")).json()["model"] == ("default" if incomplete else "free")
+    await monitor._scan(requested=True)
+    assert monitor._spend_usd(_ALICE) == pytest.approx(0.18 if incomplete else 0.12)
 
 
 @pytest.mark.parametrize("failure", ["refusal", "outage", "timeout"])
@@ -824,8 +884,8 @@ async def test_pricing_hot_reload_waits_for_a_matching_spend_scan(api: _Api) -> 
 
 
 @pytest.mark.parametrize("enable_budgets", [False, True], ids=["add-price", "enable-budgets"])
-async def test_in_flight_rewrite_counts_at_current_prices(api: _Api, *, enable_budgets: bool) -> None:
-    """Count a billed refusal and its fallback even if the reload scan finished before the usage was saved."""
+async def test_rewrite_overlapping_reload_recounts_at_current_prices(api: _Api, *, enable_budgets: bool) -> None:
+    """Recount a billed refusal and its fallback when a reload scanned before their usage was saved."""
     prior = MessageMetrics(tokens=TokenCounts(input_tokens=10).with_totals())
     primary = ScriptedModel([[UsageReported(prior), raising(ModelSafeguardRefusal(provider="Synthetic", usage=prior))]])
     arrived = asyncio.Event()
@@ -874,11 +934,12 @@ async def test_in_flight_rewrite_counts_at_current_prices(api: _Api, *, enable_b
 
     response = rewrite.result()
     assert (response.status_code, response.json()["model"]) == (200, "backup")
+    assert (await api.request("GET")).json()["model"] == "default"
+    assert monitor._wake.is_set()
+    await monitor._scan(requested=True)
     assert (await api.request("GET")).json()["model"] == "free"
     [spent] = monitor.status().users
     assert (spent.user_id, spent.spend_usd) == (_ALICE, pytest.approx(0.0021))
-    await monitor._scan(requested=True)
-    assert monitor.status().users == (spent,)
 
 
 async def test_reenabled_budgets_wait_for_a_new_spend_scan(api: _Api, monkeypatch: pytest.MonkeyPatch) -> None:

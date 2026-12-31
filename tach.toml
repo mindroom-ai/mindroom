@@ -1117,7 +1117,7 @@ expose = [
     "build_terminal_note_ai_run_metadata_content",
     "model_payload",
     "prompt_input_tokens",
-    "reply_cost_usd",
+    "published_run_cost_usd",
     "streaming_ai_run_content",
 ]
 
@@ -3388,7 +3388,6 @@ path = "mindroom.api.openai_compat"
 depends_on = [
     "mindroom.knowledge.enrichment",
     "mindroom.ai",
-    "mindroom.ai_run_metadata",
     "mindroom.api.config_lifecycle",
     "mindroom.api.open_access",
     "mindroom.api.openai_request_parsing",
@@ -3419,6 +3418,7 @@ depends_on = [
     "mindroom.requester_identity",
     "mindroom.api.app_state",
     "mindroom.tool_system.context_scope",
+    "mindroom.usage.turn",
 ]
 
 [[modules]]
@@ -3477,6 +3477,7 @@ depends_on = [
     "mindroom.tool_system.runtime_context",
     "mindroom.usage.settlement",
     "mindroom.delegation.state",
+    "mindroom.usage.turn",
 ]
 
 [[modules]]
@@ -7235,6 +7236,7 @@ depends_on = [
     "mindroom.cancellation",
     "mindroom.tool_jobs.instances",
     "mindroom.usage.turn_storage",
+    "mindroom.usage.turn",
 ]
 
 [[modules]]
@@ -22640,7 +22642,6 @@ depends_on = ["mindroom.logging_config"]
 [[modules]]
 path = "mindroom.final_delivery"
 depends_on = [
-    "mindroom.ai_run_metadata",
     "mindroom.approval.failure",
     "mindroom.cancellation",
     "mindroom.run_metadata_keys",

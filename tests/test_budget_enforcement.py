@@ -6,7 +6,8 @@ from __future__ import annotations
 import json
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import TYPE_CHECKING, Any
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
@@ -24,7 +25,9 @@ from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing, RouterConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.delegate import DelegateTools
+from mindroom.delegation.cost import receive_subagent_cost
 from mindroom.delegation.lifecycle import note_child_run_id, prepare_child_turn
+from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.execution_preparation import PreparedExecutionContext
 from mindroom.final_delivery import Cancelled, Completed, Failed, FailureCause, FinalDeliveryOutcome, Owed, TurnEnding
 from mindroom.history.request_messages import TurnMessages
@@ -32,25 +35,28 @@ from mindroom.history.types import PreparedHistoryState
 from mindroom.llm.errors import QUOTA_EXHAUSTED, CodexIncludedUsageExhausted, ProviderError
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, complete
+from mindroom.llm.usage import ProviderCall
 from mindroom.memory.functions import MemoryPromptParts
 from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome, apply_post_response_effects
 from mindroom.providers import registry as provider_registry
 from mindroom.providers.identity import model_identity
+from mindroom.router.judgment import ResponderSelection
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
 from mindroom.turn_model import TeamTurnModelSelection
-from tests.api.conftest import publish_api_config
+from tests.api.conftest import api_snapshot, publish_api_config
 from tests.approval_continuation_helpers import approval_continuation
 from tests.budget_helpers import budget_monitor_with_spend, set_month_spend
 from tests.delegation_helpers import default_delegation_executor
-from tests.fakes.scripted_model import ScriptedModel, answer, usage
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, usage
 from tests.identity_helpers import persist_entity_accounts
 from tests.response_runner_helpers import _bot, _noop_typing, _plain_request, _target
 from tests.runtime_fakes import bind_test_embedded_runtime, openai_compat_app
 from tests.scripted_agent_helpers import raising
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_inputs import message_origin
 from tests.support.turn_mocks import completed_ai_response_mock, install_model_providers, patch_response_runner_module
 from tests.teams.squad import built_team, team_spec
 from tests.test_delegate_tools import _delegate_runtime_context, _make_config, _runtime_paths
@@ -113,11 +119,16 @@ async def test_scheduled_model_is_budgeted_too(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    ("streaming", "unknown"),
+    [(False, None), (True, None), (False, "own"), (True, "child")],
+    ids=["collected", "streamed", "unknown-own", "unknown-delegated"],
+)
 async def test_a_completed_reply_adds_its_cost_for_its_requester(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     streaming: bool,
+    unknown: str | None,
 ) -> None:
     bot = _bot(tmp_path)
     coordinator = unwrap_extracted_collaborator(bot._response_runner)
@@ -127,7 +138,29 @@ async def test_a_completed_reply_adds_its_cost_for_its_requester(
     bot.client.room_send.return_value = nio.RoomSendResponse(event_id="$response", room_id="!room:localhost")
     response_finished = MagicMock()
     monkeypatch.setattr(bot.orchestrator.budgets, "response_finished", response_finished)
-    model = ScriptedModel([answer("Done.", usage(1_000, 100))], identity=model_identity(config.models["default"]))
+    steps = answer("Done.", usage(1_000, 100))
+    model = ScriptedModel([steps], identity=model_identity(config.models["default"]))
+
+    async def note_unknown_cost() -> None:
+        if unknown == "child":
+            receive_subagent_cost("child-run", None, unknown=True)
+        elif unknown == "own":
+            sink = model.requests[-1].provider_call_sink
+            assert sink is not None
+            sink.record(
+                ProviderCall(
+                    provider_attempt_id="interrupted-attempt",
+                    provider=model.identity.provider,
+                    model_id=model.identity.id,
+                    run_id=sink.run_id,
+                    started_at=datetime.now(UTC).timestamp(),
+                    duration_ms=100,
+                    outcome="interrupted",
+                ),
+            )
+
+    if unknown is not None:
+        steps.insert(0, Await(note_unknown_cost))
 
     install_model_providers(monkeypatch, {"default": model})
     with patch_response_runner_module(
@@ -139,7 +172,44 @@ async def test_a_completed_reply_adds_its_cost_for_its_requester(
         assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS, owner=coordinator.deps.runtime)
 
     # 1,000 input tokens at $5 and 100 output tokens at $30 per million, dated by when the turn was requested.
-    response_finished.assert_called_once_with("@user:localhost", pytest.approx(0.008), request.requested_at)
+    expected = None if unknown == "own" else pytest.approx(0.008)
+    response_finished.assert_called_once_with("@user:localhost", expected, request.requested_at)
+    if unknown is not None:
+        published = [
+            body[AI_RUN_METADATA_KEY]
+            for call in bot.client.room_send.call_args_list
+            if AI_RUN_METADATA_KEY in (body := call.kwargs["content"].get("m.new_content", call.kwargs["content"]))
+        ][-1]
+        assert published["cost"] == {"usd": "0.008"}
+        assert published["cost_unknown"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_completed_silent_reply_adds_its_cost_without_showing_an_answer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bot = _bot(tmp_path)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    monitor = _budgets_with_spend(runner, monkeypatch, 0.0)
+    identity = model_identity(runner.deps.runtime.config.models["default"])
+    model = ScriptedModel([answer("NO_REPLY", usage(1_000, 100))], identity=identity)
+    install_model_providers(monkeypatch, {"default": model})
+    request = _plain_request(_target())
+    origin = message_origin(source_kind=SILENT_SCHEDULE_SOURCE_KIND)
+    request = replace(request, response_envelope=replace(request.response_envelope, origin=origin))
+
+    with patch_response_runner_module(
+        typing_indicator=_noop_typing,
+        should_use_streaming=AsyncMock(return_value=False),
+    ):
+        await runner.generate_response(request)
+
+    assert len(model.requests) == 1
+    assert bot.client is not None
+    assert all("NO_REPLY" not in call.kwargs["content"].get("body", "") for call in bot.client.room_send.call_args_list)
+    assert monitor._spend_usd("@user:localhost") == pytest.approx(0.008)
+    assert not monitor._wake.is_set()
 
 
 def _budgets_with_spend(
@@ -158,10 +228,10 @@ def _budgets_with_spend(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("ending", "extra_content", "spend_usd", "scan_requested"),
+    ("ending", "cost", "spend_usd", "scan_requested"),
     [
-        (Completed(), {AI_RUN_METADATA_KEY: {"run_id": "run-1", "cost": {"usd": "0.25"}}}, 23.25, False),
-        (Completed(), {AI_RUN_METADATA_KEY: {"run_id": "run-1"}}, 23.0, False),
+        (Completed(), 0.25, 23.25, False),
+        (Completed(), 0.0, 23.0, False),
         (Cancelled("user_stop"), None, 23.0, True),
         (Failed(FailureCause.ERROR), None, 23.0, True),
         (Owed(), None, 23.0, True),
@@ -172,7 +242,7 @@ async def test_a_finished_reply_adds_its_known_cost_or_requests_a_scan(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     ending: TurnEnding,
-    extra_content: dict[str, object] | None,
+    cost: float | None,
     spend_usd: float,
     scan_requested: bool,
 ) -> None:
@@ -181,7 +251,7 @@ async def test_a_finished_reply_adds_its_known_cost_or_requests_a_scan(
     monitor = _budgets_with_spend(coordinator, monkeypatch, 23.0)
 
     await apply_post_response_effects(
-        FinalDeliveryOutcome(ending=ending, extra_content=extra_content),
+        FinalDeliveryOutcome(ending=ending, response_cost_usd=cost),
         ResponseOutcome(),
         PostResponseEffectsDeps(
             logger=MagicMock(),
@@ -531,6 +601,56 @@ def test_openai_compat_completion_adds_its_cost_for_its_requester(
     # Alice is over her zero cap, so the reply runs on luna: 1,000 input tokens at $0.20 and 100 at $1.25 per million.
     response_finished.assert_called_once_with("@alice:localhost", pytest.approx(0.000325), ANY)
     assert response_finished.call_args.args[2] <= datetime.now(UTC)
+
+
+def test_openai_compat_auto_turn_recounts_after_price_reload_during_routing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _openai_config()
+    _budget(config, monthly_limit_usd=None)
+    config.models["default"].pricing = None
+    current = config.model_copy(deep=True)
+    current.models["default"].pricing = ModelPricing(input=10, output=60)
+    model = ScriptedModel([answer("Hi", usage(1_000, 100))], identity=model_identity(config.models["default"]))
+    install_model_providers(monkeypatch, {"default": model})
+    now = datetime.now(UTC).replace(hour=12)
+    live = config
+
+    async def route(*_args: object, **_kwargs: object) -> ResponderSelection:
+        nonlocal live, now
+        live = current
+        publish_api_config(client.app, live)
+        now += timedelta(seconds=1)
+        await monitor._scan(requested=True)
+        now += timedelta(seconds=1)
+        return ResponderSelection("general")
+
+    with (
+        _openai_client(tmp_path, config, authenticated=True) as client,
+        patch("mindroom.api.openai_compat.suggest_responder", side_effect=route),
+        patch("mindroom.api.openai_compat.datetime") as clock,
+        patch("mindroom.ai.build_memory_prompt_parts", new=AsyncMock(return_value=MemoryPromptParts())),
+    ):
+        monitor = BudgetMonitor(
+            runtime_paths=api_snapshot(client.app).runtime_paths,
+            config_provider=lambda: live,
+            clock=lambda: now,
+        )
+        clock.now.side_effect = lambda _tz: now
+        bind_test_embedded_runtime(client.app, budget_monitor=monitor)
+        reply = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer alice-key"},
+            json={"model": "auto", "messages": [{"role": "user", "content": "Hello"}]},
+        )
+        assert reply.status_code == 200
+        assert monitor._spend_usd(_ALICE) == 0.0
+        assert monitor._wake.is_set()
+        assert client.portal is not None
+        client.portal.call(partial(monitor._scan, requested=True))
+
+    assert monitor._spend_usd(_ALICE) == pytest.approx(0.016)
 
 
 @pytest.mark.asyncio

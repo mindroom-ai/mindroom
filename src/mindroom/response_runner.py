@@ -173,6 +173,7 @@ from mindroom.turn_origin import SenderKind, TurnIntent, TurnTrust
 from mindroom.turn_plan import has_turn_planners, resolve_turn_plan
 from mindroom.turn_record import FixedReply, RevisionSnapshotChangedError, SourceDisposition
 from mindroom.turn_restrictions import TurnRestrictions, restamp_derived_turn_restrictions
+from mindroom.usage.turn import own_turn_budget_cost_usd
 from mindroom.usage.turn_storage import prior_provider_calls
 
 from .delivery_gateway import (
@@ -2359,7 +2360,7 @@ class ResponseRunner:
                 ),
             )
             self._note_final_delivery_timing(request, delivery)
-            return delivery
+            return replace(delivery, response_cost_usd=0.0) if delivery.completed else delivery
 
         await self.locked.run_and_settle_locked_response(
             request,
@@ -2790,14 +2791,22 @@ class ResponseRunner:
             and (recorder.model_call_limit_reached or reply_ended_for_follow_up())
         ):
             # The run ended cleanly without visible output, so retire its placeholder without a failure note.
-            return FinalDeliveryOutcome(
+            outcome = FinalDeliveryOutcome(
                 ending=Completed(),
                 tool_trace=outcome.tool_trace,
                 extra_content=outcome.extra_content,
             )
-        if completed and (login_fallback := completed[-1].login_fallback) is not None:
-            return replace(outcome, login_fallback=login_fallback)
-        return outcome
+        cost = None
+        # A CLI tool approval can resume inside this same span.
+        if isinstance(outcome.ending, Completed | Suppressed) and not (
+            handle.span.approval_id or handle.replayed_approval
+        ):
+            if completed:
+                cost = own_turn_budget_cost_usd(completed[-1].record, self.deps.runtime.config)
+            elif turn.collect_only:
+                cost = 0.0  # A workflow reply did not run a model in this turn.
+        login_fallback = completed[-1].login_fallback if completed else None
+        return replace(outcome, response_cost_usd=cost, login_fallback=login_fallback or outcome.login_fallback)
 
     async def _deliver_generated_final(
         self,

@@ -15,7 +15,7 @@ from fastapi.responses import JSONResponse
 from mindroom import detached_run
 from mindroom import run_metadata_keys as keys
 from mindroom.ai import ai_response
-from mindroom.ai_run_metadata import reply_cost_usd
+from mindroom.ai_run_metadata import published_run_cost_usd
 from mindroom.api.app_state import app_state
 from mindroom.api.openai_compat import (
     agent_is_offered,
@@ -48,6 +48,7 @@ from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.events import ToolTraceEntry
 from mindroom.tool_system.runtime_context import detached_tool_scope, live_config_context
 from mindroom.usage.settlement import price_run_usage
+from mindroom.usage.turn import own_turn_budget_cost_usd
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -197,7 +198,6 @@ class _Ending:
 
 class _Recovered(NamedTuple):
     run: detached_run.Recovered
-    model_cost: float | None
     cost: float | None
     unknown: bool
     answer: tuple[str, int, bool] | None
@@ -213,19 +213,19 @@ class _Resumed(NamedTuple):
     paused: RunRecord | None = None
 
 
-def _ending(result: TurnResult, attempt: _Resumed) -> _Ending:
+def _ending(result: TurnResult, attempt: _Resumed, config: Config, *, fresh: bool) -> _Ending:
     wire, completed = result.run_metadata, result.completed
-    budget = reply_cost_usd(wire, completed=completed is not None)
     unknown = attempt.unknown or wire.get(keys.AI_RUN_METADATA_KEY, {}).get("cost_unknown", False)
-    cost = _total_cost(None if unknown else reply_cost_usd(wire, completed=False), result.subagent_cost)
+    cost = _total_cost(None if unknown else published_run_cost_usd(wire), result.subagent_cost)
     if not (unknown or result.subagent_cost.unknown) and cost is None:
         cost = attempt.cost
     if completed is not None and completed.status is not RunStatus.error:
+        budget = own_turn_budget_cost_usd(completed.record, config) if fresh else None
         return _Ending("completed", cost=cost, budget_cost=budget)
     error = result.text if completed else "Agent execution failed"
     if result.failed:
         error = redact_sensitive_text(failure_text(result.failed.reply.error))
-    return _Ending("failed", error, cost, budget)
+    return _Ending("failed", error, cost)
 
 
 async def _recover(row: ApiRun, config: Config, paths: RuntimePaths, paused: RunRecord | None = None) -> _Recovered:
@@ -243,7 +243,7 @@ async def _recover(row: ApiRun, config: Config, paths: RuntimePaths, paused: Run
     latest = run.records[-1] if run.records else None
     pending = latest if latest is not None and latest.status is RunStatus.paused else None
     total = _total_cost(None if unknown else cost, run.receipts)
-    return _Recovered(run, cost, total, unknown, answer, pending)
+    return _Recovered(run, total, unknown, answer, pending)
 
 
 def _total_cost(model_cost: float | None, receipts: SubagentCost) -> float | None:
@@ -375,12 +375,17 @@ class RunService:
                 monitor.response_finished(row.requester_id, ending.budget_cost, datetime.fromisoformat(row.created_at))
         except Exception:
             logger.exception("Couldn't settle API run", run_id=row.id)
-            if self.ready:
-                try:
-                    number = await self.store.end(row.id, row.owner, "failed", error="Could not save the run result")
-                    live.last_event = number or live.last_event
-                except Exception:
-                    logger.exception("Couldn't save API run failure", run_id=row.id)
+            try:
+                number = (
+                    await self.store.end(row.id, row.owner, "failed", error="Could not save the run result")
+                    if self.ready
+                    else None
+                )
+                if number is not None:
+                    live.last_event = number
+                    app_state(self.app).runtime.budget_monitor.response_finished(row.requester_id, None, None)
+            except Exception:
+                logger.exception("Couldn't save API run failure", run_id=row.id)
         finally:
             app_state(self.app).openai_responses.discard(live.activity)
             self._active.pop(row.id, None)
@@ -446,7 +451,9 @@ class RunService:
                     break
         record = result.completed.record if result.completed and not attempt.paused else None
         await live.flush(record.content if record else None)
-        return _ending(result, attempt)
+        # A waiting takeover need not increment restarts, and a live pause is only reflected in attempt.
+        fresh = not (row.restarts or row.state == "waiting" or attempt.paused)
+        return _ending(result, attempt, config, fresh=fresh)
 
     async def _resume(  # noqa: C901, PLR0911, PLR0912 - ordered recovery outcomes
         self,
@@ -468,7 +475,7 @@ class RunService:
             return _Resumed(prompt, metadata)
         recovered = await _recover(row, config, self.paths)
         if row.cancel_requested:
-            return _Ending("cancelled", cost=recovered.cost, budget_cost=recovered.model_cost)
+            return _Ending("cancelled", cost=recovered.cost)
         paused = recovered.paused
         last = next((event.kind for event in reversed(events) if event.kind != "restarted"), None)
         # Any later event means the approved calls may have started, so their answers no longer apply.
@@ -490,7 +497,7 @@ class RunService:
             if text:
                 await live.emit("message", {"text": text})
             if completed:
-                return _Ending("completed", cost=recovered.cost, budget_cost=recovered.model_cost or 0.0)
+                return _Ending("completed", cost=recovered.cost)
         if row.idle_restarts > 5:
             return _Ending("failed", error="Stopped after 5 restarts in which no call finished", cost=recovered.cost)
         if paused:

@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import threading
 import time
-from datetime import UTC, date, datetime
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
@@ -33,19 +35,24 @@ from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.constants import ROUTER_AGENT_NAME, RuntimePaths, resolve_runtime_paths
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import ModelMetrics, ProviderCall, RunMetrics, TokenCounts
+from mindroom.providers.identity import model_identity
 from mindroom.providers.registry import build_model_provider
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
+from mindroom.session_storage.usage_reader import read_stored_usage
+from mindroom.usage import stats_storage
 from mindroom.usage.settlement import price_run_usage
 from tests.budget_helpers import set_month_spend
 from tests.identity_helpers import fixture_entity_matrix_id
 from tests.matrix_state_helpers import persist_owner_account
-from tests.support.sessions import persist_session
+from tests.support.sessions import persist_runs, persist_session
 from tests.support.usage import usage_paths
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
     from pathlib import Path
+
+    from mindroom.session_storage.schema import TableNames
 
 ALICE = "@alice:example.test"
 ALICE_BRIDGE = "@telegram-alice:example.test"
@@ -106,7 +113,7 @@ class _Scans:
         if self.error is not None:
             raise self.error
         start = now.date().replace(day=1)
-        return _snapshot(self.spend, start=start, unavailable=self.unavailable)
+        return replace(_snapshot(self.spend, start=start, unavailable=self.unavailable), generated_at=now)
 
 
 def _monitor(
@@ -123,6 +130,31 @@ def _monitor(
         **{"min_scan_interval_seconds": 0, "scan_spacing_factor": 0, **timing},
     )
     return monitor, current
+
+
+def _priced_store(monitor: BudgetMonitor, config: Config) -> Callable[[str, int, datetime], None]:
+    config.agents.update(code=AgentConfig(display_name="Code"), unused=AgentConfig(display_name="Unused"))
+    config.models["astra"].pricing = ModelPricing(input=1, output=0)
+    model = model_identity(config.models["astra"])
+    storage = create_session_storage("code", config, monitor.runtime_paths, None)
+    session = ConversationSession(kind="agent", session_id="session-1", owner_id="code")
+
+    def save(run_id: str, tokens: int, when: datetime) -> None:
+        persist_runs(
+            storage,
+            session,
+            RunRecord(
+                run_id=run_id,
+                user_id=ALICE,
+                status=RunStatus.completed,
+                model_provider=model.provider,
+                model=model.id,
+                created_at=int(when.timestamp()),
+                metrics=RunMetrics(tokens=TokenCounts(input_tokens=tokens).with_totals()),
+            ),
+        )
+
+    return save
 
 
 def _decide(monitor: BudgetMonitor, requester_id: str | None, model_name: str) -> str:
@@ -348,22 +380,193 @@ async def test_refreshes_are_debounced_with_one_trailing_scan(tmp_path: Path, mo
     await monitor.stop()
 
 
+def _pause_retry_after_third_scan_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    scans: _Scans,
+    *,
+    fail_handoff: bool,
+) -> tuple[list[float], asyncio.Event, asyncio.Event]:
+    """Advance scan spacing on a fake clock, pausing at the retry so the test can inspect spend."""
+    now = 0.0
+    starts: list[float] = []
+    retry_waiting, release_retry = asyncio.Event(), asyncio.Event()
+
+    async def collect(func: Callable[..., object], *args: object) -> object:
+        starts.append(now)
+        if len(starts) != 3:
+            return await asyncio.to_thread(func, *args)
+        error = RuntimeError("database locked")
+        if fail_handoff:
+            raise error
+        scans.error = error
+        try:
+            return await asyncio.to_thread(func, *args)
+        finally:
+            scans.error = None
+
+    async def sleep(delay: float) -> None:
+        nonlocal now
+        if len(starts) == 3:
+            retry_waiting.set()
+            await release_retry.wait()
+        now += delay
+
+    monkeypatch.setattr(monitor_module, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(
+        monitor_module,
+        "asyncio",
+        SimpleNamespace(to_thread=collect, wait_for=asyncio.wait_for, sleep=sleep),
+    )
+    return starts, retry_waiting, release_retry
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("fail_handoff", "min_interval"), [(False, 2.0), (True, 0.0)], ids=["collection", "handoff"])
 async def test_scan_failure_keeps_previous_snapshot_and_reply_costs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    fail_handoff: bool,
+    min_interval: float,
 ) -> None:
-    monitor, scans, _current = await _started(tmp_path, monkeypatch, {ALICE: 12.0})
-    scans.error = RuntimeError("database locked")
-    monitor.response_finished(ALICE, 1.0, OCTOBER)
+    clock = _Clock()
+    config = _config()
+    scans = _Scans(monkeypatch, {ALICE: 12.0})
+    starts, retry_waiting, release_retry = _pause_retry_after_third_scan_fails(
+        monkeypatch,
+        scans,
+        fail_handoff=fail_handoff,
+    )
+    monitor, _current = _monitor(tmp_path, config, clock, min_scan_interval_seconds=min_interval)
+    await monitor.sync(config)
+    try:
+        await _until(lambda: monitor.status().snapshot is not None)
+        initial = monitor.status().snapshot
+        monitor.response_finished(ALICE, 1.0, OCTOBER)
+        clock.now += timedelta(seconds=1)
+        scans.spend = {ALICE: 13.0}
+        monitor.response_finished(BOB, None, None)
+        await _until(lambda: monitor.status().snapshot is not initial)
+        published = monitor.status().snapshot
+        assert published is not None
+        assert published.generated_at == clock.now
+        monitor.response_finished(ALICE, 0.5, clock.now)
+        clock.now += timedelta(seconds=1)
 
-    monitor.response_finished(BOB, None, OCTOBER)
-    await _until(lambda: scans.calls == 2)
-    await _quiet()
-    monitor.response_finished(ALICE, 0.5, OCTOBER)
+        # This turn started before publication and might already be partly counted.
+        monitor.response_finished(ALICE, 0.25, OCTOBER)
+        await _until(retry_waiting.is_set)
+        assert monitor.status().snapshot is published
+        assert monitor._spend_usd(ALICE) == 13.5
+        monitor.response_finished(ALICE, 0.125, published.generated_at)
+        assert monitor._spend_usd(ALICE) == 13.625
 
-    assert monitor._spend_usd(ALICE) == 13.5
-    await monitor.stop()
+        scans.spend = {ALICE: 13.875}
+        release_retry.set()
+        await _until(lambda: monitor._spend_usd(ALICE) == 13.875)
+        assert starts == [0, min_interval, 2 * min_interval, 2 * min_interval + max(1, min_interval)]
+        assert not monitor._wake.is_set()
+    finally:
+        release_retry.set()
+        await monitor.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("busy", [True, False], ids=["busy", "ordinary-partial"])
+async def test_requested_recount_recovers_busy_storage_but_does_not_retry_ordinary_partial(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    busy: bool,
+) -> None:
+    clock, config = _Clock(), _config()
+    monitor, _current = _monitor(tmp_path, config, clock)
+    save = _priced_store(monitor, config)
+    save("initial", 375_000, OCTOBER)
+    attempts = 0
+    retry_waiting, release_retry = asyncio.Event(), asyncio.Event()
+
+    def read(path: Path, names: TableNames, *, since: float | None) -> object:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 2:
+            message = "database is locked" if busy else "disk I/O error"
+            raise sqlite3.OperationalError(message)
+        return read_stored_usage(path, names, since=since)
+
+    async def sleep(_delay: float) -> None:
+        retry_waiting.set()
+        await release_retry.wait()
+
+    monkeypatch.setattr(stats_storage, "read_stored_usage", read)
+    monkeypatch.setattr(monitor_module, "time", SimpleNamespace(monotonic=lambda: 0.0))
+    monkeypatch.setattr(
+        monitor_module,
+        "asyncio",
+        SimpleNamespace(to_thread=asyncio.to_thread, wait_for=asyncio.wait_for, sleep=sleep),
+    )
+    await monitor.sync(config)
+    try:
+        await _until(lambda: monitor.status().snapshot is not None)
+        previous = monitor.status().snapshot
+        assert previous is not None
+        assert previous.unavailable_sources == 1  # An unused configured agent has not created a store.
+        assert monitor._spend_usd(ALICE) == 0.375
+        clock.now += timedelta(seconds=1)
+        save("live", 125_000, clock.now)
+        monitor.response_finished(ALICE, 0.125, clock.now)
+        save("overlapping", 250_000, OCTOBER)
+        monitor.response_finished(ALICE, 0.25, OCTOBER - timedelta(seconds=1))
+        await _until(lambda: attempts == 2 and not monitor._scan_in_flight)
+        if busy:
+            assert monitor.status().snapshot is previous
+            assert monitor._spend_usd(ALICE) == 0.50
+            await _until(retry_waiting.is_set)
+            release_retry.set()
+            await _until(lambda: monitor._spend_usd(ALICE) == 0.75)
+            assert attempts == 3
+        else:
+            snapshot = monitor.status().snapshot
+            assert snapshot is not None
+            assert snapshot.unavailable_sources > 0
+            assert monitor._spend_usd(ALICE) == 0.0
+            assert not retry_waiting.is_set()
+        assert not monitor._wake.is_set()
+    finally:
+        release_retry.set()
+        await monitor.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["startup", "repricing", "rollover", "scheduled"])
+async def test_busy_recount_can_publish_partial_spend(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    clock, config = _Clock(), _config()
+    monitor, current = _monitor(tmp_path, config, clock)
+    save = _priced_store(monitor, config)
+    save("initial", 375_000, OCTOBER)
+    if case != "startup":
+        await monitor._scan(requested=True)
+        assert monitor._spend_usd(ALICE) == 0.375
+    if case == "repricing":
+        config = current[0] = config.model_copy(deep=True)
+        config.models["astra"].pricing = ModelPricing(input=2, output=0)
+    elif case == "rollover":
+        clock.now = datetime(2026, 11, 1, tzinfo=UTC)
+
+    def read(*_args: object, **_kwargs: object) -> object:
+        message = "database is locked"
+        raise sqlite3.OperationalError(message)
+
+    monkeypatch.setattr(stats_storage, "read_stored_usage", read)
+    timing = await monitor._scan(requested=case != "scheduled")
+    assert timing is not None
+    assert monitor.spend_ready_for(config)
+    assert monitor._spend_usd(ALICE) == 0.0
+    assert timing[2] is (case != "scheduled")
 
 
 @pytest.mark.asyncio
@@ -567,7 +770,7 @@ async def test_reconciliation_interval_schedules_scans_and_finished_replies_do_n
     scans = _Scans(monkeypatch, {ALICE: 1.0})
     replies_only, _current = _monitor(tmp_path, _config(), tick_seconds=0.01)
     await replies_only.sync(_config())
-    await _until(lambda: scans.calls == 1)
+    await _until(lambda: replies_only.status().snapshot is not None)
 
     for _ in range(5):
         replies_only.response_finished(ALICE, 1.0, OCTOBER)
@@ -744,24 +947,83 @@ async def test_a_finished_replys_cost_can_apply_the_fallback_without_a_scan(
 
 
 @pytest.mark.asyncio
-async def test_a_rescan_replaces_the_costs_recorded_before_it_started_and_keeps_later_ones(
+@pytest.mark.parametrize("in_flight", [False, True], ids=["published", "in-flight"])
+@pytest.mark.parametrize("cost_usd", [0.50, 0.0], ids=["priced", "quoted-before-price-change"])
+async def test_reply_overlapping_a_scan_recounts_without_double_booking(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    in_flight: bool,
+    cost_usd: float,
+) -> None:
+    clock = _Clock()
+    config = _config(monthly_limit_usd=0.75)
+    scans = _Scans(monkeypatch, {})
+    monitor, _current = _monitor(tmp_path, config, clock)
+    await monitor.sync(config)
+    try:
+        await _until(lambda: monitor.status().snapshot is not None)
+        monitor.response_finished(BOB, 0.25, OCTOBER)
+        clock.now += timedelta(seconds=1)
+        scans.spend = {ALICE: 0.375, BOB: 0.25}
+        if in_flight:
+            scans.release.clear()
+        monitor.response_finished(BOB, None, None)
+        await _until(lambda: scans.calls == 2)
+        if not in_flight:
+            await _until(lambda: monitor._spend_usd(ALICE) == 0.375)
+            scans.release.clear()
+        # Zero may be a quote under old pricing, not proof that the new scan will find no spend.
+        monitor.response_finished(ALICE, cost_usd, clock.now if in_flight else OCTOBER)
+        assert monitor._spend_usd(ALICE) == (0.0 if in_flight else 0.375)
+        assert _decide(monitor, ALICE, "astra") == "astra"
+        assert monitor._spend_usd(BOB) == 0.25
+        scans.spend[ALICE] = 0.50
+        scans.release.set()
+        await _until(lambda: scans.calls == 3 and monitor._spend_usd(ALICE) == 0.50)
+        await _quiet()
+        assert scans.calls == 3
+        # A new turn at the publication time can still book immediately.
+        monitor.response_finished(ALICE, 0.25, clock.now)
+        assert _decide(monitor, ALICE, "astra") == "luna"
+    finally:
+        scans.release.set()
+        await monitor.stop()
+
+
+@pytest.mark.asyncio
+async def test_reply_started_during_scan_and_finished_after_publication_recounts(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monitor, scans, _current = await _started(tmp_path, monkeypatch, {ALICE: 5.0})
-    monitor.response_finished(ALICE, 2.0, OCTOBER)
+    clock = _Clock()
+    config = _config(monthly_limit_usd=0.75)
+    scans = _Scans(monkeypatch, {ALICE: 0.375})
+    monitor, _current = _monitor(tmp_path, config, clock)
     scans.release.clear()
-    scans.spend = {ALICE: 6.5}
+    await monitor.sync(config)
+    try:
+        await _until(lambda: scans.calls == 1)
+        started_during_scan = OCTOBER + timedelta(seconds=1)
+        clock.now = started_during_scan + timedelta(seconds=1)
+        scans.release.set()
+        await _until(lambda: monitor.status().snapshot is not None)
+        assert monitor.status().to_dict()["generated_at"] == OCTOBER.isoformat()
 
-    monitor.response_finished(BOB, None, OCTOBER)
-    await _until(lambda: scans.calls == 2)
-    monitor.response_finished(ALICE, 1.0, OCTOBER)
+        clock.now += timedelta(seconds=1)
+        monitor.response_finished(BOB, 0.25, clock.now)
+        assert monitor._spend_usd(BOB) == 0.25
+        assert not monitor._wake.is_set()
 
-    # Until the scan completes, the last scan and both replies count.
-    assert monitor._spend_usd(ALICE) == 8.0
-    scans.release.set()
-    await _until(lambda: monitor._spend_usd(ALICE) == 7.5)
-    await monitor.stop()
+        scans.spend = {ALICE: 0.50, BOB: 0.25}
+        monitor.response_finished(ALICE, 0.50, started_during_scan)
+        assert monitor._spend_usd(ALICE) == 0.375  # Not 0.875: the published scan already counted part of the turn.
+        assert _decide(monitor, ALICE, "astra") == "astra"
+        await _until(lambda: scans.calls == 2 and monitor._spend_usd(ALICE) == 0.50)
+        await _quiet()
+        assert scans.calls == 2
+    finally:
+        scans.release.set()
+        await monitor.stop()
 
 
 @pytest.mark.asyncio
