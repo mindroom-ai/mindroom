@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING
 
+from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.prompt_rendering.templates import render_prompt_template
 from mindroom.redaction import REDACTION_FAILED, redact_private_keys, redact_sensitive_text
 from mindroom.tool_system.events import body_without_tool_markers
@@ -57,6 +58,7 @@ def build_memory_messages(
     user_id: str | None,
     *,
     include_speakers: bool = False,
+    handoff_author_id: str | None = None,
 ) -> list[dict[str, str]]:
     """Redact automatic writes, keeping the current prompt as the final user message."""
     messages: list[dict[str, str]] = []
@@ -69,8 +71,11 @@ def build_memory_messages(
                 if include_speakers:
                     item["speaker"] = message.sender
                 messages.append(item)
-    current = {"role": "user", "content": redact_memory_text(prompt)}
-    if include_speakers and user_id:
+    body = redact_memory_text(prompt)
+    if body and handoff_author_id is not None:
+        body = render_msg_tag(sender=handoff_author_id, body=body, requester_id=user_id)
+    current = {"role": "user", "content": body}
+    if include_speakers and user_id and handoff_author_id is None:
         current["speaker"] = user_id
     messages.append(current)
     return messages

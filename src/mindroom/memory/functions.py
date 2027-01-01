@@ -614,6 +614,7 @@ async def store_conversation_memory(
     *,
     team_name: str | None = None,
     source: MemorySource | None = None,
+    handoff_author_id: str | None = None,
 ) -> None:
     """Store one conversation turn of an agent, or of the team the members in ``caller`` form, for future recall."""
     if not prompt:
@@ -634,5 +635,11 @@ async def store_conversation_memory(
             if backend.capabilities.stores_conversations:
                 await backend.store_conversation(
                     ctx,
-                    build_memory_messages(prompt, thread_history, user_id, include_speakers=ctx.backend == "vector"),
+                    build_memory_messages(
+                        prompt,
+                        thread_history,
+                        user_id,
+                        include_speakers=ctx.backend == "vector",
+                        handoff_author_id=handoff_author_id,
+                    ),
                 )

@@ -176,6 +176,14 @@ class TestSubscriptionsEndpoints:
         assert response.status_code == 404
         assert "No subscription found" in response.json()["detail"]
 
+    def test_cancel_subscription_rate_limit(
+        self, client: TestClient, mock_supabase: MagicMock, mock_verify_user: Mock
+    ) -> None:
+        """The HTTP request, not the cancel JSON body, identifies the caller for SlowAPI."""
+        mock_supabase.table().select().eq().limit().execute.return_value = Mock(data=[])
+        responses = [client.post("/my/subscription/cancel", json={"cancel_at_period_end": True}) for _ in range(6)]
+        assert [response.status_code for response in responses] == [404] * 5 + [429]
+
     def test_cancel_subscription_already_cancelled(
         self, client: TestClient, mock_supabase: MagicMock, mock_verify_user: Mock
     ):

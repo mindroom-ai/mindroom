@@ -432,6 +432,8 @@ def _build_live_agent(  # noqa: C901 - SDK class is defined lazily
             return True
 
         def _on_delegation(self, event: GPTLiveDelegation) -> None:
+            if event.mode != "client":
+                return
             # A delegation can follow the accepted start in the same receive-loop turn.
             self._confirm_replacement_started()
             if self._delegations is not None and self._recovery_deadline is None:

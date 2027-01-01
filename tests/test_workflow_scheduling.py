@@ -86,6 +86,12 @@ def _conversation_reader(*, latest_thread_event_id: str | None = None) -> AsyncM
     return reader
 
 
+def test_saved_last_weekday_schedule_keeps_its_next_run() -> None:
+    """Keep the next run for existing schedules that combine a calendar range and a last weekday."""
+    next_run = next_cron_run_utc("0 0 25-27 * L5", datetime(2026, 1, 1, tzinfo=UTC), "UTC")
+    assert next_run == datetime(2026, 1, 30, tzinfo=UTC)
+
+
 def test_naive_execute_at_is_treated_as_utc() -> None:
     """Naive parser output must be pinned to UTC so instants compare against datetime.now(UTC)."""
     workflow = ScheduledWorkflow(

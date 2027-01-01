@@ -89,6 +89,7 @@ class IngressFacts:
     # Keep the command resolver and its handlers on the same generation through async dispatch.
     command_plugins: ConfigPlugins | None = field(default=None, compare=False, repr=False)
     recovering_command: bool = False
+    sender_authored_handoff: bool = False
     _mixed_authorship: bool = field(default=False, kw_only=True, repr=False)
 
     @property
@@ -202,6 +203,7 @@ class IngressFacts:
             automation_origin=self.automation_origin,
             restrictions=self.restrictions,
             silent=self.silent,
+            handoff_author_id=self.physical_sender if self.sender_authored_handoff else None,
         )
         if (
             not self._mixed_authorship

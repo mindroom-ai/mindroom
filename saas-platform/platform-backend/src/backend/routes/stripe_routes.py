@@ -19,6 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
 if TYPE_CHECKING:
+    from stripe.params.checkout import SessionCreateParams
     from supabase import Client
 
 router = APIRouter()
@@ -296,7 +297,7 @@ def _checkout_url(user: dict, payload: CheckoutRequest, price_id: str) -> str:
         raise HTTPException(status_code=409, detail=_CHECKOUT_CHANGED)
 
     generation += 1
-    checkout_params: stripe.checkout.Session.CreateParams = {
+    checkout_params: SessionCreateParams = {
         # All workers observing this generation share the key, even for different prices.
         "idempotency_key": f"mindroom-hosted-checkout:{customer_id}:{generation}",
         "customer": customer_id,

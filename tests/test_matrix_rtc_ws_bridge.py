@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mindroom.matrix_rtc import ws_bridge
+from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT, OPENAI_TTS
 
 if TYPE_CHECKING:
     from livekit.agents.voice.io import PlaybackProgressedEvent, PlaybackStartedEvent
@@ -260,9 +261,16 @@ async def test_missing_playout_ack_never_holds_sdk_open(monkeypatch: pytest.Monk
     await output.aclose()
 
 
-@pytest.mark.parametrize("cascaded", [False, True])
+@pytest.mark.parametrize(
+    "tts_model",
+    [
+        pytest.param(None, id="realtime"),
+        pytest.param(OPENAI_TTS, id="default-tts"),
+        pytest.param("gpt-4o-mini-tts", id="explicit-hosted-tts"),
+    ],
+)
 async def test_headless_agents_share_provider_and_final_turn_hooks(
-    cascaded: bool,
+    tts_model: str | None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Exercise both builders and their real SDK event emitter, with only session startup replaced."""
@@ -293,6 +301,9 @@ async def test_headless_agents_share_provider_and_final_turn_hooks(
         assert agent is not None
         assert session.input.audio is not None
         assert session.output.audio is not None
+        if tts_model is not None:
+            assert session.tts is not None
+            assert session.tts.model == tts_model
         bridge.push_audio(b"\x01\x00" * 320)
         assert not any((await anext(session.input.audio)).data)
         session.emit("agent_state_changed", AgentStateChangedEvent(old_state="listening", new_state="thinking"))
@@ -306,10 +317,10 @@ async def test_headless_agents_share_provider_and_final_turn_hooks(
 
     monkeypatch.setattr(AgentSession, "start", start)
     options: CascadedVoiceAgentOptions | VoiceAgentOptions
-    if cascaded:
+    if tts_model is not None:
         options = CascadedVoiceAgentOptions(
             stt=SpeechServiceOptions("openai", "whisper-1", "test"),
-            tts=SpeechServiceOptions("openai", "gpt-4o-mini-tts", "test"),
+            tts=SpeechServiceOptions("openai", tts_model, "test", base_url=OPENAI_BASE_URL_DEFAULT),
             respond=AsyncMock(),
             on_conversation_turn=record,
         )
@@ -320,6 +331,6 @@ async def test_headless_agents_share_provider_and_final_turn_hooks(
         bridge.set_speaking_rate(1.1)
         assert captions == saved == [("user", "Hi")]
         assert states == ["connecting", "thinking"]
-        assert (bridge._session.output.transcription is not None) == cascaded
+        assert (bridge._session.output.transcription is not None) == (tts_model is not None)
     finally:
         await bridge.aclose()

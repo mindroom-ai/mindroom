@@ -527,9 +527,19 @@ class ListeningService:
                 continue
             if is_unfinished_reply(message.content) and not waited_out:
                 return heard, messages[:index]
-            # An entity's reply written for someone stays its author's; a relayed message is its original sender's.
             speaker = facts.physical_sender if facts.acts_for_requester else facts.run_requester_id
-            heard.append(HeardMessage(replace_visible_message(message, sender=speaker), facts.restrictions.derived()))
+            requester_id = None
+            if facts.sender_authored_handoff:
+                origin = facts.origin
+                speaker = origin.speaker_id or facts.physical_sender
+                requester_id = origin.requester_id
+            heard.append(
+                HeardMessage(
+                    replace_visible_message(message, sender=speaker),
+                    facts.restrictions.derived(),
+                    requester_id=requester_id,
+                ),
+            )
         self._membership_pending.discard((agent_name, room_id))
         return heard, messages
 

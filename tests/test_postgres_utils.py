@@ -208,7 +208,8 @@ def test_pool_configures_timeout_without_changing_checkout_semantics(
 ) -> None:
     """Both checkout paths keep ordinary transaction semantics and honor the configured timeout or default."""
     psycopg = pytest.importorskip("psycopg")
-    dsn = psycopg.conninfo.make_conninfo(postgres_journal_url, options="-c statement_timeout=750")
+    conninfo = pytest.importorskip("psycopg.conninfo")
+    dsn = conninfo.make_conninfo(postgres_journal_url, options="-c statement_timeout=750")
     pool = registry.acquire(dsn, PostgresPoolSettings(max_size=1, statement_timeout_ms=timeout_ms))
     raw = pool.getconn()
     try:

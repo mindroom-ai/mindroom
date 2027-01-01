@@ -81,6 +81,7 @@ def test_codec_round_trips_every_field() -> None:
         trailing_note=note_segment(NoteKind.ERROR, format_error_note("boom")),
         placeholder=TEAM_PLACEHOLDER,
         show_tool_calls=False,
+        handoff_author_id="@mindroom_research:localhost",
     )
 
     wire = json.loads(encode_presentation(presentation))

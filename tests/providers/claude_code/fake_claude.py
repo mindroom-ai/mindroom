@@ -57,6 +57,19 @@ LEDGER_NAMES = {
 }
 
 
+def option_value(args: list[str], flag: str) -> str | None:
+    """Read a value option in either SDK spelling, distinguishing an empty value from absence."""
+    values = [
+        args[index + 1] if arg == flag else arg.partition("=")[2]
+        for index, arg in enumerate(args)
+        if arg == flag or arg.startswith(f"{flag}=")
+    ]
+    if not values:
+        return None
+    [value] = values
+    return value
+
+
 class FakeClaude:
     """One scripted Claude Code process."""
 
@@ -159,10 +172,8 @@ class FakeClaude:
         return self.process.get("mcp_status", "connected")
 
     def servers(self) -> list[str]:
-        if "--mcp-config" not in self.args:
-            return []
-        config = json.loads(self.args[self.args.index("--mcp-config") + 1])
-        return list(config.get("mcpServers", {}))
+        config = option_value(self.args, "--mcp-config")
+        return [] if config is None else list(json.loads(config).get("mcpServers", {}))
 
     def connect_tools(self) -> None:
         """Shake hands with each SDK MCP server and list its tools, as Claude Code does before its first turn."""
@@ -393,16 +404,15 @@ class FakeClaude:
             sys.exit(0)
 
     def run(self, profile: str | None) -> None:
-        system_prompt = ""
+        system_prompt = option_value(self.args, "--system-prompt")
         modes: list[int] = []
-        if "--system-prompt-file" in self.args:
-            file = Path(self.args[self.args.index("--system-prompt-file") + 1])
+        if (prompt_file := option_value(self.args, "--system-prompt-file")) is not None:
+            assert system_prompt is None, "A file-based system prompt must not also be on the command line"
+            file = Path(prompt_file)
             system_prompt = file.read_text()
             modes = [stat.S_IMODE(path.stat().st_mode) for path in (file, file.parent)]
-        elif "--system-prompt" in self.args:
-            system_prompt = self.args[self.args.index("--system-prompt") + 1]
         timeout = os.environ.get("MCP_TOOL_TIMEOUT")
-        started = {"cwd": str(Path.cwd()), "system_prompt": system_prompt, "prompt_modes": modes}
+        started = {"cwd": str(Path.cwd()), "system_prompt": system_prompt or "", "prompt_modes": modes}
         background = ("CLAUDE_CODE_DISABLE_MCP_TASK_BACKGROUND", "CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS")
         started["background"] = [os.environ.get(name) for name in background]
         trusted = (

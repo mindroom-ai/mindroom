@@ -467,8 +467,21 @@ def test_1000_unfinished_nodes_with_long_unicode_labels_fit_and_counts_stay_true
     assert meta["counts"]["failed"] == 40
 
 
-def test_rows_come_in_the_order_a_person_can_act_on() -> None:
-    """Waiting for a person first, then failed, running, queued, and completed newest first."""
+@pytest.mark.parametrize(
+    ("shown", "omitted_calls"),
+    [
+        (0, (1, 2, 2, 2, 3)),
+        (2, (1, 2, 1, 2, 2)),
+        (5, (1, 1, 1, 2, 0)),
+        (6, (1, 1, 0, 2, 0)),
+        (10, (0, 0, 0, 0, 0)),
+    ],
+)
+def test_rows_come_in_the_order_a_person_can_act_on(
+    shown: int,
+    omitted_calls: tuple[int, int, int, int, int],
+) -> None:
+    """Keep calls in priority order and count omitted calls by status at each visible prefix."""
     nodes = [
         _node(1, state=WorkflowNodeState.COMPLETED, ended_at=_STARTED.format(10)),
         _node(2, state=WorkflowNodeState.COMPLETED, ended_at=_STARTED.format(20)),
@@ -479,16 +492,21 @@ def test_rows_come_in_the_order_a_person_can_act_on() -> None:
         # Non-human waits rank alongside working calls.
         _node(7, state=WorkflowNodeState.WAITING, waiting_on="peer"),
         _node(8, kind="sleep", state=WorkflowNodeState.WAITING, waiting_on="timer"),
+        _node(9, state=WorkflowNodeState.CANCELLED),
+        _node(10, state=WorkflowNodeState.FAILED),
     ]
-    _, snapshot = _fitted(nodes)
+    graph = graph_rows(nodes, {}, (), [])
+    snapshot = fit_snapshot(graph, fits=lambda form: len(form["nodes"]) <= shown)
 
-    assert [node["id"] for node in snapshot["nodes"]] == ["n6", "n5", "n4", "n7", "n8", "n3", "n2", "n1"]
+    ordered_ids = ["n6", "n5", "n9", "n10", "n4", "n7", "n8", "n3", "n2", "n1"]
+    assert [node["id"] for node in snapshot["nodes"]] == ordered_ids[:shown]
+    queued, running, waiting, completed, failed = omitted_calls
     assert snapshot["omitted"] == {
-        "queued": 0,
-        "running": 0,
-        "waiting": 0,
-        "completed": 0,
-        "failed": 0,
+        "queued": queued,
+        "running": running,
+        "waiting": waiting,
+        "completed": completed,
+        "failed": failed,
         "edges": 0,
         "messages": 0,
         "groups": 0,

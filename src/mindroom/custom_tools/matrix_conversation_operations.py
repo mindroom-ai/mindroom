@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
 
 import nio
@@ -21,9 +22,12 @@ from mindroom.custom_tools.matrix_message_idempotency import MatrixMessageIdempo
 from mindroom.custom_tools.room_read_history import read_room_history_window
 from mindroom.dispatch_source import (
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+    allows_historical_authorship_claim,
     automation_origin_from_content,
     hook_source_from_content,
+    is_sender_authored_handoff,
 )
+from mindroom.entity_resolution import entity_identity_registry
 from mindroom.interactive import parse_and_format_interactive
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import edit_message_result, send_message_result, send_room_event_result
@@ -44,7 +48,7 @@ from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.sidecar_content import sidecar_mxc_url
 from mindroom.matrix.thread_fork_access import authorize_cross_room_fork_access
 from mindroom.matrix.thread_forks import with_fork_prefix
-from mindroom.matrix_content_keys import SUPPRESS_PUSH_KEY, is_tool_approval_event
+from mindroom.matrix_content_keys import SENDER_AUTHORED_HANDOFF_KEY, SUPPRESS_PUSH_KEY, is_tool_approval_event
 from mindroom.matrix_identifiers import valid_matrix_mxc_uri
 from mindroom.requester_identity import is_human_requester_id
 from mindroom.thread_summary.notices import set_initial_thread_summary
@@ -90,10 +94,10 @@ def _add_media_fields(payload: dict[str, object], message: ResolvedVisibleMessag
 
 def _message_payload(
     message: ResolvedVisibleMessage,
+    context: ToolRuntimeContext,
     *,
     trusted_sender_ids: frozenset[str],
     room_id: str | None = None,
-    current_user_id: str | None = None,
 ) -> dict[str, object]:
     """Project a visible message for the agent, with editability only for local thread rows."""
     payload = message.to_dict()
@@ -110,9 +114,13 @@ def _message_payload(
     if has_tool_trace(content):
         payload["has_tool_trace"] = True
     _add_media_fields(payload, message)
-    if message.sender in trusted_sender_ids:
+    internal = message.sender in trusted_sender_ids
+    managed = entity_identity_registry(context.config, context.runtime_paths).is_managed_user_id(message.sender)
+    if allows_historical_authorship_claim(content, internal=internal, managed=managed):
         if isinstance(original_sender := content.get(ORIGINAL_SENDER_KEY), str) and original_sender:
-            payload["original_sender"] = original_sender
+            is_human = partial(is_human_requester_id, config=context.config, runtime_paths=context.runtime_paths)
+            handoff = is_sender_authored_handoff(content, is_human, managed=managed)
+            payload["handoff_requester" if handoff else "original_sender"] = original_sender
         if (automation_origin := automation_origin_from_content(content)) is not None:
             payload["automation_origin"] = automation_origin
         if (hook_source := hook_source_from_content(content)) is not None:
@@ -121,8 +129,7 @@ def _message_payload(
         if message.room_id not in (None, room_id):
             payload["room_id"] = message.room_id
         else:
-            can_edit = not message.is_poll and current_user_id is not None and message.sender == current_user_id
-            payload["can_edit"] = can_edit
+            payload["can_edit"] = not message.is_poll and message.sender == context.client.user_id
     return payload
 
 
@@ -260,6 +267,7 @@ class MatrixMessageOperations:
             ):
                 extra_content[ORIGINAL_SENDER_KEY] = context.requester_id
                 extra_content[SOURCE_KIND_KEY] = TRUSTED_INTERNAL_RELAY_SOURCE_KIND
+                extra_content[SENDER_AUTHORED_HANDOFF_KEY] = True
             elif context.requester_id in context.config.bot_accounts:
                 # Name a bot-account requester the way ordinary agent replies do, so the recipient checks its access.
                 acting_requester = context.requester_id
@@ -681,7 +689,9 @@ class MatrixMessageOperations:
             action="read",
             room_id=room_id,
             limit=read_limit,
-            messages=[_message_payload(message, trusted_sender_ids=trusted_sender_ids) for message in messages],
+            messages=[
+                _message_payload(message, context, trusted_sender_ids=trusted_sender_ids) for message in messages
+            ],
         )
 
     async def _thread_read_payload(
@@ -732,7 +742,6 @@ class MatrixMessageOperations:
                     break
         visible_messages.reverse()
         trusted_sender_ids = trusted_visible_sender_ids(context.config, context.runtime_paths)
-        current_user_id = context.client.user_id
         return self._result(
             "ok",
             action="read",
@@ -742,9 +751,9 @@ class MatrixMessageOperations:
             messages=[
                 _message_payload(
                     message,
+                    context,
                     trusted_sender_ids=trusted_sender_ids,
                     room_id=room_id,
-                    current_user_id=current_user_id,
                 )
                 for message in visible_messages
             ],

@@ -267,6 +267,7 @@ async def dashboard(_: Annotated[object, Depends(verify_user)]) -> None:
 @router.get("/admin", dependencies=[Depends(require_platform_administrator), Depends(require_client_user)])
 @router.get("/dashboard", dependencies=[Depends(require_client_user), Depends(dashboard)])
 @router.get("/jobs/latest", dependencies=[Depends(require_platform_administrator)])
+@router.get("/jobs/with-head", dependencies=[Depends(require_platform_administrator)])
 @router.post("/preferences", dependencies=[Depends(require_platform_administrator)])
 async def excluded() -> str:
     return "direct only"
@@ -275,6 +276,11 @@ async def excluded() -> str:
 @router.get("/jobs/{job_id}", dependencies=[Depends(require_client_user)])
 async def job(job_id: str) -> str:
     return job_id
+
+
+@router.head("/jobs/with-head", status_code=204, dependencies=[Depends(require_client_user)])
+async def job_head() -> None:
+    pass
 
 
 @router.get("/preferences", dependencies=[Depends(require_client_user)])
@@ -698,10 +704,24 @@ def test_matrix_http_keeps_admitted_matches_and_url_lookup(matrix_plugin_app: Fa
     assert alice.get(f"{base}/preferences").json() == {}
     wrong_method = alice.patch(f"{base}/preferences")
     assert wrong_method.status_code == 405
-    assert wrong_method.headers["allow"] == "GET"
+    assert set(wrong_method.headers["allow"].split(", ")) == {"GET", "HEAD"}
     assert alice.get(f"{base}/stream-link").json() == "ws://testserver/api/plugins/demo/stream"
     assert alice.get(f"{base}/admin-only/", follow_redirects=False).status_code == 404
     assert alice.get(f"{base}/preferences/", follow_redirects=False).status_code == 404
+
+
+def test_matrix_http_head_keeps_route_precedence_and_auth(matrix_plugin_app: FastAPI) -> None:
+    """An explicit HEAD wins, otherwise the first GET is selected and can still be excluded."""
+    alice = matrix_http_client(matrix_plugin_app, matrix_identity(ALICE))
+    anonymous = TestClient(matrix_plugin_app)
+    base = "/api/plugins/demo"
+    response = alice.head(f"{base}/preferences")
+    assert response.status_code == 200
+    assert response.content == b""
+    assert anonymous.head(f"{base}/preferences").status_code == 401
+    assert alice.head(f"{base}/jobs/with-head").status_code == 204
+    assert anonymous.head(f"{base}/jobs/with-head").status_code == 401
+    assert alice.head(f"{base}/jobs/latest").status_code == 404
 
 
 @pytest.mark.asyncio

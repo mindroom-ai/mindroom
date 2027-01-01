@@ -137,7 +137,6 @@ from mindroom.matrix_rtc.voice_agent import (
     RealtimeVoiceBridge,
     VoiceAgentOptions,
     _RealtimeResponseUsage,
-    matrix_calls_dependencies_available,
 )
 from mindroom.matrix_rtc.ws_bridge import WebSocketVoiceBridge
 from mindroom.model_defaults import LOCAL_OPENAI_API_KEY_DEFAULT
@@ -3906,8 +3905,10 @@ async def test_older_matrix_calls_extra_only_needs_compatible_aiortc_for_native(
         **_admission(ResponseAdmissionGate(), _admission_available),
     )
 
-    assert isinstance(manager, CallManager) is (backend != "native")
-    assert matrix_calls_dependencies_available()
+    if backend == "native":
+        assert manager is None
+    else:
+        assert isinstance(manager, CallManager)
 
 
 @pytest.mark.asyncio
@@ -3981,28 +3982,32 @@ async def test_maybe_build_call_manager_auto_installs_missing_extra(
 
 
 @pytest.mark.asyncio
-async def test_preload_builds_the_token_encoder_off_the_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_preload_builds_the_token_encoder_off_the_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
     """Startup builds the call token encoder in a worker thread, and only when calls are enabled."""
     livekit_plugins = ModuleType("livekit.plugins")
     livekit_plugins.openai = ModuleType("livekit.plugins.openai")
     monkeypatch.setitem(sys.modules, "livekit.plugins", livekit_plugins)
-    monkeypatch.setattr("mindroom.matrix_rtc.call_manager.matrix_calls_dependencies_available", lambda: True)
+    monkeypatch.setattr("mindroom.matrix_rtc.call_manager.ensure_optional_deps", MagicMock())
     encoder_threads: list[int] = []
     monkeypatch.setattr(
         "mindroom.matrix_rtc.call_manager.load_o200k",
         lambda: encoder_threads.append(threading.get_ident()),
     )
 
-    await preload_matrix_call_dependencies(_config(enabled=False))
+    paths = test_runtime_paths(tmp_path)
+    await preload_matrix_call_dependencies(_config(enabled=False), paths)
     assert encoder_threads == []
 
-    await preload_matrix_call_dependencies(_config())
+    await preload_matrix_call_dependencies(_config(), paths)
     assert len(encoder_threads) == 1
     assert encoder_threads[0] != threading.get_ident()
 
 
 @pytest.mark.asyncio
-async def test_preload_matches_the_configured_call_backends(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_preload_matches_the_configured_call_backends(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """In-process call backends load LiveKit here; GPT-Live calls get an idle audio process instead."""
     imported: list[str] = []
     prewarms: list[None] = []
@@ -4015,11 +4020,12 @@ async def test_preload_matches_the_configured_call_backends(monkeypatch: pytest.
             return ModuleType(name)
 
     monkeypatch.setitem(sys.modules, "livekit.plugins", RecordingPlugins("livekit.plugins"))
-    monkeypatch.setattr("mindroom.matrix_rtc.call_manager.matrix_calls_dependencies_available", lambda: True)
+    monkeypatch.setattr("mindroom.matrix_rtc.call_manager.ensure_optional_deps", MagicMock())
     monkeypatch.setattr("mindroom.matrix_rtc.call_manager.load_o200k", lambda: None)
     monkeypatch.setattr("mindroom.matrix_rtc.call_manager.prewarm_call_audio_process", lambda: prewarms.append(None))
 
-    await preload_matrix_call_dependencies(_config())
+    paths = test_runtime_paths(tmp_path)
+    await preload_matrix_call_dependencies(_config(), paths)
     assert (imported, prewarms) == (["openai"], [])
 
     live_only = _config()
@@ -4028,8 +4034,63 @@ async def test_preload_matches_the_configured_call_backends(monkeypatch: pytest.
     }
     live_only.calls.agents["helper"] = "live"
     imported.clear()
-    await preload_matrix_call_dependencies(live_only)
+    await preload_matrix_call_dependencies(live_only, paths)
     assert (imported, prewarms) == ([], [None])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("installed_version", [None, "1.8.11", "1.8.12"])
+async def test_mixed_call_preload_requires_supported_dependencies_without_installing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    installed_version: str | None,
+) -> None:
+    """Before the call manager can upgrade the SDK, neither process may import the stale copy."""
+    from mindroom.matrix_rtc import call_manager  # noqa: PLC0415
+
+    config = _config()
+    config.agents["other"] = AgentConfig(display_name="Other")
+    config.calls.profiles.update(_live_config().calls.profiles)
+    config.calls.agents["other"] = "live"
+    paths = test_runtime_paths(tmp_path)
+    real_find_spec = importlib.util.find_spec
+    real_version = importlib.metadata.version
+
+    def find_spec(name: str) -> object | None:
+        if name.startswith("livekit."):
+            return None if installed_version is None else object()
+        return real_find_spec(name)
+
+    def version(name: str) -> str:
+        if name == "livekit-agents" and installed_version is not None:
+            return installed_version
+        return real_version(name)
+
+    imported: list[str] = []
+
+    class RecordingPlugins(ModuleType):
+        def __getattr__(self, name: str) -> ModuleType:
+            if name != "openai":
+                raise AttributeError(name)
+            imported.append(name)
+            return ModuleType(name)
+
+    spawn = MagicMock()
+    load_encoder = MagicMock()
+    install = MagicMock()
+    monkeypatch.setattr(importlib.util, "find_spec", find_spec)
+    monkeypatch.setattr(importlib.metadata, "version", version)
+    monkeypatch.setitem(sys.modules, "livekit.plugins", RecordingPlugins("livekit.plugins"))
+    monkeypatch.setattr(call_manager, "prewarm_call_audio_process", spawn)
+    monkeypatch.setattr(call_manager, "load_o200k", load_encoder)
+    monkeypatch.setattr("mindroom.tool_system.dependencies._install_optional_extras", install)
+
+    await preload_matrix_call_dependencies(config, paths)
+
+    install.assert_not_called()
+    expected_calls = 1 if installed_version == "1.8.12" else 0
+    assert imported == ["openai"] * expected_calls
+    assert spawn.call_count == load_encoder.call_count == expected_calls
 
 
 def test_voice_backend_availability_requires_runtime_credentials(

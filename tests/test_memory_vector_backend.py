@@ -9,16 +9,19 @@ from contextlib import suppress
 from datetime import date
 from hashlib import sha256
 from typing import TYPE_CHECKING
+from unittest.mock import MagicMock
 
 import pytest
 
 from mindroom.ai_policy import AIPolicyError
+from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.memory import _MemoryLLMConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.memory import MemoryTools
+from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.embeddings.errors import EmbedderRequestError
 from mindroom.embeddings.health_state import get_embedder_failure, reset_embedder_health_generation
 from mindroom.helper_usage import HelperUsageOwner, helper_usage_owner_context
@@ -36,9 +39,13 @@ from mindroom.memory.functions import (
 )
 from mindroom.memory.shared import MemoryNotFoundError
 from mindroom.redaction import REDACTED
+from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system import dependencies
+from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from mindroom.turn_origin import classify_turn_origin
 from mindroom.usage.stats import collect_admin_usage
 from mindroom.usage.storage import SYSTEM_USAGE_ENTITY
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, usage
@@ -250,6 +257,80 @@ async def test_completed_turn_extraction_receives_attributed_redacted_messages(c
     assert extraction_new_messages(prompt) == (
         f"assistant: @first:test.local: password: {REDACTED}\nuser: @second:test.local: My project ships Friday.\n"
     )
+
+
+@pytest.mark.asyncio
+async def test_completed_handoff_preserves_author_at_vector_extraction(
+    config: Config,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The native extraction request names the verified writer without changing the write scope."""
+    paths = runtime_paths_for(config)
+    config.memory.llm = _MemoryLLMConfig(provider="openai", config={"api_key": "test-key", "model": "gpt-6-luna"})
+    locked = LockedTurns(MagicMock(runtime_paths=paths))
+    locked.deps.runtime.config = config
+    locked.deps.runtime.orchestrator.effective_policy_config.return_value = config
+    requester = "@alice:example.org"
+    author = "@planner:example.org"
+    origin = classify_turn_origin(
+        transport_sender_id=author,
+        requester_id=requester,
+        sender_entity_name="planner",
+        requester_entity_name=None,
+        source_kind=TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+        original_sender=requester,
+        trusted_user_relay=True,
+        handoff_author_id=author,
+    )
+    identity = ToolExecutionIdentity(
+        channel="matrix",
+        agent_name="one",
+        requester_id=requester,
+        room_id="!room:example.org",
+        thread_id="$thread",
+        resolved_thread_id="$thread",
+        session_id="session-alice",
+    )
+    body = "Check the library hours."
+    queue = locked.memory_persistence(
+        agent_name="one",
+        config=config,
+        plugins=config_plugins(config, paths),
+        turn_id="reply",
+        memory_exposures=None,
+        session_id="session-alice",
+        execution_identity=identity,
+        prompt=f"{body}\npassword: sample-only-key\n{'x' * 70_000}",
+        thread_history=(),
+        user_id=requester,
+        hook_source=None,
+        origin=origin,
+    )
+    assert queue is not None
+    wire = Wire(
+        sse_response(
+            [
+                chat_chunk({"content": '{"memory":[{"text":"Check the library hours."}]}'}),
+                chat_chunk({}, finish_reason="stop"),
+                chat_chunk(None),
+                "[DONE]",
+            ],
+        ),
+    )
+    wire_openai_extraction(monkeypatch, wire)
+    monkeypatch.setattr("mindroom.memory.config.create_configured_embedder", lambda *_a, **_kw: TestMemoryEmbedder())
+    async with wire.client:
+        queue()
+        assert await wait_for_background_tasks(timeout=5, owner=locked.deps.runtime)
+
+    assert len(wire.requests) == 1
+    _, user = wire.body()["messages"]
+    assert extraction_new_messages(user["content"]) == (
+        f'user: <msg from="{author}" requester="{requester}"><![CDATA[{body}\npassword: {REDACTED}]]></msg>\n'
+    )
+    [fact] = await _agent_facts(config)
+    assert (fact["user_id"], fact["memory"]) == ("agent_one", body)
+    assert await _agent_facts(config, "three") == []
 
 
 @pytest.mark.asyncio

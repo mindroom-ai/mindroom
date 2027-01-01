@@ -93,7 +93,6 @@ from mindroom.matrix_rtc.voice_agent import (
     LiveVoiceAgentOptions,
     RealtimeVoiceBridge,
     VoiceAgentOptions,
-    matrix_calls_dependencies_available,
 )
 from mindroom.message_target import MessageTarget
 from mindroom.requester_identity import is_historical_managed_entity_id, is_human_requester_id
@@ -644,22 +643,28 @@ def _build_call_instructions(chat_system_prompt: str, origin_brief: str = "") ->
     return "\n\n".join(part for part in parts if part)
 
 
-async def preload_matrix_call_dependencies(config: Config) -> None:
-    """Load optional call SDKs and the call token encoder before bots start syncing."""
-    if not config.calls.enabled or not matrix_calls_dependencies_available():
+async def preload_matrix_call_dependencies(config: Config, runtime_paths: RuntimePaths) -> None:
+    """Warm supported call SDKs and the call token encoder before bots start syncing."""
+    if not config.calls.enabled:
         return
-    backends = {config.calls.resolve_agent_config(agent).backend for agent in config.calls.agents}
     try:
-        if backends - {"live"}:
-            # Realtime and cascaded calls run LiveKit in this process; it registers plugins on the main thread.
-            with optional_dependency_environment():
+        with optional_dependency_environment():
+            try:
+                ensure_optional_deps(MATRIX_CALLS_MODULES, "matrix_calls", runtime_paths, auto_install=False)
+            except ImportError:
+                # The call manager can install or upgrade the extra later; neither process should load it yet.
+                return
+
+            backends = {config.calls.resolve_agent_config(agent).backend for agent in config.calls.agents}
+            if backends - {"live"}:
+                # Realtime and cascaded calls load LiveKit here; plugins register on the main thread.
                 from livekit.plugins import openai  # noqa: F401, PLC0415
+            if "live" in backends:
+                # Start importing LiveKit in the child before the first GPT-Live call needs it.
+                prewarm_call_audio_process()
 
         # Call setup counts tokens; building the encoder on the event loop would stall it for about 300 ms.
         await asyncio.to_thread(load_o200k)
-        if "live" in backends:
-            # The first GPT-Live call would otherwise wait for its audio process to import the LiveKit Agents SDK.
-            prewarm_call_audio_process()
     except Exception:
         logger.warning("calls_dependency_preload_failed", exc_info=True)
 

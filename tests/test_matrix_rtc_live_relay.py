@@ -24,6 +24,7 @@ from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests import test_matrix_rtc_audio_process as audio
 from tests import test_matrix_rtc_call_tools as tools
 from tests.test_desktop_live_session import _JPEG, _Link
+from tests.test_matrix_rtc_live_voice_sdk import _gpt_live_session, _push_input_silence
 from tests.test_matrix_rtc_live_voice_sdk import provider as provider  # noqa: PLC0414
 
 if TYPE_CHECKING:
@@ -205,9 +206,11 @@ async def test_slow_publication_cannot_queue_unbounded_work(room: _Room) -> None
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("timed", [True, False], ids=["transcript-gap", "untimed-with-audio"])
 async def test_provider_barge_in_invalidates_queued_work_and_sends_priority_cancel(
     room: _Room,
     provider: _ProviderHTTP,
+    timed: bool,
 ) -> None:
     """The first request works. Speech over it fences that turn and its queue before a rebind."""
     active: list[bool] = []
@@ -234,15 +237,27 @@ async def test_provider_barge_in_invalidates_queued_work_and_sends_priority_canc
         send = bridge.bind_desktop(receive, identity=_IDENTITY, share_id=_SHARE)
         send("YQ==")
         await audio._until(lambda: room.publish.called)
-        provider.socket.feed({"type": "session.input_transcript.delta", "delta": "Go.", "start_ms": 0, "end_ms": 100})
+        provider.socket.feed(
+            {
+                "type": "session.input_transcript.delta",
+                "delta": "Go.",
+                **({"start_ms": 0, "end_ms": 100} if timed else {}),
+            },
+        )
         for request in ("first", "queued"):
             provider.socket.feed(
                 {"type": "session.delegation.created", "delegation": {"id": request, "target": "client"}},
             )
         await audio._until(lambda: bool(active))
         assert active == [True]
+        if not timed:
+            _push_input_silence(_gpt_live_session(cast("LiveVoiceBridge", media[0])))
         provider.socket.feed(
-            {"type": "session.input_transcript.delta", "delta": "Stop.", "start_ms": 2000, "end_ms": 2100},
+            {
+                "type": "session.input_transcript.delta",
+                "delta": "Stop.",
+                **({"start_ms": 2000, "end_ms": 2100} if timed else {}),
+            },
         )
         await audio._until(lambda: room.publish.await_count == 2)
         assert seen == [""]

@@ -1679,8 +1679,9 @@ async def test_missing_playwright_fails_cleanly_at_start_and_reports_runtime_mis
     provider = _LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path, headless=True)
     status = await provider.execute("status", {})
     assert status.payload["running"] is False
-    with pytest.raises(PlaywrightBrowserError, match="Playwright is not installed"):
+    with pytest.raises(PlaywrightBrowserError, match="Playwright is not installed") as exc_info:
         await provider.execute("start", {})
+    assert "uv pip install 'mindroom[browser]'" in str(exc_info.value)
 
 
 def test_target_id_generation_is_collision_safe_and_never_reuses_retired_ids(

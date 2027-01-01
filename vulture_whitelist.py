@@ -61,6 +61,7 @@ _.edge_fulltext_search  # Fact search dispatched by Graphiti (src/mindroom/knowl
 _.node_fulltext_search  # Entity search dispatched by Graphiti (src/mindroom/knowledge_graph/clients.py)
 dashboard_credentials_supported  # unused variable (src/mindroom/agent_policy.py)
 can_use  # JSON response field consumed by connections portal (src/mindroom/api/connections.py)
+can_edit  # Serialized skill response field (src/mindroom/api/skills.py).
 owned_agents  # Pydantic API response field for Desktop agent discovery (src/mindroom/api/desktop_ownership.py)
 _.verification_url  # Device sign-in JSON field consumed by Connections (src/mindroom/providers/openai/codex_login.py)
 host_fallback_connected  # Shared model account JSON response field (src/mindroom/api/shared_model_accounts.py)

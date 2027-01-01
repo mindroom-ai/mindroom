@@ -17,6 +17,7 @@ from mindroom.custom_tools.attachment_helpers import (
 )
 from mindroom.custom_tools.room_read_history import read_room_history_window
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
+from mindroom.dispatch_source import is_sender_authored_handoff
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.matrix.client_delivery import (
     MatrixDeliveryFailure,
@@ -41,7 +42,7 @@ from mindroom.matrix_content_keys import (
     UNREADABLE_EDIT_NOTICE,
     is_member_notification,
 )
-from mindroom.requester_identity import is_historical_managed_entity_id
+from mindroom.requester_identity import is_historical_managed_entity_id, is_human_requester_id
 from mindroom.thread_tags import (
     RESOLVED_THREAD_TAG,
     SNOOZED_THREAD_TAG,
@@ -121,6 +122,7 @@ def _plan_thread_copy(
     *,
     entity_name_for_sender: Callable[[str], str | None],
     is_historical_sender: Callable[[str], bool],
+    is_human_requester: Callable[[str], bool],
     mover_id: str,
     display_names: Mapping[str, str],
     mentioned_user_ids: Callable[[dict[str, Any]], list[str]],
@@ -154,11 +156,9 @@ def _plan_thread_copy(
         restrictions = TurnRestrictions.combine((turn_restrictions, original))
         named = message.sender == mover_id
         speaks_for = message.content.get(ORIGINAL_SENDER_KEY)
-        if trusted_sender and isinstance(speaks_for, str) and speaks_for:
-            # MindRoom's own posts on someone's behalf (voice transcripts,
-            # handoffs, earlier move copies) keep who they speak for, because
-            # prompts label them with that person. A human's own field is never copied,
-            # so a person cannot make a copy claim another author.
+        handoff = is_sender_authored_handoff(message.content, is_human_requester, managed=trusted_sender)
+        if trusted_sender and isinstance(speaks_for, str) and speaks_for and not handoff:
+            # Keep a trusted relay's original speaker; a handoff instead speaks as the sending agent.
             content[ORIGINAL_SENDER_KEY] = speaks_for
             # An earlier move's copy, which mentions nobody, already names its author.
             named = named or message.content.get(SKIP_MENTIONS_KEY) is True
@@ -314,6 +314,11 @@ async def _prepare_move(  # noqa: PLR0911
         ).current_entity_name_for_user_id,
         is_historical_sender=lambda sender: is_historical_managed_entity_id(
             sender,
+            context.current_config,
+            context.runtime_paths,
+        ),
+        is_human_requester=lambda requester: is_human_requester_id(
+            requester,
             context.current_config,
             context.runtime_paths,
         ),

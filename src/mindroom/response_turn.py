@@ -51,6 +51,7 @@ from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, RUN_LOOP_STOP_REASON, RunReq
 from mindroom.logging_config import exception_log_fields, get_logger
 from mindroom.media_inputs import MediaInputs
 from mindroom.owner_run_options import owner_run_metadata
+from mindroom.prompt_message_tags import render_current_prompt
 from mindroom.run_metadata_keys import (
     AI_RUN_METADATA_KEY,
     MATRIX_EVENT_ID_METADATA_KEY,
@@ -356,6 +357,8 @@ class ResponseTurnContext:
     recovered_model_calls: int = 0
     # The current message's author when it is not the requester: an entity's reply written for that human.
     current_sender_id: str | None = None
+    handoff_author_id: str | None = None
+    response_sender_id: str | None = None
     # Interactive selections reply to the question but consume history through the selecting source.
     history_boundary_event_id: str | None = None
     # The messages the prompt already holds, a route's named sources, which are left out of the thread's history.
@@ -1380,9 +1383,21 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
         turn_input=TurnInput(prompt_runtime_event=wake_prompt_event(ctx.prompt_meta)),
         paused=resume.paused,
     )
+    # If preparation never finishes, the replay row must still name the handoff's verified writer.
+    user_message = adapter.user_message
+    if ctx.handoff_author_id is not None:
+        user_message = render_current_prompt(
+            user_message,
+            requester_id=ctx.requester_id,
+            handoff_author_id=ctx.handoff_author_id,
+            response_sender_id=ctx.response_sender_id,
+            event_id=ctx.reply_to_event_id,
+            structured=ctx.current_prompt_is_structured,
+            member_display_names=ctx.member_display_names,
+        )
     run.record.start(
-        user_message=adapter.user_message,
-        user_message_is_structured=ctx.current_prompt_is_structured,
+        user_message=user_message,
+        user_message_is_structured=ctx.current_prompt_is_structured or ctx.handoff_author_id is not None,
         run_metadata=_interrupted_run_metadata(ctx, run),
     )
     try:

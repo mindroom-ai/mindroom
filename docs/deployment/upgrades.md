@@ -210,10 +210,11 @@ The stores rebuild from conversations active within `knowledge_graph.ingest.back
 The upgrade leaves the old FalkorDB graph files and ingestion cursors untouched under `knowledge_graph/`.
 See [Knowledge Graph](../knowledge-graph.md) for details.
 
-## Upgrading embedded RelateDB from 1.0.1 to 1.5.0
+## Upgrading embedded RelateDB
 
 Before upgrading, stop all MindRoom processes using the storage directory and back up `knowledge_graph/relate/` and `knowledge_graph/ingestion/` together.
-RelateDB upgrades the store format on the first writable open, even if no graph data is written.
+RelateDB 1.5 upgrades 1.0 stores on the first writable open, even if no graph data is written.
+RelateDB 1.7 opens existing 1.5 stores without rebuilding graphs, but after 1.7 writes new records, 1.5 cannot reopen them.
 To roll back, stop those processes again and replace both directories with their state from the same pre-upgrade backup before restarting the older version.
 Downgrading the package alone will not reopen the upgraded stores, and restoring the backup discards graph changes made since the backup.
 

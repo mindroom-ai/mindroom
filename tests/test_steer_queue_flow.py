@@ -36,6 +36,8 @@ from mindroom.constants import (
 from mindroom.conversation_resolver import ConversationResolver
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import (
+    EXTERNAL_TRIGGER_SOURCE_KIND,
+    REACTIVE_TRIGGER_SOURCE_KIND,
     SCHEDULED_SOURCE_KIND,
     SILENT_SCHEDULE_SOURCE_KIND,
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
@@ -50,12 +52,14 @@ from mindroom.interactive_models import InteractivePrompt, interactive_prompt_co
 from mindroom.llm.provider import Capabilities, ModelSelected, ReasoningDelta, StreamProgress, TextDelta, UsageReported
 from mindroom.llm.runs import RunStatus, run_tool_executions
 from mindroom.matrix.conversation_reads import projected_visible_messages
+from mindroom.matrix.message_builder import silent_wake_extra_content
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.matrix_content_keys import (
     REASONING_CONTENT_KEY,
     ROUTE_EVENT_TYPE,
+    SENDER_AUTHORED_HANDOFF_KEY,
     STREAM_STATUS_KEY,
 )
 from mindroom.mid_turn import MidTurnMode
@@ -409,6 +413,48 @@ async def _reply(turn: _Turn, source_event_id: str) -> rl.Reply:
 
 def _contents(request: ModelRequest) -> list[str]:
     return [str(message.content) for message in request.messages]
+
+
+async def test_a_named_self_handoff_waits_for_the_current_reply_and_keeps_its_author(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The tool's relay stays a queued turn for the requester, not a steer or the requester's words."""
+    turn = await _flow(tmp_path, monkeypatch, scripts={"default": []})
+    model = turn.models["default"]
+    body = "Check the library hours next."
+    handoff_id = "$handoff"
+
+    async def arrive() -> None:
+        await _dispatch_room_message(
+            turn,
+            handoff_id,
+            2,
+            {
+                "msgtype": "m.text",
+                "body": body,
+                "m.mentions": {"user_ids": [_AGENT_ID]},
+                ORIGINAL_SENDER_KEY: _REQUESTER,
+                SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+                SENDER_AUTHORED_HANDOFF_KEY: True,
+            },
+            sender=_AGENT_ID,
+        )
+        assert await turn.bot.journal_principal().is_pending(handoff_id)
+        assert len(model.requests) == 1
+
+    model.turns.extend([[Await(arrive), *answer("Finished the first task.")], answer("The library opens at nine.")])
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await turn.runner.generate_response(_first_request())
+        await drain_coalescing(turn.bot)
+
+    assert _answered_sources(turn) == [_SOURCE, handoff_id]
+    assert len(model.requests) == 2
+    [prompt] = [text for text in _contents(model.requests[-1]) if body in text]
+    assert f'from="{_AGENT_ID}"' in prompt
+    assert f'requester="{_REQUESTER}"' in prompt
+    assert 'sent_by_you="true"' in prompt
+    await _assert_settled(turn, handoff_id)
 
 
 @pytest.mark.parametrize("sender", [_REQUESTER, "@other:localhost"], ids=["requester", "bystander"])
@@ -1025,6 +1071,7 @@ async def test_untranscribed_audio_keeps_steer_when_the_steward_relays_it(
     [
         "thread",
         "scheduled-thread",
+        "reactive-thread",
         "mixed",
         "mixed-auto",
         "redacted",
@@ -1048,7 +1095,8 @@ async def test_steer_follow_up_has_one_owner(  # noqa: C901, PLR0912, PLR0915
 ) -> None:
     """Drive the original and the steward's response through event intake, not through fabricated plans."""
     models = {"default": [], "writer-model": []}
-    seed = case not in {"probe", "scheduled-thread"}
+    fire_source = {"scheduled-thread": SCHEDULED_SOURCE_KIND, "reactive-thread": REACTIVE_TRIGGER_SOURCE_KIND}.get(case)
+    seed = case != "probe" and fire_source is None
     general = await _turn(tmp_path, monkeypatch, streaming=True, tools=[_TOOL], scripts=models, seed_source=seed)
     router, writer = _thread_observers(general)
     steward = {"self": general, "other-steward": writer}.get(case, router)
@@ -1181,7 +1229,7 @@ async def test_steer_follow_up_has_one_owner(  # noqa: C901, PLR0912, PLR0915
         if case == "probe":
             initial = text | {"body": "General, start.", "m.mentions": {"user_ids": [_AGENT_ID]}}
             await _dispatch_room_message(general, _SOURCE, 3, initial)
-        elif case == "scheduled-thread":
+        elif fire_source is not None:
             await _dispatch_room_message(
                 general,
                 _SOURCE,
@@ -1191,7 +1239,7 @@ async def test_steer_follow_up_has_one_owner(  # noqa: C901, PLR0912, PLR0915
                     "msgtype": "m.text",
                     "m.mentions": {"user_ids": [_AGENT_ID]},
                     "m.relates_to": {"rel_type": "m.thread", "event_id": thread},
-                    SOURCE_KIND_KEY: SCHEDULED_SOURCE_KIND,
+                    SOURCE_KIND_KEY: fire_source,
                     ORIGINAL_SENDER_KEY: _REQUESTER,
                 },
                 sender=_AGENT_ID,
@@ -2271,17 +2319,37 @@ async def test_job_follow_up_turn_steers_for_its_requester_only(
 
 
 @pytest.mark.parametrize(
-    "case",
-    ["owner", "silent", "approval", "other-judged", "other-unjudged", "no-owner", "bot", "invalid", "queue", "auto"],
+    ("source_kind", "case"),
+    [
+        pytest.param(SCHEDULED_SOURCE_KIND, "owner", id="scheduled-owner"),
+        pytest.param(SILENT_SCHEDULE_SOURCE_KIND, "silent", id="scheduled-silent"),
+        pytest.param(SCHEDULED_SOURCE_KIND, "approval", id="scheduled-approval"),
+        pytest.param(SCHEDULED_SOURCE_KIND, "other-judged", id="scheduled-other-judged"),
+        pytest.param(SCHEDULED_SOURCE_KIND, "other-unjudged", id="scheduled-other-unjudged"),
+        pytest.param(SCHEDULED_SOURCE_KIND, "no-owner", id="scheduled-no-owner"),
+        pytest.param(SCHEDULED_SOURCE_KIND, "bot", id="scheduled-bot"),
+        pytest.param(SCHEDULED_SOURCE_KIND, "invalid", id="scheduled-invalid"),
+        pytest.param(SCHEDULED_SOURCE_KIND, "queue", id="scheduled-queue"),
+        pytest.param(SCHEDULED_SOURCE_KIND, "auto", id="scheduled-auto"),
+        pytest.param(REACTIVE_TRIGGER_SOURCE_KIND, "owner", id="reactive-owner"),
+        pytest.param(REACTIVE_TRIGGER_SOURCE_KIND, "silent", id="reactive-silent"),
+        pytest.param(REACTIVE_TRIGGER_SOURCE_KIND, "other-judged", id="reactive-other"),
+        pytest.param(REACTIVE_TRIGGER_SOURCE_KIND, "queue", id="reactive-queue"),
+        pytest.param(EXTERNAL_TRIGGER_SOURCE_KIND, "owner", id="external-callback"),
+    ],
 )
-async def test_scheduled_fire_steers_for_its_human_requester_only(
+async def test_automation_fire_steers_for_its_human_requester_only(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     tools: type[_Tools],
+    source_kind: str,
     case: str,
 ) -> None:
-    """A schedule binds its stamped human for direct Steer without changing its unjudgeable queue fallback."""
-    steers = case in {"owner", "silent", "approval"}
+    """Schedules and reactive watches bind their stamped human without changing the queue or judge."""
+    active = (
+        None if source_kind == EXTERNAL_TRIGGER_SOURCE_KIND or case in {"no-owner", "bot", "invalid"} else _REQUESTER
+    )
+    steers = active is not None and case in {"owner", "silent", "approval"}
     judge = case in {"owner", "other-judged", "queue", "auto"}
     mode = {"queue": MidTurnMode.QUEUE, "auto": MidTurnMode.AUTO}.get(case, MidTurnMode.STEER)
     first_batch = calls(tool_call("echo", "call-1", text="hi")) if case == "approval" else _FIRST_BATCH
@@ -2297,13 +2365,21 @@ async def test_scheduled_fire_steers_for_its_human_requester_only(
         assert requester is not None
         turn.bot.config.bot_accounts = [requester]
     validator = turn.bot._ingress_validator
-    source_kind = SILENT_SCHEDULE_SOURCE_KIND if case == "silent" else SCHEDULED_SOURCE_KIND
-    origin = validator.classify_source(
-        _AGENT_ID,
-        {"content": {SOURCE_KIND_KEY: source_kind, ORIGINAL_SENDER_KEY: requester}},
-        room_id=_ROOM,
-    ).origin
-    assert origin.intent is TurnIntent.SCHEDULED_FIRE
+    content = {
+        SOURCE_KIND_KEY: source_kind,
+        ORIGINAL_SENDER_KEY: requester,
+        **(
+            silent_wake_extra_content("watch-1", "Watch for changes", None)
+            if case == "silent" and source_kind == REACTIVE_TRIGGER_SOURCE_KIND
+            else {}
+        ),
+    }
+    origin = validator.classify_source(_AGENT_ID, {"content": content}, room_id=_ROOM).origin
+    assert origin.intent is (
+        TurnIntent.EXTERNAL_TRIGGER
+        if source_kind in {EXTERNAL_TRIGGER_SOURCE_KIND, REACTIVE_TRIGGER_SOURCE_KIND}
+        else TurnIntent.SCHEDULED_FIRE
+    )
     assert origin.requester_id == (requester or _AGENT_ID)
     assert origin.silent == (case == "silent")
     base = _first_request()
@@ -2343,7 +2419,6 @@ async def test_scheduled_fire_steers_for_its_human_requester_only(
         await turn.runner.generate_response(request)
 
     [notice] = notices
-    active = None if case in {"no-owner", "bot", "invalid"} else _REQUESTER
     assert snapshots == [(active, ({"event_id": _STEER, "state": "steering" if steers else "queued"},))]
     assert notice.stopped_reply is steers
     assert turn.models["judge"].requests == []
@@ -2351,13 +2426,13 @@ async def test_scheduled_fire_steers_for_its_human_requester_only(
     assert len(model.requests) == (1 if steers else 2)
     wraps_up = not steers and mode is not MidTurnMode.QUEUE
     assert any(QUEUED_MESSAGE_NOTICE_TEXT in text for text in _contents(model.requests[-1])) is wraps_up
-    if case == "owner":
-        await _assert_scheduled_steer_handoff(turn, notice)
+    if steers and case == "owner":
+        await _assert_automation_steer_handoff(turn, notice)
     else:
         notice.release()
 
 
-async def _assert_scheduled_steer_handoff(turn: _Turn, notice: QueuedHumanNoticeReservation) -> None:
+async def _assert_automation_steer_handoff(turn: _Turn, notice: QueuedHumanNoticeReservation) -> None:
     old_reply = await _reply(turn, _SOURCE)
     assert old_reply.state is rl.ReplyState.COMPLETED
     final = _last_edit(turn, old_reply.event_id)

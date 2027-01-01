@@ -99,7 +99,7 @@ from mindroom.event_journal.models import (
 from mindroom.event_journal.opening import open_event_journal
 from mindroom.event_journal.store import EventJournalStore, PrincipalStore
 from mindroom.event_journal.turn_rows import TurnRecordStore
-from mindroom.execution_preparation import _build_unseen_context_messages, render_prepared_messages_text
+from mindroom.execution_preparation import render_prepared_messages_text
 from mindroom.hooks.context import HookContextSupport, MessageReceivedContext
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.ingress import IngressHookRunner
@@ -214,6 +214,7 @@ from tests.support.delivery import parsed_route
 from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_inputs import make_ingress_facts, make_pending_event, request_envelope
 from tests.support.turn_mocks import install_model_providers, make_visible_message
+from tests.support.turn_preparation import build_unseen_context_messages_for_test
 from tests.turn_dispatch_helpers import make_test_turn, mentioned_voice_event, nothing_else_queued
 
 if TYPE_CHECKING:
@@ -9819,22 +9820,17 @@ async def test_a_routed_responders_model_input_holds_the_persons_text_and_the_th
 
 def _model_input(config: Config, request: ResponseRequest, thread: ThreadHistoryResult) -> list[str]:
     """Return what the reply's own builder sends the model for a request: the context, then the current message."""
-    turn, _unseen = _build_unseen_context_messages(
+    turn, _unseen = build_unseen_context_messages_for_test(
         request.prompt,
         thread,
-        transient_context_messages=(),
         seen_event_ids=set(),
         current_event_id=request.reply_to_event_id,
         active_event_ids=(),
         response_sender_id=_entity_user_id(config, "general"),
         current_sender_id=request.user_id,
-        member_display_names={},
-        current_timestamp_ms=None,
         prompt_event_id=request.reply_to_event_id,
         current_prompt_is_structured=request.current_prompt_is_structured,
         config=config,
-        timezone="UTC",
-        attachment_context=None,
     )
     return render_prepared_messages_text([*turn.context, turn.prompt]).split("Current message:\n")
 

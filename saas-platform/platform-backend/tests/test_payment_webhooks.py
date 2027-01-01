@@ -56,7 +56,7 @@ class _SchemaCheckedSupabase(FakeSupabase):
 
 
 def _invoice(invoice_id: str = "in_1", *, status: str = "paid", amount_paid: int = 2900) -> dict[str, Any]:
-    """A subscription invoice as Stripe sends it since API version 2025-03-31.basil (the lib pins 2025-08-27.basil).
+    """A subscription invoice as Stripe sends it since API version 2025-03-31.basil (the app pins 2025-08-27.basil).
 
     The subscription moved from ``invoice.subscription`` to ``invoice.parent.subscription_details.subscription``.
     """
@@ -246,9 +246,9 @@ def _post(event_type: str, stripe_object: dict[str, Any], event_id: str = "evt_1
         )
 
 
-def test_stripe_library_pins_a_basil_api_version() -> None:
-    """The invoice and subscription fixtures above follow basil; revisit it when the Stripe library moves to a new major version."""
-    assert stripe.api_version.endswith(".basil")
+def test_stripe_requests_keep_the_billing_api_version() -> None:
+    """An SDK upgrade must not switch the API contract underneath the billing projections."""
+    assert stripe.api_version == "2025-08-27.basil"
 
 
 def test_payment_succeeded_records_payment(db: _SchemaCheckedSupabase) -> None:

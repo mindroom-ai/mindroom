@@ -4,9 +4,15 @@ from __future__ import annotations
 
 import html
 import re
+from typing import TYPE_CHECKING
 from xml.sax.saxutils import quoteattr as xml_quoteattr
 
-__all__ = ["DELETED_MESSAGE_NOTE", "blank_msg_tags", "parse_msg_tags", "render_msg_tag"]
+from mindroom.timestamp_formatting import format_timestamp_ms
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+__all__ = ["DELETED_MESSAGE_NOTE", "blank_msg_tags", "parse_msg_tags", "render_current_prompt", "render_msg_tag"]
 
 DELETED_MESSAGE_NOTE = "[message deleted]"
 
@@ -38,10 +44,12 @@ def render_msg_tag(
     display_name: str | None = None,
     thread_id: str | None = None,
     sent_by_you: bool = False,
+    requester_id: str | None = None,
 ) -> str:
     """Render one Matrix message as a ``<msg ...><![CDATA[...]]></msg>`` tag; ``thread_id`` names its thread's root.
 
     ``sent_by_you`` tells the reading model the message is its own, which needs no knowledge of its Matrix ID.
+    For a handoff, ``requester_id`` names whom the sender wrote for, not who wrote the message.
     """
     attrs: list[str] = []
     if event_id is not None:
@@ -55,7 +63,40 @@ def render_msg_tag(
         attrs.append(f"thread_id={xml_quoteattr(thread_id)}")
     if sent_by_you:
         attrs.append('sent_by_you="true"')
+    if requester_id is not None:
+        attrs.append(f"requester={xml_quoteattr(requester_id)}")
     return f"<msg {' '.join(attrs)}><![CDATA[{_cdata_body(body)}]]></msg>"
+
+
+def render_current_prompt(
+    prompt: str,
+    *,
+    requester_id: str | None,
+    sender_id: str | None = None,
+    handoff_author_id: str | None = None,
+    response_sender_id: str | None = None,
+    timestamp_ms: float | None = None,
+    timezone: str | None = None,
+    event_id: str | None = None,
+    structured: bool = False,
+    member_display_names: Mapping[str, str],
+    intro: str = "",
+) -> str:
+    """Name the verified writer of the current Matrix message, separately from its requester on a handoff."""
+    sender = handoff_author_id or sender_id or requester_id
+    if sender is None:
+        return prompt
+    if structured:
+        return intro + prompt
+    return intro + render_msg_tag(
+        sender=sender,
+        body=prompt,
+        event_id=event_id,
+        ts=format_timestamp_ms(timestamp_ms, timezone=timezone) if timezone is not None else None,
+        display_name=member_display_names.get(sender),
+        requester_id=requester_id if handoff_author_id is not None else None,
+        sent_by_you=handoff_author_id is not None and handoff_author_id == response_sender_id,
+    )
 
 
 def parse_msg_tags(content: str, *, default_sender: str) -> list[tuple[str, str | None, str]]:
