@@ -145,19 +145,15 @@ def load_async_playwright(*, override: Callable[[], Any] | None = None) -> Calla
     """Return the Playwright async entrypoint lazily so non-local modes never require Playwright."""
     if override is not None:
         return override
+    msg = (
+        "Playwright is not installed on this computer. "
+        "Install it (`uv pip install 'mindroom[browser]' && uv run playwright install chromium`)."
+    )
     if "playwright" in sys.modules and sys.modules["playwright"] is None:
-        msg = (
-            "Playwright is not installed on this computer. "
-            "Install it (`uv pip install playwright && uv run playwright install chromium`)."
-        )
         raise PlaywrightBrowserError(msg)
     try:
         from playwright.async_api import async_playwright as pw_async_playwright  # noqa: PLC0415
     except ImportError as exc:
-        msg = (
-            "Playwright is not installed on this computer. "
-            "Install it (`uv pip install playwright && uv run playwright install chromium`)."
-        )
         raise PlaywrightBrowserError(msg) from exc
     return pw_async_playwright
 
